@@ -43,5 +43,4 @@ In Cadence, the same payment flow is implemented by starting a **Workflow** and 
 
 ## References
 
-- [PLAN.md – migrating_cadence](../../../../PLAN.md)
 - [Cadence](https://github.com/uber/cadence) / [Temporal vs Cadence](https://temporal.io/temporal-versus/cadence)

@@ -1,6 +1,6 @@
 # WebSocket Chat Room (Go WASM)
 
-A Go port of the [TypeScript ws_chat_room](../../typescript/apps/ws_chat_room/README.md)
+A Go port of the [TypeScript ws_chat_room](../../../typescript/apps/ws_chat_room/README.md)
 example. Two actors manage a real-time chat room and per-user presence, compiled to
 WASM with TinyGo and deployed to a PlexSpaces node.
 
@@ -125,5 +125,5 @@ bash undeploy.sh
 - [Architecture — WebSocket thin nodes](../../../../docs/architecture.md)
 - [Getting Started](../../../../docs/getting-started.md)
 - [Go SDK README](../../../../sdks/go/README.md)
-- [TypeScript ws_chat_room](../../typescript/apps/ws_chat_room/README.md) — TypeScript variant of the same concept
+- [TypeScript ws_chat_room](../../../typescript/apps/ws_chat_room/README.md) — TypeScript variant of the same concept
 - [migrating_cloudflare_workers](../migrating_cloudflare_workers/README.md) — Go WASM pattern reference

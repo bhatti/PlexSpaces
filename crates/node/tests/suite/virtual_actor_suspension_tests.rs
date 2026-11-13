@@ -4,22 +4,19 @@
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::Message;
-use plexspaces_actor::{Actor, ActorBuilder};
+use plexspaces_actor::ActorBuilder;
+use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType,
-    InitializableServiceLocator, RequestContextExt, ServiceLocator, ServiceLocatorBase,
+    InitializableServiceLocator, RequestContextExt, ServiceLocator,
 };
 use plexspaces_journaling::{
-    DurabilityFacet, JournalError, JournalResult, JournalStorage, SqliteJournalStorage,
-    StateLoader, VirtualActorFacet,
+    DurabilityFacet, JournalStorage, SqliteJournalStorage, VirtualActorFacet,
 };
-use plexspaces_node::{Node, NodeBuilder};
+use plexspaces_node::NodeBuilder;
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
-use tokio::time::sleep;
 
 use super::test_helpers::{
     check_virtual_actor_exists_triplet, lookup_actor_ref, registry_ask, registry_tell,
@@ -60,65 +57,6 @@ impl CounterActor {
         }
     }
 
-    fn get_count(&self) -> Arc<tokio::sync::Mutex<u32>> {
-        self.count.clone()
-    }
-}
-
-/// StateLoader for CounterActor to enable state preservation with DurabilityFacet
-/// NOTE: This is a simplified implementation for testing. In production, the StateLoader
-/// would need to be able to restore state to a newly created CounterActor instance.
-/// For now, we'll use a global counter state that can be accessed by both old and new instances.
-struct CounterStateLoader {
-    // Use a shared counter state that persists across actor rebuilds
-    // In production, this would be stored in a database or other persistent storage
-    shared_count: Arc<tokio::sync::RwLock<u32>>,
-}
-
-impl CounterStateLoader {
-    fn new() -> Self {
-        Self {
-            shared_count: Arc::new(tokio::sync::RwLock::new(0)),
-        }
-    }
-
-    fn get_shared_count(&self) -> Arc<tokio::sync::RwLock<u32>> {
-        self.shared_count.clone()
-    }
-}
-
-#[async_trait]
-impl StateLoader for CounterStateLoader {
-    fn deserialize(&self, state_data: &[u8]) -> JournalResult<JsonValue> {
-        if state_data.is_empty() {
-            return Ok(serde_json::json!({ "count": 0 }));
-        }
-        // Simple serialization: first 4 bytes are the count (u32)
-        if state_data.len() < 4 {
-            return Ok(serde_json::json!({ "count": 0 }));
-        }
-        let count =
-            u32::from_le_bytes(state_data[0..4].try_into().map_err(|_| {
-                JournalError::Serialization("Invalid state data length".to_string())
-            })?);
-        Ok(serde_json::json!({ "count": count }))
-    }
-
-    async fn restore_state(&self, state: &JsonValue) -> JournalResult<()> {
-        let count = state["count"]
-            .as_u64()
-            .ok_or_else(|| JournalError::Serialization("Invalid state format".to_string()))?
-            as u32;
-        // Store in shared state (in production, this would restore to the new actor instance)
-        let mut shared = self.shared_count.write().await;
-        *shared = count;
-        tracing::debug!(count, "state restored");
-        Ok(())
-    }
-
-    fn schema_version(&self) -> u32 {
-        1
-    }
 }
 
 #[async_trait]
@@ -204,9 +142,15 @@ impl GenServer for CounterActor {
 
 #[tokio::test]
 async fn test_suspend_active_virtual_actor_then_ask() {
+    let test_db = TestDb::new();
     // Test: Suspend an active virtual actor, then call ask() - should reactivate
     // Orleans: Suspended actors are reactivated on next message (same as lazy activation)
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     // CRITICAL: Register CounterActor in BehaviorRegistry so it can be rebuilt after suspension
     use plexspaces_actor::behavior_factory::BehaviorRegistry;
@@ -230,9 +174,11 @@ async fn test_suspend_active_virtual_actor_then_ask() {
 
     // Register eager virtual actor with DurabilityFacet
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .with_tenant_id("default")
+        .with_namespace("default")
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -241,7 +187,7 @@ async fn test_suspend_active_virtual_actor_then_ask() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     // Attach DurabilityFacet (StateLoader will be set after actor is created and we have access to it)
@@ -307,7 +253,7 @@ async fn test_suspend_active_virtual_actor_then_ask() {
         state_schema_version: 1,
     };
     // Use JournalStorage trait method
-    JournalStorage::save_checkpoint(&*storage_for_checkpoint, &checkpoint)
+    JournalStorage::save_checkpoint(&*storage_for_checkpoint, &ctx, &checkpoint)
         .await
         .unwrap();
     tracing::debug!("checkpoint saved");
@@ -360,8 +306,14 @@ async fn test_suspend_active_virtual_actor_then_ask() {
 
 #[tokio::test]
 async fn test_suspend_active_virtual_actor_then_tell() {
+    let test_db = TestDb::new();
     // Test: Suspend an active virtual actor, then call tell() - should reactivate
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     use plexspaces_actor::behavior_factory::BehaviorRegistry;
     // Create new registry and register CounterActor
@@ -381,9 +333,9 @@ async fn test_suspend_active_virtual_actor_then_tell() {
 
     // Register eager virtual actor
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -391,7 +343,7 @@ async fn test_suspend_active_virtual_actor_then_tell() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -462,4 +414,55 @@ async fn test_suspend_active_virtual_actor_then_tell() {
         .unwrap();
     let reply: TestMessage = serde_json::from_slice(&result.payload).unwrap();
     assert!(matches!(reply, TestMessage::Count(1)));
+}
+
+#[tokio::test]
+async fn an_explicit_stop_of_a_virtual_actor_waits_for_the_activation_guard() {
+    use plexspaces_actor::virtual_actor_manager::ActivationAttempt;
+
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
+    let actor_id = test_runtime_actor_id("counter-guarded-stop", "test-node");
+    let actor = ActorBuilder::new(Box::new(CounterActor::new()))
+        .with_name(actor_id.name().to_string())
+        .with_tenant_id("default")
+        .with_namespace("default")
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .await
+        .unwrap();
+    let virtual_facet = VirtualActorFacet::new(
+        serde_json::json!({ "idle_timeout": "5m", "activation_strategy": "eager" }),
+        100,
+    )
+    .unwrap();
+    actor.attach_facet(Box::new(virtual_facet)).await.unwrap();
+    let _actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
+    let ctx = plexspaces_actor::RequestContext::new_without_auth("default".to_string(), "default".to_string());
+
+    // Somebody else holds the activation guard of the actor (an activation, or another stop).
+    let manager = node.service_locator().virtual_actor_manager().await.unwrap();
+    let ActivationAttempt::Winner(guard) = manager.try_acquire_activation(&ctx, &actor_id) else {
+        panic!("nobody else holds the guard yet");
+    };
+    let factory = node.service_locator().get_actor_factory().await.unwrap();
+    let stop = {
+        let (ctx, actor_id) = (ctx.clone(), actor_id.clone());
+        tokio::spawn(async move { factory.stop_actor(&ctx, &actor_id).await })
+    };
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!stop.is_finished(), "the stop waits for the guard instead of racing the holder");
+    let (_, is_active, _) = check_virtual_actor_exists_triplet(node.as_ref(), &actor_id).await;
+    assert!(is_active, "the actor keeps running while the guard is held");
+
+    drop(guard);
+    stop.await.unwrap().unwrap();
+    let (exists, is_active, _) = check_virtual_actor_exists_triplet(node.as_ref(), &actor_id).await;
+    assert!(exists && !is_active, "the stop ran once the guard was free");
 }

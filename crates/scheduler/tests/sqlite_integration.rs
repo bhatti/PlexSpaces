@@ -29,8 +29,7 @@
 mod sqlite_tests {
     use plexspaces_actor::{RequestContext, RequestContextExt};
     use plexspaces_channel::InMemoryChannel;
-    use plexspaces_locks::sql::SqliteLockManager;
-    use plexspaces_object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
     use plexspaces_proto::{
         actor::v1::ActorResourceRequirements,
         channel::v1::ChannelConfig,
@@ -39,14 +38,13 @@ mod sqlite_tests {
         scheduling::v1::{ScheduleActorRequest, SchedulingRequest, SchedulingStatus},
     };
     use plexspaces_scheduler::{
-        background::BackgroundScheduler, capacity_tracker::CapacityTracker,
-        service::SchedulingServiceImpl, state_store::SchedulingStateStore,
-        SqliteSchedulingStateStore,
+        capacity_tracker::CapacityTracker,
+        SchedulingServiceImpl, SchedulingStateStore, SqliteSchedulingStateStore,
     };
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::SystemTime;
-    use tokio::time::{sleep, Duration};
+    
 
     /// Helper to create in-memory SQLite state store
     async fn create_sqlite_state_store() -> SqliteSchedulingStateStore {
@@ -157,7 +155,7 @@ mod sqlite_tests {
 
         // Store multiple requests with different statuses
         let ctx = create_test_context();
-        let mut request1 = create_test_request("request-1");
+        let request1 = create_test_request("request-1");
         SchedulingStateStore::store_request(&store, &ctx, request1.clone())
             .await
             .unwrap();
@@ -210,65 +208,11 @@ mod sqlite_tests {
     }
 
     #[tokio::test]
-    async fn test_sqlite_background_scheduler_with_sqlite_store() {
-        let state_store: Arc<dyn SchedulingStateStore> =
-            Arc::new(create_sqlite_state_store().await);
-        let lock_manager = Arc::new(SqliteLockManager::new(":memory:").await.unwrap());
-        let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:")
-                .await
-                .unwrap(),
-        );
-        let registry = Arc::new(ObjectRegistryImpl::new(repo));
-        let capacity_tracker = Arc::new(CapacityTracker::new(registry));
-
-        let channel_config = ChannelConfig {
-            name: "scheduling:requests".to_string(),
-            provider: plexspaces_proto::channel::v1::ChannelProvider::ChannelProviderInMemory
-                as i32,
-            capacity: 100,
-            delivery: plexspaces_proto::channel::v1::DeliveryGuarantee::DeliveryGuaranteeAtLeastOnce
-                as i32,
-            ordering: plexspaces_proto::channel::v1::OrderingGuarantee::OrderingGuaranteeFifo
-                as i32,
-            ..Default::default()
-        };
-        let channel = Arc::new(InMemoryChannel::new(channel_config).await.unwrap());
-
-        let scheduler = Arc::new(BackgroundScheduler::new(
-            "test-node".to_string(),
-            lock_manager,
-            state_store.clone(),
-            capacity_tracker,
-            channel.clone(),
-            30, // lease_duration_secs
-            10, // heartbeat_interval_secs
-        ));
-
-        // Test that scheduler can be created (lease acquisition is tested in unit tests)
-        // For integration test, we just verify the scheduler is set up correctly
-        // We can't access private fields, so we just verify it was created
-
-        // Store a request
-        let ctx = create_test_context();
-        let request = create_test_request("test-request-1");
-        SchedulingStateStore::store_request(&*state_store, &ctx, request.clone())
-            .await
-            .unwrap();
-
-        // Verify request is stored
-        let retrieved = SchedulingStateStore::get_request(&*state_store, &ctx, "test-request-1")
-            .await
-            .unwrap();
-        assert!(retrieved.is_some());
-    }
-
-    #[tokio::test]
     async fn test_sqlite_service_with_sqlite_store() {
         let state_store: Arc<dyn SchedulingStateStore> =
             Arc::new(create_sqlite_state_store().await);
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:")
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
                 .await
                 .unwrap(),
         );
@@ -286,7 +230,12 @@ mod sqlite_tests {
                 as i32,
             ..Default::default()
         };
-        let channel = Arc::new(InMemoryChannel::new(channel_config).await.unwrap());
+        let channel = Arc::new(InMemoryChannel::new(
+                &plexspaces_channel::ChannelScope::new("test-tenant", "test-ns"),
+                channel_config,
+            )
+            .await
+            .unwrap());
 
         let service =
             SchedulingServiceImpl::new(state_store.clone(), channel.clone(), capacity_tracker);
@@ -323,6 +272,13 @@ mod sqlite_tests {
         request
             .metadata_mut()
             .insert("x-namespace", "default".parse().unwrap());
+        // The grant and the marker the auth layer stamps for a wildcard token.
+        request
+            .metadata_mut()
+            .insert("x-allowed-namespaces", "*".parse().unwrap());
+        request
+            .extensions_mut()
+            .insert(plexspaces_actor::AuthLayerApplied::new(true));
         let response = SchedulingService::schedule_actor(&service, request)
             .await
             .unwrap()

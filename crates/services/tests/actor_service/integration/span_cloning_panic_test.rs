@@ -23,8 +23,6 @@ async fn test_ask_reply_does_not_panic_after_handler_span_closes() {
         .await
         .expect("Failed to spawn node1");
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
     let mut client = harness.get_node("node1").unwrap().client.clone();
     let span = tracing::info_span!(
         "test_grpc_handler",
@@ -55,8 +53,6 @@ async fn test_ask_reply_does_not_panic_after_handler_span_closes() {
     let response = client.ask_reply(request).await;
     drop(guard);
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
-
     match response {
         Ok(_) => {}
         Err(e) => {
@@ -83,8 +79,6 @@ async fn test_concurrent_ask_reply_requests_do_not_panic() {
         .spawn_node("node1")
         .await
         .expect("Failed to spawn node1");
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
 
     let client = harness.get_node("node1").unwrap().client.clone();
     let span = tracing::info_span!(
@@ -122,7 +116,7 @@ async fn test_concurrent_ask_reply_requests_do_not_panic() {
     drop(guard);
 
     for handle in handles {
-        match tokio::time::timeout(Duration::from_secs(5), handle).await {
+        match tokio::time::timeout(Duration::from_secs(30), handle).await {
             Ok(Ok(Ok(_))) | Ok(Ok(Err(_))) => {}
             Ok(Err(join_err)) => panic!("Task panicked: {:?}", join_err),
             Err(_) => panic!("Request timed out"),

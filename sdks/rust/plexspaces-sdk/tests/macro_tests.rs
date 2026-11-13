@@ -8,8 +8,8 @@
 
 use plexspaces_actor::{Actor, BehaviorType};
 use plexspaces_sdk::{
-    actor, event_actor, fsm_actor, gen_server_actor, handler, init_handler, json,
-    plexspaces_handlers, query_handler, run_handler, signal_handler,
+    actor, event_actor, fsm_actor, gen_server_actor, json,
+    plexspaces_handlers,
     simple_actor::ActorWorldHandlers, workflow_actor, ActorContext, BehaviorError, Message, Value,
 };
 
@@ -110,9 +110,7 @@ fn test_custom_named_actor_behavior_type() {
 // ============================================================================
 
 #[actor]
-struct TestBasicActor {
-    state: String,
-}
+struct TestBasicActor;
 
 #[test]
 fn test_basic_actor_facets() {
@@ -120,9 +118,7 @@ fn test_basic_actor_facets() {
 }
 
 #[actor(facets = ["registry", "lock"])]
-struct TestActorWithFacets {
-    state: String,
-}
+struct TestActorWithFacets;
 
 #[test]
 fn test_actor_with_facets() {
@@ -285,7 +281,7 @@ fn test_workflow_actor_behavior_type() {
     assert_eq!(actor.behavior_type(), BehaviorType::Workflow);
 }
 
-#[workflow_actor(facets = ["durability", "event_sourcing"])]
+#[workflow_actor(facets = ["durability", "timer"])]
 struct TestWorkflowActorWithFacets {
     status: String,
 }
@@ -322,7 +318,7 @@ impl TestWorkflowActorWithFacets {
 fn test_workflow_actor_with_facets() {
     assert_eq!(
         TestWorkflowActorWithFacets::FACETS,
-        &["durability", "event_sourcing"]
+        &["durability", "timer"]
     );
 }
 
@@ -535,7 +531,6 @@ fn test_named_workflow_actor() {
     "timer",
     "reminder", 
     "durability",
-    "event_sourcing",
     "virtual_actor",
     "key_value",
     "http_client",
@@ -543,7 +538,6 @@ fn test_named_workflow_actor() {
     "registry",
     "process_group",
     "logging",
-    "caching",
     "metrics",
     "event_emitter"
 ])]
@@ -561,11 +555,10 @@ impl TestAllFacetsActor {
 
 #[test]
 fn test_all_facets() {
-    assert_eq!(TestAllFacetsActor::FACETS.len(), 14);
+    assert_eq!(TestAllFacetsActor::FACETS.len(), 12);
     assert!(TestAllFacetsActor::FACETS.contains(&"timer"));
     assert!(TestAllFacetsActor::FACETS.contains(&"reminder"));
     assert!(TestAllFacetsActor::FACETS.contains(&"durability"));
-    assert!(TestAllFacetsActor::FACETS.contains(&"event_sourcing"));
     assert!(TestAllFacetsActor::FACETS.contains(&"virtual_actor"));
     assert!(TestAllFacetsActor::FACETS.contains(&"key_value"));
     assert!(TestAllFacetsActor::FACETS.contains(&"http_client"));
@@ -573,7 +566,6 @@ fn test_all_facets() {
     assert!(TestAllFacetsActor::FACETS.contains(&"registry"));
     assert!(TestAllFacetsActor::FACETS.contains(&"process_group"));
     assert!(TestAllFacetsActor::FACETS.contains(&"logging"));
-    assert!(TestAllFacetsActor::FACETS.contains(&"caching"));
     assert!(TestAllFacetsActor::FACETS.contains(&"metrics"));
     assert!(TestAllFacetsActor::FACETS.contains(&"event_emitter"));
 }

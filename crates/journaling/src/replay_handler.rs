@@ -28,13 +28,21 @@
 //! the gap between `DurabilityFacet` (which has journal entries) and `Actor`
 //! (which has message handlers).
 //!
+//! # Delivery semantics
+//! - Messages that completed are replayed in journal order to rebuild actor state.
+//! - Messages whose original run failed are not replayed.
+//! - The message that was in flight at the crash is delivered again (at-least-once) and
+//!   finishes live.
+//! - `ctx.run` steps return their journaled results instead of running again
+//!   (effectively-once); a step that was in flight at the crash may run again.
+//!
 //! # Design
 //! - Type-safe trait (not function pointer) for flexibility
 //! - Async support for actor message handling
 //! - Error handling with proper error types
 //! - Send + Sync for thread-safe usage
 //! - **No `&ActorContext` parameter** — implementations store whatever context
-//!   they need internally. This removes the dependency on `plexspaces-core`'s
+//!   they need internally. This removes the dependency on `plexspaces-actor`'s
 //!   `ActorContext` type from the trait signature.
 
 use async_trait::async_trait;
@@ -54,7 +62,7 @@ use plexspaces_proto::common::v1::Message;
 /// - Async support for actor message handling
 /// - Error handling with proper error types
 /// - Implementations carry their own context (e.g. `Arc<ActorContext>` stored
-///   during construction), keeping this trait free of `plexspaces-core` types.
+///   during construction), keeping this trait free of `plexspaces-actor` types.
 #[async_trait]
 pub trait ReplayHandler: Send + Sync {
     /// Replay a message through the actor's handler.
@@ -63,16 +71,18 @@ pub trait ReplayHandler: Send + Sync {
     /// * `message` - Message to replay (reconstructed from journal entry)
     ///
     /// # Returns
-    /// `Ok(())` if replay succeeded, error otherwise.
+    /// `Ok(())` if replay succeeded, error otherwise. An error fails actor activation unless the
+    /// message was the one in flight at the crash, which is journaled as failed instead.
     ///
     /// # Errors
     /// - Actor handler errors (e.g., invalid message format)
     /// - State corruption errors (e.g., incompatible state)
     ///
     /// # Notes
-    /// - The `ExecutionContext` will be in REPLAY mode during this call
-    /// - Side effects will be cached (not re-executed)
-    /// - State changes will be deterministic (same as original execution)
+    /// - `ctx.run` steps return the results journaled by the original run and do not run
+    ///   again; a handler that requests different steps than were journaled fails replay
+    /// - Handlers must be deterministic apart from `ctx.run` steps, so replay rebuilds the
+    ///   same state as the original execution
     /// - Implementations are responsible for storing any context they need
     ///   (e.g., an `Arc<ActorContext>`) during construction
     async fn replay_message(

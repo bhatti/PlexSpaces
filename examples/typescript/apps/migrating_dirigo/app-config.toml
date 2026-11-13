@@ -1,8 +1,6 @@
 # Dirigo → PlexSpaces: Real-time analytics stream (TypeScript WASM)
 # Windowed aggregation (clickstream); run = batch, ingest = single event, window_flush = emit aggregate.
 
-tenant_id = "default"
-
 [supervisor]
 strategy = "one_for_one"
 max_restarts = 10
@@ -10,7 +8,6 @@ max_restart_window_seconds = 60
 
 [[supervisor.children]]
 name = "stream"
-tenant_id = "default"
 actor_type = "migrating_dirigo_wasm"
 restart = "permanent"
 shutdown_timeout_seconds = 10

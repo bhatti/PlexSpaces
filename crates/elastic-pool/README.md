@@ -1,60 +1,59 @@
 # Elastic Pool - Auto-Scaling Worker Pools
 
-**Purpose**: Provides auto-scaling worker pools for microservices, inspired by Erlang poolboy and database connection pools. Combines actors with dynamic scaling based on load.
+**Purpose**: Auto-scaling worker pools with checkout/checkin semantics, inspired by Erlang poolboy and database connection pools.
+
+See [Architecture](../../docs/architecture.md) and the [Elastic pool section of the detailed design](../../docs/detailed-design.md#elastic-pool).
 
 ## Overview
 
-ElasticPool is built on PlexSpaces core components:
-- **Supervisor**: Manages worker actors with restart policies
-- **Channel**: Work queue for distributing requests
-- **Auto-scaler**: Monitors load and adjusts pool size dynamically
+- `ElasticPool`: a cheap, clonable handle to one pool. The background auto-scaler stops when the last handle is dropped or `delete()` is awaited.
+- `PoolRegistry`: named pools implementing `ElasticPoolService` (from `plexspaces-service-traits`) for ServiceLocator / WASM host use.
+- Types (`PoolConfig`, `PoolMetrics`, `ActorHandle`) come from `proto/plexspaces/v1/pool/pool.proto`.
 
-## Usage Examples
+## Scaling semantics
 
-### Basic Usage
+- `current_load = min(1.0, (busy + waiting) / total)`, a `0.0..=1.0` ratio, same unit as the thresholds.
+- Scale up when load is strictly above `scaling_threshold` (0.8), down when strictly below `scale_down_threshold` (0.3); always within `min_size..=max_size` and the policy step bounds.
+- `cooldown` (default 30s) gates repeated scaling in one direction; `scaling_check_interval` defaults to 10s with a 10ms minimum. Durations use seconds plus nanos; negatives are rejected.
 
-```rust
-use plexspaces_elastic_pool::*;
-use plexspaces_proto::pool::v1::*;
+## Usage
 
-// Configure pool
-let config = PoolConfig {
+```rust,no_run
+use plexspaces_elastic_pool::ElasticPool;
+use plexspaces_proto::pool::v1::PoolConfig;
+use std::time::Duration;
+
+# async fn run() -> Result<(), plexspaces_elastic_pool::ElasticPoolError> {
+let pool = ElasticPool::new(PoolConfig {
+    name: "workers".into(),
     min_size: 2,
     max_size: 10,
-    scale_up_threshold: 0.8,
+    initial_size: 5,
+    scaling_threshold: 0.8,
     scale_down_threshold: 0.3,
     ..Default::default()
-};
+})
+.await?;
 
-let pool = ElasticPool::new(config, worker_behavior).await?;
-
-// Checkout worker
-let worker = pool.checkout().await?;
-
-// Use worker
-worker.process_task(task).await?;
-
-// Return worker to pool
-pool.checkin(worker).await?;
+let handle = pool.checkout(Duration::from_secs(5)).await?;
+// ... use the worker ...
+pool.checkin(handle).await?;
+# Ok(())
+# }
 ```
 
-## Dependencies
+## Testing
 
-This crate depends on:
-- `plexspaces_proto`: Protocol buffer definitions
-- `plexspaces_channel`: MPSC channel for checkout queue
-- `plexspaces_actor`: Actor abstraction for workers
-- `plexspaces_supervisor`: Supervisor for worker lifecycle
+Tests use paused tokio time (`start_paused = true`, `tokio::time::advance`); no real sleeps.
 
-## Dependents
+```bash
+cargo test -p plexspaces-elastic-pool
+```
 
-This crate is used by:
-- Applications: Pool of payment service clients, database connections, etc.
+## Status
 
-## References
+TODO: the node does not yet register a `PoolRegistry` as the `ElasticPoolService`, so the WASM host pool functions get `None` on a running node.
 
-- Implementation: `crates/elastic-pool/src/`
-- Tests: `crates/elastic-pool/tests/`
-- Proto definitions: `proto/plexspaces/v1/pool.proto`
-- Inspiration: Erlang poolboy, database connection pools
+## Dependencies / dependents
 
+Depends on `plexspaces-proto` and `plexspaces-service-traits`. Consumed through the `ElasticPoolService` trait by the WASM host and SDK.

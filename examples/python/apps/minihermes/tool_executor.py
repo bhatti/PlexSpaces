@@ -102,7 +102,7 @@ class ToolExecutorActor:
             url = input.get("url", "")
             body = input.get("body", "")
             try:
-                resp = host.http_fetch("external", method, url, body)
+                resp = host.http_fetch("external", method, url, None, body)
                 return {"status": 200, "body": str(resp)[:500]}
             except Exception as e:
                 return {"error": f"http_request failed: {e}", "url": url}
@@ -152,7 +152,9 @@ class ToolExecutorActor:
         link = tool_def.get("service_link", name)
         path = tool_def.get("path", "/")
         try:
-            resp = host.http_fetch(link, "POST", path, json.dumps(input))
+            resp = host.http_fetch(
+                link, "POST", path, {"Content-Type": "application/json"}, json.dumps(input)
+            )
             return {"result": str(resp)[:500]}
         except Exception as e:
             return {"error": f"service_link {link} failed: {e}"}

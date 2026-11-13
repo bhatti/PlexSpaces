@@ -26,7 +26,7 @@ spec:
         component: node
         instance: node-1
     spec:
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 45
       containers:
       - name: plexspaces
         image: plexspaces:latest
@@ -34,8 +34,6 @@ spec:
         ports:
         - name: grpc
           containerPort: 9001
-        - name: http
-          containerPort: 9002
         env:
         - name: PLEXSPACES_NODE_ID
           value: "node-1"
@@ -84,7 +82,7 @@ spec:
         component: node
         instance: node-2
     spec:
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 45
       containers:
       - name: plexspaces
         image: plexspaces:latest
@@ -92,8 +90,6 @@ spec:
         ports:
         - name: grpc
           containerPort: 9001
-        - name: http
-          containerPort: 9002
         env:
         - name: PLEXSPACES_NODE_ID
           value: "node-2"

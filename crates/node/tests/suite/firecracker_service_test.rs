@@ -5,7 +5,8 @@
 
 #[cfg(feature = "firecracker")]
 mod firecracker_service_tests {
-    use plexspaces_node::{default_node_config, Node, NodeBuilder, NodeId};
+    use plexspaces_node::{Node, NodeBuilder};
+    use plexspaces_test_utils::test_db::TestDb;
     use plexspaces_proto::firecracker::v1::{
         firecracker_vm_service_server::FirecrackerVmService, BootVmRequest, CreateVmRequest,
         DeployApplicationRequest, GetVmStateRequest, ListVmsRequest, StopVmRequest,
@@ -16,8 +17,13 @@ mod firecracker_service_tests {
     use tonic::Request;
 
     /// Helper to create a test node
-    async fn create_test_node() -> Arc<Node> {
-        Arc::new(NodeBuilder::new("test-node").build().await)
+    async fn create_test_node() -> (TestDb, Arc<Node>) {
+        let test_db = TestDb::new();
+        let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await;
+        (test_db, Arc::new(node))
     }
 
     /// Helper to create Firecracker service
@@ -25,33 +31,10 @@ mod firecracker_service_tests {
         FirecrackerVmServiceImpl::new()
     }
 
-    /// Helper to check if Firecracker is available and skip test with warning if not
-    fn check_firecracker_available() -> bool {
-        use std::path::Path;
-        use std::process::Command;
-
-        let firecracker_exists = Path::new("/usr/bin/firecracker").exists()
-            || Path::new("/usr/local/bin/firecracker").exists();
-
-        let firecracker_runnable = Command::new("firecracker")
-            .arg("--version")
-            .output()
-            .is_ok();
-
-        if !firecracker_exists && !firecracker_runnable {
-            eprintln!(
-                "⚠️  WARNING: Firecracker binary is not available. Skipping Firecracker test."
-            );
-            eprintln!("   To run Firecracker tests, install Firecracker: https://github.com/firecracker-microvm/firecracker/releases");
-            return false;
-        }
-        true
-    }
-
     /// Test: Create VM with valid configuration
     #[tokio::test]
     async fn test_create_vm_success() {
-        let node = create_test_node().await;
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         let vm_config = ProtoVmConfig {
@@ -85,7 +68,7 @@ mod firecracker_service_tests {
     /// Test: Create VM without configuration should fail
     #[tokio::test]
     async fn test_create_vm_missing_config() {
-        let node = create_test_node().await;
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         let request = Request::new(CreateVmRequest {
@@ -103,7 +86,7 @@ mod firecracker_service_tests {
     /// Test: Boot VM that doesn't exist should fail
     #[tokio::test]
     async fn test_boot_vm_not_found() {
-        let node = create_test_node().await;
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         let request = Request::new(BootVmRequest {
@@ -118,11 +101,15 @@ mod firecracker_service_tests {
         assert_eq!(status.code(), tonic::Code::NotFound);
     }
 
-    /// Test: Boot VM after creation
+    /// Test: Boot VM after creation runs the lifecycle (start, then boot)
     #[tokio::test]
     async fn test_boot_vm_after_creation() {
-        let node = create_test_node().await;
-        let service = create_service(node);
+        let (_db, node) = create_test_node().await;
+        // A binary that does not exist: the handler must reach the process spawn.
+        let runtime = tempfile::tempdir().unwrap();
+        let service = create_service(node)
+            .with_firecracker_binary(runtime.path().join("no-such-firecracker"))
+            .with_runtime_dir(runtime.path().join("run"));
 
         // Create VM first
         let vm_config = ProtoVmConfig {
@@ -147,30 +134,25 @@ mod firecracker_service_tests {
         let create_response = FirecrackerVmService::create_vm(&service, create_request).await;
         assert!(create_response.is_ok(), "Should create VM");
 
-        // Now try to boot it
-        // Note: This will fail in unit tests because FirecrackerVm::boot() requires
-        // actual Firecracker binary, but we can test the service logic
         let boot_request = Request::new(BootVmRequest {
             request_id: ulid::Ulid::new().to_string(),
             vm_id: "test-vm-2".to_string(),
         });
 
-        // This will fail because boot() requires actual Firecracker, but we verify
-        // the service correctly retrieves the VM
-        let boot_response = FirecrackerVmService::boot_vm(&service, boot_request).await;
-        // In unit tests without Firecracker, this will fail with internal error
-        // but not with NotFound, which means the VM was found
-        if boot_response.is_err() {
-            let status = boot_response.unwrap_err();
-            // Should be internal error (Firecracker not available), not NotFound
-            assert_ne!(status.code(), tonic::Code::NotFound, "VM should be found");
-        }
+        // The VM is found and its Firecracker process is started before it is booted; that
+        // start fails because the binary does not exist. (The handler used to call `boot` on
+        // a never-started VM and always fail with "Cannot boot VM in state Created".)
+        let status = FirecrackerVmService::boot_vm(&service, boot_request)
+            .await
+            .expect_err("no Firecracker binary exists");
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "Failed to start VM");
     }
 
     /// Test: Get VM state for nonexistent VM
     #[tokio::test]
     async fn test_get_vm_state_not_found() {
-        let node = create_test_node().await;
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         let request = Request::new(GetVmStateRequest {
@@ -188,7 +170,7 @@ mod firecracker_service_tests {
     /// Test: List VMs when empty
     #[tokio::test]
     async fn test_list_vms_empty() {
-        let node = create_test_node().await;
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         let request = Request::new(ListVmsRequest {
@@ -210,7 +192,7 @@ mod firecracker_service_tests {
     /// Test: List VMs after creating one
     #[tokio::test]
     async fn test_list_vms_with_vm() {
-        let node = create_test_node().await;
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         // Create a VM
@@ -256,7 +238,7 @@ mod firecracker_service_tests {
     /// Test: List VMs with state filter
     #[tokio::test]
     async fn test_list_vms_with_state_filter() {
-        let node = create_test_node().await;
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         // Create a VM
@@ -301,13 +283,10 @@ mod firecracker_service_tests {
         );
     }
 
-    /// Test: Deploy application to nonexistent VM (should create VM)
+    /// Test: Deploying to an unknown VM is UNIMPLEMENTED and does not create the VM
     #[tokio::test]
-    async fn test_deploy_application_creates_vm() {
-        if !check_firecracker_available() {
-            return;
-        }
-        let node = create_test_node().await;
+    async fn test_deploy_application_is_unimplemented_and_creates_no_vm() {
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         let request = Request::new(DeployApplicationRequest {
@@ -318,22 +297,26 @@ mod firecracker_service_tests {
             application_config_json: String::new(),
         });
 
-        let response = FirecrackerVmService::deploy_application(&service, request).await;
+        let status = FirecrackerVmService::deploy_application(&service, request)
+            .await
+            .expect_err("deployment into a VM is not implemented");
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        assert_eq!(
+            status.message(),
+            "VM application deployment is not implemented"
+        );
 
-        assert!(response.is_ok(), "Should deploy application (creates VM)");
-        let response = response.unwrap().into_inner();
-        assert!(response.success, "Should succeed");
-        assert_eq!(response.vm_id, "new-vm-1");
-        assert_eq!(response.application_id, "app-1");
+        let list = FirecrackerVmService::list_vms(&service, Request::new(ListVmsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.total_count, 0, "an unknown vm_id must not create a VM");
     }
 
-    /// Test: Deploy application to existing VM
+    /// Test: Deploy application to existing VM is UNIMPLEMENTED
     #[tokio::test]
     async fn test_deploy_application_to_existing_vm() {
-        if !check_firecracker_available() {
-            return;
-        }
-        let node = create_test_node().await;
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         // Create VM first
@@ -368,18 +351,16 @@ mod firecracker_service_tests {
             application_config_json: String::new(),
         });
 
-        let deploy_response =
-            FirecrackerVmService::deploy_application(&service, deploy_request).await;
-        assert!(deploy_response.is_ok(), "Should deploy to existing VM");
-        let deploy_response = deploy_response.unwrap().into_inner();
-        assert!(deploy_response.success);
-        assert_eq!(deploy_response.vm_id, "existing-vm-1");
+        let status = FirecrackerVmService::deploy_application(&service, deploy_request)
+            .await
+            .expect_err("deployment into a VM is not implemented");
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
     }
 
-    /// Test: Undeploy application
+    /// Test: Undeploy application is UNIMPLEMENTED, not a silent success
     #[tokio::test]
     async fn test_undeploy_application() {
-        let node = create_test_node().await;
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         let request = Request::new(UndeployApplicationRequest {
@@ -389,17 +370,16 @@ mod firecracker_service_tests {
             force: false,
         });
 
-        // Undeploy should succeed even if VM doesn't exist (idempotent)
-        let response = FirecrackerVmService::undeploy_application(&service, request).await;
-        assert!(response.is_ok(), "Should succeed");
-        let response = response.unwrap().into_inner();
-        assert!(response.success);
+        let status = FirecrackerVmService::undeploy_application(&service, request)
+            .await
+            .expect_err("undeployment from a VM is not implemented");
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
     }
 
     /// Test: Stop VM that doesn't exist
     #[tokio::test]
     async fn test_stop_vm_not_found() {
-        let node = create_test_node().await;
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         let request = Request::new(StopVmRequest {
@@ -418,7 +398,7 @@ mod firecracker_service_tests {
     /// Test: Stop VM after creation
     #[tokio::test]
     async fn test_stop_vm_after_creation() {
-        let node = create_test_node().await;
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         // Create VM first
@@ -451,26 +431,18 @@ mod firecracker_service_tests {
             force: false,
         });
 
-        // This will fail in unit tests because FirecrackerVm::stop() requires
-        // actual Firecracker binary, but we can test the service logic
-        let stop_response = FirecrackerVmService::stop_vm(&service, stop_request).await;
-        // In unit tests without Firecracker, this will fail with internal error
-        // but not with NotFound, which means the VM was found
-        if stop_response.is_err() {
-            let status = stop_response.unwrap_err();
-            // Should be internal error (Firecracker not available), not NotFound
-            assert_ne!(status.code(), tonic::Code::NotFound, "VM should be found");
-        } else {
-            // If it succeeds, verify response
-            let response = stop_response.unwrap().into_inner();
-            assert!(response.success);
-        }
+        // A VM that never started has no process to stop: stopping releases it.
+        let response = FirecrackerVmService::stop_vm(&service, stop_request)
+            .await
+            .expect("stopping a created VM succeeds")
+            .into_inner();
+        assert!(response.success);
     }
 
     /// Test: Multiple VMs can be created and listed
     #[tokio::test]
     async fn test_multiple_vms() {
-        let node = create_test_node().await;
+        let (_db, node) = create_test_node().await;
         let service = create_service(node);
 
         // Create multiple VMs

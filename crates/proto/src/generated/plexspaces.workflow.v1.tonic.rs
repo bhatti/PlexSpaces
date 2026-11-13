@@ -85,8 +85,6 @@ pub mod workflow_service_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
-        /** Create workflow definition
-*/
         pub async fn create_definition(
             &mut self,
             request: impl tonic::IntoRequest<super::CreateDefinitionRequest>,
@@ -245,6 +243,8 @@ pub mod workflow_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /** Start workflow execution
+*/
         pub async fn start_execution(
             &mut self,
             request: impl tonic::IntoRequest<super::StartExecutionRequest>,
@@ -464,8 +464,6 @@ pub mod workflow_service_server {
     /// Generated trait containing gRPC methods that should be implemented for use with WorkflowServiceServer.
     #[async_trait]
     pub trait WorkflowService: Send + Sync + 'static {
-        /** Create workflow definition
-*/
         async fn create_definition(
             &self,
             request: tonic::Request<super::CreateDefinitionRequest>,
@@ -509,6 +507,8 @@ pub mod workflow_service_server {
             tonic::Response<super::super::super::common::v1::Empty>,
             tonic::Status,
         >;
+        /** Start workflow execution
+*/
         async fn start_execution(
             &self,
             request: tonic::Request<super::StartExecutionRequest>,

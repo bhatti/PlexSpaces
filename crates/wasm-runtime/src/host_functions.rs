@@ -8,10 +8,12 @@
 use async_trait::async_trait;
 use plexspaces_actor::actor_context::ObjectRegistry;
 use plexspaces_actor::process_groups::ProcessGroupRegistry;
-use plexspaces_actor::JournalStorage;
+use plexspaces_service_traits::JournalStorage;
 use plexspaces_actor::{
-    ChannelService, ElasticPoolService, KeyValueStore, LockManager, RequestContext,
+    ChannelService, LockManager, RequestContext, RequestContextExt,
 };
+use plexspaces_common::KeyValueStore;
+use plexspaces_service_traits::elastic_pool::ElasticPoolService;
 use plexspaces_proto::actor::v1::{
     AllReduceShardGroupRequest, AllReduceShardGroupResponse, BarrierShardGroupRequest,
     BarrierShardGroupResponse, BroadcastShardGroupRequest, BroadcastShardGroupResponse,
@@ -306,17 +308,97 @@ pub trait MessageSender: Send + Sync {
     }
 }
 
+/// Name of the one durable alarm per actor, and the message type guests receive when it fires.
+///
+/// The alarm is stored as a reminder with this name. Whichever delivers it first, the in-process
+/// timer or the node's reminder dispatcher (after a restart or deactivation), the guest sees a
+/// message of this type.
+pub const ALARM: &str = "__alarm__";
+
+/// Most `send_after` timers one actor may have pending at once. Each pending timer is a tokio
+/// task, so an unbounded count would let one guest exhaust the node.
+pub const MAX_PENDING_TIMERS_PER_ACTOR: usize = 1024;
+
+/// Longest delay a guest may request for `send_after`. The timer lives in process memory and
+/// is lost on restart; waits longer than this belong in the durable alarm.
+pub const MAX_TIMER_DELAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Longest a guest `sleep` host call blocks. The actor's message is held for the whole sleep, so
+/// an unbounded value (`u64::MAX`) would wedge the actor; the host clamps instead of failing
+/// because `sleep` has no error channel.
+pub const MAX_GUEST_SLEEP_MS: u64 = 60 * 1000;
+
+/// A guest `send_after` request the host refuses.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TimerError {
+    /// The actor already has [`MAX_PENDING_TIMERS_PER_ACTOR`] timers pending.
+    #[error("too many pending timers: at most {limit} per actor")]
+    TooManyPending {
+        /// The per-actor limit that was reached.
+        limit: usize,
+    },
+    /// The requested delay exceeds [`MAX_TIMER_DELAY_MS`].
+    #[error("timer delay {requested_ms} ms exceeds the maximum of {max_ms} ms")]
+    DelayTooLong {
+        /// The delay the guest asked for.
+        requested_ms: u64,
+        /// The longest delay the host accepts.
+        max_ms: u64,
+    },
+}
+
+/// A guest `http-fetch` request the host refuses before any network call.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HttpFetchError {
+    /// The application did not declare the link in `required_service_links`.
+    #[error("service link '{0}' is not declared by this application")]
+    LinkNotDeclared(String),
+    /// The link's `allowed_tenants` does not include this application's tenant.
+    #[error("service link '{0}' is not available to this tenant")]
+    TenantNotAllowed(String),
+    /// The node has no outbound HTTP client.
+    #[error("outbound HTTP client not configured")]
+    ClientNotConfigured,
+    /// The outbound client failed or refused the request.
+    #[error("{0}")]
+    Request(String),
+}
+
+/// Clamps a guest-supplied sleep to [`MAX_GUEST_SLEEP_MS`].
+pub fn clamp_guest_sleep_ms(requested_ms: u64) -> u64 {
+    requested_ms.min(MAX_GUEST_SLEEP_MS)
+}
+
+/// Per-actor `send_after` bookkeeping, shared by every re-instantiation of the actor.
+struct TimerState {
+    /// One permit per pending timer; a timer holds its permit until it fires or is aborted.
+    slots: Arc<tokio::sync::Semaphore>,
+    /// Source of unique numeric timer ids (the native world's ids are `u64`).
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl Default for TimerState {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_TIMERS_PER_ACTOR)),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+}
+
 /// Host functions for WASM actors
 pub struct HostFunctions {
     /// Tenant ID injected from ApplicationSpec at deploy time.
     /// Set from JWT (gRPC/REST deploy) or TOML `tenant_id` field (embedded/file deploy).
     /// Never trust tenant_id from WASM guest requests — always use this field.
     pub tenant_id: String,
-    /// Default namespace from ApplicationSpec. WASM guests may request a different namespace,
-    /// but tenant_id is always injected from this field.
+    /// Namespace from ApplicationSpec. Host calls run in it and in `tenant_id`; a tenant or
+    /// namespace named by the guest is ignored.
     pub default_namespace: String,
-    /// Node's own gRPC address, filled from NodeConfig at instantiation time.
-    /// Auto-injected into object registry registrations when the WASM guest omits grpc_address.
+    /// Id of the node running the instance (from NodeConfig); empty outside a node.
+    pub node_id: String,
+    /// Address the node advertises (from NodeConfig); empty outside a node. With `node_id` it
+    /// is what an application registration of the guest is pinned to.
     pub node_grpc_address: String,
     /// Message sender for routing messages (optional)
     message_sender: Option<Arc<dyn MessageSender>>,
@@ -332,6 +414,9 @@ pub struct HostFunctions {
     object_registry: Option<Arc<dyn ObjectRegistry>>,
     /// Journal storage for durability (optional)
     journal_storage: Option<Arc<dyn JournalStorage>>,
+    /// Wakes the node's reminder service so a newly stored alarm is seen without waiting for
+    /// its next poll tick. Alarms are delivered only by that service.
+    reminder_wake: Option<Arc<tokio::sync::Notify>>,
     /// Blob service for object storage (optional)
     blob_service: Option<Arc<BlobService>>,
     /// Elastic pool service for checkout/checkin (optional)
@@ -339,20 +424,40 @@ pub struct HostFunctions {
     /// Resilient outbound HTTP client for named service links (optional).
     /// Populated from RuntimeConfig.service_links via ServiceLocator.
     outbound_http_client: Option<Arc<dyn plexspaces_actor::OutboundHttpClient>>,
+    /// Service links the application declared in `required_service_links`; `http_fetch`
+    /// rejects every other link, so the empty set allows none.
+    allowed_service_links: std::collections::HashSet<String>,
+    /// Pending-timer limit and timer id source of this actor.
+    timers: TimerState,
     /// Shared send_after timer handles for this actor across all re-instantiations.
     /// Aborted en-masse on application undeploy so stale timers don't fire after cleanup.
     pub timer_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// When true, side-effecting host calls (send_after, send_message) are suppressed.
     /// Set during journal replay to prevent re-scheduling timers that would cause reentrance traps.
     pub is_replaying: Arc<std::sync::atomic::AtomicBool>,
+    /// Node-wide registry of per-(tenant, namespace) outbox state, injected by the runtime.
+    outbox_scopes: Option<Arc<crate::outbox_scopes::OutboxScopes>>,
+    /// Request context and metric handles of this actor's channel calls, built on first use
+    /// for the injected tenant and namespace (see [`HostFunctions::request_context`]).
+    channel_state: ChannelHostState,
+}
+
+/// Per-actor state that channel host calls would otherwise rebuild on every call.
+#[derive(Default)]
+struct ChannelHostState {
+    context: std::sync::OnceLock<RequestContext>,
+    #[cfg(feature = "component-model")]
+    metrics: crate::channel_metrics::ChannelMetricHandles,
 }
 
 impl HostFunctions {
-    /// Create new host functions context (no tenant isolation — for tests only)
+    /// Create new host functions context with no tenant. Channel calls are rejected until
+    /// [`HostFunctions::with_tenant`] injects one.
     pub fn new() -> Self {
         Self {
             tenant_id: String::new(),
             default_namespace: String::new(),
+            node_id: String::new(),
             node_grpc_address: String::new(),
             message_sender: None,
             channel_service: None,
@@ -361,25 +466,91 @@ impl HostFunctions {
             lock_manager: None,
             object_registry: None,
             journal_storage: None,
+            reminder_wake: None,
             blob_service: None,
             elastic_pool_service: None,
             outbound_http_client: None,
+            allowed_service_links: Default::default(),
+            timers: TimerState::default(),
             timer_handles: Arc::new(Mutex::new(Vec::new())),
             is_replaying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            outbox_scopes: None,
+            channel_state: ChannelHostState::default(),
         }
     }
 
     /// Set the tenant_id injected from ApplicationSpec (call after construction).
+    ///
+    /// Channel calls made through hosts without a tenant are rejected by the channel service.
+    /// The cached channel context and metric handles are tied to the tenant, so they are reset
+    /// here.
     pub fn with_tenant(mut self, tenant_id: String, default_namespace: String) -> Self {
         self.tenant_id = tenant_id;
         self.default_namespace = default_namespace;
+        self.channel_state = ChannelHostState::default();
         self
     }
 
-    /// Set the node's own gRPC address (from NodeConfig). Auto-injected into object registry
-    /// registrations when the WASM guest omits grpc_address.
+    /// Set the service links `http_fetch` may reach: the ones the application declared in
+    /// `required_service_links`. Without this call no link is allowed.
+    pub fn with_allowed_service_links(
+        mut self,
+        links: std::collections::HashSet<String>,
+    ) -> Self {
+        self.allowed_service_links = links;
+        self
+    }
+
+    /// Reserves one of this actor's pending-timer slots for a `send_after` of `delay_ms`.
+    /// The slot is released when the returned permit is dropped, so the timer task must own it
+    /// until it fires; an aborted task drops it too.
+    ///
+    /// # Errors
+    /// [`TimerError::DelayTooLong`] above [`MAX_TIMER_DELAY_MS`], and
+    /// [`TimerError::TooManyPending`] when all [`MAX_PENDING_TIMERS_PER_ACTOR`] slots are taken.
+    pub fn reserve_timer(
+        &self,
+        delay_ms: u64,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, TimerError> {
+        if delay_ms > MAX_TIMER_DELAY_MS {
+            return Err(TimerError::DelayTooLong {
+                requested_ms: delay_ms,
+                max_ms: MAX_TIMER_DELAY_MS,
+            });
+        }
+        self.timers
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| TimerError::TooManyPending {
+                limit: MAX_PENDING_TIMERS_PER_ACTOR,
+            })
+    }
+
+    /// Next unique timer id of this actor (unique across its re-instantiations).
+    pub fn next_timer_id(&self) -> u64 {
+        self.timers
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Inject the wake handle of the node's reminder service (`alarm_set` raises it).
+    pub fn with_reminder_wake(mut self, wake: Option<Arc<tokio::sync::Notify>>) -> Self {
+        self.reminder_wake = wake;
+        self
+    }
+
+    /// Set the node's own gRPC address (from NodeConfig); application registrations of the
+    /// guest are pinned to it.
     pub fn with_node_grpc_address(mut self, addr: String) -> Self {
         self.node_grpc_address = addr;
+        self
+    }
+
+    /// Set the id of the node running the instance (from NodeConfig); application
+    /// registrations of the guest are pinned to it.
+    pub fn with_node_id(mut self, node_id: String) -> Self {
+        self.node_id = node_id;
         self
     }
 
@@ -397,41 +568,15 @@ impl HostFunctions {
     pub fn with_message_sender(sender: Arc<dyn MessageSender>) -> Self {
         Self {
             message_sender: Some(sender),
-            channel_service: None,
-            keyvalue_store: None,
-            process_group_registry: None,
-            lock_manager: None,
-            object_registry: None,
-            journal_storage: None,
-            blob_service: None,
-            elastic_pool_service: None,
-            outbound_http_client: None,
-            timer_handles: Arc::new(Mutex::new(Vec::new())),
-            is_replaying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            tenant_id: String::new(),
-            default_namespace: String::new(),
-            node_grpc_address: String::new(),
+            ..Self::new()
         }
     }
 
     /// Create with channel service for queue/topic patterns
     pub fn with_channel_service(channel_service: Arc<dyn ChannelService>) -> Self {
         Self {
-            message_sender: None,
             channel_service: Some(channel_service),
-            keyvalue_store: None,
-            process_group_registry: None,
-            lock_manager: None,
-            object_registry: None,
-            journal_storage: None,
-            blob_service: None,
-            elastic_pool_service: None,
-            outbound_http_client: None,
-            timer_handles: Arc::new(Mutex::new(Vec::new())),
-            is_replaying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            tenant_id: String::new(),
-            default_namespace: String::new(),
-            node_grpc_address: String::new(),
+            ..Self::new()
         }
     }
 
@@ -443,19 +588,7 @@ impl HostFunctions {
         Self {
             message_sender: sender,
             channel_service,
-            keyvalue_store: None,
-            process_group_registry: None,
-            lock_manager: None,
-            object_registry: None,
-            journal_storage: None,
-            blob_service: None,
-            elastic_pool_service: None,
-            outbound_http_client: None,
-            timer_handles: Arc::new(Mutex::new(Vec::new())),
-            is_replaying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            tenant_id: String::new(),
-            default_namespace: String::new(),
-            node_grpc_address: String::new(),
+            ..Self::new()
         }
     }
 
@@ -478,6 +611,7 @@ impl HostFunctions {
         Self {
             tenant_id: String::new(),
             default_namespace: String::new(),
+            node_id: String::new(),
             node_grpc_address: String::new(),
             message_sender: sender,
             channel_service,
@@ -486,11 +620,16 @@ impl HostFunctions {
             lock_manager,
             object_registry,
             journal_storage,
+            reminder_wake: None,
             blob_service,
             elastic_pool_service,
             outbound_http_client,
+            allowed_service_links: Default::default(),
+            timers: TimerState::default(),
             timer_handles,
             is_replaying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            outbox_scopes: None,
+            channel_state: ChannelHostState::default(),
         }
     }
 
@@ -545,18 +684,31 @@ impl HostFunctions {
     }
 
     /// Execute an outbound HTTP request via a named service link and return the core response.
+    ///
+    /// # Errors
+    /// [`HttpFetchError::LinkNotDeclared`] when the application did not declare `link_name`:
+    /// links are node-wide and carry credentials, so a guest may only use its own application's.
+    /// [`HttpFetchError::TenantNotAllowed`] when the link restricts `allowed_tenants` and the
+    /// host's tenant (never one named by the guest) is not among them; this is re-checked on
+    /// every call, so it holds even for an application deployed before the restriction.
     pub async fn http_fetch(
         &self,
         link_name: &str,
         method: &str,
         path_and_query: &str,
         request: HttpFetchRequest,
-    ) -> Result<plexspaces_actor::OutboundHttpResponse, String> {
+    ) -> Result<plexspaces_actor::OutboundHttpResponse, HttpFetchError> {
         use plexspaces_actor::OutboundHttpRequest;
-        let client = match &self.outbound_http_client {
-            Some(client) => client,
-            None => return Err("outbound HTTP client not configured".to_string()),
-        };
+        if !self.allowed_service_links.contains(link_name) {
+            return Err(HttpFetchError::LinkNotDeclared(link_name.to_string()));
+        }
+        let client = self
+            .outbound_http_client
+            .as_ref()
+            .ok_or(HttpFetchError::ClientNotConfigured)?;
+        if !client.link_allows_tenant(link_name, &self.tenant_id) {
+            return Err(HttpFetchError::TenantNotAllowed(link_name.to_string()));
+        }
 
         use plexspaces_actor::HttpHeader;
         let outbound_request = OutboundHttpRequest {
@@ -574,7 +726,7 @@ impl HostFunctions {
         client
             .execute(link_name, outbound_request)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| HttpFetchError::Request(err.to_string()))
     }
 
     /// Send message via message sender if available
@@ -791,61 +943,81 @@ impl HostFunctions {
     }
 
     /// Set a durable alarm for this actor at an absolute timestamp.
-    /// Uses the journal storage reminder system. The alarm fires `__alarm__` at the actor.
+    ///
+    /// The alarm is stored as a reminder and delivered as an `__alarm__` message only by the
+    /// node's reminder service, which this wakes so the alarm is not left waiting for its next
+    /// poll tick.
+    ///
+    /// # Errors
+    /// A guest-facing message when no journal storage is configured, the time is before the
+    /// epoch or beyond year 9999 (or overflows), or storing the reminder fails.
     pub async fn alarm_set(&self, actor_id: &str, timestamp_ms: u64) -> Result<(), String> {
         use plexspaces_proto::prost_types::Timestamp;
         let storage = match &self.journal_storage {
             Some(s) => s,
             None => return Err("Journal storage not configured for alarm".to_string()),
         };
-        let secs = (timestamp_ms / 1000) as i64;
-        let nanos = ((timestamp_ms % 1000) * 1_000_000) as i32;
+        let seconds = i64::try_from(timestamp_ms / 1000)
+            .map_err(|_| format!("alarm_set rejected: time {timestamp_ms}ms overflows"))?;
         let ts = Timestamp {
-            seconds: secs,
-            nanos,
+            seconds,
+            nanos: ((timestamp_ms % 1000) * 1_000_000) as i32,
         };
+        plexspaces_journaling::validate_fire_time(&ts)
+            .map_err(|e| format!("alarm_set rejected: {e}"))?;
         let registration = plexspaces_proto::timer::v1::ReminderRegistration {
             actor_id: actor_id.to_string(),
-            reminder_name: "__alarm__".to_string(),
+            reminder_name: ALARM.to_string(),
             interval: None,
             first_fire_time: Some(ts),
             callback_data: Vec::new(),
-            persist_across_activations: true,
             max_occurrences: 1,
+            tenant_id: self.tenant_id.clone(),
+            namespace: self.default_namespace.clone(),
         };
         let state = plexspaces_proto::timer::v1::ReminderState {
             registration: Some(registration),
             last_fired: None,
             next_fire_time: Some(ts),
             fire_count: 0,
+            delivery_attempts: 0,
             is_active: true,
         };
         storage
-            .register_reminder(&state)
+            .register_reminder(self.request_context(), &state)
             .await
-            .map_err(|e| format!("alarm_set failed: {}", e))
+            .map_err(|e| format!("alarm_set failed: {}", e))?;
+        if let Some(wake) = &self.reminder_wake {
+            wake.notify_one();
+        }
+        Ok(())
     }
 
-    /// Get the scheduled alarm timestamp in milliseconds (0 if none)
+    /// Get the scheduled alarm timestamp in milliseconds (0 if none).
+    ///
+    /// While the reminder service is delivering the alarm it leases it by moving the stored
+    /// fire time forward, so a read during that window reports the lease expiry, not the
+    /// alarm time; the store keeps no separate field to tell them apart.
     pub async fn alarm_get(&self, actor_id: &str) -> Result<u64, String> {
         let storage = match &self.journal_storage {
             Some(s) => s,
             None => return Ok(0),
         };
         let reminders = storage
-            .load_reminders(actor_id)
+            .load_reminders(self.request_context(), actor_id)
             .await
             .map_err(|e| format!("alarm_get failed: {}", e))?;
         let alarm = reminders.iter().find(|r| {
             r.registration
                 .as_ref()
-                .map(|reg| reg.reminder_name == "__alarm__")
+                .map(|reg| reg.reminder_name == ALARM)
                 .unwrap_or(false)
         });
-        Ok(alarm
-            .and_then(|r| r.next_fire_time.as_ref())
-            .map(|ts| (ts.seconds as u64) * 1000 + (ts.nanos as u64) / 1_000_000)
-            .unwrap_or(0))
+        match alarm.and_then(|r| r.next_fire_time.as_ref()) {
+            Some(ts) => plexspaces_journaling::validate_fire_time(ts)
+                .map_err(|e| format!("alarm_get failed: {e}")),
+            None => Ok(0),
+        }
     }
 
     /// Delete the durable alarm for this actor
@@ -855,26 +1027,9 @@ impl HostFunctions {
             None => return Ok(()),
         };
         storage
-            .unregister_reminder(actor_id, "__alarm__")
+            .unregister_reminder(self.request_context(), actor_id, ALARM)
             .await
             .map_err(|e| format!("alarm_delete failed: {}", e))
-    }
-
-    /// CAS-style alarm delete: removes the alarm only if its timestamp matches expected_ms.
-    /// Returns Ok(true) if deleted, Ok(false) if not found or timestamp mismatch.
-    pub async fn alarm_delete_if_matches(
-        &self,
-        actor_id: &str,
-        expected_ms: u64,
-    ) -> Result<bool, String> {
-        let storage = match &self.journal_storage {
-            Some(s) => s,
-            None => return Ok(false),
-        };
-        storage
-            .unregister_reminder_if_matches(actor_id, "__alarm__", expected_ms)
-            .await
-            .map_err(|e| format!("alarm_delete_if_matches failed: {}", e))
     }
 
     /// Send message and wait for reply via message sender if available
@@ -1143,6 +1298,51 @@ impl HostFunctions {
         }
     }
 
+    /// Request context of the actor these host functions serve.
+    ///
+    /// Carries the tenant and default namespace injected at deploy time (never values supplied
+    /// by the guest), so every channel operation is isolated to the actor's own scope.
+    ///
+    /// Built once per actor: the tenant and namespace are fixed at deploy time, so the context
+    /// need not be rebuilt (two string clones) on every channel call.
+    pub fn request_context(&self) -> &RequestContext {
+        self.channel_state.context.get_or_init(|| {
+            // tenant-source: the deploy-time tenant and default namespace, never guest values
+            // (see the function doc).
+            RequestContext::new_without_auth(self.tenant_id.clone(), self.default_namespace.clone())
+        })
+    }
+
+    /// Cached counter handles of this actor's channel series.
+    #[cfg(feature = "component-model")]
+    pub(crate) fn channel_metric_handles(&self) -> &crate::channel_metrics::ChannelMetricHandles {
+        &self.channel_state.metrics
+    }
+
+    /// Injects the runtime's outbox registry, which shares outbox state between all actors of a
+    /// (tenant, namespace) scope.
+    pub fn with_outbox_scopes(mut self, scopes: Arc<crate::outbox_scopes::OutboxScopes>) -> Self {
+        self.outbox_scopes = Some(scopes);
+        self
+    }
+
+    /// The outbox state (AIMD limiter, stats, metrics) of this actor's
+    /// `(tenant_id, default_namespace)` scope, shared with every other actor of the scope and
+    /// kept across re-instantiations, so one tenant's rejections never throttle another tenant.
+    ///
+    /// # Errors
+    /// A message for the guest when no tenant has been injected, no registry is available, or
+    /// the registry is full of scopes in use.
+    pub fn outbox_scope(&self) -> Result<Arc<crate::outbox_scopes::ScopeOutbox>, String> {
+        let scopes = self
+            .outbox_scopes
+            .as_ref()
+            .ok_or_else(|| "outbox unavailable: runtime provides no outbox registry".to_string())?;
+        scopes
+            .outbox_for(self.request_context())
+            .map_err(|e| format!("outbox unavailable: {e}"))
+    }
+
     /// Send message to queue via channel service if available
     pub async fn send_to_queue(
         &self,
@@ -1158,7 +1358,7 @@ impl HostFunctions {
                 ..Default::default()
             };
             channel_service
-                .send_to_queue(queue_name, message)
+                .send_to_queue(self.request_context(), queue_name, message)
                 .await
                 .map_err(|e| e.to_string())
         } else {
@@ -1181,7 +1381,7 @@ impl HostFunctions {
                 ..Default::default()
             };
             channel_service
-                .publish_to_topic(topic_name, message)
+                .publish_to_topic(self.request_context(), topic_name, message)
                 .await
                 .map_err(|e| e.to_string())
         } else {
@@ -1189,20 +1389,19 @@ impl HostFunctions {
         }
     }
 
-    /// Receive message from queue via channel service if available
+    /// Receive message from queue via channel service if available.
+    ///
+    /// `timeout_ms = 0` is a non-blocking poll (`Ok(None)` when the queue is empty), as the WIT
+    /// `channel-receive` documents; any other value waits at most that long.
     pub async fn receive_from_queue(
         &self,
         queue_name: &str,
         timeout_ms: u64,
     ) -> Result<Option<(String, Vec<u8>)>, String> {
         if let Some(channel_service) = &self.channel_service {
-            let timeout = if timeout_ms > 0 {
-                Some(std::time::Duration::from_millis(timeout_ms))
-            } else {
-                None
-            };
+            let timeout = std::time::Duration::from_millis(timeout_ms);
             match channel_service
-                .receive_from_queue(queue_name, timeout)
+                .receive_from_queue(self.request_context(), queue_name, Some(timeout))
                 .await
             {
                 Ok(Some(message)) => {
@@ -1216,6 +1415,21 @@ impl HostFunctions {
             Err("Channel service not configured".to_string())
         }
     }
+
+    /// Subscribe to a topic via channel service if available
+    pub async fn subscribe_to_topic(
+        &self,
+        topic_name: &str,
+    ) -> Result<plexspaces_actor::actor_context::MessageStream, String> {
+        let channel_service = self
+            .channel_service
+            .as_ref()
+            .ok_or_else(|| "Channel service not configured".to_string())?;
+        channel_service
+            .subscribe_to_topic(self.request_context(), topic_name)
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
 impl Default for HostFunctions {
@@ -1228,89 +1442,21 @@ impl Default for HostFunctions {
 mod tests {
     use super::*;
     use futures::StreamExt;
-    use plexspaces_actor::ChannelService;
-    use plexspaces_proto::common::v1::Message;
-    use std::collections::HashMap;
+    use plexspaces_channel::ChannelServiceImpl;
     use std::sync::Arc;
-    use tokio::sync::RwLock;
+    use std::time::Duration;
 
-    /// Mock ChannelService for testing
-    struct MockChannelService {
-        queues: Arc<RwLock<HashMap<String, Vec<Message>>>>,
-        topics: Arc<RwLock<HashMap<String, Vec<Message>>>>,
+    const TENANT: &str = "tenant-a";
+    const NAMESPACE: &str = "ns-1";
+
+    /// Host functions of an actor deployed for `tenant`/`NAMESPACE`, on a real channel service.
+    fn host_on(service: &Arc<ChannelServiceImpl>, tenant: &str) -> HostFunctions {
+        HostFunctions::with_channel_service(service.clone())
+            .with_tenant(tenant.to_string(), NAMESPACE.to_string())
     }
 
-    impl MockChannelService {
-        fn new() -> Self {
-            Self {
-                queues: Arc::new(RwLock::new(HashMap::new())),
-                topics: Arc::new(RwLock::new(HashMap::new())),
-            }
-        }
-
-        async fn get_queue_message(&self, queue_name: &str) -> Option<Message> {
-            let mut queues = self.queues.write().await;
-            queues.get_mut(queue_name)?.pop()
-        }
-
-        async fn get_topic_message(&self, topic_name: &str) -> Option<Message> {
-            let mut topics = self.topics.write().await;
-            topics.get_mut(topic_name)?.pop()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ChannelService for MockChannelService {
-        async fn send_to_queue(
-            &self,
-            queue_name: &str,
-            message: Message,
-        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-            let mut queues = self.queues.write().await;
-            queues
-                .entry(queue_name.to_string())
-                .or_insert_with(Vec::new)
-                .push(message);
-            Ok("msg-001".to_string())
-        }
-
-        async fn publish_to_topic(
-            &self,
-            topic_name: &str,
-            message: Message,
-        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-            let mut topics = self.topics.write().await;
-            topics
-                .entry(topic_name.to_string())
-                .or_insert_with(Vec::new)
-                .push(message);
-            Ok("msg-001".to_string())
-        }
-
-        async fn subscribe_to_topic(
-            &self,
-            _topic_name: &str,
-        ) -> Result<
-            futures::stream::BoxStream<'static, Message>,
-            Box<dyn std::error::Error + Send + Sync>,
-        > {
-            use futures::stream;
-            Ok(Box::pin(stream::empty()))
-        }
-
-        async fn receive_from_queue(
-            &self,
-            queue_name: &str,
-            _timeout: Option<std::time::Duration>,
-        ) -> Result<Option<Message>, Box<dyn std::error::Error + Send + Sync>> {
-            let mut queues = self.queues.write().await;
-            if let Some(queue) = queues.get_mut(queue_name) {
-                if !queue.is_empty() {
-                    return Ok(Some(queue.remove(0)));
-                }
-            }
-            Ok(None)
-        }
+    fn scope_ctx(tenant: &str) -> RequestContext {
+        RequestContext::new_without_auth(tenant.to_string(), NAMESPACE.to_string())
     }
 
     #[test]
@@ -1335,22 +1481,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_to_queue_with_channel_service() {
-        let channel_service = Arc::new(MockChannelService::new());
-        let host_functions = HostFunctions::with_channel_service(channel_service.clone());
+        let service = Arc::new(ChannelServiceImpl::new());
+        let host_functions = host_on(&service, TENANT);
 
-        let result = host_functions
+        let id = host_functions
             .send_to_queue("test-queue", "test-type", b"test payload".to_vec())
-            .await;
+            .await
+            .unwrap();
+        assert!(!id.is_empty());
 
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), "msg-001");
-
-        // Verify message was added to queue
-        let message = channel_service.get_queue_message("test-queue").await;
-        assert!(message.is_some());
-        let msg = message.unwrap();
-        assert_eq!(msg.message_type.as_str(), "test-type");
-        assert_eq!(msg.payload.as_slice(), b"test payload");
+        let message = service
+            .receive_from_queue(&scope_ctx(TENANT), "test-queue", Some(Duration::ZERO))
+            .await
+            .unwrap()
+            .expect("message in the actor's scope");
+        assert_eq!(message.message_type.as_str(), "test-type");
+        assert_eq!(message.payload.as_slice(), b"test payload");
     }
 
     #[tokio::test]
@@ -1361,28 +1507,27 @@ mod tests {
             .send_to_queue("test-queue", "test-type", b"test payload".to_vec())
             .await;
 
-        assert!(result.is_err());
         assert_eq!(result.unwrap_err(), "Channel service not configured");
     }
 
     #[tokio::test]
     async fn test_publish_to_topic_with_channel_service() {
-        let channel_service = Arc::new(MockChannelService::new());
-        let host_functions = HostFunctions::with_channel_service(channel_service.clone());
+        let service = Arc::new(ChannelServiceImpl::new());
+        let host_functions = host_on(&service, TENANT);
+        let mut events = service
+            .subscribe_to_topic(&scope_ctx(TENANT), "test-topic")
+            .await
+            .unwrap();
 
-        let result = host_functions
+        let subscribers = host_functions
             .publish_to_topic("test-topic", "event-type", b"event data".to_vec())
-            .await;
+            .await
+            .unwrap();
+        assert_eq!(subscribers, "1");
 
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), "msg-001");
-
-        // Verify message was published to topic
-        let message = channel_service.get_topic_message("test-topic").await;
-        assert!(message.is_some());
-        let msg = message.unwrap();
-        assert_eq!(msg.message_type.as_str(), "event-type");
-        assert_eq!(msg.payload.as_slice(), b"event data");
+        let message = events.next().await.expect("event");
+        assert_eq!(message.message_type.as_str(), "event-type");
+        assert_eq!(message.payload.as_slice(), b"event data");
     }
 
     #[tokio::test]
@@ -1393,41 +1538,51 @@ mod tests {
             .publish_to_topic("test-topic", "event-type", b"event data".to_vec())
             .await;
 
-        assert!(result.is_err());
         assert_eq!(result.unwrap_err(), "Channel service not configured");
     }
 
     #[tokio::test]
     async fn test_receive_from_queue_with_message() {
-        let channel_service = Arc::new(MockChannelService::new());
-        let host_functions = HostFunctions::with_channel_service(channel_service.clone());
+        let service = Arc::new(ChannelServiceImpl::new());
+        let host_functions = host_on(&service, TENANT);
 
-        // First, send a message to the queue
-        let _ = host_functions
+        host_functions
             .send_to_queue("test-queue", "test-type", b"test payload".to_vec())
-            .await;
+            .await
+            .unwrap();
 
-        // Then receive it
-        let result = host_functions.receive_from_queue("test-queue", 1000).await;
-
-        assert!(result.is_ok());
-        let received = result.unwrap();
-        assert!(received.is_some());
-        let (msg_type, payload) = received.unwrap();
+        let (msg_type, payload) = host_functions
+            .receive_from_queue("test-queue", 1000)
+            .await
+            .unwrap()
+            .expect("message");
         assert_eq!(msg_type, "test-type");
         assert_eq!(payload, b"test payload");
     }
 
-    #[tokio::test]
-    async fn test_receive_from_queue_empty() {
-        let channel_service = Arc::new(MockChannelService::new());
-        let host_functions = HostFunctions::with_channel_service(channel_service);
+    #[tokio::test(start_paused = true)]
+    async fn test_receive_from_queue_times_out_when_empty() {
+        let service = Arc::new(ChannelServiceImpl::new());
+        let host_functions = host_on(&service, TENANT);
+        // Paused time auto-advances to the 100 ms deadline instead of really waiting.
+        assert!(host_functions.receive_from_queue("empty-queue", 100).await.unwrap().is_none());
+    }
 
-        // Try to receive from empty queue
-        let result = host_functions.receive_from_queue("empty-queue", 100).await;
+    #[tokio::test(start_paused = true)]
+    async fn test_receive_with_zero_timeout_polls_without_blocking() {
+        let service = Arc::new(ChannelServiceImpl::new());
+        let host_functions = host_on(&service, TENANT);
+        // A blocking receive would let the outer timeout elapse first (time is paused).
+        let polled = tokio::time::timeout(
+            Duration::from_secs(3600),
+            host_functions.receive_from_queue("empty-queue", 0),
+        )
+        .await
+        .expect("timeout-ms = 0 must not block");
+        assert!(polled.unwrap().is_none());
 
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
+        host_functions.send_to_queue("empty-queue", "t", b"p".to_vec()).await.unwrap();
+        assert!(host_functions.receive_from_queue("empty-queue", 0).await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -1436,20 +1591,278 @@ mod tests {
 
         let result = host_functions.receive_from_queue("test-queue", 1000).await;
 
-        assert!(result.is_err());
         assert_eq!(result.unwrap_err(), "Channel service not configured");
     }
 
     #[tokio::test]
     async fn test_with_services() {
-        let channel_service = Arc::new(MockChannelService::new());
-        let host_functions = HostFunctions::with_services(None, Some(channel_service.clone()));
+        let service = Arc::new(ChannelServiceImpl::new());
+        let host_functions = HostFunctions::with_services(None, Some(service.clone()))
+            .with_tenant(TENANT.to_string(), NAMESPACE.to_string());
 
-        // Should work with channel service
-        let result = host_functions
+        host_functions
             .send_to_queue("test-queue", "test-type", b"test".to_vec())
-            .await;
+            .await
+            .unwrap();
+    }
 
-        assert!(result.is_ok());
+    #[tokio::test]
+    async fn test_channel_calls_use_the_actors_tenant_and_namespace() {
+        let service = Arc::new(ChannelServiceImpl::new());
+        let actor_a = host_on(&service, "tenant-a");
+        let actor_b = host_on(&service, "tenant-b");
+        let mut events_b = service
+            .subscribe_to_topic(&scope_ctx("tenant-b"), "events")
+            .await
+            .unwrap();
+
+        actor_a.send_to_queue("jobs", "job", b"for-a".to_vec()).await.unwrap();
+        actor_a.publish_to_topic("events", "event", b"for-a".to_vec()).await.unwrap();
+
+        // Tenant B addresses the same names but a different scope: nothing is visible to it.
+        assert!(actor_b.receive_from_queue("jobs", 0).await.unwrap().is_none());
+        assert!(futures::poll!(events_b.next()).is_pending());
+        // Tenant A's message sits under tenant A's scope only.
+        let (message_type, payload) = actor_a.receive_from_queue("jobs", 0).await.unwrap().unwrap();
+        assert_eq!((message_type.as_str(), payload.as_slice()), ("job", &b"for-a"[..]));
+    }
+
+    #[tokio::test]
+    async fn test_channel_calls_without_a_tenant_are_rejected() {
+        let service = Arc::new(ChannelServiceImpl::new());
+        let tenantless = HostFunctions::with_channel_service(service.clone());
+
+        let errors = [
+            error_of(tenantless.send_to_queue("jobs", "job", b"x".to_vec()).await),
+            error_of(tenantless.publish_to_topic("events", "event", b"x".to_vec()).await),
+            error_of(tenantless.receive_from_queue("jobs", 0).await),
+            error_of(tenantless.subscribe_to_topic("events").await),
+        ];
+        for error in &errors {
+            // `ChannelError::InvalidConfiguration` naming the missing tenant.
+            assert!(
+                error.starts_with("Invalid configuration:") && error.contains("tenant"),
+                "{error}"
+            );
+        }
+        // Nothing was opened under the empty tenant.
+        assert_eq!(service.channel_count(), 0);
+    }
+
+    /// The error text of a failed host call; panics when the call succeeded.
+    fn error_of<T>(result: Result<T, String>) -> String {
+        match result {
+            Ok(_) => panic!("expected the host call to fail"),
+            Err(error) => error,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_calls_after_service_shutdown_fail() {
+        let service = Arc::new(ChannelServiceImpl::new());
+        let host_functions = host_on(&service, TENANT);
+        service.shutdown().await;
+        // `ChannelError::ChannelClosed`: shutdown does not silently reopen channels.
+        let error = error_of(host_functions.send_to_queue("jobs", "job", b"x".to_vec()).await);
+        assert_eq!(error, "Channel closed: channel service is shut down");
+        assert_eq!(service.channel_count(), 0);
+    }
+
+    #[test]
+    fn test_request_context_is_the_injected_scope_not_a_guest_value() {
+        let host_functions =
+            HostFunctions::new().with_tenant(TENANT.to_string(), NAMESPACE.to_string());
+        let ctx = host_functions.request_context();
+        assert_eq!((ctx.tenant_id(), ctx.namespace()), (TENANT, NAMESPACE));
+        // Built once and reused by every channel call.
+        assert!(std::ptr::eq(ctx, host_functions.request_context()));
+    }
+
+    async fn alarm_host(wake: Option<Arc<tokio::sync::Notify>>) -> HostFunctions {
+        let storage: Arc<dyn JournalStorage> = Arc::new(
+            plexspaces_journaling::SqliteJournalStorage::new(":memory:")
+                .await
+                .unwrap(),
+        );
+        HostFunctions::with_all_services(
+            None, None, None, None, None, None, Some(storage), None, None, None, None,
+        )
+        .with_tenant(TENANT.to_string(), NAMESPACE.to_string())
+        .with_reminder_wake(wake)
+    }
+
+    #[tokio::test]
+    async fn alarm_set_stores_the_alarm_and_wakes_the_reminder_service() {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let host_functions = alarm_host(Some(wake.clone())).await;
+
+        host_functions.alarm_set("actor-1", 4_102_444_800_123).await.unwrap();
+
+        // A wake raised before anyone waits is kept as a permit, so one poll sees it.
+        assert!(
+            futures::FutureExt::now_or_never(wake.notified()).is_some(),
+            "alarm_set must wake the reminder service"
+        );
+        assert_eq!(host_functions.alarm_get("actor-1").await.unwrap(), 4_102_444_800_123);
+        host_functions.alarm_delete("actor-1").await.unwrap();
+        assert_eq!(host_functions.alarm_get("actor-1").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn alarm_set_rejects_times_the_reminder_store_cannot_hold() {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let host_functions = alarm_host(Some(wake.clone())).await;
+        let year_10000_ms = (plexspaces_journaling::MAX_FIRE_TIME_SECONDS as u64 + 1) * 1000;
+
+        for timestamp_ms in [year_10000_ms, u64::MAX] {
+            let error = host_functions.alarm_set("actor-1", timestamp_ms).await.unwrap_err();
+            assert!(error.contains("alarm_set rejected"), "{error}");
+        }
+        assert_eq!(host_functions.alarm_get("actor-1").await.unwrap(), 0);
+        // Nothing was stored, so nothing woke the service. A wake raised earlier would be kept
+        // as a permit, so one poll of `notified()` is a deterministic check (no timeout):
+        // `Ready` means a wake was stored, `Pending` means none was.
+        assert!(
+            futures::FutureExt::now_or_never(wake.notified()).is_none(),
+            "a rejected alarm must not wake the reminder service"
+        );
+    }
+
+    #[test]
+    fn reserve_timer_enforces_the_delay_and_the_pending_limit() {
+        let host_functions = HostFunctions::new();
+
+        assert_eq!(
+            host_functions.reserve_timer(MAX_TIMER_DELAY_MS + 1).unwrap_err(),
+            TimerError::DelayTooLong {
+                requested_ms: MAX_TIMER_DELAY_MS + 1,
+                max_ms: MAX_TIMER_DELAY_MS
+            }
+        );
+
+        let held: Vec<_> = (0..MAX_PENDING_TIMERS_PER_ACTOR)
+            .map(|_| host_functions.reserve_timer(MAX_TIMER_DELAY_MS).unwrap())
+            .collect();
+        assert_eq!(
+            host_functions.reserve_timer(0).unwrap_err(),
+            TimerError::TooManyPending {
+                limit: MAX_PENDING_TIMERS_PER_ACTOR
+            }
+        );
+
+        drop(held);
+        assert!(host_functions.reserve_timer(0).is_ok(), "dropping the permits frees the slots");
+    }
+
+    #[test]
+    fn timer_limits_are_per_actor() {
+        let a = HostFunctions::new();
+        let b = HostFunctions::new();
+        let _held: Vec<_> = (0..MAX_PENDING_TIMERS_PER_ACTOR)
+            .map(|_| a.reserve_timer(0).unwrap())
+            .collect();
+
+        assert_eq!(
+            a.reserve_timer(0).unwrap_err(),
+            TimerError::TooManyPending { limit: MAX_PENDING_TIMERS_PER_ACTOR }
+        );
+        assert!(b.reserve_timer(0).is_ok(), "another actor's timers are not affected");
+    }
+
+    #[test]
+    fn timer_ids_are_unique_and_increasing() {
+        let host_functions = HostFunctions::new();
+        let ids: Vec<u64> = (0..100).map(|_| host_functions.next_timer_id()).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn guest_sleep_is_clamped_to_the_maximum() {
+        assert_eq!(clamp_guest_sleep_ms(0), 0);
+        assert_eq!(clamp_guest_sleep_ms(250), 250);
+        assert_eq!(clamp_guest_sleep_ms(MAX_GUEST_SLEEP_MS), MAX_GUEST_SLEEP_MS);
+        assert_eq!(clamp_guest_sleep_ms(u64::MAX), MAX_GUEST_SLEEP_MS);
+    }
+
+    #[tokio::test]
+    async fn http_fetch_checks_the_declared_links_before_anything_else() {
+        let undeclared = HostFunctions::new().with_allowed_service_links(
+            ["declared".to_string()].into_iter().collect(),
+        );
+        // No outbound client is configured, yet the undeclared link is what is reported.
+        let error = undeclared
+            .http_fetch("other", "GET", "/", HttpFetchRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error, HttpFetchError::LinkNotDeclared("other".to_string()));
+
+        let error = undeclared
+            .http_fetch("declared", "GET", "/", HttpFetchRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error, HttpFetchError::ClientNotConfigured);
+
+        let none_declared = HostFunctions::new();
+        let error = none_declared
+            .http_fetch("declared", "GET", "/", HttpFetchRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error, HttpFetchError::LinkNotDeclared("declared".to_string()));
+    }
+
+    /// A client whose link `restricted` is open to tenant `acme` only.
+    struct AclClient;
+
+    #[async_trait::async_trait]
+    impl plexspaces_actor::OutboundHttpClient for AclClient {
+        async fn execute(
+            &self,
+            _link_name: &str,
+            request: plexspaces_actor::OutboundHttpRequest,
+        ) -> Result<
+            plexspaces_actor::OutboundHttpResponse,
+            plexspaces_actor::OutboundHttpClientError,
+        > {
+            Ok(plexspaces_actor::OutboundHttpResponse {
+                request_id: request.request_id,
+                status: 200,
+                headers: vec![],
+                body: vec![],
+            })
+        }
+
+        fn link_allows_tenant(&self, link_name: &str, tenant_id: &str) -> bool {
+            link_name != "restricted" || tenant_id == "acme"
+        }
+    }
+
+    fn host_of(tenant: &str) -> HostFunctions {
+        let mut host = HostFunctions::new()
+            .with_tenant(tenant.to_string(), "ns".to_string())
+            .with_allowed_service_links(
+                ["restricted".to_string(), "open".to_string()].into_iter().collect(),
+            );
+        host.outbound_http_client = Some(Arc::new(AclClient));
+        host
+    }
+
+    #[tokio::test]
+    async fn http_fetch_enforces_the_links_tenant_allow_list_with_the_hosts_own_tenant() {
+        let acme = host_of("acme");
+        assert!(acme
+            .http_fetch("restricted", "GET", "/", HttpFetchRequest::default())
+            .await
+            .is_ok());
+
+        let globex = host_of("globex");
+        let error = globex
+            .http_fetch("restricted", "GET", "/", HttpFetchRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error, HttpFetchError::TenantNotAllowed("restricted".to_string()));
+        assert!(globex
+            .http_fetch("open", "GET", "/", HttpFetchRequest::default())
+            .await
+            .is_ok());
     }
 }

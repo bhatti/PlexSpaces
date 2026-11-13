@@ -20,13 +20,13 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{Pool, Row};
+use sqlx::{Pool, Row, TypeInfo, ValueRef};
 use std::sync::Arc;
 
-use super::{BlobRepository, ListFilters};
+use super::{validate_page, BlobRepository, ListFilters};
 use crate::helpers::{datetime_to_timestamp, timestamp_to_datetime};
 use crate::{BlobError, BlobResult};
-use plexspaces_actor::{RequestContext, RequestContextExt};
+use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::storage::v1::BlobMetadata;
 
 /// SQL-based blob metadata repository
@@ -55,29 +55,72 @@ impl SqlBlobRepository {
     /// Detects database type and uses appropriate migration path
     /// For in-memory SQLite, uses a single connection for all operations to ensure consistency
     async fn migrate(pool: &Pool<sqlx::Any>) -> Result<(), sqlx::Error> {
+        let (is_sqlite, db_version) = Self::detect_database(pool).await;
+        if is_sqlite {
+            return Self::migrate_sqlite(pool, &db_version).await;
+        }
+        // Schema is created by unified db/migrations at init. Assume it exists.
+        tracing::info!(
+            db = %db_version,
+            table = "blob_metadata",
+            "Blob storage (PostgreSQL) initialized"
+        );
+        Ok(())
+    }
+
+    /// Returns `(is_sqlite, display name)`. A failing `sqlite_version()` query means PostgreSQL,
+    /// whatever the error, so detection never fails.
+    async fn detect_database(pool: &Pool<sqlx::Any>) -> (bool, String) {
+        match sqlx::query_scalar::<_, String>("SELECT sqlite_version()")
+            .fetch_optional(pool)
+            .await
+        {
+            Ok(Some(version)) => (true, format!("SQLite {}", version)),
+            Ok(None) => (true, "SQLite".to_string()),
+            Err(_) => (false, "PostgreSQL".to_string()),
+        }
+    }
+
+    /// Creates the table and indexes on SQLite.
+    ///
+    /// One connection serves the whole migration: an in-memory SQLite database exists per
+    /// connection, so a pool-level execute per statement could hit different databases.
+    async fn migrate_sqlite(pool: &Pool<sqlx::Any>, db_version: &str) -> Result<(), sqlx::Error> {
         use tracing::{error, info};
 
-        // Detect database type
-        let (is_sqlite, db_version) =
-            match sqlx::query_scalar::<_, String>("SELECT sqlite_version()")
-                .fetch_optional(pool)
-                .await
-            {
-                Ok(Some(version)) => (true, format!("SQLite {}", version)),
-                Ok(None) => (true, "SQLite".to_string()),
-                Err(_) => (false, "PostgreSQL".to_string()),
-            };
+        let mut conn = pool.acquire().await.map_err(|e| {
+            error!("Blob migration failed to acquire connection: {}", e);
+            e
+        })?;
 
-        if is_sqlite {
-            // For SQLite (especially in-memory), use a single connection for all operations
-            let mut conn = pool.acquire().await.map_err(|e| {
-                error!("Blob migration failed to acquire connection: {}", e);
+        sqlx::query(SQLITE_CREATE_TABLE)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                error!("Blob migration CREATE TABLE failed: {}", e);
                 e
             })?;
 
-            // Create table and indexes
-            sqlx::query(
-                r#"
+        for (idx_name, idx_sql) in SQLITE_INDEXES {
+            sqlx::query(idx_sql)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| {
+                    error!("Blob migration failed to create index {}: {}", idx_name, e);
+                    e
+                })?;
+        }
+
+        info!(
+            db = %db_version,
+            table = "blob_metadata",
+            "Blob storage migration completed"
+        );
+        Ok(())
+    }
+}
+
+const SQLITE_CREATE_TABLE: &str = r#"
                 CREATE TABLE IF NOT EXISTS blob_metadata (
                     blob_id TEXT PRIMARY KEY,
                     tenant_id TEXT NOT NULL,
@@ -92,182 +135,203 @@ impl SqlBlobRepository {
                     metadata_json TEXT,
                     tags_json TEXT,
                     expires_at INTEGER,
-                    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
-                    updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
                 )
-                "#,
-            )
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| {
-                error!("Blob migration CREATE TABLE failed: {}", e);
-                e
-            })?;
+                "#;
 
-            // Create indexes
-            for (idx_name, idx_sql) in [
-                ("idx_blob_metadata_tenant_namespace", 
-                 "CREATE INDEX IF NOT EXISTS idx_blob_metadata_tenant_namespace ON blob_metadata(tenant_id, namespace)"),
-                ("idx_blob_metadata_sha256", 
-                 "CREATE INDEX IF NOT EXISTS idx_blob_metadata_sha256 ON blob_metadata(tenant_id, namespace, sha256)"),
-                ("idx_blob_metadata_expires_at", 
-                 "CREATE INDEX IF NOT EXISTS idx_blob_metadata_expires_at ON blob_metadata(expires_at) WHERE expires_at IS NOT NULL"),
-            ] {
-                sqlx::query(idx_sql)
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(|e| {
-                        error!("Blob migration failed to create index {}: {}", idx_name, e);
-                        e
-                    })?;
-            }
+/// SQLite indexes as `(name for error logs, statement)`.
+const SQLITE_INDEXES: [(&str, &str); 3] = [
+    ("idx_blob_metadata_tenant_namespace",
+     "CREATE INDEX IF NOT EXISTS idx_blob_metadata_tenant_namespace ON blob_metadata(tenant_id, namespace)"),
+    ("idx_blob_metadata_sha256",
+     "CREATE INDEX IF NOT EXISTS idx_blob_metadata_sha256 ON blob_metadata(tenant_id, namespace, sha256)"),
+    ("idx_blob_metadata_scope_name",
+     "CREATE UNIQUE INDEX IF NOT EXISTS idx_blob_metadata_scope_name ON blob_metadata(tenant_id, namespace, name)"),
+];
 
-            info!(
-                db = %db_version,
-                table = "blob_metadata",
-                "Blob storage migration completed"
-            );
-            Ok(())
-        } else {
-            // Schema is created by unified db/migrations at init. Assume it exists.
-            info!(
-                db = %db_version,
-                table = "blob_metadata",
-                "Blob storage (PostgreSQL) initialized"
-            );
-            Ok(())
-        }
+/// Columns read back into [`BlobMetadata`].
+///
+/// The integer columns are read as text and parsed (see [`integer`]) because the Any driver
+/// decodes every SQLite integer value as 32 bits, which truncates epoch milliseconds and sizes
+/// above 2 GiB. PostgreSQL BIGINT casts to text identically.
+const COLUMNS: &str = "blob_id, tenant_id, namespace, name, sha256, content_type, \
+    CAST(content_length AS TEXT) AS content_length, etag, blob_group, kind, \
+    metadata_json, tags_json, CAST(expires_at AS TEXT) AS expires_at, \
+    CAST(created_at AS TEXT) AS created_at, CAST(updated_at AS TEXT) AS updated_at";
+
+/// Reads an integer column selected through `CAST(... AS TEXT)`; `None` for SQL NULL.
+fn integer(row: &sqlx::any::AnyRow, column: &str) -> BlobResult<Option<i64>> {
+    // The Any driver reports a NULL column through its type (`ValueRef::is_null` is always
+    // false), and a `String` read rejects that type, so NULL is detected before decoding.
+    if row.try_get_raw(column)?.type_info().name() == "NULL" {
+        return Ok(None);
     }
+    let text: String = row.try_get(column)?;
+    text.parse()
+        .map(Some)
+        .map_err(|e| BlobError::InternalError(format!("Invalid {column} '{text}': {e}")))
 }
 
-fn should_skip_blob_namespace_filter(ctx: &RequestContext) -> bool {
-    ctx.should_skip_namespace_filter() || ctx.namespace().is_empty()
+fn required_integer(row: &sqlx::any::AnyRow, column: &str) -> BlobResult<i64> {
+    integer(row, column)?
+        .ok_or_else(|| BlobError::InternalError(format!("{column} is NULL")))
 }
 
-#[async_trait]
-impl BlobRepository for SqlBlobRepository {
-    async fn get(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<Option<BlobMetadata>> {
-        // Blob lookups treat an empty namespace as tenant-wide scope.
-        let row = if should_skip_blob_namespace_filter(ctx) {
-            sqlx::query(
-                r#"
-                SELECT blob_id, tenant_id, namespace, name, sha256, content_type,
-                       content_length, etag, blob_group, kind, metadata_json, tags_json,
-                       expires_at, created_at, updated_at
-                FROM blob_metadata
-                WHERE blob_id = $1 AND tenant_id = $2
-                "#,
-            )
-            .bind(blob_id)
-            .bind(ctx.tenant_id())
-            .fetch_optional(&*self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                r#"
-                SELECT blob_id, tenant_id, namespace, name, sha256, content_type,
-                       content_length, etag, blob_group, kind, metadata_json, tags_json,
-                       expires_at, created_at, updated_at
-                FROM blob_metadata
-                WHERE blob_id = $1 AND tenant_id = $2 AND namespace = $3
-                "#,
-            )
-            .bind(blob_id)
-            .bind(ctx.tenant_id())
-            .bind(ctx.namespace())
-            .fetch_optional(&*self.pool)
-            .await?
-        };
+/// Escapes `\`, `%` and `_` so a prefix can be used in a `LIKE ... ESCAPE '\'` pattern.
+fn like_prefix(prefix: &str) -> String {
+    let mut pattern = String::with_capacity(prefix.len() + 1);
+    for c in prefix.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
+}
 
-        if let Some(row) = row {
-            Ok(Some(row_to_metadata(&row)?))
-        } else {
-            Ok(None)
+/// WHERE clause and string binds for a listing scoped to `ctx` and narrowed by `filters`.
+///
+/// Placeholders `$1` and `$2` are the tenant and namespace; filter binds follow in order.
+fn list_conditions(ctx: &RequestContext, filters: &ListFilters) -> (String, Vec<String>) {
+    let mut clauses = vec!["tenant_id = $1".to_string(), "namespace = $2".to_string()];
+    let mut binds = vec![ctx.tenant_id().to_string(), ctx.namespace().to_string()];
+    let mut push = |clause: &dyn Fn(usize) -> String, values: Vec<String>| {
+        clauses.push(clause(binds.len() + 1));
+        binds.extend(values);
+    };
+    if let Some(name) = &filters.name {
+        push(&|n| format!("name = ${n}"), vec![name.clone()]);
+    }
+    if let Some(prefix) = &filters.name_prefix {
+        // LIKE narrows by index; the substr check makes the match exact and case-sensitive
+        // (SQLite's LIKE ignores ASCII case).
+        let len = prefix.chars().count();
+        push(
+            &|n| {
+                format!(
+                    "name LIKE ${n} ESCAPE '\\' AND substr(name, 1, {len}) = ${}",
+                    n + 1
+                )
+            },
+            vec![like_prefix(prefix), prefix.clone()],
+        );
+    }
+    for (column, value) in [
+        ("blob_group", &filters.blob_group),
+        ("kind", &filters.kind),
+        ("sha256", &filters.sha256),
+    ] {
+        if let Some(value) = value {
+            push(&|n| format!("{column} = ${n}"), vec![value.clone()]);
         }
     }
+    (clauses.join(" AND "), binds)
+}
 
-    async fn get_by_sha256(
+/// Epoch milliseconds, the portable column representation of a timestamp (BIGINT on PostgreSQL,
+/// INTEGER on SQLite).
+fn epoch_millis(ts: Option<prost_types::Timestamp>) -> Option<i64> {
+    ts.and_then(|ts| timestamp_to_datetime(Some(ts)))
+        .map(|dt| dt.timestamp_millis())
+}
+
+fn from_epoch_millis(column: &str, millis: i64) -> BlobResult<DateTime<Utc>> {
+    DateTime::from_timestamp_millis(millis)
+        .ok_or_else(|| BlobError::InternalError(format!("{column} out of range: {millis}")))
+}
+
+/// SQLSTATE of a PostgreSQL unique violation.
+const PG_UNIQUE_VIOLATION: &str = "23505";
+/// SQLite extended result codes for `SQLITE_CONSTRAINT_UNIQUE` and `SQLITE_CONSTRAINT_PRIMARYKEY`.
+const SQLITE_CONSTRAINT_UNIQUE: &str = "2067";
+const SQLITE_CONSTRAINT_PRIMARYKEY: &str = "1555";
+
+/// Attempts of one [`BlobRepository::save`] before a persistent unique violation is reported.
+///
+/// Every failed attempt means a concurrent save of the same name committed first, so a save
+/// needs at most as many attempts as there are concurrent saves of its name; the limit only
+/// stops a violation that retrying cannot resolve (a duplicate `blob_id`).
+const MAX_SAVE_ATTEMPTS: u32 = 64;
+
+/// Whether `e` is a unique-constraint violation on either supported database, identified by
+/// the database's own error code.
+fn is_unique_violation(e: &sqlx::Error) -> bool {
+    matches!(
+        e,
+        sqlx::Error::Database(db) if matches!(
+            db.code().as_deref(),
+            Some(PG_UNIQUE_VIOLATION | SQLITE_CONSTRAINT_UNIQUE | SQLITE_CONSTRAINT_PRIMARYKEY)
+        )
+    )
+}
+
+impl SqlBlobRepository {
+    /// One transaction that deletes the scope's blobs named like `metadata` and inserts it.
+    ///
+    /// Returns the rows this transaction deleted.
+    async fn replace_by_name(
         &self,
         ctx: &RequestContext,
-        sha256: &str,
-    ) -> BlobResult<Option<BlobMetadata>> {
-        // Blob lookups treat an empty namespace as tenant-wide scope.
-        let row = if should_skip_blob_namespace_filter(ctx) {
-            sqlx::query(
-                r#"
-                SELECT blob_id, tenant_id, namespace, name, sha256, content_type,
-                       content_length, etag, blob_group, kind, metadata_json, tags_json,
-                       expires_at, created_at, updated_at
-                FROM blob_metadata
-                WHERE tenant_id = $1 AND sha256 = $2
-                ORDER BY created_at DESC
-                LIMIT 1
-                "#,
-            )
-            .bind(ctx.tenant_id())
-            .bind(sha256)
-            .fetch_optional(&*self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                r#"
-                SELECT blob_id, tenant_id, namespace, name, sha256, content_type,
-                       content_length, etag, blob_group, kind, metadata_json, tags_json,
-                       expires_at, created_at, updated_at
-                FROM blob_metadata
-                WHERE tenant_id = $1 AND namespace = $2 AND sha256 = $3
-                ORDER BY created_at DESC
-                LIMIT 1
-                "#,
-            )
-            .bind(ctx.tenant_id())
-            .bind(ctx.namespace())
-            .bind(sha256)
-            .fetch_optional(&*self.pool)
-            .await?
-        };
-
-        if let Some(row) = row {
-            Ok(Some(row_to_metadata(&row)?))
-        } else {
-            Ok(None)
-        }
+        metadata: &BlobMetadata,
+    ) -> BlobResult<Vec<BlobMetadata>> {
+        // Select, delete and insert share one transaction so a failed insert restores the old
+        // rows; the commit is last.
+        let mut tx = self.pool.begin().await?;
+        let replaced = Self::delete_by_name(&mut tx, ctx, metadata).await?;
+        Self::insert_metadata_row(&mut tx, metadata).await?;
+        tx.commit().await?;
+        Ok(replaced)
     }
 
-    async fn save(&self, ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult<()> {
-        // Validate tenant_id and namespace match context
-        if metadata.tenant_id != ctx.tenant_id() {
-            return Err(BlobError::InvalidInput(format!(
-                "Metadata tenant_id '{}' does not match context tenant_id '{}'",
-                metadata.tenant_id,
-                ctx.tenant_id()
-            )));
+    /// Deletes the scope's blobs named like `metadata` inside `tx`; returns the rows this
+    /// transaction actually deleted (a concurrent delete may win a row).
+    async fn delete_by_name(
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        ctx: &RequestContext,
+        metadata: &BlobMetadata,
+    ) -> BlobResult<Vec<BlobMetadata>> {
+        let select = format!(
+            "SELECT {COLUMNS} FROM blob_metadata \
+             WHERE tenant_id = $1 AND namespace = $2 AND name = $3"
+        );
+        let existing = sqlx::query(&select)
+            .bind(ctx.tenant_id())
+            .bind(ctx.namespace())
+            .bind(&metadata.name)
+            .fetch_all(&mut **tx)
+            .await?;
+        let mut replaced = Vec::with_capacity(existing.len());
+        for row in &existing {
+            let old = row_to_metadata(row)?;
+            let deleted = sqlx::query(
+                "DELETE FROM blob_metadata \
+                 WHERE blob_id = $1 AND tenant_id = $2 AND namespace = $3",
+            )
+            .bind(&old.blob_id)
+            .bind(ctx.tenant_id())
+            .bind(ctx.namespace())
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            if deleted > 0 {
+                replaced.push(old);
+            }
         }
-        if metadata.namespace != ctx.namespace() {
-            return Err(BlobError::InvalidInput(format!(
-                "Metadata namespace '{}' does not match context namespace '{}'",
-                metadata.namespace,
-                ctx.namespace()
-            )));
-        }
+        Ok(replaced)
+    }
 
+    /// Inserts `metadata` as a new row inside `tx`; absent timestamps default to now.
+    async fn insert_metadata_row(
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        metadata: &BlobMetadata,
+    ) -> BlobResult<()> {
         let metadata_json = serde_json::to_string(&metadata.metadata)?;
         let tags_json = serde_json::to_string(&metadata.tags)?;
-
-        let expires_at = metadata
-            .expires_at
-            .and_then(|ts| timestamp_to_datetime(Some(ts)))
-            .map(|dt| dt.to_rfc3339());
-        let created_at = metadata
-            .created_at
-            .and_then(|ts| timestamp_to_datetime(Some(ts)))
-            .unwrap_or_else(Utc::now)
-            .to_rfc3339();
-        let updated_at = metadata
-            .updated_at
-            .and_then(|ts| timestamp_to_datetime(Some(ts)))
-            .unwrap_or_else(Utc::now)
-            .to_rfc3339();
+        let now = Utc::now().timestamp_millis();
+        let created_at = epoch_millis(metadata.created_at).unwrap_or(now);
+        let updated_at = epoch_millis(metadata.updated_at).unwrap_or(now);
 
         sqlx::query(
             r#"
@@ -290,17 +354,36 @@ impl BlobRepository for SqlBlobRepository {
         .bind(&metadata.kind)
         .bind(&metadata_json)
         .bind(&tags_json)
-        .bind(expires_at.as_deref())
-        .bind(&created_at)
-        .bind(&updated_at)
-        .execute(&*self.pool)
+        .bind(epoch_millis(metadata.expires_at))
+        .bind(created_at)
+        .bind(updated_at)
+        .execute(&mut **tx)
         .await?;
-
         Ok(())
     }
+}
 
-    async fn update(&self, ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult<()> {
-        // Validate tenant_id and namespace match context
+#[async_trait]
+impl BlobRepository for SqlBlobRepository {
+    async fn get(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<Option<BlobMetadata>> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM blob_metadata \
+             WHERE blob_id = $1 AND tenant_id = $2 AND namespace = $3"
+        );
+        let row = sqlx::query(&sql)
+            .bind(blob_id)
+            .bind(ctx.tenant_id())
+            .bind(ctx.namespace())
+            .fetch_optional(&*self.pool)
+            .await?;
+        row.as_ref().map(row_to_metadata).transpose()
+    }
+
+    async fn save(
+        &self,
+        ctx: &RequestContext,
+        metadata: &BlobMetadata,
+    ) -> BlobResult<Vec<BlobMetadata>> {
         if metadata.tenant_id != ctx.tenant_id() {
             return Err(BlobError::InvalidInput(format!(
                 "Metadata tenant_id '{}' does not match context tenant_id '{}'",
@@ -316,60 +399,32 @@ impl BlobRepository for SqlBlobRepository {
             )));
         }
 
-        let metadata_json = serde_json::to_string(&metadata.metadata)?;
-        let tags_json = serde_json::to_string(&metadata.tags)?;
-        let updated_at = Utc::now().to_rfc3339();
+        // A concurrent save of the same name that commits between our read of the old row and
+        // our insert makes the unique index reject the insert; the next attempt then sees that
+        // save's row and replaces it, so exactly one blob per name survives.
+        let mut attempt = 1;
+        loop {
+            match self.replace_by_name(ctx, metadata).await {
+                Err(BlobError::SqlError(e)) if is_unique_violation(&e) => {
+                    if attempt == MAX_SAVE_ATTEMPTS {
+                        return Err(BlobError::SqlError(e));
+                    }
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
 
-        let expires_at = metadata
-            .expires_at
-            .and_then(|ts| timestamp_to_datetime(Some(ts)))
-            .map(|dt| dt.to_rfc3339());
-
+    async fn delete(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<()> {
         sqlx::query(
-            r#"
-            UPDATE blob_metadata
-            SET name = $2, content_type = $3, content_length = $4, etag = $5,
-                blob_group = $6, kind = $7, metadata_json = $8, tags_json = $9,
-                expires_at = $10, updated_at = $11
-            WHERE blob_id = $1 AND tenant_id = $12 AND namespace = $13
-            "#,
+            "DELETE FROM blob_metadata WHERE blob_id = $1 AND tenant_id = $2 AND namespace = $3",
         )
-        .bind(&metadata.blob_id)
-        .bind(&metadata.name)
-        .bind(&metadata.content_type)
-        .bind(metadata.content_length)
-        .bind(&metadata.etag)
-        .bind(&metadata.blob_group)
-        .bind(&metadata.kind)
-        .bind(&metadata_json)
-        .bind(&tags_json)
-        .bind(expires_at.as_deref())
-        .bind(&updated_at)
+        .bind(blob_id)
         .bind(ctx.tenant_id())
         .bind(ctx.namespace())
         .execute(&*self.pool)
         .await?;
-
-        Ok(())
-    }
-
-    async fn delete(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<()> {
-        // For internal context (empty tenant_id), delete by blob_id only
-        // This allows system operations to delete blobs across tenants
-        if ctx.is_internal() || ctx.tenant_id().is_empty() {
-            sqlx::query("DELETE FROM blob_metadata WHERE blob_id = $1")
-                .bind(blob_id)
-                .execute(&*self.pool)
-                .await?;
-        } else {
-            sqlx::query("DELETE FROM blob_metadata WHERE blob_id = $1 AND tenant_id = $2 AND namespace = $3")
-                .bind(blob_id)
-                .bind(ctx.tenant_id())
-                .bind(ctx.namespace())
-                .execute(&*self.pool)
-                .await?;
-        }
-
         Ok(())
     }
 
@@ -380,168 +435,41 @@ impl BlobRepository for SqlBlobRepository {
         page_size: i64,
         offset: i64,
     ) -> BlobResult<(Vec<BlobMetadata>, i64)> {
-        // Blob listing treats an empty namespace as tenant-wide scope.
-        let skip_namespace_filter = should_skip_blob_namespace_filter(ctx);
+        validate_page(page_size, offset)?;
+        let (where_clause, binds) = list_conditions(ctx, filters);
 
-        // Build WHERE clause - filter by tenant_id always
-        let mut where_clauses: Vec<String> = vec!["tenant_id = $1".to_string()];
-        let mut bind_index = 2;
-
-        if !skip_namespace_filter {
-            where_clauses.push(format!("namespace = ${}", bind_index));
-            bind_index += 1;
+        let count_sql = format!("SELECT COUNT(*) FROM blob_metadata WHERE {where_clause}");
+        let mut count_query = sqlx::query(&count_sql);
+        for bind in &binds {
+            count_query = count_query.bind(bind);
         }
-
-        if filters.name_prefix.is_some() {
-            where_clauses.push(format!("name LIKE ${}", bind_index));
-            bind_index += 1;
-        }
-        if filters.blob_group.is_some() {
-            where_clauses.push(format!("blob_group = ${}", bind_index));
-            bind_index += 1;
-        }
-        if filters.kind.is_some() {
-            where_clauses.push(format!("kind = ${}", bind_index));
-            bind_index += 1;
-        }
-        if filters.sha256.is_some() {
-            where_clauses.push(format!("sha256 = ${}", bind_index));
-            bind_index += 1;
-        }
-
-        let where_clause = where_clauses.join(" AND ");
-
-        // Count total
-        let count_query = format!("SELECT COUNT(*) FROM blob_metadata WHERE {}", where_clause);
-        let mut count_query = sqlx::query(&count_query).bind(ctx.tenant_id());
-
-        if !skip_namespace_filter {
-            count_query = count_query.bind(ctx.namespace());
-        }
-
-        if let Some(ref name_prefix) = filters.name_prefix {
-            count_query = count_query.bind(format!("{}%", name_prefix));
-        }
-        if let Some(ref blob_group) = filters.blob_group {
-            count_query = count_query.bind(blob_group);
-        }
-        if let Some(ref kind) = filters.kind {
-            count_query = count_query.bind(kind);
-        }
-        if let Some(ref sha256) = filters.sha256 {
-            count_query = count_query.bind(sha256);
-        }
-
         let total_count: i64 = count_query.fetch_one(&*self.pool).await?.get(0);
 
-        // Fetch results
-        let list_query = format!(
-            r#"
-            SELECT blob_id, tenant_id, namespace, name, sha256, content_type,
-                   content_length, etag, blob_group, kind, metadata_json, tags_json,
-                   expires_at, created_at, updated_at
-            FROM blob_metadata
-            WHERE {}
-            ORDER BY created_at DESC
-            LIMIT ${} OFFSET ${}
-            "#,
-            where_clause,
-            bind_index,
-            bind_index + 1
+        let list_sql = format!(
+            "SELECT {COLUMNS} FROM blob_metadata WHERE {where_clause} \
+             ORDER BY created_at DESC, blob_id DESC LIMIT ${} OFFSET ${}",
+            binds.len() + 1,
+            binds.len() + 2
         );
-
-        let mut list_query = sqlx::query(&list_query).bind(ctx.tenant_id());
-
-        if !skip_namespace_filter {
-            list_query = list_query.bind(ctx.namespace());
+        let mut list_query = sqlx::query(&list_sql);
+        for bind in &binds {
+            list_query = list_query.bind(bind);
         }
+        let rows = list_query
+            .bind(page_size)
+            .bind(offset)
+            .fetch_all(&*self.pool)
+            .await?;
 
-        if let Some(ref name_prefix) = filters.name_prefix {
-            list_query = list_query.bind(format!("{}%", name_prefix));
-        }
-        if let Some(ref blob_group) = filters.blob_group {
-            list_query = list_query.bind(blob_group);
-        }
-        if let Some(ref kind) = filters.kind {
-            list_query = list_query.bind(kind);
-        }
-        if let Some(ref sha256) = filters.sha256 {
-            list_query = list_query.bind(sha256);
-        }
-
-        list_query = list_query.bind(page_size).bind(offset);
-
-        let rows = list_query.fetch_all(&*self.pool).await?;
-
-        let mut results = Vec::new();
-        for row in rows {
-            results.push(row_to_metadata(&row)?);
-        }
-
+        let results = rows
+            .iter()
+            .map(row_to_metadata)
+            .collect::<BlobResult<_>>()?;
         Ok((results, total_count))
-    }
-
-    async fn find_expired(
-        &self,
-        ctx: &RequestContext,
-        limit: i64,
-    ) -> BlobResult<Vec<BlobMetadata>> {
-        let now_str = Utc::now().to_rfc3339();
-
-        // Blob expiration scans treat an empty namespace as tenant-wide scope.
-        let rows = if should_skip_blob_namespace_filter(ctx) {
-            sqlx::query(
-                r#"
-                SELECT blob_id, tenant_id, namespace, name, sha256, content_type,
-                       content_length, etag, blob_group, kind, metadata_json, tags_json,
-                       expires_at, created_at, updated_at
-                FROM blob_metadata
-                WHERE tenant_id = $1 AND expires_at IS NOT NULL AND expires_at < $2
-                ORDER BY expires_at ASC
-                LIMIT $3
-                "#,
-            )
-            .bind(ctx.tenant_id())
-            .bind(&now_str)
-            .bind(limit)
-            .fetch_all(&*self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                r#"
-                SELECT blob_id, tenant_id, namespace, name, sha256, content_type,
-                       content_length, etag, blob_group, kind, metadata_json, tags_json,
-                       expires_at, created_at, updated_at
-                FROM blob_metadata
-                WHERE tenant_id = $1 AND namespace = $2 AND expires_at IS NOT NULL AND expires_at < $3
-                ORDER BY expires_at ASC
-                LIMIT $4
-                "#,
-            )
-            .bind(ctx.tenant_id())
-            .bind(ctx.namespace())
-            .bind(&now_str)
-            .bind(limit)
-            .fetch_all(&*self.pool)
-            .await?
-        };
-
-        let mut results = Vec::new();
-        for row in rows {
-            results.push(row_to_metadata(&row)?);
-        }
-
-        Ok(results)
     }
 }
 
-fn row_to_metadata<R: sqlx::Row>(row: &R) -> BlobResult<BlobMetadata>
-where
-    for<'r> &'r str: sqlx::ColumnIndex<R>,
-    for<'r> String: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
-    for<'r> Option<String>: sqlx::Decode<'r, R::Database>,
-    for<'r> i64: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
-{
+fn row_to_metadata(row: &sqlx::any::AnyRow) -> BlobResult<BlobMetadata> {
     use std::collections::HashMap;
 
     let metadata_json: Option<String> = row.try_get("metadata_json").ok().flatten();
@@ -559,24 +487,9 @@ where
         HashMap::new()
     };
 
-    // Handle timestamps - sqlx doesn't support DateTime directly, so we store as strings or i64
-    // For now, we'll read as Option<String> and parse
-    let expires_at_str: Option<String> = row.try_get("expires_at").ok().flatten();
-    let created_at_str: String = row.try_get("created_at")?;
-    let updated_at_str: String = row.try_get("updated_at")?;
-
-    let expires_at = expires_at_str
-        .as_ref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc));
-
-    let created_at = DateTime::parse_from_rfc3339(&created_at_str)
-        .map_err(|e| BlobError::InternalError(format!("Failed to parse created_at: {}", e)))?
-        .with_timezone(&Utc);
-
-    let updated_at = DateTime::parse_from_rfc3339(&updated_at_str)
-        .map_err(|e| BlobError::InternalError(format!("Failed to parse updated_at: {}", e)))?
-        .with_timezone(&Utc);
+    let expires_at = integer(row, "expires_at")?;
+    let created_at = required_integer(row, "created_at")?;
+    let updated_at = required_integer(row, "updated_at")?;
 
     Ok(BlobMetadata {
         blob_id: row.try_get("blob_id")?,
@@ -585,14 +498,104 @@ where
         name: row.try_get("name")?,
         sha256: row.try_get("sha256")?,
         content_type: row.try_get("content_type").unwrap_or_default(),
-        content_length: row.try_get("content_length")?,
+        content_length: required_integer(row, "content_length")?,
         etag: row.try_get("etag").unwrap_or_default(),
         blob_group: row.try_get("blob_group").unwrap_or_default(),
         kind: row.try_get("kind").unwrap_or_default(),
         metadata,
         tags,
-        expires_at: expires_at.map(datetime_to_timestamp),
-        created_at: Some(datetime_to_timestamp(created_at)),
-        updated_at: Some(datetime_to_timestamp(updated_at)),
+        expires_at: expires_at
+            .map(|ms| from_epoch_millis("expires_at", ms))
+            .transpose()?
+            .map(datetime_to_timestamp),
+        created_at: Some(datetime_to_timestamp(from_epoch_millis(
+            "created_at",
+            created_at,
+        )?)),
+        updated_at: Some(datetime_to_timestamp(from_epoch_millis(
+            "updated_at",
+            updated_at,
+        )?)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::error::{DatabaseError, ErrorKind};
+    use std::borrow::Cow;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct CodedError(Option<&'static str>);
+
+    impl fmt::Display for CodedError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "coded error {:?}", self.0)
+        }
+    }
+
+    impl std::error::Error for CodedError {}
+
+    impl DatabaseError for CodedError {
+        fn message(&self) -> &str {
+            "coded error"
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            self.0.map(Cow::Borrowed)
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+    }
+
+    fn database_error(code: Option<&'static str>) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(CodedError(code)))
+    }
+
+    #[test]
+    fn unique_violations_are_recognized_by_each_databases_code() {
+        for code in ["23505", "2067", "1555"] {
+            assert!(is_unique_violation(&database_error(Some(code))), "{code}");
+        }
+    }
+
+    #[test]
+    fn other_errors_are_not_unique_violations() {
+        // 23503 foreign key, 1299 SQLite NOT NULL, 40001 PostgreSQL serialization failure
+        for code in [Some("23503"), Some("1299"), Some("40001"), None] {
+            assert!(!is_unique_violation(&database_error(code)), "{code:?}");
+        }
+        assert!(!is_unique_violation(&sqlx::Error::RowNotFound));
+        assert!(!is_unique_violation(&sqlx::Error::PoolTimedOut));
+    }
+
+    #[test]
+    fn like_prefix_escapes_wildcards_and_the_escape_character() {
+        assert_eq!(like_prefix(r"a_b%c\d"), r"a\_b\%c\\d%");
+        assert_eq!(like_prefix(""), "%");
+    }
+
+    #[test]
+    fn epoch_millis_round_trip_keeps_millisecond_precision() {
+        let ms = 1_700_000_000_123;
+        let ts = datetime_to_timestamp(from_epoch_millis("t", ms).unwrap());
+        assert_eq!(epoch_millis(Some(ts)), Some(ms));
+        assert_eq!(epoch_millis(None), None);
+        assert!(from_epoch_millis("t", i64::MAX).is_err());
+    }
 }

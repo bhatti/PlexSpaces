@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-name = "ts-mersenne-prime"
 version = "1.0.0"
-tenant_id = "default"
 seed_nodes = []
 
 [static]

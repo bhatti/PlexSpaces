@@ -36,7 +36,9 @@ mod application;
 #[cfg(feature = "firecracker")]
 mod firecracker;
 mod node;
-mod security;
+mod node_channel;
+
+use plexspaces_cli::security;
 
 #[derive(Parser)]
 #[command(name = "plexspaces")]
@@ -62,9 +64,10 @@ enum Commands {
         #[arg(short = 'n', long)]
         name: String,
 
-        /// Application version
-        #[arg(short = 'v', long, default_value = "1.0.0")]
-        version: String,
+        /// Application version. Defaults to the version in --config, else 1.0.0; when both are
+        /// given they must be equal
+        #[arg(short = 'v', long)]
+        version: Option<String>,
 
         /// WASM file path (for WASM applications)
         #[arg(short = 'w', long)]
@@ -74,36 +77,11 @@ enum Commands {
         #[arg(long)]
         wasm_module: Option<String>,
 
-        /// Application config file (TOML/JSON)
+        /// Application config file in app-config.toml format (strict: an unknown key or a
+        /// tenant_id is an error). It is validated locally before anything is sent; the tenant
+        /// always comes from the token. Without it the node's default spec is deployed
         #[arg(short = 'c', long)]
         config: Option<String>,
-
-        /// Release config file (TOML, optional)
-        #[arg(short = 'r', long)]
-        release_config: Option<String>,
-    },
-
-    /// Deploy an actor (legacy, use Deploy for applications)
-    DeployActor {
-        /// Node address (e.g., localhost:8000)
-        #[arg(long, default_value = "localhost:8000")]
-        node: String,
-
-        /// Actor name
-        #[arg(short = 'n', long)]
-        name: String,
-
-        /// WASM file path (for WASM actors)
-        #[arg(short = 'w', long)]
-        wasm: Option<String>,
-
-        /// Actor type (wasm, rust, js, go, python)
-        #[arg(short = 't', long, default_value = "wasm")]
-        r#type: String,
-
-        /// Initial state (JSON)
-        #[arg(short = 's', long)]
-        state: Option<String>,
     },
 
     /// Invoke an actor (like AWS Lambda invoke)
@@ -219,32 +197,11 @@ enum Commands {
 
     /// Create a JWT token for API authentication (tenant_id, roles, groups, is_admin)
     JwtCreate {
-        /// Tenant ID (required for multi-tenancy)
-        #[arg(long)]
-        tenant_id: String,
-
-        /// Subject / user ID (default: "cli-user")
-        #[arg(long, default_value = "cli-user")]
-        sub: String,
-
-        /// Comma-separated roles (e.g. admin,user)
-        #[arg(long, value_delimiter = ',')]
-        roles: Vec<String>,
-
-        /// Comma-separated groups (e.g. team-a,team-b)
-        #[arg(long, value_delimiter = ',')]
-        groups: Vec<String>,
-
-        /// Set is_admin claim to true
-        #[arg(long)]
-        is_admin: bool,
-
-        /// Token validity in hours (default: 24)
-        #[arg(long, default_value = "24")]
-        exp_hours: u32,
+        #[command(flatten)]
+        spec: security::JwtTokenSpec,
 
         /// Path to ES256 private key PEM file (default: PLEXSPACES_JWT_PRIVATE_KEY_FILE env var)
-        #[arg(long, env = "PLEXSPACES_JWT_PRIVATE_KEY_FILE")]
+        #[arg(long, env = plexspaces_common::config_manager::ENV_JWT_PRIVATE_KEY_FILE)]
         private_key_file: Option<String>,
     },
 }
@@ -261,28 +218,12 @@ async fn async_main() -> Result<()> {
             wasm,
             wasm_module,
             config,
-            release_config,
         } => {
             // Support both --wasm and --wasm-module flags
             let wasm_file = wasm.or(wasm_module);
-            application::deploy(
-                &node,
-                &app_id,
-                &name,
-                &version,
-                wasm_file.as_deref(),
-                config.as_deref(),
-                release_config.as_deref(),
-            )
-            .await
+            let (version, config) = (version.as_deref(), config.as_deref());
+            application::deploy(&node, &app_id, &name, version, wasm_file.as_deref(), config).await
         }
-        Commands::DeployActor {
-            node,
-            name,
-            wasm,
-            r#type,
-            state,
-        } => actor::deploy(&node, &name, wasm.as_deref(), &r#type, state.as_deref()).await,
         Commands::Invoke {
             node,
             actor,
@@ -304,52 +245,52 @@ async fn async_main() -> Result<()> {
             ca_common_name,
             server_common_name,
             validity_days,
-        } => {
-            security::generate_mtls_certificates(
-                Some(std::path::PathBuf::from(output)),
-                Some(ca_common_name),
-                Some(server_common_name),
-                Some(validity_days),
-            )
-            .await
-        }
+        } => generate_mtls(output, ca_common_name, server_common_name, validity_days).await,
         Commands::GenerateReleaseConfig {
             output,
             release_name,
             release_version,
             node_id,
             listen_addr,
-        } => {
-            security::generate_release_config(
-                Some(std::path::PathBuf::from(output)),
-                Some(release_name),
-                Some(release_version),
-                Some(node_id),
-                Some(listen_addr),
-            )
-            .await
-        }
-        Commands::JwtCreate {
-            tenant_id,
-            sub,
-            roles,
-            groups,
-            is_admin,
-            exp_hours,
-            private_key_file,
-        } => {
-            security::create_jwt_token(
-                tenant_id,
-                sub,
-                roles,
-                groups,
-                is_admin,
-                exp_hours,
-                private_key_file,
-            )
-            .await
+        } => generate_release_config(output, release_name, release_version, node_id, listen_addr).await,
+        Commands::JwtCreate { spec, private_key_file } => {
+            security::create_jwt_token(spec, private_key_file).await
         }
     }
+}
+
+/// `generate-mtls`: every setting is given (clap defaults), so each is passed as `Some`.
+async fn generate_mtls(
+    output: String,
+    ca_common_name: String,
+    server_common_name: String,
+    validity_days: u32,
+) -> Result<()> {
+    security::generate_mtls_certificates(
+        Some(std::path::PathBuf::from(output)),
+        Some(ca_common_name),
+        Some(server_common_name),
+        Some(validity_days),
+    )
+    .await
+}
+
+/// `generate-release-config`: every setting is given (clap defaults), so each is passed as `Some`.
+async fn generate_release_config(
+    output: String,
+    release_name: String,
+    release_version: String,
+    node_id: String,
+    listen_addr: String,
+) -> Result<()> {
+    security::generate_release_config(
+        Some(std::path::PathBuf::from(output)),
+        Some(release_name),
+        Some(release_version),
+        Some(node_id),
+        Some(listen_addr),
+    )
+    .await
 }
 
 fn main() -> Result<()> {

@@ -10,6 +10,9 @@ use plexspaces_node::wasm_apps_loader::scan_wasm_apps_directory;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
+use plexspaces_test_utils::env::EnvGuard;
+use plexspaces_test_utils::test_db::TestDb;
+use serial_test::serial;
 
 /// Create a valid minimal WASM file (just magic number + version)
 fn create_minimal_wasm() -> Vec<u8> {
@@ -38,13 +41,13 @@ restart = "permanent"
 #[test]
 fn test_scan_empty_temp_directory() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
-    let apps = scan_wasm_apps_directory(temp_dir.path()).unwrap();
+    let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
     assert!(apps.is_empty(), "Empty directory should yield no apps");
 }
 
 #[test]
 fn test_scan_nonexistent_directory() {
-    let apps = scan_wasm_apps_directory(Path::new("/nonexistent/path/xyz123")).unwrap();
+    let apps = scan_wasm_apps_directory(Path::new("/nonexistent/path/xyz123"), true).unwrap();
     assert!(
         apps.is_empty(),
         "Nonexistent directory should yield no apps"
@@ -54,11 +57,11 @@ fn test_scan_nonexistent_directory() {
 #[test]
 fn test_scan_single_app_without_config() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
-    let app_dir = temp_dir.path().join("my_app");
+    let app_dir = temp_dir.path().join("acme").join("my_app");
     fs::create_dir_all(&app_dir).unwrap();
     fs::write(app_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
 
-    let apps = scan_wasm_apps_directory(temp_dir.path()).unwrap();
+    let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].name, "my_app");
     assert_eq!(apps[0].version, "1.0.0"); // Default version
@@ -68,7 +71,7 @@ fn test_scan_single_app_without_config() {
 #[test]
 fn test_scan_single_app_with_config() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
-    let app_dir = temp_dir.path().join("bank_account");
+    let app_dir = temp_dir.path().join("acme").join("bank_account");
     fs::create_dir_all(&app_dir).unwrap();
     fs::write(app_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
     fs::write(
@@ -77,7 +80,7 @@ fn test_scan_single_app_with_config() {
     )
     .unwrap();
 
-    let apps = scan_wasm_apps_directory(temp_dir.path()).unwrap();
+    let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].name, "bank_account");
     assert_eq!(apps[0].version, "2.0.0");
@@ -92,12 +95,12 @@ fn test_scan_multiple_apps() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
 
     // Create first app
-    let app_alpha_dir = temp_dir.path().join("app_alpha");
+    let app_alpha_dir = temp_dir.path().join("acme").join("app_alpha");
     fs::create_dir_all(&app_alpha_dir).unwrap();
     fs::write(app_alpha_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
 
     // Create second app with config
-    let app_beta_dir = temp_dir.path().join("app_beta");
+    let app_beta_dir = temp_dir.path().join("acme").join("app_beta");
     fs::create_dir_all(&app_beta_dir).unwrap();
     fs::write(app_beta_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
     fs::write(
@@ -107,11 +110,11 @@ fn test_scan_multiple_apps() {
     .unwrap();
 
     // Create third app
-    let app_gamma_dir = temp_dir.path().join("app_gamma");
+    let app_gamma_dir = temp_dir.path().join("acme").join("app_gamma");
     fs::create_dir_all(&app_gamma_dir).unwrap();
     fs::write(app_gamma_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
 
-    let apps = scan_wasm_apps_directory(temp_dir.path()).unwrap();
+    let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
     assert_eq!(apps.len(), 3);
 
     // Check all apps were found (order may vary)
@@ -126,16 +129,16 @@ fn test_scan_skips_hidden_directories() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
 
     // Create a hidden directory (should be skipped)
-    let hidden_dir = temp_dir.path().join(".hidden_app");
+    let hidden_dir = temp_dir.path().join("acme").join(".hidden_app");
     fs::create_dir_all(&hidden_dir).unwrap();
     fs::write(hidden_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
 
     // Create a normal app
-    let normal_dir = temp_dir.path().join("normal_app");
+    let normal_dir = temp_dir.path().join("acme").join("normal_app");
     fs::create_dir_all(&normal_dir).unwrap();
     fs::write(normal_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
 
-    let apps = scan_wasm_apps_directory(temp_dir.path()).unwrap();
+    let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].name, "normal_app");
 }
@@ -145,16 +148,16 @@ fn test_scan_skips_directories_without_wasm() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
 
     // Create directory without app.wasm (should be skipped)
-    let no_wasm_dir = temp_dir.path().join("no_wasm_dir");
+    let no_wasm_dir = temp_dir.path().join("acme").join("no_wasm_dir");
     fs::create_dir_all(&no_wasm_dir).unwrap();
     fs::write(no_wasm_dir.join("readme.txt"), "not a wasm file").unwrap();
 
     // Create valid app
-    let valid_dir = temp_dir.path().join("valid_app");
+    let valid_dir = temp_dir.path().join("acme").join("valid_app");
     fs::create_dir_all(&valid_dir).unwrap();
     fs::write(valid_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
 
-    let apps = scan_wasm_apps_directory(temp_dir.path()).unwrap();
+    let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].name, "valid_app");
 }
@@ -164,16 +167,16 @@ fn test_scan_skips_invalid_wasm_files() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
 
     // Create invalid WASM file (no magic number)
-    let invalid_dir = temp_dir.path().join("invalid_wasm");
+    let invalid_dir = temp_dir.path().join("acme").join("invalid_wasm");
     fs::create_dir_all(&invalid_dir).unwrap();
     fs::write(invalid_dir.join("app.wasm"), b"not wasm content").unwrap();
 
     // Create valid app
-    let valid_dir = temp_dir.path().join("valid_app");
+    let valid_dir = temp_dir.path().join("acme").join("valid_app");
     fs::create_dir_all(&valid_dir).unwrap();
     fs::write(valid_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
 
-    let apps = scan_wasm_apps_directory(temp_dir.path()).unwrap();
+    let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].name, "valid_app");
 }
@@ -183,16 +186,16 @@ fn test_scan_skips_directories_without_app_wasm() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
 
     // Create a directory with non-WASM file (should be skipped)
-    let no_wasm_dir = temp_dir.path().join("no_wasm_dir");
+    let no_wasm_dir = temp_dir.path().join("acme").join("no_wasm_dir");
     fs::create_dir_all(&no_wasm_dir).unwrap();
     fs::write(no_wasm_dir.join("not_a_wasm_file.txt"), "hello").unwrap();
 
     // Create valid app
-    let valid_dir = temp_dir.path().join("valid_app");
+    let valid_dir = temp_dir.path().join("acme").join("valid_app");
     fs::create_dir_all(&valid_dir).unwrap();
     fs::write(valid_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
 
-    let apps = scan_wasm_apps_directory(temp_dir.path()).unwrap();
+    let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].name, "valid_app");
 }
@@ -210,10 +213,10 @@ fn test_wasm_magic_number_validation() {
     ];
 
     for (idx, content) in invalid_contents.iter().enumerate() {
-        let invalid_dir = temp_dir.path().join(format!("invalid_{}", idx));
+        let invalid_dir = temp_dir.path().join("acme").join(format!("invalid_{}", idx));
         fs::create_dir_all(&invalid_dir).unwrap();
         fs::write(invalid_dir.join("app.wasm"), content).unwrap();
-        let apps = scan_wasm_apps_directory(temp_dir.path()).unwrap();
+        let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
         assert!(
             apps.is_empty(),
             "Invalid WASM content {:?} should be rejected",
@@ -224,10 +227,10 @@ fn test_wasm_magic_number_validation() {
     }
 
     // Valid WASM (magic number + version = 8 bytes minimum) should work
-    let valid_dir = temp_dir.path().join("valid_app");
+    let valid_dir = temp_dir.path().join("acme").join("valid_app");
     fs::create_dir_all(&valid_dir).unwrap();
     fs::write(valid_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
-    let apps = scan_wasm_apps_directory(temp_dir.path()).unwrap();
+    let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
     assert_eq!(apps.len(), 1);
 }
 
@@ -239,7 +242,7 @@ fn test_config_parsing_all_supervision_strategies() {
 
     for strategy in &strategies {
         let app_name = format!("app_{}", strategy);
-        let app_dir = temp_dir.path().join(&app_name);
+        let app_dir = temp_dir.path().join("acme").join(&app_name);
         fs::create_dir_all(&app_dir).unwrap();
         fs::write(app_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
 
@@ -254,14 +257,14 @@ max_restarts = 5
         fs::write(app_dir.join("application-spec.toml"), config).unwrap();
     }
 
-    let apps = scan_wasm_apps_directory(temp_dir.path()).unwrap();
+    let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
     assert_eq!(apps.len(), 3);
 }
 
 #[test]
 fn test_config_parsing_child_restart_policies() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
-    let app_dir = temp_dir.path().join("test_app");
+    let app_dir = temp_dir.path().join("acme").join("test_app");
     fs::create_dir_all(&app_dir).unwrap();
     fs::write(app_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
 
@@ -291,7 +294,7 @@ restart = "temporary"
 "#;
     fs::write(app_dir.join("application-spec.toml"), config).unwrap();
 
-    let apps = scan_wasm_apps_directory(temp_dir.path()).unwrap();
+    let apps = scan_wasm_apps_directory(temp_dir.path(), true).unwrap();
     assert_eq!(apps.len(), 1);
 
     let config = apps[0].config.as_ref().unwrap();
@@ -300,32 +303,24 @@ restart = "temporary"
 }
 
 #[test]
+#[serial]
 fn test_env_var_wasm_apps_dir() {
     // This test verifies that PLEXSPACES_WASM_APPS_DIR env var is respected
     // Note: The actual integration with Node::start() requires more setup
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
-    let app_dir = temp_dir.path().join("env_test_app");
+    let app_dir = temp_dir.path().join("acme").join("env_test_app");
     fs::create_dir_all(&app_dir).unwrap();
     fs::write(app_dir.join("app.wasm"), create_minimal_wasm()).unwrap();
 
-    // Set env var (for this test's scope only)
     let env_var_name = "PLEXSPACES_WASM_APPS_DIR";
-    let original_value = std::env::var(env_var_name).ok();
-
-    std::env::set_var(env_var_name, temp_dir.path().to_str().unwrap());
+    let mut env = EnvGuard::new();
+    env.set(env_var_name, temp_dir.path());
 
     // Verify we can read the env var and scan the directory
     let wasm_apps_dir = std::env::var(env_var_name).unwrap();
-    let apps = scan_wasm_apps_directory(Path::new(&wasm_apps_dir)).unwrap();
+    let apps = scan_wasm_apps_directory(Path::new(&wasm_apps_dir), true).unwrap();
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].name, "env_test_app");
-
-    // Cleanup
-    if let Some(val) = original_value {
-        std::env::set_var(env_var_name, val);
-    } else {
-        std::env::remove_var(env_var_name);
-    }
 }
 
 // ============================================================================
@@ -344,9 +339,12 @@ fn get_webapps_path() -> std::path::PathBuf {
 }
 
 #[tokio::test]
+#[serial]
 async fn test_node_auto_deploy_with_webapps_directory() {
     use plexspaces_node::NodeBuilder;
     use std::sync::Arc;
+
+    let test_db = TestDb::new();
 
     // Use the shared webapps directory with calculator app
     let webapps_path = get_webapps_path();
@@ -372,14 +370,15 @@ async fn test_node_auto_deploy_with_webapps_directory() {
     }
 
     // Set env var for auto-deploy directory
-    let env_var_name = "PLEXSPACES_WASM_APPS_DIR";
-    let original_value = std::env::var(env_var_name).ok();
-    std::env::set_var(env_var_name, webapps_path.to_str().unwrap());
+    let mut env = EnvGuard::new();
+    env.set("PLEXSPACES_WASM_APPS_DIR", &webapps_path);
 
     // Create and start node
     let node = Arc::new(
         NodeBuilder::new("auto-deploy-calculator-test")
+            .with_shared_db_connection_string(test_db.url())
             .with_listen_addr("127.0.0.1:0")
+            .with_auth_disabled()
             .build()
             .await,
     );
@@ -390,8 +389,8 @@ async fn test_node_auto_deploy_with_webapps_directory() {
         let _ = node_clone.start().await;
     });
 
-    // Wait for node to start and auto-deploy to attempt
-    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+    // start() registers the node before it serves and deploys the apps in the background.
+    super::test_helpers::wait_for_node_registered(&node).await;
 
     // Node should have started successfully regardless of auto-deploy result
     // Auto-deploy of complex WASM modules may fail due to runtime limitations,
@@ -399,23 +398,18 @@ async fn test_node_auto_deploy_with_webapps_directory() {
     // The key test is that the node starts and doesn't panic
     let _ = node.service_locator();
 
-    // Cleanup
     handle.abort();
-    if let Some(val) = original_value {
-        std::env::set_var(env_var_name, val);
-    } else {
-        std::env::remove_var(env_var_name);
-    }
 
     eprintln!("✅ Node started successfully with WASM auto-deploy directory configured");
 }
 
 #[tokio::test]
+#[serial]
 async fn test_node_startup_is_not_blocked_by_auto_deploy() {
     use plexspaces_node::NodeBuilder;
-    use std::net::TcpStream;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+
+    let test_db = TestDb::new();
 
     let webapps_path = get_webapps_path();
     if !webapps_path.exists() {
@@ -436,9 +430,8 @@ async fn test_node_startup_is_not_blocked_by_auto_deploy() {
         return;
     }
 
-    let env_var_name = "PLEXSPACES_WASM_APPS_DIR";
-    let original_value = std::env::var(env_var_name).ok();
-    std::env::set_var(env_var_name, webapps_path.to_str().unwrap());
+    let mut env = EnvGuard::new();
+    env.set("PLEXSPACES_WASM_APPS_DIR", &webapps_path);
 
     let reserved_port =
         std::net::TcpListener::bind("127.0.0.1:0").expect("Failed to reserve test port");
@@ -447,6 +440,7 @@ async fn test_node_startup_is_not_blocked_by_auto_deploy() {
 
     let node = Arc::new(
         NodeBuilder::new("auto-deploy-readiness-test")
+            .with_shared_db_connection_string(test_db.url())
             .with_listen_addr(&format!("127.0.0.1:{grpc_port}"))
             .build()
             .await,
@@ -458,46 +452,41 @@ async fn test_node_startup_is_not_blocked_by_auto_deploy() {
     });
 
     let http_addr = format!("127.0.0.1:{}", grpc_port);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut connected = false;
-    while Instant::now() < deadline {
-        if TcpStream::connect(&http_addr).is_ok() {
-            connected = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let connected = plexspaces_test_utils::net::wait_until_listening(
+        &http_addr,
+        super::test_helpers::HANG_GUARD,
+    )
+    .await;
 
     handle.abort();
-    if let Some(val) = original_value {
-        std::env::set_var(env_var_name, val);
-    } else {
-        std::env::remove_var(env_var_name);
-    }
 
     assert!(
         connected,
-        "HTTP gateway did not become reachable within 5 seconds while auto-deploy was configured"
+        "HTTP gateway never became reachable while auto-deploy was configured"
     );
 }
 
 #[tokio::test]
+#[serial]
 async fn test_node_startup_with_empty_wasm_apps_dir() {
     use plexspaces_node::NodeBuilder;
     use std::sync::Arc;
+
+    let test_db = TestDb::new();
 
     // Create empty temp directory
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
 
     // Set env var to empty directory
-    let env_var_name = "PLEXSPACES_WASM_APPS_DIR";
-    let original_value = std::env::var(env_var_name).ok();
-    std::env::set_var(env_var_name, temp_dir.path().to_str().unwrap());
+    let mut env = EnvGuard::new();
+    env.set("PLEXSPACES_WASM_APPS_DIR", temp_dir.path());
 
     // Create and start node - should not fail with empty directory
     let node = Arc::new(
         NodeBuilder::new("empty-dir-test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_listen_addr("127.0.0.1:0")
+            .with_auth_disabled()
             .build()
             .await,
     );
@@ -507,36 +496,33 @@ async fn test_node_startup_with_empty_wasm_apps_dir() {
         let _ = node_clone.start().await;
     });
 
-    // Wait for node to start
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    super::test_helpers::wait_for_node_registered(&node).await;
 
     // Node should have started successfully (no panic)
     // Just verify we can access the service locator
     let _ = node.service_locator();
 
-    // Cleanup
     handle.abort();
-    if let Some(val) = original_value {
-        std::env::set_var(env_var_name, val);
-    } else {
-        std::env::remove_var(env_var_name);
-    }
 }
 
 #[tokio::test]
+#[serial]
 async fn test_node_startup_with_nonexistent_wasm_apps_dir() {
     use plexspaces_node::NodeBuilder;
     use std::sync::Arc;
 
+    let test_db = TestDb::new();
+
     // Set env var to nonexistent directory
-    let env_var_name = "PLEXSPACES_WASM_APPS_DIR";
-    let original_value = std::env::var(env_var_name).ok();
-    std::env::set_var(env_var_name, "/nonexistent/path/that/does/not/exist");
+    let mut env = EnvGuard::new();
+    env.set("PLEXSPACES_WASM_APPS_DIR", "/nonexistent/path/that/does/not/exist");
 
     // Create and start node - should not fail, just log warning
     let node = Arc::new(
         NodeBuilder::new("nonexistent-dir-test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_listen_addr("127.0.0.1:0")
+            .with_auth_disabled()
             .build()
             .await,
     );
@@ -546,19 +532,12 @@ async fn test_node_startup_with_nonexistent_wasm_apps_dir() {
         let _ = node_clone.start().await;
     });
 
-    // Wait for node to start
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    super::test_helpers::wait_for_node_registered(&node).await;
 
     // Node should have started successfully (no panic)
     let _ = node.service_locator();
 
-    // Cleanup
     handle.abort();
-    if let Some(val) = original_value {
-        std::env::set_var(env_var_name, val);
-    } else {
-        std::env::remove_var(env_var_name);
-    }
 }
 
 #[test]

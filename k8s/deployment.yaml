@@ -2,7 +2,16 @@
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
 # Kubernetes Deployment for PlexSpaces Node
-# Demonstrates cloud-native deployment with health checks, graceful shutdown, and observability
+# Demonstrates cloud-native deployment with health checks, graceful shutdown, and observability.
+#
+# Authentication is ON. The container image defaults to authentication OFF for local
+# development, so this manifest sets PLEXSPACES_DISABLE_AUTH=0 and supplies the ES256 JWT key
+# from the `plexspaces-jwt` Secret; without that key the node refuses to start. Create the
+# Secret before applying (scripts/deploy-k8s.sh checks it):
+#   kubectl create secret generic plexspaces-jwt --from-file=jwt-es256.pem=certs/jwt-es256.pem
+# These pods do not form a cluster (pod names of a Deployment are not stable, so there are no
+# seed nodes); use k8s/statefulset.yaml for a cluster with persistent storage. The two files
+# use different `component` labels so a Service of one never selects pods of the other.
 
 apiVersion: apps/v1
 kind: Deployment
@@ -10,32 +19,41 @@ metadata:
   name: plexspaces-node
   labels:
     app: plexspaces
-    component: node
+    component: deployment-node
 spec:
   replicas: 3
   selector:
     matchLabels:
       app: plexspaces
-      component: node
+      component: deployment-node
   template:
     metadata:
       labels:
         app: plexspaces
-        component: node
+        component: deployment-node
     spec:
-      # Graceful shutdown period (matches drain timeout)
-      terminationGracePeriodSeconds: 30
-      
+      # Above the node's shutdown.global_timeout_seconds (30 by default), so the node ends its
+      # own shutdown before the kubelet kills the pod
+      terminationGracePeriodSeconds: 45
+
+      # Lets the non-root container user read the mounted Secret files (group-readable below).
+      securityContext:
+        fsGroup: 1000
+
       containers:
       - name: plexspaces
         image: plexspaces:latest
         imagePullPolicy: IfNotPresent
-        
+
+        # The image entrypoint starts the node with PLEXSPACES_NODE_ID, PLEXSPACES_LISTEN_ADDR
+        # and PLEXSPACES_RELEASE_CONFIG_PATH, so each pod gets its own id (the pod name) from the
+        # environment below. Do not add `args` with those flags: they would be given twice.
+
         ports:
         - name: grpc
           containerPort: 8000
           protocol: TCP
-        
+
         env:
         - name: PLEXSPACES_NODE_ID
           valueFrom:
@@ -45,11 +63,21 @@ spec:
           value: "0.0.0.0:8000"
         - name: RUST_LOG
           value: "info"
-        - name: PLEXSPACES_CLUSTER_SEED_NODES
-          value: "plexspaces-node-0.plexspaces-headless:8000"
-        
+
+        # Authentication on. Both values override the image's local-development defaults.
+        - name: PLEXSPACES_DISABLE_AUTH
+          value: "0"
+        - name: PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND
+          value: "0"
+        # ES256 key shared by every node, from the plexspaces-jwt Secret mounted below.
+        - name: PLEXSPACES_JWT_PRIVATE_KEY_FILE
+          value: "/app/jwt/jwt-es256.pem"
+
         # Health checks using gRPC health protocol
-        # Requires grpc_health_probe binary (included in image or sidecar)
+        # Requires grpc_health_probe binary (included in image or sidecar).
+        # The node answers the service names startup (startup complete), liveness (alive, not
+        # shutting down; ignores dependencies, so an outage never restarts the pod) and readiness
+        # (alive and critical dependencies healthy). An unlisted name reports UNKNOWN.
         startupProbe:
           exec:
             command:
@@ -60,7 +88,7 @@ spec:
           periodSeconds: 5
           timeoutSeconds: 3
           failureThreshold: 30  # 150 seconds total
-        
+
         livenessProbe:
           exec:
             command:
@@ -71,7 +99,7 @@ spec:
           periodSeconds: 10
           timeoutSeconds: 5
           failureThreshold: 3
-        
+
         readinessProbe:
           exec:
             command:
@@ -82,7 +110,7 @@ spec:
           periodSeconds: 5
           timeoutSeconds: 3
           failureThreshold: 3
-        
+
         resources:
           requests:
             cpu: 100m
@@ -90,28 +118,39 @@ spec:
           limits:
             cpu: 2000m
             memory: 2Gi
-        
+
         volumeMounts:
         - name: config
           mountPath: /app/config
           readOnly: true
+        - name: jwt
+          mountPath: /app/jwt
+          readOnly: true
+        # Not durable: an emptyDir is lost when the pod is rescheduled. Use statefulset.yaml
+        # for persistent volumes.
         - name: data
           mountPath: /app/data
-        
+
         # Security context (non-root user)
         securityContext:
           runAsNonRoot: true
           runAsUser: 1000
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: false  # May need write access for data
-      
+
       volumes:
       - name: config
         configMap:
           name: plexspaces-config
+      - name: jwt
+        secret:
+          secretName: plexspaces-jwt
+          # Group-readable (with fsGroup above) so uid 1000 can read it; the node accepts
+          # 0440 without a warning.
+          defaultMode: 0440
       - name: data
         emptyDir: {}
-      
+
       # Pod disruption budget (optional)
       # affinity:
       #   podAntiAffinity:
@@ -133,7 +172,7 @@ metadata:
   name: plexspaces
   labels:
     app: plexspaces
-    component: node
+    component: deployment-node
 spec:
   type: ClusterIP
   ports:
@@ -143,26 +182,7 @@ spec:
     protocol: TCP
   selector:
     app: plexspaces
-    component: node
-
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: plexspaces-headless
-  labels:
-    app: plexspaces
-    component: node
-spec:
-  clusterIP: None  # Headless service for stateful pods
-  ports:
-  - name: grpc
-    port: 8000
-    targetPort: 8000
-    protocol: TCP
-  selector:
-    app: plexspaces
-    component: node
+    component: deployment-node
 
 ---
 apiVersion: v1
@@ -172,17 +192,25 @@ metadata:
   labels:
     app: plexspaces
 data:
-  release.toml: |
-    [node]
-    id = "plexspaces-node"
-    listen_address = "0.0.0.0:8000"
-    
-    [runtime.grpc]
-    enabled = true
-    address = "0.0.0.0:8000"
-    max_connections = 100
-    
-    [runtime.health]
-    heartbeat_interval_seconds = 5
-    heartbeat_timeout_seconds = 10
-
+  # Mounted over /app/config, so this is the only file there. The node id and listen address
+  # come from the PLEXSPACES_NODE_ID and PLEXSPACES_LISTEN_ADDR variables (see env above). No storage providers are set: the shared
+  # database is SQLite under /app/data (the emptyDir above) and tuple spaces are in memory.
+  release.yaml: |
+    name: plexspaces
+    version: 1.0.0
+    node:
+      id: plexspaces-node
+      listen_address: 0.0.0.0:8000
+      cluster_seed_nodes: []
+    runtime:
+      grpc:
+        enabled: true
+        address: 0.0.0.0:8000
+        max_connections: 100
+      health:
+        heartbeat_interval_seconds: 5
+        heartbeat_timeout_seconds: 10
+      security:
+        disable_auth: false
+        jwt:
+          enable_jwt: true

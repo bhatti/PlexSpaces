@@ -61,7 +61,4 @@ Dockerfile*
 scripts/
 **/*.sh
 
-# Config files that are mounted as volumes
-config/release.yaml
-
 # Note: Makefile is NOT excluded - it's needed for proto generation

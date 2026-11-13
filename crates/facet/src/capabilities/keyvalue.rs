@@ -20,10 +20,10 @@
 //!
 //! Provides key-value storage capabilities to actors as a runtime-attachable facet.
 //! This replaces the need for a separate capability provider system.
-
-#[cfg(feature = "ddb-backend")]
-#[path = "keyvalue_ddb.rs"]
-pub mod keyvalue_ddb;
+//!
+//! The facet runs on any [`KeyValueStore`]. `KeyValueFacet::new` uses an in-memory store;
+//! pass a durable backend (for example `plexspaces_keyvalue::ddb::DynamoDBKVStore`) with
+//! [`KeyValueFacet::with_store`].
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -33,10 +33,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::{Facet, FacetError, InterceptResult};
-use plexspaces_common::RequestContextExt;
-
-#[cfg(feature = "ddb-backend")]
-pub use keyvalue_ddb::DynamoDBStore;
+use plexspaces_common::{RequestContext, RequestContextExt};
 
 /// Key-value store facet
 pub struct KeyValueFacet {
@@ -45,24 +42,25 @@ pub struct KeyValueFacet {
     /// Facet priority (immutable)
     priority: i32,
     /// Store implementation
-    store: Arc<RwLock<Box<dyn KeyValueStore>>>,
+    store: Arc<dyn KeyValueStore>,
     /// Configuration (parsed from config_value)
     config: KeyValueConfig,
     /// Metrics
     metrics: Arc<RwLock<KeyValueMetrics>>,
-    /// Tenant ID from API request (stored when facet is attached to actor, empty if not set)
-    tenant_id: std::sync::Mutex<String>,
-    /// Namespace from API request (stored when facet is attached to actor, empty if not set)
-    namespace: std::sync::Mutex<String>,
+    /// Request scope (tenant/namespace of the owning actor); set by `on_attach`
+    ctx: Option<RequestContext>,
 }
 
 /// Default priority for KeyValueFacet
 pub const KEYVALUE_FACET_DEFAULT_PRIORITY: i32 = 30;
 
 /// Configuration for key-value store facet
+///
+/// Every field has a default, so `{}` is a valid configuration; unknown keys are ignored.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KeyValueConfig {
-    /// Store type (memory, redis, dynamodb, etc.)
+    /// Store type (only "memory" is built in; use `KeyValueFacet::with_store` for others)
     pub store_type: String,
     /// Connection string (if applicable)
     pub connection_string: Option<String>,
@@ -234,195 +232,174 @@ impl KeyValueStore for MemoryStore {
     }
 }
 
-impl Default for KeyValueFacet {
-    fn default() -> Self {
-        Self::new(serde_json::json!({}), KEYVALUE_FACET_DEFAULT_PRIORITY)
+/// Reads the facet configuration; `null` means "all defaults", anything malformed is an error.
+fn parse_config(config: &Value) -> Result<KeyValueConfig, FacetError> {
+    if config.is_null() {
+        return Ok(KeyValueConfig::default());
     }
+    serde_json::from_value(config.clone())
+        .map_err(|e| FacetError::InvalidConfig(format!("invalid keyvalue configuration: {e}")))
+}
+
+/// Decodes a JSON operation argument.
+fn decode<T: serde::de::DeserializeOwned>(args: &[u8]) -> Result<T, FacetError> {
+    serde_json::from_slice(args).map_err(|e| FacetError::InvalidConfig(e.to_string()))
+}
+
+/// Encodes an operation result.
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, FacetError> {
+    serde_json::to_vec(value).map_err(|e| FacetError::InterceptionFailed(e.to_string()))
+}
+
+fn backend_error(e: KeyValueStoreError) -> FacetError {
+    FacetError::InterceptionFailed(e.to_string())
+}
+
+#[derive(Deserialize)]
+struct SetArgs {
+    key: String,
+    value: Vec<u8>,
+    ttl: Option<u64>,
 }
 
 impl KeyValueFacet {
-    /// Create a new key-value facet with default in-memory store
-    pub fn new(config: Value, priority: i32) -> Self {
-        let config_clone = config.clone();
-        let kv_config = serde_json::from_value::<KeyValueConfig>(config_clone)
-            .unwrap_or_else(|_| KeyValueConfig::default());
-        Self::with_config_internal(kv_config, config, priority).unwrap_or_else(|_| {
-            // Fallback to default if config parsing fails
-            KeyValueFacet {
-                config_value: serde_json::json!({}),
-                priority,
-                store: Arc::new(RwLock::new(Box::new(MemoryStore {
-                    data: Arc::new(RwLock::new(HashMap::new())),
-                }))),
-                config: KeyValueConfig::default(),
-                metrics: Arc::new(RwLock::new(KeyValueMetrics::default())),
-                tenant_id: std::sync::Mutex::new(String::new()),
-                namespace: std::sync::Mutex::new(String::new()),
-            }
-        })
+    /// Create a key-value facet with the built-in in-memory store.
+    ///
+    /// ## Errors
+    /// [`FacetError::InvalidConfig`] when `config` does not parse as [`KeyValueConfig`] or names
+    /// a store type other than `"memory"`.
+    pub fn new(config: Value, priority: i32) -> Result<Self, FacetError> {
+        let kv_config = parse_config(&config)?;
+        Self::with_config_internal(kv_config, config, priority)
     }
 
-    /// Internal helper to create with specific configuration
+    /// Builds the store named by `config.store_type`, then the facet around it.
     fn with_config_internal(
         config: KeyValueConfig,
         config_value: Value,
         priority: i32,
     ) -> Result<Self, FacetError> {
-        let store: Box<dyn KeyValueStore> = match config.store_type.as_str() {
-            "memory" => Box::new(MemoryStore {
+        let store: Arc<dyn KeyValueStore> = match config.store_type.as_str() {
+            "memory" => Arc::new(MemoryStore {
                 data: Arc::new(RwLock::new(HashMap::new())),
             }),
-            #[cfg(feature = "ddb-backend")]
-            "dynamodb" => {
-                // DynamoDB store requires async initialization
-                // For now, we'll create it synchronously with default config
-                // In production, this should be initialized properly
-                return Err(FacetError::InvalidConfig(
-                    "DynamoDB store requires async initialization. Use DynamoDBStore::new() directly.".to_string()
-                ));
-            }
-            _ => {
+            other => {
                 return Err(FacetError::InvalidConfig(format!(
-                    "Unknown store type: {}",
-                    config.store_type
+                    "Unknown store type: {other}"
                 )))
             }
         };
+        Ok(Self::build(store, config, config_value, priority))
+    }
 
-        Ok(KeyValueFacet {
+    /// The single place a facet value is assembled.
+    fn build(
+        store: Arc<dyn KeyValueStore>,
+        config: KeyValueConfig,
+        config_value: Value,
+        priority: i32,
+    ) -> Self {
+        KeyValueFacet {
             config_value,
             priority,
-            store: Arc::new(RwLock::new(store)),
+            store,
             config,
             metrics: Arc::new(RwLock::new(KeyValueMetrics::default())),
-            tenant_id: std::sync::Mutex::new(String::new()),
-            namespace: std::sync::Mutex::new(String::new()),
-        })
+            ctx: None,
+        }
+    }
+
+    /// Create a key-value facet backed by `store` (any [`KeyValueStore`] implementation).
+    ///
+    /// ## Errors
+    /// [`FacetError::InvalidConfig`] when `config` does not parse as [`KeyValueConfig`].
+    pub fn with_store(
+        store: Arc<dyn KeyValueStore>,
+        config: Value,
+        priority: i32,
+    ) -> Result<Self, FacetError> {
+        let kv_config = parse_config(&config)?;
+        Ok(Self::build(store, kv_config, config, priority))
     }
 
     /// Create with specific configuration
     pub fn with_config(config: KeyValueConfig) -> Result<Self, FacetError> {
-        let config_value = serde_json::to_value(&config).unwrap_or(serde_json::json!({}));
+        let config_value = serde_json::to_value(&config)
+            .map_err(|e| FacetError::InvalidConfig(e.to_string()))?;
         Self::with_config_internal(config, config_value, KEYVALUE_FACET_DEFAULT_PRIORITY)
     }
 
-    /// Handle KV operations
-    ///
-    /// Uses tenant_id/namespace stored when facet was attached (from API request).
-    /// Falls back to empty strings if not set (which will use defaults from node config).
+    /// Runs one `kv_*` operation under the owning actor's tenant and namespace.
     async fn handle_kv_operation(&self, method: &str, args: &[u8]) -> Result<Vec<u8>, FacetError> {
-        // Get tenant_id/namespace from stored values (set during facet attachment from API request)
-        let tenant_id = self.tenant_id.lock().unwrap().clone();
-        let namespace = self.namespace.lock().unwrap().clone();
-        // Use empty strings if not set (will use defaults from node config in RequestContext)
-        let ctx = plexspaces_common::RequestContext::new_without_auth(
-            if tenant_id.is_empty() {
-                String::new()
-            } else {
-                tenant_id
-            },
-            if namespace.is_empty() {
-                String::new()
-            } else {
-                namespace
-            },
-        );
-
+        let ctx = self.ctx.as_ref().ok_or_else(|| {
+            FacetError::InvalidConfig("KeyValueFacet used before it was attached".to_string())
+        })?;
         match method {
-            "kv_get" => {
-                let key: String = serde_json::from_slice(args)
-                    .map_err(|e| FacetError::InvalidConfig(e.to_string()))?;
+            "kv_get" => self.get(ctx, args).await,
+            "kv_set" => self.set(ctx, args).await,
+            "kv_delete" => self.delete(ctx, args).await,
+            "kv_exists" => self.exists(ctx, args).await,
+            "kv_list" => self.list(ctx, args).await,
+            other => Err(FacetError::InvalidConfig(format!(
+                "unknown keyvalue operation: {other}"
+            ))),
+        }
+    }
 
-                let mut metrics = self.metrics.write().await;
-                metrics.gets += 1;
-
-                let store = self.store.read().await;
-                match store.get(&ctx, &key).await {
-                    Ok(Some(value)) => {
-                        metrics.hits += 1;
-                        Ok(value)
-                    }
-                    Ok(None) => {
-                        metrics.misses += 1;
-                        Ok(vec![])
-                    }
-                    Err(e) => Err(FacetError::InterceptionFailed(e.to_string())),
-                }
+    async fn get(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let key: String = decode(args)?;
+        let found = self.store.get(ctx, &key).await.map_err(backend_error)?;
+        let mut metrics = self.metrics.write().await;
+        metrics.gets += 1;
+        match found {
+            Some(value) => {
+                metrics.hits += 1;
+                Ok(value)
             }
-            "kv_set" => {
-                #[derive(Deserialize)]
-                struct SetArgs {
-                    key: String,
-                    value: Vec<u8>,
-                    ttl: Option<u64>,
-                }
-
-                let args: SetArgs = serde_json::from_slice(args)
-                    .map_err(|e| FacetError::InvalidConfig(e.to_string()))?;
-
-                self.metrics.write().await.sets += 1;
-
-                let store = self.store.read().await;
-                let effective_ttl = args.ttl.or(self.config.default_ttl);
-                if let Some(ttl_secs) = effective_ttl {
-                    store
-                        .put_with_ttl(
-                            &ctx,
-                            &args.key,
-                            args.value,
-                            std::time::Duration::from_secs(ttl_secs),
-                        )
-                        .await
-                        .map_err(|e| FacetError::InterceptionFailed(e.to_string()))?;
-                } else {
-                    store
-                        .put(&ctx, &args.key, args.value)
-                        .await
-                        .map_err(|e| FacetError::InterceptionFailed(e.to_string()))?;
-                }
-
+            None => {
+                metrics.misses += 1;
                 Ok(vec![])
             }
-            "kv_delete" => {
-                let key: String = serde_json::from_slice(args)
-                    .map_err(|e| FacetError::InvalidConfig(e.to_string()))?;
-
-                self.metrics.write().await.deletes += 1;
-
-                let store = self.store.read().await;
-                store
-                    .delete(&ctx, &key)
-                    .await
-                    .map_err(|e| FacetError::InterceptionFailed(e.to_string()))?;
-
-                Ok(serde_json::to_vec(&true).unwrap())
-            }
-            "kv_exists" => {
-                let key: String = serde_json::from_slice(args)
-                    .map_err(|e| FacetError::InvalidConfig(e.to_string()))?;
-
-                let store = self.store.read().await;
-                let exists = store
-                    .exists(&ctx, &key)
-                    .await
-                    .map_err(|e| FacetError::InterceptionFailed(e.to_string()))?;
-
-                Ok(serde_json::to_vec(&exists).unwrap())
-            }
-            "kv_list" => {
-                let prefix: String = serde_json::from_slice(args)
-                    .map_err(|e| FacetError::InvalidConfig(e.to_string()))?;
-
-                let store = self.store.read().await;
-                let keys = store
-                    .list_keys(&ctx, &prefix)
-                    .await
-                    .map_err(|e| FacetError::InterceptionFailed(e.to_string()))?;
-
-                Ok(serde_json::to_vec(&keys).unwrap())
-            }
-            _ => Ok(vec![]),
         }
+    }
+
+    async fn set(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let args: SetArgs = decode(args)?;
+        self.metrics.write().await.sets += 1;
+        match args.ttl.or(self.config.default_ttl) {
+            Some(ttl_secs) => {
+                let ttl = std::time::Duration::from_secs(ttl_secs);
+                self.store
+                    .put_with_ttl(ctx, &args.key, args.value, ttl)
+                    .await
+            }
+            None => self.store.put(ctx, &args.key, args.value).await,
+        }
+        .map_err(backend_error)?;
+        Ok(vec![])
+    }
+
+    async fn delete(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let key: String = decode(args)?;
+        self.metrics.write().await.deletes += 1;
+        self.store.delete(ctx, &key).await.map_err(backend_error)?;
+        encode(&true)
+    }
+
+    async fn exists(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let key: String = decode(args)?;
+        let exists = self.store.exists(ctx, &key).await.map_err(backend_error)?;
+        encode(&exists)
+    }
+
+    async fn list(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let prefix: String = decode(args)?;
+        let keys = self
+            .store
+            .list_keys(ctx, &prefix)
+            .await
+            .map_err(backend_error)?;
+        encode(&keys)
     }
 }
 
@@ -441,23 +418,9 @@ impl Facet for KeyValueFacet {
     }
 
     async fn on_attach(&mut self, actor_id: &str, config: Value) -> Result<(), FacetError> {
-        // Extract tenant_id/namespace from config if available (passed from actor context)
-        // These come from the API request (HTTP/gRPC), not ServiceLocator defaults
-        if let Some(config_obj) = config.as_object() {
-            if let Some(tenant_id_val) = config_obj.get("_tenant_id") {
-                if let Some(tenant_id) = tenant_id_val.as_str() {
-                    *self.tenant_id.lock().unwrap() = tenant_id.to_string();
-                    tracing::debug!(actor_id = %actor_id, tenant_id = %tenant_id, "KeyValueFacet: Stored tenant_id from API request");
-                }
-            }
-            if let Some(namespace_val) = config_obj.get("_namespace") {
-                if let Some(namespace) = namespace_val.as_str() {
-                    *self.namespace.lock().unwrap() = namespace.to_string();
-                    tracing::debug!(actor_id = %actor_id, namespace = %namespace, "KeyValueFacet: Stored namespace from API request");
-                }
-            }
-        }
-        tracing::trace!(actor_id = %actor_id, "KeyValue capability attached to actor");
+        let (tenant_id, namespace) = super::attach_scope("KeyValueFacet", &config)?;
+        tracing::debug!(actor_id = %actor_id, tenant_id = %tenant_id, namespace = %namespace, "KeyValueFacet attached");
+        self.ctx = Some(RequestContext::new_without_auth(tenant_id, namespace));
         Ok(())
     }
 
@@ -477,6 +440,7 @@ impl Facet for KeyValueFacet {
             hit_rate = %format!("{:.2}%", hit_rate),
             "KeyValue metrics on detach"
         );
+        self.ctx = None;
         Ok(())
     }
 
@@ -532,50 +496,31 @@ impl Facet for KeyValueFacet {
 mod tests {
     use super::*;
 
+    fn scope() -> Value {
+        serde_json::json!({"_tenant_id": "tenant-a", "_namespace": "ns-a"})
+    }
+
+    async fn call(facet: &KeyValueFacet, method: &str, args: &Value) -> Vec<u8> {
+        match facet
+            .before_method(method, &serde_json::to_vec(args).unwrap(), &HashMap::new())
+            .await
+            .unwrap()
+        {
+            InterceptResult::ShortCircuit(data) => data,
+            other => panic!("expected short circuit, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn test_keyvalue_facet() {
-        let mut facet = KeyValueFacet::new(serde_json::json!({}), 50);
+        let mut facet = KeyValueFacet::new(serde_json::json!({}), 50).unwrap();
+        facet.on_attach("test-actor", scope()).await.unwrap();
 
-        // Attach to actor
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
+        let set = serde_json::json!({"key": "test_key", "value": vec![1, 2, 3], "ttl": null});
+        assert!(call(&facet, "kv_set", &set).await.is_empty());
+        let value = call(&facet, "kv_get", &serde_json::json!("test_key")).await;
+        assert_eq!(value, vec![1, 2, 3]);
 
-        // Test set operation
-        let set_args = serde_json::json!({
-            "key": "test_key",
-            "value": vec![1, 2, 3],
-            "ttl": null
-        });
-
-        let result = facet
-            .before_method(
-                "kv_set",
-                serde_json::to_vec(&set_args).unwrap().as_slice(),
-                &std::collections::HashMap::new(),
-            )
-            .await
-            .unwrap();
-
-        assert!(matches!(result, InterceptResult::ShortCircuit(_)));
-
-        // Test get operation
-        let get_args = serde_json::json!("test_key");
-        let result = facet
-            .before_method(
-                "kv_get",
-                serde_json::to_vec(&get_args).unwrap().as_slice(),
-                &std::collections::HashMap::new(),
-            )
-            .await
-            .unwrap();
-
-        match result {
-            InterceptResult::ShortCircuit(data) => {
-                assert!(!data.is_empty());
-            }
-            _ => panic!("Expected short circuit"),
-        }
-
-        // Check metrics
         let state = facet.get_state().unwrap();
         assert_eq!(state["sets"], 1);
         assert_eq!(state["gets"], 1);
@@ -583,8 +528,105 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_facet_type() {
-        let facet = KeyValueFacet::new(serde_json::json!({}), 50);
+    async fn exists_list_and_delete_round_trip() {
+        let mut facet = KeyValueFacet::new(Value::Null, 50).unwrap();
+        facet.on_attach("a", scope()).await.unwrap();
+        let set = serde_json::json!({"key": "p/k", "value": vec![1], "ttl": 30});
+        call(&facet, "kv_set", &set).await;
+
+        assert_eq!(call(&facet, "kv_exists", &serde_json::json!("p/k")).await, b"true");
+        assert_eq!(call(&facet, "kv_list", &serde_json::json!("p/")).await, br#"["p/k"]"#);
+        assert_eq!(call(&facet, "kv_delete", &serde_json::json!("p/k")).await, b"true");
+        assert_eq!(call(&facet, "kv_exists", &serde_json::json!("p/k")).await, b"false");
+        assert!(call(&facet, "kv_get", &serde_json::json!("p/k")).await.is_empty());
+        assert_eq!(facet.get_state().unwrap()["misses"], 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_operation_and_unattached_use_are_errors() {
+        let mut facet = KeyValueFacet::new(serde_json::json!({}), 50).unwrap();
+        let before = facet.before_method("kv_get", b"\"k\"", &HashMap::new()).await;
+        assert!(matches!(before, Err(FacetError::InvalidConfig(_))));
+
+        facet.on_attach("a", scope()).await.unwrap();
+        let unknown = facet.before_method("kv_nope", b"{}", &HashMap::new()).await;
+        assert!(matches!(unknown, Err(FacetError::InvalidConfig(_))));
+        facet.on_detach("a").await.unwrap();
+        let detached = facet.before_method("kv_get", b"\"k\"", &HashMap::new()).await;
+        assert!(matches!(detached, Err(FacetError::InvalidConfig(_))));
+    }
+
+    #[tokio::test]
+    async fn attach_requires_non_empty_tenant_and_a_namespace() {
+        for config in [
+            Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"_tenant_id": "", "_namespace": "ns"}),
+            serde_json::json!({"_tenant_id": "t"}),
+        ] {
+            let mut facet = KeyValueFacet::new(serde_json::json!({}), 50).unwrap();
+            assert!(matches!(
+                facet.on_attach("a", config).await,
+                Err(FacetError::InvalidConfig(_))
+            ));
+        }
+        let mut facet = KeyValueFacet::new(serde_json::json!({}), 50).unwrap();
+        let empty_namespace = serde_json::json!({"_tenant_id": "t", "_namespace": ""});
+        assert!(facet.on_attach("a", empty_namespace).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn with_store_uses_the_supplied_backend() {
+        let backend = Arc::new(MemoryStore {
+            data: Arc::new(RwLock::new(HashMap::new())),
+        });
+        let mut facet =
+            KeyValueFacet::with_store(backend.clone(), serde_json::json!({}), 50).unwrap();
+        facet.on_attach("a", scope()).await.unwrap();
+        let set = serde_json::json!({"key": "k", "value": vec![7], "ttl": null});
+
+        call(&facet, "kv_set", &set).await;
+
+        let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "ns-a".to_string());
+        assert_eq!(backend.get(&ctx, "k").await.unwrap(), Some(vec![7]));
+    }
+
+    #[test]
+    fn unknown_store_type_is_rejected() {
+        let config = KeyValueConfig {
+            store_type: "dynamodb".to_string(),
+            ..KeyValueConfig::default()
+        };
+        assert!(matches!(
+            KeyValueFacet::with_config(config),
+            Err(FacetError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            KeyValueFacet::new(serde_json::json!({"store_type": "dynamodb"}), 1),
+            Err(FacetError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_config_is_an_error_not_silently_defaulted() {
+        let bad_type = serde_json::json!({"cache_size": "many"});
+        assert!(matches!(
+            KeyValueFacet::new(bad_type.clone(), 1),
+            Err(FacetError::InvalidConfig(_))
+        ));
+        let store = Arc::new(MemoryStore {
+            data: Arc::new(RwLock::new(HashMap::new())),
+        });
+        assert!(matches!(
+            KeyValueFacet::with_store(store, bad_type, 1),
+            Err(FacetError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn test_facet_type() {
+        let facet = KeyValueFacet::new(serde_json::json!({}), 50).unwrap();
         assert_eq!(facet.facet_type(), "keyvalue");
+        assert_eq!(facet.get_priority(), 50);
     }
 }

@@ -12,7 +12,7 @@ use plexspaces_actor::{
     GrpcConnectionManager, GrpcNodeTransportClient, InitializableServiceLocator, NodeRegistryTrait,
     ObjectRegistry as CoreObjectRegistry, ServiceLocator,
 };
-use plexspaces_object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::node::v1::{
     node_service_client::NodeServiceClient, node_service_server::NodeServiceServer,
     ConnectNodesRequest, ListConnectedNodesRequest, NodeConfig, ReleaseSpec, SecurityConfig,
@@ -42,7 +42,7 @@ async fn spawn_gossip_node(
     let local_http_addr = format!("http://127.0.0.1:{}", grpc_addr.port());
 
     let object_repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .map_err(|e| e.to_string())?,
     );
@@ -61,6 +61,7 @@ async fn spawn_gossip_node(
         local_http_addr.clone(),
         nr_config,
         None,
+        Arc::new(plexspaces_common::SystemClock),
     ));
 
     let service_locator: Arc<ServiceLocatorImpl> = Arc::new(ServiceLocatorImpl::new());
@@ -79,8 +80,12 @@ async fn spawn_gossip_node(
         .register_node_registry(node_registry.clone())
         .await;
 
-    let sl_trait: Arc<dyn ServiceLocator> = service_locator.clone();
-    let grpc_node = Arc::new(GrpcNodeTransportClient::new(sl_trait));
+    let grpc_node = Arc::new(GrpcNodeTransportClient::new(
+        service_locator
+            .get_grpc_connection_manager()
+            .await
+            .expect("connection manager registered above"),
+    ));
     service_locator
         .register_node_transport_client(grpc_node)
         .await;
@@ -93,6 +98,10 @@ async fn spawn_gossip_node(
     };
     service_locator.register_node_config(node_config).await;
 
+    let host_metrics = Arc::new(plexspaces_services::host_metrics::HostMetricsSampler::new());
+    let process_sampler = Arc::new(std::sync::Mutex::new(
+        plexspaces_actor::ProcessResourceSampler::new().expect("current process"),
+    ));
     let node_service: NodeServiceImpl = if let Some(cluster) = release_cluster {
         let release = ReleaseSpec {
             name: "integration".into(),
@@ -106,9 +115,22 @@ async fn spawn_gossip_node(
             }),
             ..Default::default()
         };
-        NodeServiceImpl::with_release_spec(service_locator.clone(), node_id.to_string(), release)
+        NodeServiceImpl::with_release_spec(
+            service_locator.clone(),
+            node_id.to_string(),
+            release,
+            tokio::time::Instant::now(),
+            host_metrics,
+            process_sampler,
+        )
     } else {
-        NodeServiceImpl::new(service_locator.clone(), node_id.to_string())
+        NodeServiceImpl::new(
+            service_locator.clone(),
+            node_id.to_string(),
+            tokio::time::Instant::now(),
+            host_metrics,
+            process_sampler,
+        )
     };
 
     node_registry

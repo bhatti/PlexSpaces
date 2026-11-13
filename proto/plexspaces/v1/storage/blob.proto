@@ -26,13 +26,16 @@
 // This service provides the infrastructure layer for storing large binary objects:
 // - **Blob Storage**: Actual binary data stored in S3-compatible backend
 // - **Metadata Storage**: BlobMetadata stored in SQL (SQLite/PostgreSQL) for querying
-// - **Multi-tenancy**: Isolation via tenant_id and namespace
+// - **Multi-tenancy**: Isolation via the verified caller's tenant and namespace
 // - **Path Structure**: /plexspaces/{tenant_id}/{namespace}/{blob_id}
 //
 // ## Design Decisions
 // - **Separate metadata from blob**: Metadata in SQL for querying, blob in object store
-// - **SHA256 for deduplication**: Same content = same blob_id
-// - **Tenant/Namespace isolation**: All operations scoped to tenant_id + namespace
+// - **Name-addressed replacement**: Uploading an existing name replaces that blob; identical
+//   bytes under the same name only refresh the metadata
+// - **Tenant/Namespace isolation**: Every operation is scoped to the exact tenant and namespace
+//   of the verified caller identity (an empty namespace is a valid scope); requests never carry
+//   a tenant or namespace
 // - **Presigned URLs**: For direct client-to-storage uploads/downloads
 
 syntax = "proto3";
@@ -70,7 +73,6 @@ message BlobMetadata {
       required: [
         "blob_id",
         "tenant_id",
-        "namespace",
         "name",
         "sha256",
         "content_length"
@@ -97,15 +99,8 @@ message BlobMetadata {
     }
   ];
 
-  // Namespace within tenant (e.g., "production", "staging", "dev")
-  string namespace = 3 [
-    (google.api.field_behavior) = REQUIRED,
-    (buf.validate.field).string = {
-      min_len: 1
-      max_len: 32
-      pattern: "^[a-z0-9][a-z0-9-]*[a-z0-9]$"
-    }
-  ];
+  // Namespace within tenant (e.g., "production", "staging", "dev"). Empty is a valid scope.
+  string namespace = 3 [(buf.validate.field).string = {max_len: 32}];
 
   // Display name for the blob
   string name = 4 [
@@ -234,35 +229,17 @@ message UploadBlobRequest {
     json_schema: {
       title: "Upload Blob Request"
       description: "Request to upload a blob"
-      required: [
-        "tenant_id",
-        "namespace",
-        "name"
-      ]
+      required: ["name"]
     }
   };
 
-  // Tenant ID
-  string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  string tenant_id = 2 [
-    (google.api.field_behavior) = REQUIRED,
-    (buf.validate.field).string = {
-      min_len: 1
-      max_len: 64
-    }
-  ];
+  // The blob is stored in the tenant and namespace of the verified caller identity;
+  // the request carries neither.
 
-  // Namespace
-  string namespace = 3 [
-    (google.api.field_behavior) = REQUIRED,
-    (buf.validate.field).string = {
-      min_len: 1
-      max_len: 32
-    }
-  ];
+  string request_id = 1 [(buf.validate.field).string.max_len = 40];
 
   // Blob name
-  string name = 4 [
+  string name = 2 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
       min_len: 1
@@ -271,25 +248,25 @@ message UploadBlobRequest {
   ];
 
   // Content type (optional, will be detected if not provided)
-  string content_type = 5 [(buf.validate.field).string = {max_len: 128}];
+  string content_type = 3 [(buf.validate.field).string = {max_len: 128}];
 
   // Blob group (optional)
-  string blob_group = 6 [(buf.validate.field).string = {max_len: 128}];
+  string blob_group = 4 [(buf.validate.field).string = {max_len: 128}];
 
   // Blob kind (optional)
-  string kind = 7 [(buf.validate.field).string = {max_len: 64}];
+  string kind = 5 [(buf.validate.field).string = {max_len: 64}];
 
   // Custom metadata
-  map<string, string> metadata = 8;
+  map<string, string> metadata = 6;
 
   // Custom tags
-  map<string, string> tags = 9;
+  map<string, string> tags = 7;
 
   // Expiration duration (optional)
-  google.protobuf.Duration expires_after = 10;
+  google.protobuf.Duration expires_after = 8;
 
   // Blob data (for gRPC streaming or HTTP body)
-  bytes data = 11;
+  bytes data = 9;
 }
 
 // Upload blob response
@@ -325,11 +302,7 @@ message DownloadBlobRequest {
     }
   ];
 
-  // Tenant ID (for authorization)
-  string tenant_id = 3 [(buf.validate.field).string = {max_len: 64}];
-
-  // Namespace (for authorization)
-  string namespace = 4 [(buf.validate.field).string = {max_len: 32}];
+  // The scope is the verified caller identity; the request carries no tenant or namespace.
 }
 
 // Download blob response (streaming)
@@ -368,9 +341,7 @@ message GetBlobMetadataRequest {
     }
   ];
 
-  string tenant_id = 3 [(buf.validate.field).string = {max_len: 64}];
-
-  string namespace = 4 [(buf.validate.field).string = {max_len: 32}];
+  // The scope is the verified caller identity; the request carries no tenant or namespace.
 }
 
 // Get blob metadata response
@@ -392,44 +363,28 @@ message ListBlobsRequest {
     json_schema: {
       title: "List Blobs Request"
       description: "Request to list blobs with filtering"
-      required: [
-        "tenant_id",
-        "namespace"
-      ]
     }
   };
 
-  string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  string tenant_id = 2 [
-    (google.api.field_behavior) = REQUIRED,
-    (buf.validate.field).string = {
-      min_len: 1
-      max_len: 64
-    }
-  ];
+  // Only blobs in the verified caller's tenant and namespace are listed; the request carries
+  // neither.
 
-  string namespace = 3 [
-    (google.api.field_behavior) = REQUIRED,
-    (buf.validate.field).string = {
-      min_len: 1
-      max_len: 32
-    }
-  ];
+  string request_id = 1 [(buf.validate.field).string.max_len = 40];
 
   // Filter by name (prefix match)
-  string name_prefix = 4 [(buf.validate.field).string = {max_len: 512}];
+  string name_prefix = 2 [(buf.validate.field).string = {max_len: 512}];
 
   // Filter by blob_group
-  string blob_group = 5 [(buf.validate.field).string = {max_len: 128}];
+  string blob_group = 3 [(buf.validate.field).string = {max_len: 128}];
 
   // Filter by kind
-  string kind = 6 [(buf.validate.field).string = {max_len: 64}];
+  string kind = 4 [(buf.validate.field).string = {max_len: 64}];
 
   // Filter by SHA256
-  string sha256 = 7 [(buf.validate.field).string = {max_len: 64}];
+  string sha256 = 5 [(buf.validate.field).string = {max_len: 64}];
 
   // Pagination
-  plexspaces.common.v1.PageRequest page = 8;
+  plexspaces.common.v1.PageRequest page = 6;
 }
 
 // List blobs response
@@ -465,9 +420,7 @@ message DeleteBlobRequest {
     }
   ];
 
-  string tenant_id = 3 [(buf.validate.field).string = {max_len: 64}];
-
-  string namespace = 4 [(buf.validate.field).string = {max_len: 32}];
+  // The scope is the verified caller identity; the request carries no tenant or namespace.
 }
 
 // Delete blob response
@@ -517,9 +470,7 @@ message GeneratePresignedUrlRequest {
   // Expiration duration (default: 1 hour)
   google.protobuf.Duration expires_after = 4;
 
-  string tenant_id = 5 [(buf.validate.field).string = {max_len: 64}];
-
-  string namespace = 6 [(buf.validate.field).string = {max_len: 32}];
+  // The scope is the verified caller identity; the request carries no tenant or namespace.
 }
 
 // Generate presigned URL response
@@ -534,6 +485,26 @@ message GeneratePresignedUrlResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   string url = 2;
   google.protobuf.Timestamp expires_at = 3;
+}
+
+// Error codes of blob operations. Each code has ONE fixed gRPC status and HTTP status; the
+// blob crate holds the only table (decision: one code per client-visible cause, so backend
+// failures never reveal which backend failed; see docs/detailed-design.md "Error codes").
+enum BlobErrorCode {
+  BLOB_ERROR_UNSPECIFIED = 0;
+  // The blob does not exist in the caller's scope (gRPC NOT_FOUND, HTTP 404).
+  BLOB_ERROR_NOT_FOUND = 1;
+  // The request is malformed or violates a constraint (gRPC INVALID_ARGUMENT, HTTP 400).
+  BLOB_ERROR_INVALID_INPUT = 2;
+  // The payload exceeds the size limit (gRPC RESOURCE_EXHAUSTED, HTTP 413).
+  BLOB_ERROR_PAYLOAD_TOO_LARGE = 3;
+  // No verified identity, or the identity has no tenant (gRPC UNAUTHENTICATED, HTTP 401).
+  BLOB_ERROR_UNAUTHENTICATED = 4;
+  // The caller's namespace grant does not cover the namespace (gRPC PERMISSION_DENIED, HTTP 403).
+  BLOB_ERROR_PERMISSION_DENIED = 5;
+  // Any backend failure: configuration, storage, repository, SQL, object store, IO or
+  // serialization (gRPC INTERNAL, HTTP 500). The detail is logged and never returned.
+  BLOB_ERROR_INTERNAL = 6;
 }
 
 // Blob Storage Service

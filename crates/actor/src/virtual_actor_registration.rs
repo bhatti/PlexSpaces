@@ -92,10 +92,11 @@ pub struct VirtualActorTypeSpec<'a> {
     pub proto_facets: Option<&'a [ProtoFacet]>,
     /// Optional actor runtime configuration.
     pub actor_config: Option<ActorConfig>,
-    /// Optional tenant ID; defaults to empty for type-level registration.
-    pub tenant_id: Option<String>,
-    /// Optional JSON init-config template (`{"args": {…}}` or flat `{"k": "v"}`).
-    pub init_config_template: Option<Vec<u8>>,
+    /// Tenant the virtual actor type belongs to; required, because activation re-spawns
+    /// instances under it.
+    pub tenant_id: String,
+    /// Init arguments handed to the actor at activation (`ActorSpawnSpec.args`).
+    pub args: HashMap<String, String>,
 }
 
 /// Register a virtual actor type consistently across all entry points.
@@ -103,7 +104,7 @@ pub struct VirtualActorTypeSpec<'a> {
 /// Convenience wrapper that constructs an `ActorSpawnSpec` from [`VirtualActorTypeSpec`]
 /// and delegates to `register_virtual_actor_definition`.
 pub async fn register_virtual_actor_type_consistent(
-    service_locator: &std::sync::Arc<dyn crate::ServiceLocator>,
+    manager: &crate::VirtualActorManager,
     spec: VirtualActorTypeSpec<'_>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let VirtualActorTypeSpec {
@@ -114,10 +115,9 @@ pub async fn register_virtual_actor_type_consistent(
         proto_facets,
         actor_config,
         tenant_id,
-        init_config_template,
+        args,
     } = spec;
     let effective_proto_facets = proto_facets_for_registration(facets, proto_facets);
-    let args = extract_args_from_template(init_config_template.as_deref());
     // behavior_kind is not known at this call site — callers that know it should call
     // register_virtual_actor_definition directly with a fully-formed ActorSpawnSpec.
     let spawn_spec = ActorSpawnSpec {
@@ -127,7 +127,7 @@ pub async fn register_virtual_actor_type_consistent(
         }),
         role: String::new(),
         namespace,
-        tenant_id: tenant_id.unwrap_or_default(),
+        tenant_id,
         behavior_kind: String::new(),
         args,
         facets: effective_proto_facets,
@@ -136,54 +136,7 @@ pub async fn register_virtual_actor_type_consistent(
         visibility: 0,
         ..Default::default()
     };
-    register_virtual_actor_definition(service_locator, spawn_spec).await
-}
-
-/// Extract `HashMap<String,String>` args from a JSON init-config template.
-///
-/// Supports two formats:
-///   `{"args": {"k": "v"}}` — canonical nested form
-///   `{"k": "v"}` — flat top-level scalars (legacy test helpers)
-/// Meta fields (actor_id, actor_type, role, behavior_kind, args) are excluded.
-fn extract_args_from_template(template: Option<&[u8]>) -> HashMap<String, String> {
-    const META: &[&str] = &["actor_id", "actor_type", "role", "behavior_kind", "args"];
-    template
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
-        .and_then(|v| {
-            let obj = v.as_object()?;
-            if let Some(serde_json::Value::Object(map)) = obj.get("args") {
-                return Some(
-                    map.iter()
-                        .map(|(k, v)| {
-                            let s = match v {
-                                serde_json::Value::String(s) => s.clone(),
-                                _ => v.to_string(),
-                            };
-                            (k.clone(), s)
-                        })
-                        .collect(),
-                );
-            }
-            let flat: HashMap<String, String> = obj
-                .iter()
-                .filter(|(k, _)| !META.contains(&k.as_str()))
-                .filter_map(|(k, v)| {
-                    let s = match v {
-                        serde_json::Value::String(s) => s.clone(),
-                        serde_json::Value::Number(n) => n.to_string(),
-                        serde_json::Value::Bool(b) => b.to_string(),
-                        _ => return None,
-                    };
-                    Some((k.clone(), s))
-                })
-                .collect();
-            if flat.is_empty() {
-                None
-            } else {
-                Some(flat)
-            }
-        })
-        .unwrap_or_default()
+    register_virtual_actor_definition(manager, spawn_spec).await
 }
 
 /// Register a virtual actor definition using `ActorSpawnSpec` as the single source of truth.
@@ -193,23 +146,17 @@ fn extract_args_from_template(template: Option<&[u8]>) -> HashMap<String, String
 /// Stores the spec in `VirtualActorManager` so `wasm_init_payload` can derive init bytes at
 /// activation time without any intermediate JSON encoding.
 pub async fn register_virtual_actor_definition(
-    service_locator: &std::sync::Arc<dyn crate::ServiceLocator>,
+    manager: &crate::VirtualActorManager,
     spec: ActorSpawnSpec,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let actor_type = spec
         .identity
         .as_ref()
-        .map(|id| id.actor_type.as_str())
-        .unwrap_or("")
-        .to_string();
+        .map(|id| id.actor_type.clone())
+        .unwrap_or_default();
     let namespace = spec.namespace.clone();
 
-    let virtual_actor_manager = service_locator
-        .virtual_actor_manager()
-        .await
-        .ok_or_else(|| "VirtualActorManager not available".to_string())?;
-
-    virtual_actor_manager
+    manager
         .register_virtual_actor_definition(spec)
         .await
         .map_err(|e| {

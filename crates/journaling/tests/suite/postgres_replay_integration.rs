@@ -5,14 +5,18 @@
 //
 // Purpose: Verify deterministic replay works with PostgreSQL backend
 // Coverage: Same tests as SQLite but using PostgreSQL
+//
+// These tests are #[ignore]d: they need a live PostgreSQL whose schema was created from
+// db/migrations/postgres. Run with:
+//   TEST_POSTGRES_URL=postgresql://postgres:postgres@localhost/plexspaces_test \
+//     cargo test -p plexspaces-journaling --features postgres-backend --test integration_tests -- --ignored
 
 #[cfg(feature = "postgres-backend")]
 mod postgres_integration_tests {
     use async_trait::async_trait;
     use plexspaces_actor::Message;
-    use plexspaces_common::skip_if_unavailable;
-    use plexspaces_common::test_helpers::postgres_available;
     use plexspaces_facet::Facet;
+    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::PostgresJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -26,7 +30,7 @@ mod postgres_integration_tests {
         let db_url = std::env::var("TEST_POSTGRES_URL").unwrap_or_else(|_| {
             "postgresql://postgres:postgres@localhost/plexspaces_test".to_string()
         });
-        Arc::new(PostgresJournalStorage::new(&db_url).await.unwrap())
+        Arc::new(PostgresJournalStorage::new(&db_url, 5).await.unwrap())
     }
 
     /// Helper to create durability config
@@ -41,6 +45,7 @@ mod postgres_integration_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         }
     }
 
@@ -129,15 +134,15 @@ mod postgres_integration_tests {
 
     /// Test 1: Full replay (no checkpoint) - Happy path
     #[tokio::test]
+    #[ignore = "requires PostgreSQL with db/migrations/postgres applied; set TEST_POSTGRES_URL and run with --ignored"]
     async fn test_full_replay_no_checkpoint() {
-        skip_if_unavailable!(postgres_available().await, "PostgreSQL");
         let storage = create_test_storage().await;
         let config = create_durability_config(1000, true);
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
-        let actor_id = "counter-1";
+        let actor_id = &format!("counter-1-{}", ulid::Ulid::new());
 
         facet
-            .on_attach(actor_id, JsonValue::Object(serde_json::Map::new()))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -157,7 +162,7 @@ mod postgres_integration_tests {
 
         storage.flush().await.unwrap();
 
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 10, "Should have 10 entries (5 messages * 2)");
 
         facet.on_detach(actor_id).await.unwrap();
@@ -170,11 +175,11 @@ mod postgres_integration_tests {
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet.set_replay_handler(Box::new(handler)).await;
         new_facet
-            .on_attach(actor_id, JsonValue::Object(serde_json::Map::new()))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
-        let entries_after = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries_after.len(),
             10,
@@ -184,15 +189,15 @@ mod postgres_integration_tests {
 
     /// Test 2: Checkpoint + Delta Replay
     #[tokio::test]
+    #[ignore = "requires PostgreSQL with db/migrations/postgres applied; set TEST_POSTGRES_URL and run with --ignored"]
     async fn test_checkpoint_delta_replay() {
-        skip_if_unavailable!(postgres_available().await, "PostgreSQL");
         let storage = create_test_storage().await;
         let config = create_durability_config(50, true);
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
-        let actor_id = "counter-2";
+        let actor_id = &format!("counter-2-{}", ulid::Ulid::new());
 
         facet
-            .on_attach(actor_id, JsonValue::Object(serde_json::Map::new()))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -220,13 +225,13 @@ mod postgres_integration_tests {
                     metadata: Default::default(),
                     state_schema_version: 1,
                 };
-                storage.save_checkpoint(&checkpoint).await.unwrap();
+                storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
             }
         }
 
         storage.flush().await.unwrap();
 
-        let checkpoint = storage.get_latest_checkpoint(actor_id).await.unwrap();
+        let checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
         assert!(
             checkpoint.sequence >= 100,
             "Checkpoint should be at sequence >= 100"
@@ -242,7 +247,7 @@ mod postgres_integration_tests {
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet.set_state_loader(Box::new(state_loader)).await;
         new_facet
-            .on_attach(actor_id, JsonValue::Object(serde_json::Map::new()))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -255,17 +260,17 @@ mod postgres_integration_tests {
 
     /// Test 3: Schema Version Validation
     #[tokio::test]
+    #[ignore = "requires PostgreSQL with db/migrations/postgres applied; set TEST_POSTGRES_URL and run with --ignored"]
     async fn test_schema_version_validation() {
-        skip_if_unavailable!(postgres_available().await, "PostgreSQL");
         let storage = create_test_storage().await;
         let mut config = create_durability_config(100, true);
         config.state_schema_version = 1;
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
-        let actor_id = "counter-3";
+        let actor_id = &format!("counter-3-{}", ulid::Ulid::new());
 
         facet
-            .on_attach(actor_id, JsonValue::Object(serde_json::Map::new()))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -278,13 +283,13 @@ mod postgres_integration_tests {
             metadata: Default::default(),
             state_schema_version: 2,
         };
-        storage.save_checkpoint(&checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
 
         facet.on_detach(actor_id).await.unwrap();
 
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let result = new_facet
-            .on_attach(actor_id, JsonValue::Object(serde_json::Map::new()))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await;
 
         assert!(result.is_err(), "Should fail with schema version mismatch");
@@ -297,15 +302,15 @@ mod postgres_integration_tests {
 
     /// Test 4: Automatic State Loading
     #[tokio::test]
+    #[ignore = "requires PostgreSQL with db/migrations/postgres applied; set TEST_POSTGRES_URL and run with --ignored"]
     async fn test_automatic_state_loading() {
-        skip_if_unavailable!(postgres_available().await, "PostgreSQL");
         let storage = create_test_storage().await;
         let config = create_durability_config(100, true);
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
-        let actor_id = "counter-4";
+        let actor_id = &format!("counter-4-{}", ulid::Ulid::new());
 
         facet
-            .on_attach(actor_id, JsonValue::Object(serde_json::Map::new()))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -318,7 +323,7 @@ mod postgres_integration_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
 
         facet.on_detach(actor_id).await.unwrap();
 
@@ -330,7 +335,7 @@ mod postgres_integration_tests {
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet.set_state_loader(Box::new(state_loader)).await;
         new_facet
-            .on_attach(actor_id, JsonValue::Object(serde_json::Map::new()))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 

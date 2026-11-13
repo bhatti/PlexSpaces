@@ -315,6 +315,16 @@ enum MailboxError {
 
   // Serialization/deserialization failed
   MAILBOX_ERROR_SERIALIZATION = 6;
+
+  // Durable delivery was requested (a persistent channel provider or an injected channel) but
+  // the backend cannot provide it: it is in-memory, best-effort, or lacks explicit ack and
+  // redelivery. A configuration error returned at mailbox creation, never downgraded silently.
+  MAILBOX_ERROR_PERSISTENCE_UNAVAILABLE = 7;
+
+  // The mailbox no longer accepts data messages because its actor is draining for a graceful
+  // stop. The refused message is handed back to the sender, which delivers it again to the
+  // actor's next incarnation; control messages are never refused.
+  MAILBOX_ERROR_CLOSED = 8;
 }
 
 // Error detail attached to RESOURCE_EXHAUSTED responses when a mailbox is full.

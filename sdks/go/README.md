@@ -93,14 +93,53 @@ reg, err := host.Registry().Lookup("some-actor-id", plexspaces.ObjectType.ACTOR,
 // Look up by alias
 reg, err := host.Registry().LookupByAlias("my-service-alias")
 
-// Discover all actors of a given type
-regs, err := host.Registry().Discover(plexspaces.DiscoverOptions{
+// Every actor of a given type: follows NextPageToken (0 = default page limit of 100)
+regs, err := host.Registry().DiscoverAll(plexspaces.DiscoverOptions{
+    ObjectType:   plexspaces.ObjectType.ACTOR,
+    HealthStatus: "healthy",
+}, 0)
+
+// One page; HasMore says the result is incomplete
+page, err := host.Registry().Discover(plexspaces.DiscoverOptions{
     ObjectType: plexspaces.ObjectType.ACTOR,
+    PageSize:   50,
+})
+// page.Registrations, page.HasMore, page.NextPageToken, page.TotalCount
+next, err := host.Registry().Discover(plexspaces.DiscoverOptions{
+    ObjectType: plexspaces.ObjectType.ACTOR,
+    PageSize:   50,
+    PageToken:  page.NextPageToken,
 })
 
 // Send heartbeat to refresh liveness
 err = host.Registry().Heartbeat(cfg.ActorID, plexspaces.ObjectType.ACTOR, "", "")
 ```
+
+**Object types**: `ObjectRegistration.ObjectType` is the lowercase name `actor`, `tuplespace`, `service`, `vm`,
+`application`, `workflow`, `node`, `process_group`, or the exact proto name (`OBJECT_TYPE_ACTOR`, ...); nothing
+else (`ACTOR` is rejected). `Register`, `Unregister`, `Lookup` and `Heartbeat` return an error before calling the
+host when it is empty or unknown (`ObjectType.*` constant 0 is rejected too); `DiscoverOptions.ObjectType == 0`
+means no type filter.
+
+**Health filters**: `DiscoverOptions.HealthStatus` and `HealthStatuses` take `healthy`, `degraded`, `dead`,
+`starting`, `stopping`, `unknown` or the exact `HEALTH_STATUS_*` names; a registration matches if its status is in
+the union.
+
+**Paging**: `Discover` returns one `DiscoverPage`. The host caps a page (100 by default, 1000 at most; `PageSize`
+0 selects the default), so a page with `HasMore` set holds only part of the matches. `DiscoverAll` follows
+`NextPageToken` and returns an error instead of a truncated list when more than `maxPages` pages remain;
+`DiscoverOptions.PageToken` must be empty for it.
+
+`ObjectRegistration.CreatedAt`, `UpdatedAt` and `LastHeartbeat` are not decoded from the wire yet and are always
+zero. The wire bytes are pinned against the Python and TypeScript SDKs by `sdks/testdata/registry_golden.json`;
+native builds use the in-memory registry stub in `host_stubs_registry.go`, which keys by tenant, namespace, type and
+id and pages like the host.
+
+`ApplicationStatus` (from `Host.ApplicationGetStatus`) carries the application id, name, `TenantID`, version, status
+name, `Namespace`, `Metrics` (with `SupervisorCount`; nil when absent), `Error` and the node. The protobuf parser
+(`application_status_proto_wire.go`) has no build tag, so `go test` runs it against
+`sdks/testdata/application_status_golden.json`, which the Rust host verifies against prost and the Python and
+TypeScript SDKs decode too. A truncated field ends the decode with the fields before it kept, never an error.
 
 **Tenant isolation**: `tenant_id` is injected by the host from the deployment context (JWT for API
 deploys, or `tenant_id` in `app-config.toml` for file-copy deploys). Any `tenant_id` passed by the

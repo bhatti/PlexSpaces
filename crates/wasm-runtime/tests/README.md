@@ -19,13 +19,13 @@ All integration tests in this directory are designed to run **offline without ne
 
 ### 3. In-Memory Services
 All tests use in-memory implementations:
-- `InMemoryKVStore` - Key-value storage
+- `SqlKVStore` on `sqlite::memory:` - Key-value storage
 - `MemoryLockManager` - Distributed locks
-- `MemoryJournalStorage` - Event journaling
+- `SqliteJournalStorage` on `:memory:` - Event journaling
 - `MockMessageSender` - Actor messaging
 - `MockChannelService` - Queue/topic messaging
-- `ProcessGroupRegistry` - Process groups (uses InMemoryKVStore)
-- `ObjectRegistry` - Service discovery (uses InMemoryKVStore)
+- `ProcessGroupRegistry` - Process groups (uses SqlKVStore on sqlite::memory:)
+- `ObjectRegistry` - Service discovery (uses SqlKVStore on sqlite::memory:)
 
 ### 4. Offline-First
 - Tests can run in isolated environments
@@ -42,12 +42,12 @@ Tests for messaging functions (link, unlink, monitor, demonitor)
 
 ### `new_host_functions_integration.rs`
 Tests for KeyValue, ProcessGroups, Locks, Registry
-- Uses `InMemoryKVStore`, `MemoryLockManager`, `MemoryJournalStorage`
+- Uses `SqlKVStore` (sqlite::memory:), `MemoryLockManager`, `SqliteJournalStorage` (`:memory:`)
 - No network access required
 
 ### `durability_host_functions_integration.rs`
 Tests for all durability functions
-- Uses `MemoryJournalStorage` (in-memory)
+- Uses `SqliteJournalStorage` on `:memory:`
 - No network access required
 
 ### `wasm_component_integration.rs`

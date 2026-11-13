@@ -1,4 +1,11 @@
 #!/bin/bash
+#
+# setup.sh - one-time development setup: make scripts/*.sh executable, then `make deps`,
+# `make generate`, `make build` and `make test`. Slow on a first run.
+#
+# Usage:   scripts/setup.sh                         (from the repository root, where Cargo.toml is)
+# Example: ./scripts/setup.sh && make help
+# Prerequisites: the toolchain and tools that `make deps` installs or expects.
 
 set -euo pipefail
 

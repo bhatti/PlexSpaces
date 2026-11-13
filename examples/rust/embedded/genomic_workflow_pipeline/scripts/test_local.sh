@@ -2,7 +2,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
-# Test genomic-workflow-pipeline locally (without Docker)
+# test_local.sh - build (release) and run the pipeline without Docker, then print the key
+# metrics from pipeline_results.json.
+#
+# Usage:   ./scripts/test_local.sh [NUM_READS]        (default 1000)
+# Example: ./scripts/test_local.sh 10000
+# Prerequisites: a Rust toolchain.
 
 set -e
 

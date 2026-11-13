@@ -1,6 +1,4 @@
-name = "rust-parallel-ai-inference"
 version = "1.0.0"
-tenant_id = "default"
 seed_nodes = ["localhost:8091", "localhost:8094"]
 
 [supervisor]
@@ -47,4 +45,3 @@ role = "circuit_breaker"
 restart = "permanent"
 shutdown_timeout_seconds = 5
 args = { role = "circuit_breaker", threshold = "3" }
-tenant_id = "default"

@@ -138,12 +138,18 @@ class LLMGatewayActor:
 
             if self.active_provider == "ollama":
                 body = json.dumps({"model": model, "messages": messages, "stream": False})
-                resp = host.http_fetch(self.active_provider, "POST", "/api/chat", body)
+                resp = host.http_fetch(
+                    self.active_provider, "POST", "/api/chat",
+                    {"Content-Type": "application/json"}, body,
+                )
                 return self._normalize_ollama(resp)
             elif self.active_provider in ("openai", "anthropic"):
                 body = json.dumps({"model": model, "messages": messages, "tools": tools, "max_tokens": 1024})
                 path = "/v1/chat/completions" if self.active_provider == "openai" else "/v1/messages"
-                resp = host.http_fetch(self.active_provider, "POST", path, body)
+                resp = host.http_fetch(
+                    self.active_provider, "POST", path,
+                    {"Content-Type": "application/json"}, body,
+                )
                 return self._normalize_openai(resp)
             return None
         except Exception as e:

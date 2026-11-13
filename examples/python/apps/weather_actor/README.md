@@ -8,8 +8,8 @@ Demonstrates **outbound HTTP via a named service link** combined with **KV-based
 |---------|---------|
 | `ServiceHttpClient` | Ergonomic HTTP client backed by `"weather-api"` service link and shared protobuf HTTP models |
 | KV caching | `host.kv_get` / `host.kv_put` cache protobuf-backed weather entries for 5 minutes |
-| Service link config | `[[runtime.service_links]]` in `release.toml` |
-| Required link validation | `[[applications.required_service_links]]` in `app-config.toml` |
+| Service link config | `runtime.service_links` in `release.yaml` |
+| Required link validation | `[[required_service_links]]` in `app-config.toml` (also the only link `http-fetch` may use) |
 | Example harness | `./test.sh` runs contract tests, builds WASM, deploys the actor, exercises cache/API paths, and prints output + metrics |
 
 ## Run the example
@@ -23,18 +23,15 @@ cd examples/python/apps/weather_actor
 
 ## Service link fragment
 
-Add to `release.toml`:
+Add to `release.yaml`:
 
-```toml
-[[runtime.service_links]]
-name           = "weather-api"
-base_url       = "https://api.open-meteo.com"
-transport      = "HTTP"
-publish_to_registry = false
-
-[runtime.service_links.retry_policy]
-max_attempts = 3
-initial_delay_ms = 100
+```yaml
+runtime:
+  service_links:
+    - name: weather-api
+      base_url: "https://api.open-meteo.com"
+      transport: HTTP
+      publish_to_registry: false
 ```
 
 ## Message API
@@ -47,8 +44,8 @@ initial_delay_ms = 100
 
 ## Further reading
 
-- [Service links reference](../../../../../docs/services.md)
-- [Architecture overview](../../../../../docs/architecture.md)
-- [Rust weather actor example](../../../../rust/apps/weather_actor/)
-- [Go weather actor example](../../../../go/apps/weather_actor/)
-- [TypeScript weather actor example](../../../../typescript/apps/weather_actor/)
+- [Service links reference](../../../../docs/services.md)
+- [Architecture overview](../../../../docs/architecture.md)
+- [Rust weather actor example](../../../rust/apps/weather_actor/)
+- [Go weather actor example](../../../go/apps/weather_actor/)
+- [TypeScript weather actor example](../../../typescript/apps/weather_actor/)

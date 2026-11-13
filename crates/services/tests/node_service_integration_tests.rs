@@ -6,10 +6,9 @@
 
 use plexspaces_actor::{
     InitializableServiceLocator, NodeRegistryTrait, ObjectRegistry as CoreObjectRegistry,
-    ServiceLocator,
 };
 use plexspaces_common::RequestContextExt;
-use plexspaces_object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::node::v1::{
     node_service_client::NodeServiceClient, ConnectNodesRequest, DisconnectNodesRequest,
     ListConnectedNodesRequest, SecurityConfig,
@@ -18,6 +17,22 @@ use plexspaces_services::node_service::NodeServiceImpl;
 use std::sync::Arc;
 use tonic::transport::Server;
 use tonic::Request;
+
+/// A node service started now, with samplers of its own.
+fn node_service(
+    service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
+    node_id: &str,
+) -> NodeServiceImpl {
+    NodeServiceImpl::new(
+        service_locator,
+        node_id.to_string(),
+        tokio::time::Instant::now(),
+        Arc::new(plexspaces_services::host_metrics::HostMetricsSampler::new()),
+        Arc::new(std::sync::Mutex::new(
+            plexspaces_actor::ProcessResourceSampler::new().expect("current process"),
+        )),
+    )
+}
 
 fn system_request<T>(message: T) -> Request<T> {
     let mut request = Request::new(message);
@@ -29,6 +44,12 @@ fn system_request<T>(message: T) -> Request<T> {
         "x-namespace",
         tonic::metadata::MetadataValue::try_from("heat").expect("valid namespace header"),
     );
+    // As the gRPC auth layer stamps it for a token that reaches every namespace.
+    request.metadata_mut().insert(
+        "x-allowed-namespaces",
+        tonic::metadata::MetadataValue::from_static("*"),
+    );
+    request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
     request
 }
 
@@ -36,21 +57,26 @@ fn system_request<T>(message: T) -> Request<T> {
 async fn create_test_node_registry(
     node_id: &str,
 ) -> Arc<plexspaces_services::node_registry::NodeRegistry> {
-    use plexspaces_services::node_registry::NodeRegistry;
+    use plexspaces_services::node_registry::{NodeRegistry, NodeRegistryConfig};
     let object_repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );
     let object_registry: Arc<dyn CoreObjectRegistry> =
         Arc::new(ObjectRegistryImpl::new(object_repo));
-    Arc::new(NodeRegistry::new_simple(
+    let config = NodeRegistryConfig {
+        cache_ttl: std::time::Duration::from_secs(60),
+        gossip_enabled: false,
+        ..NodeRegistryConfig::default()
+    };
+    Arc::new(NodeRegistry::new(
         object_registry,
         node_id.to_string(),
-        Some(60),
-        Some(false),
+        String::new(),
+        config,
         None,
-        None,
+        Arc::new(plexspaces_common::SystemClock),
     ))
 }
 
@@ -79,7 +105,7 @@ async fn start_node_service_server(
         service_locator.register_node_config(config).await;
     }
 
-    let node_service = NodeServiceImpl::new(service_locator, node_id.to_string());
+    let node_service = node_service(service_locator, node_id);
     let node_svc =
         plexspaces_proto::node::v1::node_service_server::NodeServiceServer::new(node_service)
             .max_decoding_message_size(5 * 1024 * 1024)
@@ -126,7 +152,7 @@ async fn start_node_service_server_with_registry(
         service_locator.register_node_config(config).await;
     }
 
-    let node_service = NodeServiceImpl::new(service_locator, node_id.to_string());
+    let node_service = node_service(service_locator, node_id);
     let node_svc =
         plexspaces_proto::node::v1::node_service_server::NodeServiceServer::new(node_service)
             .max_decoding_message_size(5 * 1024 * 1024)
@@ -179,8 +205,14 @@ async fn node_service_connect_nodes_registers_seed_addresses(
     });
     let res = client.connect_nodes(req).await?;
     let inner = res.into_inner();
-    assert_eq!(inner.connected.len(), 1);
-    assert!(inner.failed.is_empty());
+    // This node has no transport to ping the seed with, so the seed cannot be verified and is
+    // reported failed; it stays registered for the periodic SWIM probes.
+    assert!(inner.connected.is_empty(), "{:?}", inner.connected);
+    assert!(
+        inner.failed["192.0.2.1:7999"].contains("NodeTransportClient not available"),
+        "{:?}",
+        inner.failed
+    );
 
     let list = client
         .list_connected_nodes(Request::new(ListConnectedNodesRequest {

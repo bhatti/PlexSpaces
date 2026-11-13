@@ -69,9 +69,9 @@ pub struct Step {
     /// Step ID to run on error (compensation/saga)
     #[prost(string, tag="7")]
     pub on_error: ::prost::alloc::string::String,
-    /// Type-specific configuration (JSON)
+    /// Type-specific configuration (any JSON value)
     #[prost(message, optional, tag="8")]
-    pub config: ::core::option::Option<::prost_types::Struct>,
+    pub config: ::core::option::Option<::prost_types::Value>,
 }
 // Retry configuration
 //
@@ -98,12 +98,12 @@ pub struct WorkflowExecution {
     /// Currently executing step ID
     #[prost(string, tag="5")]
     pub current_step_id: ::prost::alloc::string::String,
-    /// Initial workflow input
+    /// Initial workflow input (any JSON value; unset = no input)
     #[prost(message, optional, tag="6")]
-    pub input: ::core::option::Option<::prost_types::Struct>,
-    /// Final workflow output (if completed)
+    pub input: ::core::option::Option<::prost_types::Value>,
+    /// Final workflow output (any JSON value, if completed)
     #[prost(message, optional, tag="7")]
-    pub output: ::core::option::Option<::prost_types::Struct>,
+    pub output: ::core::option::Option<::prost_types::Value>,
     /// Error message (if failed)
     #[prost(string, tag="8")]
     pub error: ::prost::alloc::string::String,
@@ -128,6 +128,16 @@ pub struct WorkflowExecution {
     /// Last heartbeat timestamp (set by update_heartbeat, tracks node liveness)
     #[prost(message, optional, tag="15")]
     pub last_heartbeat: ::core::option::Option<::prost_types::Timestamp>,
+    /// Times a node took this execution over from a dead or silent owner without the run living
+    /// past its backoff since (the claim increments it; a heartbeat that arrives after
+    /// `not_before`, or a graceful release, resets it). A runner fails the execution once the
+    /// count reaches its `max_resume_attempts` (the reason is in `error`).
+    #[prost(uint32, tag="16")]
+    pub resume_attempts: u32,
+    /// Earliest time the execution may be claimed again (set by a claim: now + the retry delay).
+    /// Unset when the execution is not backed off. Compared with the storage's own clock.
+    #[prost(message, optional, tag="17")]
+    pub not_before: ::core::option::Option<::prost_types::Timestamp>,
 }
 /// Step execution (metadata)
 ///
@@ -147,12 +157,12 @@ pub struct StepExecution {
     /// Step status
     #[prost(enumeration="StepStatus", tag="4")]
     pub status: i32,
-    /// Step input
+    /// Step input (any JSON value)
     #[prost(message, optional, tag="5")]
-    pub input: ::core::option::Option<::prost_types::Struct>,
-    /// Step output
+    pub input: ::core::option::Option<::prost_types::Value>,
+    /// Step output (any JSON value)
     #[prost(message, optional, tag="6")]
-    pub output: ::core::option::Option<::prost_types::Struct>,
+    pub output: ::core::option::Option<::prost_types::Value>,
     /// Error message (if failed)
     #[prost(string, tag="7")]
     pub error: ::prost::alloc::string::String,
@@ -207,17 +217,30 @@ pub struct GetDefinitionResponse {
     #[prost(message, optional, tag="2")]
     pub definition: ::core::option::Option<WorkflowDefinition>,
 }
+/// Keyset paging (owner decision 2026-11-04, same convention as object_registry.proto):
+/// `page_size` 0 = server default, values above the server maximum are clamped, a negative
+/// value is rejected; `page_token` is empty for the first page and otherwise the
+/// `next_page_token` of the previous response. A response with an empty `next_page_token` is the
+/// last page; a page can hold fewer items than `page_size` while `next_page_token` is set (a
+/// backend may stop a read early), so a client follows the token, never the page length. A token
+/// is bound to the caller's tenant and namespace ONLY (not to the list it came from): it is
+/// validated for each query and a token that does not fit it, or names another scope, is
+/// INVALID_ARGUMENT. The `max_len` of every token is the workflow storage
+/// bound (`MAX_PAGE_TOKEN_LEN` in crates/workflow/src/storage/paging.rs). There is no total
+/// count: a keyset page cannot know it without a second query.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListDefinitionsRequest {
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
-    #[prost(message, optional, tag="2")]
-    pub page: ::core::option::Option<super::super::common::v1::PageRequest>,
-    #[prost(map="string, string", tag="3")]
+    #[prost(map="string, string", tag="2")]
     pub label_filter: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
-    #[prost(string, tag="4")]
+    #[prost(string, tag="3")]
     pub name_prefix: ::prost::alloc::string::String,
+    #[prost(int32, tag="4")]
+    pub page_size: i32,
+    #[prost(string, tag="5")]
+    pub page_token: ::prost::alloc::string::String,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -226,8 +249,8 @@ pub struct ListDefinitionsResponse {
     pub request_id: ::prost::alloc::string::String,
     #[prost(message, repeated, tag="2")]
     pub definitions: ::prost::alloc::vec::Vec<WorkflowDefinition>,
-    #[prost(message, optional, tag="3")]
-    pub page: ::core::option::Option<super::super::common::v1::PageResponse>,
+    #[prost(string, tag="3")]
+    pub next_page_token: ::prost::alloc::string::String,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -268,8 +291,9 @@ pub struct StartExecutionRequest {
     /// Empty = latest version
     #[prost(string, tag="3")]
     pub definition_version: ::prost::alloc::string::String,
+    /// Any JSON value; unset = {}
     #[prost(message, optional, tag="4")]
-    pub input: ::core::option::Option<::prost_types::Struct>,
+    pub input: ::core::option::Option<::prost_types::Value>,
     /// Optional - auto-generate if empty
     #[prost(string, tag="5")]
     pub execution_id: ::prost::alloc::string::String,
@@ -300,23 +324,30 @@ pub struct GetExecutionResponse {
     #[prost(message, optional, tag="2")]
     pub execution: ::core::option::Option<WorkflowExecution>,
 }
+/// Paging as for ListDefinitionsRequest. `definition_id` is a filter of the storage query (not
+/// applied to a page after it is read), so every page but the last is full and a token never
+/// accompanies an empty page that the filter caused, except when the storage's per-call read
+/// cap is hit (DynamoDB: the page is then short but carries a cursor). `definition_id` must
+/// not contain a byte below '#' (control characters, space, '!', '"') or '#': INVALID_ARGUMENT.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListExecutionsRequest {
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
-    #[prost(message, optional, tag="2")]
-    pub page: ::core::option::Option<super::super::common::v1::PageRequest>,
-    #[prost(string, tag="3")]
+    #[prost(string, tag="2")]
     pub definition_id: ::prost::alloc::string::String,
-    #[prost(enumeration="ExecutionStatus", tag="4")]
+    #[prost(enumeration="ExecutionStatus", tag="3")]
     pub status: i32,
-    #[prost(map="string, string", tag="5")]
+    #[prost(map="string, string", tag="4")]
     pub label_filter: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
-    #[prost(message, optional, tag="6")]
+    #[prost(message, optional, tag="5")]
     pub started_after: ::core::option::Option<::prost_types::Timestamp>,
-    #[prost(message, optional, tag="7")]
+    #[prost(message, optional, tag="6")]
     pub started_before: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(int32, tag="7")]
+    pub page_size: i32,
+    #[prost(string, tag="8")]
+    pub page_token: ::prost::alloc::string::String,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -325,8 +356,8 @@ pub struct ListExecutionsResponse {
     pub request_id: ::prost::alloc::string::String,
     #[prost(message, repeated, tag="2")]
     pub executions: ::prost::alloc::vec::Vec<WorkflowExecution>,
-    #[prost(message, optional, tag="3")]
-    pub page: ::core::option::Option<super::super::common::v1::PageResponse>,
+    #[prost(string, tag="3")]
+    pub next_page_token: ::prost::alloc::string::String,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -376,9 +407,12 @@ pub struct GetStepExecutionsRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub execution_id: ::prost::alloc::string::String,
-    #[prost(message, optional, tag="3")]
-    pub page: ::core::option::Option<super::super::common::v1::PageRequest>,
+    #[prost(int32, tag="3")]
+    pub page_size: i32,
+    #[prost(string, tag="4")]
+    pub page_token: ::prost::alloc::string::String,
 }
+/// Paging as for ListDefinitionsRequest; steps come oldest first.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetStepExecutionsResponse {
@@ -386,8 +420,8 @@ pub struct GetStepExecutionsResponse {
     pub request_id: ::prost::alloc::string::String,
     #[prost(message, repeated, tag="2")]
     pub step_executions: ::prost::alloc::vec::Vec<StepExecution>,
-    #[prost(message, optional, tag="3")]
-    pub page: ::core::option::Option<super::super::common::v1::PageResponse>,
+    #[prost(string, tag="3")]
+    pub next_page_token: ::prost::alloc::string::String,
 }
 /// Step types (simplified)
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -545,6 +579,8 @@ pub enum WorkflowError {
     WorkflowErrorExecution = 5,
     /// Concurrent update conflict (optimistic locking failure)
     WorkflowErrorConcurrentUpdate = 6,
+    /// Caller's tenant/namespace scope is missing, malformed or not allowed
+    WorkflowErrorPermissionDenied = 7,
 }
 impl WorkflowError {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -560,6 +596,7 @@ impl WorkflowError {
             WorkflowError::WorkflowErrorInvalidDefinition => "WORKFLOW_ERROR_INVALID_DEFINITION",
             WorkflowError::WorkflowErrorExecution => "WORKFLOW_ERROR_EXECUTION",
             WorkflowError::WorkflowErrorConcurrentUpdate => "WORKFLOW_ERROR_CONCURRENT_UPDATE",
+            WorkflowError::WorkflowErrorPermissionDenied => "WORKFLOW_ERROR_PERMISSION_DENIED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -572,39 +609,11 @@ impl WorkflowError {
             "WORKFLOW_ERROR_INVALID_DEFINITION" => Some(Self::WorkflowErrorInvalidDefinition),
             "WORKFLOW_ERROR_EXECUTION" => Some(Self::WorkflowErrorExecution),
             "WORKFLOW_ERROR_CONCURRENT_UPDATE" => Some(Self::WorkflowErrorConcurrentUpdate),
+            "WORKFLOW_ERROR_PERMISSION_DENIED" => Some(Self::WorkflowErrorPermissionDenied),
             _ => None,
         }
     }
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.workflow.v1.tonic.rs");
 // @@protoc_insertion_point(module)

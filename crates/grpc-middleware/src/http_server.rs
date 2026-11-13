@@ -42,7 +42,7 @@ use tonic::body::BoxBody;
 use tonic::server::NamedService;
 use tonic::service::Routes;
 use tower::Service;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::timeout::TimeoutLayer;
 
 /// Default TCP accept-queue depth.
@@ -144,11 +144,9 @@ fn bind_tcp_listener(addr: SocketAddr, backlog: u32) -> std::io::Result<TcpListe
     };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
-    // SO_REUSEPORT allows multiple sockets on the same port for load balancing
-    // across Tokio worker threads on Linux (no-op on macOS where the kernel
-    // still serialises accept, but harmless).
-    #[cfg(unix)]
-    socket.set_reuse_port(true)?;
+    // SO_REUSEPORT is deliberately not set: it would let any other process of
+    // the same user bind this port and receive a share of the connections
+    // (including bearer tokens). The node binds one listener, so it gains nothing.
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     socket.listen(backlog as i32)?;
@@ -179,6 +177,114 @@ pub enum ServerBuildError {
         /// The underlying I/O error.
         source: std::io::Error,
     },
+    /// A configured CORS origin is not of the form `scheme://host[:port]`.
+    #[error("invalid CORS allowed origin {0:?}: expected http(s)://host[:port] without a path")]
+    InvalidCorsOrigin(String),
+    /// `*` is configured together with other origins, which would make the list meaningless.
+    #[error("CORS allowed origins mix \"*\" with other entries")]
+    CorsWildcardMixed,
+}
+
+/// Origin entry that allows every origin (development only).
+const CORS_ANY_ORIGIN: &str = "*";
+
+/// Checks that `origin` is what a browser sends in `Origin`: `http` or `https`, a host (a
+/// name, an IPv4 address or a bracketed IPv6 address) and an optional port, with no userinfo,
+/// path (not even a trailing slash), query or fragment. `null` and other opaque origins
+/// are not matchable and are refused.
+fn validate_cors_origin(origin: &str) -> Result<(), ServerBuildError> {
+    let invalid = || ServerBuildError::InvalidCorsOrigin(origin.to_string());
+    let authority = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .ok_or_else(invalid)?;
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (ipv6, after) = rest.split_once(']').ok_or_else(invalid)?;
+            if ipv6.is_empty() || !ipv6.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
+                return Err(invalid());
+            }
+            (ipv6, after.strip_prefix(':'))
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let host_ok = !host.is_empty()
+        && (authority.starts_with('[')
+            || host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'));
+    let port_ok = port.is_none_or(|p| {
+        p.len() <= 5
+            && p.chars().all(|c| c.is_ascii_digit())
+            && p.parse::<u32>().is_ok_and(|n| (1..=65_535).contains(&n))
+    });
+    // A bracketed host must be followed by nothing or `:port`.
+    let bracket_tail_ok = !authority.starts_with('[')
+        || authority
+            .split_once(']')
+            .is_some_and(|(_, tail)| tail.is_empty() || tail.starts_with(':'));
+    if host_ok && port_ok && bracket_tail_ok {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Builds the CORS layer for the configured origins, or `None` when the list is empty.
+///
+/// Fails closed: with no origins no CORS headers are sent, so browsers keep their
+/// same-origin policy. Methods and headers are the fixed set the REST bridge and
+/// gRPC-Web clients use rather than "any", and credentials are never allowed.
+fn cors_layer(allowed_origins: &[String]) -> Result<Option<CorsLayer>, ServerBuildError> {
+    use axum::http::{header, HeaderName, HeaderValue, Method};
+
+    if allowed_origins.is_empty() {
+        return Ok(None);
+    }
+    let origin = if allowed_origins.iter().any(|o| o == CORS_ANY_ORIGIN) {
+        if allowed_origins.len() > 1 {
+            return Err(ServerBuildError::CorsWildcardMixed);
+        }
+        AllowOrigin::any()
+    } else {
+        let parsed = allowed_origins
+            .iter()
+            .map(|o| {
+                validate_cors_origin(o)?;
+                HeaderValue::from_str(o).map_err(|_| ServerBuildError::InvalidCorsOrigin(o.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        AllowOrigin::list(parsed)
+    };
+    Ok(Some(
+        CorsLayer::new()
+            .allow_origin(origin)
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                HeaderName::from_static("x-grpc-web"),
+                HeaderName::from_static("x-user-agent"),
+                HeaderName::from_static("grpc-timeout"),
+                HeaderName::from_static(plexspaces_common::NAMESPACE_HEADER),
+                HeaderName::from_static("x-accept-content-transfer-encoding"),
+            ])
+            .expose_headers([
+                HeaderName::from_static("grpc-status"),
+                HeaderName::from_static("grpc-message"),
+                HeaderName::from_static("grpc-status-details-bin"),
+            ]),
+    ))
 }
 
 /// Builder for a single-port server that combines tonic gRPC services with
@@ -190,6 +296,9 @@ pub struct GrpcHttpServerBuilder {
     addr: SocketAddr,
     routes: Option<Routes>,
     http_routes: Router,
+    grpc_wrapper: Option<Box<dyn FnOnce(Router) -> Router + Send>>,
+    service_names: Vec<&'static str>,
+    cors_allowed_origins: Vec<String>,
 }
 
 impl GrpcHttpServerBuilder {
@@ -199,7 +308,34 @@ impl GrpcHttpServerBuilder {
             addr,
             routes: None,
             http_routes: Router::new(),
+            grpc_wrapper: None,
+            service_names: Vec::new(),
+            cors_allowed_origins: Vec::new(),
         }
+    }
+
+    /// Browser origins allowed to call the server cross-origin (default: none).
+    ///
+    /// The policy covers the whole merged app, gRPC-Web included, because gRPC-Web is
+    /// what browsers use to reach the gRPC services. `"*"` allows any origin.
+    pub fn cors_allowed_origins(mut self, origins: Vec<String>) -> Self {
+        self.cors_allowed_origins = origins;
+        self
+    }
+
+    /// Fully qualified names of the gRPC services added so far.
+    pub fn service_names(&self) -> &[&'static str] {
+        &self.service_names
+    }
+
+    /// Wrap every gRPC service (and nothing else) in a layer, for example authentication.
+    ///
+    /// `wrap` receives the router of all services added with [`Self::grpc_service`] and runs
+    /// in [`Self::build`], so it covers services added before or after this call. Calling it
+    /// again replaces the previous wrapper.
+    pub fn wrap_grpc_routes(mut self, wrap: impl FnOnce(Router) -> Router + Send + 'static) -> Self {
+        self.grpc_wrapper = Some(Box::new(wrap));
+        self
     }
 
     /// Add a tonic gRPC service.
@@ -217,6 +353,7 @@ impl GrpcHttpServerBuilder {
             + 'static,
         S::Future: Send + 'static,
     {
+        self.service_names.push(S::NAME);
         self.routes = Some(match self.routes.take() {
             None => Routes::new(svc),
             Some(r) => r.add_service(svc),
@@ -245,21 +382,26 @@ impl GrpcHttpServerBuilder {
             Some(routes) => routes.into_axum_router(),
             None => Router::new(),
         };
+        let grpc_router = match self.grpc_wrapper {
+            Some(wrap) => wrap(grpc_router),
+            None => grpc_router,
+        };
 
-        // CORS applied to HTTP routes only (not gRPC which uses HTTP/2 and is
-        // exempt from CORS). Permissive for dashboard dev; production should
-        // override via reverse proxy (nginx/envoy) with strict allow-origin.
-        let cors = CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any);
+        // Validate before binding so a bad origin does not leave a listening socket behind.
+        let cors = cors_layer(&self.cors_allowed_origins)?;
 
         // Timeout on HTTP REST routes (not gRPC streaming). 5 minutes allows WASM file uploads.
         let http_with_timeout = self
             .http_routes
             .layer(TimeoutLayer::new(Duration::from_secs(300)));
 
-        let app = grpc_router.merge(http_with_timeout).layer(cors);
+        // The CORS layer is outermost so preflight requests (which carry no
+        // credentials) are answered before authentication sees them.
+        let app = grpc_router.merge(http_with_timeout);
+        let app = match cors {
+            Some(cors) => app.layer(cors),
+            None => app,
+        };
 
         let backlog = std::env::var("PLEXSPACES_TCP_BACKLOG")
             .ok()
@@ -272,5 +414,192 @@ impl GrpcHttpServerBuilder {
         })?;
 
         Ok((listener, app))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    async fn app_with_origins(origins: Vec<String>) -> Result<Router, ServerBuildError> {
+        let routes = Router::new().route("/ping", get(|| async { "pong" }));
+        GrpcHttpServerBuilder::new("127.0.0.1:0".parse().unwrap())
+            .http_routes(routes)
+            .cors_allowed_origins(origins)
+            .build()
+            .await
+            .map(|(_listener, app)| app)
+    }
+
+    fn preflight(origin: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/ping")
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn allow_origin(response: &axum::response::Response) -> Option<String> {
+        response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn no_configured_origins_sends_no_cors_headers() {
+        let app = app_with_origins(vec![]).await.unwrap();
+        let response = app.oneshot(preflight("https://evil.example")).await.unwrap();
+        assert_eq!(allow_origin(&response), None);
+    }
+
+    #[tokio::test]
+    async fn only_listed_origins_are_allowed() {
+        let app = app_with_origins(vec!["https://console.example.com".into()])
+            .await
+            .unwrap();
+        let allowed = app
+            .clone()
+            .oneshot(preflight("https://console.example.com"))
+            .await
+            .unwrap();
+        assert_eq!(
+            allow_origin(&allowed).as_deref(),
+            Some("https://console.example.com")
+        );
+        let denied = app.oneshot(preflight("https://evil.example")).await.unwrap();
+        assert_eq!(allow_origin(&denied), None);
+    }
+
+    #[tokio::test]
+    async fn wildcard_entry_allows_any_origin_but_never_credentials() {
+        let app = app_with_origins(vec!["*".into()]).await.unwrap();
+        let response = app.oneshot(preflight("https://dev.example")).await.unwrap();
+        assert_eq!(allow_origin(&response).as_deref(), Some("*"));
+        assert!(response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn actual_requests_still_work_and_carry_cors_header_when_allowed() {
+        let app = app_with_origins(vec!["https://console.example.com".into()])
+            .await
+            .unwrap();
+        let request = Request::builder()
+            .uri("/ping")
+            .header(header::ORIGIN, "https://console.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(allow_origin(&response).is_some());
+    }
+
+    #[tokio::test]
+    async fn unparseable_origin_fails_the_build() {
+        let error = app_with_origins(vec!["bad\norigin".into()]).await.unwrap_err();
+        assert!(matches!(error, ServerBuildError::InvalidCorsOrigin(_)));
+    }
+
+    #[test]
+    fn origins_must_be_scheme_host_and_optional_port() {
+        for ok in [
+            "https://console.example.com",
+            "http://localhost:3000",
+            "http://127.0.0.1:8080",
+            "https://[::1]:8443",
+            "https://[2001:db8::1]",
+            "http://dev-box.local",
+        ] {
+            assert!(validate_cors_origin(ok).is_ok(), "{ok} is a valid origin");
+        }
+        for bad in [
+            "null",
+            "console.example.com",
+            "ftp://example.com",
+            "https://example.com/",
+            "https://example.com/path",
+            "https://example.com?x=1",
+            "https://example.com#frag",
+            "https://user@example.com",
+            "https://",
+            "https://:8080",
+            "https://example.com:",
+            "https://example.com:0",
+            "https://example.com:99999",
+            "https://example.com:80a",
+            "https://exa mple.com",
+            "https://[::1",
+            "https://[::1]x",
+            "https://[]:80",
+            "*.example.com",
+            "https://exa_mple.com",
+        ] {
+            assert!(validate_cors_origin(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_path_or_null_origin_fails_the_build() {
+        for bad in ["https://console.example.com/", "null", "https://console.example.com/app"] {
+            let error = app_with_origins(vec![bad.into()]).await.unwrap_err();
+            assert!(matches!(error, ServerBuildError::InvalidCorsOrigin(_)), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wildcard_cannot_be_mixed_with_other_origins() {
+        let error = app_with_origins(vec!["*".into(), "https://console.example.com".into()])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ServerBuildError::CorsWildcardMixed));
+    }
+
+    #[tokio::test]
+    async fn browser_clients_may_send_the_namespace_and_grpc_web_encoding_headers() {
+        let app = app_with_origins(vec!["https://console.example.com".into()])
+            .await
+            .unwrap();
+        let request = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/ping")
+            .header(header::ORIGIN, "https://console.example.com")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "x-namespace,x-accept-content-transfer-encoding",
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let allowed = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(allowed.contains("x-namespace"), "{allowed}");
+        assert!(allowed.contains("x-accept-content-transfer-encoding"), "{allowed}");
+    }
+
+    #[tokio::test]
+    async fn listener_does_not_share_its_port_with_other_sockets() {
+        let (listener, _app) = GrpcHttpServerBuilder::new("127.0.0.1:0".parse().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let taken = listener.local_addr().unwrap();
+        let second = bind_tcp_listener(taken, 16);
+        assert!(second.is_err(), "a second bind of {taken} must be refused");
     }
 }

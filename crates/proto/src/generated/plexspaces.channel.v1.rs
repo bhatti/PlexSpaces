@@ -4,15 +4,17 @@
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ChannelConfig {
-    /// Unique channel name/topic
+    /// Channel name, unique within the (tenant, namespace) the channel is created for.
+    /// Backend names (Redis keys, topics, subjects, queues, SQL rows) are derived from
+    /// tenant + namespace + name, never from the bare name.
     #[prost(string, tag="1")]
     pub name: ::prost::alloc::string::String,
     /// Provider type (in-memory, Redis, Kafka, etc.)
     #[prost(enumeration="ChannelProvider", tag="2")]
     pub provider: i32,
     /// Capacity (0 = unbounded, >0 = bounded)
-    /// - In-memory: buffer size
-    /// - Redis: stream max length
+    /// - In-memory: bounds unsettled messages (waiting + claimed); senders block when full
+    /// - Redis: use RedisConfig.max_length
     /// - Kafka: batch size hint
     #[prost(uint64, tag="3")]
     pub capacity: u64,
@@ -33,13 +35,19 @@ pub struct ChannelConfig {
     /// Only applies to channels that support ack/nack/dlq (Redis, Kafka, SQLite, etc.)
     #[prost(message, optional, tag="22")]
     pub retry_policy: ::core::option::Option<super::super::common::v1::RetryPolicy>,
-    /// Enable Dead Letter Queue (DLQ) for failed messages (default: true)
+    /// Enable Dead Letter Queue (DLQ) for failed messages (default: false)
     /// When enabled, messages that fail max_retries times are sent to DLQ
     /// When disabled, messages are dropped after max_retries failures
-    /// Only applies to channels that support DLQ (Redis, Kafka, etc.)
-    /// InMemory channels ignore this (no retry/DLQ support)
+    /// Channel creation fails with InvalidConfiguration for providers that cannot
+    /// dead-letter (see ChannelCapabilities in the Rust crate).
     #[prost(bool, tag="23")]
     pub dlq_enabled: bool,
+    /// How long a received message stays claimed (invisible to other consumers) before it becomes
+    /// visible again for redelivery. Unset or zero = 30 seconds. Must be between 1 second and
+    /// 12 hours (the SQS limit) when set; channel creation fails otherwise. See DeliveryGuarantee
+    /// for the full claim/ack/nack contract. Ignored by providers without acknowledgement.
+    #[prost(message, optional, tag="24")]
+    pub visibility_timeout: ::core::option::Option<::prost_types::Duration>,
     /// Backend-specific configuration
     #[prost(oneof="channel_config::BackendConfig", tags="10, 11, 12, 13, 14, 15, 16")]
     pub backend_config: ::core::option::Option<channel_config::BackendConfig>,
@@ -86,19 +94,15 @@ pub struct RedisConfig {
     /// Redis connection URL
     #[prost(string, tag="1")]
     pub url: ::prost::alloc::string::String,
-    /// Stream key (channel name in Redis)
+    /// Key name in place of the channel name (never bypasses tenant/namespace scoping)
     #[prost(string, tag="2")]
     pub stream_key: ::prost::alloc::string::String,
-    /// Consumer group name (for load balancing)
-    #[prost(string, tag="3")]
-    pub consumer_group: ::prost::alloc::string::String,
-    /// Consumer name (unique per worker)
-    #[prost(string, tag="4")]
-    pub consumer_name: ::prost::alloc::string::String,
-    /// Maximum stream length (MAXLEN in Redis)
+    /// Maximum number of unsettled (waiting + claimed) messages; send fails with
+    /// CHANNEL_ERROR_FULL beyond it. 0 = unbounded.
     #[prost(uint64, tag="5")]
     pub max_length: u64,
-    /// Claim timeout for failed consumers
+    /// How long a blocking receive waits for a message before returning an empty batch
+    /// (default 5s). The visibility timeout of claims is ChannelConfig.visibility_timeout.
     #[prost(message, optional, tag="6")]
     pub claim_timeout: ::core::option::Option<::prost_types::Duration>,
     /// Connection pool size
@@ -220,12 +224,6 @@ pub struct SqliteConfig {
     /// Enable WAL mode for better concurrency (default: true)
     #[prost(bool, tag="3")]
     pub wal_mode: bool,
-    /// Cleanup old messages after ack (default: true)
-    #[prost(bool, tag="4")]
-    pub cleanup_acked: bool,
-    /// Maximum age for acked messages before cleanup (in seconds, 0 = no cleanup)
-    #[prost(uint64, tag="5")]
-    pub cleanup_age_seconds: u64,
 }
 /// NATS configuration (for lightweight distributed messaging)
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -315,14 +313,12 @@ pub struct ChannelStats {
     /// Messages failed
     #[prost(uint64, tag="6")]
     pub messages_failed: u64,
-    /// Average latency (microseconds)
+    /// Mean duration of send operations observed by this channel instance (microseconds).
+    /// 0 until the first send completes.
     #[prost(uint64, tag="7")]
     pub avg_latency_us: u64,
-    /// Current throughput (messages/second)
-    #[prost(double, tag="8")]
-    pub throughput: f64,
     /// Backend-specific stats
-    #[prost(map="string, string", tag="9")]
+    #[prost(map="string, string", tag="8")]
     pub backend_stats: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
 }
 /// CreateChannel request
@@ -522,13 +518,16 @@ pub enum ChannelProvider {
     /// - No persistence, lost on crash
     /// - Bounded or unbounded capacity
     ChannelProviderInMemory = 0,
-    /// Redis Streams for distributed messaging
-    /// - Persistent, survives crashes
-    /// - Consumer groups for load balancing
+    /// Redis for distributed queues and pub/sub
+    /// - Queue: sorted sets + Lua scripts with visibility-timeout leases (competing consumers,
+    ///    ack/nack, redelivery, dead-lettering); persistent, survives crashes
+    /// - Pub/sub: real Redis PUBLISH/SUBSCRIBE fan-out (not stored)
     /// - Cross-node communication
     ChannelProviderRedis = 1,
     /// Kafka for high-throughput distributed streaming
     /// - Durable, partitioned, replicated
+    /// - One consumer per topic: unacked records are redelivered when the channel is reopened
+    ///    (no visibility timeout, no competing consumers on one topic)
     /// - Horizontal scalability
     /// - Cross-node, cross-datacenter
     ChannelProviderKafka = 2,
@@ -608,13 +607,34 @@ impl ChannelProvider {
         }
     }
 }
-/// Channel delivery semantics
+/// Channel delivery semantics.
+///
+/// Queue contract of every provider that supports acknowledgement (SQLite, PostgreSQL, Redis,
+/// SQS, Kafka, and in-memory channels configured for AT_LEAST_ONCE):
+///    - receive/try_receive CLAIM each returned message for `ChannelConfig.visibility_timeout`.
+///      A claimed message is invisible to other consumers, so any number of competing consumers
+///      may read one channel and each message goes to one of them at a time.
+///    - ack deletes the message.
+///    - nack(requeue = true) makes it visible again immediately (or after the given delay on
+///      providers that support it) and increments delivery_count.
+///    - nack(requeue = false), or a nack/expiry when delivery_count has reached the retry budget
+///      (retry_policy.max_attempts, default 3), dead-letters the message when dlq_enabled and
+///      drops it otherwise.
+///    - A claim that is neither acked nor nacked expires after the visibility timeout; the
+///      message becomes visible again with delivery_count + 1 (same retry-budget rule).
+///    - ack/nack of a message with no live claim (unknown, already settled, or expired) fails
+///      with CHANNEL_ERROR_MESSAGE_NOT_FOUND.
+///    - Ordering inside a channel is best-effort FIFO; redelivered messages return to their
+///      original position where the provider allows it.
+/// Redelivery means consumers must be idempotent.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum DeliveryGuarantee {
-    /// At-most-once: Fire and forget, may lose messages
+    /// At-most-once: Fire and forget, may lose messages. The in-memory provider hands the message
+    /// over without a claim (receive consumes it; ack/nack are no-ops).
     DeliveryGuaranteeAtMostOnce = 0,
-    /// At-least-once: Retries until acknowledged, may duplicate
+    /// At-least-once: Claim with visibility timeout, redelivery until acknowledged, may duplicate.
+    /// All durable queue providers always behave this way regardless of this setting.
     DeliveryGuaranteeAtLeastOnce = 1,
     /// Exactly-once: Deduplication, no retries needed (Kafka only)
     DeliveryGuaranteeExactlyOnce = 2,
@@ -693,6 +713,8 @@ pub enum ChannelErrorCode {
     ChannelErrorNotFound = 6,
     /// Channel with this name already exists
     ChannelErrorAlreadyExists = 7,
+    /// The backend does not implement the requested capability (for example dead-lettering)
+    ChannelErrorNotSupported = 8,
 }
 impl ChannelErrorCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -709,6 +731,7 @@ impl ChannelErrorCode {
             ChannelErrorCode::ChannelErrorInvalidConfiguration => "CHANNEL_ERROR_INVALID_CONFIGURATION",
             ChannelErrorCode::ChannelErrorNotFound => "CHANNEL_ERROR_NOT_FOUND",
             ChannelErrorCode::ChannelErrorAlreadyExists => "CHANNEL_ERROR_ALREADY_EXISTS",
+            ChannelErrorCode::ChannelErrorNotSupported => "CHANNEL_ERROR_NOT_SUPPORTED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -722,39 +745,11 @@ impl ChannelErrorCode {
             "CHANNEL_ERROR_INVALID_CONFIGURATION" => Some(Self::ChannelErrorInvalidConfiguration),
             "CHANNEL_ERROR_NOT_FOUND" => Some(Self::ChannelErrorNotFound),
             "CHANNEL_ERROR_ALREADY_EXISTS" => Some(Self::ChannelErrorAlreadyExists),
+            "CHANNEL_ERROR_NOT_SUPPORTED" => Some(Self::ChannelErrorNotSupported),
             _ => None,
         }
     }
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.channel.v1.tonic.rs");
 // @@protoc_insertion_point(module)

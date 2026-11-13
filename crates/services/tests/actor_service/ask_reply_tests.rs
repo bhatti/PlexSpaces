@@ -21,13 +21,12 @@ use plexspaces_actor::{
     VirtualActorManager,
 };
 use plexspaces_common::RequestContextExt;
-use plexspaces_mailbox::new_message;
-use plexspaces_object_registry::{ObjectRegistry, SqliteObjectRegistryRepository};
+use plexspaces_channel::mailbox::new_message;
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService, AskReplyRequest, AskReplyResponse, SendMessageRequest,
     SendMessageResponse,
 };
-use plexspaces_proto::object_registry::v1::ObjectRegistration;
 use plexspaces_services::actor_service::ActorServiceImpl;
 use plexspaces_services::ServiceLocatorImpl;
 use std::collections::HashMap;
@@ -139,117 +138,14 @@ async fn create_test_registry_with_actors(
     tenant_id: &str,
     num_actors: usize,
 ) -> (Arc<ActorRegistry>, Arc<ServiceLocatorImpl>) {
-    use plexspaces_actor::actor_context::ObjectRegistry as ObjectRegistryTrait;
-
     let object_repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );
-    let _object_registry_impl = Arc::new(ObjectRegistry::new(object_repo));
+    let _object_registry_impl = Arc::new(ObjectRegistryImpl::new(object_repo));
 
-    // Simple adapter
-    #[allow(dead_code)]
-    struct ObjectRegistryAdapter {
-        inner: Arc<ObjectRegistry>,
-    }
-
-    #[async_trait]
-    impl ObjectRegistryTrait for ObjectRegistryAdapter {
-        async fn lookup(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            object_id: &str,
-            object_type: Option<plexspaces_proto::object_registry::v1::ObjectType>,
-        ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-            let obj_type = object_type.unwrap_or(
-                plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeUnspecified,
-            );
-            self.inner
-                .lookup(ctx, obj_type, object_id)
-                .await
-                .map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })
-        }
-
-        async fn lookup_full(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            object_type: plexspaces_proto::object_registry::v1::ObjectType,
-            object_id: &str,
-        ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-            self.inner
-                .lookup_full(ctx, object_type, object_id)
-                .await
-                .map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })
-        }
-
-        async fn register(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            registration: ObjectRegistration,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.inner.register(ctx, registration).await.map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-        }
-
-        async fn discover(
-            &self,
-            _ctx: &plexspaces_actor::RequestContext,
-            _opts: plexspaces_service_traits::object_registry::DiscoverOptions,
-        ) -> Result<Vec<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-            Ok(vec![])
-        }
-
-        async fn unregister(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            object_type: plexspaces_proto::object_registry::v1::ObjectType,
-            object_id: &str,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.inner
-                .unregister(ctx, object_type, object_id)
-                .await
-                .map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })
-        }
-
-        async fn heartbeat(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            object_type: plexspaces_proto::object_registry::v1::ObjectType,
-            object_id: &str,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.inner
-                .heartbeat(ctx, object_type, object_id)
-                .await
-                .map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })
-        }
-    }
-
-    let actor_registry = Arc::new(ActorRegistry::new(node_id.to_string()));
+    let actor_registry = Arc::new(ActorRegistry::new(node_id.to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(Some(node_id.to_string()), None).await;
     service_locator
@@ -276,7 +172,7 @@ async fn create_test_registry_with_actors(
     service_locator.register_node_config(node_config).await;
 
     // Create ActorFactory and required services
-    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone()));
+    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
     use plexspaces_actor::FacetManagerServiceWrapper;
     let facet_manager = Arc::new(FacetManagerServiceWrapper::new(Arc::new(
         FacetManager::new(),
@@ -368,7 +264,6 @@ async fn create_test_registry_with_actors(
 
 // Helper to create test ActorService
 async fn create_test_actor_service(
-    actor_registry: Arc<ActorRegistry>,
     service_locator: Arc<ServiceLocatorImpl>,
     node_id: String,
 ) -> ActorServiceImpl {
@@ -409,6 +304,11 @@ async fn ask_reply_request(
     request
         .metadata_mut()
         .insert("x-namespace", namespace_header.parse().unwrap());
+    // As the gRPC auth layer stamps it for a token that reaches every namespace.
+    request
+        .metadata_mut()
+        .insert("x-allowed-namespaces", "*".parse().unwrap());
+    request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
     service.ask_reply(request).await
 }
 
@@ -429,6 +329,11 @@ async fn send_message_request(
     request
         .metadata_mut()
         .insert("x-namespace", namespace_header.parse().unwrap());
+    // As the gRPC auth layer stamps it for a token that reaches every namespace.
+    request
+        .metadata_mut()
+        .insert("x-allowed-namespaces", "*".parse().unwrap());
+    request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
     ActorService::send_message(service, request).await
 }
 
@@ -498,10 +403,10 @@ fn build_send_request_named(
 
 #[tokio::test]
 async fn test_ask_reply_get_success() {
-    let (actor_registry, service_locator) =
+    let (_, service_locator) =
         create_test_registry_with_actors("node1", "counter", "default", 1).await;
     let service =
-        create_test_actor_service(actor_registry, service_locator, "node1".to_string()).await;
+        create_test_actor_service(service_locator, "node1".to_string()).await;
 
     let request = build_ask_request(
         "counter",
@@ -524,15 +429,18 @@ async fn test_ask_reply_ignores_stale_actor_type_index_entries() {
     let (actor_registry, service_locator) =
         create_test_registry_with_actors("node1", "counter", "default", 1).await;
     let service =
-        create_test_actor_service(actor_registry.clone(), service_locator, "node1".to_string())
+        create_test_actor_service(service_locator, "node1".to_string())
             .await;
 
     let stale_actor_id = canonical_actor_id("stale-counter", "counter", "default", "node1");
-    let key = ("".to_string(), "default".to_string(), "counter".to_string());
-    {
-        let mut index = actor_registry.actor_type_index().write().await;
-        index.entry(key).or_default().insert(0, stale_actor_id);
-    }
+    // An indexed actor without a live sender, as a passivated one leaves behind.
+    actor_registry
+        .register_virtual_actor_index(
+            &plexspaces_actor::RequestContext::new_without_auth(String::new(), "default".to_string()),
+            stale_actor_id,
+            "counter".to_string(),
+        )
+        .await;
 
     let result = ask_reply_request(
         &service,
@@ -559,24 +467,19 @@ async fn test_ask_reply_activates_virtual_actor_type_with_instance_id() {
 
     let virtual_actor_manager = service_locator.virtual_actor_manager().await.unwrap();
     virtual_actor_manager
-        .register_virtual_actor_type(
-            "virtual-counter".to_string(),
-            None,
-            "default".to_string(),
-            serde_json::json!({
-                "virtual_actor": {
-                    "idle_timeout": "5m",
-                    "activation_strategy": "lazy"
-                }
-            }),
-            Some("default".to_string()),
-            None,
+        .register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &"virtual-counter".to_string(),
+                &"default".to_string(),
+                &"default".to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")])],
+            ),
         )
         .await
         .unwrap();
 
     let service =
-        create_test_actor_service(actor_registry.clone(), service_locator, "node1".to_string())
+        create_test_actor_service(service_locator, "node1".to_string())
             .await;
 
     let response = ask_reply_request(
@@ -597,37 +500,38 @@ async fn test_ask_reply_activates_virtual_actor_type_with_instance_id() {
     let expected_actor_id = canonical_actor_id("user-1", "virtual-counter", "default", "node1");
     assert_eq!(response.actor_id, expected_actor_id.to_string());
     assert!(actor_registry
-        .lookup_actor(&ActorId::from_canonical(&response.actor_id).expect("canonical actor id"))
+        .lookup_actor(
+            &plexspaces_actor::RequestContext::new_without_auth(
+                "default".to_string(),
+                "default".to_string(),
+            ),
+            &ActorId::from_canonical(&response.actor_id).expect("canonical actor id"),
+        )
         .await
         .is_some());
 }
 
 #[tokio::test]
 async fn test_ask_reply_shorthand_virtual_actor_increment_applies_once() {
-    let (actor_registry, service_locator) =
+    let (_, service_locator) =
         create_test_registry_with_actors("node1", "virtual-counter", "default", 0).await;
     register_counter_behavior(&service_locator, "virtual-counter").await;
 
     let virtual_actor_manager = service_locator.virtual_actor_manager().await.unwrap();
     virtual_actor_manager
-        .register_virtual_actor_type(
-            "virtual-counter".to_string(),
-            None,
-            "default".to_string(),
-            serde_json::json!({
-                "virtual_actor": {
-                    "idle_timeout": "5m",
-                    "activation_strategy": "lazy"
-                }
-            }),
-            Some("default".to_string()),
-            None,
+        .register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &"virtual-counter".to_string(),
+                &"default".to_string(),
+                &"default".to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")])],
+            ),
         )
         .await
         .unwrap();
 
     let service =
-        create_test_actor_service(actor_registry.clone(), service_locator, "node1".to_string())
+        create_test_actor_service(service_locator, "node1".to_string())
             .await;
 
     let increment_response = ask_reply_request(
@@ -681,24 +585,19 @@ async fn test_send_message_activates_virtual_actor_type_with_instance_id() {
 
     let virtual_actor_manager = service_locator.virtual_actor_manager().await.unwrap();
     virtual_actor_manager
-        .register_virtual_actor_type(
-            "virtual-counter".to_string(),
-            None,
-            "default".to_string(),
-            serde_json::json!({
-                "virtual_actor": {
-                    "idle_timeout": "5m",
-                    "activation_strategy": "lazy"
-                }
-            }),
-            Some("default".to_string()),
-            None,
+        .register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &"virtual-counter".to_string(),
+                &"default".to_string(),
+                &"default".to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")])],
+            ),
         )
         .await
         .unwrap();
 
     let service =
-        create_test_actor_service(actor_registry.clone(), service_locator, "node1".to_string())
+        create_test_actor_service(service_locator, "node1".to_string())
             .await;
 
     let response = send_message_request(
@@ -718,17 +617,23 @@ async fn test_send_message_activates_virtual_actor_type_with_instance_id() {
     assert!(response.success);
     assert_eq!(response.actor_id, expected_actor_id.to_string());
     assert!(actor_registry
-        .lookup_actor(&ActorId::from_canonical(&response.actor_id).expect("canonical actor id"))
+        .lookup_actor(
+            &plexspaces_actor::RequestContext::new_without_auth(
+                "default".to_string(),
+                "default".to_string(),
+            ),
+            &ActorId::from_canonical(&response.actor_id).expect("canonical actor id"),
+        )
         .await
         .is_some());
 }
 
 #[tokio::test]
 async fn test_send_message_post_success() {
-    let (actor_registry, service_locator) =
+    let (_, service_locator) =
         create_test_registry_with_actors("node1", "counter", "default", 1).await;
     let service =
-        create_test_actor_service(actor_registry, service_locator, "node1".to_string()).await;
+        create_test_actor_service(service_locator, "node1".to_string()).await;
 
     let response = send_message_request(
         &service,
@@ -748,10 +653,10 @@ async fn test_send_message_post_success() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_send_message_instance_style_target() {
-    let (actor_registry, service_locator) =
+    let (_, service_locator) =
         create_test_registry_with_actors("node1", "counter", "default", 1).await;
     let service =
-        create_test_actor_service(actor_registry, service_locator, "node1".to_string()).await;
+        create_test_actor_service(service_locator, "node1".to_string()).await;
 
     // Use explicit actor_name + actor_type for gRPC (no colon shorthand).
     let response = send_message_request(
@@ -772,10 +677,10 @@ async fn test_send_message_instance_style_target() {
 
 #[tokio::test]
 async fn test_ask_reply_missing_actor_type() {
-    let (actor_registry, service_locator) =
+    let (_, service_locator) =
         create_test_registry_with_actors("node1", "counter", "default", 1).await;
     let service =
-        create_test_actor_service(actor_registry, service_locator, "node1".to_string()).await;
+        create_test_actor_service(service_locator, "node1".to_string()).await;
 
     let result = ask_reply_request(
         &service,
@@ -788,10 +693,10 @@ async fn test_ask_reply_missing_actor_type() {
 
 #[tokio::test]
 async fn test_ask_reply_not_found() {
-    let (actor_registry, service_locator) =
+    let (_, service_locator) =
         create_test_registry_with_actors("node1", "counter", "default", 0).await;
     let service =
-        create_test_actor_service(actor_registry, service_locator, "node1".to_string()).await;
+        create_test_actor_service(service_locator, "node1".to_string()).await;
 
     let result = ask_reply_request(
         &service,
@@ -806,10 +711,10 @@ async fn test_ask_reply_not_found() {
 
 #[tokio::test]
 async fn test_ask_reply_multiple_actors_random_selection() {
-    let (actor_registry, service_locator) =
+    let (_, service_locator) =
         create_test_registry_with_actors("node1", "counter", "default", 3).await;
     let service =
-        create_test_actor_service(actor_registry, service_locator, "node1".to_string()).await;
+        create_test_actor_service(service_locator, "node1".to_string()).await;
 
     for _ in 0..10 {
         let result = ask_reply_request(
@@ -827,10 +732,10 @@ async fn test_ask_reply_multiple_actors_random_selection() {
 
 #[tokio::test]
 async fn test_ask_reply_defaults_namespace_from_metadata() {
-    let (actor_registry, service_locator) =
+    let (_, service_locator) =
         create_test_registry_with_actors("node1", "counter", "default", 1).await;
     let service =
-        create_test_actor_service(actor_registry, service_locator, "node1".to_string()).await;
+        create_test_actor_service(service_locator, "node1".to_string()).await;
 
     let mut request = build_ask_request("counter", "GET", vec![], HashMap::new());
     request.namespace = String::new();
@@ -843,10 +748,10 @@ async fn test_ask_reply_defaults_namespace_from_metadata() {
 
 #[tokio::test]
 async fn test_ask_reply_get_query_params_to_json() {
-    let (actor_registry, service_locator) =
+    let (_, service_locator) =
         create_test_registry_with_actors("node1", "counter", "default", 1).await;
     let service =
-        create_test_actor_service(actor_registry, service_locator, "node1".to_string()).await;
+        create_test_actor_service(service_locator, "node1".to_string()).await;
 
     let request = build_ask_request(
         "counter",
@@ -866,10 +771,10 @@ async fn test_ask_reply_get_query_params_to_json() {
 
 #[tokio::test]
 async fn test_send_message_rejects_get() {
-    let (actor_registry, service_locator) =
+    let (_, service_locator) =
         create_test_registry_with_actors("node1", "counter", "default", 1).await;
     let service =
-        create_test_actor_service(actor_registry, service_locator, "node1".to_string()).await;
+        create_test_actor_service(service_locator, "node1".to_string()).await;
 
     let mut request = build_send_request("counter", Vec::new());
     request.http_method = "GET".to_string();
@@ -879,10 +784,10 @@ async fn test_send_message_rejects_get() {
 
 #[tokio::test]
 async fn test_send_message_post_headers_preserved() {
-    let (actor_registry, service_locator) =
+    let (_, service_locator) =
         create_test_registry_with_actors("node1", "counter", "default", 1).await;
     let service =
-        create_test_actor_service(actor_registry, service_locator, "node1".to_string()).await;
+        create_test_actor_service(service_locator, "node1".to_string()).await;
 
     let mut request = build_send_request("counter", br#"{"action":"increment"}"#.to_vec());
     request.headers = HashMap::from([

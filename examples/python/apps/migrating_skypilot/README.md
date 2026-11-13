@@ -41,5 +41,4 @@ SkyPilot uses spot VMs and user scripts that checkpoint to object storage; relau
 
 ## References
 
-- [PLAN.md – migrating_skypilot](../../../../PLAN.md)
 - [SkyPilot](https://github.com/skypilot-org/skypilot)

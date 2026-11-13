@@ -2,8 +2,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
-# Test automated recovery on startup
-# Simulates node crash and recovery
+# test_auto_recovery.sh - run a workflow into workflow.db, mark its row RUNNING with sqlite3
+# (simulated crash), then rerun with --auto-recover and print the final status, node and version.
+#
+# Usage:   ./scripts/test_auto_recovery.sh
+# Example: ./scripts/test_auto_recovery.sh
+# Prerequisites: a Rust toolchain; sqlite3 for the crash simulation and verification (skipped
+# with a warning when missing). Deletes workflow.db*, last_execution_id.txt and
+# pipeline_results.json in the example directory first.
 
 set -e
 

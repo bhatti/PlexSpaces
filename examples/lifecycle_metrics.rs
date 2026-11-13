@@ -41,19 +41,19 @@
 //! cargo run --example lifecycle_metrics
 //! ```
 //!
+//! ## Scope and delivery
+//! A subscription receives the lifecycle events of the tenant it subscribed with (the system
+//! scope receives every tenant's). Its queue is bounded: a subscriber that falls behind misses
+//! events instead of slowing the actors, and a node serves a limited number of subscriptions.
+//!
 //! ## Expected Output
 //! ```
 //! [Prometheus Exporter] Actor spawned: worker-1//worker::default@node1
 //! [Prometheus Exporter] Actor spawned: worker-2//worker::default@node1
 //! [Prometheus Exporter] Actor spawned: worker-3//worker::default@node1
-//! [Prometheus Exporter] Actor terminated: worker-1//worker::default@node1 (reason: normal)
-//! [Prometheus Exporter] Actor terminated: worker-2//worker::default@node1 (reason: normal)
-//! [Prometheus Exporter] Actor terminated: worker-3//worker::default@node1 (reason: normal)
 //!
 //! Final Metrics:
 //! - Actors spawned: 3
-//! - Actors terminated: 3
-//! - Active actors: 0
 //! ```
 
 use plexspaces_actor::behavior::MockBehavior;
@@ -62,7 +62,7 @@ use plexspaces_node::NodeBuilder;
 use plexspaces_proto::ActorLifecycleEvent;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Prometheus-style metrics exporter (simplified)
 ///
@@ -91,15 +91,29 @@ impl PrometheusExporter {
     /// metrics::gauge!("plexspaces_actor_active").set(active_count as f64);
     /// metrics::counter!("plexspaces_actor_error_total", "reason" => &error).increment(1);
     /// ```
-    async fn process_events(&self, mut event_rx: mpsc::UnboundedReceiver<ActorLifecycleEvent>) {
+    ///
+    /// Reports on `created_seen` once `expected_created` actors were seen created, and keeps
+    /// processing until the subscription ends.
+    async fn process_events(
+        &self,
+        mut event_rx: mpsc::Receiver<ActorLifecycleEvent>,
+        expected_created: u64,
+        created_seen: oneshot::Sender<()>,
+    ) {
         use plexspaces_proto::actor_lifecycle_event::EventType;
 
+        let mut created_seen = Some(created_seen);
         while let Some(event) = event_rx.recv().await {
             match event.event_type {
                 Some(EventType::Created(_)) => {
                     // Actor spawned - increment counter
-                    self.actor_spawn_total.fetch_add(1, Ordering::Relaxed);
+                    let spawned = self.actor_spawn_total.fetch_add(1, Ordering::Relaxed) + 1;
                     println!("[Prometheus Exporter] Actor spawned: {}", event.actor_id);
+                    if spawned == expected_created {
+                        if let Some(signal) = created_seen.take() {
+                            let _ = signal.send(());
+                        }
+                    }
                 }
                 Some(EventType::Terminated(terminated)) => {
                     // Actor terminated - increment counter
@@ -159,30 +173,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Create Prometheus exporter
     let prometheus = Arc::new(PrometheusExporter::new());
 
-    // Create subscription channel
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    // The tenant the example's actors belong to; its subscription sees only this tenant's events.
+    let ctx = plexspaces_actor::RequestContext::new_without_auth(
+        "demo-tenant".to_string(),
+        "demo".to_string(),
+    );
 
-    // Subscribe Prometheus exporter to lifecycle events
-    node.subscribe_lifecycle_events(event_tx).await;
+    // Subscribe the Prometheus exporter to the lifecycle events of the tenant
+    let subscription = node.subscribe_lifecycle_events(&ctx).await?;
+    let subscription_id = subscription.id;
+    let event_rx = subscription.events;
 
     // Spawn background task to process events
+    const WORKERS: u64 = 3;
+    let (created_tx, created_rx) = oneshot::channel();
     let prometheus_clone = prometheus.clone();
     let metrics_handle = tokio::spawn(async move {
-        prometheus_clone.process_events(event_rx).await;
+        prometheus_clone
+            .process_events(event_rx, WORKERS, created_tx)
+            .await;
     });
 
     // Spawn several actors
-    println!("Spawning 3 worker actors...\n");
+    println!("Spawning {WORKERS} worker actors...\n");
 
     use plexspaces_actor::ActorBuilder;
     let mut actors = Vec::new();
-    for i in 1..=3 {
-        let ctx = plexspaces_actor::RequestContext::new_without_auth(
-            "internal".to_string(),
-            "system".to_string(),
-        )
-        .with_internal(true)
-        .with_admin(true);
+    for i in 1..=WORKERS {
         let actor_ref = ActorBuilder::new(Box::new(MockBehavior::new()))
             .with_name(format!("worker-{}", i))
             .spawn(&ctx, node.service_locator().clone())
@@ -191,22 +208,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         actors.push(actor_ref);
     }
 
-    // Let actors run briefly
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-    // Terminate all actors (drop their refs)
-    println!("\nTerminating actors...\n");
-    drop(actors);
-
-    // Wait for lifecycle events to be processed
-    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+    // The exporter signals once it has seen every creation
+    created_rx.await?;
 
     // Print final metrics
     prometheus.print_metrics();
 
-    // Unsubscribe and shutdown
-    node.unsubscribe_lifecycle_events().await;
-    metrics_handle.abort();
+    // Unsubscribing closes the event stream, which ends the exporter task
+    node.unsubscribe_lifecycle_events(subscription_id).await?;
+    metrics_handle.await?;
 
     println!("Example completed successfully!");
 

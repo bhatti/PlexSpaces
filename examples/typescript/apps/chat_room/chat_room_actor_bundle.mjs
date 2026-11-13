@@ -406,8 +406,7 @@ function skipField(data, pos, wireType) {
         throw new Error("fixed64 underflow");
       return pos + 8;
     case 2: {
-      const { value: ln, n } = readVarint(data, pos);
-      return pos + n + Number(ln);
+      return readLengthDelimited(data, pos).nextPos;
     }
     case 5:
       if (pos + 4 > data.length)
@@ -420,9 +419,9 @@ function skipField(data, pos, wireType) {
 function readLengthDelimited(data, pos) {
   const { value: ln, n } = readVarint(data, pos);
   const start = pos + n;
-  const end = start + Number(ln);
-  if (end > data.length)
+  if (ln > BigInt(data.length - start))
     throw new Error("length-delimited field truncated");
+  const end = start + Number(ln);
   const copy = new Uint8Array(end - start);
   copy.set(data.subarray(start, end));
   return { slice: copy, nextPos: end };
@@ -790,15 +789,15 @@ function encodeDataParallelConfig(cfg) {
     buf = appendUint32(buf, 2, shardCount);
   const ps = partitionStrategyEnum(cfg.partition_strategy);
   if (ps !== 0)
-    buf = appendUint32(buf, 4, ps);
+    buf = appendUint32(buf, 3, ps);
   const rp = rebalancePolicyEnum(cfg.rebalance_policy);
   if (rp !== 0)
-    buf = appendUint32(buf, 5, rp);
+    buf = appendUint32(buf, 4, rp);
   const placement = cfg.placement;
   if (placement && typeof placement === "object") {
     const placementBytes = encodeNodePlacement(placement);
     if (placementBytes.length > 0) {
-      buf = appendLengthDelimited(buf, 6, placementBytes);
+      buf = appendLengthDelimited(buf, 5, placementBytes);
     }
   }
   return buf;
@@ -950,11 +949,11 @@ function decodeDataParallelConfig(data) {
       const { value, nextPos } = readUint32(data, pos);
       pos = nextPos;
       result.shard_count = value;
-    } else if (fn === 4 && wt === 0) {
+    } else if (fn === 3 && wt === 0) {
       const { value, nextPos } = readUint32(data, pos);
       pos = nextPos;
       result.partition_strategy = value;
-    } else if (fn === 5 && wt === 0) {
+    } else if (fn === 4 && wt === 0) {
       const { value, nextPos } = readUint32(data, pos);
       pos = nextPos;
       result.rebalance_policy = value;
@@ -1566,7 +1565,32 @@ function decodeAllReduceShardGroupResponse(data) {
   return decodeReduceShardGroupResponse(data);
 }
 function decodeBarrierShardGroupResponse(data) {
-  return decodeBroadcastLikeResponse(data);
+  const out = decodeBroadcastLikeResponse(data);
+  let round = 0;
+  let arrivedShards = 0;
+  const missingShardIds = [];
+  let pos = 0;
+  while (pos < data.length) {
+    const { value: tag, n: tn } = readVarint(data, pos);
+    pos += tn;
+    const fn = Number(tag >> 3n);
+    const wt = Number(tag & 7n);
+    if ((fn === 4 || fn === 5) && wt === 0) {
+      const { value, n } = readVarint(data, pos);
+      pos += n;
+      if (fn === 4)
+        round = Number(value);
+      else
+        arrivedShards = Number(value);
+    } else if (fn === 6 && wt === 2) {
+      const { value, nextPos } = readString(data, pos);
+      pos = nextPos;
+      missingShardIds.push(value);
+    } else {
+      pos = skipField(data, pos, wt);
+    }
+  }
+  return { ...out, round, arrived_shards: arrivedShards, missing_shard_ids: missingShardIds };
 }
 function decodeMapShardGroupResponse(data) {
   const shardResults = [];
@@ -1663,39 +1687,94 @@ function objectTypeToString(n) {
 function objectTypeFromString(s) {
   switch (s) {
     case "actor":
+    case "OBJECT_TYPE_ACTOR":
       return 1;
     case "tuplespace":
+    case "OBJECT_TYPE_TUPLESPACE":
       return 2;
     case "service":
+    case "OBJECT_TYPE_SERVICE":
       return 3;
     case "vm":
+    case "OBJECT_TYPE_VM":
       return 4;
     case "application":
+    case "OBJECT_TYPE_APPLICATION":
       return 5;
     case "workflow":
+    case "OBJECT_TYPE_WORKFLOW":
       return 6;
     case "node":
+    case "OBJECT_TYPE_NODE":
       return 7;
     case "process_group":
+    case "OBJECT_TYPE_PROCESS_GROUP":
       return 8;
     default:
+      throw new Error(s ? `registry: unknown object_type "${s}"` : "registry: object_type is required");
+  }
+}
+function healthStatusToString(n) {
+  switch (n) {
+    case 0:
+      return "unknown";
+    case 1:
+      return "healthy";
+    case 2:
+      return "degraded";
+    case 3:
+      return "dead";
+    case 4:
+      return "starting";
+    case 5:
+      return "stopping";
+    default:
+      return "";
+  }
+}
+function requireObjectType(n) {
+  if (n === 0)
+    throw new Error("registry: object_type is required");
+  if (!Number.isInteger(n) || n < 1 || n > 8)
+    throw new Error(`registry: unknown object_type ${n}`);
+  return n;
+}
+function healthStatusFromString(s) {
+  switch (s) {
+    case "unknown":
+    case "HEALTH_STATUS_UNKNOWN":
       return 0;
+    case "healthy":
+    case "HEALTH_STATUS_HEALTHY":
+      return 1;
+    case "degraded":
+    case "HEALTH_STATUS_DEGRADED":
+      return 2;
+    case "dead":
+    case "HEALTH_STATUS_DEAD":
+      return 3;
+    case "starting":
+    case "HEALTH_STATUS_STARTING":
+      return 4;
+    case "stopping":
+    case "HEALTH_STATUS_STOPPING":
+      return 5;
+    default:
+      throw new Error(`registry: unknown health_status "${s}"`);
   }
 }
 function encodeObjectRegistration(reg) {
   let b = new Uint8Array(0);
   b = appendStringField(b, 1, reg.objectId);
-  const ot = objectTypeFromString(reg.objectType);
-  if (ot !== 0)
-    b = appendVarintField(b, 3, ot);
-  if (reg.grpcAddress)
-    b = appendStringField(b, 8, reg.grpcAddress);
-  if (reg.objectCategory)
-    b = appendStringField(b, 9, reg.objectCategory);
+  b = appendVarintField(b, 3, objectTypeFromString(reg.objectType));
   if (reg.tenantId)
     b = appendStringField(b, 5, reg.tenantId);
   if (reg.namespace)
     b = appendStringField(b, 6, reg.namespace);
+  if (reg.grpcAddress)
+    b = appendStringField(b, 8, reg.grpcAddress);
+  if (reg.objectCategory)
+    b = appendStringField(b, 9, reg.objectCategory);
   for (const cap of reg.capabilities ?? [])
     b = appendStringField(b, 10, cap);
   for (const lbl of reg.labels ?? [])
@@ -1706,61 +1785,116 @@ function encodeObjectRegistration(reg) {
 }
 function encodeRegisterRequest(reg) {
   const inner = encodeObjectRegistration(reg);
-  return appendLengthDelimited(new Uint8Array(0), 1, inner);
+  return appendLengthDelimited(new Uint8Array(0), 2, inner);
 }
 function encodeUnregisterRequest(objectId, objectType, tenantId, namespace) {
+  requireObjectType(objectType);
   let b = new Uint8Array(0);
-  b = appendStringField(b, 1, objectId);
-  if (objectType !== 0)
-    b = appendVarintField(b, 2, objectType);
+  b = appendStringField(b, 2, objectId);
+  b = appendVarintField(b, 3, objectType);
   if (tenantId)
-    b = appendStringField(b, 3, tenantId);
+    b = appendStringField(b, 4, tenantId);
   if (namespace)
-    b = appendStringField(b, 4, namespace);
+    b = appendStringField(b, 5, namespace);
   return b;
 }
 function encodeLookupRequest(objectId, objectType, tenantId, namespace, alias) {
+  if (!alias || objectType !== 0)
+    requireObjectType(objectType);
   let b = new Uint8Array(0);
   if (objectId)
-    b = appendStringField(b, 1, objectId);
+    b = appendStringField(b, 2, objectId);
   if (objectType !== 0)
-    b = appendVarintField(b, 2, objectType);
+    b = appendVarintField(b, 3, objectType);
   if (tenantId)
-    b = appendStringField(b, 3, tenantId);
+    b = appendStringField(b, 4, tenantId);
   if (namespace)
-    b = appendStringField(b, 4, namespace);
+    b = appendStringField(b, 5, namespace);
   if (alias)
-    b = appendStringField(b, 5, alias);
+    b = appendStringField(b, 6, alias);
   return b;
 }
 function encodeDiscoverRequest(opts) {
+  const statuses = (opts.healthStatuses ?? []).map(healthStatusFromString);
+  const single = opts.healthStatus ? healthStatusFromString(opts.healthStatus) : 0;
+  if (opts.healthStatus && single === 0)
+    statuses.push(0);
   let b = new Uint8Array(0);
   if (opts.objectType)
-    b = appendVarintField(b, 1, opts.objectType);
+    b = appendVarintField(b, 2, requireObjectType(opts.objectType));
   if (opts.objectCategory)
-    b = appendStringField(b, 2, opts.objectCategory);
+    b = appendStringField(b, 3, opts.objectCategory);
   if (opts.tenantId)
-    b = appendStringField(b, 4, opts.tenantId);
+    b = appendStringField(b, 5, opts.tenantId);
   if (opts.namespace)
-    b = appendStringField(b, 5, opts.namespace);
+    b = appendStringField(b, 6, opts.namespace);
   for (const cap of opts.capabilities ?? [])
-    b = appendStringField(b, 6, cap);
+    b = appendStringField(b, 7, cap);
   for (const lbl of opts.labels ?? [])
-    b = appendStringField(b, 7, lbl);
+    b = appendStringField(b, 8, lbl);
+  if (single !== 0)
+    b = appendVarintField(b, 9, single);
   if (opts.pageSize && opts.pageSize > 0)
-    b = appendVarintField(b, 10, opts.pageSize);
+    b = appendVarintField(b, 11, opts.pageSize);
+  if (opts.pageToken)
+    b = appendStringField(b, 12, opts.pageToken);
+  if (statuses.length > 0) {
+    let packed = new Uint8Array(0);
+    for (const s of statuses)
+      packed = appendVarint(packed, s);
+    b = appendLengthDelimited(b, 15, packed);
+  }
   return b;
 }
+function collectDiscoverPages(fetchPage, options, maxPages) {
+  if (options.pageToken)
+    throw new Error("registry: discoverAll manages pageToken itself");
+  const all = [];
+  let pageToken = "";
+  for (let i = 0; i < maxPages; i++) {
+    const page = fetchPage({ ...options, pageToken });
+    all.push(...page.registrations);
+    if (!page.nextPageToken) {
+      if (page.hasMore)
+        throw new Error("registry: has_more set without a next_page_token");
+      return all;
+    }
+    pageToken = page.nextPageToken;
+  }
+  throw new Error(`registry: discoverAll exceeded ${maxPages} pages; narrow the filters`);
+}
 function encodeHeartbeatRequest(objectId, objectType, tenantId, namespace) {
+  requireObjectType(objectType);
   let b = new Uint8Array(0);
-  b = appendStringField(b, 1, objectId);
-  if (objectType !== 0)
-    b = appendVarintField(b, 2, objectType);
+  b = appendStringField(b, 2, objectId);
+  b = appendVarintField(b, 3, objectType);
   if (tenantId)
-    b = appendStringField(b, 3, tenantId);
+    b = appendStringField(b, 4, tenantId);
   if (namespace)
-    b = appendStringField(b, 4, namespace);
+    b = appendStringField(b, 5, namespace);
   return b;
+}
+function decodeTimestampMs(data) {
+  let seconds = 0n;
+  let nanos = 0n;
+  let pos = 0;
+  while (pos < data.length) {
+    const { value: tagVal, n } = readVarint(data, pos);
+    pos += n;
+    const fn_ = Number(tagVal >> 3n);
+    const wt = Number(tagVal & 7n);
+    if (wt === 0) {
+      const { value: v, n: m } = readVarint(data, pos);
+      pos += m;
+      if (fn_ === 1)
+        seconds = BigInt.asIntN(64, v);
+      else if (fn_ === 2)
+        nanos = BigInt.asIntN(32, v);
+    } else {
+      pos = skipField(data, pos, wt);
+    }
+  }
+  return Number(seconds * 1000n + nanos / 1000000n);
 }
 function decodeObjectRegistration(data) {
   const reg = { objectId: "", objectType: "" };
@@ -1771,11 +1905,8 @@ function decodeObjectRegistration(data) {
     const fn_ = Number(tagVal >> 3n);
     const wt = Number(tagVal & 7n);
     if (wt === 2) {
-      const { value: ln, n: m } = readVarint(data, pos);
-      pos += m;
-      const end = pos + Number(ln);
-      const chunk = data.slice(pos, end);
-      pos = end;
+      const { slice: chunk, nextPos } = readLengthDelimited(data, pos);
+      pos = nextPos;
       const str = dec.decode(chunk);
       switch (fn_) {
         case 1:
@@ -1799,6 +1930,15 @@ function decodeObjectRegistration(data) {
         case 13:
           (reg.labels ?? (reg.labels = [])).push(str);
           break;
+        case 15:
+          reg.lastHeartbeatMs = decodeTimestampMs(chunk);
+          break;
+        case 16:
+          reg.createdAtMs = decodeTimestampMs(chunk);
+          break;
+        case 17:
+          reg.updatedAtMs = decodeTimestampMs(chunk);
+          break;
         case 18:
           reg.alias = str;
           break;
@@ -1808,6 +1948,8 @@ function decodeObjectRegistration(data) {
       pos += m;
       if (fn_ === 3)
         reg.objectType = objectTypeToString(Number(v));
+      else if (fn_ === 12)
+        reg.healthStatus = healthStatusToString(Number(v));
     } else {
       pos = skipField(data, pos, wt);
     }
@@ -1823,12 +1965,11 @@ function decodeLookupResponse(data) {
     pos += n;
     const fn_ = Number(tagVal >> 3n);
     const wt = Number(tagVal & 7n);
-    if (fn_ === 1 && wt === 2) {
-      const { value: ln, n: m } = readVarint(data, pos);
-      pos += m;
-      regBytes = data.slice(pos, pos + Number(ln));
-      pos += Number(ln);
-    } else if (fn_ === 2 && wt === 0) {
+    if (fn_ === 2 && wt === 2) {
+      const { slice, nextPos } = readLengthDelimited(data, pos);
+      regBytes = slice;
+      pos = nextPos;
+    } else if (fn_ === 3 && wt === 0) {
       const { value: v, n: m } = readVarint(data, pos);
       pos += m;
       found = v !== 0n;
@@ -1841,24 +1982,34 @@ function decodeLookupResponse(data) {
   return decodeObjectRegistration(regBytes);
 }
 function decodeDiscoverResponse(data) {
-  const results = [];
+  const page = { registrations: [], nextPageToken: "", hasMore: false, totalCount: 0 };
   let pos = 0;
   while (pos < data.length) {
     const { value: tagVal, n } = readVarint(data, pos);
     pos += n;
     const fn_ = Number(tagVal >> 3n);
     const wt = Number(tagVal & 7n);
-    if (fn_ === 1 && wt === 2) {
-      const { value: ln, n: m } = readVarint(data, pos);
+    if (fn_ === 2 && wt === 2) {
+      const { slice: regBytes, nextPos } = readLengthDelimited(data, pos);
+      pos = nextPos;
+      page.registrations.push(decodeObjectRegistration(regBytes));
+    } else if (fn_ === 3 && wt === 0) {
+      const { value: v, n: m } = readVarint(data, pos);
       pos += m;
-      const regBytes = data.slice(pos, pos + Number(ln));
-      pos += Number(ln);
-      results.push(decodeObjectRegistration(regBytes));
+      page.totalCount = Number(v);
+    } else if (fn_ === 4 && wt === 2) {
+      const { slice, nextPos } = readLengthDelimited(data, pos);
+      pos = nextPos;
+      page.nextPageToken = dec.decode(slice);
+    } else if (fn_ === 5 && wt === 0) {
+      const { value: v, n: m } = readVarint(data, pos);
+      pos += m;
+      page.hasMore = v !== 0n;
     } else {
       pos = skipField(data, pos, wt);
     }
   }
-  return results;
+  return page;
 }
 
 // ../../../../sdks/typescript/dist/process_groups.js
@@ -2049,6 +2200,7 @@ var ProcessGroups = class {
     return firstGroupMemberOrThrow(group, this.members(group));
   }
 };
+var DEFAULT_MAX_DISCOVER_PAGES = 100;
 var Registry = class {
   /**
    * Register an object in the registry.
@@ -2073,7 +2225,7 @@ var Registry = class {
   /**
    * Look up an object by ID. Returns null if not found, throws on storage errors.
    */
-  lookup(objectId, objectType = 0, tenantId, namespace) {
+  lookup(objectId, objectType, tenantId, namespace) {
     const reqBytes = encodeLookupRequest(objectId, objectType, tenantId, namespace);
     const raw = safeCall(hostRegistryLookup, reqBytes);
     if (typeof raw === "string" && raw.startsWith("ERROR:")) {
@@ -2104,25 +2256,32 @@ var Registry = class {
     return decodeLookupResponse(bytes);
   }
   /**
-   * Discover objects with optional filtering.
+   * Discover one page of objects with optional filtering. The host caps a page (100 by
+   * default, 1000 at most), so a page with `hasMore` set is incomplete: pass its
+   * `nextPageToken` as `pageToken` for the next page, or use `discoverAll`.
    */
   discover(options = {}) {
     const reqBytes = encodeDiscoverRequest(options);
     const raw = safeCall(hostRegistryDiscover, reqBytes);
-    if (!raw)
-      return [];
     if (typeof raw === "string" && raw.startsWith("ERROR:")) {
       throw new Error(raw);
     }
     const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(0);
-    if (bytes.length === 0)
-      return [];
     return decodeDiscoverResponse(bytes);
+  }
+  /**
+   * Collect every match by following `nextPageToken` until the host reports none.
+   * `options.pageSize` is the size of each page and `options.pageToken` must be unset.
+   * Throws rather than return a truncated list when more than `maxPages` pages remain,
+   * which bounds a runaway or looping host.
+   */
+  discoverAll(options = {}, maxPages = DEFAULT_MAX_DISCOVER_PAGES) {
+    return collectDiscoverPages((o) => this.discover(o), options, maxPages);
   }
   /**
    * Update the heartbeat for a registered object.
    */
-  heartbeat(objectId, objectType = 0, tenantId, namespace) {
+  heartbeat(objectId, objectType, tenantId, namespace) {
     const reqBytes = encodeHeartbeatRequest(objectId, objectType, tenantId, namespace);
     const result = safeCall(hostRegistryHeartbeat, reqBytes);
     if (typeof result === "string" && result.startsWith("ERROR:")) {

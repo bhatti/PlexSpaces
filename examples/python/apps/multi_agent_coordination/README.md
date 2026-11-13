@@ -79,8 +79,8 @@ All 15 test steps verify the 10 coordination patterns end-to-end.
 
 ## References
 
-- [PlexSpaces Architecture](../../../docs/architecture.md)
-- [Getting Started](../../../docs/getting-started.md)
+- [PlexSpaces Architecture](../../../../docs/architecture.md)
+- [Getting Started](../../../../docs/getting-started.md)
 - [METR Incident Report](https://metr.org/hugging-face-incident-report-aug-2026.pdf)
 
 ## License

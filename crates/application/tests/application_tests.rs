@@ -11,8 +11,10 @@ use std::sync::Arc;
 struct MockNode {
     id: String,
     addr: String,
+    // Why: never read by these tests; kept so the mock mirrors the real node's record of lifecycle calls.
     #[allow(dead_code)]
     spawned_actors: Arc<std::sync::Mutex<Vec<String>>>,
+    // Why: same as spawned_actors.
     #[allow(dead_code)]
     stopped_actors: Arc<std::sync::Mutex<Vec<String>>>,
 }

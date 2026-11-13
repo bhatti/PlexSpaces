@@ -113,6 +113,9 @@ if [ "$AUTH_ENABLED" = "true" ]; then
     echo "Auth ENABLED (JWT + OIDC). Dashboard login: http://localhost:${GRPC_PORT}/dashboard"
 else
     export PLEXSPACES_DISABLE_AUTH=1
+    # The node binds 0.0.0.0 below, and disabled auth on a non-loopback bind must be opted
+    # into. Development only: anyone who can reach the port is an administrator.
+    export PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1
     RELEASE_CONFIG="${RELEASE_CONFIG:-release.yaml}"
 fi
 

@@ -163,24 +163,6 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
         description: "JWT Bearer token. Format: `Bearer <token>`. Must contain a `tenant_id` claim for multi-tenant isolation. Create tokens via `plexspaces-cli jwt create`."
       }
     }
-    security: {
-      key: "ApiKeyHeader"
-      value: {
-        type: TYPE_API_KEY
-        in: IN_HEADER
-        name: "X-API-Key"
-        description: "API key authentication via header. Service-scoped keys with configurable scopes."
-      }
-    }
-    security: {
-      key: "ApiKeyQuery"
-      value: {
-        type: TYPE_API_KEY
-        in: IN_QUERY
-        name: "api_key"
-        description: "API key authentication via query parameter. Use only when headers cannot be set."
-      }
-    }
   }
   security: {
     security_requirement: {
@@ -329,9 +311,7 @@ message RetryPolicy {
   };
 
   // Max attempts including the first try (1 = no retry, 0/unset = treated as 1 at runtime).
-  uint32 max_attempts = 1 [
-    (buf.validate.field).uint32 = {lte: 1000}
-  ];
+  uint32 max_attempts = 1 [(buf.validate.field).uint32 = {lte: 1000}];
 
   // Exponential backoff multiplier (e.g., 2.0 for doubling). Default 2.0 when unset.
   double backoff_multiplier = 2 [(buf.validate.field).double = {
@@ -347,25 +327,21 @@ message RetryPolicy {
 
   // Jitter ratio [0.0, 1.0] — full jitter on the backoff cap (AWS-style).
   // 0 = no jitter, 1 = full jitter. Default 0.0 when unset.
-  double jitter_ratio = 5 [
-    (buf.validate.field).double = {
-      gte: 0.0
-      lte: 1.0
-    }
-  ];
+  double jitter_ratio = 5 [(buf.validate.field).double = {
+    gte: 0.0
+    lte: 1.0
+  }];
 
   // Error types/codes to retry (empty = retry all retriable errors).
   // For gRPC: status code names (e.g. "UNAVAILABLE", "RESOURCE_EXHAUSTED").
   // For HTTP: status codes as strings (e.g. "429", "503").
   // For actor: error type names.
-  repeated string retryable_errors = 6 [
-    (buf.validate.field).repeated = {
-      max_items: 100
-      items: {
-        string: {max_len: 256}
-      }
+  repeated string retryable_errors = 6 [(buf.validate.field).repeated = {
+    max_items: 100
+    items: {
+      string: {max_len: 256}
     }
-  ];
+  }];
 
   // Allow retry of non-idempotent operations (default false).
   // When false, only idempotent operations are retried.
@@ -419,11 +395,9 @@ message PageRequest {
   // Offset for pagination (0-based, default: 0)
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   int32 offset = 2 [(buf.validate.field).int32 = {gte: 0}];
-  // Limit/Page size (default: 50, max: 1000)
-  int32 limit = 3 [(buf.validate.field).int32 = {
-    gte: 1
-    lte: 1000
-  }];
+  // Limit/Page size: 0 (unset) or a negative value means the default of 100
+  // (plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.
+  int32 limit = 3;
   // Filter string (optional)
   string filter = 4 [(buf.validate.field).string.max_len = 2048];
   // Order by field (optional)
@@ -439,15 +413,25 @@ message PageResponse {
     }
   };
 
-  // Total number of items (across all pages)
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
+  // Total number of items across all pages. Meaningful only when `total_size_known` is true;
+  // when it is false the value is 0 and must be ignored (a count that is not computed is not
+  // the same as an empty list).
   int32 total_size = 2;
   // Current offset
   int32 offset = 3;
   // Current limit/page size
   int32 limit = 4;
-  // Whether there are more pages (has_next = offset + limit < total_size)
+  // Whether at least one more item exists after this page. Exact whether or not the total is
+  // known: when the total is known it equals `offset + items_in_page < total_size`, and when it
+  // is not known the producer looks one item ahead to decide it.
   bool has_next = 5;
+  // Whether `total_size` is the real total. False for a listing that pages through a store
+  // without counting it (for example a registry or blob store with a look-ahead page, or a
+  // tenant-restricted view whose total would count rows the caller may not see); a client then
+  // shows "N+" from `offset` and the page size and follows `has_next`. Rejected alternative: a
+  // sentinel `total_size` of -1 (a client that ignores the convention shows a negative count).
+  bool total_size_known = 6;
 }
 
 // ============================================================================
@@ -821,8 +805,19 @@ message RequestContext {
   //
   // When true, indicates authentication is enabled.
   // If auth is enabled and tenant_id is empty, RequestContext creation will fail.
-  // If auth is disabled, tenant_id can be empty.
+  // If auth is disabled, requests without a tenant belong to the constant
+  // NO_AUTH_TENANT_ID; the only empty-tenant context is the admin system scope.
   bool auth_enabled = 10;
+
+  // Namespaces of tenant_id the caller may reach (from the JWT `namespaces` claim, stamped
+  // by the auth layers as `x-allowed-namespaces`).
+  //
+  // Entries are validated namespace names or the single wildcard "*" (every namespace of
+  // the tenant). Only meaningful when auth_enabled is true: without authentication, and in the
+  // system scope, every namespace is reachable. With authentication an empty list reaches
+  // nothing (fail closed) unless the context is admin (all namespaces of its own tenant).
+  // See RequestContextExt::authorize_namespace.
+  repeated string allowed_namespaces = 12;
 }
 
 // ============================================================================
@@ -993,8 +988,7 @@ message Message {
   // KEEP_ORIGINAL (0, default): drop the incoming duplicate; original stays.
   // OVERWRITE (1): remove the queued copy and enqueue this one (Last-Write-Wins).
   // Only meaningful when idempotency_key is non-empty.
-  plexspaces.common.v1.ConflictResolutionPolicy conflict_resolution = 18
-      [(google.api.field_behavior) = OPTIONAL];
+  plexspaces.common.v1.ConflictResolutionPolicy conflict_resolution = 18 [(google.api.field_behavior) = OPTIONAL];
 }
 
 // RequestContext error codes
@@ -1009,6 +1003,9 @@ enum RequestContextErrorCode {
 
   // namespace exceeds max length
   REQUEST_CONTEXT_ERROR_INVALID_NAMESPACE = 3;
+
+  // the caller's token does not reach the requested namespace (gRPC PERMISSION_DENIED, HTTP 403)
+  REQUEST_CONTEXT_ERROR_NAMESPACE_NOT_ALLOWED = 4;
 }
 
 // A single HTTP header key-value pair.

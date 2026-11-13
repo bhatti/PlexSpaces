@@ -12,7 +12,7 @@ plexspaces-workflow = { path = "../../../../crates/workflow" }
 plexspaces-actor = { path = "../../../../crates/actor" }
 plexspaces-application = { path = "../../../../crates/application" }
 plexspaces-node = { path = "../../../../crates/node" }
-plexspaces-mailbox = { path = "../../../../crates/mailbox" }
+plexspaces-channel = { path = "../../../../crates/channel", features = ["mailbox"] }
 plexspaces-sdk = { path = "../../../../sdks/rust/plexspaces-sdk", features = ["native"] }
 
 # CLI argument parsing

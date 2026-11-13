@@ -40,4 +40,3 @@ cd examples/rust/apps/calculator
 
 - [Architecture](../../../../docs/architecture.md)
 - [SDK](../../../../docs/sdk.md)
-- [Apps checklist](../SDK_WIT_APPS_CHECKLIST.md)

@@ -178,8 +178,7 @@ impl SecretMasker {
 /// - `runtime.blob.access_key_id`
 /// - `runtime.blob.azure_account_key`
 /// - `runtime.blob.gcp_service_account_json`
-/// - `runtime.security.api_keys[*].key_hash` (already hashed, but mask anyway)
-/// - `runtime.security.jwt.secret`
+/// - `runtime.security.jwt.private_key_pem`
 /// - `runtime.security.service_identity.private_key`
 /// - `runtime.db.connection_string` (password portion)
 ///
@@ -213,17 +212,10 @@ pub fn mask_release_spec(
 
         // Mask security config secrets
         if let Some(ref mut security) = runtime.security {
-            // Mask API key hashes (while they're hashes, we still mask them for extra security)
-            for api_key in &mut security.api_keys {
-                if !api_key.key_hash.is_empty() {
-                    api_key.key_hash = DEFAULT_MASK.to_string();
-                }
-            }
-
-            // Mask JWT secrets
+            // Mask the inline JWT signing key
             if let Some(ref mut jwt) = security.jwt {
-                if !jwt.secret.is_empty() {
-                    jwt.secret = DEFAULT_MASK.to_string();
+                if !jwt.private_key_pem.is_empty() {
+                    jwt.private_key_pem = DEFAULT_MASK.to_string();
                 }
             }
 
@@ -423,5 +415,32 @@ mod tests {
         assert!(masker.is_secret_field("db_password_encrypted"));
         assert!(masker.is_secret_field("aws_secret_access_key"));
         assert!(masker.is_secret_field("jwt_bearer_token"));
+    }
+
+    #[test]
+    fn test_mask_release_spec_masks_inline_jwt_key() {
+        use plexspaces_proto::node::v1::{ReleaseSpec, RuntimeConfig, SecurityConfig};
+        use plexspaces_proto::security::v1::JwtConfig;
+
+        let spec = ReleaseSpec {
+            runtime: Some(RuntimeConfig {
+                security: Some(SecurityConfig {
+                    jwt: Some(JwtConfig {
+                        private_key_pem: "-----BEGIN PRIVATE KEY-----".to_string(),
+                        private_key_file: "/keys/jwt-es256.pem".to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let masked = mask_release_spec(spec);
+
+        let jwt = masked.runtime.unwrap().security.unwrap().jwt.unwrap();
+        assert_eq!(jwt.private_key_pem, DEFAULT_MASK);
+        assert_eq!(jwt.private_key_file, "/keys/jwt-es256.pem");
     }
 }

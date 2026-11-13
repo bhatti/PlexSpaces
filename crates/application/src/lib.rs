@@ -20,7 +20,8 @@
 //!
 //! ## Purpose
 //! Application lifecycle management for PlexSpaces (Erlang/OTP-inspired).
-//! Provides ApplicationManager, ApplicationController, and SupervisorBuilder.
+//! Provides the ApplicationManager (registration, dependency-ordered start and stop) and the
+//! Application implementations.
 //!
 //! ## Architecture Context
 //! Applications are the fundamental unit of code organization in PlexSpaces:
@@ -30,14 +31,16 @@
 //! - Applications have lifecycle hooks (start, stop)
 //!
 //! ## Design Notes
-//! - Application trait is defined in `plexspaces-core` (core types)
-//! - This crate provides the management and controller implementations
+//! - Application trait is defined in `plexspaces-actor` (core types)
+//! - This crate provides the management and application implementations
 //! - Uses proto-generated types from `plexspaces_proto`
 
 // Application trait is defined in this crate (application_trait.rs)
 
 pub mod application_trait;
-pub use application_trait::{Application, ApplicationError, ApplicationNode};
+pub use application_trait::{
+    Application, ApplicationError, ApplicationNode, ApplicationSettings, FailureCause,
+};
 
 // Application management modules
 pub mod application_manager;
@@ -45,17 +48,16 @@ pub use application_manager::ApplicationManagerImpl;
 
 // Type alias for convenience (ApplicationManagerImpl implements ApplicationManager trait)
 pub type ApplicationManager = ApplicationManagerImpl;
-pub mod controller;
-
-// Re-export main types (ApplicationManager is the type alias above)
-pub use controller::ApplicationController;
 
 pub mod child_spec_util;
+pub mod lifecycle_report;
+
+#[cfg(test)]
+mod test_recorder;
 
 // Application implementations
 pub mod application_impl;
 pub mod application_manager_ext;
-pub mod service_wrappers;
 pub mod wasm_application;
 pub mod wasm_message_sender;
 
@@ -69,7 +71,7 @@ pub use plexspaces_proto::application::v1::{
     ApplicationRuntimeState, ApplicationSpec, ApplicationStatus, ApplicationType,
 };
 pub use plexspaces_proto::v1::application::{
-    ApplicationState, ApplicationStatistics, HealthStatus, ShutdownStrategy,
+    ApplicationState, ApplicationStatistics, HealthStatus,
 };
 
 // ApplicationManager is NOT registered in ServiceLocator.

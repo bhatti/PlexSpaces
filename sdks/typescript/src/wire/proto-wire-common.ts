@@ -49,12 +49,19 @@ export function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array<ArrayBuffe
   return out;
 }
 
+/**
+ * Thrown by the readers below when the bytes are not well-formed protobuf (a field cut short, a
+ * varint without an end, an unknown wire type). A decoder that keeps the fields read before a
+ * truncated one catches exactly this class and nothing else.
+ */
+export class WireFormatError extends Error {}
+
 export function readVarint(data: Uint8Array, pos: number): { value: bigint; n: number } {
   let x = 0n;
   let s = 0n;
   const orig = pos;
   for (let i = 0; i < 10; i++) {
-    if (pos >= data.length) throw new Error('varint buffer underflow');
+    if (pos >= data.length) throw new WireFormatError('varint buffer underflow');
     const b = data[pos]!;
     pos++;
     if (b < 0x80) {
@@ -63,7 +70,7 @@ export function readVarint(data: Uint8Array, pos: number): { value: bigint; n: n
     x |= BigInt(b & 0x7f) << s;
     s += 7n;
   }
-  throw new Error('varint too long');
+  throw new WireFormatError('varint too long');
 }
 
 export function skipField(data: Uint8Array, pos: number, wireType: number): number {
@@ -73,25 +80,25 @@ export function skipField(data: Uint8Array, pos: number, wireType: number): numb
       return pos + n;
     }
     case 1:
-      if (pos + 8 > data.length) throw new Error('fixed64 underflow');
+      if (pos + 8 > data.length) throw new WireFormatError('fixed64 underflow');
       return pos + 8;
     case 2: {
-      const { value: ln, n } = readVarint(data, pos);
-      return pos + n + Number(ln);
+      return readLengthDelimited(data, pos).nextPos;
     }
     case 5:
-      if (pos + 4 > data.length) throw new Error('fixed32 underflow');
+      if (pos + 4 > data.length) throw new WireFormatError('fixed32 underflow');
       return pos + 4;
     default:
-      throw new Error(`unknown wire type ${wireType}`);
+      throw new WireFormatError(`unknown wire type ${wireType}`);
   }
 }
 
 export function readLengthDelimited(data: Uint8Array, pos: number): { slice: Uint8Array; nextPos: number } {
   const { value: ln, n } = readVarint(data, pos);
   const start = pos + n;
+  // Compare as bigint so a hostile length cannot lose precision before the bounds check.
+  if (ln > BigInt(data.length - start)) throw new WireFormatError('length-delimited field truncated');
   const end = start + Number(ln);
-  if (end > data.length) throw new Error('length-delimited field truncated');
   const copy = new Uint8Array(end - start);
   copy.set(data.subarray(start, end));
   return { slice: copy, nextPos: end };

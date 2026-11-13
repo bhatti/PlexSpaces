@@ -21,74 +21,18 @@
 //! These tests verify that service wrappers correctly adapt Node's services
 //! to the traits defined in plexspaces_actor::actor_context.
 
-use plexspaces_actor::actor_context::{ActorService, ObjectRegistry, TupleSpaceProvider};
-use plexspaces_actor::actor_registry::ActorRegistry;
-use plexspaces_actor::{Message, RequestContextExt};
-use plexspaces_node::service_wrappers::TupleSpaceProviderWrapper;
+use plexspaces_actor::RequestContextExt;
 use plexspaces_node::NodeBuilder;
-use plexspaces_services::actor_service::ActorServiceImpl;
 use plexspaces_test_utils::messages::create_test_message;
-use plexspaces_tuplespace::{Pattern, PatternField, Tuple, TupleField};
 use std::sync::Arc;
-
-use super::test_helpers::{find_actor_helper, spawn_actor_helper};
-
-#[tokio::test]
-async fn test_node_operations_wrapper() {
-    let node: Arc<plexspaces_node::Node> = Arc::new(
-        NodeBuilder::new("test-node")
-            .with_listen_addr("127.0.0.1:8000")
-            .build()
-            .await,
-    );
-    // NodeOperationsWrapper has been removed - NodeOperations trait is no longer needed
-    // Node operations are now accessed directly via Node or through ActorRegistry/ActorFactory
-    // This test is kept for documentation but doesn't test anything
-    assert_eq!(node.id().as_str(), "test-node");
-}
-
-#[tokio::test]
-async fn test_tuplespace_provider_wrapper() {
-    let tuplespace = Arc::new(plexspaces_tuplespace::TupleSpace::default());
-    let wrapper = TupleSpaceProviderWrapper::new(tuplespace.clone());
-
-    // Test write
-    let tuple = Tuple::new(vec![
-        TupleField::String("test".to_string()),
-        TupleField::Integer(42),
-    ]);
-    wrapper.write(tuple.clone()).await.unwrap();
-
-    // Test read
-    let pattern = Pattern::new(vec![
-        PatternField::Exact(TupleField::String("test".to_string())),
-        PatternField::Wildcard,
-    ]);
-    let results = wrapper.read(&pattern).await.unwrap();
-    assert_eq!(results.len(), 1);
-    assert_eq!(
-        results[0].fields()[0],
-        TupleField::String("test".to_string())
-    );
-
-    // Test take
-    let taken = wrapper.take(&pattern).await.unwrap();
-    assert!(taken.is_some());
-
-    // Test count
-    let count = wrapper.count(&pattern).await.unwrap();
-    assert_eq!(count, 0);
-}
-
-// NOTE: test_actor_service_wrapper_send_message_local removed
-// Known bug: Actor not found in registry after spawn.
-// This is an issue with Node's actor registration, not the service wrapper.
-// TODO: Fix ActorRegistry registration timing to ensure actors are findable after spawn.
+use plexspaces_test_utils::test_db::TestDb;
 
 #[tokio::test]
 async fn test_actor_service_wrapper_send_message_remote_not_implemented() {
+    let test_db = TestDb::new();
     let node: Arc<plexspaces_node::Node> = Arc::new(
         NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_listen_addr("127.0.0.1:8000")
             .build()
             .await,
@@ -131,17 +75,17 @@ async fn test_actor_service_wrapper_send_message_remote_not_implemented() {
 
 #[tokio::test]
 async fn test_object_registry_wrapper() {
-    use plexspaces_object_registry::{ObjectRegistry, SqliteObjectRegistryRepository};
+    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
     use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
     use std::sync::Arc;
 
-    // Create ObjectRegistry with SQLite :memory: backend
+    // Create ObjectRegistryImpl with SQLite :memory: backend
     let object_repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );
-    let registry = Arc::new(ObjectRegistry::new(object_repo));
+    let registry = Arc::new(ObjectRegistryImpl::new(object_repo));
 
     // Register an actor
     use plexspaces_actor::{RequestContext, RequestContextExt};
@@ -171,4 +115,39 @@ async fn test_object_registry_wrapper() {
     let reg = found.unwrap();
     assert_eq!(reg.object_id, "test-actor//gen_server::default@node1");
     assert_eq!(reg.grpc_address, "http://node1:8000");
+}
+
+#[tokio::test]
+async fn test_node_registers_a_tenant_scoped_channel_service() {
+    use plexspaces_actor::{RequestContext, RequestContextExt};
+
+    let test_db = TestDb::new();
+
+    let node = NodeBuilder::new("channel-node")
+        .with_shared_db_connection_string(test_db.url())
+        .with_listen_addr("127.0.0.1:8000")
+        .build()
+        .await;
+    let channels = node
+        .service_locator()
+        .get_channel_service()
+        .await
+        .expect("node registers its ChannelService");
+
+    let tenant_a = RequestContext::new_without_auth("tenant-a".to_string(), "ns".to_string());
+    let tenant_b = RequestContext::new_without_auth("tenant-b".to_string(), "ns".to_string());
+    channels
+        .send_to_queue(&tenant_b, "jobs", create_test_message(b"for-b".to_vec()))
+        .await
+        .unwrap();
+    channels
+        .send_to_queue(&tenant_a, "jobs", create_test_message(b"for-a".to_vec()))
+        .await
+        .unwrap();
+
+    let timeout = Some(std::time::Duration::from_secs(30));
+    let got_a = channels.receive_from_queue(&tenant_a, "jobs", timeout).await.unwrap();
+    let got_b = channels.receive_from_queue(&tenant_b, "jobs", timeout).await.unwrap();
+    assert_eq!(got_a.unwrap().payload, b"for-a");
+    assert_eq!(got_b.unwrap().payload, b"for-b");
 }

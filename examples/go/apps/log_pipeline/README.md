@@ -95,5 +95,5 @@ All benchmarks report: `compute_time_ms`, `coordination_time_ms`, `granularity_r
 
 - [Architecture](../../../../docs/architecture.md)
 - [Getting Started](../../../../docs/getting-started.md)
-- [Python version](../../python/apps/log_pipeline/)
+- [Python version](../../../python/apps/log_pipeline/)
 - [Detailed Design — Facets](../../../../docs/detailed-design.md#facets)

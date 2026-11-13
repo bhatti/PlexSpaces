@@ -76,7 +76,7 @@ If found and `sqlite3` is installed, it runs:
 SELECT tenant_id, namespace, key, value FROM kv_store;
 ```
 
-To verify manually (set the path to your node’s keyvalue DB, e.g. from config `keyvalue_backend.sql.connection_string`):
+To verify manually (set the path to your node’s keyvalue DB, e.g. the `KEYVALUE_DATABASE_URL` default `sqlite:///app/data/keyvalue.db` in `config/release.yaml`, or the shared `runtime.db.connection_string` when no key-value provider is set):
 
 ```bash
 # Example: if node uses sqlite:///app/data/keyvalue.db

@@ -10,8 +10,8 @@
 
 use plexspaces_actor::{Actor, ActorContext, ActorId, BehaviorError, BehaviorType, Message};
 use plexspaces_actor::{ActorBuilder, ActorRef};
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
 use plexspaces_node::{grpc_client::RemoteActorClient, Node, NodeBuilder};
+use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_proto::{
     actor::v1::SendMessageRequest, common::v1::Message as ProtoMessageCommon,
     ActorService as ActorServiceTrait, ActorServiceServer,
@@ -135,24 +135,20 @@ async fn start_test_server(node: Arc<Node>) -> String {
             .expect("Server failed");
     });
 
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
-    loop {
-        if tokio::net::TcpStream::connect(bound_addr).await.is_ok() {
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("gRPC test server on {} not ready within 5s", bound_addr);
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-    }
+    assert!(
+        plexspaces_test_utils::net::wait_until_listening(bound_addr, super::test_helpers::HANG_GUARD).await,
+        "gRPC test server on {bound_addr} never listened"
+    );
 
     format!("http://{}", bound_addr)
 }
 
 /// Helper to create a test node with a registered actor (auth disabled for tests)
-async fn create_test_node_with_actor(node_name: &str) -> (Arc<Node>, ActorRef) {
+async fn create_test_node_with_actor(node_name: &str) -> (TestDb, Arc<Node>, ActorRef) {
+    let test_db = TestDb::new();
     let node = Arc::new(
         NodeBuilder::new(node_name)
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -161,13 +157,13 @@ async fn create_test_node_with_actor(node_name: &str) -> (Arc<Node>, ActorRef) {
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("test-actor-1")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
     let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
 
-    (node, actor_ref)
+    (test_db, node, actor_ref)
 }
 
 // =============================================================================
@@ -176,7 +172,7 @@ async fn create_test_node_with_actor(node_name: &str) -> (Arc<Node>, ActorRef) {
 
 #[tokio::test]
 async fn test_client_connection() {
-    let (node, _actor_ref) = create_test_node_with_actor("test-node-client-conn").await;
+    let (_db, node, _actor_ref) = create_test_node_with_actor("test-node-client-conn").await;
     let server_addr = start_test_server(node).await;
 
     let client = RemoteActorClient::connect(&server_addr).await;
@@ -190,14 +186,20 @@ async fn test_client_connection() {
 
 #[tokio::test]
 async fn test_client_connection_failure() {
-    let result = RemoteActorClient::connect("http://127.0.0.1:1").await;
+    // Channels connect lazily, so an unreachable node is reported by the first call.
+    let mut client = RemoteActorClient::connect("http://127.0.0.1:1")
+        .await
+        .expect("a lazy channel is created without reaching the node");
+    let msg = create_proto_message_common("msg-1", "sender-1", "nobody@127.0.0.1", b"{}".to_vec());
+
+    let result = client.send_message(msg).await;
 
     assert!(result.is_err(), "Expected connection failure");
 }
 
 #[tokio::test]
 async fn test_send_message_via_client() {
-    let (node, actor_ref) = create_test_node_with_actor("test-node-send-msg").await;
+    let (_db, node, actor_ref) = create_test_node_with_actor("test-node-send-msg").await;
     let server_addr = start_test_server(node).await;
 
     let mut client = RemoteActorClient::connect(&server_addr)
@@ -220,8 +222,10 @@ async fn test_send_message_via_client() {
 
 #[tokio::test]
 async fn test_send_message_to_nonexistent_actor_via_client() {
+    let test_db = TestDb::new();
     let node = Arc::new(
         NodeBuilder::new("test-node-nonexist")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -260,7 +264,7 @@ async fn test_send_message_to_nonexistent_actor_via_client() {
 
 #[tokio::test]
 async fn test_send_message_with_headers_via_client() {
-    let (node, actor_ref) = create_test_node_with_actor("test-node-headers").await;
+    let (_db, node, actor_ref) = create_test_node_with_actor("test-node-headers").await;
     let server_addr = start_test_server(node).await;
 
     let mut client = RemoteActorClient::connect(&server_addr)
@@ -290,7 +294,7 @@ async fn test_send_message_with_headers_via_client() {
 
 #[tokio::test]
 async fn test_concurrent_client_messages() {
-    let (node, actor_ref) = create_test_node_with_actor("test-node-concurrent").await;
+    let (_db, node, actor_ref) = create_test_node_with_actor("test-node-concurrent").await;
     let server_addr = start_test_server(node).await;
     let receiver_id = actor_ref.id().to_string();
 
@@ -321,7 +325,7 @@ async fn test_concurrent_client_messages() {
 
 #[tokio::test]
 async fn test_client_with_invalid_message() {
-    let (node, _actor_ref) = create_test_node_with_actor("test-node-invalid").await;
+    let (_db, node, _actor_ref) = create_test_node_with_actor("test-node-invalid").await;
     let server_addr = start_test_server(node).await;
 
     let mut client = RemoteActorClient::connect(&server_addr)
@@ -359,8 +363,10 @@ async fn test_client_with_invalid_message() {
 
 #[tokio::test]
 async fn test_send_message_missing_message() {
+    let test_db = TestDb::new();
     let node = Arc::new(
         NodeBuilder::new("test-node-missing-msg")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -395,8 +401,10 @@ async fn test_send_message_missing_message() {
 
 #[tokio::test]
 async fn test_send_message_missing_receiver() {
+    let test_db = TestDb::new();
     let node = Arc::new(
         NodeBuilder::new("test-node-missing-recv")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -417,7 +425,7 @@ async fn test_send_message_missing_receiver() {
 
 #[tokio::test]
 async fn test_send_message_to_existing_actor() {
-    let (node, actor_ref) = create_test_node_with_actor("test-node-existing").await;
+    let (_db, node, actor_ref) = create_test_node_with_actor("test-node-existing").await;
     let service = ActorServiceImpl::new(node.service_locator(), node.id().as_str().to_string());
 
     let proto_msg = create_proto_message(
@@ -443,8 +451,10 @@ async fn test_send_message_to_existing_actor() {
 
 #[tokio::test]
 async fn test_unimplemented_methods_return_unimplemented_status() {
+    let test_db = TestDb::new();
     let node = Arc::new(
         NodeBuilder::new("test-node-unimpl")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -516,7 +526,7 @@ async fn test_unimplemented_methods_return_unimplemented_status() {
 
 #[tokio::test]
 async fn test_message_with_headers_via_service() {
-    let (node, actor_ref) = create_test_node_with_actor("test-node-svc-headers").await;
+    let (_db, node, actor_ref) = create_test_node_with_actor("test-node-svc-headers").await;
     let service = ActorServiceImpl::new(node.service_locator(), node.id().as_str().to_string());
 
     let mut proto_msg = create_proto_message(
@@ -536,14 +546,14 @@ async fn test_message_with_headers_via_service() {
 
     let response = ActorServiceTrait::send_message(&service, request).await;
 
-    if response.is_ok() {
-        assert!(true, "Message with headers should succeed");
-    }
+    let response = response.expect("Message with headers should succeed").into_inner();
+    assert!(!response.message_id.is_empty());
+    assert!(response.success, "Tell response should acknowledge success");
 }
 
 #[tokio::test]
 async fn test_concurrent_message_sends_via_service() {
-    let (node, actor_ref) = create_test_node_with_actor("test-node-svc-conc").await;
+    let (_db, node, actor_ref) = create_test_node_with_actor("test-node-svc-conc").await;
     let service = Arc::new(ActorServiceImpl::new(
         node.service_locator(),
         node.id().as_str().to_string(),

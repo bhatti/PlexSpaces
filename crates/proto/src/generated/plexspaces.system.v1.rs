@@ -517,7 +517,8 @@ pub struct MarkStartupCompleteResponse {
 /// ## Kubernetes Behavior
 /// - Readiness probe fails immediately (removed from load balancer)
 /// - No new requests routed to this pod
-/// - Pod has terminationGracePeriodSeconds (default 30s) before SIGKILL
+/// - Pod has terminationGracePeriodSeconds before SIGKILL (Kubernetes default 30s; the shipped
+///    manifests use 45s, above the node's 30s global shutdown bound)
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BeginShutdownRequest {
@@ -825,26 +826,37 @@ pub struct RestoreBackupResponse {
     #[prost(string, repeated, tag="4")]
     pub restored_components: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+/// Asks the node to run its full shutdown sequence (SystemOnly).
+///
+/// The sequence always is the graceful one and its limits come from the node's release
+/// configuration (`shutdown` section: global, grace and drain bounds). The request carries no
+/// `graceful` flag and no `timeout`: the RPC ignored both, and a per-call timeout would be a
+/// hidden way around the operator's budget. `BeginShutdown` is the drain-only call.
+///
+/// The request has only `request_id` (1) and `reason` (2); the proto carries no `reserved`
+/// entries (pre-release rule), so clients are generated from this file.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ShutdownRequest {
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
-    #[prost(bool, tag="2")]
-    pub graceful: bool,
-    /// Max 1 hour
-    #[prost(message, optional, tag="3")]
-    pub timeout: ::core::option::Option<::prost_types::Duration>,
-    #[prost(string, tag="4")]
+    #[prost(string, tag="2")]
     pub reason: ::prost::alloc::string::String,
 }
+/// Answer of `Shutdown`, sent before the shutdown has finished.
+///
+/// `accepted` says the shutdown was started or is already running or done; it says nothing about
+/// the outcome.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ShutdownResponse {
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
+    /// True when the shutdown sequence was started by this call or was already running or done.
+    /// It says nothing about the outcome: watch `GetShutdownStatus` or the health status.
     #[prost(bool, tag="2")]
-    pub success: bool,
+    pub accepted: bool,
+    /// Human-readable outcome of the request; not a stable contract.
     #[prost(string, tag="3")]
     pub message: ::prost::alloc::string::String,
 }
@@ -1313,35 +1325,6 @@ impl ShutdownPhase {
         }
     }
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.system.v1.tonic.rs");
 // @@protoc_insertion_point(module)

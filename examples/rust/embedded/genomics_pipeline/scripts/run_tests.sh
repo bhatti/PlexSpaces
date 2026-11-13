@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+#
+# run_tests.sh - build the library and run its unit tests (`cargo test --lib`), then coverage
+# when cargo-tarpaulin is installed (coverage failures do not fail the script).
+#
+# Usage:   ./scripts/run_tests.sh
+# Example: ./scripts/run_tests.sh
+# Prerequisites: a Rust toolchain; optional: `cargo install cargo-tarpaulin`.
+# Integration tests are run by ./scripts/run_integration_tests.sh.
 
 set -e
 

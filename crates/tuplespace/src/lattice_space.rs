@@ -23,7 +23,8 @@
 //! their states without locks or consensus.
 
 use crate::{Pattern, Tuple};
-use plexspaces_lattice::{Lattice, OrSetLattice, VectorClock};
+use crate::crdt::{Lattice, OrSetLattice, VectorClock};
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -53,7 +54,7 @@ impl LatticeTupleSpace {
     }
 
     /// Write a tuple (coordination-free)
-    pub async fn write(&self, tuple: Tuple) -> Result<(), TupleSpaceError> {
+    pub async fn write(&self, tuple: Tuple) -> Result<(), LatticeError> {
         let mut tuples = self.tuples.write().await;
         let mut clock = self.clock.write().await;
 
@@ -104,7 +105,7 @@ impl LatticeTupleSpace {
     }
 
     /// Merge with another TupleSpace replica (anti-entropy)
-    pub async fn merge(&self, other: &LatticeTupleSpace) -> Result<(), TupleSpaceError> {
+    pub async fn merge(&self, other: &LatticeTupleSpace) -> Result<(), LatticeError> {
         let mut our_tuples = self.tuples.write().await;
         let their_tuples = other.tuples.read().await;
 
@@ -132,7 +133,7 @@ impl LatticeTupleSpace {
     }
 
     /// Gossip with a peer (bidirectional merge)
-    pub async fn gossip(&self, peer: &LatticeTupleSpace) -> Result<(), TupleSpaceError> {
+    pub async fn gossip(&self, peer: &LatticeTupleSpace) -> Result<(), LatticeError> {
         // Get both states
         let our_tuples = self.tuples.read().await.clone();
         let their_tuples = peer.tuples.read().await.clone();
@@ -165,7 +166,7 @@ impl LatticeTupleSpace {
     }
 
     /// Restore from a snapshot
-    pub async fn restore(&self, snapshot: TupleSpaceSnapshot) -> Result<(), TupleSpaceError> {
+    pub async fn restore(&self, snapshot: TupleSpaceSnapshot) -> Result<(), LatticeError> {
         *self.tuples.write().await = snapshot.tuples;
         *self.clock.write().await = snapshot.clock;
         Ok(())
@@ -183,9 +184,9 @@ pub struct TupleSpaceSnapshot {
     pub node_id: String,
 }
 
-/// TupleSpace errors
+/// Errors from CRDT merge and gossip.
 #[derive(Debug, thiserror::Error)]
-pub enum TupleSpaceError {
+pub enum LatticeError {
     /// Consistency level requirement violated
     #[error("Consistency violation: {0}")]
     ConsistencyViolation(String),
@@ -230,8 +231,8 @@ impl TupleSpaceGossiper {
         loop {
             tokio::time::sleep(self.interval).await;
 
-            // Pick random peer
-            if let Some(peer) = self.peers.get(rand::random::<usize>() % self.peers.len()) {
+            // Pick a random peer (none when the peer list is empty)
+            if let Some(peer) = self.peers.choose(&mut rand::thread_rng()) {
                 // Gossip with peer
                 if let Err(e) = self.local.gossip(peer).await {
                     tracing::warn!("Gossip error: {:?}", e);

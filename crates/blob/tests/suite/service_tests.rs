@@ -18,12 +18,20 @@
 
 //! Unit tests for blob service using local filesystem backend
 
+use async_trait::async_trait;
+use futures::stream::BoxStream;
 use object_store::local::LocalFileSystem;
-use plexspaces_actor::{RequestContext, RequestContextExt};
+use object_store::path::Path as ObjectPath;
+use object_store::{
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOpts,
+    PutOptions, PutPayload, PutResult,
+};
+use super::service_scenarios::{self, service_scenarios, upload, walk_files};
 use plexspaces_blob::{
     repository::sql::SqlBlobRepository, repository::ListFilters, BlobError, BlobService,
     UploadBlobParams,
 };
+use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::storage::v1::BlobConfig as ProtoBlobConfig;
 use std::sync::Arc;
 use std::sync::Once;
@@ -31,7 +39,7 @@ use tempfile::TempDir;
 
 static INIT: Once = Once::new();
 
-fn init_sqlx_drivers() {
+pub fn init_sqlx_drivers() {
     INIT.call_once(|| {
         // Install sqlx::any default drivers before any database operations
         // This is required for AnyPool to work with sqlite
@@ -40,30 +48,11 @@ fn init_sqlx_drivers() {
     });
 }
 
-async fn create_test_service() -> (Arc<BlobService>, TempDir) {
-    // Ensure sqlx drivers are installed (idempotent, safe for parallel tests)
-    init_sqlx_drivers();
-
+/// A service over `repository` that stores objects in a fresh temporary directory.
+pub fn build_service(repository: Arc<SqlBlobRepository>) -> (Arc<BlobService>, TempDir) {
     // Create temp directory for local filesystem
     let temp_dir = TempDir::new().unwrap();
     let local_store = Arc::new(LocalFileSystem::new_with_prefix(temp_dir.path()).unwrap());
-
-    // Use in-memory SQLite database for tests (fast, isolated, no file cleanup needed)
-    use sqlx::any::AnyPoolOptions;
-    use sqlx::AnyPool;
-
-    // Use in-memory database for tests (not recovery-related, so memory is appropriate)
-    // For in-memory SQLite, use max_connections=1 to ensure all operations share the same database
-    let db_url = "sqlite::memory:";
-
-    let any_pool = AnyPoolOptions::new()
-        .max_connections(1)
-        .connect(db_url)
-        .await
-        .unwrap();
-
-    // Migrations are auto-applied in new()
-    let repository = Arc::new(SqlBlobRepository::new(any_pool).await.unwrap());
 
     // Create blob config (not used when using with_object_store, but needed for type)
     let config = ProtoBlobConfig {
@@ -85,80 +74,134 @@ async fn create_test_service() -> (Arc<BlobService>, TempDir) {
     (Arc::new(service), temp_dir)
 }
 
-fn create_test_context(tenant_id: &str, namespace: &str) -> RequestContext {
+pub async fn create_test_service() -> (Arc<BlobService>, TempDir) {
+    // Ensure sqlx drivers are installed (idempotent, safe for parallel tests)
+    init_sqlx_drivers();
+
+    // Use in-memory SQLite database for tests (fast, isolated, no file cleanup needed)
+    use sqlx::any::AnyPoolOptions;
+
+    // Use in-memory database for tests (not recovery-related, so memory is appropriate)
+    // For in-memory SQLite, use max_connections=1 to ensure all operations share the same database
+    let db_url = "sqlite::memory:";
+
+    let any_pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(db_url)
+        .await
+        .unwrap();
+
+    // Migrations are auto-applied in new()
+    let repository = Arc::new(SqlBlobRepository::new(any_pool).await.unwrap());
+
+    build_service(repository)
+}
+
+macro_rules! sqlite_service_tests {
+    ($($scenario:ident),* $(,)?) => {
+        $(
+            #[tokio::test]
+            async fn $scenario() {
+                let (service, dir) = create_test_service().await;
+                service_scenarios::$scenario(service, dir.path()).await;
+            }
+        )*
+    };
+}
+
+service_scenarios!(sqlite_service_tests);
+
+#[tokio::test]
+async fn test_concurrent_uploads_of_one_name_leave_exactly_one_blob() {
+    let (service, dir) = create_test_service().await;
+    service_scenarios::test_concurrent_uploads_of_one_name_leave_exactly_one_blob(
+        service,
+        dir.path(),
+        8,
+    )
+    .await;
+}
+
+pub fn create_test_context(tenant_id: &str, namespace: &str) -> RequestContext {
     RequestContext::new_without_auth(tenant_id.to_string(), namespace.to_string())
 }
 
 #[tokio::test]
-async fn test_upload_and_download() {
+async fn test_identical_bytes_under_the_same_name_update_the_attributes() {
     let (service, _temp_dir) = create_test_service().await;
     let ctx = create_test_context("tenant-1", "ns-1");
 
-    let data = b"Hello, World!".to_vec();
-    let metadata = service
-        .upload_blob(
-            &ctx,
-            UploadBlobParams {
-                name: "test.txt".to_string(),
-                data: data.clone(),
-                content_type: Some("text/plain".to_string()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(metadata.tenant_id, "tenant-1");
-    assert_eq!(metadata.namespace, "ns-1");
-    assert_eq!(metadata.name, "test.txt");
-    assert_eq!(metadata.content_length, data.len() as i64);
-    assert!(!metadata.blob_id.is_empty());
-    assert_eq!(metadata.sha256.len(), 64);
-
-    // Download
-    let downloaded = service
-        .download_blob(&ctx, &metadata.blob_id)
-        .await
-        .unwrap();
-    assert_eq!(downloaded, data);
-}
-
-#[tokio::test]
-async fn test_deduplication() {
-    let (service, _temp_dir) = create_test_service().await;
-    let ctx = create_test_context("tenant-1", "ns-1");
-
-    let data = b"Duplicate content".to_vec();
-
-    // Upload first time
-    let metadata1 = service
-        .upload_blob(
+    let upload = |kind: &str, group: &str, content_type: &str, tag: &str| {
+        service.upload_blob(
             &ctx,
             UploadBlobParams {
                 name: "file1.txt".to_string(),
-                data: data.clone(),
+                data: b"Duplicate content".to_vec().into(),
+                kind: Some(kind.to_string()),
+                blob_group: Some(group.to_string()),
+                content_type: Some(content_type.to_string()),
+                tags: [("tag".to_string(), tag.to_string())].into(),
+                expires_after: Some(chrono::Duration::hours(1)),
                 ..Default::default()
             },
         )
+    };
+    let first = upload("report", "g1", "text/plain", "a").await.unwrap();
+    assert!(first.expires_at.is_some());
+    let second = upload("archive", "g2", "text/csv", "b").await.unwrap();
+
+    let current = service
+        .get_metadata_by_name(&ctx, "file1.txt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.blob_id, second.blob_id);
+    assert_eq!(current.kind, "archive");
+    assert_eq!(current.blob_group, "g2");
+    assert_eq!(current.content_type, "text/csv");
+    assert_eq!(current.tags.get("tag").map(String::as_str), Some("b"));
+    assert_eq!(current.sha256, first.sha256);
+    assert!(service.get_metadata(&ctx, &first.blob_id).await.is_err());
+    assert_eq!(
+        service
+            .download_blob(&ctx, &second.blob_id)
+            .await
+            .unwrap(),
+        b"Duplicate content"
+    );
+    let (_, total) = service
+        .list_blobs(&ctx, &ListFilters::default(), 10, 0)
         .await
         .unwrap();
+    assert_eq!(total, 1);
+}
 
-    // Upload same content with different name
-    let metadata2 = service
-        .upload_blob(
-            &ctx,
-            UploadBlobParams {
-                name: "file2.txt".to_string(),
-                data: data.clone(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+#[tokio::test]
+async fn test_same_content_under_another_name_keeps_both_names_downloadable() {
+    let (service, _temp_dir) = create_test_service().await;
+    let ctx = create_test_context("tenant-1", "ns-1");
+    let data = b"Shared content".to_vec();
 
-    // Should return same blob (deduplication)
-    assert_eq!(metadata1.blob_id, metadata2.blob_id);
-    assert_eq!(metadata1.sha256, metadata2.sha256);
+    for name in ["file1.txt", "file2.txt"] {
+        service
+            .upload_blob(
+                &ctx,
+                UploadBlobParams {
+                    name: name.to_string(),
+                    data: data.clone().into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    for name in ["file1.txt", "file2.txt"] {
+        assert_eq!(
+            service.download_blob_by_name(&ctx, name).await.unwrap(),
+            data
+        );
+    }
 }
 
 #[tokio::test]
@@ -171,7 +214,7 @@ async fn test_get_metadata() {
             &ctx,
             UploadBlobParams {
                 name: "test.txt".to_string(),
-                data: b"content".to_vec(),
+                data: b"content".to_vec().into(),
                 content_type: Some("text/plain".to_string()),
                 blob_group: Some("group1".to_string()),
                 kind: Some("ARTIFACTS".to_string()),
@@ -193,98 +236,75 @@ async fn test_get_metadata() {
 }
 
 #[tokio::test]
-async fn test_list_blobs() {
+async fn test_empty_blob_is_stored_and_downloaded() {
     let (service, _temp_dir) = create_test_service().await;
     let ctx = create_test_context("tenant-1", "ns-1");
 
-    // Upload multiple blobs
-    for i in 1..=5 {
-        service
-            .upload_blob(
-                &ctx,
-                UploadBlobParams {
-                    name: format!("file{}.txt", i),
-                    data: format!("content{}", i).into_bytes(),
-                    blob_group: Some(if i % 2 == 0 { "even" } else { "odd" }.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-    }
+    let metadata = upload(&service, &ctx, "empty.txt", b"").await.unwrap();
 
-    // List all
-    let (blobs, total) = service
-        .list_blobs(&ctx, &ListFilters::default(), 10, 1)
-        .await
-        .unwrap();
-
-    assert_eq!(total, 5);
-    assert_eq!(blobs.len(), 5);
-
-    // Filter by blob_group
-    let filters = ListFilters {
-        blob_group: Some("even".to_string()),
-        ..Default::default()
-    };
-    let (blobs, total) = service.list_blobs(&ctx, &filters, 10, 1).await.unwrap();
-
-    assert_eq!(total, 2);
-    assert_eq!(blobs.len(), 2);
-}
-
-#[tokio::test]
-async fn test_delete_blob() {
-    let (service, _temp_dir) = create_test_service().await;
-    let ctx = create_test_context("tenant-1", "ns-1");
-
-    let metadata = service
-        .upload_blob(
-            &ctx,
-            UploadBlobParams {
-                name: "test.txt".to_string(),
-                data: b"content".to_vec(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-    // Verify exists
-    assert!(service.get_metadata(&ctx, &metadata.blob_id).await.is_ok());
-
-    // Delete
-    service.delete_blob(&ctx, &metadata.blob_id).await.unwrap();
-
-    // Verify deleted
-    assert!(service.get_metadata(&ctx, &metadata.blob_id).await.is_err());
+    assert_eq!(metadata.content_length, 0);
     assert!(service
         .download_blob(&ctx, &metadata.blob_id)
         .await
-        .is_err());
+        .unwrap()
+        .is_empty());
+    assert!(service
+        .download_blob_by_name(&ctx, "empty.txt")
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
-async fn test_empty_data_error() {
-    let (service, _temp_dir) = create_test_service().await;
+async fn test_invalid_expiry_and_name_are_rejected_without_storing_anything() {
+    let (service, temp_dir) = create_test_service().await;
     let ctx = create_test_context("tenant-1", "ns-1");
 
-    let result = service
-        .upload_blob(
-            &ctx,
-            UploadBlobParams {
-                name: "empty.txt".to_string(),
-                data: vec![],
-                ..Default::default()
-            },
-        )
-        .await;
+    for after in [
+        chrono::Duration::seconds(-1),
+        chrono::Duration::seconds(i64::MAX / 1000),
+    ] {
+        let result = service
+            .upload_blob(
+                &ctx,
+                UploadBlobParams {
+                    name: "x".to_string(),
+                    data: b"x".to_vec().into(),
+                    expires_after: Some(after),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(BlobError::InvalidInput(_))), "{after:?}");
+    }
+    let too_long = "n".repeat(513);
+    let result = upload(&service, &ctx, &too_long, b"x").await;
+    assert!(matches!(result, Err(BlobError::InvalidInput(_))));
+    assert_eq!(walk_files(temp_dir.path()), 0);
+}
 
-    assert!(result.is_err());
+#[tokio::test]
+async fn test_a_call_without_a_tenant_is_refused_and_stores_nothing() {
+    let (service, temp_dir) = create_test_service().await;
+    let no_tenant = create_test_context("", "ns-1");
+
+    let result = upload(&service, &no_tenant, "x", b"x").await;
+    assert!(matches!(result, Err(BlobError::Unauthenticated(_))));
     assert!(matches!(
-        result.unwrap_err(),
-        plexspaces_blob::BlobError::InvalidInput(_)
+        service.get_metadata(&no_tenant, "any").await,
+        Err(BlobError::Unauthenticated(_))
     ));
+    assert!(matches!(
+        service.get_metadata_by_name(&no_tenant, "x").await,
+        Err(BlobError::Unauthenticated(_))
+    ));
+    assert!(matches!(
+        service
+            .list_blobs(&no_tenant, &Default::default(), 10, 0)
+            .await,
+        Err(BlobError::Unauthenticated(_))
+    ));
+    assert_eq!(walk_files(temp_dir.path()), 0);
 }
 
 #[tokio::test]
@@ -295,95 +315,6 @@ async fn test_not_found_error() {
     assert!(service.get_metadata(&ctx, "nonexistent").await.is_err());
     assert!(service.download_blob(&ctx, "nonexistent").await.is_err());
     assert!(service.delete_blob(&ctx, "nonexistent").await.is_err());
-}
-
-#[tokio::test]
-async fn test_expiration() {
-    let (service, _temp_dir) = create_test_service().await;
-    let ctx = create_test_context("tenant-1", "ns-1");
-
-    use chrono::Duration;
-    let metadata = service
-        .upload_blob(
-            &ctx,
-            UploadBlobParams {
-                name: "test.txt".to_string(),
-                data: b"content".to_vec(),
-                expires_after: Some(Duration::hours(1)),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-    assert!(metadata.expires_at.is_some());
-
-    // Find expired (should be empty)
-    let expired = service.find_expired(&ctx, 10).await.unwrap();
-    assert!(expired.is_empty());
-}
-
-#[tokio::test]
-async fn test_multi_tenancy_isolation() {
-    let (service, _temp_dir) = create_test_service().await;
-    let ctx1 = create_test_context("tenant-1", "ns-1");
-    let ctx2 = create_test_context("tenant-2", "ns-1");
-
-    // Upload to tenant-1
-    let metadata1 = service
-        .upload_blob(
-            &ctx1,
-            UploadBlobParams {
-                name: "file.txt".to_string(),
-                data: b"tenant1".to_vec(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-    // Upload to tenant-2
-    let metadata2 = service
-        .upload_blob(
-            &ctx2,
-            UploadBlobParams {
-                name: "file.txt".to_string(),
-                data: b"tenant2".to_vec(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-    // List tenant-1 blobs
-    let (blobs, _) = service
-        .list_blobs(&ctx1, &ListFilters::default(), 10, 1)
-        .await
-        .unwrap();
-
-    // Should only see tenant-1 blob
-    assert!(blobs.iter().any(|b| b.blob_id == metadata1.blob_id));
-    assert!(!blobs.iter().any(|b| b.blob_id == metadata2.blob_id));
-
-    // List tenant-2 blobs
-    let (blobs, _) = service
-        .list_blobs(&ctx2, &ListFilters::default(), 10, 1)
-        .await
-        .unwrap();
-
-    // Should only see tenant-2 blob
-    assert!(blobs.iter().any(|b| b.blob_id == metadata2.blob_id));
-    assert!(!blobs.iter().any(|b| b.blob_id == metadata1.blob_id));
-
-    // Try to access tenant-1 blob from tenant-2 context (should fail)
-    assert!(service
-        .get_metadata(&ctx2, &metadata1.blob_id)
-        .await
-        .is_err());
-    assert!(service
-        .download_blob(&ctx2, &metadata1.blob_id)
-        .await
-        .is_err());
 }
 
 // =============================================================================
@@ -425,7 +356,7 @@ fn test_error_display() {
 // =============================================================================
 
 /// Test that stale metadata (blob in DB but not in object store) is detected
-/// and cleaned up during deduplication, allowing fresh upload to proceed.
+/// and replaced when the same name and content are uploaded again.
 ///
 /// This simulates the scenario where:
 /// 1. A blob is uploaded and exists in both DB and object store
@@ -433,7 +364,7 @@ fn test_error_display() {
 /// 3. A new upload with the same content should detect the stale metadata,
 ///    clean it up, and proceed with a fresh upload
 #[tokio::test]
-async fn test_stale_metadata_cleanup_during_deduplication() {
+async fn test_stale_metadata_is_replaced_by_a_fresh_upload() {
     let (service, temp_dir) = create_test_service().await;
     let ctx = create_test_context("tenant-1", "ns-1");
     let data = b"Content for stale metadata test".to_vec();
@@ -444,7 +375,7 @@ async fn test_stale_metadata_cleanup_during_deduplication() {
             &ctx,
             UploadBlobParams {
                 name: "stale_test.txt".to_string(),
-                data: data.clone(),
+                data: data.clone().into(),
                 content_type: Some("text/plain".to_string()),
                 ..Default::default()
             },
@@ -488,8 +419,8 @@ async fn test_stale_metadata_cleanup_during_deduplication() {
         .upload_blob(
             &ctx,
             UploadBlobParams {
-                name: "stale_test_new.txt".to_string(),
-                data: data.clone(),
+                name: "stale_test.txt".to_string(),
+                data: data.clone().into(),
                 content_type: Some("text/plain".to_string()),
                 ..Default::default()
             },
@@ -533,7 +464,7 @@ async fn test_blob_operations_by_name() {
             &ctx,
             UploadBlobParams {
                 name: blob_name.to_string(),
-                data: data.clone(),
+                data: data.clone().into(),
                 content_type: Some("image/png".to_string()),
                 ..Default::default()
             },
@@ -561,4 +492,308 @@ async fn test_blob_operations_by_name() {
     // Verify deleted
     let deleted_metadata = service.get_metadata_by_name(&ctx, blob_name).await.unwrap();
     assert!(deleted_metadata.is_none());
+}
+
+// =============================================================================
+// Upsert, scoping and streaming semantics
+// =============================================================================
+
+/// Object store whose writes can be switched off, to prove an upload stores the new object
+/// before it touches the previous version.
+#[derive(Debug)]
+struct SwitchablePutStore {
+    inner: LocalFileSystem,
+    puts_fail: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Display for SwitchablePutStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SwitchablePutStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for SwitchablePutStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        if self.puts_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "SwitchablePutStore",
+                source: "put disabled".into(),
+            });
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOpts,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
+        self.inner.delete(location).await
+    }
+
+    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'_, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+
+    async fn copy_if_not_exists(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+    ) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
+#[tokio::test]
+async fn test_failed_replacement_upload_keeps_the_previous_version() {
+    init_sqlx_drivers();
+    let temp_dir = TempDir::new().unwrap();
+    let store = Arc::new(SwitchablePutStore {
+        inner: LocalFileSystem::new_with_prefix(temp_dir.path()).unwrap(),
+        puts_fail: std::sync::atomic::AtomicBool::new(false),
+    });
+    let pool = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let repository = Arc::new(SqlBlobRepository::new(pool).await.unwrap());
+    let config = ProtoBlobConfig {
+        backend: "local".to_string(),
+        prefix: "/plexspaces".to_string(),
+        ..Default::default()
+    };
+    let service = BlobService::with_object_store(config, store.clone(), repository);
+    let ctx = create_test_context("tenant-1", "ns-1");
+
+    upload(&service, &ctx, "report.txt", b"v1").await.unwrap();
+    store
+        .puts_fail
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(upload(&service, &ctx, "report.txt", b"v2").await.is_err());
+
+    assert_eq!(
+        service
+            .download_blob_by_name(&ctx, "report.txt")
+            .await
+            .unwrap(),
+        b"v1"
+    );
+}
+
+#[tokio::test]
+async fn test_upload_requires_a_name() {
+    let (service, _temp_dir) = create_test_service().await;
+    let ctx = create_test_context("tenant-1", "ns-1");
+    let err = upload(&service, &ctx, "", b"data").await.unwrap_err();
+    assert!(matches!(err, BlobError::InvalidInput(_)));
+}
+
+#[tokio::test]
+async fn test_scopes_with_separators_in_their_ids_do_not_alias() {
+    let (service, temp_dir) = create_test_service().await;
+    let nested = create_test_context("a", "b/c");
+    let other = create_test_context("a/b", "c");
+
+    let first = upload(&service, &nested, "same.txt", b"nested")
+        .await
+        .unwrap();
+    let second = upload(&service, &other, "same.txt", b"other")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        service
+            .download_blob(&nested, &first.blob_id)
+            .await
+            .unwrap(),
+        b"nested"
+    );
+    assert_eq!(
+        service
+            .download_blob(&other, &second.blob_id)
+            .await
+            .unwrap(),
+        b"other"
+    );
+    assert!(service.download_blob(&other, &first.blob_id).await.is_err());
+    assert!(
+        !temp_dir.path().join("plexspaces/a/b/c").exists(),
+        "separators must be encoded, not become directories"
+    );
+}
+
+#[tokio::test]
+async fn test_empty_namespace_is_a_scope_of_its_own() {
+    let (service, _temp_dir) = create_test_service().await;
+    let named = create_test_context("tenant-1", "ns-1");
+    let empty = create_test_context("tenant-1", "");
+
+    let in_named = upload(&service, &named, "n.txt", b"named").await.unwrap();
+    let in_empty = upload(&service, &empty, "e.txt", b"empty").await.unwrap();
+
+    let (blobs, total) = service
+        .list_blobs(&empty, &ListFilters::default(), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!((blobs.len(), total), (1, 1));
+    assert!(service
+        .get_metadata(&empty, &in_named.blob_id)
+        .await
+        .is_err());
+    assert!(service
+        .get_metadata(&named, &in_empty.blob_id)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn test_delete_in_the_empty_namespace_removes_metadata_and_object() {
+    let (service, temp_dir) = create_test_service().await;
+    let empty = create_test_context("tenant-1", "");
+    let blob = upload(&service, &empty, "e.txt", b"empty").await.unwrap();
+    let object = temp_dir
+        .path()
+        .join(format!("plexspaces/tenant-1/{}", blob.blob_id));
+    assert!(object.exists(), "object stored at {object:?}");
+
+    service.delete_blob(&empty, &blob.blob_id).await.unwrap();
+
+    assert!(!object.exists());
+    let (_, total) = service
+        .list_blobs(&empty, &ListFilters::default(), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(total, 0, "the metadata row must be gone");
+}
+
+#[tokio::test]
+async fn test_list_blobs_offset_is_not_rounded_to_a_page() {
+    let (service, _temp_dir) = create_test_service().await;
+    let ctx = create_test_context("tenant-1", "ns-1");
+    for i in 0..5 {
+        upload(
+            &service,
+            &ctx,
+            &format!("f{i}.txt"),
+            format!("c{i}").as_bytes(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let (all, _) = service
+        .list_blobs(&ctx, &ListFilters::default(), 10, 0)
+        .await
+        .unwrap();
+    let (window, total) = service
+        .list_blobs(&ctx, &ListFilters::default(), 2, 1)
+        .await
+        .unwrap();
+
+    assert_eq!(total, 5);
+    let expected: Vec<_> = all[1..3].iter().map(|b| &b.blob_id).collect();
+    assert_eq!(
+        window.iter().map(|b| &b.blob_id).collect::<Vec<_>>(),
+        expected
+    );
+    assert!(service
+        .list_blobs(&ctx, &ListFilters::default(), 2, -1)
+        .await
+        .is_err());
+    assert!(service
+        .list_blobs(&ctx, &ListFilters::default(), 0, 0)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn test_trait_list_metadata_pages_by_offset_and_reports_has_next() {
+    use plexspaces_service_traits::BlobServiceTrait;
+    let (service, _temp_dir) = create_test_service().await;
+    let ctx = create_test_context("tenant-1", "ns-1");
+    for i in 0..5 {
+        upload(
+            &service,
+            &ctx,
+            &format!("f{i}.txt"),
+            format!("c{i}").as_bytes(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let (page, has_next) = service.list_metadata(&ctx, "", None, 1, 2).await.unwrap();
+    assert_eq!(page.len(), 2);
+    assert!(has_next);
+    let (page, has_next) = service.list_metadata(&ctx, "", None, 3, 2).await.unwrap();
+    assert_eq!(page.len(), 2);
+    assert!(!has_next);
+}
+
+#[tokio::test]
+async fn test_open_blob_streams_the_content() {
+    use futures::StreamExt;
+    let (service, _temp_dir) = create_test_service().await;
+    let ctx = create_test_context("tenant-1", "ns-1");
+    let data = vec![7u8; 300_000];
+    let blob = upload(&service, &ctx, "big.bin", &data).await.unwrap();
+
+    let (metadata, object) = service.open_blob(&ctx, &blob.blob_id).await.unwrap();
+    let mut stream = object.into_stream();
+    let mut streamed = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        streamed.extend_from_slice(&chunk.unwrap());
+    }
+
+    assert_eq!(metadata.content_length, data.len() as i64);
+    assert_eq!(streamed, data);
+    let other = create_test_context("tenant-2", "ns-1");
+    assert!(service.open_blob(&other, &blob.blob_id).await.is_err());
+}
+
+#[tokio::test]
+async fn test_presigned_urls_are_unavailable_for_local_backend() {
+    let (service, _temp_dir) = create_test_service().await;
+    let ctx = create_test_context("tenant-1", "ns-1");
+    let blob = upload(&service, &ctx, "a.txt", b"a").await.unwrap();
+
+    let url = service
+        .generate_presigned_url(&ctx, &blob.blob_id, "GET", chrono::Duration::hours(1))
+        .await
+        .unwrap();
+    assert!(url.is_none());
+    let missing = service
+        .generate_presigned_url(&ctx, "nope", "GET", chrono::Duration::hours(1))
+        .await;
+    assert!(matches!(missing, Err(BlobError::NotFound(_))));
 }

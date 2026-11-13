@@ -12,9 +12,11 @@ node:
   id: my-node
   listen_addr: 0.0.0.0:8091
   cluster_seed_nodes: []
-  wasm_apps_directory: ""
 
 runtime:
+  # Directory of WASM applications to auto-deploy on startup (empty = use the default).
+  wasm_apps_directory: ""
+
   db:
     connection_string: ""
     pool_size: 10
@@ -26,6 +28,11 @@ runtime:
     max_connections: 100
     keepalive_interval_seconds: 30
     middleware: []
+    # Optional wire compression (default off). Roll out as accept_only on every node first,
+    # then enabled. See docs/installation.md#grpc-compression.
+    # compression:
+    #   mode: accept_only   # off | accept_only | enabled
+    #   algorithm: gzip     # gzip | zstd
   
   # Blob storage configuration for local development.
   # Uses local filesystem backend; set backend: embedded for auto-started embedded object store.
@@ -39,12 +46,31 @@ runtime:
     use_ssl: false
     prefix: "/tmp/plexspaces-blobs"
 
-  # Default outbound HTTP links used by bundled weather_actor examples.
+  # Outbound HTTP links used by the bundled examples. An application can only reach the links
+  # it declares in [[required_service_links]] in its app-config.toml, and deploy is rejected
+  # if a declared link is not defined here. Optional `allowed_tenants: [acme, globex]` on a link
+  # restricts it to those tenants (checked at deploy and on every call); empty or absent means
+  # every tenant.
   service_links:
     - name: weather-api
       transport: HTTP
       base_url: "https://api.open-meteo.com"
       publish_to_registry: false
+    # Local Ollama (minipi, minihermes examples).
+    - name: ollama
+      transport: HTTP
+      base_url: "http://localhost:11434"
+      publish_to_registry: false
+    # Anthropic API (chat_agent examples); the key is read from ANTHROPIC_API_KEY.
+    - name: llm-link
+      transport: HTTP
+      base_url: "https://api.anthropic.com"
+      publish_to_registry: false
+      api_key_header_name: x-api-key
+      api_key_env_var: ANTHROPIC_API_KEY
+      default_headers:
+        anthropic-version: "2023-06-01"
+        content-type: "application/json"
   
   health:
     heartbeat_interval_seconds: 5
@@ -52,17 +78,12 @@ runtime:
     registry_url: ""
   
   security:
+    # ES256 JWT signing. Only used when authentication is on (see release-auth.yaml): a
+    # persistent key is then required via PLEXSPACES_JWT_PRIVATE_KEY_FILE or
+    # PLEXSPACES_JWT_PRIVATE_KEY. HS256 secrets are not supported.
     jwt:
       enable_jwt: true
-      # JWT secret should be set via PLEXSPACES_JWT_SECRET env var
-      secret: ""  # Leave empty - will be read from PLEXSPACES_JWT_SECRET
-      issuer: ""
-      jwks_url: ""  # For RS256, set this instead of secret
-      allowed_audiences:
-        - "plexspaces-api"
-      tenant_id_claim: "tenant_id"
-      user_id_claim: "sub"
-    
+
     mtls:
       enable_mtls: true
       auto_generate_certs: true  # Auto-generate for development
@@ -72,7 +93,11 @@ runtime:
       # client_certificate: "/certs/server.crt"
       # client_private_key: "/certs/server.key"
     
+    # Development configuration: authentication is OFF and every caller is an administrator.
+    # The node listens on 0.0.0.0, and disabled auth on a non-loopback address is refused at
+    # startup unless this opt-in is set. Use release-auth.yaml for anything shared.
     disable_auth: true
+    allow_unauthenticated_public_bind: true
 
 system_applications: []
 
@@ -80,6 +105,12 @@ applications: []
 
 env: {}
 
+# Limits nest: global_timeout_seconds bounds the whole shutdown; grace_period_seconds is the
+# budget for stopping the applications; grpc_drain_timeout_seconds caps the wait for in-flight
+# requests after NOT_SERVING. 0 or unset means the default (30 / 25 / 10); grace and drain must
+# not exceed global; the maximum is 3600. An application's own shutdown_timeout_seconds can only
+# shorten its share of the grace period.
 shutdown:
-  graceful_timeout_seconds: 30
-  force_timeout_seconds: 10
+  global_timeout_seconds: 30
+  grace_period_seconds: 25
+  grpc_drain_timeout_seconds: 10

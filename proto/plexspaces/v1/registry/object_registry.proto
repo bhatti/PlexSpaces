@@ -600,7 +600,8 @@ message DiscoverRequest {
 
   // ==================== HEALTH FILTERING ====================
 
-  // Filter by health status
+  // Filter by health status. Equivalent to a one-element `health_statuses`; when both are
+  // set, an object matches if its status is in the union.
   HealthStatus health_status = 9;
 
   // Filter by minimum health age (exclude stale objects)
@@ -609,23 +610,30 @@ message DiscoverRequest {
 
   // ==================== PAGINATION ====================
 
-  // Maximum results per page (default: 100, max: 1000)
-  int32 page_size = 11 [(buf.validate.field).int32 = {
-    gte: 0
-    lte: 1000
-  }];
+  // Maximum results per page. 0 selects the default (100); values above 1000 are clamped to
+  // 1000; a negative value is rejected with INVALID_ARGUMENT.
+  int32 page_size = 11 [(buf.validate.field).int32 = {gte: 0}];
 
-  // Pagination token from previous response (opaque)
-  string page_token = 12 [(buf.validate.field).string.max_len = 512];
+  // Pagination token from previous response (opaque position marker, not a credential: it
+  // is checked against the caller's tenant and namespace). Longest token: "v1." plus the hex
+  // of "<object_type>\0<tenant>\0<namespace>\0<object_id>" with an 11-digit type and three
+  // 255-byte key fields, i.e. 3 + 2 * (11 + 3 + 3 * 255) = 1561.
+  string page_token = 12 [(buf.validate.field).string.max_len = 1561];
 
   // ==================== SORTING ====================
 
-  // Sort field (default: "created_at")
-  // Options: "object_id", "created_at", "updated_at", "last_heartbeat"
+  // Reserved for a future sort order. Results are always ordered by registry key
+  // (tenant_id, namespace, object_type, object_id) ascending so that paging is stable; any
+  // non-empty value is rejected with INVALID_ARGUMENT.
   string sort_by = 13 [(buf.validate.field).string.max_len = 50];
 
-  // Sort order (default: ascending)
+  // Reserved for a future sort order; true is rejected with INVALID_ARGUMENT.
   bool descending = 14;
+
+  // ==================== HEALTH FILTERING (SET) ====================
+
+  // Filter by any of these health statuses (see `health_status`).
+  repeated HealthStatus health_statuses = 15 [(buf.validate.field).repeated.max_items = 16];
 }
 
 message DiscoverResponse {
@@ -633,11 +641,12 @@ message DiscoverResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   repeated ObjectRegistration registrations = 2;
 
-  // Total count of matching objects (before pagination)
+  // Number of registrations in this page (equals registrations.len()); it is not the number of
+  // matches across all pages, which is not computed.
   int64 total_count = 3;
 
-  // Next page token (empty if no more results)
-  string next_page_token = 4;
+  // Next page token (empty if no more results); same bound as DiscoverRequest.page_token
+  string next_page_token = 4 [(buf.validate.field).string.max_len = 1561];
 
   // Whether there are more results
   bool has_more = 5;

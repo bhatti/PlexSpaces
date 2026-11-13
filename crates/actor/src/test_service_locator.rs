@@ -16,236 +16,67 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Test stub implementation of ServiceLocator for actor crate
+//! Service locator for tests that need an [`ActorContext`](crate::ActorContext) but no services.
 //!
-//! ## Purpose
-//! Provides a minimal stub implementation of ServiceLocator for testing purposes.
-//! This allows actor crate to create ActorContext without depending on the full services crate.
-//!
-//! ## Design
-//! - Minimal implementation that returns None for all service lookups
-//! - Used only for creating ActorContext in tests and Actor::new()
-//! - Node will replace this with full ServiceLocatorImpl when spawning actors
+//! Compiled for this crate's own tests and, through the `test-support` feature, for the
+//! dev-dependencies of crates that build contexts in their tests. Production code never links it.
 
-use crate::core::facet_service_wrapper::{FacetManagerServiceWrapper, FacetRegistryServiceWrapper};
-use crate::core::{
-    ActorRegistry, BehaviorRegistry, ChannelService, GrpcConnectionManager,
-    MetricsPrometheusRenderer, ObjectRegistry, ServiceLocator,
-    TupleSpaceProvider, VirtualActorManager,
-};
+use crate::ServiceLocator;
 use async_trait::async_trait;
-use plexspaces_common::RequestContextExt;
-use std::sync::Arc;
+use plexspaces_common::{RequestContext, RequestContextExt};
 
-/// Minimal stub implementation of ServiceLocator for testing
-///
-/// ## Purpose
-/// Provides a stub that returns None for most service lookups.
-/// Used only for creating ActorContext in Actor::new() and tests.
-/// Node will replace this with full ServiceLocatorImpl when spawning actors.
-#[derive(Clone)]
-pub struct TestServiceLocatorStub {}
+/// Locator that provisions no service: every optional getter returns `None` and the gRPC
+/// client getter fails. Shutdown is never requested and authentication is enabled.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TestServiceLocatorStub;
 
 impl TestServiceLocatorStub {
-    /// Create a new test stub
+    /// Creates the stub.
     pub fn new() -> Self {
-        Self {}
+        Self
     }
 }
 
 #[async_trait]
 impl ServiceLocator for TestServiceLocatorStub {
-    async fn actor_registry(&self) -> Option<Arc<ActorRegistry>> {
-        None
+    fn is_shutdown_requested(&self) -> bool {
+        false
     }
 
-    async fn virtual_actor_manager(&self) -> Option<Arc<VirtualActorManager>> {
-        None
+    async fn request_context_for_system_operations(&self) -> RequestContext {
+        RequestContext::new_without_auth("default".to_string(), "default".to_string())
     }
 
-    async fn get_channel_service(&self) -> Option<Arc<dyn ChannelService>> {
-        None
-    }
-
-    async fn get_tuplespace_provider(&self) -> Option<Arc<dyn TupleSpaceProvider>> {
-        None
-    }
-
-    async fn get_object_registry(&self) -> Option<Arc<dyn ObjectRegistry>> {
-        None
-    }
-
-    async fn get_metrics_prometheus_renderer(
+    async fn request_context_for_system_operations_with_namespace(
         &self,
-    ) -> Option<Arc<dyn MetricsPrometheusRenderer + Send + Sync>> {
-        None
-    }
-
-    async fn get_metrics_service_access(
-        &self,
-    ) -> Option<Arc<dyn crate::core::MetricsServiceAccess + Send + Sync>> {
-        None
-    }
-
-    async fn get_facet_manager(&self) -> Option<Arc<FacetManagerServiceWrapper>> {
-        None
-    }
-
-    async fn facet_container_for_actor(
-        &self,
-        _actor_id: &str,
-    ) -> Option<Arc<tokio::sync::RwLock<plexspaces_facet::FacetContainer>>> {
-        None
-    }
-
-    async fn get_facet_registry(&self) -> Option<Arc<FacetRegistryServiceWrapper>> {
-        None
-    }
-
-    async fn get_node_config(&self) -> Option<plexspaces_proto::node::v1::NodeConfig> {
-        None
-    }
-
-    async fn get_node_connection_info(
-        &self,
-    ) -> Option<Arc<dyn crate::core::NodeConnectionInfo + Send + Sync>> {
-        None
+        namespace: String,
+    ) -> RequestContext {
+        RequestContext::new_without_auth("default".to_string(), namespace)
     }
 
     async fn initialize_services(
         &self,
         _release_config: Option<plexspaces_proto::node::v1::ReleaseSpec>,
     ) {
-        // No-op for stub
     }
 
-    fn request_shutdown(&self) {
-        // No-op for stub
+    async fn is_auth_disabled(&self) -> bool {
+        false
     }
 
-    async fn application_manager(&self) -> Option<Arc<dyn crate::core::ApplicationManager>> {
-        None
-    }
-
-    async fn get_behavior_registry(&self) -> Option<Arc<BehaviorRegistry>> {
-        None
-    }
-
-    async fn get_grpc_connection_manager(&self) -> Option<Arc<GrpcConnectionManager>> {
-        None
-    }
+    fn request_shutdown(&self) {}
 
     async fn get_actor_service_client(
         &self,
         _node_id: &str,
-    ) -> Result<tonic::transport::Channel, Box<dyn std::error::Error + Send + Sync>> {
-        Err("TestServiceLocatorStub: get_actor_service_client not implemented".into())
+    ) -> Result<crate::NodeChannel, Box<dyn std::error::Error + Send + Sync>> {
+        Err("TestServiceLocatorStub provisions no gRPC client".into())
     }
 
     async fn get_application_service_client(
         &self,
         _node_id: &str,
-    ) -> Result<tonic::transport::Channel, Box<dyn std::error::Error + Send + Sync>> {
-        Err("TestServiceLocatorStub: get_application_service_client not implemented".into())
-    }
-
-    async fn get_wasm_runtime(&self) -> Option<Arc<dyn crate::core::WasmRuntimeTrait>> {
-        None
-    }
-
-    async fn get_security_config(&self) -> Option<plexspaces_proto::node::v1::SecurityConfig> {
-        None
-    }
-
-    async fn get_runtime_config(&self) -> Option<plexspaces_proto::node::v1::RuntimeConfig> {
-        None
-    }
-
-    async fn is_auth_disabled(&self) -> bool {
-        false // Auth enabled by default for security
-    }
-
-    async fn get_blob_service(&self) -> Option<Arc<dyn crate::core::BlobServiceTrait>> {
-        None
-    }
-
-    async fn get_node_registry(&self) -> Option<Arc<dyn crate::core::NodeRegistryTrait>> {
-        None
-    }
-
-    async fn get_actor_transport_client(
-        &self,
-    ) -> Option<Arc<dyn plexspaces_service_traits::ActorTransportClient>> {
-        None
-    }
-
-    async fn get_node_transport_client(
-        &self,
-    ) -> Option<Arc<dyn plexspaces_service_traits::NodeTransportClient>> {
-        None
-    }
-
-    async fn get_ws_registry(&self) -> Option<Arc<dyn crate::WsRegistryTrait>> {
-        None
+    ) -> Result<crate::NodeChannel, Box<dyn std::error::Error + Send + Sync>> {
+        Err("TestServiceLocatorStub provisions no gRPC client".into())
     }
 }
-
-#[async_trait]
-impl plexspaces_service_traits::ServiceLocatorBase for TestServiceLocatorStub {
-    async fn get_actor_service(
-        &self,
-    ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::ActorService>> {
-        None
-    }
-
-    async fn get_journal_storage(
-        &self,
-    ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::JournalStorage + Send + Sync>> {
-        None
-    }
-
-    async fn get_keyvalue_store(
-        &self,
-    ) -> Option<std::sync::Arc<dyn plexspaces_common::KeyValueStore>> {
-        None
-    }
-
-    async fn get_lock_manager(
-        &self,
-    ) -> Option<std::sync::Arc<dyn plexspaces_locks::LockManager + Send + Sync>> {
-        None
-    }
-
-    async fn get_actor_factory(
-        &self,
-    ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::ActorFactory>> {
-        None
-    }
-
-    fn is_shutdown_requested(&self) -> bool {
-        false
-    }
-
-    async fn request_context_for_system_operations(&self) -> plexspaces_common::RequestContext {
-        plexspaces_common::RequestContext::new_without_auth(
-            "default".to_string(),
-            "default".to_string(),
-        )
-    }
-
-    async fn request_context_for_system_operations_with_namespace(
-        &self,
-        namespace: String,
-    ) -> plexspaces_common::RequestContext {
-        plexspaces_common::RequestContext::new_without_auth("default".to_string(), namespace)
-    }
-}
-
-impl Default for TestServiceLocatorStub {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// TestServiceLocatorStub is accessible outside the crate for integration tests
-// The Default impl ensures it can be used as Arc::new(TestServiceLocatorStub::new())

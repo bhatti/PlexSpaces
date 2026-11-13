@@ -14,13 +14,9 @@
 //! Example:
 //!   node_runner node1 9001
 
-use async_trait::async_trait;
-use plexspaces_actor::{
-    ActorRegistry, DiscoverOptions, InitializableServiceLocator, ObjectRegistration,
-    ObjectRegistry as CoreObjectRegistry, RequestContextExt,
-};
+use plexspaces_actor::{ActorRegistry, InitializableServiceLocator, RequestContextExt};
 use plexspaces_common::ServiceNameExt;
-use plexspaces_object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::object_registry::v1::{
     ObjectRegistration as ProtoObjectRegistration, ObjectType,
 };
@@ -29,94 +25,11 @@ use plexspaces_services::actor_service::ActorServiceImpl;
 use std::sync::Arc;
 use tonic::transport::Server;
 
-/// Simple wrapper to adapt ObjectRegistryImpl to CoreObjectRegistry trait
-#[allow(dead_code)]
-struct ObjectRegistryAdapter {
-    inner: Arc<ObjectRegistryImpl>,
-}
-
-#[async_trait]
-impl CoreObjectRegistry for ObjectRegistryAdapter {
-    async fn lookup(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        object_id: &str,
-        object_type: Option<plexspaces_proto::object_registry::v1::ObjectType>,
-    ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        let obj_type = object_type
-            .unwrap_or(plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeUnspecified);
-        self.inner
-            .lookup(ctx, obj_type, object_id)
-            .await
-            .map_err(|e| {
-                Box::new(std::io::Error::other(e.to_string()))
-                    as Box<dyn std::error::Error + Send + Sync>
-            })
-    }
-
-    async fn lookup_full(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        object_type: plexspaces_proto::object_registry::v1::ObjectType,
-        object_id: &str,
-    ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        self.inner
-            .lookup_full(ctx, object_type, object_id)
-            .await
-            .map_err(|e| {
-                Box::new(std::io::Error::other(e.to_string()))
-                    as Box<dyn std::error::Error + Send + Sync>
-            })
-    }
-
-    async fn register(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        registration: ObjectRegistration,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.inner.register(ctx, registration).await.map_err(|e| {
-            Box::new(std::io::Error::other(e.to_string()))
-                as Box<dyn std::error::Error + Send + Sync>
-        })
-    }
-
-    async fn discover(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        opts: DiscoverOptions,
-    ) -> Result<Vec<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        self.inner.discover(ctx, opts).await.map_err(|e| {
-            Box::new(std::io::Error::other(e.to_string()))
-                as Box<dyn std::error::Error + Send + Sync>
-        })
-    }
-
-    async fn unregister(
-        &self,
-        _ctx: &plexspaces_actor::RequestContext,
-        _object_type: plexspaces_proto::object_registry::v1::ObjectType,
-        _object_id: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Not implemented for test adapter
-        Ok(())
-    }
-
-    async fn heartbeat(
-        &self,
-        _ctx: &plexspaces_actor::RequestContext,
-        _object_type: plexspaces_proto::object_registry::v1::ObjectType,
-        _object_id: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Not implemented for test adapter
-        Ok(())
-    }
-}
-
 /// Register this node in the registry for discovery by other nodes.
 /// Uses object_id = node_id and ObjectTypeNode so get_actor_service_client(node_id) can resolve.
 /// Uses empty tenant/namespace to match request_context_for_system_operations used by client lookup.
 async fn register_node(
-    registry: &plexspaces_object_registry::ObjectRegistry,
+    registry: &plexspaces_actor::object_registry::ObjectRegistryImpl,
     node_id: &str,
     port: u16,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -158,7 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Create in-memory object registry using SQLite :memory:
     let repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .map_err(|e| format!("Failed to create object registry repository: {}", e))?,
     );
@@ -166,7 +79,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Register this node for discovery
     register_node(&object_registry_impl, node_id, port).await?;
 
-    let actor_registry = Arc::new(ActorRegistry::new(node_id.to_string()));
+    let actor_registry = Arc::new(ActorRegistry::new(node_id.to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
 
     // Create ServiceLocator and register services manually
     // Note: For binaries, we can't use create_default_service_locator from node crate
@@ -199,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Register VirtualActorManager
     use plexspaces_actor::VirtualActorManager;
-    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone()));
+    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
     service_locator_impl
         .register_service(virtual_actor_manager)
         .await;

@@ -1,6 +1,6 @@
 # MiniPi — Agent Harness & Eval (TypeScript WASM)
 
-TypeScript port of [examples/python/apps/minipi](../../python/apps/minipi/), demonstrating the full PlexSpaces agent harness and eval pipeline compiled to a single WASM component.
+TypeScript port of [examples/python/apps/minipi](../../../python/apps/minipi/), demonstrating the full PlexSpaces agent harness and eval pipeline compiled to a single WASM component.
 
 ## What it demonstrates
 
@@ -34,7 +34,7 @@ TypeScript port of [examples/python/apps/minipi](../../python/apps/minipi/), dem
 ## Requirements
 
 - Node.js 18+
-- Ollama running at `http://localhost:11434` with model `llama3.2` pulled
+- Ollama running at `http://localhost:11434` with model `llama3.2` pulled; the app declares the `ollama` service link in `[[required_service_links]]` and the node's release config (`release.yaml` / `release-auth.yaml`) must define `ollama` under `runtime.service_links` or deploy is rejected
 - PlexSpaces node running (default port 8091)
 
 ## Live Test Output

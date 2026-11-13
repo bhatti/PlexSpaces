@@ -3,14 +3,13 @@
 //
 //! Integration tests for gRPC Health and Metrics endpoints
 
-use plexspaces_actor::ServiceLocator;
-use plexspaces_node::{default_node_config, Node, NodeBuilder, NodeId};
+use plexspaces_node::NodeBuilder;
 use plexspaces_proto::system::v1::ServingStatus;
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
+use tokio::time::Duration;
 use tokio_stream::StreamExt;
-use tonic_health::pb::health_client::HealthClient;
 use tonic_health::pb::HealthCheckRequest;
+use plexspaces_test_utils::test_db::TestDb;
 
 /// Test helper to create a health reporter (standalone for testing)
 fn create_health_reporter() -> Arc<plexspaces_actor::PlexSpacesHealthReporter> {
@@ -215,7 +214,7 @@ async fn test_metrics_service_export_prometheus() {
     use plexspaces_proto::metrics::v1::metrics_service_server::MetricsService;
     use plexspaces_services::metrics_service::{install_metrics_recorder, MetricsServiceImpl};
 
-    let handle = install_metrics_recorder();
+    let handle = install_metrics_recorder(&Default::default());
     let metrics_service = MetricsServiceImpl::new(handle);
     metrics::counter!("plexspaces_node_health_requests_total").increment(1);
     let request = tonic::Request::new(plexspaces_proto::metrics::v1::ExportPrometheusRequest {
@@ -239,7 +238,7 @@ async fn test_metrics_service_list_definitions() {
     use plexspaces_proto::metrics::v1::metrics_service_server::MetricsService;
     use plexspaces_services::metrics_service::{install_metrics_recorder, MetricsServiceImpl};
 
-    let metrics_service = MetricsServiceImpl::new(install_metrics_recorder());
+    let metrics_service = MetricsServiceImpl::new(install_metrics_recorder(&Default::default()));
     let request = tonic::Request::new(
         plexspaces_proto::metrics::v1::ListMetricDefinitionsRequest {
             request_id: ulid::Ulid::new().to_string(),
@@ -260,6 +259,7 @@ async fn test_metrics_service_list_definitions() {
     let metric_names: Vec<String> = definitions.iter().map(|d| d.name.clone()).collect();
     assert!(metric_names.contains(&"plexspaces_node_health_requests_total".to_string()));
     assert!(metric_names.contains(&"plexspaces_node_readiness_checks_total".to_string()));
+    assert!(metric_names.contains(&"plexspaces_node_liveness_checks_total".to_string()));
 }
 
 #[tokio::test]
@@ -268,12 +268,14 @@ async fn test_metrics_service_get_metrics() {
     use plexspaces_proto::metrics::v1::metrics_service_server::MetricsService;
     use plexspaces_services::metrics_service::{install_metrics_recorder, MetricsServiceImpl};
 
-    let metrics_service = MetricsServiceImpl::new(install_metrics_recorder());
-    let request = tonic::Request::new(plexspaces_proto::metrics::v1::GetMetricsRequest {
+    let metrics_service = MetricsServiceImpl::new(install_metrics_recorder(&Default::default()));
+    let mut request = tonic::Request::new(plexspaces_proto::metrics::v1::GetMetricsRequest {
         request_id: ulid::Ulid::new().to_string(),
         name_pattern: String::new(),
         label_filter: std::collections::HashMap::new(),
     });
+    // The marker the authentication layer leaves on every request it processed (auth off here).
+    request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(false));
 
     let response = metrics_service.get_metrics(request).await.unwrap();
     // Response should be valid (even if empty)
@@ -369,12 +371,14 @@ async fn test_standard_health_service_watch() {
 
 #[tokio::test]
 async fn test_grpc_service_rejects_requests_during_shutdown() {
+    let test_db = TestDb::new();
     // Test: gRPC services reject new requests during shutdown
-    use plexspaces_proto::actor::v1::actor_service_server::ActorService;
+    
     use plexspaces_services::actor_service::ActorServiceImpl;
 
     let node = Arc::new(
         NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -420,12 +424,14 @@ async fn test_grpc_service_rejects_requests_during_shutdown() {
 
 #[tokio::test]
 async fn test_grpc_service_accepts_requests_when_serving() {
+    let test_db = TestDb::new();
     // Test: gRPC services accept requests when not shutting down
-    use plexspaces_proto::actor::v1::actor_service_server::ActorService;
+    
     use plexspaces_services::actor_service::ActorServiceImpl;
 
     let node = Arc::new(
         NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -525,4 +531,52 @@ async fn test_graceful_shutdown_drains_requests() {
     // Should complete quickly (no in-flight requests)
     assert!(completed || drained == 0);
     assert!(duration < Duration::from_millis(200));
+}
+
+/// `GetNodeReadiness` posts the readiness status read by the handler while the request is
+/// handled; the reporter's queue depth is the count of the node's server layer.
+async fn node_readiness_queue_depth(h2: &reqwest::Client, port: u16) -> u64 {
+    use prost::Message as _;
+
+    let response = h2
+        .post(format!(
+            "http://127.0.0.1:{port}/plexspaces.system.v1.SystemService/GetNodeReadiness"
+        ))
+        .header("content-type", "application/grpc")
+        // One empty, uncompressed gRPC message: an empty `GetNodeReadinessRequest`.
+        .body(vec![0u8; 5])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.bytes().await.unwrap();
+    // gRPC framing: one flag byte and a four byte length precede the message.
+    let reply = plexspaces_proto::system::v1::GetNodeReadinessResponse::decode(&body[5..]).unwrap();
+    reply.readiness.expect("readiness status").total_queue_depth
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_started_node_counts_the_request_it_is_handling_and_none_after_it() {
+    use super::test_helpers::start_node_until_listening;
+
+    let test_db = TestDb::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let node = Arc::new(
+        NodeBuilder::new("in-flight-node")
+            .with_shared_db_connection_string(test_db.url())
+            .with_listen_addr(format!("127.0.0.1:{port}"))
+            .with_auth_disabled()
+            .build()
+            .await,
+    );
+    let _running = start_node_until_listening(node.clone()).await.expect("the node starts");
+    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+
+    assert_eq!(node_readiness_queue_depth(&h2, port).await, 1, "the request itself");
+    assert_eq!(node_readiness_queue_depth(&h2, port).await, 1, "and nothing left from the last");
+    let reporter = node.health_reporter().await.expect("health reporter");
+    assert_eq!(reporter.in_flight_requests().count(), 0);
 }

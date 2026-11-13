@@ -14,9 +14,8 @@ path = "src/main.rs"
 plexspaces-sdk = { path = "../../../../sdks/rust/plexspaces-sdk", features = ["native"] }
 plexspaces-node = { path = "../../../../crates/node" }
 plexspaces-actor = { path = "../../../../crates/actor" }
-plexspaces-outbox = { path = "../../../../crates/outbox" }
 plexspaces-proto = { path = "../../../../crates/proto" }
-plexspaces-channel = { path = "../../../../crates/channel", features = ["sqlite-backend"] }
+plexspaces-channel = { path = "../../../../crates/channel", features = ["sqlite-backend", "outbox"] }
 plexspaces-common = { path = "../../../../crates/common" }
 
 async-trait = "0.1"

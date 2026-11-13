@@ -38,16 +38,26 @@
 //! - `"get_local_members"`: Get local members only
 //! - `"list_groups"`: List all groups
 //! - `"publish_to_group"`: Publish message to group members
+//!
+//! ## Tenant scope
+//! Every operation runs under the tenant and namespace of the actor the facet is attached to.
+//! They arrive in the `on_attach` config as `_tenant_id` / `_namespace` (injected by the
+//! actor); attaching without them is rejected.
+//!
+//! ## Metrics
+//! `plexspaces_facet_process_groups_operations_total{operation, outcome, tenant_id, namespace}`
+//! where `operation` is one of the seven message types above and `outcome` is `ok` or `error`.
 
 use async_trait::async_trait;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::{Facet, FacetError, InterceptResult};
 use plexspaces_common::{RequestContext, RequestContextExt};
-use tracing::{debug, error, instrument, warn};
+use tracing::{debug, error, instrument};
 
 /// Default priority for ProcessGroupFacet
 pub const PROCESS_GROUP_FACET_DEFAULT_PRIORITY: i32 = 30;
@@ -109,6 +119,66 @@ pub trait ProcessGroupRegistry: Send + Sync {
     ) -> Result<Vec<String>, String>; // Returns recipient actor IDs
 }
 
+/// Process group operations handled by the facet; also the bounded `operation` metric label.
+#[derive(Clone, Copy, Debug)]
+enum Operation {
+    CreateGroup,
+    JoinGroup,
+    LeaveGroup,
+    GetMembers,
+    GetLocalMembers,
+    ListGroups,
+    PublishToGroup,
+}
+
+impl Operation {
+    fn from_method(method: &str) -> Option<Self> {
+        match method {
+            "create_group" => Some(Operation::CreateGroup),
+            "join_group" => Some(Operation::JoinGroup),
+            "leave_group" => Some(Operation::LeaveGroup),
+            "get_members" => Some(Operation::GetMembers),
+            "get_local_members" => Some(Operation::GetLocalMembers),
+            "list_groups" => Some(Operation::ListGroups),
+            "publish_to_group" => Some(Operation::PublishToGroup),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Operation::CreateGroup => "create_group",
+            Operation::JoinGroup => "join_group",
+            Operation::LeaveGroup => "leave_group",
+            Operation::GetMembers => "get_members",
+            Operation::GetLocalMembers => "get_local_members",
+            Operation::ListGroups => "list_groups",
+            Operation::PublishToGroup => "publish_to_group",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct JoinArgs {
+    group_name: String,
+    actor_id: String,
+    topics: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct LeaveArgs {
+    group_name: String,
+    actor_id: String,
+}
+
+#[derive(Deserialize)]
+struct PublishArgs {
+    group_name: String,
+    topic: Option<String>,
+    /// Message text; sent to members as its UTF-8 bytes
+    message: String,
+}
+
 /// Process group capability facet
 ///
 /// ## Purpose
@@ -123,6 +193,8 @@ pub struct ProcessGroupFacet {
     process_group_registry: Arc<dyn ProcessGroupRegistry>,
     /// Configuration (parsed from config_value)
     config: ProcessGroupConfig,
+    /// Tenant/namespace scope of the actor this facet is attached to (set in `on_attach`)
+    ctx: Option<RequestContext>,
 }
 
 impl ProcessGroupFacet {
@@ -137,8 +209,7 @@ impl ProcessGroupFacet {
         config: Value,
         priority: i32,
     ) -> Self {
-        let config_clone = config.clone();
-        let pg_config = serde_json::from_value::<ProcessGroupConfig>(config_clone)
+        let pg_config = serde_json::from_value::<ProcessGroupConfig>(config.clone())
             .unwrap_or_else(|_| ProcessGroupConfig::default());
 
         ProcessGroupFacet {
@@ -146,272 +217,140 @@ impl ProcessGroupFacet {
             priority,
             process_group_registry,
             config: pg_config,
+            ctx: None,
         }
     }
 
-    /// Handle process group operations with observability
-    #[instrument(skip(self, args), fields(operation = method))]
+    fn parse<T: DeserializeOwned>(args: &[u8]) -> Result<T, FacetError> {
+        serde_json::from_slice(args).map_err(|e| FacetError::InvalidConfig(e.to_string()))
+    }
+
+    fn encode(value: &Value) -> Result<Vec<u8>, FacetError> {
+        serde_json::to_vec(value).map_err(|e| FacetError::InterceptionFailed(e.to_string()))
+    }
+
+    fn backend_error(e: String) -> FacetError {
+        FacetError::InterceptionFailed(e)
+    }
+
+    async fn create_group(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let group_name: String = Self::parse(args)?;
+        self.process_group_registry
+            .create_group(ctx, &group_name)
+            .await
+            .map_err(Self::backend_error)?;
+        debug!(group_name = %group_name, "Process group created");
+        Self::encode(&json!({"status": "ok"}))
+    }
+
+    async fn join_group(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let args: JoinArgs = Self::parse(args)?;
+        let topics = args
+            .topics
+            .or_else(|| self.config.default_topics.clone())
+            .unwrap_or_default();
+        self.process_group_registry
+            .join_group(ctx, &args.group_name, &args.actor_id, topics)
+            .await
+            .map_err(Self::backend_error)?;
+        debug!(group_name = %args.group_name, actor_id = %args.actor_id, "Actor joined process group");
+        Self::encode(&json!({"status": "ok"}))
+    }
+
+    async fn leave_group(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let args: LeaveArgs = Self::parse(args)?;
+        self.process_group_registry
+            .leave_group(ctx, &args.group_name, &args.actor_id)
+            .await
+            .map_err(Self::backend_error)?;
+        debug!(group_name = %args.group_name, actor_id = %args.actor_id, "Actor left process group");
+        Self::encode(&json!({"status": "ok"}))
+    }
+
+    async fn members(
+        &self,
+        ctx: &RequestContext,
+        args: &[u8],
+        local_only: bool,
+    ) -> Result<Vec<u8>, FacetError> {
+        let group_name: String = Self::parse(args)?;
+        let members = if local_only {
+            self.process_group_registry
+                .get_local_members(ctx, &group_name)
+                .await
+        } else {
+            self.process_group_registry.get_members(ctx, &group_name).await
+        }
+        .map_err(Self::backend_error)?;
+        debug!(group_name = %group_name, member_count = members.len(), local_only, "Retrieved process group members");
+        Self::encode(&json!({"members": members}))
+    }
+
+    async fn list_groups(&self, ctx: &RequestContext) -> Result<Vec<u8>, FacetError> {
+        let groups = self
+            .process_group_registry
+            .list_groups(ctx)
+            .await
+            .map_err(Self::backend_error)?;
+        debug!(group_count = groups.len(), "Listed process groups");
+        Self::encode(&json!({"groups": groups}))
+    }
+
+    async fn publish(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let args: PublishArgs = Self::parse(args)?;
+        let recipients = self
+            .process_group_registry
+            .publish_to_group(
+                ctx,
+                &args.group_name,
+                args.topic.as_deref(),
+                args.message.into_bytes(),
+            )
+            .await
+            .map_err(Self::backend_error)?;
+        debug!(group_name = %args.group_name, recipient_count = recipients.len(), topic = ?args.topic, "Message published to process group");
+        Self::encode(&json!({
+            "status": "ok",
+            "recipient_count": recipients.len(),
+            "recipients": recipients
+        }))
+    }
+
+    /// Runs one process group operation and records its outcome, labelled with the actor's scope.
+    #[instrument(skip(self, args), fields(
+        operation = op.as_str(),
+        tenant_id = self.ctx.as_ref().map(|c| c.tenant_id()).unwrap_or_default(),
+        namespace = self.ctx.as_ref().map(|c| c.namespace()).unwrap_or_default(),
+    ))]
     async fn handle_process_group_operation(
         &self,
-        method: &str,
+        op: Operation,
         args: &[u8],
     ) -> Result<Vec<u8>, FacetError> {
-        let start = Instant::now();
-        // Create request context - process_groups facet doesn't have access to ServiceLocator or actor context
-        // TODO: Extract tenant/namespace from actor context when available (similar to RegistryFacet)
-        // For now, use empty strings (process groups will work but without tenant/namespace isolation)
-        let ctx = RequestContext::new_without_auth(String::new(), String::new());
-
-        let result = match method {
-            "create_group" => {
-                metrics::counter!("plexspaces_facet_process_groups_operations_total", "operation" => "create_group").increment(1);
-
-                let group_name: String = serde_json::from_slice(args)
-                    .map_err(|e| {
-                        metrics::counter!("plexspaces_facet_process_groups_errors_total", "operation" => "create_group", "error" => "deserialization").increment(1);
-                        FacetError::InvalidConfig(e.to_string())
-                    })?;
-
-                match self
-                    .process_group_registry
-                    .create_group(&ctx, &group_name)
-                    .await
-                {
-                    Ok(()) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "create_group").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_operations_success_total", "operation" => "create_group").increment(1);
-                        debug!(group_name = %group_name, duration_ms = duration.as_millis(), "Process group created");
-
-                        serde_json::to_vec(&json!({"status": "ok"}))
-                            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "create_group").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_errors_total", "operation" => "create_group", "error" => "creation_failed").increment(1);
-                        error!(group_name = %group_name, error = %e, duration_ms = duration.as_millis(), "Failed to create process group");
-                        Err(FacetError::InterceptionFailed(e.to_string()))
-                    }
-                }
-            }
-            "join_group" => {
-                metrics::counter!("plexspaces_facet_process_groups_operations_total", "operation" => "join_group").increment(1);
-                #[derive(Deserialize)]
-                struct JoinArgs {
-                    group_name: String,
-                    actor_id: String,
-                    topics: Option<Vec<String>>,
-                }
-
-                let args: JoinArgs = serde_json::from_slice(args)
-                    .map_err(|e| FacetError::InvalidConfig(e.to_string()))?;
-
-                let topics = args
-                    .topics
-                    .or_else(|| self.config.default_topics.clone())
-                    .unwrap_or_default();
-
-                match self
-                    .process_group_registry
-                    .join_group(&ctx, &args.group_name, &args.actor_id, topics)
-                    .await
-                {
-                    Ok(()) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "join_group").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_operations_success_total", "operation" => "join_group").increment(1);
-                        debug!(group_name = %args.group_name, actor_id = %args.actor_id, duration_ms = duration.as_millis(), "Actor joined process group");
-
-                        serde_json::to_vec(&json!({"status": "ok"}))
-                            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "join_group").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_errors_total", "operation" => "join_group", "error" => "join_failed").increment(1);
-                        error!(group_name = %args.group_name, actor_id = %args.actor_id, error = %e, duration_ms = duration.as_millis(), "Failed to join process group");
-                        Err(FacetError::InterceptionFailed(e.to_string()))
-                    }
-                }
-            }
-            "leave_group" => {
-                metrics::counter!("plexspaces_facet_process_groups_operations_total", "operation" => "leave_group").increment(1);
-                #[derive(Deserialize)]
-                struct LeaveArgs {
-                    group_name: String,
-                    actor_id: String,
-                }
-
-                let args: LeaveArgs = serde_json::from_slice(args)
-                    .map_err(|e| FacetError::InvalidConfig(e.to_string()))?;
-
-                match self
-                    .process_group_registry
-                    .leave_group(&ctx, &args.group_name, &args.actor_id)
-                    .await
-                {
-                    Ok(()) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "leave_group").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_operations_success_total", "operation" => "leave_group").increment(1);
-                        debug!(group_name = %args.group_name, actor_id = %args.actor_id, duration_ms = duration.as_millis(), "Actor left process group");
-
-                        serde_json::to_vec(&json!({"status": "ok"}))
-                            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "leave_group").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_errors_total", "operation" => "leave_group", "error" => "leave_failed").increment(1);
-                        error!(group_name = %args.group_name, actor_id = %args.actor_id, error = %e, duration_ms = duration.as_millis(), "Failed to leave process group");
-                        Err(FacetError::InterceptionFailed(e.to_string()))
-                    }
-                }
-            }
-            "get_members" => {
-                metrics::counter!("plexspaces_facet_process_groups_operations_total", "operation" => "get_members").increment(1);
-
-                let group_name: String = serde_json::from_slice(args)
-                    .map_err(|e| {
-                        metrics::counter!("plexspaces_facet_process_groups_errors_total", "operation" => "get_members", "error" => "deserialization").increment(1);
-                        FacetError::InvalidConfig(e.to_string())
-                    })?;
-
-                match self
-                    .process_group_registry
-                    .get_members(&ctx, &group_name)
-                    .await
-                {
-                    Ok(members) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "get_members").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_operations_success_total", "operation" => "get_members").increment(1);
-                        metrics::gauge!("plexspaces_facet_process_groups_member_count", "group" => group_name.clone()).set(members.len() as f64);
-                        debug!(group_name = %group_name, member_count = members.len(), duration_ms = duration.as_millis(), "Retrieved process group members");
-
-                        serde_json::to_vec(&json!({"members": members}))
-                            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "get_members").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_errors_total", "operation" => "get_members", "error" => "get_failed").increment(1);
-                        error!(group_name = %group_name, error = %e, duration_ms = duration.as_millis(), "Failed to get process group members");
-                        Err(FacetError::InterceptionFailed(e.to_string()))
-                    }
-                }
-            }
-            "get_local_members" => {
-                metrics::counter!("plexspaces_facet_process_groups_operations_total", "operation" => "get_local_members").increment(1);
-
-                let group_name: String = serde_json::from_slice(args)
-                    .map_err(|e| {
-                        metrics::counter!("plexspaces_facet_process_groups_errors_total", "operation" => "get_local_members", "error" => "deserialization").increment(1);
-                        FacetError::InvalidConfig(e.to_string())
-                    })?;
-
-                match self
-                    .process_group_registry
-                    .get_local_members(&ctx, &group_name)
-                    .await
-                {
-                    Ok(members) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "get_local_members").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_operations_success_total", "operation" => "get_local_members").increment(1);
-                        debug!(group_name = %group_name, member_count = members.len(), duration_ms = duration.as_millis(), "Retrieved local process group members");
-
-                        serde_json::to_vec(&json!({"members": members}))
-                            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "get_local_members").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_errors_total", "operation" => "get_local_members", "error" => "get_failed").increment(1);
-                        error!(group_name = %group_name, error = %e, duration_ms = duration.as_millis(), "Failed to get local process group members");
-                        Err(FacetError::InterceptionFailed(e.to_string()))
-                    }
-                }
-            }
-            "list_groups" => {
-                metrics::counter!("plexspaces_facet_process_groups_operations_total", "operation" => "list_groups").increment(1);
-
-                match self.process_group_registry.list_groups(&ctx).await {
-                    Ok(groups) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "list_groups").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_operations_success_total", "operation" => "list_groups").increment(1);
-                        metrics::gauge!("plexspaces_facet_process_groups_total_count")
-                            .set(groups.len() as f64);
-                        debug!(
-                            group_count = groups.len(),
-                            duration_ms = duration.as_millis(),
-                            "Listed process groups"
-                        );
-
-                        serde_json::to_vec(&json!({"groups": groups}))
-                            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "list_groups").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_errors_total", "operation" => "list_groups", "error" => "list_failed").increment(1);
-                        error!(error = %e, duration_ms = duration.as_millis(), "Failed to list process groups");
-                        Err(FacetError::InterceptionFailed(e.to_string()))
-                    }
-                }
-            }
-            "publish_to_group" => {
-                metrics::counter!("plexspaces_facet_process_groups_operations_total", "operation" => "publish_to_group").increment(1);
-                #[derive(Deserialize)]
-                struct PublishArgs {
-                    group_name: String,
-                    topic: Option<String>,
-                    message: String, // Base64 or JSON string
-                }
-
-                let args: PublishArgs = serde_json::from_slice(args)
-                    .map_err(|e| FacetError::InvalidConfig(e.to_string()))?;
-
-                // Convert message string to bytes (assume it's JSON for now)
-                let message_bytes = args.message.as_bytes().to_vec();
-
-                match self
-                    .process_group_registry
-                    .publish_to_group(&ctx, &args.group_name, args.topic.as_deref(), message_bytes)
-                    .await
-                {
-                    Ok(recipients) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "publish_to_group").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_operations_success_total", "operation" => "publish_to_group").increment(1);
-                        metrics::counter!("plexspaces_facet_process_groups_messages_published_total", "group" => args.group_name.clone()).increment(1);
-                        metrics::gauge!("plexspaces_facet_process_groups_publish_recipient_count", "group" => args.group_name.clone()).set(recipients.len() as f64);
-                        debug!(group_name = %args.group_name, recipient_count = recipients.len(), topic = ?args.topic, duration_ms = duration.as_millis(), "Message published to process group");
-
-                        serde_json::to_vec(&json!({
-                            "status": "ok",
-                            "recipient_count": recipients.len(),
-                            "recipients": recipients
-                        }))
-                        .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_process_groups_operation_duration_seconds", "operation" => "publish_to_group").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_process_groups_errors_total", "operation" => "publish_to_group", "error" => "publish_failed").increment(1);
-                        error!(group_name = %args.group_name, error = %e, duration_ms = duration.as_millis(), "Failed to publish to process group");
-                        Err(FacetError::InterceptionFailed(e.to_string()))
-                    }
-                }
-            }
-            _ => {
-                warn!(method = %method, "Unknown process group operation method");
-                Ok(vec![])
-            }
+        let ctx = self.ctx.as_ref().ok_or_else(|| {
+            FacetError::InvalidConfig("ProcessGroupFacet used before it was attached".to_string())
+        })?;
+        let result = match op {
+            Operation::CreateGroup => self.create_group(ctx, args).await,
+            Operation::JoinGroup => self.join_group(ctx, args).await,
+            Operation::LeaveGroup => self.leave_group(ctx, args).await,
+            Operation::GetMembers => self.members(ctx, args, false).await,
+            Operation::GetLocalMembers => self.members(ctx, args, true).await,
+            Operation::ListGroups => self.list_groups(ctx).await,
+            Operation::PublishToGroup => self.publish(ctx, args).await,
         };
-
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        metrics::counter!(
+            "plexspaces_facet_process_groups_operations_total",
+            "operation" => op.as_str(),
+            "outcome" => outcome,
+            "tenant_id" => ctx.tenant_id().to_string(),
+            "namespace" => ctx.namespace().to_string(),
+        )
+        .increment(1);
+        if let Err(e) = &result {
+            error!(error = %e, "process group operation failed");
+        }
         result
     }
 }
@@ -430,15 +369,17 @@ impl Facet for ProcessGroupFacet {
         self
     }
 
-    async fn on_attach(&mut self, actor_id: &str, _config: Value) -> Result<(), FacetError> {
-        metrics::counter!("plexspaces_facet_process_groups_attached_total").increment(1);
-        debug!(actor_id = %actor_id, "Process group capability attached to actor");
+    async fn on_attach(&mut self, actor_id: &str, config: Value) -> Result<(), FacetError> {
+        let (tenant_id, namespace) = super::attach_scope("ProcessGroupFacet", &config)?;
+        let ctx = RequestContext::new_without_auth(tenant_id, namespace);
+        debug!(actor_id = %actor_id, tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace(), "ProcessGroupFacet attached");
+        self.ctx = Some(ctx);
         Ok(())
     }
 
     async fn on_detach(&mut self, actor_id: &str) -> Result<(), FacetError> {
-        metrics::counter!("plexspaces_facet_process_groups_detached_total").increment(1);
         debug!(actor_id = %actor_id, "Process group capability detached from actor");
+        self.ctx = None;
         Ok(())
     }
 
@@ -446,21 +387,15 @@ impl Facet for ProcessGroupFacet {
         &self,
         method: &str,
         args: &[u8],
-        _headers: &std::collections::HashMap<String, String>,
+        _headers: &HashMap<String, String>,
     ) -> Result<InterceptResult, FacetError> {
-        // Intercept process group operations
-        if method == "create_group"
-            || method == "join_group"
-            || method == "leave_group"
-            || method == "get_members"
-            || method == "get_local_members"
-            || method == "list_groups"
-            || method == "publish_to_group"
-        {
-            let result = self.handle_process_group_operation(method, args).await?;
-            return Ok(InterceptResult::ShortCircuit(result));
+        match Operation::from_method(method) {
+            Some(op) => {
+                let result = self.handle_process_group_operation(op, args).await?;
+                Ok(InterceptResult::ShortCircuit(result))
+            }
+            None => Ok(InterceptResult::Continue),
         }
-        Ok(InterceptResult::Continue)
     }
 
     fn get_state(&self) -> Result<Value, FacetError> {
@@ -483,14 +418,15 @@ mod tests {
     // In-memory process group registry for testing
     struct TestProcessGroupRegistry {
         groups: Arc<tokio::sync::RwLock<std::collections::HashMap<String, Vec<String>>>>,
-        memberships: Arc<tokio::sync::RwLock<std::collections::HashMap<String, Vec<String>>>>,
+        /// Tenant of the most recent `create_group` call
+        last_tenant: std::sync::Mutex<Option<(String, String)>>,
     }
 
     impl TestProcessGroupRegistry {
         fn new() -> Self {
             Self {
                 groups: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-                memberships: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+                last_tenant: std::sync::Mutex::new(None),
             }
         }
     }
@@ -499,9 +435,11 @@ mod tests {
     impl ProcessGroupRegistry for TestProcessGroupRegistry {
         async fn create_group(
             &self,
-            _ctx: &RequestContext,
+            ctx: &RequestContext,
             group_name: &str,
         ) -> Result<(), String> {
+            *self.last_tenant.lock().unwrap() =
+                Some((ctx.tenant_id().to_string(), ctx.namespace().to_string()));
             let mut groups = self.groups.write().await;
             if groups.contains_key(group_name) {
                 return Err("Group already exists".to_string());
@@ -576,145 +514,169 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_process_group_facet_create_join() {
-        // ARRANGE
-        let registry = Arc::new(TestProcessGroupRegistry::new());
+    fn scope() -> Value {
+        serde_json::json!({"_tenant_id": "tenant-a", "_namespace": "ns-a"})
+    }
+
+    async fn attached_facet(registry: Arc<TestProcessGroupRegistry>) -> ProcessGroupFacet {
         let mut facet = ProcessGroupFacet::new(registry, serde_json::json!({}), 50);
+        facet.on_attach("test-actor", scope()).await.unwrap();
+        facet
+    }
 
-        // Attach to actor
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
-
-        // ACT: Create group
-        let create_args = serde_json::json!("test-group-1");
-
-        let result = facet
-            .before_method(
-                "create_group",
-                serde_json::to_vec(&create_args).unwrap().as_slice(),
-                &std::collections::HashMap::new(),
-            )
+    async fn call(facet: &ProcessGroupFacet, method: &str, args: Value) -> Value {
+        let bytes = serde_json::to_vec(&args).unwrap();
+        match facet
+            .before_method(method, &bytes, &HashMap::new())
             .await
-            .unwrap();
-
-        // ASSERT: Should short-circuit with success
-        match result {
-            InterceptResult::ShortCircuit(data) => {
-                let response: Value = serde_json::from_slice(&data).unwrap();
-                assert_eq!(response["status"], "ok");
-            }
-            _ => panic!("Expected short circuit"),
-        }
-
-        // ACT: Join group
-        let join_args = serde_json::json!({
-            "group_name": "test-group-1",
-            "actor_id": "actor-1",
-            "topics": ["topic-1"]
-        });
-
-        let result = facet
-            .before_method(
-                "join_group",
-                serde_json::to_vec(&join_args).unwrap().as_slice(),
-                &std::collections::HashMap::new(),
-            )
-            .await
-            .unwrap();
-
-        // ASSERT: Should short-circuit with success
-        match result {
-            InterceptResult::ShortCircuit(data) => {
-                let response: Value = serde_json::from_slice(&data).unwrap();
-                assert_eq!(response["status"], "ok");
-            }
-            _ => panic!("Expected short circuit"),
-        }
-
-        // ACT: Get members
-        let get_members_args = serde_json::json!("test-group-1");
-
-        let result = facet
-            .before_method(
-                "get_members",
-                serde_json::to_vec(&get_members_args).unwrap().as_slice(),
-                &std::collections::HashMap::new(),
-            )
-            .await
-            .unwrap();
-
-        // ASSERT: Should return members
-        match result {
-            InterceptResult::ShortCircuit(data) => {
-                let response: Value = serde_json::from_slice(&data).unwrap();
-                let members = response["members"].as_array().unwrap();
-                assert_eq!(members.len(), 1);
-                assert_eq!(members[0], "actor-1");
-            }
+            .unwrap()
+        {
+            InterceptResult::ShortCircuit(data) => serde_json::from_slice(&data).unwrap(),
             _ => panic!("Expected short circuit"),
         }
     }
 
     #[tokio::test]
+    async fn test_process_group_facet_create_join() {
+        let facet = attached_facet(Arc::new(TestProcessGroupRegistry::new())).await;
+
+        let created = call(&facet, "create_group", serde_json::json!("test-group-1")).await;
+        assert_eq!(created["status"], "ok");
+
+        let joined = call(
+            &facet,
+            "join_group",
+            serde_json::json!({"group_name": "test-group-1", "actor_id": "actor-1", "topics": ["topic-1"]}),
+        )
+        .await;
+        assert_eq!(joined["status"], "ok");
+
+        let members = call(&facet, "get_members", serde_json::json!("test-group-1")).await;
+        assert_eq!(members["members"], serde_json::json!(["actor-1"]));
+        let local = call(&facet, "get_local_members", serde_json::json!("test-group-1")).await;
+        assert_eq!(local["members"], serde_json::json!(["actor-1"]));
+    }
+
+    #[tokio::test]
     async fn test_process_group_facet_publish() {
-        // ARRANGE
+        let facet = attached_facet(Arc::new(TestProcessGroupRegistry::new())).await;
+        call(&facet, "create_group", serde_json::json!("test-group-2")).await;
+        call(
+            &facet,
+            "join_group",
+            serde_json::json!({"group_name": "test-group-2", "actor_id": "actor-2", "topics": []}),
+        )
+        .await;
+
+        let published = call(
+            &facet,
+            "publish_to_group",
+            serde_json::json!({"group_name": "test-group-2", "topic": null, "message": "Hello, group!"}),
+        )
+        .await;
+
+        assert_eq!(published["status"], "ok");
+        assert_eq!(published["recipient_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn leave_and_list_groups() {
+        let facet = attached_facet(Arc::new(TestProcessGroupRegistry::new())).await;
+        call(&facet, "create_group", serde_json::json!("g")).await;
+        call(
+            &facet,
+            "join_group",
+            serde_json::json!({"group_name": "g", "actor_id": "a1"}),
+        )
+        .await;
+
+        let left = call(
+            &facet,
+            "leave_group",
+            serde_json::json!({"group_name": "g", "actor_id": "a1"}),
+        )
+        .await;
+        let groups = call(&facet, "list_groups", Value::Null).await;
+        let members = call(&facet, "get_members", serde_json::json!("g")).await;
+
+        assert_eq!(left["status"], "ok");
+        assert_eq!(groups["groups"], serde_json::json!(["g"]));
+        assert_eq!(members["members"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn operations_use_the_attached_tenant_scope() {
         let registry = Arc::new(TestProcessGroupRegistry::new());
-        let mut facet = ProcessGroupFacet::new(registry, serde_json::json!({}), 50);
+        let facet = attached_facet(registry.clone()).await;
 
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
+        call(&facet, "create_group", serde_json::json!("g")).await;
 
-        // ACT: Create group and join
-        facet
-            .before_method(
-                "create_group",
-                serde_json::to_vec(&serde_json::json!("test-group-2"))
-                    .unwrap()
-                    .as_slice(),
-                &std::collections::HashMap::new(),
-            )
+        assert_eq!(
+            registry.last_tenant.lock().unwrap().clone(),
+            Some(("tenant-a".to_string(), "ns-a".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_without_scope_is_rejected() {
+        let mut facet = ProcessGroupFacet::new(
+            Arc::new(TestProcessGroupRegistry::new()),
+            serde_json::json!({}),
+            50,
+        );
+
+        let err = facet.on_attach("a", Value::Null).await.unwrap_err();
+        assert!(matches!(err, FacetError::InvalidConfig(_)));
+
+        let empty_tenant = serde_json::json!({"_tenant_id": "", "_namespace": "ns"});
+        let err = facet.on_attach("a", empty_tenant).await.unwrap_err();
+        assert!(matches!(err, FacetError::InvalidConfig(_)));
+    }
+
+    #[tokio::test]
+    async fn operation_before_attach_is_rejected() {
+        let facet = ProcessGroupFacet::new(
+            Arc::new(TestProcessGroupRegistry::new()),
+            serde_json::json!({}),
+            50,
+        );
+
+        let err = facet
+            .before_method("list_groups", b"null", &HashMap::new())
             .await
-            .unwrap();
+            .unwrap_err();
 
-        facet
-            .before_method(
-                "join_group",
-                serde_json::to_vec(&serde_json::json!({
-                    "group_name": "test-group-2",
-                    "actor_id": "actor-2",
-                    "topics": []
-                }))
-                .unwrap()
-                .as_slice(),
-                &std::collections::HashMap::new(),
-            )
+        assert!(matches!(err, FacetError::InvalidConfig(_)));
+    }
+
+    #[tokio::test]
+    async fn backend_and_parse_errors_surface_as_facet_errors() {
+        let facet = attached_facet(Arc::new(TestProcessGroupRegistry::new())).await;
+        call(&facet, "create_group", serde_json::json!("dup")).await;
+
+        let dup = facet
+            .before_method("create_group", b"\"dup\"", &HashMap::new())
             .await
-            .unwrap();
+            .unwrap_err();
+        let bad = facet
+            .before_method("join_group", b"not json", &HashMap::new())
+            .await
+            .unwrap_err();
 
-        // ACT: Publish message
-        let publish_args = serde_json::json!({
-            "group_name": "test-group-2",
-            "topic": null,
-            "message": "Hello, group!"
-        });
+        assert!(matches!(dup, FacetError::InterceptionFailed(_)));
+        assert!(matches!(bad, FacetError::InvalidConfig(_)));
+    }
+
+    #[tokio::test]
+    async fn other_methods_pass_through() {
+        let facet = attached_facet(Arc::new(TestProcessGroupRegistry::new())).await;
 
         let result = facet
-            .before_method(
-                "publish_to_group",
-                serde_json::to_vec(&publish_args).unwrap().as_slice(),
-                &std::collections::HashMap::new(),
-            )
+            .before_method("something_else", b"", &HashMap::new())
             .await
             .unwrap();
 
-        // ASSERT: Should return recipients
-        match result {
-            InterceptResult::ShortCircuit(data) => {
-                let response: Value = serde_json::from_slice(&data).unwrap();
-                assert_eq!(response["status"], "ok");
-                assert_eq!(response["recipient_count"], 1);
-            }
-            _ => panic!("Expected short circuit"),
-        }
+        assert!(matches!(result, InterceptResult::Continue));
     }
 
     #[tokio::test]

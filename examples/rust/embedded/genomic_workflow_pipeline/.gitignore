@@ -1,0 +1,5 @@
+# Files a run of the example writes into its working directory
+workflow.db*
+pipeline_results.json
+last_execution_id.txt
+*.bak

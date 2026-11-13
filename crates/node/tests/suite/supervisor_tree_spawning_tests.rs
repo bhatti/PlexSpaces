@@ -26,74 +26,30 @@
 //! 5. Actor types match `ChildSpec.actor_identity.actor_type` (behavior class) in canonical `ActorId`s
 //! 6. The entire tree is spawned when an application is deployed
 
-use super::test_helpers::app_request_with_tenant;
 use plexspaces_actor::{
     ActorId, ApplicationManager, InitializableServiceLocator, RequestContext, RequestContextExt,
-    ServiceLocator,
 };
 use plexspaces_node::{Node, NodeBuilder};
-use plexspaces_proto::application::v1::{
-    application_service_server::ApplicationService, ApplicationSpec, ApplicationType,
-    DeployApplicationRequest, ShutdownStrategy,
-};
-use plexspaces_proto::common::v1::ActorIdentity;
+use plexspaces_proto::application::v1::{ApplicationSpec, ApplicationType};
 use plexspaces_proto::supervision::v1::{
     ChildSpec, RestartPolicy, SupervisionStrategy, SupervisorSpec,
 };
 use plexspaces_proto::v1::application::ApplicationState;
-use plexspaces_proto::wasm::v1::WasmModule;
-use plexspaces_proto::ActorLifecycleEvent;
-use plexspaces_services::application_service::ApplicationServiceImpl;
 use prost_types::Duration as ProstDuration;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::OnceLock;
-use tokio::sync::mpsc;
 use tokio::task::yield_now;
-use tokio::time::{sleep, timeout, Duration};
-use tonic::Request;
-use wat;
+use tokio::time::{timeout, Duration};
+
+use super::test_helpers::{wait_until_registered, HANG_GUARD};
 
 fn app_ctx(name: &str) -> RequestContext {
-    RequestContext::new_without_auth(String::new(), name.to_string())
+    RequestContext::new_without_auth("test-tenant".to_string(), name.to_string())
 }
 
-/// Shared minimal WASM module for all tests (loaded once, reused)
-///
-/// ## Purpose
-/// Caches the minimal WASM module to avoid re-parsing WAT on every test.
-/// Uses OnceLock pattern from WASM integration tests for thread-safe initialization.
-static SHARED_WASM_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-
-/// Get or create shared minimal WASM module bytes
-///
-/// ## Expected Behavior
-/// - First call: Parses WAT and caches the bytes
-/// - Subsequent calls: Returns cached bytes (no parsing overhead)
-fn get_shared_wasm_bytes() -> &'static Vec<u8> {
-    SHARED_WASM_BYTES.get_or_init(|| {
-        const MINIMAL_WASM_WAT: &str = r#"
-            (module
-                (memory (export "memory") 1)
-                (func (export "init") (param i32 i32) (result i32)
-                    i32.const 0
-                )
-                (func (export "handle_message") (param i32 i32 i32 i32 i32 i32) (result i32)
-                    i32.const 0
-                )
-                (func (export "snapshot_state") (result i32 i32)
-                    i32.const 0
-                    i32.const 0
-                )
-            )
-        "#;
-        wat::parse_str(MINIMAL_WASM_WAT).expect("Failed to parse WAT")
-    })
-}
-
-/// Create a minimal WASM module for testing (uses shared bytes)
-fn create_minimal_wasm_module() -> Vec<u8> {
-    get_shared_wasm_bytes().clone()
+/// Context of the tenant the tests deploy under, for operations that only name an application.
+fn ctx() -> RequestContext {
+    app_ctx("ns")
 }
 
 /// Create a test node with services initialized (without starting gRPC server)
@@ -118,93 +74,16 @@ async fn create_test_node() -> Arc<Node> {
         .initialize_services()
         .await
         .expect("Failed to initialize services");
-    // Wait for services to be ready with polling (no gRPC server startup)
-    for _ in 0..5 {
-        yield_now().await;
-        sleep(Duration::from_millis(10)).await;
-    }
     node
 }
 
-/// Create a test node with gRPC server started (for integration tests only)
-///
-/// ## Purpose
-/// Creates a node with gRPC server started. Use this ONLY for integration tests
-/// that need actual gRPC communication. Most unit tests should use create_test_node().
-///
-/// ## Expected Behavior
-/// - Node is built, services initialized, and gRPC server is started
-/// - Server listens on an ephemeral port (0) to avoid conflicts
-/// - Services are ready for full integration testing
-async fn create_test_node_with_server() -> Arc<Node> {
-    let node = Arc::new(
-        NodeBuilder::new("test-node")
-            .with_listen_addr("127.0.0.1:0") // Ephemeral port to avoid conflicts
-            .with_in_memory_backends()
-            .build()
-            .await,
-    );
-    let node_clone = node.clone();
-    node_clone
-        .initialize_services()
-        .await
-        .expect("Failed to initialize services");
-    let node_clone2 = node.clone();
-    node_clone2.start().await.expect("Failed to start node");
-    // Wait for services and server to be ready
-    for _ in 0..10 {
-        yield_now().await;
-        sleep(Duration::from_millis(10)).await;
-    }
-    node
-}
-
-/// Helper to wait for actors to be registered (more reliable than activated check)
-async fn wait_for_actors_activated(
-    node: &Node,
-    expected_actor_ids: &[ActorId],
-    timeout_duration: Duration,
-) -> bool {
-    // Get ActorRegistry
-    let registry = node
-        .service_locator()
-        .actor_registry()
-        .await
-        .expect("ActorRegistry not found");
-
-    let start = std::time::Instant::now();
-    let mut last_check = std::time::Instant::now();
-
-    // Poll with adaptive backoff - check registered_actor_ids which is more reliable
-    while start.elapsed() < timeout_duration {
-        // Check if all actors are registered (registered_actor_ids is updated when actors are spawned)
-        let registered_ids = registry.registered_actor_ids().await;
-        let expected_set: std::collections::HashSet<ActorId> =
-            expected_actor_ids.iter().cloned().collect();
-        let registered_set: std::collections::HashSet<ActorId> =
-            registered_ids.iter().cloned().collect();
-
-        if expected_set.is_subset(&registered_set) {
-            return true;
-        }
-        drop(registered_ids);
-
-        // Use adaptive polling: check more frequently at first, then back off
-        let elapsed = last_check.elapsed();
-        let sleep_duration = if elapsed < Duration::from_millis(100) {
-            Duration::from_millis(10) // Fast polling initially
-        } else if elapsed < Duration::from_millis(500) {
-            Duration::from_millis(50) // Medium polling
-        } else {
-            Duration::from_millis(100) // Slower polling after 500ms
-        };
-
-        yield_now().await;
-        sleep(sleep_duration).await;
-        last_check = std::time::Instant::now();
-    }
-
-    false
+/// Waits until all of `expected_actor_ids` are registered, woken by the registry's lifecycle
+/// events (see [`wait_until_registered`] for the hang guard).
+async fn wait_for_actors_activated(node: &Node, expected_actor_ids: &[ActorId]) -> bool {
+    wait_until_registered(node, |registered| {
+        expected_actor_ids.iter().all(|expected| registered.contains(expected))
+    })
+    .await
 }
 
 /// Build the expected actor ID for a supervisor-tree actor.
@@ -227,6 +106,7 @@ async fn wait_for_application_state(
         let app_manager = node.application_manager();
         let current_state = plexspaces_actor::service_locator_trait::ApplicationManager::get_state(
             app_manager.as_ref(),
+            &ctx(),
             app_name,
         )
         .await;
@@ -236,52 +116,14 @@ async fn wait_for_application_state(
             _ => {}
         }
         yield_now().await;
-        sleep(Duration::from_millis(50)).await;
     }
     false
 }
 
-/// Helper to wait for minimum number of actors to be activated using polling
-async fn wait_for_min_actors_activated(
-    node: &Node,
-    min_count: usize,
-    timeout_duration: Duration,
-) -> bool {
-    // Get ActorRegistry
-    let registry = node
-        .service_locator()
-        .actor_registry()
-        .await
-        .expect("ActorRegistry not found");
-
-    let start = std::time::Instant::now();
-    let mut last_check = std::time::Instant::now();
-
-    // Poll with adaptive backoff
-    while start.elapsed() < timeout_duration {
-        // Check current count
-        let registered_ids = registry.registered_actor_ids().await;
-        if registered_ids.len() >= min_count {
-            return true;
-        }
-        drop(registered_ids);
-
-        // Use adaptive polling
-        let elapsed = last_check.elapsed();
-        let sleep_duration = if elapsed < Duration::from_millis(100) {
-            Duration::from_millis(10)
-        } else if elapsed < Duration::from_millis(500) {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_millis(100)
-        };
-
-        yield_now().await;
-        sleep(sleep_duration).await;
-        last_check = std::time::Instant::now();
-    }
-
-    false
+/// Waits until at least `min_count` actors are registered, woken by the registry's lifecycle
+/// events (see [`wait_until_registered`] for the hang guard).
+async fn wait_for_min_actors_activated(node: &Node, min_count: usize) -> bool {
+    wait_until_registered(node, |registered| registered.len() >= min_count).await
 }
 
 /// Create a supervisor tree with multiple workers
@@ -410,10 +252,9 @@ async fn get_actor_type(node: &Node, actor_id: &plexspaces_actor::ActorId) -> Op
         .await
         .expect("ActorRegistry not found");
 
-    let index = actor_registry.actor_type_index().read().await;
-    for ((_tenant, _namespace, actor_type), actor_ids) in index.iter() {
+    for (_tenant, _namespace, actor_type, actor_ids) in actor_registry.actor_type_entries().await {
         if actor_ids.contains(actor_id) {
-            return Some(actor_type.clone());
+            return Some(actor_type);
         }
     }
     None
@@ -439,17 +280,11 @@ async fn register_mock_behavior_factory(node: &Node) -> Result<(), String> {
 
     // All ChildSpecs in supervisor tree tests use actor_type = "test_wasm_actor".
     // Register it once so ActorFactory can create mock actors for any name.
-    for actor_type in ["test_wasm_actor"] {
-        let at = actor_type.to_string();
-        registry
-            .register_simple(at.clone(), move || {
-                let at2 = at.clone();
-                async move {
-                    Ok(Box::new(MockActor { actor_type: at2 }) as Box<dyn plexspaces_actor::Actor>)
-                }
-            })
-            .await;
-    }
+    registry
+        .register_simple("test_wasm_actor", || async {
+            Ok(Box::new(MockActor) as Box<dyn plexspaces_actor::Actor>)
+        })
+        .await;
 
     node.service_locator()
         .register_behavior_registry(registry)
@@ -459,9 +294,7 @@ async fn register_mock_behavior_factory(node: &Node) -> Result<(), String> {
 }
 
 /// Minimal no-op actor for supervisor tree spawn tests — verifies structure, not behavior.
-struct MockActor {
-    actor_type: String,
-}
+struct MockActor;
 
 #[async_trait::async_trait]
 impl plexspaces_actor::Actor for MockActor {
@@ -525,82 +358,9 @@ async fn deploy_application_mock(
         .map_err(|e| format!("Failed to register application: {}", e))?;
 
     app_manager
-        .start(app_name)
+        .start(&ctx(), app_name)
         .await
         .map_err(|e| format!("Failed to start application: {}", e))?;
-
-    Ok(())
-}
-
-/// Deploy application via ApplicationServiceImpl with WASM (integration test setup)
-///
-/// ## Purpose
-/// Deploys an application using ApplicationServiceImpl with actual WASM deployment.
-/// This requires the node to be started (WASM runtime initialized).
-/// Use this ONLY for integration tests that verify full WASM deployment flow.
-///
-/// ## Expected Behavior
-/// 1. Creates DeployApplicationRequest from spec and WASM module
-/// 2. Calls ApplicationServiceImpl::deploy_application() directly (bypasses gRPC)
-/// 3. Application is registered and started (supervisor tree and actors are spawned)
-/// 4. Returns success/failure result
-///
-/// ## Arguments
-/// * `node` - Node instance (MUST be started - WASM runtime must be initialized)
-/// * `app_name` - Application name
-/// * `app_spec` - Application specification with supervisor tree
-/// * `wasm_module` - WASM module bytes
-///
-/// ## Returns
-/// Result indicating success or failure
-async fn deploy_application_with_wasm(
-    node: &Node,
-    app_name: &str,
-    app_spec: ApplicationSpec,
-    wasm_module: WasmModule,
-) -> Result<(), String> {
-    use plexspaces_services::application_service::ApplicationServiceImpl;
-    use std::sync::Arc;
-    use tonic::Request;
-
-    tracing::debug!(
-        application = %app_name,
-        "Deploying application with WASM (integration test mode)"
-    );
-
-    // Get ApplicationManager
-    let application_manager = node.application_manager();
-
-    // Create ApplicationServiceImpl (doesn't require gRPC server to be running)
-    let node_arc = Arc::new(node.clone());
-    let service = ApplicationServiceImpl::new(node_arc.service_locator().clone(), None);
-
-    // Create deployment request (same as gRPC would receive)
-    let request = DeployApplicationRequest {
-        request_id: ulid::Ulid::new().to_string(),
-        application_id: format!("{}-001", app_name),
-        name: app_name.to_string(),
-        version: app_spec.version.clone(),
-        wasm_module: Some(wasm_module),
-        config: Some(app_spec),
-        initial_state: vec![],
-    };
-
-    // Call deploy_application directly (bypasses gRPC layer)
-    let response = service
-        .deploy_application(app_request_with_tenant(request))
-        .await
-        .map_err(|e| format!("DeployApplication failed: {}", e))?;
-
-    let res = response.into_inner();
-    if !res.success {
-        return Err(format!("Deployment failed: success=false"));
-    }
-
-    tracing::debug!(
-        application = %app_name,
-        "Application deployed and started successfully"
-    );
 
     Ok(())
 }
@@ -613,14 +373,14 @@ async fn deploy_application_with_wasm(
 /// - Application should enter Running state
 #[tokio::test]
 async fn test_simple_supervisor_tree_all_workers_spawned() {
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(30), async {
         let node = create_test_node().await;
 
         // Create supervisor tree with 3 workers
         let supervisor_spec = create_simple_supervisor_tree();
         let app_spec = ApplicationSpec {
             name: "test-app".to_string(),
-            tenant_id: String::new(),
+            tenant_id: "test-tenant".to_string(),
             version: "1.0.0".to_string(),
             description: "Test app with simple supervisor tree".to_string(),
             r#type: ApplicationType::ApplicationTypeActive.into(),
@@ -633,11 +393,11 @@ async fn test_simple_supervisor_tree_all_workers_spawned() {
                 seconds: 60,
                 nanos: 0,
             }),
-            shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
             seed_nodes: vec![],
             required_service_links: vec![],
             metadata: None,
             static_mount: String::new(),
+            start_timeout: None,
         };
 
         // Deploy using mock/simulated setup (no WASM runtime needed)
@@ -650,12 +410,12 @@ async fn test_simple_supervisor_tree_all_workers_spawned() {
             &node,
             "test-app",
             ApplicationState::ApplicationStateRunning,
-            Duration::from_secs(1),
+            HANG_GUARD,
         )
         .await;
         assert!(
             app_running,
-            "Application should be running within 5 seconds"
+            "Application should be running before the hang guard expires"
         );
 
         // Wait for actors to be activated using lifecycle events
@@ -666,10 +426,10 @@ async fn test_simple_supervisor_tree_all_workers_spawned() {
             expected_actor_id("worker-3", "test-app", node_id),
         ];
         let actors_activated =
-            wait_for_actors_activated(&node, &expected_actors, Duration::from_secs(1)).await;
+            wait_for_actors_activated(&node, &expected_actors).await;
         assert!(
             actors_activated,
-            "Actors should be activated within 5 seconds"
+            "Actors should be activated before the hang guard expires"
         );
 
         // Get all actor IDs
@@ -716,14 +476,14 @@ async fn test_simple_supervisor_tree_all_workers_spawned() {
 /// - All actors should be registered in ActorRegistry
 #[tokio::test]
 async fn test_nested_supervisor_tree_all_actors_spawned() {
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(30), async {
         let node = create_test_node().await;
 
         // Create nested supervisor tree
         let supervisor_spec = create_nested_supervisor_tree();
         let app_spec = ApplicationSpec {
             name: "nested-app".to_string(),
-            tenant_id: String::new(),
+            tenant_id: "test-tenant".to_string(),
             version: "1.0.0".to_string(),
             description: "Test app with nested supervisor tree".to_string(),
             r#type: ApplicationType::ApplicationTypeActive.into(),
@@ -736,11 +496,11 @@ async fn test_nested_supervisor_tree_all_actors_spawned() {
                 seconds: 60,
                 nanos: 0,
             }),
-            shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
             seed_nodes: vec![],
             required_service_links: vec![],
             metadata: None,
             static_mount: String::new(),
+            start_timeout: None,
         };
 
         deploy_application_mock(&node, "nested-app", app_spec)
@@ -752,26 +512,27 @@ async fn test_nested_supervisor_tree_all_actors_spawned() {
             &node,
             "nested-app",
             ApplicationState::ApplicationStateRunning,
-            Duration::from_secs(1),
+            HANG_GUARD,
         )
         .await;
         assert!(
             app_running,
-            "Application should be running within 5 seconds"
+            "Application should be running before the hang guard expires"
         );
 
         // Wait for actors to be activated using lifecycle events
         let actors_activated =
-            wait_for_min_actors_activated(&node, 4, Duration::from_secs(1)).await;
+            wait_for_min_actors_activated(&node, 4).await;
         assert!(
             actors_activated,
-            "At least 4 actors should be activated within 5 seconds"
+            "At least 4 actors should be activated before the hang guard expires"
         );
 
         // Verify application is running
         let app_manager = node.application_manager();
         let app_state = plexspaces_actor::service_locator_trait::ApplicationManager::get_state(
             app_manager.as_ref(),
+            &ctx(),
             "nested-app",
         )
         .await;
@@ -1010,14 +771,14 @@ fn create_multiple_sibling_supervisors_spec() -> SupervisorSpec {
 /// Test 3: Deeply nested supervisor tree (3 levels of supervisors)
 #[tokio::test]
 async fn test_deeply_nested_supervisor_tree() {
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(30), async {
         let node = create_test_node().await;
 
         // Create deeply nested supervisor tree
         let supervisor_spec = create_deeply_nested_supervisor_tree();
         let app_spec = ApplicationSpec {
             name: "test-app".to_string(),
-            tenant_id: String::new(),
+            tenant_id: "test-tenant".to_string(),
             version: "1.0.0".to_string(),
             description: "Test app".to_string(),
             r#type: ApplicationType::ApplicationTypeActive.into(),
@@ -1030,11 +791,11 @@ async fn test_deeply_nested_supervisor_tree() {
                 seconds: 60,
                 nanos: 0,
             }),
-            shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
             seed_nodes: vec![],
             required_service_links: vec![],
             metadata: None,
             static_mount: String::new(),
+            start_timeout: None,
         };
 
         // Deploy using mock/simulated setup (no WASM runtime needed)
@@ -1042,10 +803,10 @@ async fn test_deeply_nested_supervisor_tree() {
             .await
             .expect("Deployment should succeed");
         let actors_activated =
-            wait_for_min_actors_activated(&node, 3, Duration::from_secs(1)).await;
+            wait_for_min_actors_activated(&node, 3).await;
         assert!(
             actors_activated,
-            "At least 3 actors should be activated within 5 seconds"
+            "At least 3 actors should be activated before the hang guard expires"
         );
 
         // Get all actor IDs
@@ -1106,14 +867,13 @@ async fn test_deeply_nested_supervisor_tree() {
 /// Test 4: Verify actors are tracked in WasmApplication
 #[tokio::test]
 async fn test_actors_tracked_in_application() {
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(30), async {
         let node = create_test_node().await;
-        let application_manager = node.application_manager();
         // Deploy directly via ApplicationServiceImpl (no gRPC server needed)
         let supervisor_spec = create_simple_supervisor_tree();
         let app_spec = ApplicationSpec {
             name: "actors_tracked_in_-app".to_string(),
-            tenant_id: String::new(),
+            tenant_id: "test-tenant".to_string(),
             version: "1.0.0".to_string(),
             description: "Test app".to_string(),
             r#type: ApplicationType::ApplicationTypeActive.into(),
@@ -1126,11 +886,11 @@ async fn test_actors_tracked_in_application() {
                 seconds: 60,
                 nanos: 0,
             }),
-            shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
             seed_nodes: vec![],
             required_service_links: vec![],
             metadata: None,
             static_mount: String::new(),
+            start_timeout: None,
         };
 
         deploy_application_mock(&node, "actors_tracked_in_-app", app_spec)
@@ -1140,26 +900,27 @@ async fn test_actors_tracked_in_application() {
             &node,
             "actors_tracked_in_-app",
             ApplicationState::ApplicationStateRunning,
-            Duration::from_secs(1),
+            HANG_GUARD,
         )
         .await;
         assert!(
             app_running,
-            "Application should be running within 5 seconds"
+            "Application should be running before the hang guard expires"
         );
 
         // Wait for actors to be activated using lifecycle events
         let actors_activated =
-            wait_for_min_actors_activated(&node, 1, Duration::from_secs(1)).await;
+            wait_for_min_actors_activated(&node, 1).await;
         assert!(
             actors_activated,
-            "At least 1 actor should be activated within 5 seconds"
+            "At least 1 actor should be activated before the hang guard expires"
         );
 
         // Verify application is running
         let app_manager = node.application_manager();
         let app_state = plexspaces_actor::service_locator_trait::ApplicationManager::get_state(
             app_manager.as_ref(),
+            &ctx(),
             "actors_tracked_in_-app",
         )
         .await;
@@ -1185,14 +946,14 @@ async fn test_actors_tracked_in_application() {
 /// Test 5: Complex hierarchy - supervisor->supervisor->supervisor->workers
 #[tokio::test]
 async fn test_complex_supervisor_hierarchy() {
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(30), async {
         let node = create_test_node().await;
 
         // Create complex supervisor hierarchy
         let supervisor_spec = create_complex_supervisor_hierarchy_spec();
         let app_spec = ApplicationSpec {
             name: "complex-app".to_string(),
-            tenant_id: String::new(),
+            tenant_id: "test-tenant".to_string(),
             version: "1.0.0".to_string(),
             description: "Test app with complex supervisor hierarchy".to_string(),
             r#type: ApplicationType::ApplicationTypeActive.into(),
@@ -1205,11 +966,11 @@ async fn test_complex_supervisor_hierarchy() {
                 seconds: 60,
                 nanos: 0,
             }),
-            shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
             seed_nodes: vec![],
             required_service_links: vec![],
             metadata: None,
             static_mount: String::new(),
+            start_timeout: None,
         };
 
         deploy_application_mock(&node, "complex-app", app_spec)
@@ -1219,12 +980,12 @@ async fn test_complex_supervisor_hierarchy() {
             &node,
             "complex-app",
             ApplicationState::ApplicationStateRunning,
-            Duration::from_secs(1),
+            HANG_GUARD,
         )
         .await;
         assert!(
             app_running,
-            "Application should be running within 5 seconds"
+            "Application should be running before the hang guard expires"
         );
 
         // Wait for all actors to be activated using lifecycle events
@@ -1239,12 +1000,12 @@ async fn test_complex_supervisor_hierarchy() {
 
         // Wait for at least 6 actors (may take a moment for recursive spawning)
         let actors_activated =
-            wait_for_min_actors_activated(&node, 6, Duration::from_secs(1)).await;
+            wait_for_min_actors_activated(&node, 6).await;
         if !actors_activated {
             // Get final count for better error message
             let final_actor_ids = get_all_actor_ids(&node).await;
             panic!(
-                "At least 6 actors should be activated within 5 seconds. Found {} actors: {:?}",
+                "At least 6 actors should be activated before the hang guard expires. Found {} actors: {:?}",
                 final_actor_ids.len(),
                 final_actor_ids
             );
@@ -1254,6 +1015,7 @@ async fn test_complex_supervisor_hierarchy() {
         let app_manager = node.application_manager();
         let app_state = plexspaces_actor::service_locator_trait::ApplicationManager::get_state(
             app_manager.as_ref(),
+            &ctx(),
             "complex-app",
         )
         .await;
@@ -1358,14 +1120,14 @@ async fn test_complex_supervisor_hierarchy() {
 /// Test 6: Multiple supervisors at same level (sibling supervisors)
 #[tokio::test]
 async fn test_multiple_sibling_supervisors() {
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(30), async {
         let node = create_test_node().await;
 
         // Create supervisor tree with multiple sibling supervisors
         let supervisor_spec = create_multiple_sibling_supervisors_spec();
         let app_spec = ApplicationSpec {
             name: "actors_tracked_in_-app".to_string(),
-            tenant_id: String::new(),
+            tenant_id: "test-tenant".to_string(),
             version: "1.0.0".to_string(),
             description: "Test app".to_string(),
             r#type: ApplicationType::ApplicationTypeActive.into(),
@@ -1378,21 +1140,21 @@ async fn test_multiple_sibling_supervisors() {
                 seconds: 60,
                 nanos: 0,
             }),
-            shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
             seed_nodes: vec![],
             required_service_links: vec![],
             metadata: None,
             static_mount: String::new(),
+            start_timeout: None,
         };
 
         deploy_application_mock(&node, "actors_tracked_in_-app", app_spec)
             .await
             .expect("Deployment should succeed");
         let actors_activated =
-            wait_for_min_actors_activated(&node, 3, Duration::from_secs(1)).await;
+            wait_for_min_actors_activated(&node, 3).await;
         assert!(
             actors_activated,
-            "At least 3 actors should be activated within 5 seconds"
+            "At least 3 actors should be activated before the hang guard expires"
         );
 
         // Get all actor IDs
@@ -1459,7 +1221,7 @@ async fn test_multiple_sibling_supervisors() {
 /// - For now, we test with a simple supervisor tree since auto-generation is not fully implemented
 #[tokio::test]
 async fn test_auto_generated_supervisor_tree() {
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(30), async {
         let node = create_test_node().await;
 
         // Deploy without supervisor spec - should use simple tree for now
@@ -1467,7 +1229,7 @@ async fn test_auto_generated_supervisor_tree() {
         let supervisor_spec = create_simple_supervisor_tree();
         let app_spec = ApplicationSpec {
             name: "auto-app".to_string(),
-            tenant_id: String::new(),
+            tenant_id: "test-tenant".to_string(),
             version: "1.0.0".to_string(),
             description: "Test app with auto-generated supervisor".to_string(),
             r#type: ApplicationType::ApplicationTypeActive.into(),
@@ -1480,11 +1242,11 @@ async fn test_auto_generated_supervisor_tree() {
                 seconds: 60,
                 nanos: 0,
             }),
-            shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
             seed_nodes: vec![],
             required_service_links: vec![],
             metadata: None,
             static_mount: String::new(),
+            start_timeout: None,
         };
 
         deploy_application_mock(&node, "auto-app", app_spec)
@@ -1494,26 +1256,27 @@ async fn test_auto_generated_supervisor_tree() {
             &node,
             "auto-app",
             ApplicationState::ApplicationStateRunning,
-            Duration::from_secs(1),
+            HANG_GUARD,
         )
         .await;
         assert!(
             app_running,
-            "Application should be running within 5 seconds"
+            "Application should be running before the hang guard expires"
         );
 
         // Wait for actors to be activated using lifecycle events
         let actors_activated =
-            wait_for_min_actors_activated(&node, 3, Duration::from_secs(1)).await;
+            wait_for_min_actors_activated(&node, 3).await;
         assert!(
             actors_activated,
-            "At least 3 actors should be activated within 5 seconds"
+            "At least 3 actors should be activated before the hang guard expires"
         );
 
         // Verify application is running
         let app_manager = node.application_manager();
         let app_state = plexspaces_actor::service_locator_trait::ApplicationManager::get_state(
             app_manager.as_ref(),
+            &ctx(),
             "auto-app",
         )
         .await;
@@ -1550,14 +1313,14 @@ async fn test_auto_generated_supervisor_tree() {
 /// Test 8: Verify graceful shutdown of entire supervisor tree
 #[tokio::test]
 async fn test_graceful_shutdown_of_supervisor_tree() {
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(30), async {
         let node = create_test_node().await;
 
         // Create nested supervisor tree for shutdown test
         let supervisor_spec = create_nested_supervisor_tree();
         let app_spec = ApplicationSpec {
             name: "shutdown-app".to_string(),
-            tenant_id: String::new(),
+            tenant_id: "test-tenant".to_string(),
             version: "1.0.0".to_string(),
             description: "Test app for graceful shutdown".to_string(),
             r#type: ApplicationType::ApplicationTypeActive.into(),
@@ -1570,21 +1333,21 @@ async fn test_graceful_shutdown_of_supervisor_tree() {
                 seconds: 60,
                 nanos: 0,
             }),
-            shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
             seed_nodes: vec![],
             required_service_links: vec![],
             metadata: None,
             static_mount: String::new(),
+            start_timeout: None,
         };
 
         deploy_application_mock(&node, "shutdown-app", app_spec)
             .await
             .expect("Deployment should succeed");
         let actors_activated =
-            wait_for_min_actors_activated(&node, 4, Duration::from_secs(1)).await;
+            wait_for_min_actors_activated(&node, 4).await;
         assert!(
             actors_activated,
-            "At least 4 actors should be activated within 5 seconds"
+            "At least 4 actors should be activated before the hang guard expires"
         );
 
         // Verify all actors are spawned
@@ -1598,7 +1361,7 @@ async fn test_graceful_shutdown_of_supervisor_tree() {
         // Stop application directly (mock/simulated setup - no WASM runtime needed)
         let app_manager = node.application_manager();
         app_manager
-            .stop("shutdown-app", Duration::from_secs(1))
+            .stop(&ctx(), "shutdown-app", Duration::from_secs(1))
             .await
             .expect("Application stop should succeed");
 
@@ -1607,15 +1370,16 @@ async fn test_graceful_shutdown_of_supervisor_tree() {
             &node,
             "shutdown-app",
             ApplicationState::ApplicationStateStopped,
-            Duration::from_secs(2),
+            HANG_GUARD,
         )
         .await;
-        assert!(app_stopped, "Application should stop within 10 seconds");
+        assert!(app_stopped, "Application should stop before the hang guard expires");
 
         // Verify application is stopped
         let app_manager = node.application_manager();
         let app_state = plexspaces_actor::service_locator_trait::ApplicationManager::get_state(
             app_manager.as_ref(),
+            &ctx(),
             "shutdown-app",
         )
         .await;
@@ -1641,14 +1405,13 @@ async fn test_graceful_shutdown_of_supervisor_tree() {
 /// Test 9: Verify actor type tracking for all actors in complex tree
 #[tokio::test]
 async fn test_actor_type_tracking_complex_tree() {
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(30), async {
         let node = create_test_node().await;
-        let application_manager = node.application_manager();
         // Deploy directly via ApplicationServiceImpl (no gRPC server needed)
         let supervisor_spec = create_complex_supervisor_hierarchy_spec();
         let app_spec = ApplicationSpec {
             name: "actors_tracked_in_-app".to_string(),
-            tenant_id: String::new(),
+            tenant_id: "test-tenant".to_string(),
             version: "1.0.0".to_string(),
             description: "Test app".to_string(),
             r#type: ApplicationType::ApplicationTypeActive.into(),
@@ -1661,21 +1424,21 @@ async fn test_actor_type_tracking_complex_tree() {
                 seconds: 60,
                 nanos: 0,
             }),
-            shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
             seed_nodes: vec![],
             required_service_links: vec![],
             metadata: None,
             static_mount: String::new(),
+            start_timeout: None,
         };
 
         deploy_application_mock(&node, "actors_tracked_in_-app", app_spec)
             .await
             .expect("Deployment should succeed");
         let actors_activated =
-            wait_for_min_actors_activated(&node, 1, Duration::from_secs(1)).await;
+            wait_for_min_actors_activated(&node, 1).await;
         assert!(
             actors_activated,
-            "At least 1 actor should be activated within 5 seconds"
+            "At least 1 actor should be activated before the hang guard expires"
         );
 
         // Get all actor IDs
@@ -1786,14 +1549,14 @@ fn create_erlang_style_supervision_structure() -> SupervisorSpec {
 /// 4. Supervisors manage their children (top-down management)
 #[tokio::test]
 async fn test_erlang_style_supervision_structure() {
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(30), async {
         let node = create_test_node().await;
 
         // Create Erlang-style supervision structure
         let supervisor_spec = create_erlang_style_supervision_structure();
         let app_spec = ApplicationSpec {
             name: "my_app".to_string(),
-            tenant_id: String::new(),
+            tenant_id: "test-tenant".to_string(),
             version: "1.0.0".to_string(),
             description: "Erlang-style supervision structure test".to_string(),
             r#type: ApplicationType::ApplicationTypeActive.into(),
@@ -1806,11 +1569,11 @@ async fn test_erlang_style_supervision_structure() {
                 seconds: 60,
                 nanos: 0,
             }),
-            shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
             seed_nodes: vec![],
             required_service_links: vec![],
             metadata: None,
             static_mount: String::new(),
+            start_timeout: None,
         };
 
         deploy_application_mock(&node, "my_app", app_spec)
@@ -1820,26 +1583,27 @@ async fn test_erlang_style_supervision_structure() {
             &node,
             "my_app",
             ApplicationState::ApplicationStateRunning,
-            Duration::from_secs(1),
+            HANG_GUARD,
         )
         .await;
         assert!(
             app_running,
-            "Application should be running within 5 seconds"
+            "Application should be running before the hang guard expires"
         );
 
         // Wait for actors to be activated using lifecycle events (bottom-up: workers first, then supervisors)
         let actors_activated =
-            wait_for_min_actors_activated(&node, 4, Duration::from_secs(1)).await;
+            wait_for_min_actors_activated(&node, 4).await;
         assert!(
             actors_activated,
-            "At least 4 actors should be activated within 5 seconds"
+            "At least 4 actors should be activated before the hang guard expires"
         );
 
         // Verify application is running
         let app_manager = node.application_manager();
         let app_state = plexspaces_actor::service_locator_trait::ApplicationManager::get_state(
             app_manager.as_ref(),
+            &ctx(),
             "my_app",
         )
         .await;
@@ -1905,7 +1669,7 @@ async fn test_erlang_style_supervision_structure() {
         // Verify application tracks all actors
         // Note: ApplicationManager tracks actors via tracked_actor_count, but this is updated
         // when actors are registered. For now, we verify actors are spawned in ActorRegistry.
-        let app_info = app_manager.get_application_info("my_app").await;
+        let app_info = app_manager.get_application_info(&ctx(), "my_app").await;
         assert!(app_info.is_some(), "Application info should be available");
         let info = app_info.unwrap();
 

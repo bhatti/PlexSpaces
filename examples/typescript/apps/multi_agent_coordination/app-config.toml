@@ -1,6 +1,4 @@
-name = "multi-agent-coordination"
 version = "1.0.0"
-tenant_id = "default"
 seed_nodes = ["localhost:8091", "localhost:8094"]
 
 [supervisor]

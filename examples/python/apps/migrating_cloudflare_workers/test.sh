@@ -6,7 +6,7 @@
 #   HTTP_PORT: PlexSpaces HTTP gateway port (default: 8094)
 #
 # Prerequisites: Start PlexSpaces node first:
-#   PLEXSPACES_JWT_SECRET=test cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:8094
+#   PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:8094
 
 set -euo pipefail
 
@@ -71,7 +71,7 @@ zip -j "$APP_ZIP" "$WASM_FILE" "$CONFIG_FILE" >/dev/null
 HTTP_CHECK=$(curl -s -o /dev/null -w "%{http_code}" "http://$HTTP_HOST:$HTTP_PORT/" 2>/dev/null) || HTTP_CHECK="000"
 if [ "$HTTP_CHECK" = "000" ]; then
     echo -e "${RED}Cannot connect to node at $HTTP_HOST:$HTTP_PORT${NC}"
-    echo "Start node first: PLEXSPACES_JWT_SECRET=test cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:$HTTP_PORT"
+    echo "Start node first: PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:$HTTP_PORT"
     exit 1
 fi
 echo -e "${GREEN}Node is running${NC}"

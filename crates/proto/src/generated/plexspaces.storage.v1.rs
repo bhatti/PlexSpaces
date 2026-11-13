@@ -10,7 +10,7 @@ pub struct BlobMetadata {
     /// Tenant identifier for multi-tenancy isolation
     #[prost(string, tag="2")]
     pub tenant_id: ::prost::alloc::string::String,
-    /// Namespace within tenant (e.g., "production", "staging", "dev")
+    /// Namespace within tenant (e.g., "production", "staging", "dev"). Empty is a valid scope.
     #[prost(string, tag="3")]
     pub namespace: ::prost::alloc::string::String,
     /// Display name for the blob
@@ -102,37 +102,34 @@ pub struct BlobConfig {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UploadBlobRequest {
-    /// Tenant ID
+    // The blob is stored in the tenant and namespace of the verified caller identity;
+    // the request carries neither.
+
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub tenant_id: ::prost::alloc::string::String,
-    /// Namespace
-    #[prost(string, tag="3")]
-    pub namespace: ::prost::alloc::string::String,
     /// Blob name
-    #[prost(string, tag="4")]
+    #[prost(string, tag="2")]
     pub name: ::prost::alloc::string::String,
     /// Content type (optional, will be detected if not provided)
-    #[prost(string, tag="5")]
+    #[prost(string, tag="3")]
     pub content_type: ::prost::alloc::string::String,
     /// Blob group (optional)
-    #[prost(string, tag="6")]
+    #[prost(string, tag="4")]
     pub blob_group: ::prost::alloc::string::String,
     /// Blob kind (optional)
-    #[prost(string, tag="7")]
+    #[prost(string, tag="5")]
     pub kind: ::prost::alloc::string::String,
     /// Custom metadata
-    #[prost(map="string, string", tag="8")]
+    #[prost(map="string, string", tag="6")]
     pub metadata: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
     /// Custom tags
-    #[prost(map="string, string", tag="9")]
+    #[prost(map="string, string", tag="7")]
     pub tags: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
     /// Expiration duration (optional)
-    #[prost(message, optional, tag="10")]
+    #[prost(message, optional, tag="8")]
     pub expires_after: ::core::option::Option<::prost_types::Duration>,
     /// Blob data (for gRPC streaming or HTTP body)
-    #[prost(bytes="vec", tag="11")]
+    #[prost(bytes="vec", tag="9")]
     pub data: ::prost::alloc::vec::Vec<u8>,
 }
 /// Upload blob response
@@ -153,12 +150,6 @@ pub struct DownloadBlobRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub blob_id: ::prost::alloc::string::String,
-    /// Tenant ID (for authorization)
-    #[prost(string, tag="3")]
-    pub tenant_id: ::prost::alloc::string::String,
-    /// Namespace (for authorization)
-    #[prost(string, tag="4")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// Download blob response (streaming)
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -181,10 +172,6 @@ pub struct GetBlobMetadataRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub blob_id: ::prost::alloc::string::String,
-    #[prost(string, tag="3")]
-    pub tenant_id: ::prost::alloc::string::String,
-    #[prost(string, tag="4")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// Get blob metadata response
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -199,26 +186,25 @@ pub struct GetBlobMetadataResponse {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListBlobsRequest {
+    // Only blobs in the verified caller's tenant and namespace are listed; the request carries
+    // neither.
+
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub tenant_id: ::prost::alloc::string::String,
-    #[prost(string, tag="3")]
-    pub namespace: ::prost::alloc::string::String,
     /// Filter by name (prefix match)
-    #[prost(string, tag="4")]
+    #[prost(string, tag="2")]
     pub name_prefix: ::prost::alloc::string::String,
     /// Filter by blob_group
-    #[prost(string, tag="5")]
+    #[prost(string, tag="3")]
     pub blob_group: ::prost::alloc::string::String,
     /// Filter by kind
-    #[prost(string, tag="6")]
+    #[prost(string, tag="4")]
     pub kind: ::prost::alloc::string::String,
     /// Filter by SHA256
-    #[prost(string, tag="7")]
+    #[prost(string, tag="5")]
     pub sha256: ::prost::alloc::string::String,
     /// Pagination
-    #[prost(message, optional, tag="8")]
+    #[prost(message, optional, tag="6")]
     pub page: ::core::option::Option<super::super::common::v1::PageRequest>,
 }
 /// List blobs response
@@ -240,10 +226,6 @@ pub struct DeleteBlobRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub blob_id: ::prost::alloc::string::String,
-    #[prost(string, tag="3")]
-    pub tenant_id: ::prost::alloc::string::String,
-    #[prost(string, tag="4")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// Delete blob response
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -266,10 +248,6 @@ pub struct GeneratePresignedUrlRequest {
     /// Expiration duration (default: 1 hour)
     #[prost(message, optional, tag="4")]
     pub expires_after: ::core::option::Option<::prost_types::Duration>,
-    #[prost(string, tag="5")]
-    pub tenant_id: ::prost::alloc::string::String,
-    #[prost(string, tag="6")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// Generate presigned URL response
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -281,6 +259,57 @@ pub struct GeneratePresignedUrlResponse {
     pub url: ::prost::alloc::string::String,
     #[prost(message, optional, tag="3")]
     pub expires_at: ::core::option::Option<::prost_types::Timestamp>,
+}
+/// Error codes of blob operations. Each code has ONE fixed gRPC status and HTTP status; the
+/// blob crate holds the only table (decision: one code per client-visible cause, so backend
+/// failures never reveal which backend failed; see docs/detailed-design.md "Error codes").
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum BlobErrorCode {
+    BlobErrorUnspecified = 0,
+    /// The blob does not exist in the caller's scope (gRPC NOT_FOUND, HTTP 404).
+    BlobErrorNotFound = 1,
+    /// The request is malformed or violates a constraint (gRPC INVALID_ARGUMENT, HTTP 400).
+    BlobErrorInvalidInput = 2,
+    /// The payload exceeds the size limit (gRPC RESOURCE_EXHAUSTED, HTTP 413).
+    BlobErrorPayloadTooLarge = 3,
+    /// No verified identity, or the identity has no tenant (gRPC UNAUTHENTICATED, HTTP 401).
+    BlobErrorUnauthenticated = 4,
+    /// The caller's namespace grant does not cover the namespace (gRPC PERMISSION_DENIED, HTTP 403).
+    BlobErrorPermissionDenied = 5,
+    /// Any backend failure: configuration, storage, repository, SQL, object store, IO or
+    /// serialization (gRPC INTERNAL, HTTP 500). The detail is logged and never returned.
+    BlobErrorInternal = 6,
+}
+impl BlobErrorCode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            BlobErrorCode::BlobErrorUnspecified => "BLOB_ERROR_UNSPECIFIED",
+            BlobErrorCode::BlobErrorNotFound => "BLOB_ERROR_NOT_FOUND",
+            BlobErrorCode::BlobErrorInvalidInput => "BLOB_ERROR_INVALID_INPUT",
+            BlobErrorCode::BlobErrorPayloadTooLarge => "BLOB_ERROR_PAYLOAD_TOO_LARGE",
+            BlobErrorCode::BlobErrorUnauthenticated => "BLOB_ERROR_UNAUTHENTICATED",
+            BlobErrorCode::BlobErrorPermissionDenied => "BLOB_ERROR_PERMISSION_DENIED",
+            BlobErrorCode::BlobErrorInternal => "BLOB_ERROR_INTERNAL",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "BLOB_ERROR_UNSPECIFIED" => Some(Self::BlobErrorUnspecified),
+            "BLOB_ERROR_NOT_FOUND" => Some(Self::BlobErrorNotFound),
+            "BLOB_ERROR_INVALID_INPUT" => Some(Self::BlobErrorInvalidInput),
+            "BLOB_ERROR_PAYLOAD_TOO_LARGE" => Some(Self::BlobErrorPayloadTooLarge),
+            "BLOB_ERROR_UNAUTHENTICATED" => Some(Self::BlobErrorUnauthenticated),
+            "BLOB_ERROR_PERMISSION_DENIED" => Some(Self::BlobErrorPermissionDenied),
+            "BLOB_ERROR_INTERNAL" => Some(Self::BlobErrorInternal),
+            _ => None,
+        }
+    }
 }
 /// Shared database configuration
 ///
@@ -523,35 +552,6 @@ impl StorageProvider {
         }
     }
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.storage.v1.tonic.rs");
 // @@protoc_insertion_point(module)

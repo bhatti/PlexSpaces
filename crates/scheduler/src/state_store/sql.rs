@@ -27,6 +27,7 @@ use plexspaces_proto::v1::actor::ActorResourceRequirements;
 use prost::Message;
 use sqlx::{Pool, Sqlite};
 use std::error::Error;
+use std::str::FromStr;
 
 /// SQLite-based scheduling state store.
 #[derive(Clone)]
@@ -48,28 +49,9 @@ impl SqliteSchedulingStateStore {
             "Creating SQLite scheduler state store"
         );
 
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect(&connection_string)
-            .await?;
-
-        // Production SQLite PRAGMAs (ref: micrologics.org/blog/sqlite-in-production-*)
-        for pragma in &[
-            "PRAGMA journal_mode=WAL",
-            "PRAGMA synchronous=NORMAL",
-            "PRAGMA busy_timeout=500",
-            "PRAGMA cache_size=-64000",
-            "PRAGMA mmap_size=1073741824",
-            "PRAGMA journal_size_limit=67108864",
-            "PRAGMA wal_autocheckpoint=0",
-        ] {
-            sqlx::query(pragma).execute(&pool).await.map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("PRAGMA failed: {e}"),
-                )) as Box<dyn Error + Send + Sync>
-            })?;
-        }
+        // The schema below is the store's own, so open without the unified migrations.
+        let options = sqlx::sqlite::SqliteConnectOptions::from_str(&connection_string)?;
+        let pool = plexspaces_db::connect_sqlite_pool(options, 1).await?;
 
         // For SQLite, use manual CREATE TABLE to avoid migration conflicts when sharing database
         // with other crates (keyvalue, blob, etc.). PostgreSQL uses sqlx::migrate!().
@@ -89,11 +71,11 @@ impl SqliteSchedulingStateStore {
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS scheduling_requests (
-                request_id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
                 status TEXT NOT NULL,
                 requirements_json TEXT NOT NULL,
-                namespace TEXT,
-                tenant_id TEXT,
+                namespace TEXT NOT NULL,
+                tenant_id TEXT NOT NULL,
                 selected_node_id TEXT,
                 actor_id TEXT,
                 error_message TEXT,
@@ -101,7 +83,8 @@ impl SqliteSchedulingStateStore {
                 scheduled_at INTEGER,
                 completed_at INTEGER,
                 updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
-                metadata_json TEXT
+                metadata_json TEXT,
+                PRIMARY KEY (tenant_id, namespace, request_id)
             )
             "#,
         )
@@ -217,7 +200,14 @@ impl SchedulingStateStore for SqliteSchedulingStateStore {
         .bind(created_at_secs)
         .bind(created_at_secs) // updated_at same as created_at initially
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(db) if db.is_unique_violation() => {
+                Box::new(super::RequestAlreadyExists(request.request_id.clone()))
+                    as Box<dyn Error + Send + Sync>
+            }
+            other => other.into(),
+        })?;
 
         Ok(())
     }
@@ -425,4 +415,21 @@ fn row_to_scheduling_request(
         scheduled_at: scheduled_at_ts,
         completed_at: completed_at_ts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn file_store_uses_the_shared_sqlite_pool_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteSchedulingStateStore::new(dir.path().join("scheduler.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let busy: i64 = sqlx::query_scalar("PRAGMA busy_timeout").fetch_one(&store.pool).await.unwrap();
+        let checkpoint: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint").fetch_one(&store.pool).await.unwrap();
+        assert_eq!(busy, plexspaces_db::SQLITE_BUSY_TIMEOUT.as_millis() as i64);
+        assert_eq!(checkpoint, 1000);
+    }
 }

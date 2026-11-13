@@ -40,8 +40,8 @@
 //!
 //! ### Basic Application Implementation
 //! ```rust
-//! use plexspaces_actor::application::{Application, ApplicationNode, ApplicationError};
-//! use plexspaces_proto::v1::application::{ApplicationSpec, HealthStatus};
+//! use plexspaces_application::{Application, ApplicationNode, ApplicationError};
+//! use plexspaces_proto::v1::application::ApplicationSpec;
 //! use async_trait::async_trait;
 //! use std::sync::Arc;
 //!
@@ -68,6 +68,10 @@
 //!         // Graceful shutdown: drain work, save state
 //!         Ok(())
 //!     }
+//!
+//!     fn as_any(&self) -> &dyn std::any::Any {
+//!         self
+//!     }
 //! }
 //! ```
 
@@ -79,7 +83,7 @@ use thiserror::Error;
 
 // Re-export proto types for convenience
 pub use plexspaces_proto::v1::application::{
-    ApplicationSpec, ApplicationState, ApplicationStatistics, HealthStatus, ShutdownStrategy,
+    ApplicationSpec, ApplicationState, ApplicationStatistics, HealthStatus,
 };
 
 /// Application trait for implementing business logic layers
@@ -204,6 +208,77 @@ pub trait Application: Send + Sync {
     fn module_hash_for_cleanup(&self) -> Option<String> {
         None
     }
+
+    /// Supervisor-tree outcomes recorded since the last call, for the application manager to
+    /// publish as metrics. Applications without a supervision tree record none.
+    fn take_lifecycle_report(&self) -> Option<crate::lifecycle_report::LifecycleReport> {
+        None
+    }
+
+    /// The root supervisor this application declares, from which the manager counts the
+    /// supervisors it tracks. Applications that declare none return `None`.
+    fn supervisor_spec(&self) -> Option<&plexspaces_proto::supervision::v1::SupervisorSpec> {
+        None
+    }
+
+    /// What the manager reads from the application's declared spec to order and bound its
+    /// lifecycle. Read once, at registration. Applications without a spec return the default
+    /// (no dependencies, the manager's start limit).
+    fn settings(&self) -> ApplicationSettings<'_> {
+        ApplicationSettings::default()
+    }
+}
+
+/// The part of an application's `ApplicationSpec` the manager acts on, borrowed from the
+/// application.
+///
+/// Design decision: one accessor returning one small struct instead of a trait method per
+/// field, so a new setting is a field here and not a new method on every implementation.
+/// Rejected alternative: a trait method per setting, which grows the trait with every setting.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApplicationSettings<'a> {
+    /// Names of the applications of the same tenant that must be running before this one starts
+    /// (`ApplicationSpec.dependencies`). Empty for none.
+    pub dependencies: &'a [String],
+    /// Own limit for one start (`ApplicationSpec.start_timeout`); `None` means the manager's
+    /// default. The manager validates it at registration.
+    pub start_timeout: Option<&'a prost_types::Duration>,
+}
+
+impl<'a> ApplicationSettings<'a> {
+    /// The settings declared by `spec`.
+    pub fn from_spec(spec: &'a ApplicationSpec) -> Self {
+        Self {
+            dependencies: &spec.dependencies,
+            start_timeout: spec.start_timeout.as_ref(),
+        }
+    }
+}
+
+/// Why an application is `Failed`. It decides whether the manager starts it again by itself:
+/// only a start that failed and whose cleanup stop succeeded leaves nothing behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureCause {
+    /// `start()` failed or timed out and the cleanup `stop()` succeeded: restartable.
+    StartFailed,
+    /// `start()` failed or timed out and the cleanup `stop()` failed or timed out: it may have
+    /// left actors or registrations behind.
+    CleanupFailed,
+    /// `stop()` failed or timed out.
+    StopFailed,
+    /// A start or stop was abandoned (a panic in the application or its task).
+    Abandoned,
+}
+
+impl std::fmt::Display for FailureCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            FailureCause::StartFailed => "its start failed",
+            FailureCause::CleanupFailed => "its start failed and the cleanup stop failed",
+            FailureCause::StopFailed => "its stop failed",
+            FailureCause::Abandoned => "a start or stop was abandoned",
+        })
+    }
 }
 
 /// Minimal Node interface needed by Applications
@@ -286,7 +361,7 @@ pub enum ApplicationError {
     #[error("Application not found: {0}")]
     NotFound(String),
 
-    /// Dependency not found or failed to start
+    /// A dependency was not running at the moment the application was to start
     #[error("Application dependency failed: {0}")]
     DependencyFailed(String),
 
@@ -305,6 +380,80 @@ pub enum ApplicationError {
     /// Actor stop error
     #[error("Actor stop failed for '{0}': {1}")]
     ActorStopFailed(String, String),
+
+    /// The application is in a state that does not allow the operation, e.g. a second start
+    /// while the first is still in flight.
+    #[error("Application '{application}' is in state {state:?}, expected {expected:?}")]
+    InvalidState {
+        /// Application name.
+        application: String,
+        /// State the application is in.
+        state: ApplicationState,
+        /// State the operation requires.
+        expected: ApplicationState,
+    },
+
+    /// The application is `Failed` for a reason that makes starting it again unsafe; redeploy it.
+    #[error("Application '{application}' failed ({cause}) and is not started again automatically")]
+    NotRestartable {
+        /// Application name.
+        application: String,
+        /// Why it is failed.
+        cause: FailureCause,
+    },
+
+    /// The node is shutting down; no application starts.
+    #[error("The node is shutting down; applications are not started")]
+    ShuttingDown,
+
+    /// The declared dependencies form a cycle. The path starts at the first application of the
+    /// cycle and ends with the same application again.
+    #[error("Application dependency cycle: {}", .0.join(" -> "))]
+    DependencyCycle(Vec<String>),
+
+    /// An application declares a dependency that is not registered for its tenant.
+    #[error("Application '{application}' depends on '{dependency}', which is not registered")]
+    MissingDependency {
+        /// Application that declares the dependency.
+        application: String,
+        /// Dependency that is not registered.
+        dependency: String,
+    },
+
+    /// The application did not finish starting in time
+    #[error("Application start timeout exceeded ({0:?})")]
+    StartTimeout(prost_types::Duration),
+
+    /// A start covering several applications (the requested one and its dependencies) failed at
+    /// `application`; the ones started before it were stopped again, last started first.
+    #[error("Start of '{application}' failed ({cause}); rolled back: {rolled_back:?}; not rolled back (possibly still running): {rollback_failed:?}")]
+    StartAborted {
+        /// Application whose start failed.
+        application: String,
+        /// Why it failed.
+        #[source]
+        cause: Box<ApplicationError>,
+        /// Applications started earlier in the same start and stopped again, in the order
+        /// they were stopped.
+        rolled_back: Vec<String>,
+        /// Applications started earlier in the same start whose rollback stop failed, timed
+        /// out, was refused because a dependent is running, or was not attempted because the
+        /// rollback budget was used up. They may still be running.
+        rollback_failed: Vec<String>,
+    },
+
+    /// A stop covering several applications (the requested one and its running dependents)
+    /// failed at `application`; the ones in `stopped` are stopped, the rest were left alone.
+    #[error("Stop of '{application}' failed ({cause}); stopped before it: {stopped:?}")]
+    StopAborted {
+        /// Application whose stop failed.
+        application: String,
+        /// Why it failed.
+        #[source]
+        cause: Box<ApplicationError>,
+        /// Applications stopped before the failure, in the order they were stopped.
+        stopped: Vec<String>,
+    },
 
     /// Generic application error
     #[error("Application error: {0}")]
@@ -336,7 +485,18 @@ impl ApplicationError {
             ApplicationError::ActorStopFailed(_, _) => {
                 ApplicationErrorCode::ApplicationErrorActorStopFailed
             }
-            ApplicationError::Other(_) => ApplicationErrorCode::ApplicationErrorOther,
+            ApplicationError::DependencyCycle(_) | ApplicationError::MissingDependency { .. } => {
+                ApplicationErrorCode::ApplicationErrorDependencyFailed
+            }
+            ApplicationError::StartTimeout(_) => ApplicationErrorCode::ApplicationErrorStartupFailed,
+            ApplicationError::StartAborted { cause, .. }
+            | ApplicationError::StopAborted { cause, .. } => cause.code(),
+            ApplicationError::NotRestartable { .. }
+            | ApplicationError::ShuttingDown
+            | ApplicationError::InvalidState { .. }
+            | ApplicationError::Other(_) => {
+                ApplicationErrorCode::ApplicationErrorOther
+            }
         }
     }
 }
@@ -420,5 +580,47 @@ mod tests {
         };
         let err = ApplicationError::ShutdownTimeout(duration);
         assert!(err.to_string().contains("shutdown timeout exceeded"));
+    }
+
+    #[test]
+    fn dependency_errors_name_the_applications_and_carry_the_proto_code() {
+        use plexspaces_proto::application::v1::ApplicationErrorCode;
+
+        let cycle = ApplicationError::DependencyCycle(vec!["a".into(), "b".into(), "a".into()]);
+        assert_eq!(cycle.to_string(), "Application dependency cycle: a -> b -> a");
+        assert_eq!(cycle.code(), ApplicationErrorCode::ApplicationErrorDependencyFailed);
+
+        let missing = ApplicationError::MissingDependency {
+            application: "web".into(),
+            dependency: "db".into(),
+        };
+        assert_eq!(missing.to_string(), "Application 'web' depends on 'db', which is not registered");
+        assert_eq!(missing.code(), ApplicationErrorCode::ApplicationErrorDependencyFailed);
+
+        let timeout = ApplicationError::StartTimeout(prost_types::Duration { seconds: 60, nanos: 0 });
+        assert_eq!(timeout.code(), ApplicationErrorCode::ApplicationErrorStartupFailed);
+    }
+
+    #[test]
+    fn an_aborted_batch_names_the_failing_application_and_reports_the_code_of_its_cause() {
+        use plexspaces_proto::application::v1::ApplicationErrorCode;
+
+        let start = ApplicationError::StartAborted {
+            application: "db".into(),
+            cause: Box::new(ApplicationError::StartupFailed("disk full".into())),
+            rolled_back: vec!["cache".into()],
+            rollback_failed: vec![],
+        };
+        assert!(start.to_string().starts_with("Start of 'db' failed (Application startup failed: disk full)"));
+        assert_eq!(start.code(), ApplicationErrorCode::ApplicationErrorStartupFailed);
+        assert!(std::error::Error::source(&start).is_some());
+
+        let stop = ApplicationError::StopAborted {
+            application: "api".into(),
+            cause: Box::new(ApplicationError::ShutdownFailed("stuck".into())),
+            stopped: vec!["web".into()],
+        };
+        assert!(stop.to_string().contains("Stop of 'api' failed"));
+        assert_eq!(stop.code(), ApplicationErrorCode::ApplicationErrorShutdownFailed);
     }
 }

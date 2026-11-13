@@ -39,23 +39,12 @@ class BankAccount:
 
 ### How to Enable WASM Durability
 
-**Option 1: Release config (release.yaml)**
-```yaml
-wasm:
-  durability_enabled: true
-```
-
-**Option 2: Application spec**
+Set it in the application spec (a top-level `wasm:` key in `release.yaml` is not a valid
+option: the loader rejects unknown keys).
 ```toml
 # app-config.toml
 [wasm]
 durability_enabled = true
-```
-
-**Option 3: Node config (config/default.yaml)**
-```yaml
-wasm:
-  durability_enabled: true
 ```
 
 The `facets=["durability"]` annotation in the Python code is for **documentation and validation** - it declares that this actor expects durability to be enabled. The actual durability is provided by the node configuration.

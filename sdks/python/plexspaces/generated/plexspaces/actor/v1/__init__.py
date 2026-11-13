@@ -143,6 +143,7 @@ class BehaviorErrorCode(betterproto.Enum):
     BEHAVIOR_ERROR_UNSUPPORTED_MESSAGE = 2
     BEHAVIOR_ERROR_TRANSITION_FAILED = 3
     BEHAVIOR_ERROR_PROCESSING_ERROR = 4
+    BEHAVIOR_ERROR_INSTANCE_POISONED = 5
 
 
 class ActorIdErrorCode(betterproto.Enum):
@@ -844,13 +845,13 @@ class DataParallelConfig(betterproto.Message):
     shard_count: int = betterproto.uint32_field(2)
     """Number of shards in the group (1 to 1 billion)"""
 
-    partition_strategy: "PartitionStrategy" = betterproto.enum_field(4)
+    partition_strategy: "PartitionStrategy" = betterproto.enum_field(3)
     """Partitioning strategy"""
 
-    rebalance_policy: "RebalancePolicy" = betterproto.enum_field(5)
+    rebalance_policy: "RebalancePolicy" = betterproto.enum_field(4)
     """Rebalancing policy"""
 
-    placement: "NodePlacement" = betterproto.message_field(6)
+    placement: "NodePlacement" = betterproto.message_field(5)
     """
     Node placement for multi-node leader-worker (same_node, from_registry, node_ids)
     """
@@ -875,6 +876,12 @@ class ShardGroup(betterproto.Message):
         6, betterproto.TYPE_STRING, betterproto.TYPE_STRING
     )
     rebalance_status: "RebalanceStatus" = betterproto.message_field(7)
+    barrier_rounds: Dict[str, int] = betterproto.map_field(
+        8, betterproto.TYPE_STRING, betterproto.TYPE_UINT64
+    )
+    """
+    Highest completed barrier round per barrier_id (see BarrierShardGroupRequest.round)
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -1206,12 +1213,42 @@ class AllReduceShardGroupResponse(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class BarrierShardGroupRequest(betterproto.Message):
+    """
+    Drains the mailboxes of a shard group: each shard acknowledges the barrier message in mailbox
+     order, so an ack proves every message sent to that shard earlier has been processed. The
+     barrier is a per-coordinator drain, not a rendezvous between coordinators: concurrent callers
+     each run their own drain and none waits for another. The group is looked up in the caller's
+     tenant and namespace (NOT_FOUND otherwise).
+
+     Errors: INVALID_ARGUMENT (empty barrier_id, min_acks above the shard count),
+     NOT_FOUND (unknown group), FAILED_PRECONDITION (group without shards, out-of-sequence round,
+     or fewer than the required acks within the timeout; a failed barrier records no round).
+    """
+
     request_id: str = betterproto.string_field(1)
     group_id: str = betterproto.string_field(2)
     barrier_id: str = betterproto.string_field(3)
     round: int = betterproto.uint64_field(4)
+    """
+    Round to run for this barrier_id. Rounds are sequential: the framework accepts the round after
+     the last completed one, or the last completed one again (an idempotent retry). 0 means "the
+     next round". Any other value is rejected with FAILED_PRECONDITION.
+     The round is resolved against the group state when the request arrives and recorded (never
+     lowered) only when the barrier succeeds. Coordinators that pass the same explicit round, or 0
+     while that round is still the next one, run the same round and all succeed; a coordinator
+     that sends 0 after another's round completed gets the following round.
+    """
+
     timeout: timedelta = betterproto.message_field(5)
+    """
+    Time each shard has to ack; the barrier returns as soon as min_acks shards have acked.
+    """
+
     min_acks: int = betterproto.uint32_field(6)
+    """
+    Shards that must arrive; 0 means every shard in the group. The barrier returns once this many
+     have acked and cancels the wait for the others, which are reported in missing_shard_ids.
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -1219,6 +1256,20 @@ class BarrierShardGroupResponse(betterproto.Message):
     request_id: str = betterproto.string_field(1)
     shard_responses: List["ShardQueryResponse"] = betterproto.message_field(2)
     stats: "ScatterGatherStats" = betterproto.message_field(3)
+    round: int = betterproto.uint64_field(4)
+    """Round that completed"""
+
+    arrived_shards: int = betterproto.uint32_field(5)
+    """
+    Shards that acked by the time the barrier returned (at least min_acks); every message sent
+     to them before the barrier has been processed
+    """
+
+    missing_shard_ids: List[str] = betterproto.string_field(6)
+    """
+    Actor IDs of shards that had not acked when the barrier returned (only non-empty when
+     min_acks < shard count)
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -1523,6 +1574,12 @@ class ActorLifecycleEvent(betterproto.Message):
 
     timestamp: datetime = betterproto.message_field(2)
     """When event occurred"""
+
+    tenant_id: str = betterproto.string_field(3)
+    """
+    Tenant the actor belongs to. Subscribers receive only the events of their own tenant;
+     only the system scope sees every tenant's events.
+    """
 
     created: "ActorCreated" = betterproto.message_field(10, group="event_type")
     starting: "ActorStarting" = betterproto.message_field(11, group="event_type")
@@ -2258,19 +2315,13 @@ class VirtualActorLifecycle(betterproto.Message):
     last_activated: datetime = betterproto.message_field(1)
     """Last time actor was activated (loaded into memory)"""
 
-    last_accessed: datetime = betterproto.message_field(2)
-    """Last time actor received a message or performed an operation"""
-
-    idle_timeout: timedelta = betterproto.message_field(3)
+    idle_timeout: timedelta = betterproto.message_field(2)
     """Idle timeout before deactivation (from facet config)"""
 
-    activation_count: int = betterproto.uint32_field(4)
+    activation_count: int = betterproto.uint32_field(3)
     """Number of times this actor has been activated"""
 
-    is_activating: bool = betterproto.bool_field(5)
-    """Is currently activating (prevents duplicate activations)"""
-
-    pending_message_count: int = betterproto.uint32_field(6)
+    pending_message_count: int = betterproto.uint32_field(4)
     """
     Messages queued during activation (processed after activation completes)
      Note: This is a simplified representation - actual queue is in Node

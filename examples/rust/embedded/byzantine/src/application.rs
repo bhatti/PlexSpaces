@@ -16,7 +16,7 @@ use plexspaces_actor::ActorRef;
 use plexspaces_application::{Application, ApplicationError, ApplicationNode};
 use plexspaces_actor::{BehaviorRegistry, RequestContext, RequestContextExt};
 use plexspaces_node::CoordinationComputeTracker;
-use plexspaces_sdk::{call_message, cast_message, json, spawn_with_behavior_type};
+use plexspaces_sdk::{call_message, cast_message, json, spawn_with_behavior_type, ActorId};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,6 +26,7 @@ use crate::config::ByzantineConfig;
 use crate::general::{Decision, General, GeneralMessage, Value};
 
 const BYZANTINE_GENERAL_BEHAVIOR: &str = "byzantine_general";
+const GENERAL_NAME_PREFIX: &str = "general-";
 
 /// Byzantine Generals Application
 pub struct ByzantineApplication {
@@ -92,29 +93,45 @@ impl Application for ByzantineApplication {
         metrics_tracker.start_coordinate();
         let register_start = Instant::now();
 
+        let source_id = 0usize;
+        let num_rounds = self.config.num_rounds;
         let behavior_registry = BehaviorRegistry::new();
         behavior_registry
-            .register(BYZANTINE_GENERAL_BEHAVIOR, |initial_state: &[u8]| {
-                let initial_state = initial_state.to_vec();
+            .register(BYZANTINE_GENERAL_BEHAVIOR, move |init_payload: &[u8]| {
+                let init_payload = init_payload.to_vec();
                 Box::pin(async move {
-                    let state: serde_json::Value =
-                        serde_json::from_slice(&initial_state).map_err(|e| {
-                            plexspaces_actor::BehaviorFactoryError::InvalidArguments(
-                                BYZANTINE_GENERAL_BEHAVIOR.to_string(),
-                                format!("Invalid JSON: {}", e),
-                            )
-                        })?;
-
-                    let id = state["id"].as_u64().unwrap_or(0) as usize;
-                    let source_id = state["source_id"].as_u64().unwrap_or(0) as usize;
-                    let num_rounds = state["num_rounds"].as_u64().unwrap_or(1) as usize;
+                    let invalid = |reason: String| {
+                        plexspaces_actor::BehaviorFactoryError::InvalidArguments(
+                            BYZANTINE_GENERAL_BEHAVIOR.to_string(),
+                            reason,
+                        )
+                    };
+                    // The framework payload carries the canonical actor id; the general's
+                    // index is the numeric suffix of its actor name ("general-<index>").
+                    let payload: serde_json::Value = serde_json::from_slice(&init_payload)
+                        .map_err(|e| invalid(format!("Invalid JSON: {e}")))?;
+                    let canonical = payload["actor_id"]
+                        .as_str()
+                        .ok_or_else(|| invalid("missing actor_id".to_string()))?;
+                    let actor_id = ActorId::from_canonical(canonical)
+                        .map_err(|e| invalid(format!("Invalid actor_id: {e}")))?;
+                    let id = actor_id
+                        .name()
+                        .strip_prefix(GENERAL_NAME_PREFIX)
+                        .and_then(|index| index.parse::<usize>().ok())
+                        .ok_or_else(|| invalid(format!("unexpected actor name {}", actor_id.name())))?;
 
                     Ok(Box::new(General::new(id, source_id, num_rounds))
                         as Box<dyn plexspaces_actor::Actor>)
                 })
             })
             .await;
-
+        node.initializable_service_locator()
+            .ok_or_else(|| {
+                ApplicationError::StartupFailed("InitializableServiceLocator not available".to_string())
+            })?
+            .register_behavior_registry(Arc::new(behavior_registry))
+            .await;
 
         let register_time = register_start.elapsed();
         metrics_tracker.end_coordinate();
@@ -133,26 +150,17 @@ impl Application for ByzantineApplication {
         let ctx =
             RequestContext::new_without_auth("byzantine".to_string(), "consensus".to_string());
 
-        let source_id = 0usize;
-
         let mut general_refs: Vec<ActorRef> = Vec::new();
 
         for i in 0..self.config.general_count {
-            let actor_name = format!("general-{}", i);
-            let initial_state = serde_json::json!({
-                "id": i,
-                "source_id": source_id,
-                "num_rounds": self.config.num_rounds,
-            });
+            let actor_name = format!("{GENERAL_NAME_PREFIX}{i}");
 
             // Use the BehaviorRegistry-backed SDK spawn helper with the registered behavior id.
             let general_ref = spawn_with_behavior_type(
                 &ctx,
                 service_locator.clone(),
                 actor_name,
-                "consensus",
                 BYZANTINE_GENERAL_BEHAVIOR,
-                serde_json::to_vec(&initial_state).unwrap(),
                 vec![],
             )
             .await

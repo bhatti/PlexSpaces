@@ -17,8 +17,8 @@ plexspaces start --node-id my-node --listen-addr 0.0.0.0:8000
 This automatically creates a default configuration in memory with:
 - Node ID: `node-1` (or your custom value)
 - Listen address: `0.0.0.0:8000` (or your custom value)
-- JWT: Enabled (requires `PLEXSPACES_JWT_SECRET` env var if auth enabled)
-- mTLS: Enabled with auto-generation (certificates created in `/app/certs`)
+- JWT: Enabled (requires an ES256 key, `PLEXSPACES_JWT_PRIVATE_KEY_FILE` or `PLEXSPACES_JWT_PRIVATE_KEY`, if auth is enabled)
+- mTLS startup check: Enabled with auto-generation (development certificates are written to `/app/certs`; they are used for outbound node-to-node TLS only when `PLEXSPACES_MTLS_*` point at them, and inbound mTLS is not enforced)
 
 ## Option 2: Start with Configuration File
 
@@ -84,7 +84,7 @@ This creates:
 export PLEXSPACES_MTLS_CA_CERT="./certs/ca.crt"
 export PLEXSPACES_MTLS_SERVER_CERT="./certs/server.crt"
 export PLEXSPACES_MTLS_SERVER_KEY="./certs/server.key"
-export PLEXSPACES_JWT_SECRET="your-secret-key-here"
+export PLEXSPACES_JWT_PRIVATE_KEY_FILE="./certs/jwt-es256.pem"
 ```
 
 ### Step 3: Start Server
@@ -180,10 +180,10 @@ plexspaces generate-mtls \
 ## Environment Variables
 
 - `PLEXSPACES_CLUSTER_NAME`: Optional; sets `node.cluster_name` via `config_manager` (same value on every node for multinode registry and shard placement)
-- `PLEXSPACES_JWT_SECRET`: JWT secret for API authentication
-- `PLEXSPACES_MTLS_CA_CERT`: Path to mTLS CA certificate
-- `PLEXSPACES_MTLS_SERVER_CERT`: Path to mTLS server certificate
-- `PLEXSPACES_MTLS_SERVER_KEY`: Path to mTLS server private key
+- `PLEXSPACES_JWT_PRIVATE_KEY_FILE`: Path to the ES256 PEM private key used for API authentication
+- `PLEXSPACES_MTLS_CA_CERT`: Path to the CA certificate for outbound node-to-node TLS
+- `PLEXSPACES_MTLS_SERVER_CERT`: Path to the certificate presented to peers
+- `PLEXSPACES_MTLS_SERVER_KEY`: Path to its private key
 - `PLEXSPACES_MTLS_CERT_DIR`: Directory for auto-generated certificates (default: `/app/certs`)
 - `PLEXSPACES_DISABLE_AUTH`: Disable auth validation (testing only, never in production)
 - `RUST_LOG`: Log level (debug, info, warn, error)
@@ -233,9 +233,9 @@ plexspaces generate-mtls \
    export PLEXSPACES_DISABLE_AUTH=1
    ```
 
-2. For production, ensure JWT secret is set:
+2. For production, ensure the ES256 JWT key is set:
    ```bash
-   export PLEXSPACES_JWT_SECRET="your-secret-here"
+   export PLEXSPACES_JWT_PRIVATE_KEY_FILE="./certs/jwt-es256.pem"
    ```
 
 ## Next Steps

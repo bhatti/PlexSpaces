@@ -24,8 +24,7 @@ class Lock(betterproto.Message):
 
     version: str = betterproto.string_field(3)
     """
-    Lock version (for optimistic locking)
-     Format: ULID or UUID (monotonically increasing for ordering)
+    Lock version, a ULID issued on every acquire and renew (required to release)
     """
 
     expires_at: datetime = betterproto.message_field(4)
@@ -90,7 +89,9 @@ class RenewLockOptions(betterproto.Message):
     """Holder ID (must match current holder to renew)"""
 
     version: str = betterproto.string_field(3)
-    """Current version (must match for optimistic locking)"""
+    """
+    Version last seen by the holder; not checked on renew (the holder identity is the fence)
+    """
 
     lease_duration_secs: int = betterproto.uint32_field(4)
     """Lease duration (seconds) - extends expiration"""
@@ -112,7 +113,9 @@ class ReleaseLockOptions(betterproto.Message):
     """Holder ID (must match current holder to release)"""
 
     version: str = betterproto.string_field(3)
-    """Current version (must match for optimistic locking)"""
+    """
+    Version last seen by the holder; not checked on renew (the holder identity is the fence)
+    """
 
     delete_lock: bool = betterproto.bool_field(4)
     """

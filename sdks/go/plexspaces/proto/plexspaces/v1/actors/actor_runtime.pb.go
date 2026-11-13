@@ -2231,11 +2231,11 @@ type DataParallelConfig struct {
 	// Number of shards in the group (1 to 1 billion)
 	ShardCount uint32 `protobuf:"varint,2,opt,name=shard_count,json=shardCount,proto3" json:"shard_count,omitempty"`
 	// Partitioning strategy
-	PartitionStrategy PartitionStrategy `protobuf:"varint,4,opt,name=partition_strategy,json=partitionStrategy,proto3,enum=plexspaces.actor.v1.PartitionStrategy" json:"partition_strategy,omitempty"`
+	PartitionStrategy PartitionStrategy `protobuf:"varint,3,opt,name=partition_strategy,json=partitionStrategy,proto3,enum=plexspaces.actor.v1.PartitionStrategy" json:"partition_strategy,omitempty"`
 	// Rebalancing policy
-	RebalancePolicy RebalancePolicy `protobuf:"varint,5,opt,name=rebalance_policy,json=rebalancePolicy,proto3,enum=plexspaces.actor.v1.RebalancePolicy" json:"rebalance_policy,omitempty"`
+	RebalancePolicy RebalancePolicy `protobuf:"varint,4,opt,name=rebalance_policy,json=rebalancePolicy,proto3,enum=plexspaces.actor.v1.RebalancePolicy" json:"rebalance_policy,omitempty"`
 	// Node placement for multi-node leader-worker (same_node, from_registry, node_ids)
-	Placement     *NodePlacement `protobuf:"bytes,6,opt,name=placement,proto3" json:"placement,omitempty"`
+	Placement     *NodePlacement `protobuf:"bytes,5,opt,name=placement,proto3" json:"placement,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2316,8 +2316,10 @@ type ShardGroup struct {
 	CreatedAt       *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	Metadata        map[string]string      `protobuf:"bytes,6,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	RebalanceStatus *RebalanceStatus       `protobuf:"bytes,7,opt,name=rebalance_status,json=rebalanceStatus,proto3" json:"rebalance_status,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Highest completed barrier round per barrier_id (see BarrierShardGroupRequest.round)
+	BarrierRounds map[string]uint64 `protobuf:"bytes,8,rep,name=barrier_rounds,json=barrierRounds,proto3" json:"barrier_rounds,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ShardGroup) Reset() {
@@ -2395,6 +2397,13 @@ func (x *ShardGroup) GetMetadata() map[string]string {
 func (x *ShardGroup) GetRebalanceStatus() *RebalanceStatus {
 	if x != nil {
 		return x.RebalanceStatus
+	}
+	return nil
+}
+
+func (x *ShardGroup) GetBarrierRounds() map[string]uint64 {
+	if x != nil {
+		return x.BarrierRounds
 	}
 	return nil
 }
@@ -4395,14 +4404,33 @@ func (x *AllReduceShardGroupResponse) GetStats() *ScatterGatherStats {
 	return nil
 }
 
+// Drains the mailboxes of a shard group: each shard acknowledges the barrier message in mailbox
+// order, so an ack proves every message sent to that shard earlier has been processed. The
+// barrier is a per-coordinator drain, not a rendezvous between coordinators: concurrent callers
+// each run their own drain and none waits for another. The group is looked up in the caller's
+// tenant and namespace (NOT_FOUND otherwise).
+//
+// Errors: INVALID_ARGUMENT (empty barrier_id, min_acks above the shard count),
+// NOT_FOUND (unknown group), FAILED_PRECONDITION (group without shards, out-of-sequence round,
+// or fewer than the required acks within the timeout; a failed barrier records no round).
 type BarrierShardGroupRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	GroupId       string                 `protobuf:"bytes,2,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
-	BarrierId     string                 `protobuf:"bytes,3,opt,name=barrier_id,json=barrierId,proto3" json:"barrier_id,omitempty"`
-	Round         uint64                 `protobuf:"varint,4,opt,name=round,proto3" json:"round,omitempty"`
-	Timeout       *durationpb.Duration   `protobuf:"bytes,5,opt,name=timeout,proto3" json:"timeout,omitempty"`
-	MinAcks       uint32                 `protobuf:"varint,6,opt,name=min_acks,json=minAcks,proto3" json:"min_acks,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	RequestId string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	GroupId   string                 `protobuf:"bytes,2,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	BarrierId string                 `protobuf:"bytes,3,opt,name=barrier_id,json=barrierId,proto3" json:"barrier_id,omitempty"`
+	// Round to run for this barrier_id. Rounds are sequential: the framework accepts the round after
+	// the last completed one, or the last completed one again (an idempotent retry). 0 means "the
+	// next round". Any other value is rejected with FAILED_PRECONDITION.
+	// The round is resolved against the group state when the request arrives and recorded (never
+	// lowered) only when the barrier succeeds. Coordinators that pass the same explicit round, or 0
+	// while that round is still the next one, run the same round and all succeed; a coordinator
+	// that sends 0 after another's round completed gets the following round.
+	Round uint64 `protobuf:"varint,4,opt,name=round,proto3" json:"round,omitempty"`
+	// Time each shard has to ack; the barrier returns as soon as min_acks shards have acked.
+	Timeout *durationpb.Duration `protobuf:"bytes,5,opt,name=timeout,proto3" json:"timeout,omitempty"`
+	// Shards that must arrive; 0 means every shard in the group. The barrier returns once this many
+	// have acked and cancels the wait for the others, which are reported in missing_shard_ids.
+	MinAcks       uint32 `protobuf:"varint,6,opt,name=min_acks,json=minAcks,proto3" json:"min_acks,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4484,8 +4512,16 @@ type BarrierShardGroupResponse struct {
 	RequestId      string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	ShardResponses []*ShardQueryResponse  `protobuf:"bytes,2,rep,name=shard_responses,json=shardResponses,proto3" json:"shard_responses,omitempty"`
 	Stats          *ScatterGatherStats    `protobuf:"bytes,3,opt,name=stats,proto3" json:"stats,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Round that completed
+	Round uint64 `protobuf:"varint,4,opt,name=round,proto3" json:"round,omitempty"`
+	// Shards that acked by the time the barrier returned (at least min_acks); every message sent
+	// to them before the barrier has been processed
+	ArrivedShards uint32 `protobuf:"varint,5,opt,name=arrived_shards,json=arrivedShards,proto3" json:"arrived_shards,omitempty"`
+	// Actor IDs of shards that had not acked when the barrier returned (only non-empty when
+	// min_acks < shard count)
+	MissingShardIds []string `protobuf:"bytes,6,rep,name=missing_shard_ids,json=missingShardIds,proto3" json:"missing_shard_ids,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *BarrierShardGroupResponse) Reset() {
@@ -4535,6 +4571,27 @@ func (x *BarrierShardGroupResponse) GetShardResponses() []*ShardQueryResponse {
 func (x *BarrierShardGroupResponse) GetStats() *ScatterGatherStats {
 	if x != nil {
 		return x.Stats
+	}
+	return nil
+}
+
+func (x *BarrierShardGroupResponse) GetRound() uint64 {
+	if x != nil {
+		return x.Round
+	}
+	return 0
+}
+
+func (x *BarrierShardGroupResponse) GetArrivedShards() uint32 {
+	if x != nil {
+		return x.ArrivedShards
+	}
+	return 0
+}
+
+func (x *BarrierShardGroupResponse) GetMissingShardIds() []string {
+	if x != nil {
+		return x.MissingShardIds
 	}
 	return nil
 }
@@ -5856,6 +5913,9 @@ type ActorLifecycleEvent struct {
 	ActorId string `protobuf:"bytes,1,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
 	// When event occurred
 	Timestamp *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	// Tenant the actor belongs to. Subscribers receive only the events of their own tenant;
+	// only the system scope sees every tenant's events.
+	TenantId string `protobuf:"bytes,3,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
 	// Event-specific data (oneof ensures type safety)
 	//
 	// Types that are valid to be assigned to EventType:
@@ -5915,6 +5975,13 @@ func (x *ActorLifecycleEvent) GetTimestamp() *timestamppb.Timestamp {
 		return x.Timestamp
 	}
 	return nil
+}
+
+func (x *ActorLifecycleEvent) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
 }
 
 func (x *ActorLifecycleEvent) GetEventType() isActorLifecycleEvent_EventType {
@@ -7907,17 +7974,13 @@ type VirtualActorLifecycle struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Last time actor was activated (loaded into memory)
 	LastActivated *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=last_activated,json=lastActivated,proto3" json:"last_activated,omitempty"`
-	// Last time actor received a message or performed an operation
-	LastAccessed *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=last_accessed,json=lastAccessed,proto3" json:"last_accessed,omitempty"`
 	// Idle timeout before deactivation (from facet config)
-	IdleTimeout *durationpb.Duration `protobuf:"bytes,3,opt,name=idle_timeout,json=idleTimeout,proto3" json:"idle_timeout,omitempty"`
+	IdleTimeout *durationpb.Duration `protobuf:"bytes,2,opt,name=idle_timeout,json=idleTimeout,proto3" json:"idle_timeout,omitempty"`
 	// Number of times this actor has been activated
-	ActivationCount uint32 `protobuf:"varint,4,opt,name=activation_count,json=activationCount,proto3" json:"activation_count,omitempty"`
-	// Is currently activating (prevents duplicate activations)
-	IsActivating bool `protobuf:"varint,5,opt,name=is_activating,json=isActivating,proto3" json:"is_activating,omitempty"`
+	ActivationCount uint32 `protobuf:"varint,3,opt,name=activation_count,json=activationCount,proto3" json:"activation_count,omitempty"`
 	// Messages queued during activation (processed after activation completes)
 	// Note: This is a simplified representation - actual queue is in Node
-	PendingMessageCount uint32 `protobuf:"varint,6,opt,name=pending_message_count,json=pendingMessageCount,proto3" json:"pending_message_count,omitempty"`
+	PendingMessageCount uint32 `protobuf:"varint,4,opt,name=pending_message_count,json=pendingMessageCount,proto3" json:"pending_message_count,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -7959,13 +8022,6 @@ func (x *VirtualActorLifecycle) GetLastActivated() *timestamppb.Timestamp {
 	return nil
 }
 
-func (x *VirtualActorLifecycle) GetLastAccessed() *timestamppb.Timestamp {
-	if x != nil {
-		return x.LastAccessed
-	}
-	return nil
-}
-
 func (x *VirtualActorLifecycle) GetIdleTimeout() *durationpb.Duration {
 	if x != nil {
 		return x.IdleTimeout
@@ -7978,13 +8034,6 @@ func (x *VirtualActorLifecycle) GetActivationCount() uint32 {
 		return x.ActivationCount
 	}
 	return 0
-}
-
-func (x *VirtualActorLifecycle) GetIsActivating() bool {
-	if x != nil {
-		return x.IsActivating
-	}
-	return false
 }
 
 func (x *VirtualActorLifecycle) GetPendingMessageCount() uint32 {
@@ -8678,16 +8727,16 @@ const file_plexspaces_v1_actors_actor_runtime_proto_rawDesc = "" +
 	"\rmax_instances\x18\x01 \x01(\rB\n" +
 	"\xbaH\a*\x05\x18\x90N(\x01R\fmaxInstances\x12-\n" +
 	"\rmin_instances\x18\x02 \x01(\rB\b\xbaH\x05*\x03\x18\x90NR\fminInstances\x12F\n" +
-	"\bstrategy\x18\x03 \x01(\x0e2*.plexspaces.actor.v1.LoadBalancingStrategyR\bstrategy\"\xe5\x02\n" +
+	"\bstrategy\x18\x03 \x01(\x0e2*.plexspaces.actor.v1.LoadBalancingStrategyR\bstrategy\"\xd5\x02\n" +
 	"\x12DataParallelConfig\x12%\n" +
 	"\bgroup_id\x18\x01 \x01(\tB\n" +
 	"\xbaH\ar\x05\x10\x01\x18\xff\x01R\agroupId\x12.\n" +
 	"\vshard_count\x18\x02 \x01(\rB\r\xbaH\n" +
 	"*\b\x18\x80\x94\xeb\xdc\x03(\x01R\n" +
 	"shardCount\x12U\n" +
-	"\x12partition_strategy\x18\x04 \x01(\x0e2&.plexspaces.actor.v1.PartitionStrategyR\x11partitionStrategy\x12O\n" +
-	"\x10rebalance_policy\x18\x05 \x01(\x0e2$.plexspaces.actor.v1.RebalancePolicyR\x0frebalancePolicy\x12@\n" +
-	"\tplacement\x18\x06 \x01(\v2\".plexspaces.actor.v1.NodePlacementR\tplacementJ\x04\b\x03\x10\x04R\bshard_id\"\xe4\x03\n" +
+	"\x12partition_strategy\x18\x03 \x01(\x0e2&.plexspaces.actor.v1.PartitionStrategyR\x11partitionStrategy\x12O\n" +
+	"\x10rebalance_policy\x18\x04 \x01(\x0e2$.plexspaces.actor.v1.RebalancePolicyR\x0frebalancePolicy\x12@\n" +
+	"\tplacement\x18\x05 \x01(\v2\".plexspaces.actor.v1.NodePlacementR\tplacement\"\x81\x05\n" +
 	"\n" +
 	"ShardGroup\x12?\n" +
 	"\x06config\x18\x01 \x01(\v2'.plexspaces.actor.v1.DataParallelConfigR\x06config\x12\x1d\n" +
@@ -8698,10 +8747,14 @@ const file_plexspaces_v1_actors_actor_runtime_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12I\n" +
 	"\bmetadata\x18\x06 \x03(\v2-.plexspaces.actor.v1.ShardGroup.MetadataEntryR\bmetadata\x12O\n" +
-	"\x10rebalance_status\x18\a \x01(\v2$.plexspaces.actor.v1.RebalanceStatusR\x0frebalanceStatus\x1a;\n" +
+	"\x10rebalance_status\x18\a \x01(\v2$.plexspaces.actor.v1.RebalanceStatusR\x0frebalanceStatus\x12Y\n" +
+	"\x0ebarrier_rounds\x18\b \x03(\v22.plexspaces.actor.v1.ShardGroup.BarrierRoundsEntryR\rbarrierRounds\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xbd\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a@\n" +
+	"\x12BarrierRoundsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xbd\x02\n" +
 	"\x0fRebalanceStatus\x12%\n" +
 	"\x0eis_rebalancing\x18\x01 \x01(\bR\risRebalancing\x12&\n" +
 	"\x0fold_shard_count\x18\x02 \x01(\rR\roldShardCount\x12&\n" +
@@ -8926,12 +8979,15 @@ const file_plexspaces_v1_actors_actor_runtime_proto_rawDesc = "" +
 	"\atimeout\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\atimeout\x12\x19\n" +
 	"\bmin_acks\x18\x06 \x01(\rR\aminAcks:n\x92Ak\n" +
 	"i*\x1bBarrier Shard Group Request22Request to synchronize a shard group barrier round\xd2\x01\bgroup_id\xd2\x01\n" +
-	"barrier_id\"\x9c\x02\n" +
+	"barrier_id\"\x85\x03\n" +
 	"\x19BarrierShardGroupResponse\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12P\n" +
 	"\x0fshard_responses\x18\x02 \x03(\v2'.plexspaces.actor.v1.ShardQueryResponseR\x0eshardResponses\x12=\n" +
-	"\x05stats\x18\x03 \x01(\v2'.plexspaces.actor.v1.ScatterGatherStatsR\x05stats:F\x92AC\n" +
+	"\x05stats\x18\x03 \x01(\v2'.plexspaces.actor.v1.ScatterGatherStatsR\x05stats\x12\x14\n" +
+	"\x05round\x18\x04 \x01(\x04R\x05round\x12%\n" +
+	"\x0earrived_shards\x18\x05 \x01(\rR\rarrivedShards\x12*\n" +
+	"\x11missing_shard_ids\x18\x06 \x03(\tR\x0fmissingShardIds:F\x92AC\n" +
 	"A*\x1cBarrier Shard Group Response2!Barrier synchronization responses\"\x9a\x03\n" +
 	"\x16ScaleShardGroupRequest\x12&\n" +
 	"\n" +
@@ -9068,10 +9124,11 @@ const file_plexspaces_v1_actors_actor_runtime_proto_rawDesc = "" +
 	"\bactor_id\x18\x02 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\aactorId\x12\x14\n" +
 	"\x05force\x18\x03 \x01(\bR\x05force\x12)\n" +
 	"\tnamespace\x18\x04 \x01(\tB\v\xe0A\x01\xbaH\x05r\x03\x18\x80\x01R\tnamespace:B\x92A?\n" +
-	"=*\x14Delete Actor Request2\x1aRequest to delete an actor\xd2\x01\bactor_id\"\xb5\x06\n" +
+	"=*\x14Delete Actor Request2\x1aRequest to delete an actor\xd2\x01\bactor_id\"\xdc\x06\n" +
 	"\x13ActorLifecycleEvent\x12(\n" +
 	"\bactor_id\x18\x01 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\aactorId\x12=\n" +
-	"\ttimestamp\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x02R\ttimestamp\x12=\n" +
+	"\ttimestamp\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x02R\ttimestamp\x12%\n" +
+	"\ttenant_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\btenantId\x12=\n" +
 	"\acreated\x18\n" +
 	" \x01(\v2!.plexspaces.actor.v1.ActorCreatedH\x00R\acreated\x12@\n" +
 	"\bstarting\x18\v \x01(\v2\".plexspaces.actor.v1.ActorStartingH\x00R\bstarting\x12C\n" +
@@ -9248,14 +9305,12 @@ const file_plexspaces_v1_actors_actor_runtime_proto_rawDesc = "" +
 	"\x11RequiredTagsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01:P\x92AM\n" +
-	"K*\x16Lifecycle Event Filter21Filter criteria for lifecycle event subscriptions\"\xd6\x03\n" +
+	"K*\x16Lifecycle Event Filter21Filter criteria for lifecycle event subscriptions\"\xf0\x02\n" +
 	"\x15VirtualActorLifecycle\x12A\n" +
-	"\x0elast_activated\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\rlastActivated\x12?\n" +
-	"\rlast_accessed\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\flastAccessed\x12<\n" +
-	"\fidle_timeout\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\vidleTimeout\x12)\n" +
-	"\x10activation_count\x18\x04 \x01(\rR\x0factivationCount\x12#\n" +
-	"\ris_activating\x18\x05 \x01(\bR\fisActivating\x122\n" +
-	"\x15pending_message_count\x18\x06 \x01(\rR\x13pendingMessageCount:w\x92At\n" +
+	"\x0elast_activated\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\rlastActivated\x12<\n" +
+	"\fidle_timeout\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\vidleTimeout\x12)\n" +
+	"\x10activation_count\x18\x03 \x01(\rR\x0factivationCount\x122\n" +
+	"\x15pending_message_count\x18\x04 \x01(\rR\x13pendingMessageCount:w\x92At\n" +
 	"r* Virtual Actor Lifecycle Metadata2NActivation/deactivation metadata for virtual actors (timestamps, counts, etc.)\"\xe5\x01\n" +
 	"\x12VirtualActorConfig\x12Y\n" +
 	"\x13activation_strategy\x18\x01 \x01(\x0e2(.plexspaces.common.v1.ActivationStrategyR\x12activationStrategy\x12<\n" +
@@ -9512,7 +9567,7 @@ func file_plexspaces_v1_actors_actor_runtime_proto_rawDescGZIP() []byte {
 }
 
 var file_plexspaces_v1_actors_actor_runtime_proto_enumTypes = make([]protoimpl.EnumInfo, 18)
-var file_plexspaces_v1_actors_actor_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 103)
+var file_plexspaces_v1_actors_actor_runtime_proto_msgTypes = make([]protoimpl.MessageInfo, 104)
 var file_plexspaces_v1_actors_actor_runtime_proto_goTypes = []any{
 	(PlacementStrategy)(0),               // 0: plexspaces.actor.v1.PlacementStrategy
 	(LoadBalancingStrategy)(0),           // 1: plexspaces.actor.v1.LoadBalancingStrategy
@@ -9621,46 +9676,47 @@ var file_plexspaces_v1_actors_actor_runtime_proto_goTypes = []any{
 	nil,                                  // 104: plexspaces.actor.v1.ActorConfig.PropertiesEntry
 	nil,                                  // 105: plexspaces.actor.v1.ResourceRequirements.CustomRequirementsEntry
 	nil,                                  // 106: plexspaces.actor.v1.ShardGroup.MetadataEntry
-	nil,                                  // 107: plexspaces.actor.v1.NodePlacement.RequiredLabelsEntry
-	nil,                                  // 108: plexspaces.actor.v1.NodePlacement.AffinityLabelsEntry
-	nil,                                  // 109: plexspaces.actor.v1.CreateShardGroupRequest.MetadataEntry
-	nil,                                  // 110: plexspaces.actor.v1.BulkUpdateShardGroupRequest.UpdatesEntry
-	nil,                                  // 111: plexspaces.actor.v1.SendMessageRequest.HeadersEntry
-	nil,                                  // 112: plexspaces.actor.v1.SendMessageRequest.QueryParamsEntry
-	nil,                                  // 113: plexspaces.actor.v1.GetActorStatesResponse.StatesEntry
-	nil,                                  // 114: plexspaces.actor.v1.ActorLink.MetadataEntry
-	nil,                                  // 115: plexspaces.actor.v1.AskReplyRequest.HeadersEntry
-	nil,                                  // 116: plexspaces.actor.v1.AskReplyRequest.QueryParamsEntry
-	nil,                                  // 117: plexspaces.actor.v1.AskReplyResponse.HeadersEntry
-	nil,                                  // 118: plexspaces.actor.v1.LifecycleEventFilter.RequiredTagsEntry
-	nil,                                  // 119: plexspaces.actor.v1.ActorSpawnSpec.ArgsEntry
-	nil,                                  // 120: plexspaces.actor.v1.ActorSpawnSpec.LabelsEntry
-	(ActorState)(0),                      // 121: plexspaces.actor.v1.ActorState
-	(*v1.Metadata)(nil),                  // 122: plexspaces.common.v1.Metadata
-	(*v1.Facet)(nil),                     // 123: plexspaces.common.v1.Facet
-	(*durationpb.Duration)(nil),          // 124: google.protobuf.Duration
-	(*v1.RetryPolicy)(nil),               // 125: plexspaces.common.v1.RetryPolicy
-	(supervision.SupervisionStrategy)(0), // 126: plexspaces.supervision.v1.SupervisionStrategy
-	(*timestamppb.Timestamp)(nil),        // 127: google.protobuf.Timestamp
-	(*v1.ResourceSpec)(nil),              // 128: plexspaces.common.v1.ResourceSpec
-	(*v1.PageRequest)(nil),               // 129: plexspaces.common.v1.PageRequest
-	(*v1.PageResponse)(nil),              // 130: plexspaces.common.v1.PageResponse
-	(*v1.Message)(nil),                   // 131: plexspaces.common.v1.Message
-	(v1.ActivationStrategy)(0),           // 132: plexspaces.common.v1.ActivationStrategy
-	(*v1.ActorIdentity)(nil),             // 133: plexspaces.common.v1.ActorIdentity
-	(*anypb.Any)(nil),                    // 134: google.protobuf.Any
-	(*v1.Empty)(nil),                     // 135: plexspaces.common.v1.Empty
+	nil,                                  // 107: plexspaces.actor.v1.ShardGroup.BarrierRoundsEntry
+	nil,                                  // 108: plexspaces.actor.v1.NodePlacement.RequiredLabelsEntry
+	nil,                                  // 109: plexspaces.actor.v1.NodePlacement.AffinityLabelsEntry
+	nil,                                  // 110: plexspaces.actor.v1.CreateShardGroupRequest.MetadataEntry
+	nil,                                  // 111: plexspaces.actor.v1.BulkUpdateShardGroupRequest.UpdatesEntry
+	nil,                                  // 112: plexspaces.actor.v1.SendMessageRequest.HeadersEntry
+	nil,                                  // 113: plexspaces.actor.v1.SendMessageRequest.QueryParamsEntry
+	nil,                                  // 114: plexspaces.actor.v1.GetActorStatesResponse.StatesEntry
+	nil,                                  // 115: plexspaces.actor.v1.ActorLink.MetadataEntry
+	nil,                                  // 116: plexspaces.actor.v1.AskReplyRequest.HeadersEntry
+	nil,                                  // 117: plexspaces.actor.v1.AskReplyRequest.QueryParamsEntry
+	nil,                                  // 118: plexspaces.actor.v1.AskReplyResponse.HeadersEntry
+	nil,                                  // 119: plexspaces.actor.v1.LifecycleEventFilter.RequiredTagsEntry
+	nil,                                  // 120: plexspaces.actor.v1.ActorSpawnSpec.ArgsEntry
+	nil,                                  // 121: plexspaces.actor.v1.ActorSpawnSpec.LabelsEntry
+	(ActorState)(0),                      // 122: plexspaces.actor.v1.ActorState
+	(*v1.Metadata)(nil),                  // 123: plexspaces.common.v1.Metadata
+	(*v1.Facet)(nil),                     // 124: plexspaces.common.v1.Facet
+	(*durationpb.Duration)(nil),          // 125: google.protobuf.Duration
+	(*v1.RetryPolicy)(nil),               // 126: plexspaces.common.v1.RetryPolicy
+	(supervision.SupervisionStrategy)(0), // 127: plexspaces.supervision.v1.SupervisionStrategy
+	(*timestamppb.Timestamp)(nil),        // 128: google.protobuf.Timestamp
+	(*v1.ResourceSpec)(nil),              // 129: plexspaces.common.v1.ResourceSpec
+	(*v1.PageRequest)(nil),               // 130: plexspaces.common.v1.PageRequest
+	(*v1.PageResponse)(nil),              // 131: plexspaces.common.v1.PageResponse
+	(*v1.Message)(nil),                   // 132: plexspaces.common.v1.Message
+	(v1.ActivationStrategy)(0),           // 133: plexspaces.common.v1.ActivationStrategy
+	(*v1.ActorIdentity)(nil),             // 134: plexspaces.common.v1.ActorIdentity
+	(*anypb.Any)(nil),                    // 135: google.protobuf.Any
+	(*v1.Empty)(nil),                     // 136: plexspaces.common.v1.Empty
 }
 var file_plexspaces_v1_actors_actor_runtime_proto_depIdxs = []int32{
-	121, // 0: plexspaces.actor.v1.Actor.state:type_name -> plexspaces.actor.v1.ActorState
-	122, // 1: plexspaces.actor.v1.Actor.metadata:type_name -> plexspaces.common.v1.Metadata
+	122, // 0: plexspaces.actor.v1.Actor.state:type_name -> plexspaces.actor.v1.ActorState
+	123, // 1: plexspaces.actor.v1.Actor.metadata:type_name -> plexspaces.common.v1.Metadata
 	19,  // 2: plexspaces.actor.v1.Actor.config:type_name -> plexspaces.actor.v1.ActorConfig
 	56,  // 3: plexspaces.actor.v1.Actor.metrics:type_name -> plexspaces.actor.v1.ActorMetrics
-	123, // 4: plexspaces.actor.v1.Actor.facets:type_name -> plexspaces.common.v1.Facet
-	124, // 5: plexspaces.actor.v1.ActorConfig.mailbox_timeout:type_name -> google.protobuf.Duration
-	124, // 6: plexspaces.actor.v1.ActorConfig.checkpoint_interval:type_name -> google.protobuf.Duration
-	125, // 7: plexspaces.actor.v1.ActorConfig.restart_policy:type_name -> plexspaces.common.v1.RetryPolicy
-	126, // 8: plexspaces.actor.v1.ActorConfig.supervision_strategy:type_name -> plexspaces.supervision.v1.SupervisionStrategy
+	124, // 4: plexspaces.actor.v1.Actor.facets:type_name -> plexspaces.common.v1.Facet
+	125, // 5: plexspaces.actor.v1.ActorConfig.mailbox_timeout:type_name -> google.protobuf.Duration
+	125, // 6: plexspaces.actor.v1.ActorConfig.checkpoint_interval:type_name -> google.protobuf.Duration
+	126, // 7: plexspaces.actor.v1.ActorConfig.restart_policy:type_name -> plexspaces.common.v1.RetryPolicy
+	127, // 8: plexspaces.actor.v1.ActorConfig.supervision_strategy:type_name -> plexspaces.supervision.v1.SupervisionStrategy
 	104, // 9: plexspaces.actor.v1.ActorConfig.properties:type_name -> plexspaces.actor.v1.ActorConfig.PropertiesEntry
 	22,  // 10: plexspaces.actor.v1.ActorConfig.stateless_worker_config:type_name -> plexspaces.actor.v1.StatelessWorkerConfig
 	23,  // 11: plexspaces.actor.v1.ActorConfig.data_parallel_config:type_name -> plexspaces.actor.v1.DataParallelConfig
@@ -9675,124 +9731,124 @@ var file_plexspaces_v1_actors_actor_runtime_proto_depIdxs = []int32{
 	26,  // 20: plexspaces.actor.v1.DataParallelConfig.placement:type_name -> plexspaces.actor.v1.NodePlacement
 	23,  // 21: plexspaces.actor.v1.ShardGroup.config:type_name -> plexspaces.actor.v1.DataParallelConfig
 	4,   // 22: plexspaces.actor.v1.ShardGroup.state:type_name -> plexspaces.actor.v1.ShardGroupState
-	127, // 23: plexspaces.actor.v1.ShardGroup.created_at:type_name -> google.protobuf.Timestamp
+	128, // 23: plexspaces.actor.v1.ShardGroup.created_at:type_name -> google.protobuf.Timestamp
 	106, // 24: plexspaces.actor.v1.ShardGroup.metadata:type_name -> plexspaces.actor.v1.ShardGroup.MetadataEntry
 	25,  // 25: plexspaces.actor.v1.ShardGroup.rebalance_status:type_name -> plexspaces.actor.v1.RebalanceStatus
-	127, // 26: plexspaces.actor.v1.RebalanceStatus.started_at:type_name -> google.protobuf.Timestamp
-	127, // 27: plexspaces.actor.v1.RebalanceStatus.estimated_completion:type_name -> google.protobuf.Timestamp
-	5,   // 28: plexspaces.actor.v1.NodePlacement.strategy:type_name -> plexspaces.actor.v1.NodePlacementStrategy
-	107, // 29: plexspaces.actor.v1.NodePlacement.required_labels:type_name -> plexspaces.actor.v1.NodePlacement.RequiredLabelsEntry
-	128, // 30: plexspaces.actor.v1.NodePlacement.resource_requirements:type_name -> plexspaces.common.v1.ResourceSpec
-	108, // 31: plexspaces.actor.v1.NodePlacement.affinity_labels:type_name -> plexspaces.actor.v1.NodePlacement.AffinityLabelsEntry
-	23,  // 32: plexspaces.actor.v1.CreateShardGroupRequest.config:type_name -> plexspaces.actor.v1.DataParallelConfig
-	19,  // 33: plexspaces.actor.v1.CreateShardGroupRequest.shard_config:type_name -> plexspaces.actor.v1.ActorConfig
-	109, // 34: plexspaces.actor.v1.CreateShardGroupRequest.metadata:type_name -> plexspaces.actor.v1.CreateShardGroupRequest.MetadataEntry
-	24,  // 35: plexspaces.actor.v1.CreateShardGroupResponse.group:type_name -> plexspaces.actor.v1.ShardGroup
-	124, // 36: plexspaces.actor.v1.DeleteShardGroupRequest.shutdown_timeout:type_name -> google.protobuf.Duration
-	24,  // 37: plexspaces.actor.v1.GetShardGroupResponse.group:type_name -> plexspaces.actor.v1.ShardGroup
-	4,   // 38: plexspaces.actor.v1.ListShardGroupsRequest.state:type_name -> plexspaces.actor.v1.ShardGroupState
-	129, // 39: plexspaces.actor.v1.ListShardGroupsRequest.page:type_name -> plexspaces.common.v1.PageRequest
-	24,  // 40: plexspaces.actor.v1.ListShardGroupsResponse.groups:type_name -> plexspaces.actor.v1.ShardGroup
-	130, // 41: plexspaces.actor.v1.ListShardGroupsResponse.page:type_name -> plexspaces.common.v1.PageResponse
-	131, // 42: plexspaces.actor.v1.SendToShardRequest.message:type_name -> plexspaces.common.v1.Message
-	124, // 43: plexspaces.actor.v1.SendToShardRequest.timeout:type_name -> google.protobuf.Duration
-	131, // 44: plexspaces.actor.v1.SendToShardResponse.response:type_name -> plexspaces.common.v1.Message
-	131, // 45: plexspaces.actor.v1.ScatterGatherRequest.query:type_name -> plexspaces.common.v1.Message
-	124, // 46: plexspaces.actor.v1.ScatterGatherRequest.timeout:type_name -> google.protobuf.Duration
-	6,   // 47: plexspaces.actor.v1.ScatterGatherRequest.aggregation:type_name -> plexspaces.actor.v1.ShardGroupAggregationStrategy
-	131, // 48: plexspaces.actor.v1.ShardQueryResponse.response:type_name -> plexspaces.common.v1.Message
-	124, // 49: plexspaces.actor.v1.ShardQueryResponse.latency:type_name -> google.protobuf.Duration
-	124, // 50: plexspaces.actor.v1.ScatterGatherStats.max_latency:type_name -> google.protobuf.Duration
-	131, // 51: plexspaces.actor.v1.ScatterGatherResponse.result:type_name -> plexspaces.common.v1.Message
-	37,  // 52: plexspaces.actor.v1.ScatterGatherResponse.shard_responses:type_name -> plexspaces.actor.v1.ShardQueryResponse
-	38,  // 53: plexspaces.actor.v1.ScatterGatherResponse.stats:type_name -> plexspaces.actor.v1.ScatterGatherStats
-	110, // 54: plexspaces.actor.v1.BulkUpdateShardGroupRequest.updates:type_name -> plexspaces.actor.v1.BulkUpdateShardGroupRequest.UpdatesEntry
-	9,   // 55: plexspaces.actor.v1.BulkUpdateShardGroupRequest.consistency_level:type_name -> plexspaces.actor.v1.ConsistencyLevel
-	124, // 56: plexspaces.actor.v1.BulkUpdateShardGroupRequest.timeout:type_name -> google.protobuf.Duration
-	42,  // 57: plexspaces.actor.v1.BulkUpdateShardGroupResponse.shard_stats:type_name -> plexspaces.actor.v1.ShardUpdateStats
-	131, // 58: plexspaces.actor.v1.MapShardGroupRequest.map_function:type_name -> plexspaces.common.v1.Message
-	124, // 59: plexspaces.actor.v1.MapShardGroupRequest.timeout:type_name -> google.protobuf.Duration
-	37,  // 60: plexspaces.actor.v1.MapShardGroupResponse.shard_results:type_name -> plexspaces.actor.v1.ShardQueryResponse
-	38,  // 61: plexspaces.actor.v1.MapShardGroupResponse.stats:type_name -> plexspaces.actor.v1.ScatterGatherStats
-	131, // 62: plexspaces.actor.v1.BroadcastShardGroupRequest.message:type_name -> plexspaces.common.v1.Message
-	124, // 63: plexspaces.actor.v1.BroadcastShardGroupRequest.timeout:type_name -> google.protobuf.Duration
-	37,  // 64: plexspaces.actor.v1.BroadcastShardGroupResponse.shard_responses:type_name -> plexspaces.actor.v1.ShardQueryResponse
-	38,  // 65: plexspaces.actor.v1.BroadcastShardGroupResponse.stats:type_name -> plexspaces.actor.v1.ScatterGatherStats
-	131, // 66: plexspaces.actor.v1.ReduceShardGroupRequest.map_function:type_name -> plexspaces.common.v1.Message
-	124, // 67: plexspaces.actor.v1.ReduceShardGroupRequest.timeout:type_name -> google.protobuf.Duration
-	7,   // 68: plexspaces.actor.v1.ReduceShardGroupRequest.reduction:type_name -> plexspaces.actor.v1.CollectiveReduction
-	45,  // 69: plexspaces.actor.v1.ReduceShardGroupRequest.target:type_name -> plexspaces.actor.v1.CollectiveTargetField
-	131, // 70: plexspaces.actor.v1.ReduceShardGroupResponse.result:type_name -> plexspaces.common.v1.Message
-	37,  // 71: plexspaces.actor.v1.ReduceShardGroupResponse.shard_responses:type_name -> plexspaces.actor.v1.ShardQueryResponse
-	38,  // 72: plexspaces.actor.v1.ReduceShardGroupResponse.stats:type_name -> plexspaces.actor.v1.ScatterGatherStats
-	131, // 73: plexspaces.actor.v1.AllReduceShardGroupRequest.map_function:type_name -> plexspaces.common.v1.Message
-	124, // 74: plexspaces.actor.v1.AllReduceShardGroupRequest.timeout:type_name -> google.protobuf.Duration
-	7,   // 75: plexspaces.actor.v1.AllReduceShardGroupRequest.reduction:type_name -> plexspaces.actor.v1.CollectiveReduction
-	45,  // 76: plexspaces.actor.v1.AllReduceShardGroupRequest.target:type_name -> plexspaces.actor.v1.CollectiveTargetField
-	131, // 77: plexspaces.actor.v1.AllReduceShardGroupResponse.result:type_name -> plexspaces.common.v1.Message
-	37,  // 78: plexspaces.actor.v1.AllReduceShardGroupResponse.shard_responses:type_name -> plexspaces.actor.v1.ShardQueryResponse
-	38,  // 79: plexspaces.actor.v1.AllReduceShardGroupResponse.stats:type_name -> plexspaces.actor.v1.ScatterGatherStats
-	124, // 80: plexspaces.actor.v1.BarrierShardGroupRequest.timeout:type_name -> google.protobuf.Duration
-	37,  // 81: plexspaces.actor.v1.BarrierShardGroupResponse.shard_responses:type_name -> plexspaces.actor.v1.ShardQueryResponse
-	38,  // 82: plexspaces.actor.v1.BarrierShardGroupResponse.stats:type_name -> plexspaces.actor.v1.ScatterGatherStats
-	3,   // 83: plexspaces.actor.v1.ScaleShardGroupRequest.rebalance_policy:type_name -> plexspaces.actor.v1.RebalancePolicy
-	19,  // 84: plexspaces.actor.v1.ScaleShardGroupRequest.new_shard_config:type_name -> plexspaces.actor.v1.ActorConfig
-	24,  // 85: plexspaces.actor.v1.ScaleShardGroupResponse.group:type_name -> plexspaces.actor.v1.ShardGroup
-	25,  // 86: plexspaces.actor.v1.ScaleShardGroupResponse.rebalance_status:type_name -> plexspaces.actor.v1.RebalanceStatus
-	124, // 87: plexspaces.actor.v1.ActorMetrics.average_processing_time:type_name -> google.protobuf.Duration
-	127, // 88: plexspaces.actor.v1.ActorMetrics.last_activity:type_name -> google.protobuf.Timestamp
-	103, // 89: plexspaces.actor.v1.SpawnActorRequest.spec:type_name -> plexspaces.actor.v1.ActorSpawnSpec
-	18,  // 90: plexspaces.actor.v1.SpawnActorResponse.actor:type_name -> plexspaces.actor.v1.Actor
-	57,  // 91: plexspaces.actor.v1.SpawnActorsRequest.requests:type_name -> plexspaces.actor.v1.SpawnActorRequest
-	58,  // 92: plexspaces.actor.v1.SpawnActorResult.response:type_name -> plexspaces.actor.v1.SpawnActorResponse
-	60,  // 93: plexspaces.actor.v1.SpawnActorsResponse.results:type_name -> plexspaces.actor.v1.SpawnActorResult
-	18,  // 94: plexspaces.actor.v1.GetActorResponse.actor:type_name -> plexspaces.actor.v1.Actor
-	129, // 95: plexspaces.actor.v1.ListActorsRequest.page_request:type_name -> plexspaces.common.v1.PageRequest
-	121, // 96: plexspaces.actor.v1.ListActorsRequest.state:type_name -> plexspaces.actor.v1.ActorState
-	18,  // 97: plexspaces.actor.v1.ListActorsResponse.actors:type_name -> plexspaces.actor.v1.Actor
-	130, // 98: plexspaces.actor.v1.ListActorsResponse.page_response:type_name -> plexspaces.common.v1.PageResponse
-	111, // 99: plexspaces.actor.v1.SendMessageRequest.headers:type_name -> plexspaces.actor.v1.SendMessageRequest.HeadersEntry
-	112, // 100: plexspaces.actor.v1.SendMessageRequest.query_params:type_name -> plexspaces.actor.v1.SendMessageRequest.QueryParamsEntry
-	131, // 101: plexspaces.actor.v1.StreamMessageRequest.message:type_name -> plexspaces.common.v1.Message
-	127, // 102: plexspaces.actor.v1.ActorLifecycleEvent.timestamp:type_name -> google.protobuf.Timestamp
-	72,  // 103: plexspaces.actor.v1.ActorLifecycleEvent.created:type_name -> plexspaces.actor.v1.ActorCreated
-	73,  // 104: plexspaces.actor.v1.ActorLifecycleEvent.starting:type_name -> plexspaces.actor.v1.ActorStarting
-	74,  // 105: plexspaces.actor.v1.ActorLifecycleEvent.activated:type_name -> plexspaces.actor.v1.ActorActivated
-	75,  // 106: plexspaces.actor.v1.ActorLifecycleEvent.deactivating:type_name -> plexspaces.actor.v1.ActorDeactivating
-	76,  // 107: plexspaces.actor.v1.ActorLifecycleEvent.deactivated:type_name -> plexspaces.actor.v1.ActorDeactivated
-	77,  // 108: plexspaces.actor.v1.ActorLifecycleEvent.terminated:type_name -> plexspaces.actor.v1.ActorTerminated
-	78,  // 109: plexspaces.actor.v1.ActorLifecycleEvent.failed:type_name -> plexspaces.actor.v1.ActorFailed
-	79,  // 110: plexspaces.actor.v1.ActorLifecycleEvent.migrating:type_name -> plexspaces.actor.v1.ActorMigrating
-	113, // 111: plexspaces.actor.v1.GetActorStatesResponse.states:type_name -> plexspaces.actor.v1.GetActorStatesResponse.StatesEntry
-	127, // 112: plexspaces.actor.v1.ActorLink.created_at:type_name -> google.protobuf.Timestamp
-	114, // 113: plexspaces.actor.v1.ActorLink.metadata:type_name -> plexspaces.actor.v1.ActorLink.MetadataEntry
-	115, // 114: plexspaces.actor.v1.AskReplyRequest.headers:type_name -> plexspaces.actor.v1.AskReplyRequest.HeadersEntry
-	116, // 115: plexspaces.actor.v1.AskReplyRequest.query_params:type_name -> plexspaces.actor.v1.AskReplyRequest.QueryParamsEntry
-	124, // 116: plexspaces.actor.v1.AskReplyRequest.timeout:type_name -> google.protobuf.Duration
-	117, // 117: plexspaces.actor.v1.AskReplyResponse.headers:type_name -> plexspaces.actor.v1.AskReplyResponse.HeadersEntry
-	12,  // 118: plexspaces.actor.v1.LifecycleEventFilter.event_types:type_name -> plexspaces.actor.v1.LifecycleEventType
-	118, // 119: plexspaces.actor.v1.LifecycleEventFilter.required_tags:type_name -> plexspaces.actor.v1.LifecycleEventFilter.RequiredTagsEntry
-	13,  // 120: plexspaces.actor.v1.LifecycleEventFilter.drop_policy:type_name -> plexspaces.actor.v1.DropPolicy
-	127, // 121: plexspaces.actor.v1.VirtualActorLifecycle.last_activated:type_name -> google.protobuf.Timestamp
-	127, // 122: plexspaces.actor.v1.VirtualActorLifecycle.last_accessed:type_name -> google.protobuf.Timestamp
-	124, // 123: plexspaces.actor.v1.VirtualActorLifecycle.idle_timeout:type_name -> google.protobuf.Duration
-	132, // 124: plexspaces.actor.v1.VirtualActorConfig.activation_strategy:type_name -> plexspaces.common.v1.ActivationStrategy
-	124, // 125: plexspaces.actor.v1.VirtualActorConfig.idle_timeout:type_name -> google.protobuf.Duration
+	107, // 26: plexspaces.actor.v1.ShardGroup.barrier_rounds:type_name -> plexspaces.actor.v1.ShardGroup.BarrierRoundsEntry
+	128, // 27: plexspaces.actor.v1.RebalanceStatus.started_at:type_name -> google.protobuf.Timestamp
+	128, // 28: plexspaces.actor.v1.RebalanceStatus.estimated_completion:type_name -> google.protobuf.Timestamp
+	5,   // 29: plexspaces.actor.v1.NodePlacement.strategy:type_name -> plexspaces.actor.v1.NodePlacementStrategy
+	108, // 30: plexspaces.actor.v1.NodePlacement.required_labels:type_name -> plexspaces.actor.v1.NodePlacement.RequiredLabelsEntry
+	129, // 31: plexspaces.actor.v1.NodePlacement.resource_requirements:type_name -> plexspaces.common.v1.ResourceSpec
+	109, // 32: plexspaces.actor.v1.NodePlacement.affinity_labels:type_name -> plexspaces.actor.v1.NodePlacement.AffinityLabelsEntry
+	23,  // 33: plexspaces.actor.v1.CreateShardGroupRequest.config:type_name -> plexspaces.actor.v1.DataParallelConfig
+	19,  // 34: plexspaces.actor.v1.CreateShardGroupRequest.shard_config:type_name -> plexspaces.actor.v1.ActorConfig
+	110, // 35: plexspaces.actor.v1.CreateShardGroupRequest.metadata:type_name -> plexspaces.actor.v1.CreateShardGroupRequest.MetadataEntry
+	24,  // 36: plexspaces.actor.v1.CreateShardGroupResponse.group:type_name -> plexspaces.actor.v1.ShardGroup
+	125, // 37: plexspaces.actor.v1.DeleteShardGroupRequest.shutdown_timeout:type_name -> google.protobuf.Duration
+	24,  // 38: plexspaces.actor.v1.GetShardGroupResponse.group:type_name -> plexspaces.actor.v1.ShardGroup
+	4,   // 39: plexspaces.actor.v1.ListShardGroupsRequest.state:type_name -> plexspaces.actor.v1.ShardGroupState
+	130, // 40: plexspaces.actor.v1.ListShardGroupsRequest.page:type_name -> plexspaces.common.v1.PageRequest
+	24,  // 41: plexspaces.actor.v1.ListShardGroupsResponse.groups:type_name -> plexspaces.actor.v1.ShardGroup
+	131, // 42: plexspaces.actor.v1.ListShardGroupsResponse.page:type_name -> plexspaces.common.v1.PageResponse
+	132, // 43: plexspaces.actor.v1.SendToShardRequest.message:type_name -> plexspaces.common.v1.Message
+	125, // 44: plexspaces.actor.v1.SendToShardRequest.timeout:type_name -> google.protobuf.Duration
+	132, // 45: plexspaces.actor.v1.SendToShardResponse.response:type_name -> plexspaces.common.v1.Message
+	132, // 46: plexspaces.actor.v1.ScatterGatherRequest.query:type_name -> plexspaces.common.v1.Message
+	125, // 47: plexspaces.actor.v1.ScatterGatherRequest.timeout:type_name -> google.protobuf.Duration
+	6,   // 48: plexspaces.actor.v1.ScatterGatherRequest.aggregation:type_name -> plexspaces.actor.v1.ShardGroupAggregationStrategy
+	132, // 49: plexspaces.actor.v1.ShardQueryResponse.response:type_name -> plexspaces.common.v1.Message
+	125, // 50: plexspaces.actor.v1.ShardQueryResponse.latency:type_name -> google.protobuf.Duration
+	125, // 51: plexspaces.actor.v1.ScatterGatherStats.max_latency:type_name -> google.protobuf.Duration
+	132, // 52: plexspaces.actor.v1.ScatterGatherResponse.result:type_name -> plexspaces.common.v1.Message
+	37,  // 53: plexspaces.actor.v1.ScatterGatherResponse.shard_responses:type_name -> plexspaces.actor.v1.ShardQueryResponse
+	38,  // 54: plexspaces.actor.v1.ScatterGatherResponse.stats:type_name -> plexspaces.actor.v1.ScatterGatherStats
+	111, // 55: plexspaces.actor.v1.BulkUpdateShardGroupRequest.updates:type_name -> plexspaces.actor.v1.BulkUpdateShardGroupRequest.UpdatesEntry
+	9,   // 56: plexspaces.actor.v1.BulkUpdateShardGroupRequest.consistency_level:type_name -> plexspaces.actor.v1.ConsistencyLevel
+	125, // 57: plexspaces.actor.v1.BulkUpdateShardGroupRequest.timeout:type_name -> google.protobuf.Duration
+	42,  // 58: plexspaces.actor.v1.BulkUpdateShardGroupResponse.shard_stats:type_name -> plexspaces.actor.v1.ShardUpdateStats
+	132, // 59: plexspaces.actor.v1.MapShardGroupRequest.map_function:type_name -> plexspaces.common.v1.Message
+	125, // 60: plexspaces.actor.v1.MapShardGroupRequest.timeout:type_name -> google.protobuf.Duration
+	37,  // 61: plexspaces.actor.v1.MapShardGroupResponse.shard_results:type_name -> plexspaces.actor.v1.ShardQueryResponse
+	38,  // 62: plexspaces.actor.v1.MapShardGroupResponse.stats:type_name -> plexspaces.actor.v1.ScatterGatherStats
+	132, // 63: plexspaces.actor.v1.BroadcastShardGroupRequest.message:type_name -> plexspaces.common.v1.Message
+	125, // 64: plexspaces.actor.v1.BroadcastShardGroupRequest.timeout:type_name -> google.protobuf.Duration
+	37,  // 65: plexspaces.actor.v1.BroadcastShardGroupResponse.shard_responses:type_name -> plexspaces.actor.v1.ShardQueryResponse
+	38,  // 66: plexspaces.actor.v1.BroadcastShardGroupResponse.stats:type_name -> plexspaces.actor.v1.ScatterGatherStats
+	132, // 67: plexspaces.actor.v1.ReduceShardGroupRequest.map_function:type_name -> plexspaces.common.v1.Message
+	125, // 68: plexspaces.actor.v1.ReduceShardGroupRequest.timeout:type_name -> google.protobuf.Duration
+	7,   // 69: plexspaces.actor.v1.ReduceShardGroupRequest.reduction:type_name -> plexspaces.actor.v1.CollectiveReduction
+	45,  // 70: plexspaces.actor.v1.ReduceShardGroupRequest.target:type_name -> plexspaces.actor.v1.CollectiveTargetField
+	132, // 71: plexspaces.actor.v1.ReduceShardGroupResponse.result:type_name -> plexspaces.common.v1.Message
+	37,  // 72: plexspaces.actor.v1.ReduceShardGroupResponse.shard_responses:type_name -> plexspaces.actor.v1.ShardQueryResponse
+	38,  // 73: plexspaces.actor.v1.ReduceShardGroupResponse.stats:type_name -> plexspaces.actor.v1.ScatterGatherStats
+	132, // 74: plexspaces.actor.v1.AllReduceShardGroupRequest.map_function:type_name -> plexspaces.common.v1.Message
+	125, // 75: plexspaces.actor.v1.AllReduceShardGroupRequest.timeout:type_name -> google.protobuf.Duration
+	7,   // 76: plexspaces.actor.v1.AllReduceShardGroupRequest.reduction:type_name -> plexspaces.actor.v1.CollectiveReduction
+	45,  // 77: plexspaces.actor.v1.AllReduceShardGroupRequest.target:type_name -> plexspaces.actor.v1.CollectiveTargetField
+	132, // 78: plexspaces.actor.v1.AllReduceShardGroupResponse.result:type_name -> plexspaces.common.v1.Message
+	37,  // 79: plexspaces.actor.v1.AllReduceShardGroupResponse.shard_responses:type_name -> plexspaces.actor.v1.ShardQueryResponse
+	38,  // 80: plexspaces.actor.v1.AllReduceShardGroupResponse.stats:type_name -> plexspaces.actor.v1.ScatterGatherStats
+	125, // 81: plexspaces.actor.v1.BarrierShardGroupRequest.timeout:type_name -> google.protobuf.Duration
+	37,  // 82: plexspaces.actor.v1.BarrierShardGroupResponse.shard_responses:type_name -> plexspaces.actor.v1.ShardQueryResponse
+	38,  // 83: plexspaces.actor.v1.BarrierShardGroupResponse.stats:type_name -> plexspaces.actor.v1.ScatterGatherStats
+	3,   // 84: plexspaces.actor.v1.ScaleShardGroupRequest.rebalance_policy:type_name -> plexspaces.actor.v1.RebalancePolicy
+	19,  // 85: plexspaces.actor.v1.ScaleShardGroupRequest.new_shard_config:type_name -> plexspaces.actor.v1.ActorConfig
+	24,  // 86: plexspaces.actor.v1.ScaleShardGroupResponse.group:type_name -> plexspaces.actor.v1.ShardGroup
+	25,  // 87: plexspaces.actor.v1.ScaleShardGroupResponse.rebalance_status:type_name -> plexspaces.actor.v1.RebalanceStatus
+	125, // 88: plexspaces.actor.v1.ActorMetrics.average_processing_time:type_name -> google.protobuf.Duration
+	128, // 89: plexspaces.actor.v1.ActorMetrics.last_activity:type_name -> google.protobuf.Timestamp
+	103, // 90: plexspaces.actor.v1.SpawnActorRequest.spec:type_name -> plexspaces.actor.v1.ActorSpawnSpec
+	18,  // 91: plexspaces.actor.v1.SpawnActorResponse.actor:type_name -> plexspaces.actor.v1.Actor
+	57,  // 92: plexspaces.actor.v1.SpawnActorsRequest.requests:type_name -> plexspaces.actor.v1.SpawnActorRequest
+	58,  // 93: plexspaces.actor.v1.SpawnActorResult.response:type_name -> plexspaces.actor.v1.SpawnActorResponse
+	60,  // 94: plexspaces.actor.v1.SpawnActorsResponse.results:type_name -> plexspaces.actor.v1.SpawnActorResult
+	18,  // 95: plexspaces.actor.v1.GetActorResponse.actor:type_name -> plexspaces.actor.v1.Actor
+	130, // 96: plexspaces.actor.v1.ListActorsRequest.page_request:type_name -> plexspaces.common.v1.PageRequest
+	122, // 97: plexspaces.actor.v1.ListActorsRequest.state:type_name -> plexspaces.actor.v1.ActorState
+	18,  // 98: plexspaces.actor.v1.ListActorsResponse.actors:type_name -> plexspaces.actor.v1.Actor
+	131, // 99: plexspaces.actor.v1.ListActorsResponse.page_response:type_name -> plexspaces.common.v1.PageResponse
+	112, // 100: plexspaces.actor.v1.SendMessageRequest.headers:type_name -> plexspaces.actor.v1.SendMessageRequest.HeadersEntry
+	113, // 101: plexspaces.actor.v1.SendMessageRequest.query_params:type_name -> plexspaces.actor.v1.SendMessageRequest.QueryParamsEntry
+	132, // 102: plexspaces.actor.v1.StreamMessageRequest.message:type_name -> plexspaces.common.v1.Message
+	128, // 103: plexspaces.actor.v1.ActorLifecycleEvent.timestamp:type_name -> google.protobuf.Timestamp
+	72,  // 104: plexspaces.actor.v1.ActorLifecycleEvent.created:type_name -> plexspaces.actor.v1.ActorCreated
+	73,  // 105: plexspaces.actor.v1.ActorLifecycleEvent.starting:type_name -> plexspaces.actor.v1.ActorStarting
+	74,  // 106: plexspaces.actor.v1.ActorLifecycleEvent.activated:type_name -> plexspaces.actor.v1.ActorActivated
+	75,  // 107: plexspaces.actor.v1.ActorLifecycleEvent.deactivating:type_name -> plexspaces.actor.v1.ActorDeactivating
+	76,  // 108: plexspaces.actor.v1.ActorLifecycleEvent.deactivated:type_name -> plexspaces.actor.v1.ActorDeactivated
+	77,  // 109: plexspaces.actor.v1.ActorLifecycleEvent.terminated:type_name -> plexspaces.actor.v1.ActorTerminated
+	78,  // 110: plexspaces.actor.v1.ActorLifecycleEvent.failed:type_name -> plexspaces.actor.v1.ActorFailed
+	79,  // 111: plexspaces.actor.v1.ActorLifecycleEvent.migrating:type_name -> plexspaces.actor.v1.ActorMigrating
+	114, // 112: plexspaces.actor.v1.GetActorStatesResponse.states:type_name -> plexspaces.actor.v1.GetActorStatesResponse.StatesEntry
+	128, // 113: plexspaces.actor.v1.ActorLink.created_at:type_name -> google.protobuf.Timestamp
+	115, // 114: plexspaces.actor.v1.ActorLink.metadata:type_name -> plexspaces.actor.v1.ActorLink.MetadataEntry
+	116, // 115: plexspaces.actor.v1.AskReplyRequest.headers:type_name -> plexspaces.actor.v1.AskReplyRequest.HeadersEntry
+	117, // 116: plexspaces.actor.v1.AskReplyRequest.query_params:type_name -> plexspaces.actor.v1.AskReplyRequest.QueryParamsEntry
+	125, // 117: plexspaces.actor.v1.AskReplyRequest.timeout:type_name -> google.protobuf.Duration
+	118, // 118: plexspaces.actor.v1.AskReplyResponse.headers:type_name -> plexspaces.actor.v1.AskReplyResponse.HeadersEntry
+	12,  // 119: plexspaces.actor.v1.LifecycleEventFilter.event_types:type_name -> plexspaces.actor.v1.LifecycleEventType
+	119, // 120: plexspaces.actor.v1.LifecycleEventFilter.required_tags:type_name -> plexspaces.actor.v1.LifecycleEventFilter.RequiredTagsEntry
+	13,  // 121: plexspaces.actor.v1.LifecycleEventFilter.drop_policy:type_name -> plexspaces.actor.v1.DropPolicy
+	128, // 122: plexspaces.actor.v1.VirtualActorLifecycle.last_activated:type_name -> google.protobuf.Timestamp
+	125, // 123: plexspaces.actor.v1.VirtualActorLifecycle.idle_timeout:type_name -> google.protobuf.Duration
+	133, // 124: plexspaces.actor.v1.VirtualActorConfig.activation_strategy:type_name -> plexspaces.common.v1.ActivationStrategy
+	125, // 125: plexspaces.actor.v1.VirtualActorConfig.idle_timeout:type_name -> google.protobuf.Duration
 	14,  // 126: plexspaces.actor.v1.ActorRefError.code:type_name -> plexspaces.actor.v1.ActorRefErrorCode
-	124, // 127: plexspaces.actor.v1.ResourceContract.max_execution_time:type_name -> google.protobuf.Duration
+	125, // 127: plexspaces.actor.v1.ResourceContract.max_execution_time:type_name -> google.protobuf.Duration
 	16,  // 128: plexspaces.actor.v1.ResourceViolation.code:type_name -> plexspaces.actor.v1.ResourceViolationCode
 	17,  // 129: plexspaces.actor.v1.ActorHealth.status:type_name -> plexspaces.actor.v1.ActorHealthStatus
-	124, // 130: plexspaces.actor.v1.ActorHealth.stuck_since:type_name -> google.protobuf.Duration
-	133, // 131: plexspaces.actor.v1.ActorSpawnSpec.identity:type_name -> plexspaces.common.v1.ActorIdentity
+	125, // 130: plexspaces.actor.v1.ActorHealth.stuck_since:type_name -> google.protobuf.Duration
+	134, // 131: plexspaces.actor.v1.ActorSpawnSpec.identity:type_name -> plexspaces.common.v1.ActorIdentity
 	10,  // 132: plexspaces.actor.v1.ActorSpawnSpec.visibility:type_name -> plexspaces.actor.v1.ActorVisibility
-	119, // 133: plexspaces.actor.v1.ActorSpawnSpec.args:type_name -> plexspaces.actor.v1.ActorSpawnSpec.ArgsEntry
-	123, // 134: plexspaces.actor.v1.ActorSpawnSpec.facets:type_name -> plexspaces.common.v1.Facet
-	120, // 135: plexspaces.actor.v1.ActorSpawnSpec.labels:type_name -> plexspaces.actor.v1.ActorSpawnSpec.LabelsEntry
+	120, // 133: plexspaces.actor.v1.ActorSpawnSpec.args:type_name -> plexspaces.actor.v1.ActorSpawnSpec.ArgsEntry
+	124, // 134: plexspaces.actor.v1.ActorSpawnSpec.facets:type_name -> plexspaces.common.v1.Facet
+	121, // 135: plexspaces.actor.v1.ActorSpawnSpec.labels:type_name -> plexspaces.actor.v1.ActorSpawnSpec.LabelsEntry
 	19,  // 136: plexspaces.actor.v1.ActorSpawnSpec.config:type_name -> plexspaces.actor.v1.ActorConfig
 	0,   // 137: plexspaces.actor.v1.ActorSpawnSpec.placement_strategy:type_name -> plexspaces.actor.v1.PlacementStrategy
-	134, // 138: plexspaces.actor.v1.ActorConfig.PropertiesEntry.value:type_name -> google.protobuf.Any
-	131, // 139: plexspaces.actor.v1.BulkUpdateShardGroupRequest.UpdatesEntry.value:type_name -> plexspaces.common.v1.Message
-	121, // 140: plexspaces.actor.v1.GetActorStatesResponse.StatesEntry.value:type_name -> plexspaces.actor.v1.ActorState
+	135, // 138: plexspaces.actor.v1.ActorConfig.PropertiesEntry.value:type_name -> google.protobuf.Any
+	132, // 139: plexspaces.actor.v1.BulkUpdateShardGroupRequest.UpdatesEntry.value:type_name -> plexspaces.common.v1.Message
+	122, // 140: plexspaces.actor.v1.GetActorStatesResponse.StatesEntry.value:type_name -> plexspaces.actor.v1.ActorState
 	57,  // 141: plexspaces.actor.v1.ActorService.SpawnActor:input_type -> plexspaces.actor.v1.SpawnActorRequest
 	59,  // 142: plexspaces.actor.v1.ActorService.SpawnActors:input_type -> plexspaces.actor.v1.SpawnActorsRequest
 	62,  // 143: plexspaces.actor.v1.ActorService.GetActor:input_type -> plexspaces.actor.v1.GetActorRequest
@@ -9829,17 +9885,17 @@ var file_plexspaces_v1_actors_actor_runtime_proto_depIdxs = []int32{
 	65,  // 174: plexspaces.actor.v1.ActorService.ListActors:output_type -> plexspaces.actor.v1.ListActorsResponse
 	67,  // 175: plexspaces.actor.v1.ActorService.SendMessage:output_type -> plexspaces.actor.v1.SendMessageResponse
 	69,  // 176: plexspaces.actor.v1.ActorService.StreamMessages:output_type -> plexspaces.actor.v1.StreamMessageResponse
-	135, // 177: plexspaces.actor.v1.ActorService.DeleteActor:output_type -> plexspaces.common.v1.Empty
+	136, // 177: plexspaces.actor.v1.ActorService.DeleteActor:output_type -> plexspaces.common.v1.Empty
 	81,  // 178: plexspaces.actor.v1.ActorService.MonitorActor:output_type -> plexspaces.actor.v1.MonitorActorResponse
-	135, // 179: plexspaces.actor.v1.ActorService.DemonitorActor:output_type -> plexspaces.common.v1.Empty
+	136, // 179: plexspaces.actor.v1.ActorService.DemonitorActor:output_type -> plexspaces.common.v1.Empty
 	88,  // 180: plexspaces.actor.v1.ActorService.LinkActor:output_type -> plexspaces.actor.v1.LinkActorResponse
 	90,  // 181: plexspaces.actor.v1.ActorService.UnlinkActor:output_type -> plexspaces.actor.v1.UnlinkActorResponse
-	135, // 182: plexspaces.actor.v1.ActorService.NotifyActorDown:output_type -> plexspaces.common.v1.Empty
+	136, // 182: plexspaces.actor.v1.ActorService.NotifyActorDown:output_type -> plexspaces.common.v1.Empty
 	92,  // 183: plexspaces.actor.v1.ActorService.CheckActorExists:output_type -> plexspaces.actor.v1.CheckActorExistsResponse
 	85,  // 184: plexspaces.actor.v1.ActorService.GetActorStates:output_type -> plexspaces.actor.v1.GetActorStatesResponse
 	94,  // 185: plexspaces.actor.v1.ActorService.AskReply:output_type -> plexspaces.actor.v1.AskReplyResponse
 	28,  // 186: plexspaces.actor.v1.ActorService.CreateShardGroup:output_type -> plexspaces.actor.v1.CreateShardGroupResponse
-	135, // 187: plexspaces.actor.v1.ActorService.DeleteShardGroup:output_type -> plexspaces.common.v1.Empty
+	136, // 187: plexspaces.actor.v1.ActorService.DeleteShardGroup:output_type -> plexspaces.common.v1.Empty
 	31,  // 188: plexspaces.actor.v1.ActorService.GetShardGroup:output_type -> plexspaces.actor.v1.GetShardGroupResponse
 	33,  // 189: plexspaces.actor.v1.ActorService.ListShardGroups:output_type -> plexspaces.actor.v1.ListShardGroupsResponse
 	55,  // 190: plexspaces.actor.v1.ActorService.ScaleShardGroup:output_type -> plexspaces.actor.v1.ScaleShardGroupResponse
@@ -9852,7 +9908,7 @@ var file_plexspaces_v1_actors_actor_runtime_proto_depIdxs = []int32{
 	41,  // 197: plexspaces.actor.v1.ActorService.BulkUpdateShardGroup:output_type -> plexspaces.actor.v1.BulkUpdateShardGroupResponse
 	44,  // 198: plexspaces.actor.v1.ActorService.MapShardGroup:output_type -> plexspaces.actor.v1.MapShardGroupResponse
 	71,  // 199: plexspaces.actor.v1.LifecycleEventChannel.SubscribeLifecycleEvents:output_type -> plexspaces.actor.v1.ActorLifecycleEvent
-	135, // 200: plexspaces.actor.v1.LifecycleEventChannel.PublishLifecycleEvent:output_type -> plexspaces.common.v1.Empty
+	136, // 200: plexspaces.actor.v1.LifecycleEventChannel.PublishLifecycleEvent:output_type -> plexspaces.common.v1.Empty
 	171, // [171:201] is the sub-list for method output_type
 	141, // [141:171] is the sub-list for method input_type
 	141, // [141:141] is the sub-list for extension type_name
@@ -9885,7 +9941,7 @@ func file_plexspaces_v1_actors_actor_runtime_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plexspaces_v1_actors_actor_runtime_proto_rawDesc), len(file_plexspaces_v1_actors_actor_runtime_proto_rawDesc)),
 			NumEnums:      18,
-			NumMessages:   103,
+			NumMessages:   104,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

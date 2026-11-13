@@ -28,12 +28,10 @@
 //!
 //! ## Running Tests
 //! ```bash
-//! # Run all real Firecracker tests (tests will skip if prerequisites not available)
-//! cargo test -p plexspaces-firecracker --test-threads=1
+//! # These tests are #[ignore]d: run them on a prepared Linux host with /dev/kvm
+//! cargo test -p plexspaces-firecracker -- --ignored --test-threads=1
 //! ```
 
-use plexspaces_common::skip_if_unavailable;
-use plexspaces_common::test_helpers::{firecracker_available, firecracker_prerequisites_error};
 use plexspaces_firecracker::{FirecrackerApiClient, FirecrackerVm, VmConfig, VmState};
 use std::path::Path;
 use std::time::Duration;
@@ -53,14 +51,8 @@ use tokio::time::sleep;
 /// 5. Attach rootfs drive
 /// 6. Verify configuration succeeded
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_api_client_configure_vm() {
-    if !firecracker_available() {
-        if let Some(err) = firecracker_prerequisites_error() {
-            eprintln!("Skipping test: {}", err);
-        }
-        return;
-    }
-
     let vm_id = ulid::Ulid::new().to_string();
     let socket_path = format!("/tmp/firecracker-test-{}.sock", vm_id);
 
@@ -158,14 +150,8 @@ async fn test_api_client_configure_vm() {
 /// 2. Call start_instance()
 /// 3. Verify instance state is "Running"
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_api_client_start_instance() {
-    if !firecracker_available() {
-        if let Some(err) = firecracker_prerequisites_error() {
-            eprintln!("Skipping test: {}", err);
-        }
-        return;
-    }
-
     let vm_id = ulid::Ulid::new().to_string();
     let socket_path = format!("/tmp/firecracker-test-{}.sock", vm_id);
 
@@ -265,14 +251,8 @@ async fn test_api_client_start_instance() {
 /// 4. Verify VM is running
 /// 5. Stop VM
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_full_vm_lifecycle_real_firecracker() {
-    if !firecracker_available() {
-        if let Some(err) = firecracker_prerequisites_error() {
-            eprintln!("Skipping test: {}", err);
-        }
-        return;
-    }
-
     let vm_id = ulid::Ulid::new().to_string();
     let kernel_path = if Path::new("/var/lib/firecracker/vmlinux").exists() {
         "/var/lib/firecracker/vmlinux"
@@ -333,13 +313,8 @@ async fn test_full_vm_lifecycle_real_firecracker() {
 /// 3. Verify device exists
 /// 4. Delete TAP device
 #[tokio::test]
+#[ignore = "requires Linux, `ip`, and root or CAP_NET_ADMIN"]
 async fn test_tap_device_creation_real() {
-    // This test requires root privileges - skip if not running as root
-    if std::fs::metadata("/proc/1/root").is_err() && std::env::var("CI").is_err() {
-        eprintln!("Skipping test: requires root privileges");
-        return;
-    }
-
     use plexspaces_firecracker::network::{
         create_tap_device, delete_tap_device, generate_tap_name,
     };
@@ -347,23 +322,12 @@ async fn test_tap_device_creation_real() {
     let vm_id = ulid::Ulid::new().to_string();
     let tap_name = generate_tap_name(&vm_id);
 
-    // Create TAP device
-    match create_tap_device(&tap_name).await {
-        Ok(_) => {
-            // Verify device exists (if we can check)
-            // Note: Actual verification requires root and system commands
-            println!("TAP device created: {}", tap_name);
-
-            // Delete TAP device
-            delete_tap_device(&tap_name)
-                .await
-                .expect("Failed to delete TAP device");
-            println!("TAP device deleted: {}", tap_name);
-        }
-        Err(e) => {
-            eprintln!("TAP creation skipped (likely not root): {}", e);
-        }
-    }
+    create_tap_device(&tap_name)
+        .await
+        .expect("Failed to create TAP device");
+    delete_tap_device(&tap_name)
+        .await
+        .expect("Failed to delete TAP device");
 }
 
 /// Test: Application deployment to VM (placeholder)
@@ -377,8 +341,8 @@ async fn test_tap_device_creation_real() {
 /// 2. Deploy application bundle
 /// 3. Verify application is running
 #[tokio::test]
+#[ignore = "VM application deployment is not implemented (requires firecracker + /dev/kvm once it is)"]
 async fn test_application_deployment_to_vm() {
-    skip_if_unavailable!(firecracker_available(), "Firecracker");
     // TODO: Implement after application deployment layer is ready
     // This test verifies the design: VM contains entire applications, not individual actors
     assert!(true);

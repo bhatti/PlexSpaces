@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+#
+# This file is part of PlexSpaces.
+
+# Application settings of node 1 (coordinator), read from the path in APP_CONFIG_PATH. The node's
+# own release config is node1.yaml. The application spawns no coordinator actor yet, so this
+# node runs no worker pool: its role today is cluster entry point (it dials the other nodes).
+
+target_granularity_ratio = 100.0
+
+[worker_pools]
+qc = 0
+alignment = 0
+chromosome = 0
+annotation = 0
+report = 0

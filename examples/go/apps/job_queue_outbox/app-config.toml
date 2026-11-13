@@ -7,9 +7,7 @@
 # by the leader via host.CreateShardGroup(). The framework places them
 # across all available nodes automatically.
 
-name = "go-job-queue-outbox"
 version = "1.0.0"
-tenant_id = "default"
 
 [supervisor]
 strategy = "one_for_one"

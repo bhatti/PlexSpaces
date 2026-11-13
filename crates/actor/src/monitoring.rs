@@ -16,208 +16,79 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Monitoring and Observability Helpers
+//! Shard-group operation metrics.
 //!
 //! ## Purpose
-//! Centralized helper functions for metrics, tracing, and observability.
-//! This module provides reusable functions for recording metrics consistently
-//! across the codebase, reducing duplication and ensuring consistent naming.
+//! The shard-group service (`plexspaces-services`) records its per-node operation counters
+//! through these helpers so the series names and labels live in one place next to the
+//! readers in [`crate::prometheus_text`].
+//!
+//! Every series carries `node_id` (bounded by the cluster size) plus the `tenant_id` and
+//! `namespace` of the request; group and shard ids are never labels.
 
-use async_trait::async_trait;
-use std::time::Duration;
+use crate::{RequestContext, RequestContextExt};
 
-/// Record node-scoped message routing totals (Prometheus counters, hot path).
+/// Counts one increment of the shard counter `name` for the request scope on `node_id`.
 #[inline]
-pub fn record_node_messages_routed(node_id: &str) {
+fn count(name: &'static str, ctx: &RequestContext, node_id: &str) {
     metrics::counter!(
-        "plexspaces_node_messages_routed_total",
-        "node_id" => node_id.to_string()
-    )
-    .increment(1);
-}
-
-/// Record a successful local delivery on this node.
-#[inline]
-pub fn record_node_local_delivery(node_id: &str) {
-    metrics::counter!(
-        "plexspaces_node_local_deliveries_total",
-        "node_id" => node_id.to_string()
-    )
-    .increment(1);
-}
-
-/// Record a successful remote delivery initiated from this node.
-#[inline]
-pub fn record_node_remote_delivery(node_id: &str) {
-    metrics::counter!(
-        "plexspaces_node_remote_deliveries_total",
-        "node_id" => node_id.to_string()
-    )
-    .increment(1);
-}
-
-/// Record a failed delivery on this node.
-#[inline]
-pub fn record_node_failed_delivery(node_id: &str) {
-    metrics::counter!(
-        "plexspaces_node_failed_deliveries_total",
-        "node_id" => node_id.to_string()
+        name,
+        "node_id" => node_id.to_string(),
+        "tenant_id" => ctx.tenant_id().to_string(),
+        "namespace" => ctx.namespace().to_string()
     )
     .increment(1);
 }
 
 /// Shard group created on this node.
 #[inline]
-pub fn record_node_shard_groups_created(node_id: &str) {
-    metrics::counter!(
-        "plexspaces_node_shard_groups_created_total",
-        "node_id" => node_id.to_string()
-    )
-    .increment(1);
+pub fn record_node_shard_groups_created(ctx: &RequestContext, node_id: &str) {
+    count("plexspaces_actor_shard_groups_created_total", ctx, node_id);
 }
 
 /// Message sent to a shard actor from this node.
 #[inline]
-pub fn record_node_shard_messages_sent(node_id: &str) {
-    metrics::counter!(
-        "plexspaces_node_shard_messages_sent_total",
-        "node_id" => node_id.to_string()
-    )
-    .increment(1);
+pub fn record_node_shard_messages_sent(ctx: &RequestContext, node_id: &str) {
+    count("plexspaces_actor_shard_messages_sent_total", ctx, node_id);
 }
 
 /// Message received from shard processing on this node.
 #[inline]
-pub fn record_node_shard_messages_received(node_id: &str) {
-    metrics::counter!(
-        "plexspaces_node_shard_messages_received_total",
-        "node_id" => node_id.to_string()
-    )
-    .increment(1);
+pub fn record_node_shard_messages_received(ctx: &RequestContext, node_id: &str) {
+    count("plexspaces_actor_shard_messages_received_total", ctx, node_id);
 }
 
 /// Shard collective operation on this node.
 #[inline]
-pub fn record_node_shard_operation(node_id: &str) {
-    metrics::counter!(
-        "plexspaces_node_shard_operations_total",
-        "node_id" => node_id.to_string()
-    )
-    .increment(1);
+pub fn record_node_shard_operation(ctx: &RequestContext, node_id: &str) {
+    count("plexspaces_actor_shard_operations_total", ctx, node_id);
 }
 
 /// Failed shard collective operation on this node.
 #[inline]
-pub fn record_node_shard_operation_failed(node_id: &str) {
-    metrics::counter!(
-        "plexspaces_node_shard_operations_failed_total",
-        "node_id" => node_id.to_string()
-    )
-    .increment(1);
+pub fn record_node_shard_operation_failed(ctx: &RequestContext, node_id: &str) {
+    count("plexspaces_actor_shard_operations_failed_total", ctx, node_id);
 }
 
-/// Trait for accessing node connection information
-///
-/// This allows components to access node connection information (connected nodes list)
-/// without directly depending on the Node type.
-#[async_trait]
-pub trait NodeConnectionInfo: Send + Sync {
-    /// Get list of connected node IDs (as strings)
-    async fn connected_nodes(&self) -> Vec<String>;
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_metrics::{keys, series_label_keys};
 
-/// Record message routing R.E.D. metrics (unified Prometheus pipeline, namespace dimension).
-///
-/// Must stay aligned with `plexspaces_services::metrics_service::record_message_routing_red`
-/// (core cannot depend on services, so names and labels are duplicated intentionally).
-pub fn record_message_routing_metrics(
-    actor_id: &str,
-    namespace: &str,
-    duration: Duration,
-    success: bool,
-    error_type: Option<&str>,
-) {
-    let ns = if namespace.is_empty() {
-        "default".to_string()
-    } else {
-        namespace.to_string()
-    };
-    let dur = duration.as_secs_f64();
-    metrics::counter!("plexspaces_messages_routed_total", "namespace" => ns.clone()).increment(1);
-    if success {
-        metrics::histogram!(
-            "plexspaces_message_routing_duration_seconds",
-            "namespace" => ns.clone(),
-        )
-        .record(dur);
-    } else {
-        let et = error_type.unwrap_or("unknown").to_string();
-        metrics::counter!(
-            "plexspaces_messages_failed_total",
-            "namespace" => ns.clone(),
-            "error_type" => et,
-        )
-        .increment(1);
-        metrics::histogram!(
-            "plexspaces_message_routing_duration_seconds",
-            "namespace" => ns,
-        )
-        .record(dur);
-    }
+    #[test]
+    fn shard_counters_carry_node_tenant_and_namespace_only() {
+        let ctx = RequestContext::new_without_auth("t1".into(), "ns1".into());
+        let series = series_label_keys(|| {
+            record_node_shard_groups_created(&ctx, "n1");
+            record_node_shard_messages_sent(&ctx, "n1");
+            record_node_shard_messages_received(&ctx, "n1");
+            record_node_shard_operation(&ctx, "n1");
+            record_node_shard_operation_failed(&ctx, "n1");
+        });
 
-    if success {
-        if tracing::enabled!(tracing::Level::TRACE) {
-            tracing::trace!(
-                actor_id = %actor_id,
-                duration_ms = duration.as_millis(),
-                "Message routed successfully"
-            );
+        assert_eq!(series.len(), 5);
+        for (name, label_keys) in series {
+            assert_eq!(label_keys, [keys(&["namespace", "node_id", "tenant_id"])], "{name}");
         }
-    } else {
-        tracing::error!(
-            actor_id = %actor_id,
-            duration_ms = duration.as_millis(),
-            error_type = error_type.unwrap_or("unknown"),
-            "Message routing failed"
-        );
     }
-}
-
-/// Record connection metrics
-///
-///
-/// ## Arguments
-/// * `node_id` - Node ID
-/// * `remote_node_id` - Remote node ID
-/// * `event_type` - Event type ("connected", "disconnected", "error")
-/// * `duration` - Connection duration (if applicable)
-pub fn record_connection_metrics(
-    node_id: &str,
-    remote_node_id: &str,
-    event_type: &str,
-    duration: Option<Duration>,
-) {
-    metrics::counter!(
-        "plexspaces_connections_total",
-        "node_id" => node_id.to_string(),
-        "remote_node_id" => remote_node_id.to_string(),
-        "event_type" => event_type.to_string(),
-    )
-    .increment(1);
-
-    if let Some(dur) = duration {
-        metrics::histogram!(
-            "plexspaces_connection_duration_seconds",
-            "node_id" => node_id.to_string(),
-            "remote_node_id" => remote_node_id.to_string(),
-        )
-        .record(dur.as_secs_f64());
-    }
-
-    tracing::info!(
-        node_id = %node_id,
-        remote_node_id = %remote_node_id,
-        event_type = %event_type,
-        "Connection event"
-    );
 }

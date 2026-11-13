@@ -43,22 +43,43 @@ When auth is disabled (e.g., development mode with `NodeBuilder::with_auth_disab
 
 The tenant ID is extracted from the JWT at upgrade time and associated with the session for the lifetime of the connection.
 
+### Session cutoff
+
+A session does not outlive its token. With authentication on, the node ends it with a WebSocket close frame with code 1008 (policy violation):
+
+| Reason | When |
+|--------|------|
+| `token expired` | The token's `exp` passed. The deadline is fixed at upgrade from the node clock, so later clock steps do not move it; a frame handler or revocation lookup still running at `exp` is dropped. |
+| `token revoked` | A token with a `jti` (an API token) is rechecked against the revocation list every 60 seconds and was found revoked. The revocation cache has a 5 s TTL, so a revocation takes effect within about 65 s. |
+
+A recheck that fails (lookup error) keeps the session open and increments `plexspaces_ws_revocation_recheck_errors_total`. Session tokens carry no `jti`, so they end at `exp` only. With authentication off there is no cutoff.
+
+Clients should reconnect with a fresh token when they receive close code 1008. Every session end is counted in `plexspaces_ws_sessions_closed_total{reason}` (`client`, `expired`, `revoked`, `error`); see [Metrics](metrics.md) and [Security: WebSocket upgrade](security.md#websocket-upgrade-ws) for the design.
+
 ## Wire Protocol
 
-All frames use **binary Protobuf** encoding of the `WsFrame` message (defined in `proto/plexspaces/transport/ws/v1/websocket.proto`):
+All frames use **binary Protobuf** encoding of the `WsFrame` message (defined in `proto/plexspaces/v1/transport/websocket.proto`):
 
 ```protobuf
 message WsFrame {
   string request_id = 1;   // echoed back in responses for correlation
   oneof payload {
-    NodeRegistration     node_register      = 10;
-    WsNodeRegisterAck    node_register_ack  = 11;
-    SendMessageRequest   tell               = 20;
-    AskReplyRequest      ask                = 21;
-    AskReplyResponse     ask_response       = 22;
-    SendHeartbeatRequest heartbeat          = 30;
-    WsHeartbeatAck       heartbeat_ack      = 31;
-    WsError              error              = 99;
+    // Actor operations
+    SendMessageRequest      tell               = 10;
+    SendMessageResponse     tell_response      = 11;
+    AskReplyRequest         ask                = 12;
+    AskReplyResponse        ask_response       = 13;
+    // Node operations
+    NodeRegistration        node_register      = 20;
+    WsNodeRegisterAck       node_register_ack  = 21;
+    PingRequest             node_ping          = 22;
+    PingResponse            node_ping_response = 23;
+    SendHeartbeatRequest    heartbeat          = 24;
+    SendHeartbeatResponse   heartbeat_ack      = 25;
+    GetMetricsRequest       metrics_request    = 26;
+    NodeMetrics             metrics_response   = 27;
+    // Control
+    WsError                 error              = 30;
   }
 }
 ```
@@ -90,13 +111,13 @@ Client                              Server
 ```protobuf
 // ws_frame.payload = node_register
 NodeRegistration {
-  node_id:      string  // empty → server assigns a ULID
-  node_address: string  // informational; not used for routing
-  capabilities: map     // optional
+  node_id:      string  // a suggested name; empty → server uses a ULID
+  node_address: string  // ignored; the server stores ws://<assigned id>
+  capabilities: map     // optional; "cluster" is dropped
 }
 ```
 
-If `node_id` is empty, the server assigns a random ULID and returns it in the ack.
+The node never uses `node_id` verbatim. It assigns `thin:{tenant}:{node_id}` (a ULID in place of an empty `node_id`) and returns that id in the ack; use `assigned_node_id` wherever the id is needed (WsRegistry lookups, virtual-actor routing). See [Security](security.md#thin-node-registration).
 
 ### NodeRegisterAck frame
 
@@ -108,6 +129,8 @@ WsNodeRegisterAck {
   error_message:    string  // non-empty on failure
 }
 ```
+
+A client id outside `[A-Za-z0-9._-]` (for example one with `:` or `@`), longer than 128 bytes or only dots is refused with `success=false`, an empty `assigned_node_id`, `error_message = "invalid node_id: ..."` and a close frame (1008). An id that is already connected gets a `WsError` (code 9, "already registered") instead. See [Security](security.md#thin-node-registration).
 
 ## Thin Nodes
 
@@ -147,7 +170,7 @@ On the server side, `WsActorTransportClient` registers a `oneshot::Sender` keyed
 ```
 Client                              Server
   │── WsFrame{heartbeat: SendHeartbeatRequest} ►│
-  │◄─ WsFrame{heartbeat_ack: WsHeartbeatAck} ───│
+  │◄─ WsFrame{heartbeat_ack: SendHeartbeatResponse} ───│
 ```
 
 The heartbeat ack echoes back the `request_id` for liveness verification.
@@ -168,7 +191,8 @@ let ws_reg = node.service_locator().get_ws_registry().await
     .expect("WsRegistry registered after Node::start()");
 
 // Check if a thin node is connected
-let connected = ws_reg.is_connected("my-thin-node-id").await;
+// (the id is the assigned one: "thin:{tenant}:{client id}")
+let connected = ws_reg.is_connected("thin:acme:my-thin-node-id").await;
 
 // List all thin node IDs
 let thin_nodes: Vec<String> = ws_reg.list_thin_nodes().await;
@@ -205,7 +229,7 @@ write.send(Message::Binary(reg.encode_to_vec().into())).await?;
 let msg = read.next().await.unwrap()?;
 let ack = WsFrame::decode(msg.into_data().as_ref())?;
 // ack.request_id == "handshake-1"
-// ack.payload == Some(NodeRegisterAck { success: true, assigned_node_id: "my-thin-node" })
+// ack.payload == Some(NodeRegisterAck { success: true, assigned_node_id: "thin:<tenant>:my-thin-node" })
 ```
 
 ## Node Ping and Resource Hints
@@ -261,12 +285,19 @@ identity:
 
 ```typescript
 // Stable convention: "<username>.io"
-// Same node_id every session → virtual actor routes to alice's thin node reliably.
+// Same client id every session → the node assigns the same `thin:<tenant>:alice.io`, which is
+// stable inside the tenant, so virtual actor routes to alice's thin node reliably.
 const client = new WsThinClient({ wsUrl, nodeId: `${username}.io`, namespace });
 ```
 
-If the previous session is still alive (TCP close not yet propagated), the server
-rejects the duplicate. Wait briefly and retry:
+With authentication on, a reconnect by the SAME user (the `sub` of the token) replaces the
+old session: the node ends the old session (close frame 1008, "session replaced"), waits until
+it is closed and unregistered (at most 30 seconds), then acks the new one, so no retry is
+needed. A different user of the tenant, and any reconnect with authentication off (there is no
+user to tell the owner from a stranger), is refused with the duplicate error while the old
+session is alive; a session that stopped heartbeating is ended by the node's reaper (close frame
+1008, "stale session") within its timeout plus one 60 second scan. For those cases wait briefly
+and retry:
 
 ```typescript
 try {
@@ -295,7 +326,7 @@ const client = new WsThinClient({
 
 // Connect and register as a thin node
 const nodeId = await client.connect();
-console.log('assigned node_id:', nodeId);  // echoes back the nodeId you sent
+console.log('assigned node_id:', nodeId);  // the node's id: thin:<tenant>:<nodeId you sent>
 
 // Fire-and-forget tell
 await client.tell('MyActor//MyActorType::default@<leaderNodeId>', 'my_op', { key: 'value' });
@@ -363,9 +394,11 @@ class WsThinClient {
 | client→server | `ask` | field 12 | `AskReplyRequest` |
 | server→client | `ask_response` | field 13 | `AskReplyResponse` |
 | client→server | `heartbeat` | field 24 | `SendHeartbeatRequest` |
-| server→client | `heartbeat_ack` | field 25 | `WsHeartbeatAck` |
+| server→client | `heartbeat_ack` | field 25 | `SendHeartbeatResponse` |
 | client→server | `node_ping` | field 22 | `PingRequest` |
 | server→client | `node_ping_response` | field 23 | `PingResponse` |
+| client→server | `metrics_request` | field 26 | `GetMetricsRequest` |
+| server→client | `metrics_response` | field 27 | `NodeMetrics` |
 | server→client | `error` | field 30 | `WsError` |
 
 The `WsThinClient` auto-heartbeats every 25 seconds to keep the session alive.

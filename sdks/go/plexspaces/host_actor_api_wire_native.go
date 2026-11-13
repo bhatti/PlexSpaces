@@ -96,6 +96,11 @@ func hostDecodeApplicationMetricsResponse(raw string) (ApplicationMetrics, error
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return ApplicationMetrics{}, err
 	}
+	return nativeApplicationMetrics(m), nil
+}
+
+// nativeApplicationMetrics reads the JSON shape of ApplicationMetrics.
+func nativeApplicationMetrics(m map[string]any) ApplicationMetrics {
 	return ApplicationMetrics{
 		SupervisorCount: nativeUint64Field(m, "supervisor_count"),
 		UptimeSeconds:   nativeUint64Field(m, "uptime_seconds"),
@@ -106,7 +111,7 @@ func hostDecodeApplicationMetricsResponse(raw string) (ApplicationMetrics, error
 		LatencyMaxMs:    nativeUint64Map(m["latency_max_ms"]),
 		LatencySamples:  nativeUint64Map(m["latency_samples"]),
 		ActorCounts:     nativeUint64Map(m["actor_counts"]),
-	}, nil
+	}
 }
 
 func hostDecodeApplicationGetStatusResponse(raw string) (ApplicationStatus, error) {
@@ -115,14 +120,21 @@ func hostDecodeApplicationGetStatusResponse(raw string) (ApplicationStatus, erro
 		return ApplicationStatus{}, err
 	}
 	out := ApplicationStatus{
+		Error:       nativeStrField(m, "error"),
 		NodeID:      nativeStrField(m, "node_id"),
 		NodeAddress: nativeStrField(m, "node_address"),
 	}
 	if app, ok := m["application"].(map[string]any); ok {
 		out.ApplicationID = nativeStrField(app, "application_id")
 		out.ApplicationName = nativeStrField(app, "name")
+		out.TenantID = nativeStrField(app, "tenant_id")
 		out.ApplicationVersion = nativeStrField(app, "version")
 		out.StatusCode = nativeStrField(app, "status")
+		out.Namespace = nativeStrField(app, "namespace")
+		if metrics, ok := app["metrics"].(map[string]any); ok {
+			decoded := nativeApplicationMetrics(metrics)
+			out.Metrics = &decoded
+		}
 	}
 	return out, nil
 }

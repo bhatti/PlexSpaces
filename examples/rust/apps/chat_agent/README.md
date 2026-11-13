@@ -14,7 +14,7 @@ A minimal chat agent demonstrating **Cloudflare Agents SDK equivalence** in Plex
 | `await this.state.storage.setAlarm(ts)` | `alarm_set(ts)` |
 | `async onAlarm() { ... }` | `handle "msg_type == __alarm__"` |
 | `connection.send(reply)` | return `Vec<u8>` (JSON-encoded) |
-| `env.AI` binding in wrangler.toml | `[service_links.llm-link]` in app-config.toml |
+| `env.AI` binding in wrangler.toml | `[[required_service_links]]` (`link_name = "llm-link"`) in app-config.toml, with `llm-link` defined under `runtime.service_links` in `release.yaml` / `release-auth.yaml` |
 | Durable Object per-agent | `virtual_actor` + `reminder` facets |
 
 ## Features

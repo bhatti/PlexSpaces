@@ -37,18 +37,67 @@ pub enum TenantRepositoryError {
     Database(String),
     #[error("Not found: {0}")]
     NotFound(String),
+    #[error("Invalid tenant name: {0}")]
+    InvalidName(String),
+}
+
+/// Rows read per page when the stored tenants are checked at startup.
+const RESERVED_NAME_CHECK_PAGE: i32 = 200;
+
+/// Fails when a stored tenant row carries a name the platform reserves
+/// (`plexspaces_common::RESERVED_TENANT_NAMES`) or one that is no valid tenant name.
+///
+/// The node runs this once at startup and REFUSES to start on an error. The message names the
+/// offending row (slug and id) so the operator can rename or delete it. `auth_enabled` is the
+/// node's authentication mode: with it off a `default` row is usable.
+///
+/// Decision: refuse to start, with no migration that renames the row; the operator decides what
+/// the tenant becomes (docs/security.md, "Reserved tenant names").
+///
+/// # Errors
+/// [`TenantRepositoryError::InvalidName`] naming the first offending row;
+/// [`TenantRepositoryError::Database`] when the rows cannot be read.
+pub async fn refuse_reserved_tenant_rows(
+    pool: SqlitePool,
+    auth_enabled: bool,
+) -> Result<(), TenantRepositoryError> {
+    let repo = SqlTenantRepository::new(pool, auth_enabled);
+    let mut offset = 0;
+    loop {
+        let (tenants, total) = repo.list_tenants(offset, RESERVED_NAME_CHECK_PAGE).await?;
+        for tenant in &tenants {
+            if let Err(reason) =
+                plexspaces_common::validate_tenant_name(&tenant.slug, auth_enabled)
+            {
+                return Err(TenantRepositoryError::InvalidName(format!(
+                    "stored tenant row (slug '{}', id '{}') is not usable: {reason}; rename or \
+                     delete the row before starting the node",
+                    tenant.slug, tenant.tenant_id
+                )));
+            }
+        }
+        offset += RESERVED_NAME_CHECK_PAGE;
+        if tenants.is_empty() || offset >= total {
+            return Ok(());
+        }
+    }
 }
 
 pub struct SqlTenantRepository {
     pool: SqlitePool,
+    /// The node's authentication mode; with it off a `default` tenant can be created.
+    auth_enabled: bool,
     // Cached total count; -1 means uninitialized (will be loaded on first list_tenants call).
     cached_total: AtomicI32,
 }
 
 impl SqlTenantRepository {
-    pub fn new(pool: SqlitePool) -> Self {
+    /// `auth_enabled` is the node's authentication mode, passed to
+    /// `validate_tenant_name` on creation like at every other door (docs/security.md).
+    pub fn new(pool: SqlitePool, auth_enabled: bool) -> Self {
         Self {
             pool,
+            auth_enabled,
             cached_total: AtomicI32::new(-1),
         }
     }
@@ -83,6 +132,8 @@ impl TenantRepository for SqlTenantRepository {
         slug: &str,
         display_name: &str,
     ) -> Result<(Tenant, bool), TenantRepositoryError> {
+        plexspaces_common::validate_tenant_name(slug, self.auth_enabled)
+            .map_err(|e| TenantRepositoryError::InvalidName(e.to_string()))?;
         let existing = sqlx::query("SELECT * FROM tenants WHERE slug = ?")
             .bind(slug)
             .fetch_optional(&self.pool)
@@ -115,8 +166,13 @@ impl TenantRepository for SqlTenantRepository {
     }
 
     async fn get_tenant(&self, tenant_id: &str) -> Result<Option<Tenant>, TenantRepositoryError> {
-        // Search by primary key first, then by slug (JWT tenant_id claim is the slug).
-        let row = sqlx::query("SELECT * FROM tenants WHERE tenant_id = ? OR slug = ?")
+        // The slug wins over the id (the JWT tenant claim is the slug), so a row whose id equals
+        // another row's slug can never shadow it.
+        let row = sqlx::query(
+            "SELECT * FROM tenants WHERE slug = ? OR tenant_id = ? \
+             ORDER BY slug = ? DESC LIMIT 1",
+        )
+            .bind(tenant_id)
             .bind(tenant_id)
             .bind(tenant_id)
             .fetch_optional(&self.pool)
@@ -140,7 +196,10 @@ impl TenantRepository for SqlTenantRepository {
             self.cached_total.store(total, Ordering::Relaxed);
         }
 
-        let rows = sqlx::query("SELECT * FROM tenants ORDER BY created_at DESC LIMIT ? OFFSET ?")
+        // `tenant_id` breaks ties of the second-resolution timestamp, so pages never overlap.
+        let rows = sqlx::query(
+            "SELECT * FROM tenants ORDER BY created_at DESC, tenant_id LIMIT ? OFFSET ?",
+        )
             .bind(limit)
             .bind(offset)
             .fetch_all(&self.pool)
@@ -180,7 +239,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_or_create_creates_new_tenant() {
         let pool = setup().await;
-        let repo = SqlTenantRepository::new(pool);
+        let repo = SqlTenantRepository::new(pool, true);
         let (tenant, created) = repo
             .get_or_create_by_slug("acme", "Acme Corp")
             .await
@@ -194,7 +253,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_or_create_returns_existing_tenant() {
         let pool = setup().await;
-        let repo = SqlTenantRepository::new(pool);
+        let repo = SqlTenantRepository::new(pool, true);
         let (t1, _) = repo
             .get_or_create_by_slug("acme", "Acme Corp")
             .await
@@ -210,7 +269,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_tenants_paginated() {
         let pool = setup().await;
-        let repo = SqlTenantRepository::new(pool);
+        let repo = SqlTenantRepository::new(pool, true);
         repo.get_or_create_by_slug("a", "A").await.unwrap();
         repo.get_or_create_by_slug("b", "B").await.unwrap();
         repo.get_or_create_by_slug("c", "C").await.unwrap();
@@ -219,10 +278,102 @@ mod tests {
         assert_eq!(tenants.len(), 2);
     }
 
+    async fn insert_raw(pool: &SqlitePool, slug: &str) {
+        sqlx::query("INSERT INTO tenants (tenant_id, slug) VALUES (?, ?)")
+            .bind(format!("id-{slug}"))
+            .bind(slug)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_accepts_stored_tenants_with_usable_names() {
+        let pool = setup().await;
+        let repo = SqlTenantRepository::new(pool.clone(), true);
+        repo.get_or_create_by_slug("acme", "Acme").await.unwrap();
+        repo.get_or_create_by_slug("globex", "Globex").await.unwrap();
+        refuse_reserved_tenant_rows(pool, true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_a_default_row_only_when_authentication_is_on() {
+        let pool = setup().await;
+        insert_raw(&pool, "default").await;
+        refuse_reserved_tenant_rows(pool.clone(), false).await.unwrap();
+        assert!(refuse_reserved_tenant_rows(pool, true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn startup_matches_reserved_names_ignoring_case() {
+        let pool = setup().await;
+        insert_raw(&pool, "SYSTEM").await;
+        assert!(refuse_reserved_tenant_rows(pool, false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_a_stored_row_with_a_reserved_name_and_names_the_row() {
+        for reserved in plexspaces_common::RESERVED_TENANT_NAMES {
+            let pool = setup().await;
+            insert_raw(&pool, "acme").await;
+            insert_raw(&pool, reserved).await;
+            let message = match refuse_reserved_tenant_rows(pool, true).await {
+                Err(TenantRepositoryError::InvalidName(message)) => message,
+                other => panic!("{reserved}: {other:?}"),
+            };
+            assert!(message.contains(&format!("slug '{reserved}'")), "{message}");
+            assert!(message.contains(&format!("id 'id-{reserved}'")), "{message}");
+            assert!(!message.contains("acme"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_startup_check_reads_every_page() {
+        let pool = setup().await;
+        for n in 0..RESERVED_NAME_CHECK_PAGE + 1 {
+            insert_raw(&pool, &format!("tenant-{n}")).await;
+        }
+        refuse_reserved_tenant_rows(pool.clone(), true).await.unwrap();
+        // The bad row sorts anywhere (order is by creation time); it is found on the last page too.
+        insert_raw(&pool, "system").await;
+        assert!(refuse_reserved_tenant_rows(pool, true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn get_tenant_prefers_the_slug_over_an_id_equal_to_it() {
+        let pool = setup().await;
+        sqlx::query("INSERT INTO tenants (tenant_id, slug) VALUES ('aaa', 'other')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tenants (tenant_id, slug) VALUES ('zzz', 'aaa')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let repo = SqlTenantRepository::new(pool, true);
+        assert_eq!(repo.get_tenant("aaa").await.unwrap().unwrap().tenant_id, "zzz");
+        assert_eq!(repo.get_tenant("other").await.unwrap().unwrap().tenant_id, "aaa");
+    }
+
+    #[tokio::test]
+    async fn creating_the_default_tenant_follows_the_authentication_mode() {
+        let auth_on = SqlTenantRepository::new(setup().await, true);
+        assert!(matches!(
+            auth_on.get_or_create_by_slug("default", "default").await,
+            Err(TenantRepositoryError::InvalidName(_))
+        ));
+        let auth_off = SqlTenantRepository::new(setup().await, false);
+        let (tenant, created) = auth_off.get_or_create_by_slug("default", "default").await.unwrap();
+        assert!(created);
+        assert_eq!(tenant.slug, "default");
+        // Names that are never usable stay refused with authentication off.
+        assert!(auth_off.get_or_create_by_slug("system", "system").await.is_err());
+    }
+
     #[tokio::test]
     async fn test_get_tenant_not_found() {
         let pool = setup().await;
-        let repo = SqlTenantRepository::new(pool);
+        let repo = SqlTenantRepository::new(pool, true);
         let result = repo.get_tenant("nonexistent").await.unwrap();
         assert!(result.is_none());
     }

@@ -25,33 +25,18 @@
 // languages.
 //
 // ## Integration
-// - `crates/node/src/shutdown_coordinator.rs` → `ShutdownErrorCode`
-// - `crates/node/src/health/checker.rs` → `HealthCheckErrorCode`
+// - `crates/service-traits/src/health.rs` → `HealthCheckErrorCode` (re-exported by the actor
+//   crate as `plexspaces_actor::health_checker`)
 // - `crates/scheduler/src/background.rs` → `BackgroundSchedulerErrorCode`
 // - `crates/scheduler/src/capacity_tracker.rs` → `CapacityTrackerErrorCode`
 // - `crates/scheduler/src/node_selector.rs` → `NodeSelectionErrorCode`
 // - `crates/scheduler/src/task_router.rs` → `TaskRouterErrorCode`
-// - `crates/common/src/release_parser/mod.rs` → `ReleaseErrorCode`
 
 syntax = "proto3";
 
 package plexspaces.node.v1;
 
 option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
-
-// Shutdown coordinator error codes
-enum ShutdownErrorCode {
-  SHUTDOWN_ERROR_UNSPECIFIED = 0;
-
-  // A shutdown phase failed (phase name + error in message)
-  SHUTDOWN_ERROR_PHASE_FAILED = 1;
-
-  // Shutdown sequence timed out
-  SHUTDOWN_ERROR_TIMEOUT = 2;
-
-  // Other shutdown error
-  SHUTDOWN_ERROR_OTHER = 3;
-}
 
 // Health check error codes
 enum HealthCheckErrorCode {
@@ -124,6 +109,7 @@ enum TaskRouterErrorCode {
 
   // Routing strategy is not valid for this request
   TASK_ROUTER_ERROR_INVALID_STRATEGY = 4;
-}
 
-// Release parser error codes are defined in release.proto (ReleaseErrorCode).
+  // The request context carries no tenant id
+  TASK_ROUTER_ERROR_MISSING_TENANT = 5;
+}

@@ -4,13 +4,31 @@
 // Intermediate YAML structures for parsing ReleaseSpec from YAML
 //
 // Fields are read through Serde deserialization, not direct field access.
-#![allow(dead_code)]
+//
+// Design decision: every struct rejects unknown keys, so a misspelled or removed option (for
+// example a stale `locks_backend`) fails the load naming the key. Serde ignores unknown keys by
+// default, which let whole `*_backend` blocks sit in a shipped file for releases without
+// doing anything, and would let a removed security option (an HS256 `secret`) look honoured.
+// Rejected alternative: warning on unknown keys; nobody reads startup warnings for a config
+// that appears to work. Consequence: renaming or removing a key here breaks existing files,
+// which is the point; update the shipped YAML and docs in the same change.
+//
+// Design decision: a key belongs here only if conversion reads it. `authz_config`,
+// `api_keys` and `service_identity.public_key` were parsed and dropped (authorization is the
+// built-in policy table; API tokens are signed JWTs), and a blanket `allow(dead_code)` hid it.
+// They now fail the load as unknown keys. Rejected alternative: keeping them for "forward
+// compatibility", which is the silent-no-op trap the unknown-field rule exists to prevent.
 
+use plexspaces_common::release_config::{
+    DEFAULT_SHUTDOWN_GLOBAL_TIMEOUT_SECONDS, DEFAULT_SHUTDOWN_GRACE_PERIOD_SECONDS,
+    DEFAULT_SHUTDOWN_GRPC_DRAIN_TIMEOUT_SECONDS,
+};
 use serde::Deserialize;
 use std::collections::HashMap;
 
 /// Intermediate YAML representation for ReleaseSpec
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReleaseYaml {
     pub name: String,
     pub version: String,
@@ -29,6 +47,7 @@ pub struct ReleaseYaml {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeConfigYaml {
     pub id: String,
     #[serde(rename = "listen_address", alias = "listen_addr")]
@@ -41,6 +60,7 @@ pub struct NodeConfigYaml {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeConfigYaml {
     #[serde(default)]
     pub grpc: GrpcConfigYaml,
@@ -55,6 +75,20 @@ pub struct RuntimeConfigYaml {
     pub db: Option<SharedRelationalDbConfigYaml>,
     #[serde(default)]
     pub locks_provider: Option<StorageProviderConfigYaml>,
+    /// TupleSpace storage provider; unset means in-memory spaces
+    #[serde(default)]
+    pub tuplespace_provider: Option<StorageProviderConfigYaml>,
+    /// Key-value storage provider; unset means the shared database
+    #[serde(default)]
+    pub keyvalue_provider: Option<StorageProviderConfigYaml>,
+    /// Workflow storage provider (sqlite, postgres or dynamodb; Redis is refused when the
+    /// storage is opened); unset means the shared database
+    #[serde(default)]
+    pub workflow_provider: Option<StorageProviderConfigYaml>,
+    /// Workflow runner settings (stale threshold, scan and heartbeat intervals, concurrency,
+    /// drain); unset means every default
+    #[serde(default)]
+    pub workflow_runner: Option<WorkflowRunnerConfigYaml>,
     /// Channel provider type (e.g., "in_memory", "redis", "kafka", "postgres")
     #[serde(default)]
     pub channel_provider: Option<String>,
@@ -70,9 +104,45 @@ pub struct RuntimeConfigYaml {
     /// Named outbound service links available through ServiceLocator.
     #[serde(default)]
     pub service_links: Vec<ServiceLinkConfigYaml>,
+    /// Histogram quantiles; empty uses the recorder defaults (p50/p90).
+    #[serde(default)]
+    pub metrics: MetricsConfigYaml,
+}
+
+/// `runtime.workflow_runner`; a key left out (or 0) takes the default of the proto message
+/// `WorkflowRunnerConfig`
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowRunnerConfigYaml {
+    #[serde(default)]
+    pub stale_threshold_seconds: u32,
+    #[serde(default)]
+    pub scan_interval_seconds: u32,
+    #[serde(default)]
+    pub heartbeat_interval_seconds: u32,
+    #[serde(default)]
+    pub max_concurrent_runs: u32,
+    #[serde(default)]
+    pub max_concurrent_resumes: u32,
+    #[serde(default)]
+    pub drain_seconds: u32,
+    #[serde(default)]
+    pub max_resume_attempts: u32,
+    #[serde(default)]
+    pub resume_backoff_initial_seconds: u32,
+    #[serde(default)]
+    pub resume_backoff_max_seconds: u32,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfigYaml {
+    #[serde(default)]
+    pub quantiles: Vec<f64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceLinkConfigYaml {
     #[serde(default)]
     pub name: String,
@@ -92,9 +162,13 @@ pub struct ServiceLinkConfigYaml {
     pub bearer_token_env_var: Option<String>,
     #[serde(default)]
     pub policy_template: Option<String>,
+    /// Tenants whose applications may use the link; empty allows every tenant.
+    #[serde(default)]
+    pub allowed_tenants: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct GrpcConfigYaml {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -106,9 +180,28 @@ pub struct GrpcConfigYaml {
     pub keepalive_interval_seconds: u64,
     #[serde(default)]
     pub middleware: Vec<MiddlewareConfigYaml>,
+    /// Wire compression for node gRPC; absent means off.
+    #[serde(default)]
+    pub compression: Option<GrpcCompressionYaml>,
+    /// Browser origins allowed cross-origin access; absent or empty means same-origin only.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
+}
+
+/// `runtime.grpc.compression` in release.yaml.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct GrpcCompressionYaml {
+    /// `off`, `accept_only` or `enabled`.
+    #[serde(default)]
+    pub mode: String,
+    /// `gzip` (default) or `zstd`.
+    #[serde(default)]
+    pub algorithm: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MiddlewareConfigYaml {
     #[serde(rename = "type")]
     pub type_: String,
@@ -119,6 +212,7 @@ pub struct MiddlewareConfigYaml {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct HealthConfigYaml {
     #[serde(default = "default_heartbeat_interval")]
     pub heartbeat_interval_seconds: u64,
@@ -129,6 +223,7 @@ pub struct HealthConfigYaml {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityConfigYaml {
     #[serde(default)]
     pub service_identity: Option<ServiceIdentityYaml>,
@@ -137,19 +232,22 @@ pub struct SecurityConfigYaml {
     #[serde(default)]
     pub jwt: Option<JwtConfigYaml>,
     #[serde(default)]
-    pub api_keys: Vec<ApiKeyYaml>,
-    #[serde(default)]
     pub authn_config: Option<AuthnConfigYaml>,
-    #[serde(default)]
-    pub authz_config: Option<AuthzConfigYaml>,
     #[serde(default)]
     pub oidc: Option<OidcConfigYaml>,
     /// When true, disables JWT/mTLS auth (for local testing). Also set via PLEXSPACES_DISABLE_AUTH=1.
     #[serde(default)]
     pub disable_auth: bool,
+    /// Allow the node token over plaintext node-to-node connections (development only).
+    #[serde(default)]
+    pub allow_insecure_node_transport: bool,
+    /// Allow disabled authentication on a non-loopback bind (development networks only).
+    #[serde(default)]
+    pub allow_unauthenticated_public_bind: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct OidcConfigYaml {
     #[serde(default)]
     pub enabled: bool,
@@ -169,17 +267,23 @@ pub struct OidcConfigYaml {
     pub admin_groups: Vec<String>,
     #[serde(default)]
     pub default_tenant_id: String,
+    /// User group (as stored on the user record, not an IdP claim) -> namespaces (names or
+    /// `"*"`) its members may reach; united with the user's own `allowed_namespaces` at each
+    /// login.
+    #[serde(default)]
+    pub group_namespaces: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceIdentityYaml {
     pub service_id: String,
     pub certificate: String,
     pub private_key: String,
-    pub public_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MtlsConfigYaml {
     #[serde(default = "default_true")]
     pub enable_mtls: bool,
@@ -193,26 +297,21 @@ pub struct MtlsConfigYaml {
     pub auto_generate_certs: bool,
     #[serde(default)]
     pub cert_dir: String,
-    #[serde(default)]
-    pub disable_auth_for_testing: bool,
 }
 
+/// Unknown keys are rejected so a removed option (an HS256 `secret`, `algorithm`) fails loudly
+/// instead of being silently ignored.
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct JwtConfigYaml {
     #[serde(default = "default_true")]
     pub enable_jwt: bool,
-    #[serde(default)]
-    pub secret: String,
     #[serde(default)]
     pub issuer: String,
     #[serde(default)]
     pub jwks_url: String,
     #[serde(default)]
     pub allowed_audiences: Vec<String>,
-    #[serde(default)]
-    pub disable_auth_for_testing: bool,
-    #[serde(default)]
-    pub algorithm: String,
     #[serde(default)]
     pub private_key_pem: String,
     #[serde(default)]
@@ -221,14 +320,8 @@ pub struct JwtConfigYaml {
     pub auto_generate_key: bool,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ApiKeyYaml {
-    pub key_id: String,
-    pub key: String,
-    pub allowed_services: Vec<String>,
-}
-
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct AuthnConfigYaml {
     #[serde(default)]
     pub jwt_config: Option<JwtConfigYaml>,
@@ -236,30 +329,25 @@ pub struct AuthnConfigYaml {
     pub mtls_config: Option<MtlsConfigYaml>,
 }
 
-#[derive(Debug, Deserialize, Default)]
-pub struct AuthzConfigYaml {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub policy_file_path: String,
-}
-
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApplicationSpecYaml {
     pub name: String,
     pub version: String,
     #[serde(default)]
     pub description: String,
-    #[serde(default)]
-    pub config_path: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub auto_start: bool,
-    #[serde(default = "default_shutdown_timeout")]
-    pub shutdown_timeout_seconds: u64,
+    /// Own limit for stopping this application. Unset or 0 means no own limit: the application
+    /// gets whatever is left of the node's grace period.
     #[serde(default)]
-    pub shutdown_strategy: String,
+    pub shutdown_timeout_seconds: u64,
+    /// Own limit for one start of this application. Unset or 0 means the manager's default.
+    #[serde(default)]
+    pub start_timeout_seconds: u64,
+    /// Registered applications of the same tenant that must run first.
     #[serde(default)]
     pub dependencies: Vec<String>,
     #[serde(default)]
@@ -267,6 +355,7 @@ pub struct ApplicationSpecYaml {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ApplicationServiceLinkRequirementYaml {
     #[serde(default, alias = "name")]
     pub link_name: String,
@@ -274,7 +363,10 @@ pub struct ApplicationServiceLinkRequirementYaml {
     pub policy_template: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+/// The `shutdown:` block. A missing block and a missing key both mean the defaults, so `Default`
+/// is spelled out: a derived one would give zeros.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShutdownConfigYaml {
     #[serde(default = "default_global_timeout")]
     pub global_timeout_seconds: u64,
@@ -284,7 +376,18 @@ pub struct ShutdownConfigYaml {
     pub grpc_drain_timeout_seconds: u64,
 }
 
+impl Default for ShutdownConfigYaml {
+    fn default() -> Self {
+        Self {
+            global_timeout_seconds: default_global_timeout(),
+            grace_period_seconds: default_grace_period(),
+            grpc_drain_timeout_seconds: default_grpc_drain_timeout(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct BlobConfigYaml {
     #[serde(default = "default_blob_backend")]
     pub backend: String,
@@ -305,6 +408,7 @@ pub struct BlobConfigYaml {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct SharedRelationalDbConfigYaml {
     pub connection_string: String,
     #[serde(default = "default_pool_size")]
@@ -316,13 +420,10 @@ pub struct SharedRelationalDbConfigYaml {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StorageProviderConfigYaml {
     #[serde(default)]
     pub provider_type: String,
-    #[serde(default)]
-    pub default_provider_type: String,
-    #[serde(default)]
-    pub in_memory: Option<InMemoryBackendConfigYaml>,
     #[serde(default)]
     pub sqlite: Option<SqliteBackendConfigYaml>,
     #[serde(default)]
@@ -330,20 +431,11 @@ pub struct StorageProviderConfigYaml {
     #[serde(default)]
     pub redis: Option<RedisBackendConfigYaml>,
     #[serde(default)]
-    pub kafka: Option<KafkaBackendConfigYaml>,
-    #[serde(default)]
-    pub nats: Option<NatsBackendConfigYaml>,
-    #[serde(default)]
     pub dynamodb: Option<DynamoDbBackendConfigYaml>,
 }
 
 #[derive(Debug, Deserialize, Default)]
-pub struct InMemoryBackendConfigYaml {
-    #[serde(default = "default_capacity")]
-    pub capacity: u64,
-}
-
-#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct SqliteBackendConfigYaml {
     pub database_path: String,
     #[serde(default = "default_true")]
@@ -351,6 +443,7 @@ pub struct SqliteBackendConfigYaml {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RedisBackendConfigYaml {
     pub url: String,
     #[serde(default = "default_pool_size")]
@@ -364,32 +457,7 @@ pub struct RedisBackendConfigYaml {
 }
 
 #[derive(Debug, Deserialize, Default)]
-pub struct KafkaBackendConfigYaml {
-    #[serde(default)]
-    pub brokers: Vec<String>,
-    #[serde(default)]
-    pub topic_prefix: String,
-    #[serde(default)]
-    pub consumer_group_prefix: String,
-    #[serde(default)]
-    pub partitions: u32,
-    #[serde(default)]
-    pub replication_factor: u32,
-}
-
-#[derive(Debug, Deserialize, Default)]
-pub struct NatsBackendConfigYaml {
-    #[serde(default)]
-    pub servers: String,
-    #[serde(default)]
-    pub subject_prefix: String,
-    #[serde(default)]
-    pub queue_group_prefix: String,
-    #[serde(default)]
-    pub jetstream_enabled: bool,
-}
-
-#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct DynamoDbBackendConfigYaml {
     pub region: String,
     #[serde(default)]
@@ -428,27 +496,19 @@ fn default_heartbeat_timeout() -> u64 {
 }
 
 fn default_global_timeout() -> u64 {
-    30
+    DEFAULT_SHUTDOWN_GLOBAL_TIMEOUT_SECONDS
 }
 
 fn default_grace_period() -> u64 {
-    5
+    DEFAULT_SHUTDOWN_GRACE_PERIOD_SECONDS
 }
 
 fn default_grpc_drain_timeout() -> u64 {
-    10
-}
-
-fn default_shutdown_timeout() -> u64 {
-    30
+    DEFAULT_SHUTDOWN_GRPC_DRAIN_TIMEOUT_SECONDS
 }
 
 fn default_pool_size() -> u32 {
     10
-}
-
-fn default_capacity() -> u64 {
-    1000
 }
 
 fn default_key_prefix() -> String {

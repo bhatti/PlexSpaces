@@ -25,9 +25,9 @@
 //! about SQL, pools, or connection strings.
 //!
 //! ## Implementations
-//! Both `SqliteChannelRepository` and `PostgresChannelRepository` live in
+//! `SqlChannelRepository` (SQLite and PostgreSQL, one implementation) lives in
 //! `sql.rs`, following the convention in `plexspaces-keyvalue` (`sql.rs`) and
-//! `plexspaces-object-registry` (`repository/sql.rs`).
+//! `plexspaces-actor` (`object_registry/repository/sql/`).
 //!
 //! ## Tenant Isolation
 //! The cache key is `(tenant_id, namespace, name)` — mirroring the kv_store

@@ -1,6 +1,4 @@
-name = "go-minihermes"
 version = "1.0.0"
-tenant_id = "default"
 seed_nodes = ["localhost:8091", "localhost:8094"]
 
 [supervisor]
@@ -147,4 +145,11 @@ args = { role = "health_monitor", poll_interval_ms = "10000" }
 facets = [
   { type = "virtual_actor", priority = 100, config = { idle_timeout = "60m", activation_strategy = "eager" } }
 ]
-tenant_id = "default"
+
+# Outbound HTTP link used by llm_gateway (default provider Ollama). http-fetch only reaches
+# declared links, and each must also be defined under runtime.service_links in the release
+# config (release.yaml / release-auth.yaml); deploy is rejected otherwise. To use another
+# provider or a tool link (openai, anthropic, http-tool, ...), define it there and add a
+# further [[required_service_links]] entry for it here.
+[[required_service_links]]
+link_name = "ollama"

@@ -43,5 +43,4 @@ Zeebe/Camunda use BPMN with service tasks, user tasks, and boundary timers for S
 
 ## References
 
-- [PLAN.md – migrating_zeebe](../../../../PLAN.md)
 - [Zeebe](https://zeebe.io), [Camunda](https://camunda.com)

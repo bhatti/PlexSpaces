@@ -17,7 +17,10 @@ version: v2
 plugins:
   # ts-proto local plugin: generates TypeScript interfaces from proto definitions.
   # Install: npm install -g ts-proto (installs protoc-gen-ts_proto)
+  # strategy: all runs the plugin once over every file; the default (per directory) re-emits
+  # the shared dependency files (google/*, buf/validate) once per directory and buf warns.
   - local: protoc-gen-ts_proto
+    strategy: all
     out: sdks/typescript/src/generated/proto
     opt:
       - esModuleInterop=true

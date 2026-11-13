@@ -7,7 +7,7 @@
 // Validates that all durability functions work correctly with JournalStorage
 //
 // NOTE: These tests are designed to run offline without network access or SSL.
-// All tests use MemoryJournalStorage (in-memory) and do not require external services.
+// All tests use SqliteJournalStorage on :memory: and do not require external services.
 
 #[cfg(feature = "component-model")]
 mod tests {
@@ -31,20 +31,99 @@ mod tests {
     async fn create_test_host_functions_with_journal() -> Arc<HostFunctions> {
         let journal_storage: Arc<dyn JournalStorage + Send + Sync> =
             Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
+        host_functions_for(journal_storage, "test-tenant")
+    }
 
-        Arc::new(HostFunctions::with_all_services(
-            None, // No message sender
-            None, // No channel service
-            None, // No keyvalue store
-            None, // No process group registry
-            None, // No lock manager
-            None, // No object registry
-            Some(journal_storage),
-            None, // No blob service
-            None, // No elastic pool service
-            None, // No outbound HTTP client
-            None, // No shared timer pool
-        ))
+    /// Host functions for one actor scope over a (possibly shared) journal storage.
+    fn host_functions_for(
+        journal_storage: Arc<dyn JournalStorage + Send + Sync>,
+        tenant_id: &str,
+    ) -> Arc<HostFunctions> {
+        Arc::new(
+            HostFunctions::with_all_services(
+                None, // No message sender
+                None, // No channel service
+                None, // No keyvalue store
+                None, // No process group registry
+                None, // No lock manager
+                None, // No object registry
+                Some(journal_storage),
+                None, // No blob service
+                None, // No elastic pool service
+                None, // No outbound HTTP client
+                None, // No shared timer pool
+            )
+            .with_tenant(tenant_id.to_string(), "test-ns".to_string()),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_same_actor_id_in_different_tenants_does_not_share_journal() {
+        let storage: Arc<dyn JournalStorage + Send + Sync> =
+            Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
+        let actor_id = ActorId::new("same-actor", "test-type", "test-ns", "test-node").unwrap();
+        let mut durability_a = DurabilityImpl::new(
+            actor_id.clone(),
+            host_functions_for(storage.clone(), "tenant-a"),
+        );
+        let mut durability_b = DurabilityImpl::new(
+            actor_id.clone(),
+            host_functions_for(storage.clone(), "tenant-b"),
+        );
+
+        durability_a
+            .persist(test_context("", ""), "a.event".to_string(), b"a".to_vec())
+            .await
+            .unwrap();
+        durability_a
+            .persist(test_context("", ""), "a.event".to_string(), b"a".to_vec())
+            .await
+            .unwrap();
+        durability_a.checkpoint(test_context("", "")).await.unwrap();
+
+        // Tenant B starts from an empty journal and has no checkpoint of its own.
+        assert_eq!(
+            durability_b.get_sequence(test_context("", "")).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            durability_b
+                .persist(test_context("", ""), "b.event".to_string(), b"b".to_vec())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            durability_a.get_sequence(test_context("", "")).await.unwrap(),
+            2
+        );
+        assert_eq!(
+            durability_b
+                .get_checkpoint_sequence(test_context("", ""))
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            durability_a
+                .get_checkpoint_sequence(test_context("", ""))
+                .await
+                .unwrap()
+                > 0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_journal_without_tenant_is_rejected() {
+        let storage: Arc<dyn JournalStorage + Send + Sync> =
+            Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
+        let actor_id = ActorId::new("no-tenant", "test-type", "test-ns", "test-node").unwrap();
+        let mut durability = DurabilityImpl::new(actor_id, host_functions_for(storage, ""));
+
+        let result = durability
+            .persist(test_context("", ""), "e".to_string(), b"x".to_vec())
+            .await;
+        assert!(result.is_err(), "empty tenant must not fall back to a default");
     }
 
     #[tokio::test]
@@ -85,7 +164,7 @@ mod tests {
         let result = durability.persist_batch(test_context("", ""), events).await;
 
         // ASSERT: Should succeed and return first sequence
-        // MemoryJournalStorage assigns sequences starting from 1 for the first event
+        // SqliteJournalStorage assigns sequences starting from 1 for the first event
         assert!(result.is_ok(), "persist_batch should succeed");
         let first_sequence = result.unwrap();
         assert_eq!(

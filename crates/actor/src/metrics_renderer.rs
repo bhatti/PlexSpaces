@@ -7,7 +7,7 @@
 //!
 //! Implementations live in higher layers (for example `plexspaces-services`) that own
 //! `metrics-exporter-prometheus`. Core depends only on this trait so `NodeMetrics` overlays
-//! can parse exposition without pulling the exporter into `plexspaces-core`.
+//! can parse exposition without pulling the exporter into `plexspaces-actor`.
 
 /// Renders Prometheus text exposition for the in-process `metrics` recorder.
 ///
@@ -18,4 +18,19 @@
 pub trait MetricsPrometheusRenderer: Send + Sync {
     /// Returns a Prometheus text exposition snapshot (possibly empty).
     fn render_prometheus_text(&self) -> String;
+}
+
+/// A renderer that always returns the same exposition text, for tests of the readers of the
+/// exposition (the dashboard, `/metrics`) that need a fixed, multi-tenant recorder without
+/// installing the process-global one.
+///
+/// Defined once here (feature `test-support`) so the crates that test those readers share it.
+#[cfg(any(test, feature = "test-support"))]
+pub struct FixedRenderer(pub &'static str);
+
+#[cfg(any(test, feature = "test-support"))]
+impl MetricsPrometheusRenderer for FixedRenderer {
+    fn render_prometheus_text(&self) -> String {
+        self.0.to_string()
+    }
 }

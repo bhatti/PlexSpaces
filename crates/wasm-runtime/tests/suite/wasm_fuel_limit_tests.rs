@@ -25,8 +25,8 @@
 #[cfg(test)]
 mod tests {
     use plexspaces_actor::ActorId;
-    use plexspaces_wasm_runtime::{ResourceLimits, WasmConfig, WasmInstance, WasmRuntime};
-    use wasmtime::StoreLimitsBuilder;
+    use plexspaces_wasm_runtime::{ResourceLimits, WasmConfig, WasmRuntime};
+    
 
     // Simple WASM module: (module (func (export "test") (result i32) i32.const 42))
     const SIMPLE_WASM: &[u8] = &[
@@ -48,6 +48,7 @@ mod tests {
         let custom_fuel = 5_000_000_000u64; // 5 billion units
 
         let config = WasmConfig {
+            tenant_id: "test-tenant".to_string(),
             limits: ResourceLimits {
                 max_memory_bytes: 16 * 1024 * 1024,
                 max_stack_bytes: 512 * 1024,
@@ -102,7 +103,10 @@ mod tests {
     /// WasmConfig uses default ResourceLimits.
     #[tokio::test]
     async fn test_default_fuel_limit_used() {
-        let config = WasmConfig::default();
+        let config = WasmConfig {
+            tenant_id: "test-tenant".to_string(),
+            ..Default::default()
+        };
 
         // Default max_fuel should be 10 billion
         assert_eq!(config.limits.max_fuel, 10_000_000_000);
@@ -149,6 +153,7 @@ mod tests {
     #[tokio::test]
     async fn test_zero_fuel_disables_metering() {
         let config = WasmConfig {
+            tenant_id: "test-tenant".to_string(),
             limits: ResourceLimits {
                 max_memory_bytes: 16 * 1024 * 1024,
                 max_stack_bytes: 512 * 1024,
@@ -206,6 +211,7 @@ mod tests {
         let large_fuel = u64::MAX / 2;
 
         let config = WasmConfig {
+            tenant_id: "test-tenant".to_string(),
             limits: ResourceLimits {
                 max_memory_bytes: 64 * 1024 * 1024, // 64MB
                 max_stack_bytes: 8 * 1024 * 1024,   // 8MB

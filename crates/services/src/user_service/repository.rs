@@ -4,7 +4,10 @@
 //! User repository — storage abstraction for OAuth user records.
 
 use async_trait::async_trait;
-use plexspaces_proto::security::v1::{GetOrCreateByEmailRequest, UpdateUserRequest, User};
+use plexspaces_common::{normalize_namespace_entries, validate_namespace_entries};
+use plexspaces_proto::security::v1::{
+    GetOrCreateByEmailRequest, SetUserGrantsRequest, UpdateUserRequest, User,
+};
 use sqlx::sqlite::SqlitePool;
 use sqlx::Row;
 
@@ -15,7 +18,15 @@ pub trait UserRepository: Send + Sync + 'static {
         req: &GetOrCreateByEmailRequest,
     ) -> Result<(User, bool), UserRepositoryError>;
 
+    /// Applies the profile fields (`display_name`, `admin`, `avatar_url`) that `req` sets.
     async fn update_user(&self, req: &UpdateUserRequest) -> Result<User, UserRepositoryError>;
+
+    /// Replaces the roles, groups and allowed namespaces of a user; an empty list clears.
+    ///
+    /// The namespaces are validated (`InvalidNamespaces`) and stored normalized. This is the
+    /// only write path of the three lists besides account creation. Authorization is the
+    /// caller's job.
+    async fn set_user_grants(&self, req: &SetUserGrantsRequest) -> Result<User, UserRepositoryError>;
 
     /// Look up a user by their primary key (user_id).
     async fn find_by_id(&self, user_id: &str) -> Result<Option<User>, UserRepositoryError>;
@@ -35,6 +46,8 @@ pub enum UserRepositoryError {
     Database(String),
     #[error("Not found: {0}")]
     NotFound(String),
+    #[error("Invalid allowed namespaces: {0}")]
+    InvalidNamespaces(#[from] plexspaces_common::NamespaceListError),
 }
 
 pub struct SqlUserRepository {
@@ -58,6 +71,16 @@ impl SqlUserRepository {
         let groups_json: String = row.get("groups_json");
         let roles: Vec<String> = serde_json::from_str(&roles_json).unwrap_or_default();
         let groups: Vec<String> = serde_json::from_str(&groups_json).unwrap_or_default();
+        // Stored as a JSON array like `roles_json` (a delimited string would break on a name
+        // that contains the delimiter; a join table is never queried by namespace and could not
+        // be replaced atomically with the user row).
+        let allowed_namespaces_json: String = row.get("allowed_namespaces_json");
+        let allowed_namespaces: Vec<String> = serde_json::from_str(&allowed_namespaces_json)
+            .unwrap_or_else(|_| {
+                // Fail closed: unreadable namespaces mean the user reaches none.
+                tracing::warn!(user_id = %row.get::<String, _>("user_id"), "auth.user.allowed_namespaces_corrupt");
+                Vec::new()
+            });
         let last_login: Option<i64> = row.get("last_login");
         let created_at: Option<i64> = row.get("created_at");
         let updated_at: Option<i64> = row.get("updated_at");
@@ -76,7 +99,67 @@ impl SqlUserRepository {
             avatar_url: row.get("avatar_url"),
             provider: row.get("provider"),
             provider_sub: row.get("provider_sub"),
+            allowed_namespaces,
         }
+    }
+
+    /// Stamps the login time and refreshes the profile fields of an existing user.
+    async fn record_login(&self, req: &GetOrCreateByEmailRequest) -> Result<(), UserRepositoryError> {
+        sqlx::query(
+            "UPDATE users SET last_login = strftime('%s', 'now'), display_name = ?, avatar_url = ?, updated_at = strftime('%s', 'now') WHERE tenant_id = ? AND email = ?",
+        )
+        .bind(&req.display_name)
+        .bind(&req.avatar_url)
+        .bind(&req.tenant_id)
+        .bind(&req.email)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| UserRepositoryError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn insert_user(&self, req: &GetOrCreateByEmailRequest) -> Result<User, UserRepositoryError> {
+        let user_id = ulid::Ulid::new().to_string();
+        let roles_json = serde_json::to_string(&req.roles).unwrap_or_else(|_| "[]".into());
+        let groups_json = serde_json::to_string(&req.groups).unwrap_or_else(|_| "[]".into());
+        let allowed_namespaces = normalize_namespace_entries(&req.allowed_namespaces);
+        let namespaces_json =
+            serde_json::to_string(&allowed_namespaces).unwrap_or_else(|_| "[]".into());
+
+        sqlx::query(
+            r#"INSERT INTO users (user_id, email, tenant_id, display_name, admin, roles_json, groups_json, avatar_url, provider, provider_sub, allowed_namespaces_json, last_login)
+               VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, strftime('%s', 'now'))"#,
+        )
+        .bind(&user_id)
+        .bind(&req.email)
+        .bind(&req.tenant_id)
+        .bind(&req.display_name)
+        .bind(&roles_json)
+        .bind(&groups_json)
+        .bind(&req.avatar_url)
+        .bind(&req.provider)
+        .bind(&req.provider_sub)
+        .bind(&namespaces_json)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| UserRepositoryError::Database(e.to_string()))?;
+
+        Ok(User {
+            user_id,
+            email: req.email.clone(),
+            tenant_id: req.tenant_id.clone(),
+            display_name: req.display_name.clone(),
+            admin: false,
+            last_login: None,
+            created_at: None,
+            updated_at: None,
+            roles: req.roles.clone(),
+            groups: req.groups.clone(),
+            avatar_url: req.avatar_url.clone(),
+            provider: req.provider.clone(),
+            provider_sub: req.provider_sub.clone(),
+            allowed_namespaces,
+        })
     }
 }
 
@@ -86,7 +169,12 @@ impl UserRepository for SqlUserRepository {
         &self,
         req: &GetOrCreateByEmailRequest,
     ) -> Result<(User, bool), UserRepositoryError> {
-        let existing = sqlx::query("SELECT * FROM users WHERE email = ?")
+        // Applies to creation only: an existing user keeps its stored namespaces, which only
+        // `set_user_grants` changes.
+        validate_namespace_entries(&req.allowed_namespaces)?;
+        // Email is unique per tenant, so another tenant's user is never matched or updated.
+        let existing = sqlx::query("SELECT * FROM users WHERE tenant_id = ? AND email = ?")
+            .bind(&req.tenant_id)
             .bind(&req.email)
             .fetch_optional(&self.pool)
             .await
@@ -94,57 +182,10 @@ impl UserRepository for SqlUserRepository {
 
         if let Some(row) = existing {
             let user = Self::user_from_row(&row);
-
-            sqlx::query(
-                "UPDATE users SET last_login = strftime('%s', 'now'), display_name = ?, avatar_url = ?, updated_at = strftime('%s', 'now') WHERE email = ?",
-            )
-            .bind(&req.display_name)
-            .bind(&req.avatar_url)
-            .bind(&req.email)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| UserRepositoryError::Database(e.to_string()))?;
-
+            self.record_login(req).await?;
             Ok((user, false))
         } else {
-            let user_id = ulid::Ulid::new().to_string();
-            let roles_json = serde_json::to_string(&req.roles).unwrap_or_else(|_| "[]".into());
-            let groups_json = serde_json::to_string(&req.groups).unwrap_or_else(|_| "[]".into());
-
-            sqlx::query(
-                r#"INSERT INTO users (user_id, email, tenant_id, display_name, admin, roles_json, groups_json, avatar_url, provider, provider_sub, last_login)
-                   VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, strftime('%s', 'now'))"#,
-            )
-            .bind(&user_id)
-            .bind(&req.email)
-            .bind(&req.tenant_id)
-            .bind(&req.display_name)
-            .bind(&roles_json)
-            .bind(&groups_json)
-            .bind(&req.avatar_url)
-            .bind(&req.provider)
-            .bind(&req.provider_sub)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| UserRepositoryError::Database(e.to_string()))?;
-
-            let user = User {
-                user_id,
-                email: req.email.clone(),
-                tenant_id: req.tenant_id.clone(),
-                display_name: req.display_name.clone(),
-                admin: false,
-                last_login: None,
-                created_at: None,
-                updated_at: None,
-                roles: req.roles.clone(),
-                groups: req.groups.clone(),
-                avatar_url: req.avatar_url.clone(),
-                provider: req.provider.clone(),
-                provider_sub: req.provider_sub.clone(),
-            };
-
-            Ok((user, true))
+            Ok((self.insert_user(req).await?, true))
         }
     }
 
@@ -201,6 +242,34 @@ impl UserRepository for SqlUserRepository {
         Ok(row.as_ref().map(Self::user_from_row))
     }
 
+    async fn set_user_grants(&self, req: &SetUserGrantsRequest) -> Result<User, UserRepositoryError> {
+        validate_namespace_entries(&req.allowed_namespaces)?;
+        let roles_json = serde_json::to_string(&req.roles).unwrap_or_else(|_| "[]".into());
+        let groups_json = serde_json::to_string(&req.groups).unwrap_or_else(|_| "[]".into());
+        let namespaces_json =
+            serde_json::to_string(&normalize_namespace_entries(&req.allowed_namespaces))
+                .unwrap_or_else(|_| "[]".into());
+
+        let updated = sqlx::query(
+            r#"UPDATE users SET roles_json = ?, groups_json = ?, allowed_namespaces_json = ?, updated_at = strftime('%s', 'now')
+               WHERE user_id = ?"#,
+        )
+        .bind(&roles_json)
+        .bind(&groups_json)
+        .bind(&namespaces_json)
+        .bind(&req.user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| UserRepositoryError::Database(e.to_string()))?;
+
+        if updated.rows_affected() == 0 {
+            return Err(UserRepositoryError::NotFound(format!("User {} not found", req.user_id)));
+        }
+        self.find_by_id(&req.user_id)
+            .await?
+            .ok_or_else(|| UserRepositoryError::NotFound(format!("User {} not found", req.user_id)))
+    }
+
     async fn update_user(&self, req: &UpdateUserRequest) -> Result<User, UserRepositoryError> {
         let existing = sqlx::query("SELECT * FROM users WHERE user_id = ?")
             .bind(&req.user_id)
@@ -220,27 +289,16 @@ impl UserRepository for SqlUserRepository {
         if let Some(admin) = req.admin {
             user.admin = admin;
         }
-        if !req.roles.is_empty() {
-            user.roles = req.roles.clone();
-        }
-        if !req.groups.is_empty() {
-            user.groups = req.groups.clone();
-        }
         if !req.avatar_url.is_empty() {
             user.avatar_url = req.avatar_url.clone();
         }
 
-        let roles_json = serde_json::to_string(&user.roles).unwrap_or_else(|_| "[]".into());
-        let groups_json = serde_json::to_string(&user.groups).unwrap_or_else(|_| "[]".into());
-
         sqlx::query(
-            r#"UPDATE users SET display_name = ?, admin = ?, roles_json = ?, groups_json = ?, avatar_url = ?, updated_at = strftime('%s', 'now')
+            r#"UPDATE users SET display_name = ?, admin = ?, avatar_url = ?, updated_at = strftime('%s', 'now')
                WHERE user_id = ?"#,
         )
         .bind(&user.display_name)
         .bind(user.admin as i32)
-        .bind(&roles_json)
-        .bind(&groups_json)
         .bind(&user.avatar_url)
         .bind(&req.user_id)
         .execute(&self.pool)

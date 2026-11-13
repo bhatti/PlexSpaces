@@ -22,7 +22,7 @@ make check
 
 **What `make test` runs:**
 
-1. **Rust workspace** — `cargo nextest` when installed, otherwise `cargo test`: **`--lib`** and **`--tests`** for workspace members **except** embedded comparison crates listed in **`CARGO_EXCLUDE_EXAMPLES`** in the `Makefile` (currently `temporal-comparison`, `skypilot-comparison` under `examples/rust/embedded/`). Core crates and `plexspaces-sdk` / `plexspaces-sdk-macros` are included (`--all-features`), with ignored tests included (`--run-ignored all` / `--include-ignored`). Tuplespace and selected services integration tests use reduced parallelism via `nextest.toml`. To run tests for an excluded crate: `cargo test -p temporal-comparison`.
+1. **Rust workspace** — `cargo nextest` when installed, otherwise `cargo test`: **`--lib`** and **`--tests`** for workspace members **except** embedded comparison crates listed in **`CARGO_EXCLUDE_EXAMPLES`** in the `Makefile` (currently `temporal-comparison`, `skypilot-comparison` under `examples/rust/embedded/`). Core crates and `plexspaces-sdk` / `plexspaces-sdk-macros` are included (`--all-features`), without ignored tests (Docker- and service-dependent tests run only when asked for: `make test-package PACKAGE=<crate>` or `make test-filter FILTER=<name>` include them, minus the benchmarks; see [Benchmarks](#benchmarks)). Tuplespace and selected services integration tests use reduced parallelism via the nextest configuration in `.config/nextest.toml`. To run tests for an excluded crate: `cargo test -p temporal-comparison`.
 2. **Polyglot SDKs** (not Cargo packages):
    - **`sdks/go`**: `go test ./...`
    - **`sdks/typescript`**: `npm test` (installs dependencies if needed)
@@ -91,7 +91,8 @@ make test-integration
 # Run all example tests
 make test-examples
 
-# Run WASM example tests
+# Compile-check the Rust WASM example apps (their runtime tests are each app's test.sh,
+# run against a started node)
 make test-wasm
 ```
 
@@ -139,10 +140,10 @@ Located in `crates/wasm-runtime/tests/`:
    - Uses LocalFileSystem (offline)
 
 2. **`new_host_functions_integration.rs`** - KeyValue, ProcessGroups, Locks, Registry
-   - Uses InMemoryKVStore, MemoryLockManager (offline)
+   - Uses SqlKVStore (sqlite::memory:), MemoryLockManager (offline)
 
 3. **`durability_host_functions_integration.rs`** - Journaling/durability
-   - Uses MemoryJournalStorage (offline)
+   - Uses SqliteJournalStorage on `:memory:` (offline)
 
 4. **`messaging_host_functions_integration.rs`** - Messaging operations
    - Uses MockMessageSender (offline)
@@ -151,7 +152,7 @@ Located in `crates/wasm-runtime/tests/`:
    - Tests component loading and instantiation
 
 6. **`integration_tests.rs`** - Behavior routing and channels
-   - Uses MockChannelService (offline)
+   - Uses the real in-memory `ChannelServiceImpl` (offline)
 
 7. **`grpc_integration.rs`** - gRPC deployment service
    - Uses localhost only (offline)
@@ -170,13 +171,187 @@ All WASM integration tests are designed to run offline:
 
 Tests use in-memory implementations:
 - **Blob Storage**: `LocalFileSystem` with temp directories
-- **KeyValue**: `InMemoryKVStore`
+- **KeyValue**: `SqlKVStore` on `sqlite::memory:`
 - **Locks**: `MemoryLockManager`
-- **Journaling**: `MemoryJournalStorage`
+- **Journaling**: `SqliteJournalStorage` on `:memory:`
 - **Messaging**: `MockMessageSender`
-- **Channels**: `MockChannelService`
+- **Channels**: `ChannelServiceImpl` (in-memory, tenant-scoped)
 
-### Test Guards for External Services
+### Database Isolation
+
+Tests must use `TestDb` (`plexspaces_test_utils::test_db`) or `sqlite::memory:`; never the default
+database location (`PLEXSPACES_BASE_DIR` or `~/plexspaces/db/plexspaces.db`). Parallel tests that
+share that file race on its migrations and locks and leave state behind for later runs.
+
+`TestDb` gives each test a private temporary directory, deleted on drop (also when the test fails).
+Declare the guard before anything that opens the database so the node drops first:
+
+```rust
+use plexspaces_test_utils::test_db::TestDb;
+
+let test_db = TestDb::new();
+let node = NodeBuilder::new("my-node")
+    .with_shared_db_connection_string(test_db.url())
+    .build()
+    .await;
+```
+
+- `NodeBuilder` tests: `with_shared_db_connection_string(test_db.url())`, or `with_in_memory_backends()`
+  when the test needs no file.
+- APIs that take a `ReleaseSpec` (`Node::set_release_spec`, `create_default_service_locator`,
+  `initialize_services`): pass `test_db.release_spec()`. `create_default_service_locator` already
+  defaults to `sqlite::memory:` when the spec has no `runtime.db`.
+- Helpers that build a node return the guard with it, for example `-> (TestDb, Arc<Node>)`, and callers
+  bind `let (_db, node) = ...` so the node drops before the directory.
+- Never hard-code `/tmp/*.db`, `./*.db` or a fixed file name, and keep `tempfile` guards alive for the
+  whole test.
+
+To check a crate, run its tests with `HOME` pointing at an empty directory and confirm that
+`$HOME/plexspaces` is not created.
+
+### Waiting and Time in Tests
+
+Tests never use a real sleep or a wall-clock reading to decide when something has happened, and
+never assert an elapsed duration. Use, in this order:
+
+- **Await the real completion**: the reply of an `ask`, `JoinHandle`, a lifecycle event, a mailbox
+  `dequeue()`. A message queued behind another in one actor's mailbox is processed after it, so a
+  query sent after a signal needs no wait.
+- **Signals**: `Notify`, `oneshot`, `Barrier`, `mpsc`. Prefer them to polling.
+- **Injected or paused time** for time-based behavior: `plexspaces_common::{Clock, ManualClock}`
+  or `#[tokio::test]` with `tokio::time::pause()` / `advance()`. Pause **after** SQLite setup:
+  SQLite I/O runs on blocking threads, and a runtime waiting for it auto-advances a paused clock.
+  That also fires time limits that only guard the I/O, such as the pool's 30 second connection
+  acquire timeout, so a test that waits for time to pass *while code under test queries SQLite*
+  runs the future under `wait::run_in_virtual_time(future)`, which keeps the runtime busy and
+  moves the clock only by 1 ms per poll (and resumes the clock when the future is done); keep such
+  waits to seconds.
+  Expiry timestamps in code under test must read `tokio::time::Instant` (or a `Clock`) to be
+  testable this way.
+- **A hang guard**, when nothing offers a signal. The bound is `HANG_GUARD` (30 s,
+  `plexspaces_test_utils::wait`) and is never an expectation of how long the thing takes: the wait
+  returns as soon as its condition holds.
+
+Shared helpers (`plexspaces-test-utils`):
+
+| Helper | Use |
+|--------|-----|
+| `net::wait_until_listening(addr, deadline)` | A server started on another task accepts connections. Temporary: the node has no `Node::ready` notification yet, so this retries the connect, sleeping only between refused attempts and inside the deadline. Replace its body with an await on `Node::ready` once that exists; every test goes through it. Do not write another connect-and-sleep loop. |
+| `net::reserve_free_port()` | A loopback port the OS picked, for a server the test starts. The listener is dropped before the port is returned (the server binds its own address), so a collision is possible but rare; if one is ever seen, retry the start with a new port, do not add sleeps. |
+| `wait::wait_until(deadline, \|\| async { cond })` | State that changes on another task and announces nothing. Re-checks after `yield_now`, never after a sleep. Real time only: the deadline is read from the clock, so under `start_paused` it is never reached. |
+| `wait::wait_for(deadline, \|\| async { Some(value) })` | Same, returning the value that satisfied the wait. |
+| `wait::wait_until_paused` / `wait::wait_for_paused(deadline, ...)` | The same waits for a `#[tokio::test(start_paused = true)]` test: each miss yields and advances the clock by `PAUSED_STEP` (1 ms), so timers of other tasks fire and the deadline is reached (`None`/`false` after `deadline` of virtual time). Pure timer logic only; with SQLite I/O in flight use `run_in_virtual_time`. A separate function, not detection inside `wait_for`, so the test states its clock. |
+| `wait::run_in_virtual_time(future)` | Runs a future that waits on timers (and may query SQLite) on a paused clock that moves 1 ms per poll, so a wait of `n` ms costs `n` polls and no real time. |
+
+Node test support (`crates/node/tests/suite/test_helpers.rs`): `start_node_until_listening`
+(returns a `RunningNode` guard that aborts the node's task on drop, or the error `start()` gave up
+with), `wait_until_registered` (woken by the actor registry's lifecycle events), `wait_for_down` and
+`down_already_delivered` (a `__DOWN__` is delivered inside the call that terminates the actor, so
+"none arrived" is asserted without waiting).
+
+Database time (workflow storage): the SQL stale predicate and the poison-execution backoff
+(`not_before`) read the DATABASE's clock, which no test clock reaches. The workflow conformance
+suite ages rows instead of waiting: `StorageControl::age_row(ctx, id, seconds)` moves the stored
+heartbeat and `not_before` into the past on SQLite and DynamoDB, and the runner unit tests do the
+same through the crate-private `SqlWorkflowStorage::age_row`.
+
+Rules of thumb: a negative assertion ("nothing arrived") is checked after the call that would
+have delivered it has returned, not after waiting. For a `tokio::sync::Notify` poll `notified()`
+once with `futures::FutureExt::now_or_never` (a stored wake is a permit, so `Some` means a wake
+happened and `None` means none did); never `timeout(1 ms, notified())`
+(`host_functions.rs`, `alarm_set_rejects_times_the_reminder_store_cannot_hold`). Use a probe that must come first (see
+`assert_nothing_dialled` in `grpc_auth_two_node_tests.rs`) rather than polling once. Timeouts passed
+to `ask` in tests are hang guards too (30 s), not latency budgets.
+
+### Benchmarks
+
+Wall-clock budgets (latency percentiles and the like) are machine dependent, so they live in tests
+marked `#[ignore = "benchmark"]` and **named `bench_*`**
+(`crates/services/tests/actor_service/routing_latency_tests.rs`). The name matters: neither
+nextest filtersets nor libtest can see an ignore reason, so the `bench_` prefix is what the
+Makefile selects on.
+
+- `make test` and `make test-examples` do not run ignored tests, benchmarks included.
+- `make test-package` and `make test-filter` run the other ignored tests (external services) but
+  skip `bench_*` (nextest: `-E 'not test(~bench_)'`, `cargo test`: `--skip bench_`).
+- `make test-bench` runs only the benchmarks, one at a time and with output
+  (`--run-ignored only -E 'test(~bench_)'`); `make test-bench PACKAGE=plexspaces-services` narrows it
+  to a crate. Without nextest it falls back to `cargo test -- --ignored --test-threads=1 bench_`.
+
+A new benchmark must be `#[ignore = "benchmark"]` and start with `bench_`, or `make test-bench`
+will not find it and `make test-package` will run it. The actor throughput and latency benchmarks
+(`crates/actor/tests/performance_tests.rs`) follow the same convention, so
+`make test-bench PACKAGE=plexspaces-actor` runs them.
+
+### Test Rules
+
+1. **No early-return skips.** A test never returns early or prints "skipping" when its fixture
+   (a service, binary, file) is missing: that reports a pass for a test that did not run. A
+   missing fixture is a hard failure, or the test is `#[ignore = "reason"]` and runs only when
+   asked for (`make test-package` / `make test-filter` include ignored tests, benchmarks
+   excluded). Run `make test` with services up or down and the result must mean the same thing.
+   Example: the calculator component is a checked-in fixture
+   (`plexspaces_test_utils::fixtures::calculator_wasm_bytes()`), so
+   `reinstantiation_lock_tests.rs`, `reinstantiation_tests.rs`, `wasm_reentrance_safety_tests.rs`
+   and `wasm_component_integration.rs` in `crates/wasm-runtime/tests/suite` fail hard on any load,
+   instantiation, message or timeout error. Such tests assert observable results (each concurrent
+   request gets the sum of its own operands) and never an elapsed duration; a tolerant "accept an
+   error or a timeout" branch makes a test vacuous (the calculator needs a metrics-accepting
+   `MessageSender`).
+   `crates/dashboard/tests/suite/dashboard_wasm_deployment_with_actors_tests.rs` follows the same
+   rule: its two tests are `#[ignore = "expensive full WASM deployment integration test"]`, start
+   the node with `Node::wait_ready` (no HTTP-wait loop) and fail hard on a deploy or request error.
+   Assertions on failures name the error kind or code (`TimerError::TooManyPending`, the
+   `"code":"actor-not-found"` of a guest registry call), not a bare `is_err()`.
+2. **Ports come from `plexspaces_test_utils::net::reserve_free_port`.** Tests never hard-code a
+   port or bind and drop a listener to "find" one inline. (The wasm-runtime tests bind only on
+   port 0; the `http://test:8000`-style strings in `new_host_functions_integration.rs` are
+   registry address values that are never dialled, so they stay literals.) The node integration suite in
+   `crates/node/tests/suite` still carries private copies of the helper in several files; new
+   tests use the shared one.
+3. **Process-wide environment changes go through `EnvGuard` plus `#[serial]`.** `EnvGuard`
+   (`plexspaces_test_utils::env`) restores the variables on drop, also when the test fails;
+   `#[serial]` keeps other tests in the process from observing the change. Where the node builder
+   has the option, use it instead of the variable: the dashboard WASM tests build their nodes with
+   `NodeBuilder::with_auth_disabled()` and no environment change.
+
+### Nextest Configuration
+
+`cargo nextest` reads `.config/nextest.toml` by default (the Makefile passes no
+`--config-file`). Policy:
+
+- **`retries = 0`.** A test that fails once is a defect (flaky or racy) and is fixed, not
+  retried; a retry would hide it and make a green run mean less.
+- `fail-fast = true`, with profiles `default`, `ci` and `local` (`NEXTTEST_PROFILE`, default
+  `local`). Test output is shown immediately for failures only.
+- `tuplespace-serial` and `services-integration-serial` test groups run those tests one at a
+  time (environment variables and fixed ports).
+- A 60 s slow-timeout period terminates a test after 15 periods (15 minutes).
+
+### Targeted Test Commands
+
+During development run only what changed, one cargo job at a time, with
+`env -u PLEXSPACES_DISABLE_AUTH -u PLEXSPACES_JWT_SECRET CARGO_BUILD_JOBS=3` in front:
+
+| Scope | Command |
+|-------|---------|
+| Any crate | `cargo check -p <crate> --all-targets`, `cargo test -p <crate> --lib`, `cargo test -p <crate> --tests` |
+| Whole workspace compile | `cargo check --workspace --all-targets` |
+| node | `cargo test -p plexspaces-node --lib`; `--test node_integration_tests <filter>`; `--test heartbeat_integration` |
+| workflow | `cargo test -p plexspaces-workflow --lib`; `--test integration_tests`; `cargo check -p plexspaces-workflow --features ddb-backend --all-targets` |
+| services | `cargo check -p plexspaces-services --lib --all-targets`; `cargo test -p plexspaces-services --lib <filter>` |
+| dashboard | `cargo test -p plexspaces-dashboard --test all_tests` |
+| wasm-runtime | `cargo test -p plexspaces-wasm-runtime --features component-model --test all_tests` |
+| journaling | `cargo test -p plexspaces-journaling --lib`; compression tests need `--features all-compression` |
+| actor (DynamoDB) | `cargo check -p plexspaces-actor --features ddb-backend --all-targets` |
+| firecracker | `cargo check -p plexspaces-node --features firecracker --all-targets` |
+| DynamoDB workflow tests | `make test-aws-local` (needs DynamoDB Local) |
+
+### Test Guards for External Services (legacy)
+
+The guard macros below skip a test when a service is missing. That conflicts with Test Rule 1,
+so they exist only for legacy tests; new tests use `#[ignore = "reason"]` or a hard failure
+instead.
 
 Integration tests that require external services use automatic guard checks that skip
 tests gracefully if the service is not available. This allows `make test` to run all
@@ -248,7 +423,7 @@ All WASM host functions are tested:
 
 **Solution**: 
 ```bash
-# Configure SSL certificates (see docs/SSL_CERTIFICATE_FIX.md)
+# Point cargo at your system CA bundle (for example SSL_CERT_FILE or CARGO_HTTP_CAINFO)
 # Or use offline mode if dependencies are cached
 cargo test --offline
 ```
@@ -289,5 +464,5 @@ cargo test
 ## Related Documentation
 
 - `crates/wasm-runtime/tests/README.md` - WASM test details
-- `docs/SSL_CERTIFICATE_FIX.md` - SSL certificate configuration
+- `crates/grpc-middleware/src/cert_gen.rs` and `crates/grpc-middleware/tests/mtls_tests.rs` - TLS/mTLS certificates for tests are generated at runtime with rcgen
 - `Makefile` - Test targets and commands

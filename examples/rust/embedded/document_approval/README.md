@@ -109,7 +109,8 @@ impl DocumentApprovalWorkflow {
 }
 
 // 3. Spawn with timer facet for escalation
-let timer_facet = TimerFacet::new(json!({}), 50);
+let actor_service = service_locator.get_actor_service().await?;
+let timer_facet = TimerFacet::new(json!({}), 50, actor_service);
 let workflow_ref = spawn_actor(&ctx, service_locator, "approval-001", "contracts",
     DocumentApprovalWorkflow::new(), vec![Box::new(timer_facet)]).await?;
 

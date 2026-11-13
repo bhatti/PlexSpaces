@@ -1,9 +1,7 @@
 # Weather Actor Application Configuration
 #
-# Requires the "weather-api" service link to be declared in RuntimeConfig.
-# See: examples/runtime-service-links.fragment.toml
-
-tenant_id = "default"
+# Requires the "weather-api" service link: declared below in [[required_service_links]] and
+# defined under runtime.service_links in release.yaml / release-auth.yaml.
 
 [supervisor]
 strategy = "one_for_one"
@@ -12,7 +10,6 @@ max_restart_window_seconds = 60
 
 [[supervisor.children]]
 name = "weather"
-tenant_id = "default"
 actor_type = "weather_actor_wasm"
 restart = "permanent"
 shutdown_timeout_seconds = 10
@@ -23,7 +20,6 @@ facets = [
   { type = "metrics", priority = 50 }
 ]
 
-[[applications.required_service_links]]
-name = "weather-api"
-description = "Outbound HTTP link to weather forecast API"
-tenant_id = "default"
+# Outbound HTTP link to the weather forecast API. http-fetch only reaches declared links.
+[[required_service_links]]
+link_name = "weather-api"

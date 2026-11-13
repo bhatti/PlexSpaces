@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 
-//! # CompressionInterceptor - Stub with Config
+//! # CompressionInterceptor - inert placeholder
 //!
 //! ## Status
-//! Stub implementation - always allows requests.
-//! Accepts proto `CompressionMiddlewareConfig` for future implementation.
+//! This interceptor does **not** compress or decompress anything: interceptors see only
+//! request metadata, never message bodies, so they cannot implement compression. It always
+//! allows the request and ignores every `CompressionMiddlewareConfig` field.
+//!
+//! ## Where real compression lives
+//! gRPC compression is a transport setting of tonic's generated servers and clients,
+//! configured with `runtime.grpc.compression` (`mode`: `off`, `accept_only`, `enabled`;
+//! `algorithm`: `gzip`, `zstd`). See `plexspaces_actor::GrpcCompression` and
+//! `docs/configuration.md`.
 
 use crate::chain::{Interceptor, InterceptorError};
 use async_trait::async_trait;
@@ -14,7 +21,7 @@ use plexspaces_proto::grpc::v1::{
     InterceptorResult,
 };
 
-/// Compression interceptor (stub)
+/// Inert library placeholder; see the module docs for the transport setting that compresses.
 pub struct CompressionInterceptor {
     _config: CompressionMiddlewareConfig,
 }
@@ -38,7 +45,6 @@ impl Interceptor for CompressionInterceptor {
         &self,
         _context: &InterceptorRequest,
     ) -> Result<InterceptorResult, InterceptorError> {
-        // TODO: Decompress request if compressed
         Ok(InterceptorResult {
             decision: InterceptorDecision::InterceptorDecisionAllow as i32,
             error_message: String::new(),
@@ -51,7 +57,6 @@ impl Interceptor for CompressionInterceptor {
         &self,
         _context: &InterceptorResponse,
     ) -> Result<InterceptorResult, InterceptorError> {
-        // TODO: Compress response if size > threshold
         Ok(InterceptorResult {
             decision: InterceptorDecision::InterceptorDecisionAllow as i32,
             error_message: String::new(),

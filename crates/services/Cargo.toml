@@ -13,13 +13,10 @@ description = "Centralized service infrastructure and implementations for PlexSp
 # Core dependencies
 plexspaces-service-traits = { path = "../service-traits" }
 plexspaces-proto = { workspace = true }
-plexspaces-mailbox = { workspace = true }
-plexspaces-tuplespace = { path = "../tuplespace" }
-plexspaces-channel = { workspace = true, features = ["sqlite-backend", "repository"] }
+plexspaces-tuplespace = { path = "../tuplespace", features = ["sql-backend"] }
+plexspaces-channel = { workspace = true, features = ["sqlite-backend", "mailbox"] }
 plexspaces-common = { path = "../common" }
 plexspaces-keyvalue = { workspace = true, features = ["sql-backend"] }
-plexspaces-locks = { workspace = true, features = ["sqlite-backend"] }
-plexspaces-object-registry = { workspace = true, features = ["sql-backend"] }
 plexspaces-facet = { workspace = true }
 plexspaces-application = { path = "../application" }
 plexspaces-wasm-runtime = { path = "../wasm-runtime", features = ["component-model"] }
@@ -78,6 +75,7 @@ ulid = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+toml = { workspace = true }  # persisted application-spec.toml is serialized, never hand-formatted
 rand = "0.8"
 
 # System calls for forceful exit
@@ -87,12 +85,15 @@ libc = "0.2"
 # rcgen is now in common crate
 
 [dev-dependencies]
+# Tests build actor contexts over TestServiceLocatorStub.
+plexspaces-actor = { path = "../actor", features = ["test-support"] }  # also the metric label recorder
+plexspaces-test-utils = { workspace = true }
 tokio-test = "0.4"
 plexspaces-grpc-middleware = { path = "../grpc-middleware" }
 plexspaces-scheduler = { path = "../scheduler" }
 jsonwebtoken = "9.0"
-reqwest = { version = "0.11", features = ["json"] }
 tempfile = "3.8"
+metrics-util = { version = "0.17", default-features = false, features = ["debugging"] }  # Metric label assertions
 plexspaces-node = { path = "../node" }
 plexspaces-sdk = { path = "../../sdks/rust/plexspaces-sdk", features = ["native"] }
 criterion = { workspace = true }
@@ -101,12 +102,12 @@ ulid = { workspace = true }
 
 [features]
 default = ["sqlite-backend"]
-sqlite-backend = ["plexspaces-locks/sqlite-backend"]
+sqlite-backend = []
 firecracker = ["plexspaces-firecracker"]
 wasm-runtime = []
-presigned-urls = []
 postgres-backend = []
-redis-backend = []
+redis-backend = ["plexspaces-keyvalue/redis-backend", "plexspaces-tuplespace/redis-backend"]
+ddb-backend = ["plexspaces-keyvalue/ddb-backend", "plexspaces-tuplespace/ddb-backend", "plexspaces-workflow/ddb-backend"]
 kafka-backend = []
 
 [lib]

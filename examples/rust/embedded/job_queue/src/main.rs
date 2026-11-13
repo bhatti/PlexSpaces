@@ -14,10 +14,10 @@
 // 8. Telemetry fast-path with outbox fallback (UC4): dual-path delivery
 // 9. Reliable offline delivery (UC5): SQLite-backed channel with send_at backoff
 
-use plexspaces_channel::{Channel, InMemoryChannel, SqliteChannel};
+use plexspaces_channel::{Channel, ChannelScope, InMemoryChannel, SqlChannel};
 use plexspaces_common::retry::default_retry_policy;
 use plexspaces_node::NodeBuilder;
-use plexspaces_outbox::{
+use plexspaces_channel::outbox::{
     ConcurrencyLimiter, DeliveryError, MessageDelivery, OutboxRelay,
     PartitionedOutboxRelay, build_dispatcher_status, validate_config,
 };
@@ -223,13 +223,14 @@ async fn run_single(
         ..Default::default()
     };
     let channel = Arc::new(
-        InMemoryChannel::new(channel_config)
+        InMemoryChannel::new(&ChannelScope::new("tenant-bench", "job-queue"), channel_config)
             .await
             .map_err(|e| anyhow::anyhow!("channel: {}", e))?,
     );
     let limiter = Arc::new(ConcurrencyLimiter::new(
+        &ctx,
         outbox_config.concurrency.as_ref().unwrap(),
-    ));
+    )?);
 
     let delivery = Arc::new(CountingDelivery {
         delivered: AtomicU64::new(0),
@@ -238,11 +239,12 @@ async fn run_single(
     });
 
     let relay = Arc::new(OutboxRelay::new(
+        &ctx,
         &outbox_config,
         channel.clone(),
         limiter.clone(),
         delivery.clone(),
-    ));
+    )?);
 
     for i in 0..total_jobs {
         let msg = cast_message(json!({
@@ -353,13 +355,14 @@ async fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     let channel = Arc::new(
-        InMemoryChannel::new(channel_config)
+        InMemoryChannel::new(&ChannelScope::new("tenant-1", "job-queue"), channel_config)
             .await
             .map_err(|e| anyhow::anyhow!("channel: {}", e))?,
     );
     let limiter = Arc::new(ConcurrencyLimiter::new(
+        &ctx,
         outbox_config.concurrency.as_ref().unwrap(),
-    ));
+    )?);
 
     for i in 0..total_jobs {
         let msg = cast_message(json!({
@@ -378,11 +381,12 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let relay = Arc::new(OutboxRelay::new(
+        &ctx,
         &outbox_config,
         channel.clone(),
         limiter.clone(),
         delivery.clone(),
-    ));
+    )?);
 
     let t_relay = Instant::now();
     let relay_clone = relay.clone();
@@ -524,7 +528,7 @@ async fn main() -> anyhow::Result<()> {
         hash_strategy: 0,
     };
 
-    let part_relay = PartitionedOutboxRelay::new("partitioned-demo", &part_config, part_delivery.clone())
+    let part_relay = PartitionedOutboxRelay::new(&ctx, "partitioned-demo", &part_config, part_delivery.clone())
         .await
         .map_err(|e| anyhow::anyhow!("partitioned relay: {}", e))?;
 
@@ -625,11 +629,12 @@ async fn main() -> anyhow::Result<()> {
             ordering: OrderingGuarantee::OrderingGuaranteeFifo as i32,
             ..Default::default()
         };
-        let herd_ch = Arc::new(InMemoryChannel::new(herd_ch_config).await
+        let herd_ch = Arc::new(InMemoryChannel::new(&ChannelScope::new("tenant-herd", "herd"), herd_ch_config).await
             .map_err(|e| anyhow::anyhow!("herd channel: {}", e))?);
         let herd_limiter = Arc::new(ConcurrencyLimiter::new(
+            &herd_ctx,
             herd_outbox.concurrency.as_ref().unwrap(),
-        ));
+        )?);
         let initial_limit = herd_limiter.current_limit();
 
         let herd_delivery = Arc::new(CountingDelivery {
@@ -638,8 +643,8 @@ async fn main() -> anyhow::Result<()> {
             target_count: herd_jobs,
         });
         let herd_relay = Arc::new(OutboxRelay::new(
-            &herd_outbox, herd_ch.clone(), herd_limiter.clone(), herd_delivery.clone(),
-        ));
+            &herd_ctx, &herd_outbox, herd_ch.clone(), herd_limiter.clone(), herd_delivery.clone(),
+        )?);
 
         for i in 0..herd_jobs {
             let msg = cast_message(json!({ "type": "process_job", "job_id": format!("herd-{}", i) }));
@@ -727,11 +732,12 @@ async fn main() -> anyhow::Result<()> {
                 ordering: OrderingGuarantee::OrderingGuaranteeFifo as i32,
                 ..Default::default()
             };
-            let wave_ch = Arc::new(InMemoryChannel::new(wave_ch_config).await
+            let wave_ch = Arc::new(InMemoryChannel::new(&ChannelScope::new("tenant-wave", "wave"), wave_ch_config).await
                 .map_err(|e| anyhow::anyhow!("wave channel: {}", e))?);
             let wave_limiter = Arc::new(ConcurrencyLimiter::new(
+                &wave_ctx,
                 wave_outbox.concurrency.as_ref().unwrap(),
-            ));
+            )?);
 
             let wave_delivery = Arc::new(CountingDelivery {
                 delivered: AtomicU64::new(0),
@@ -739,8 +745,8 @@ async fn main() -> anyhow::Result<()> {
                 target_count: wave_size,
             });
             let wave_relay = Arc::new(OutboxRelay::new(
-                &wave_outbox, wave_ch.clone(), wave_limiter.clone(), wave_delivery.clone(),
-            ));
+                &wave_ctx, &wave_outbox, wave_ch.clone(), wave_limiter.clone(), wave_delivery.clone(),
+            )?);
 
             for i in 0..wave_size {
                 let server_id = format!("cfg-server-{}", i as usize % num_servers);
@@ -799,12 +805,11 @@ async fn main() -> anyhow::Result<()> {
                 database_path: ":memory:".to_string(),
                 table_name: "channel_messages".to_string(),
                 wal_mode: true,
-                cleanup_acked: false,
-                cleanup_age_seconds: 0,
             })),
             ..Default::default()
         };
-        let hb_ch = Arc::new(SqliteChannel::new(hb_ch_config).await
+        let hb_ctx = RequestContext::new_without_auth("tenant-hb".into(), "heartbeat".into());
+        let hb_ch = Arc::new(SqlChannel::open_sqlite(&ChannelScope::from_context(&hb_ctx).map_err(|e| anyhow::anyhow!("heartbeat channel: {}", e))?, hb_ch_config).await
             .map_err(|e| anyhow::anyhow!("heartbeat channel: {}", e))?);
 
         let num_heartbeats = 50u64;
@@ -843,11 +848,12 @@ async fn main() -> anyhow::Result<()> {
             storage_channel: None,
         };
         let hb_limiter = Arc::new(ConcurrencyLimiter::new(
+            &hb_ctx,
             hb_outbox.concurrency.as_ref().unwrap(),
-        ));
+        )?);
         let hb_relay = Arc::new(OutboxRelay::new(
-            &hb_outbox, hb_ch.clone(), hb_limiter.clone(), hb_delivery.clone(),
-        ));
+            &hb_ctx, &hb_outbox, hb_ch.clone(), hb_limiter.clone(), hb_delivery.clone(),
+        )?);
 
         let relay_clone = hb_relay.clone();
         let handle = tokio::spawn(async move { relay_clone.run().await });
@@ -923,7 +929,8 @@ async fn main() -> anyhow::Result<()> {
             ordering: OrderingGuarantee::OrderingGuaranteeFifo as i32,
             ..Default::default()
         };
-        let fallback_ch = Arc::new(InMemoryChannel::new(fallback_ch_config).await
+        let fb_ctx = RequestContext::new_without_auth("tenant-fallback".into(), "fallback".into());
+        let fallback_ch = Arc::new(InMemoryChannel::new(&ChannelScope::from_context(&fb_ctx).map_err(|e| anyhow::anyhow!("fallback channel: {}", e))?, fallback_ch_config).await
             .map_err(|e| anyhow::anyhow!("fallback channel: {}", e))?);
 
         let fallback_jobs = fast_fail;
@@ -956,11 +963,12 @@ async fn main() -> anyhow::Result<()> {
                 storage_channel: None,
             };
             let fb_limiter = Arc::new(ConcurrencyLimiter::new(
+                &fb_ctx,
                 fb_outbox.concurrency.as_ref().unwrap(),
-            ));
+            )?);
             let fb_relay = Arc::new(OutboxRelay::new(
-                &fb_outbox, fallback_ch.clone(), fb_limiter.clone(), fb_delivery.clone(),
-            ));
+                &fb_ctx, &fb_outbox, fallback_ch.clone(), fb_limiter.clone(), fb_delivery.clone(),
+            )?);
 
             let relay_clone = fb_relay.clone();
             let handle = tokio::spawn(async move { relay_clone.run().await });
@@ -1006,12 +1014,11 @@ async fn main() -> anyhow::Result<()> {
                 database_path: ":memory:".to_string(),
                 table_name: "channel_messages".to_string(),
                 wal_mode: true,
-                cleanup_acked: false,
-                cleanup_age_seconds: 0,
             })),
             ..Default::default()
         };
-        let sqlite_ch = Arc::new(SqliteChannel::new(sqlite_ch_config).await
+        let sqlite_ctx = RequestContext::new_without_auth("tenant-sqlite".into(), "durable".into());
+        let sqlite_ch = Arc::new(SqlChannel::open_sqlite(&ChannelScope::from_context(&sqlite_ctx).map_err(|e| anyhow::anyhow!("sqlite channel: {}", e))?, sqlite_ch_config).await
             .map_err(|e| anyhow::anyhow!("sqlite channel: {}", e))?);
 
         let sqlite_jobs: u64 = 100;
@@ -1043,11 +1050,12 @@ async fn main() -> anyhow::Result<()> {
             storage_channel: None,
         };
         let sqlite_limiter = Arc::new(ConcurrencyLimiter::new(
+            &sqlite_ctx,
             sqlite_outbox.concurrency.as_ref().unwrap(),
-        ));
+        )?);
         let sqlite_relay = Arc::new(OutboxRelay::new(
-            &sqlite_outbox, sqlite_ch.clone(), sqlite_limiter.clone(), sqlite_delivery.clone(),
-        ));
+            &sqlite_ctx, &sqlite_outbox, sqlite_ch.clone(), sqlite_limiter.clone(), sqlite_delivery.clone(),
+        )?);
 
         let t_sqlite = Instant::now();
         let relay_clone = sqlite_relay.clone();
@@ -1091,7 +1099,7 @@ async fn main() -> anyhow::Result<()> {
     println!("    OutboxRelay                — async drain loop bridging channel to actor delivery");
     println!("    PartitionedOutboxRelay     — N independent partitions with hash routing for scale");
     println!("    InMemoryChannel            — in-process outbox storage with ack/nack/DLQ");
-    println!("    SqliteChannel              — durable outbox with send_at backoff + delivery_count");
+    println!("    SqlChannel (SQLite)        — durable outbox with send_at backoff + delivery_count");
     println!("    OVERWRITE conflict         — last-write-wins coalescing for transient data");
     println!("    Telemetry fast-path        — tell() first, outbox fallback on rejection");
     println!("    Config wave deploy         — bounded fan-out with backpressure-aware config servers");

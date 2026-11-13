@@ -11,10 +11,10 @@ use super::test_helpers::{registry_ask, spawn_actor_helper};
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::behavior_factory::BehaviorRegistry;
-use plexspaces_actor::{Actor, ActorBuilder};
+use plexspaces_actor::ActorBuilder;
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType,
-    InitializableServiceLocator, Message, RequestContextExt, ServiceLocator,
+    InitializableServiceLocator, Message, RequestContextExt,
 };
 use plexspaces_journaling::VirtualActorFacet;
 use plexspaces_node::NodeBuilder;
@@ -24,12 +24,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::sleep;
 
 // Use "default" tenant/namespace so registry_ask (which hardcodes "default") can access actors.
 const TENANT: &str = "default";
 const NAMESPACE: &str = "default";
 const ASK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Request scope of the test tenant.
+fn scope() -> plexspaces_actor::RequestContext {
+    plexspaces_actor::RequestContext::new_without_auth(TENANT.to_string(), NAMESPACE.to_string())
+}
 
 fn call_msg(payload: Vec<u8>) -> Message {
     Message {
@@ -164,7 +168,7 @@ fn virtual_facet() -> Box<VirtualActorFacet> {
     Box::new(VirtualActorFacet::new(
         serde_json::json!({ "activation_strategy": "lazy" }),
         100,
-    ))
+    ).unwrap())
 }
 
 /// Named definition spec (name != actor_type) with initial_count in args.
@@ -224,21 +228,20 @@ async fn test_non_durable_named_actor_reactivates_with_definition_args() {
     // Spawn instance "session-1"
     let actor_id = ActorId::new("session-1", actor_type, NAMESPACE, node_id).unwrap();
     let def_meta = manager
-        .get_virtual_actor_definition(NAMESPACE, "ephemeral")
+        .get_virtual_actor_definition(&scope(), NAMESPACE, "ephemeral")
         .await
         .unwrap();
     manager
-        .prime_instance_from_definition(&actor_id, &def_meta)
+        .prime_instance_from_definition(&scope(), &actor_id, &def_meta)
         .await;
 
-    let mut actor_struct = ActorBuilder::new(Box::new(CounterActor::new()))
+    let actor_struct = ActorBuilder::new(Box::new(CounterActor::new()))
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
     actor_struct.attach_facet(virtual_facet()).await.unwrap();
     spawn_actor_helper(&node, actor_struct).await.unwrap();
-    sleep(Duration::from_millis(200)).await;
 
     // Trigger activation and verify initial count = 5
     let status = registry_ask(
@@ -269,7 +272,6 @@ async fn test_non_durable_named_actor_reactivates_with_definition_args() {
     )
     .await
     .expect("increment must succeed");
-    sleep(Duration::from_millis(100)).await;
 
     let status = registry_ask(
         &node,
@@ -289,18 +291,17 @@ async fn test_non_durable_named_actor_reactivates_with_definition_args() {
         NAMESPACE.to_string(),
     );
     factory.stop_actor(&stop_ctx, &actor_id).await.unwrap();
-    sleep(Duration::from_millis(200)).await;
 
     // is_virtual must still be true so routing can trigger reactivation
     assert!(
-        manager.is_virtual(&actor_id).await,
+        manager.is_virtual(&scope(), &actor_id).await,
         "actor must still be virtual after stop"
     );
 
     // prime_instance_from_definition re-seeds from definition (initial_count=5)
     // In production, canonical_actor_id_from_client_target does this on every request.
     manager
-        .prime_instance_from_definition(&actor_id, &def_meta)
+        .prime_instance_from_definition(&scope(), &actor_id, &def_meta)
         .await;
 
     // Send status → triggers reactivation with fresh init payload (initial_count=5)
@@ -311,11 +312,18 @@ async fn test_non_durable_named_actor_reactivates_with_definition_args() {
         ASK_TIMEOUT,
     )
     .await;
-    sleep(Duration::from_millis(300)).await;
 
     // Poll until count=5 (mirrors test.sh wait_for_json_field pattern)
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    // The deadline is checked first on every round, so a status that keeps failing still ends
+    // the loop. It is a hang guard, not an expected duration.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut last_observed = "no reply yet".to_string();
     loop {
+        assert!(
+            std::time::Instant::now() <= deadline,
+            "Step-8 reactivation bug: expected count=5 after reactivation, last observed: {last_observed}. \
+             prime_instance_from_definition must refresh spec from definition args on stop."
+        );
         let reply = registry_ask(
             &node,
             &actor_id,
@@ -323,20 +331,15 @@ async fn test_non_durable_named_actor_reactivates_with_definition_args() {
             ASK_TIMEOUT,
         )
         .await;
-        if let Ok(r) = reply {
-            if let Ok(s) = serde_json::from_slice::<StatusReply>(&r.payload) {
-                if s.count == 5 {
-                    break; // ✓ Step-8 passed
-                }
-                assert!(
-                    std::time::Instant::now() <= deadline,
-                    "Step-8 reactivation bug: expected count=5 after reactivation, got {}. \
-                     prime_instance_from_definition must refresh spec from definition args on stop.",
-                    s.count
-                );
-            }
+        match reply {
+            Ok(r) => match serde_json::from_slice::<StatusReply>(&r.payload) {
+                Ok(s) if s.count == 5 => break, // Step-8 passed
+                Ok(s) => last_observed = format!("count={}", s.count),
+                Err(e) => last_observed = format!("undecodable status: {e}"),
+            },
+            Err(e) => last_observed = format!("ask failed: {e}"),
         }
-        sleep(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
     }
 }
 
@@ -381,13 +384,13 @@ async fn test_named_definition_namespace_isolation() {
 
     let in_a = ActorId::new("w1", actor_type, "ns-a", node_id).unwrap();
     assert!(
-        manager.is_virtual(&in_a).await,
+        manager.is_virtual(&scope(), &in_a).await,
         "actor in ns-a must be virtual"
     );
 
     let in_b = ActorId::new("w1", actor_type, "ns-b", node_id).unwrap();
     assert!(
-        !manager.is_virtual(&in_b).await,
+        !manager.is_virtual(&scope(), &in_b).await,
         "same actor_type in ns-b must NOT be virtual"
     );
 }
@@ -445,21 +448,20 @@ async fn test_durable_actor_instance_retained_after_stop() {
 
     let actor_id = ActorId::new("cart-1", actor_type, NAMESPACE, node_id).unwrap();
     let def_meta = manager
-        .get_virtual_actor_definition(NAMESPACE, "cart")
+        .get_virtual_actor_definition(&scope(), NAMESPACE, "cart")
         .await
         .unwrap();
     manager
-        .prime_instance_from_definition(&actor_id, &def_meta)
+        .prime_instance_from_definition(&scope(), &actor_id, &def_meta)
         .await;
 
-    let mut actor_struct = ActorBuilder::new(Box::new(CounterActor::new()))
+    let actor_struct = ActorBuilder::new(Box::new(CounterActor::new()))
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
     actor_struct.attach_facet(virtual_facet()).await.unwrap();
     spawn_actor_helper(&node, actor_struct).await.unwrap();
-    sleep(Duration::from_millis(100)).await;
 
     let factory = node.service_locator().get_actor_factory().await.unwrap();
     let req_ctx = plexspaces_actor::RequestContext::new_without_auth(
@@ -467,10 +469,9 @@ async fn test_durable_actor_instance_retained_after_stop() {
         NAMESPACE.to_string(),
     );
     factory.stop_actor(&req_ctx, &actor_id).await.unwrap();
-    sleep(Duration::from_millis(100)).await;
 
     assert!(
-        manager.get_metadata(&actor_id).await.is_some(),
+        manager.get_metadata(&scope(), &actor_id).await.is_some(),
         "durable actor instance must be retained after stop"
     );
 }

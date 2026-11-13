@@ -39,7 +39,7 @@
 //! - `nats_available()` - NATS (localhost:4222)
 //! - `kafka_available()` - Kafka (localhost:9092)
 //! - `postgres_available()` - PostgreSQL (localhost:5432)
-//! - `firecracker_available()` - Firecracker binary + kernel + rootfs
+//! - `firecracker_available()` - /dev/kvm access + Firecracker binary + kernel + rootfs
 //! - `object_store_available()` - S3-compatible object store (BLOB_ENDPOINT or localhost:9000)
 
 use std::path::Path;
@@ -460,14 +460,30 @@ pub fn get_object_store_endpoint() -> String {
 // Firecracker Service Guard
 // ============================================================================
 
+/// Whether this process may use KVM: `/dev/kvm` opens for reading and writing, which is what
+/// Firecracker needs. A host without KVM (macOS, a container without the device, a user
+/// outside the `kvm` group) cannot boot a microVM whatever else is installed.
+pub fn kvm_accessible() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
+}
+
 /// Check if Firecracker environment is available
 /// This checks for:
-/// 1. Firecracker binary (in PATH or /usr/bin/firecracker)
-/// 2. Kernel image (/var/lib/firecracker/vmlinux)
-/// 3. Root filesystem (/var/lib/firecracker/rootfs.ext4)
+/// 1. KVM access (`/dev/kvm` opens read-write, see [`kvm_accessible`])
+/// 2. Firecracker binary (in PATH or /usr/bin/firecracker)
+/// 3. Kernel image (/var/lib/firecracker/vmlinux)
+/// 4. Root filesystem (/var/lib/firecracker/rootfs.ext4)
 ///
 /// Note: This is a synchronous check (file system operations)
 pub fn firecracker_available() -> bool {
+    if !kvm_accessible() {
+        return false;
+    }
+
     // Check Firecracker binary
     let has_binary = Path::new("/usr/bin/firecracker").exists()
         || Command::new("firecracker")
@@ -497,6 +513,10 @@ pub fn firecracker_available() -> bool {
 /// Get detailed error message for missing Firecracker prerequisites
 pub fn firecracker_prerequisites_error() -> Option<String> {
     let mut errors = Vec::new();
+
+    if !kvm_accessible() {
+        errors.push("/dev/kvm is missing or not readable and writable by this user");
+    }
 
     let has_binary = Path::new("/usr/bin/firecracker").exists()
         || Command::new("firecracker")

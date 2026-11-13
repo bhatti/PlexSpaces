@@ -145,7 +145,7 @@ mod tests {
             .map_err(|e| WasmError::CompilationError(format!("WAT parse failed: {}", e)))?;
         let module = Module::new(&engine, &wasm_bytes)?;
 
-        let mut linker = Linker::new(&engine);
+        let linker = Linker::new(&engine);
         // Use synchronous instantiate since we disabled async support for tests
         let instance = linker.instantiate(&mut store, &module)?;
         let memory = instance

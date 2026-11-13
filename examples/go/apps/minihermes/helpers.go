@@ -84,13 +84,14 @@ func pgFirst(group string) (string, error) {
 // Using the registry instead of process groups enables richer metadata queries
 // (capability filters, label selectors) and is recommended for production.
 func registryFirst(category, fallbackGroup string, capabilities ...string) (string, error) {
-	regs, err := host.Registry().Discover(plexspaces.DiscoverOptions{
-		ObjectType:     1, // actor
+	page, err := host.Registry().Discover(plexspaces.DiscoverOptions{
+		ObjectType:     plexspaces.ObjectType.ACTOR,
 		ObjectCategory: category,
 		Capabilities:   capabilities,
+		PageSize:       1,
 	})
-	if err == nil && len(regs) > 0 {
-		return regs[0].ObjectID, nil
+	if err == nil && len(page.Registrations) > 0 {
+		return page.Registrations[0].ObjectID, nil
 	}
 	// Fall back to PG if registry is empty (e.g. first start)
 	return host.PG().First(fallbackGroup)
@@ -99,11 +100,11 @@ func registryFirst(category, fallbackGroup string, capabilities ...string) (stri
 // registryAll discovers all actors of the given category. Returns IDs for
 // fan-out/scatter-gather operations.
 func registryAll(category string, capabilities ...string) []string {
-	regs, err := host.Registry().Discover(plexspaces.DiscoverOptions{
-		ObjectType:     1, // actor
+	regs, err := host.Registry().DiscoverAll(plexspaces.DiscoverOptions{
+		ObjectType:     plexspaces.ObjectType.ACTOR,
 		ObjectCategory: category,
 		Capabilities:   capabilities,
-	})
+	}, 0)
 	if err != nil || len(regs) == 0 {
 		return nil
 	}

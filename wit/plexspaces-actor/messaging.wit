@@ -21,7 +21,7 @@ interface messaging {
     /// - `err`: Delivery failed (actor not found, mailbox full)
     ///
     /// # Example (Rust)
-    /// ```rust
+    /// ```text
     /// // Fire-and-forget notification
     /// messaging::tell("logger//gen_server::default@node-1", "log", b"User logged in")?;
     /// ```
@@ -43,7 +43,7 @@ interface messaging {
     /// - `err`: Request failed (timeout, actor error, etc.)
     ///
     /// # Example (Rust)
-    /// ```rust
+    /// ```text
     /// // Request current count from counter actor
     /// let response = messaging::ask("counter//gen_server::default@node-1", "get", &[], 5000)?;
     /// let count = i64::from_le_bytes(response.try_into().unwrap());
@@ -66,8 +66,12 @@ interface messaging {
 
     /// Forward message to another actor
     ///
-    /// Preserves original sender and correlation ID.
-    /// Useful for router/proxy actors.
+    /// This is a plain send: the receiver sees the forwarding actor as the sender. The host
+    /// never lets a guest name another actor as the sender (the receiving side derives tenancy
+    /// and routing from the sender), so `original-sender` and `correlation-id` are accepted for
+    /// source compatibility but not preserved; `original-sender` is only logged (truncated, at
+    /// debug level). A router that needs the original sender to reach the target puts it in the
+    /// payload.
     ///
     /// # Arguments
     /// - `to`: Target actor ID
@@ -98,7 +102,7 @@ interface messaging {
     /// - `err`: Spawn failed (module not found, resource limit)
     ///
     /// # Example (Rust)
-    /// ```rust
+    /// ```text
     /// let opts = SpawnOptions {
     ///     actor_id: Some("worker-1".into()),
     ///     labels: vec![("role".into(), "worker".into())],

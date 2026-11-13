@@ -7,8 +7,6 @@
 #
 # 16 fetchers support benchmark scaling: 1, 4, 8, 16 concurrent workers
 
-tenant_id = "default"
-
 [supervisor]
 strategy = "one_for_one"
 max_restarts = 10

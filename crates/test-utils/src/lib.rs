@@ -37,4 +37,8 @@
 
 pub mod actors;
 pub mod env;
+pub mod fixtures;
 pub mod messages;
+pub mod net;
+pub mod test_db;
+pub mod wait;

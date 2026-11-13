@@ -11,8 +11,9 @@
 // - Use for: heartbeats, health checks, short-lived timeouts
 //
 // ## ReminderFacet (Durable)
-// - Persisted to JournalStorage, survives crashes
-// - Requires storage backend (SQLite, Postgres, etc.)
+// - Persisted to the node's JournalStorage, survives crashes
+// - Delivered by the node-level reminder dispatcher, at least once, even while the actor is
+//   deactivated (handlers must be idempotent)
 // - Use for: billing, SLA enforcement, scheduled tasks
 //
 // ## Industry Standard (Orleans Model)
@@ -24,21 +25,21 @@
 // - `#[gen_server_actor(name = "subscription_actor", facets = ["timer", "reminder"])]` - both facets
 // - `#[plexspaces_handlers]` - generates GenServer dispatch
 // - `#[handler("timer_fired", cast)]` - handle transient timer events
-// - `#[handler("reminder_fired", cast)]` - handle durable reminder events
+// - `#[handler("ReminderFired", cast)]` - handle durable reminder events
+// - `#[handler("stats")]` - report what the actor received
 //
 // Use Case: Subscription billing system with trial management, monthly billing, and health monitoring
 
-use plexspaces_actor::{JournalStorage, ServiceLocator, RequestContextExt};
+use plexspaces_actor::{ServiceLocator, RequestContextExt};
 use plexspaces_facet::Facet;
-use plexspaces_journaling::{ReminderFacet, ReminderRegistration, SqliteJournalStorage, TimerFacet};
+use plexspaces_journaling::{ReminderFacet, ReminderRegistration, TimerFacet};
 use plexspaces_node::{CoordinationComputeTracker, NodeBuilder};
 use plexspaces_proto::prost_types;
 use plexspaces_sdk::{
-    gen_server_actor, plexspaces_handlers, spawn_with_facets, ActorContext, ActorId,
-    BehaviorError, Message, RequestContext,
+    call_message, gen_server_actor, json, plexspaces_handlers, spawn_with_facets, ActorContext,
+    ActorId, BehaviorError, Message, RequestContext,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -166,11 +167,12 @@ impl SubscriptionActor {
         Ok(())
     }
 
-    /// Handle DURABLE reminder events (from ReminderFacet)
+    /// Handle DURABLE reminder events (from the node's reminder dispatcher)
     ///
-    /// ReminderFacet fires "reminder_fired" messages for persisted reminders.
-    /// These SURVIVE crashes - use for critical operations.
-    #[handler("reminder_fired", cast)]
+    /// Persisted reminders are delivered as "ReminderFired" messages, at least once. They
+    /// SURVIVE crashes and fire while the actor is deactivated - use for critical operations,
+    /// and keep the handler idempotent.
+    #[handler("ReminderFired", cast)]
     async fn handle_reminder_fired(
         &mut self,
         _ctx: &ActorContext,
@@ -201,6 +203,22 @@ impl SubscriptionActor {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Report what this subscription has received so far
+    #[handler("stats")]
+    async fn handle_stats(
+        &mut self,
+        _ctx: &ActorContext,
+        _msg: &Message,
+    ) -> Result<serde_json::Value, BehaviorError> {
+        Ok(json!({
+            "user_id": self.user_id,
+            "email": self.email,
+            "timer_fire_count": self.timer_fire_count,
+            "reminder_fire_count": self.reminder_fire_count,
+            "billing_count": self.billing_count,
+        }))
     }
 
     /// Handle subscription upgrade requests
@@ -244,7 +262,7 @@ async fn main() -> Result<()> {
     let num_subscriptions = 50;
     let heartbeat_interval_secs = 5;
     let billing_interval_secs = 10; // Shortened for demo
-    let trial_warning_delay_secs = 8;
+    let trial_warning_delay_secs = 8u64;
 
     // =========================================================================
     // Step 1: Create node and storage
@@ -256,13 +274,20 @@ async fn main() -> Result<()> {
     let service_locator = node.service_locator();
     let ctx = RequestContext::new_without_auth("acme-corp".to_string(), "billing".to_string());
 
-    // Storage is ONLY needed for ReminderFacet (durable)
-    // TimerFacet requires NO storage (transient)
-    let storage: Arc<dyn JournalStorage> =
-        Arc::new(SqliteJournalStorage::new(":memory:").await?);
+    let actor_service = service_locator
+        .get_actor_service()
+        .await
+        .expect("node registers an ActorService");
+    // The node's facet registry builds ReminderFacets over the node's journal storage and wires
+    // them to the node's reminder dispatcher, which delivers every reminder.
+    let facet_registry = service_locator
+        .get_facet_registry()
+        .await
+        .expect("node registers a FacetRegistry")
+        .inner_clone();
 
-    info!("  Node: billing-node");
-    info!("  Storage: Arc<dyn JournalStorage> (for ReminderFacet only)");
+    info!("  Node: billing-node (owns the journal storage and the reminder dispatcher)");
+    info!("  ReminderFacet: built by the node's facet registry");
     info!("  TimerFacet: No storage needed (in-memory)");
     println!();
 
@@ -277,6 +302,7 @@ async fn main() -> Result<()> {
     metrics_tracker.start_coordinate();
     let spawn_start = Instant::now();
 
+    let mut subscriptions = Vec::new();
     let mut subscription_ids: Vec<ActorId> = Vec::new();
 
     for i in 0..num_subscriptions {
@@ -293,13 +319,11 @@ async fn main() -> Result<()> {
         let actor_name = format!("subscription-{}", user_id);
         
         // Create both facets for each subscription
-        let timer_facet = Box::new(TimerFacet::new(serde_json::json!({}), 50, service_locator.clone())) as Box<dyn Facet>;
-        let reminder_facet = Box::new(ReminderFacet::new(
-            storage.clone(),
-            serde_json::json!({"check_interval_ms": 100}),
-            50,
-            service_locator.clone(),
-        )) as Box<dyn Facet>;
+        let timer_facet = Box::new(TimerFacet::new(serde_json::json!({}), 50, actor_service.clone())) as Box<dyn Facet>;
+        let reminder_facet = facet_registry
+            .create_facet("reminder", serde_json::json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to create reminder facet: {}", e))?;
 
         let actor = SubscriptionActor::new(&user_id, &email, plan);
 
@@ -316,6 +340,7 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to spawn subscription actor for {}: {}", user_id, e))?;
 
         subscription_ids.push(actor_ref.id().clone());
+        subscriptions.push(actor_ref);
         metrics_tracker.increment_message();
 
         if i < 3 || i == num_subscriptions - 1 {
@@ -346,7 +371,7 @@ async fn main() -> Result<()> {
         // Get facets from node
         let facets_arc = node
             .service_locator()
-            .facet_container_for_actor(actor_id.as_str())
+            .facet_container_for_actor(&ctx, actor_id.as_str())
             .await
             .ok_or_else(|| anyhow::anyhow!("Facets not found for actor {}", actor_id))?;
 
@@ -374,10 +399,11 @@ async fn main() -> Result<()> {
                         seconds: billing_interval_secs as i64,
                         nanos: 0,
                     }),
-                    first_fire_time: None,
+                    first_fire_time: None, // fire at once, then every interval
                     callback_data: vec![],
-                    persist_across_activations: true, // KEY: Survives crashes!
                     max_occurrences: 0, // Unlimited
+                    tenant_id: ctx.tenant_id().to_string(),
+                    namespace: ctx.namespace().to_string(),
                 };
                 reminder_facet.register_reminder(billing_registration).await
                     .map_err(|e| anyhow::anyhow!("Failed to register billing reminder for {}: {}", actor_id, e))?;
@@ -389,13 +415,16 @@ async fn main() -> Result<()> {
                         actor_id: actor_id.to_string(),
                         reminder_name: "trial_warning".to_string(),
                         interval: Some(prost_types::Duration {
-                            seconds: trial_warning_delay_secs as i64,
+                            seconds: trial_warning_delay_secs as i64, // unused: fires once
                             nanos: 0,
                         }),
-                        first_fire_time: None,
+                        first_fire_time: Some(prost_types::Timestamp::from(
+                            SystemTime::now() + Duration::from_secs(trial_warning_delay_secs),
+                        )),
                         callback_data: vec![],
-                        persist_across_activations: true,
                         max_occurrences: 1, // One-time warning
+                        tenant_id: ctx.tenant_id().to_string(),
+                        namespace: ctx.namespace().to_string(),
                     };
                     reminder_facet.register_reminder(trial_warning_registration).await
                         .map_err(|e| anyhow::anyhow!("Failed to register trial warning for {}: {}", actor_id, e))?;
@@ -429,8 +458,24 @@ async fn main() -> Result<()> {
     metrics_tracker.start_compute();
     let processing_start = Instant::now();
 
-    // Simulate processing time (reminders check interval is 100ms, timers fire periodically)
+    // Let the timers and the node's reminder dispatcher run (demo only; a real service just runs)
     tokio::time::sleep(Duration::from_secs(12)).await;
+
+    // Ask every subscription what it received
+    let (mut delivered_reminders, mut delivered_billings) = (0u64, 0u64);
+    for subscription in &subscriptions {
+        let reply = subscription
+            .ask(&ctx, call_message(json!({ "action": "stats" })), Duration::from_secs(5))
+            .await
+            .map_err(|e| anyhow::anyhow!("stats ask failed: {}", e))?;
+        let stats: serde_json::Value = serde_json::from_slice(&reply.payload)?;
+        delivered_reminders += stats["reminder_fire_count"].as_u64().unwrap_or(0);
+        delivered_billings += stats["billing_count"].as_u64().unwrap_or(0);
+    }
+    info!(
+        "  Reminders delivered: {} ({} billings)",
+        delivered_reminders, delivered_billings
+    );
 
     let processing_time = processing_start.elapsed();
     metrics_tracker.end_compute();
@@ -502,9 +547,9 @@ async fn main() -> Result<()> {
     info!("    • Use for: heartbeats, health checks, timeouts");
     println!();
     info!("  ReminderFacet (DURABLE):");
-    info!("    • Requires Arc<dyn JournalStorage>");
-    info!("    • Persisted to database");
-    info!("    • Survives crashes");
+    info!("    • Stored in the node's JournalStorage, scoped to tenant and namespace");
+    info!("    • Delivered by the node-level dispatcher, at least once");
+    info!("    • Survives crashes and fires while the actor is deactivated");
     info!("    • Use for: billing, SLA, scheduled tasks");
     println!();
     info!("Key Insight:");

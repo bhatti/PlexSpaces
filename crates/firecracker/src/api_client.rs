@@ -200,7 +200,7 @@ impl FirecrackerApiClient {
     /// # let client = FirecrackerApiClient::new("/tmp/firecracker.sock");
     /// let boot_source = BootSource {
     ///     kernel_image_path: "/var/lib/firecracker/vmlinux".to_string(),
-    ///     boot_args: "console=ttyS0 reboot=k panic=1 pci=off".to_string(),
+    ///     boot_args: Some("console=ttyS0 reboot=k panic=1 pci=off".to_string()),
     ///     initrd_path: None,
     /// };
     /// client.set_boot_source(boot_source).await?;
@@ -291,7 +291,7 @@ impl FirecrackerApiClient {
     /// let iface = NetworkInterface {
     ///     iface_id: "eth0".to_string(),
     ///     host_dev_name: "tap-vm001".to_string(),
-    ///     guest_mac: "AA:FC:00:00:00:01".to_string(),
+    ///     guest_mac: Some("AA:FC:00:00:00:01".to_string()),
     ///     rx_rate_limiter: None,
     ///     tx_rate_limiter: None,
     /// };

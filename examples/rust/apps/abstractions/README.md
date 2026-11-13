@@ -2,9 +2,9 @@
 
 This example now follows the standard Rust WASM app pattern used elsewhere in the repo:
 
-- `./build.sh` builds a deployable component WASM file at [abstractions_actor.wasm](/Users/shahzadbhatti/workspace/myspaces/examples/rust/apps/abstractions/abstractions_actor.wasm)
-- `./test.sh [HTTP_PORT]` runs the native contract tests, deploys the app to a node started with [scripts/server.sh](/Users/shahzadbhatti/workspace/myspaces/scripts/server.sh), and verifies the runtime behavior
-- [app-config.toml](/Users/shahzadbhatti/workspace/myspaces/examples/rust/apps/abstractions/app-config.toml) defines one module with multiple child specs so the deployed app exposes:
+- `./build.sh` builds a deployable component WASM file at `abstractions_actor.wasm` in this directory
+- `./test.sh [HTTP_PORT]` runs the native contract tests, deploys the app to a node started with [scripts/server.sh](../../../../scripts/server.sh), and verifies the runtime behavior
+- [app-config.toml](app-config.toml) defines one module with multiple child specs so the deployed app exposes:
   - `abstractions:{id}` as a GenServer-style virtual durable actor with timer and reminder facets
   - `workflow:{id}` as a workflow-style virtual durable actor
   - `channel:{id}` as a GenEvent-style channel consumer backed by process groups

@@ -88,6 +88,5 @@ cd examples/typescript/apps/migrating_temporal
 ## References
 
 - [Temporal TypeScript SDK](https://docs.temporal.io/dev-guide/typescript)
-- [PLAN.md – Workflow behavior and migrating_temporal](../../../../PLAN.md)
 - [Native reference: temporal_order_workflow.ts](native/temporal_order_workflow.ts)
-- [PlexSpaces behavior: Workflow trait](../../../../crates/behavior/src/mod.rs)
+- [PlexSpaces behavior: Workflow trait](../../../../crates/actor/src/behavior/mod.rs)

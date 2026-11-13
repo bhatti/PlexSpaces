@@ -575,7 +575,8 @@ message MarkStartupCompleteResponse {
 // ## Kubernetes Behavior
 // - Readiness probe fails immediately (removed from load balancer)
 // - No new requests routed to this pod
-// - Pod has terminationGracePeriodSeconds (default 30s) before SIGKILL
+// - Pod has terminationGracePeriodSeconds before SIGKILL (Kubernetes default 30s; the shipped
+//   manifests use 45s, above the node's 30s global shutdown bound)
 message BeginShutdownRequest {
   // Reason for shutdown (for logging)
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
@@ -807,6 +808,15 @@ message RestoreBackupResponse {
   repeated string restored_components = 4;
 }
 
+// Asks the node to run its full shutdown sequence (SystemOnly).
+//
+// The sequence always is the graceful one and its limits come from the node's release
+// configuration (`shutdown` section: global, grace and drain bounds). The request carries no
+// `graceful` flag and no `timeout`: the RPC ignored both, and a per-call timeout would be a
+// hidden way around the operator's budget. `BeginShutdown` is the drain-only call.
+//
+// The request has only `request_id` (1) and `reason` (2); the proto carries no `reserved`
+// entries (pre-release rule), so clients are generated from this file.
 message ShutdownRequest {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -816,14 +826,19 @@ message ShutdownRequest {
   };
 
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  bool graceful = 2;
-  google.protobuf.Duration timeout = 3 [(buf.validate.field).duration.lte.seconds = 3600]; // Max 1 hour
-  string reason = 4 [(buf.validate.field).string.max_len = 1024];
+  string reason = 2 [(buf.validate.field).string.max_len = 1024];
 }
 
+// Answer of `Shutdown`, sent before the shutdown has finished.
+//
+// `accepted` says the shutdown was started or is already running or done; it says nothing about
+// the outcome.
 message ShutdownResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  bool success = 2;
+  // True when the shutdown sequence was started by this call or was already running or done.
+  // It says nothing about the outcome: watch `GetShutdownStatus` or the health status.
+  bool accepted = 2;
+  // Human-readable outcome of the request; not a stable contract.
   string message = 3;
 }
 
@@ -1215,6 +1230,10 @@ service SystemService {
   }
 
   // Shutdown system
+  //
+  // Starts the node's single-flight shutdown sequence in the background and answers at once
+  // (`accepted`); it does not wait for the sequence. A second call while the sequence runs
+  // is also accepted and starts nothing. SystemOnly.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse) {
     option (google.api.http) = {
       post: "/api/v1/system/shutdown"

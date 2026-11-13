@@ -278,15 +278,15 @@ func wasmEncodeNodePlacementTyped(p NodePlacement) []byte {
 }
 
 // wasmEncodeDataParallelConfigTyped encodes a typed CreateShardGroupRequest config.
-// Proto: group_id=1, shard_count=2, partition_strategy=4, rebalance_policy=5, placement=6.
+// Proto: group_id=1, shard_count=2, partition_strategy=3, rebalance_policy=4, placement=5.
 func wasmEncodeDataParallelConfigTyped(groupID string, shardCount int, part, reb uint32, placement NodePlacement) []byte {
 	var c []byte
 	c = wasmAppendString(c, 1, groupID)
 	c = wasmAppendUInt32(c, 2, uint32(shardCount))
-	c = wasmAppendUInt32(c, 4, part)
-	c = wasmAppendUInt32(c, 5, reb)
+	c = wasmAppendUInt32(c, 3, part)
+	c = wasmAppendUInt32(c, 4, reb)
 	if pb := wasmEncodeNodePlacementTyped(placement); len(pb) > 0 {
-		c = appendLengthDelimited(c, 6, pb)
+		c = appendLengthDelimited(c, 5, pb)
 	}
 	return c
 }
@@ -388,19 +388,7 @@ func encodeMapFunctionPayload(fn map[string]any) (msgType string, payload []byte
 }
 
 // --- decode helpers ---
-
-func wasmReadLengthDelimited(data []byte, pos int) (chunk []byte, newPos int, err error) {
-	ln, n, err := readVarint(data, pos)
-	if err != nil {
-		return nil, 0, err
-	}
-	pos += n
-	end := pos + int(ln)
-	if end > len(data) {
-		return nil, 0, fmt.Errorf("length-delimited underflow")
-	}
-	return data[pos:end], end, nil
-}
+// (readLengthDelimited is in http_fetch_proto_wire.go, which has no build tag)
 
 func wasmParseDuration(data []byte) (ms int64) {
 	pos := 0
@@ -449,7 +437,7 @@ func wasmParseCommonMessage(data []byte) (msgType string, payload []byte) {
 		fn := int(tag >> 3)
 		wt := tag & 7
 		if fn == 5 && wt == 2 {
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return "", nil
 			}
@@ -458,7 +446,7 @@ func wasmParseCommonMessage(data []byte) (msgType string, payload []byte) {
 			continue
 		}
 		if fn == 6 && wt == 2 {
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return "", nil
 			}
@@ -564,14 +552,14 @@ func wasmParseShardQueryResponse(data []byte) map[string]any {
 			pos += m
 			out["shard_id"] = float64(v)
 		case fn == 3 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return out
 			}
 			out["shard_actor_id"] = string(sl)
 			pos = np
 		case fn == 4 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return out
 			}
@@ -582,7 +570,7 @@ func wasmParseShardQueryResponse(data []byte) map[string]any {
 			out["response"] = p
 			pos = np
 		case fn == 5 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return out
 			}
@@ -597,7 +585,7 @@ func wasmParseShardQueryResponse(data []byte) map[string]any {
 			pos += m
 			out["success"] = v != 0
 		case fn == 7 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return out
 			}
@@ -634,7 +622,7 @@ func wasmParseScatterGatherStats(data []byte) map[string]any {
 			continue
 		}
 		if fn == 4 && wt == 2 {
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return out
 			}
@@ -683,7 +671,7 @@ func wasmParseScatterGatherStatsFlat(data []byte) (queried, responded, failed, m
 			continue
 		}
 		if fn == 4 && wt == 2 {
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return
 			}
@@ -720,7 +708,7 @@ func wasmParseDataParallelConfig(data []byte) (groupID string, shardCount uint32
 		wt := tag & 7
 		switch {
 		case fn == 1 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return
 			}
@@ -733,14 +721,14 @@ func wasmParseDataParallelConfig(data []byte) (groupID string, shardCount uint32
 			}
 			pos += m
 			shardCount = uint32(v)
-		case fn == 4 && wt == 0:
+		case fn == 3 && wt == 0:
 			v, m, err := readVarint(data, pos)
 			if err != nil {
 				return
 			}
 			pos += m
 			partStr = partitionEnumToStr(uint32(v))
-		case fn == 5 && wt == 0:
+		case fn == 4 && wt == 0:
 			v, m, err := readVarint(data, pos)
 			if err != nil {
 				return
@@ -801,7 +789,7 @@ func wasmParseShardGroup(data []byte) map[string]any {
 		wt := tag & 7
 		switch {
 		case fn == 1 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return out
 			}
@@ -812,14 +800,14 @@ func wasmParseShardGroup(data []byte) map[string]any {
 			out["rebalance_policy"] = rs
 			pos = np
 		case fn == 2 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return out
 			}
 			out["actor_type"] = string(sl)
 			pos = np
 		case fn == 3 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return out
 			}
@@ -855,7 +843,7 @@ func wasmParseCreateShardGroupResponse(data []byte) (map[string]any, error) {
 		fn := int(tag >> 3)
 		wt := tag & 7
 		if fn == 2 && wt == 2 {
-			sl, _, err := wasmReadLengthDelimited(data, pos)
+			sl, _, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return nil, err
 			}
@@ -884,7 +872,7 @@ func wasmParseScatterGatherResponse(data []byte) (map[string]any, error) {
 		wt := tag & 7
 		switch {
 		case fn == 2 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return nil, err
 			}
@@ -892,14 +880,14 @@ func wasmParseScatterGatherResponse(data []byte) (map[string]any, error) {
 			out["result"] = wasmPayloadToAny(pl)
 			pos = np
 		case fn == 3 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return nil, err
 			}
 			gParseShards = append(gParseShards, wasmParseShardQueryResponse(sl))
 			pos = np
 		case fn == 4 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return nil, err
 			}
@@ -942,14 +930,14 @@ func wasmParseBroadcastOrBarrierResponse(data []byte) (map[string]any, error) {
 		wt := tag & 7
 		switch {
 		case fn == 2 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return nil, err
 			}
 			gParseShards = append(gParseShards, wasmParseShardQueryResponse(sl))
 			pos = np
 		case fn == 3 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return nil, err
 			}
@@ -958,6 +946,26 @@ func wasmParseBroadcastOrBarrierResponse(data []byte) (map[string]any, error) {
 			out["_stat_shards_responded"] = r
 			out["_stat_shards_failed"] = f
 			out["_stat_max_latency_ms"] = ml
+			pos = np
+		// Barrier-only fields: round = 4, arrived_shards = 5, missing_shard_ids = 6
+		case (fn == 4 || fn == 5) && wt == 0:
+			v, n, err := readVarint(data, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos += n
+			if fn == 4 {
+				out["round"] = float64(v)
+			} else {
+				out["arrived_shards"] = float64(v)
+			}
+		case fn == 6 && wt == 2:
+			sl, np, err := readLengthDelimited(data, pos)
+			if err != nil {
+				return nil, err
+			}
+			missing, _ := out["missing_shard_ids"].([]string)
+			out["missing_shard_ids"] = append(missing, string(sl))
 			pos = np
 		default:
 			pos, err = skipField(data, pos, wt)
@@ -993,7 +1001,7 @@ func wasmParseReduceOrAllReduceResponse(data []byte) (map[string]any, error) {
 		wt := tag & 7
 		switch {
 		case fn == 2 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return nil, err
 			}
@@ -1001,14 +1009,14 @@ func wasmParseReduceOrAllReduceResponse(data []byte) (map[string]any, error) {
 			out["result"] = wasmReducedResultFromMessagePayload(pl)
 			pos = np
 		case fn == 3 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return nil, err
 			}
 			shards = append(shards, wasmParseShardQueryResponse(sl))
 			pos = np
 		case fn == 4 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return nil, err
 			}
@@ -1035,292 +1043,9 @@ func wasmParseReduceOrAllReduceResponse(data []byte) (map[string]any, error) {
 	return out, nil
 }
 
-func wasmParseMapEntryUInt64(entry []byte) (key string, val uint64, ok bool) {
-	pos := 0
-	for pos < len(entry) {
-		tag, n, err := readVarint(entry, pos)
-		if err != nil {
-			return "", 0, false
-		}
-		pos += n
-		fn := int(tag >> 3)
-		wt := tag & 7
-		if fn == 1 && wt == 2 {
-			ks, np, err := wasmReadLengthDelimited(entry, pos)
-			if err != nil {
-				return "", 0, false
-			}
-			key = string(ks)
-			pos = np
-			continue
-		}
-		if fn == 2 && wt == 0 {
-			v, m, err := readVarint(entry, pos)
-			if err != nil {
-				return "", 0, false
-			}
-			pos += m
-			val = v
-			continue
-		}
-		pos, err = skipField(entry, pos, wt)
-		if err != nil {
-			return "", 0, false
-		}
-	}
-	return key, val, key != ""
-}
-
-// wasmParseApplicationMetricsTyped decodes an ApplicationMetrics proto message into a typed struct.
-// Uses local map[string]uint64 fields — no map[string]any boxing — safe in TinyGo WASM.
-func wasmParseApplicationMetricsTyped(data []byte) ApplicationMetrics {
-	actorCounts := map[string]uint64{}
-	counterMetrics := map[string]uint64{}
-	latencyTotalsMs := map[string]uint64{}
-	latencyMaxMs := map[string]uint64{}
-	latencySamples := map[string]uint64{}
-	var supervisorCount, uptimeSeconds, messageCount, errorCount uint64
-	pos := 0
-	for pos < len(data) {
-		tag, n, err := readVarint(data, pos)
-		if err != nil {
-			break
-		}
-		pos += n
-		fn := int(tag >> 3)
-		wt := tag & 7
-		switch {
-		case fn == 1 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
-			if err != nil {
-				return ApplicationMetrics{}
-			}
-			k, v, ok := wasmParseMapEntryUInt64(sl)
-			if ok {
-				actorCounts[k] = v
-			}
-			pos = np
-		case fn == 2 && wt == 0:
-			v, m, err := readVarint(data, pos)
-			if err != nil {
-				return ApplicationMetrics{}
-			}
-			pos += m
-			supervisorCount = v
-		case fn == 3 && wt == 0:
-			v, m, err := readVarint(data, pos)
-			if err != nil {
-				return ApplicationMetrics{}
-			}
-			pos += m
-			uptimeSeconds = v
-		case fn == 4 && wt == 0:
-			v, m, err := readVarint(data, pos)
-			if err != nil {
-				return ApplicationMetrics{}
-			}
-			pos += m
-			messageCount = v
-		case fn == 5 && wt == 0:
-			v, m, err := readVarint(data, pos)
-			if err != nil {
-				return ApplicationMetrics{}
-			}
-			pos += m
-			errorCount = v
-		case fn == 6 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
-			if err != nil {
-				return ApplicationMetrics{}
-			}
-			k, v, ok := wasmParseMapEntryUInt64(sl)
-			if ok {
-				counterMetrics[k] = v
-			}
-			pos = np
-		case fn == 7 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
-			if err != nil {
-				return ApplicationMetrics{}
-			}
-			k, v, ok := wasmParseMapEntryUInt64(sl)
-			if ok {
-				latencyTotalsMs[k] = v
-			}
-			pos = np
-		case fn == 8 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
-			if err != nil {
-				return ApplicationMetrics{}
-			}
-			k, v, ok := wasmParseMapEntryUInt64(sl)
-			if ok {
-				latencyMaxMs[k] = v
-			}
-			pos = np
-		case fn == 9 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
-			if err != nil {
-				return ApplicationMetrics{}
-			}
-			k, v, ok := wasmParseMapEntryUInt64(sl)
-			if ok {
-				latencySamples[k] = v
-			}
-			pos = np
-		default:
-			pos, err = skipField(data, pos, wt)
-			if err != nil {
-				return ApplicationMetrics{}
-			}
-		}
-	}
-	return ApplicationMetrics{
-		ActorCounts:     actorCounts,
-		SupervisorCount: supervisorCount,
-		UptimeSeconds:   uptimeSeconds,
-		MessageCount:    messageCount,
-		ErrorCount:      errorCount,
-		CounterMetrics:  counterMetrics,
-		LatencyTotalsMs: latencyTotalsMs,
-		LatencyMaxMs:    latencyMaxMs,
-		LatencySamples:  latencySamples,
-	}
-}
-
-// wasmParseApplicationInfoInto fills ApplicationStatus fields from ApplicationInfo proto bytes.
-// Writes to a struct pointer — safe in TinyGo WASM (no map parameter writes).
-func wasmParseApplicationInfoInto(out *ApplicationStatus, data []byte) {
-	pos := 0
-	for pos < len(data) {
-		tag, n, err := readVarint(data, pos)
-		if err != nil {
-			return
-		}
-		pos += n
-		fn := int(tag >> 3)
-		wt := tag & 7
-		switch {
-		case fn == 1 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
-			if err != nil {
-				return
-			}
-			out.ApplicationID = string(sl)
-			pos = np
-		case fn == 2 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
-			if err != nil {
-				return
-			}
-			out.ApplicationName = string(sl)
-			pos = np
-		case fn == 3 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
-			if err != nil {
-				return
-			}
-			out.ApplicationVersion = string(sl)
-			pos = np
-		case fn == 4 && wt == 0:
-			v, m, err := readVarint(data, pos)
-			if err != nil {
-				return
-			}
-			pos += m
-			out.StatusCode = applicationStatusEnumString(v)
-		case fn == 5 && wt == 2:
-			_, np, err := wasmReadLengthDelimited(data, pos) // deployed_at timestamp — skip
-			if err != nil {
-				return
-			}
-			pos = np
-		case fn == 6 && wt == 2:
-			_, np, err := wasmReadLengthDelimited(data, pos) // metrics inside ApplicationInfo — skip
-			if err != nil {
-				return
-			}
-			pos = np
-		default:
-			pos, err = skipField(data, pos, wt)
-			if err != nil {
-				return
-			}
-		}
-	}
-}
-
-// wasmParseApplicationStatusTyped decodes a GetApplicationStatusResponse proto into a typed struct.
-// Safe in TinyGo WASM: all writes target struct fields or local maps, never map parameters.
-func wasmParseApplicationStatusTyped(data []byte) (ApplicationStatus, error) {
-	var out ApplicationStatus
-	pos := 0
-	for pos < len(data) {
-		tag, n, err := readVarint(data, pos)
-		if err != nil {
-			return out, nil
-		}
-		pos += n
-		fn := int(tag >> 3)
-		wt := tag & 7
-		switch {
-		case fn == 1 && wt == 2: // application ApplicationInfo sub-message
-			sl, np, err := wasmReadLengthDelimited(data, pos)
-			if err != nil {
-				return out, nil
-			}
-			wasmParseApplicationInfoInto(&out, sl)
-			pos = np
-		case fn == 3 && wt == 2: // error string
-			_, np, err := wasmReadLengthDelimited(data, pos)
-			if err != nil {
-				return out, nil
-			}
-			pos = np
-		case fn == 4 && wt == 2: // node_id
-			sl, np, err := wasmReadLengthDelimited(data, pos)
-			if err != nil {
-				return out, nil
-			}
-			out.NodeID = string(sl)
-			pos = np
-		case fn == 5 && wt == 2: // node_address
-			sl, np, err := wasmReadLengthDelimited(data, pos)
-			if err != nil {
-				return out, nil
-			}
-			out.NodeAddress = string(sl)
-			pos = np
-		default:
-			pos, err = skipField(data, pos, wt)
-			if err != nil {
-				return out, nil
-			}
-		}
-	}
-	return out, nil
-}
-
-func applicationStatusEnumString(v uint64) string {
-	switch v {
-	case 0:
-		return "APPLICATION_STATUS_UNSPECIFIED"
-	case 1:
-		return "APPLICATION_STATUS_LOADING"
-	case 2:
-		return "APPLICATION_STATUS_STARTING"
-	case 3:
-		return "APPLICATION_STATUS_RUNNING"
-	case 4:
-		return "APPLICATION_STATUS_STOPPING"
-	case 5:
-		return "APPLICATION_STATUS_STOPPED"
-	case 6:
-		return "APPLICATION_STATUS_FAILED"
-	default:
-		return fmt.Sprintf("APPLICATION_STATUS_%d", v)
-	}
-}
+// The application metrics and status parsers (parseMapEntryUInt64, parseApplicationMetrics,
+// parseApplicationInfoInto, parseApplicationStatus, applicationStatusEnumString) are in
+// application_status_proto_wire.go, which has no build tag so `go test` runs them.
 
 
 func wasmParseTimestamp(data []byte) int64 {
@@ -1592,7 +1317,7 @@ func hostDecodeBulkUpdateShardGroupResponse(raw string) (map[string]any, error) 
 		wt := tag & 7
 		switch {
 		case fn == 1 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return out, nil
 			}
@@ -1620,14 +1345,14 @@ func hostDecodeBulkUpdateShardGroupResponse(raw string) (map[string]any, error) 
 			out["updates_failed"] = uint32(v)
 			pos += n2
 		case fn == 5 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return out, nil
 			}
 			shardStats = append(shardStats, wasmParseShardUpdateStats(sl))
 			pos = np
 		case fn == 6 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return out, nil
 			}
@@ -1669,7 +1394,7 @@ func wasmParseShardUpdateStats(data []byte) map[string]any {
 			out["shard_id"] = uint32(v)
 			pos += n2
 		case fn == 2 && wt == 2:
-			sl, np, err := wasmReadLengthDelimited(data, pos)
+			sl, np, err := readLengthDelimited(data, pos)
 			if err != nil {
 				return out
 			}
@@ -1752,7 +1477,7 @@ func hostDecodeApplicationMetricsResponse(raw string) (ApplicationMetrics, error
 	gRawResponsePin = raw
 	gRawResponseBytes = []byte(raw)
 	gRawResponsePin = ""
-	result := wasmParseApplicationMetricsTyped(gRawResponseBytes)
+	result := parseApplicationMetrics(gRawResponseBytes)
 	gRawResponseBytes = nil
 	return result, nil
 }
@@ -1761,7 +1486,7 @@ func hostDecodeApplicationGetStatusResponse(raw string) (ApplicationStatus, erro
 	gRawResponsePin = raw
 	gRawResponseBytes = []byte(raw)
 	gRawResponsePin = ""
-	result, err := wasmParseApplicationStatusTyped(gRawResponseBytes)
+	result := parseApplicationStatus(gRawResponseBytes)
 	gRawResponseBytes = nil
-	return result, err
+	return result, nil
 }

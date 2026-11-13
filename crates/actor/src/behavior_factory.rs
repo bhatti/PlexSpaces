@@ -35,15 +35,24 @@
 //!
 //! ## Usage
 //! ```rust
-//! use plexspaces_actor::behavior_factory::{BehaviorFactory, BehaviorRegistry};
+//! # use plexspaces_actor::behavior_factory::{BehaviorFactory, BehaviorFactoryError, BehaviorRegistry};
+//! # use plexspaces_actor::{Actor, ActorContext, BehaviorError, BehaviorType, Message};
+//! # struct Worker;
+//! # impl Worker { fn new() -> Self { Worker } }
+//! # #[async_trait::async_trait]
+//! # impl Actor for Worker {
+//! #     async fn handle_message(&mut self, _ctx: &ActorContext, _msg: Message) -> Result<(), BehaviorError> { Ok(()) }
+//! #     fn behavior_type(&self) -> BehaviorType { BehaviorType::GenServer }
+//! # }
+//! # tokio_test::block_on(async {
+//! let registry = BehaviorRegistry::new();
+//! registry
+//!     .register_simple("my_app::Worker", || async { Ok(Box::new(Worker::new()) as Box<dyn Actor>) })
+//!     .await;
 //!
-//! // Register behaviors at startup
-//! let mut registry = BehaviorRegistry::new();
-//! registry.register("my_app::Worker", || Box::new(Worker::new()));
-//! registry.register("my_app::Coordinator", || Box::new(Coordinator::new()));
-//!
-//! // Use in application
-//! let behavior = registry.create("my_app::Worker", &[])?;
+//! let _behavior = registry.create("my_app::Worker", &[]).await?;
+//! # Ok::<(), BehaviorFactoryError>(())
+//! # }).unwrap();
 //! ```
 //!
 //! ## Design
@@ -85,8 +94,19 @@ pub enum BehaviorFactoryError {
 ///
 /// ## Example
 /// ```rust
+/// # use plexspaces_actor::behavior_factory::{BehaviorFactory, BehaviorFactoryError, BehaviorRegistry};
+/// # use plexspaces_actor::{Actor, ActorContext, BehaviorError, BehaviorType, Message};
+/// # struct Worker;
+/// # impl Worker { fn new() -> Self { Worker } }
+/// # #[async_trait::async_trait]
+/// # impl Actor for Worker {
+/// #     async fn handle_message(&mut self, _ctx: &ActorContext, _msg: Message) -> Result<(), BehaviorError> { Ok(()) }
+/// #     fn behavior_type(&self) -> BehaviorType { BehaviorType::GenServer }
+/// # }
+/// use std::collections::HashMap;
+///
 /// struct MyBehaviorFactory {
-///     registry: HashMap<String, Box<dyn Fn(&[u8]) -> Result<Box<dyn Actor>, BehaviorFactoryError>>>,
+///     registry: HashMap<String, Box<dyn Fn(&[u8]) -> Result<Box<dyn Actor>, BehaviorFactoryError> + Send + Sync>>,
 /// }
 ///
 /// #[async_trait::async_trait]
@@ -95,6 +115,10 @@ pub enum BehaviorFactoryError {
 ///         let constructor = self.registry.get(module)
 ///             .ok_or_else(|| BehaviorFactoryError::UnknownModule(module.to_string()))?;
 ///         constructor(args)
+///     }
+///
+///     async fn is_registered(&self, module: &str) -> bool {
+///         self.registry.contains_key(module)
 ///     }
 /// }
 /// ```
@@ -140,10 +164,24 @@ pub type BehaviorConstructor = dyn Fn(
 ///
 /// ## Usage
 /// ```rust
-/// let mut registry = BehaviorRegistry::new();
-/// registry.register("my_app::Worker", |_| Ok(Box::new(Worker::new())));
+/// # use plexspaces_actor::behavior_factory::{BehaviorFactory, BehaviorFactoryError, BehaviorRegistry};
+/// # use plexspaces_actor::{Actor, ActorContext, BehaviorError, BehaviorType, Message};
+/// # struct Worker;
+/// # impl Worker { fn new() -> Self { Worker } }
+/// # #[async_trait::async_trait]
+/// # impl Actor for Worker {
+/// #     async fn handle_message(&mut self, _ctx: &ActorContext, _msg: Message) -> Result<(), BehaviorError> { Ok(()) }
+/// #     fn behavior_type(&self) -> BehaviorType { BehaviorType::GenServer }
+/// # }
+/// # tokio_test::block_on(async {
+/// let registry = BehaviorRegistry::new();
+/// registry
+///     .register("my_app::Worker", |_args| async { Ok(Box::new(Worker::new()) as Box<dyn Actor>) })
+///     .await;
 ///
-/// let behavior = registry.create("my_app::Worker", &[])?;
+/// let _behavior = registry.create("my_app::Worker", &[]).await?;
+/// # Ok::<(), BehaviorFactoryError>(())
+/// # }).unwrap();
 /// ```
 pub struct BehaviorRegistry {
     constructors: Arc<tokio::sync::RwLock<HashMap<String, Box<BehaviorConstructor>>>>,
@@ -169,20 +207,23 @@ impl BehaviorRegistry {
     ///
     /// ## Example
     /// ```rust
-    /// // For WASM behaviors
-    /// registry.register("my_app::Worker", |args| {
-    ///     Box::pin(async move {
-    ///         let instance = create_wasm_instance().await?;
-    ///         Ok(Box::new(WasmActorBehavior { instance }) as Box<dyn Actor>)
-    ///     })
-    /// }).await;
-    ///
-    /// // For embedded behaviors (wrap sync creation in async)
-    /// registry.register("my_app::Worker", |_args| {
-    ///     Box::pin(async move {
+    /// # use plexspaces_actor::behavior_factory::{BehaviorFactory, BehaviorFactoryError, BehaviorRegistry};
+    /// # use plexspaces_actor::{Actor, ActorContext, BehaviorError, BehaviorType, Message};
+    /// # struct Worker;
+    /// # impl Worker { fn new() -> Self { Worker } }
+    /// # #[async_trait::async_trait]
+    /// # impl Actor for Worker {
+    /// #     async fn handle_message(&mut self, _ctx: &ActorContext, _msg: Message) -> Result<(), BehaviorError> { Ok(()) }
+    /// #     fn behavior_type(&self) -> BehaviorType { BehaviorType::GenServer }
+    /// # }
+    /// # tokio_test::block_on(async {
+    /// let registry = BehaviorRegistry::new();
+    /// registry
+    ///     .register("my_app::Worker", |_args| async {
     ///         Ok(Box::new(Worker::new()) as Box<dyn Actor>)
     ///     })
-    /// }).await;
+    ///     .await;
+    /// # });
     /// ```
     pub async fn register<F, Fut>(&self, module: impl Into<String>, constructor: F)
     where
@@ -206,11 +247,23 @@ impl BehaviorRegistry {
     ///
     /// ## Example
     /// ```rust
-    /// registry.register_simple("my_app::Worker", || {
-    ///     Box::pin(async move {
+    /// # use plexspaces_actor::behavior_factory::{BehaviorFactory, BehaviorFactoryError, BehaviorRegistry};
+    /// # use plexspaces_actor::{Actor, ActorContext, BehaviorError, BehaviorType, Message};
+    /// # struct Worker;
+    /// # impl Worker { fn new() -> Self { Worker } }
+    /// # #[async_trait::async_trait]
+    /// # impl Actor for Worker {
+    /// #     async fn handle_message(&mut self, _ctx: &ActorContext, _msg: Message) -> Result<(), BehaviorError> { Ok(()) }
+    /// #     fn behavior_type(&self) -> BehaviorType { BehaviorType::GenServer }
+    /// # }
+    /// # tokio_test::block_on(async {
+    /// let registry = BehaviorRegistry::new();
+    /// registry
+    ///     .register_simple("my_app::Worker", || async {
     ///         Ok(Box::new(Worker::new()) as Box<dyn Actor>)
     ///     })
-    /// }).await;
+    ///     .await;
+    /// # });
     /// ```
     pub async fn register_simple<F, Fut>(&self, module: impl Into<String>, constructor: F)
     where
@@ -271,10 +324,7 @@ mod tests {
     use crate::actor_types::Actor;
     use crate::Message;
 
-    struct TestBehavior {
-        #[allow(dead_code)]
-        id: String,
-    }
+    struct TestBehavior;
 
     #[async_trait::async_trait]
     impl Actor for TestBehavior {
@@ -297,9 +347,7 @@ mod tests {
         registry
             .register_simple("test::Worker", || {
                 Box::pin(async move {
-                    Ok(Box::new(TestBehavior {
-                        id: "worker-1".to_string(),
-                    }) as Box<dyn Actor>)
+                    Ok(Box::new(TestBehavior) as Box<dyn Actor>)
                 })
             })
             .await;
@@ -325,18 +373,14 @@ mod tests {
         registry
             .register_simple("test::Worker1", || {
                 Box::pin(async move {
-                    Ok(Box::new(TestBehavior {
-                        id: "1".to_string(),
-                    }) as Box<dyn Actor>)
+                    Ok(Box::new(TestBehavior) as Box<dyn Actor>)
                 })
             })
             .await;
         registry
             .register_simple("test::Worker2", || {
                 Box::pin(async move {
-                    Ok(Box::new(TestBehavior {
-                        id: "2".to_string(),
-                    }) as Box<dyn Actor>)
+                    Ok(Box::new(TestBehavior) as Box<dyn Actor>)
                 })
             })
             .await;

@@ -265,11 +265,8 @@ message FacetAttachment {
   // When attached
   google.protobuf.Timestamp attached_at = 6;
 
-  // Last accessed (for transient facets)
-  google.protobuf.Timestamp last_accessed = 7;
-
   // Is currently active
-  bool is_active = 8;
+  bool is_active = 7;
 }
 
 // Facet lifecycle hook results
@@ -457,9 +454,4 @@ enum BuiltInFacetType {
   // Virtual actor facet (Orleans-inspired)
   // Enables automatic activation/deactivation for always-addressable actors
   VIRTUAL_ACTOR = 12;
-
-  // Memoize facet — KV-backed result cache
-  // Intercepts handler calls: returns cached result on hit, computes and stores on miss.
-  // Config: key_prefix, ttl_seconds, max_entries, handler_names (see memoize_facet.proto)
-  MEMOIZE = 13;
 }

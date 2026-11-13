@@ -562,6 +562,6 @@ mod tests {
 
     #[test]
     fn parse_op_timer_style() {
-        assert_eq!(parse_op("session_idle", "{}").expect("op"), "session_idle");
+        assert_eq!(parse_op("session_idle", b"{}").expect("op"), "session_idle");
     }
 }

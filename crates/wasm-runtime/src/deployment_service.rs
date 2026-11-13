@@ -24,8 +24,8 @@
 //!
 //! ## Architecture
 //! - **Deploy Module**: Upload WASM bytes to node, compile, cache
-//! - **Instantiate Actor**: Spawn actor from cached module
-//! - **Migrate Actor**: Move actor state between nodes (code cached)
+//!
+//! Actors are created by the application deployment path, not by this service.
 //!
 //! ## Usage
 //! ```rust,no_run
@@ -43,7 +43,6 @@
 //! ```
 
 use crate::error::{WasmError, WasmResult};
-use crate::WasmConfig;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -61,8 +60,6 @@ pub struct ApplicationDeployLogContext {
 /// Handles dynamic deployment of WASM modules across the cluster:
 /// - Receives WASM bytes over network
 /// - Compiles and caches modules
-/// - Instantiates actors from cached modules
-/// - Migrates actors between nodes
 #[derive(Clone)]
 pub struct WasmDeploymentService {
     /// WASM runtime for compilation and instantiation
@@ -218,103 +215,6 @@ impl WasmDeploymentService {
         }
 
         Ok(module_hash)
-    }
-
-    /// Instantiate actor from deployed module
-    ///
-    /// ## Arguments
-    /// * `module_ref` - Module name@version or module hash
-    /// * `actor_id` - Actor ID to assign
-    /// * `initial_state` - Initial state bytes
-    /// * `config` - Configuration (optional, uses defaults if None)
-    ///
-    /// ## Returns
-    /// Actor ID on success
-    ///
-    /// ## Errors
-    /// - `WasmError::ModuleNotFound`: Module not deployed
-    /// - `WasmError::InstantiationFailed`: Instance creation failed
-    ///
-    /// ## Examples
-    /// ```rust,no_run
-    /// # use plexspaces_wasm_runtime::*;
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let service = deployment_service::WasmDeploymentService::new(
-    /// #     std::sync::Arc::new(WasmRuntime::new().await?)
-    /// # );
-    /// let actor_id = service.instantiate_actor(
-    ///     "my-actor@1.0.0",
-    ///     "actor-001",
-    ///     &[],
-    ///     None
-    /// ).await?;
-    /// println!("Instantiated actor: {}", actor_id);
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn instantiate_actor(
-        &self,
-        module_ref: &str,
-        actor_id: &str,
-        initial_state: &[u8],
-        config: Option<WasmConfig>,
-    ) -> WasmResult<String> {
-        // Resolve module reference (name@version or hash)
-        let module_any = self
-            .runtime
-            .resolve_module(module_ref)
-            .await
-            .ok_or_else(|| {
-                WasmError::ModuleNotFound(format!("Module not found: {}", module_ref))
-            })?;
-        let module = crate::wasm_runtime_helpers::extract_wasm_module(module_any)?;
-
-        // Use provided config or default
-        let config = config.unwrap_or_default();
-
-        tracing::info!(
-            module_ref = module_ref,
-            actor_id = actor_id,
-            state_size = initial_state.len(),
-            "Instantiating WASM actor"
-        );
-
-        // Create instance
-        let module_any: Arc<dyn std::any::Any + Send + Sync> = module;
-        let config_any: Arc<dyn std::any::Any + Send + Sync> = Arc::new(config);
-        let _instance_any = self
-            .runtime
-            .instantiate(
-                module_any,
-                actor_id.to_string(),
-                initial_state,
-                config_any,
-                None, // channel_service
-                None, // message_sender
-                None, // tuplespace_provider
-                None, // keyvalue_store
-                None, // process_group_registry
-                None, // lock_manager
-                None, // object_registry
-                None, // journal_storage
-                None, // blob_service
-                None, // outbound_http_client
-            )
-            .await
-            .map_err(|e| {
-                WasmError::InstantiationError(format!(
-                    "Failed to instantiate actor {actor_id}: {e}"
-                ))
-            })?;
-        let _instance = crate::wasm_runtime_helpers::extract_wasm_instance(_instance_any)?;
-
-        tracing::info!(
-            actor_id = actor_id,
-            module_ref = module_ref,
-            "Actor instantiated successfully"
-        );
-
-        Ok(actor_id.to_string())
     }
 
     /// List deployed modules on this node
@@ -596,25 +496,5 @@ mod tests {
         let modules = service.list_modules().await.expect("List should succeed");
         // Note: Current implementation caches by hash, so last name/version wins
         assert_eq!(modules.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_instantiate_actor_not_found() {
-        let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
-        let service = WasmDeploymentService::new(Arc::new(runtime));
-
-        let result = service
-            .instantiate_actor("nonexistent@1.0.0", "actor-001", &[], None)
-            .await;
-
-        assert!(
-            result.is_err(),
-            "Instantiate nonexistent module should fail"
-        );
-
-        match result {
-            Err(WasmError::ModuleNotFound(_)) => { /* Expected */ }
-            _ => panic!("Expected ModuleNotFound error"),
-        }
     }
 }

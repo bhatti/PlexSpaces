@@ -17,13 +17,16 @@
 //! monitoring philosophy.  DOWN notifications are delivered as `__DOWN__` messages into
 //! the supervisor actor's mailbox — no separate notification channel.
 
-use plexspaces_actor::{ExitReason, ServiceLocator, ServiceLocatorBase};
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_actor::{ExitReason, ServiceLocator};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use plexspaces_node::{Node, NodeBuilder};
 use std::sync::Arc;
-use std::time::Duration;
+use plexspaces_test_utils::test_db::TestDb;
 
-use super::test_helpers::{register_actor_with_message_sender, test_runtime_actor_id};
+use super::test_helpers::{
+    down_already_delivered, register_actor_with_message_sender, test_runtime_actor_id,
+    wait_for_down,
+};
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -37,7 +40,7 @@ async fn node_request_context(node: &Node) -> plexspaces_actor::RequestContext {
 async fn register_supervisor(
     node: &Node,
     supervisor_id: &plexspaces_actor::ActorId,
-) -> (Arc<Mailbox>, plexspaces_mailbox::MailboxReceiver) {
+) -> (Arc<Mailbox>, plexspaces_channel::mailbox::MailboxReceiver) {
     let (mailbox_inner, rx) =
         Mailbox::new(MailboxConfig::default(), supervisor_id.to_string(), String::new(), String::new(), None, None)
             .await
@@ -47,37 +50,18 @@ async fn register_supervisor(
     (mailbox, rx)
 }
 
-/// Wait up to `deadline` for a `__DOWN__` message to appear in `mailbox`.
-async fn wait_for_down(
-    mailbox: &mut plexspaces_mailbox::MailboxReceiver,
-    deadline: Duration,
-) -> Option<plexspaces_proto::common::v1::Message> {
-    let start = tokio::time::Instant::now();
-    loop {
-        let remaining = deadline.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return None;
-        }
-        let poll_timeout = remaining.min(Duration::from_millis(50));
-        if let Some(msg) = mailbox.dequeue_with_timeout(Some(poll_timeout)).await {
-            if msg.message_type == "__DOWN__"
-                || msg.headers.get("type").map_or(false, |v| v == "__DOWN__")
-            {
-                return Some(msg);
-            }
-        }
-        if start.elapsed() >= deadline {
-            return None;
-        }
-    }
-}
-
 // ─── tests ───────────────────────────────────────────────────────────────────
 
 /// Test 1: Monitor local actor — `monitor_ref` is returned without error.
 #[tokio::test]
 async fn test_monitor_local_actor() {
-    let node = Arc::new(NodeBuilder::new("node1").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let worker_id = test_runtime_actor_id("worker", "node1");
     let supervisor_id = test_runtime_actor_id("supervisor", "node1");
@@ -102,7 +86,13 @@ async fn test_monitor_local_actor() {
 /// Test 2: Monitor non-existent actor — should fail.
 #[tokio::test]
 async fn test_monitor_nonexistent_actor() {
-    let node = Arc::new(NodeBuilder::new("node1").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let ctx = node_request_context(&node).await;
     let result = node
@@ -119,7 +109,13 @@ async fn test_monitor_nonexistent_actor() {
 /// Test 3: Local actor terminates → supervisor receives `__DOWN__` in mailbox.
 #[tokio::test]
 async fn test_local_actor_termination_down_message() {
-    let node = Arc::new(NodeBuilder::new("node1").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let worker_id = test_runtime_actor_id("worker", "node1");
     let supervisor_id = test_runtime_actor_id("supervisor", "node1");
@@ -142,11 +138,11 @@ async fn test_local_actor_termination_down_message() {
     // Terminate the worker.
     let actor_registry = node.service_locator().actor_registry().await.unwrap();
     actor_registry
-        .handle_actor_termination(&worker_id, ExitReason::Normal)
+        .handle_actor_termination(&node_request_context(&node).await, &worker_id, ExitReason::Normal)
         .await;
 
     // Supervisor's mailbox should receive a __DOWN__ message.
-    let down = wait_for_down(&mut supervisor_rx, Duration::from_millis(500)).await;
+    let down = wait_for_down(&mut supervisor_rx).await;
     assert!(down.is_some(), "Supervisor must receive __DOWN__ message");
 
     let msg = down.unwrap();
@@ -165,7 +161,13 @@ async fn test_local_actor_termination_down_message() {
 /// Test 4: Multiple supervisors monitoring the same actor — both get __DOWN__.
 #[tokio::test]
 async fn test_multiple_monitors_same_actor() {
-    let node = Arc::new(NodeBuilder::new("node1").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let worker_id = test_runtime_actor_id("worker", "node1");
     let sup1_id = test_runtime_actor_id("supervisor1", "node1");
@@ -186,11 +188,11 @@ async fn test_multiple_monitors_same_actor() {
 
     let actor_registry = node.service_locator().actor_registry().await.unwrap();
     actor_registry
-        .handle_actor_termination(&worker_id, ExitReason::Error("crash".to_string()))
+        .handle_actor_termination(&node_request_context(&node).await, &worker_id, ExitReason::Error("crash".to_string()))
         .await;
 
-    let down1 = wait_for_down(&mut sup1_rx, Duration::from_millis(500)).await;
-    let down2 = wait_for_down(&mut sup2_rx, Duration::from_millis(500)).await;
+    let down1 = wait_for_down(&mut sup1_rx).await;
+    let down2 = wait_for_down(&mut sup2_rx).await;
 
     assert!(down1.is_some(), "Supervisor 1 must receive __DOWN__");
     assert!(down2.is_some(), "Supervisor 2 must receive __DOWN__");
@@ -216,7 +218,13 @@ async fn test_multiple_monitors_same_actor() {
 /// Test 5: Monitor refs are unique per monitor() call.
 #[tokio::test]
 async fn test_monitor_ref_uniqueness() {
-    let node = Arc::new(NodeBuilder::new("node1").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let worker_id = test_runtime_actor_id("worker", "node1");
     let sup1_id = test_runtime_actor_id("supervisor1", "node1");
@@ -241,7 +249,13 @@ async fn test_monitor_ref_uniqueness() {
 /// Test 6: Crash reason is propagated verbatim in `down_reason` header.
 #[tokio::test]
 async fn test_actor_crash_reason_propagation() {
-    let node = Arc::new(NodeBuilder::new("node1").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let worker_id = test_runtime_actor_id("worker", "node1");
     let supervisor_id = test_runtime_actor_id("supervisor", "node1");
@@ -262,10 +276,10 @@ async fn test_actor_crash_reason_propagation() {
     let crash_reason = "panic: index out of bounds at line 42";
     let actor_registry = node.service_locator().actor_registry().await.unwrap();
     actor_registry
-        .handle_actor_termination(&worker_id, ExitReason::Error(crash_reason.to_string()))
+        .handle_actor_termination(&node_request_context(&node).await, &worker_id, ExitReason::Error(crash_reason.to_string()))
         .await;
 
-    let down = wait_for_down(&mut supervisor_rx, Duration::from_millis(500)).await;
+    let down = wait_for_down(&mut supervisor_rx).await;
     assert!(down.is_some(), "Should receive __DOWN__");
 
     let reason = down
@@ -283,7 +297,13 @@ async fn test_actor_crash_reason_propagation() {
 /// Test 7: demonitor cancels the watch — no __DOWN__ after demonitor.
 #[tokio::test]
 async fn test_demonitor_cancels_down_notification() {
-    let node = Arc::new(NodeBuilder::new("node1").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let worker_id = test_runtime_actor_id("worker", "node1");
     let supervisor_id = test_runtime_actor_id("supervisor", "node1");
@@ -311,10 +331,10 @@ async fn test_demonitor_cancels_down_notification() {
 
     // Terminate the worker — no DOWN should arrive because we demonitored.
     actor_registry
-        .handle_actor_termination(&worker_id, ExitReason::Normal)
+        .handle_actor_termination(&node_request_context(&node).await, &worker_id, ExitReason::Normal)
         .await;
 
-    let down = wait_for_down(&mut supervisor_rx, Duration::from_millis(200)).await;
+    let down = down_already_delivered(&mut supervisor_rx).await;
     assert!(
         down.is_none(),
         "demonitor must prevent __DOWN__ delivery after cancellation"
@@ -324,7 +344,13 @@ async fn test_demonitor_cancels_down_notification() {
 /// Test 8: monitor — __DOWN__ fires on Shutdown exit (all exits trigger DOWN).
 #[tokio::test]
 async fn test_monitor_down_on_shutdown() {
-    let node = Arc::new(NodeBuilder::new("node1").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let worker_id = test_runtime_actor_id("worker", "node1");
     let supervisor_id = test_runtime_actor_id("supervisor", "node1");
@@ -345,10 +371,10 @@ async fn test_monitor_down_on_shutdown() {
     // Terminate with Shutdown — monitors receive __DOWN__ for all exit kinds.
     let actor_registry = node.service_locator().actor_registry().await.unwrap();
     actor_registry
-        .handle_actor_termination(&worker_id, ExitReason::Shutdown)
+        .handle_actor_termination(&node_request_context(&node).await, &worker_id, ExitReason::Shutdown)
         .await;
 
-    let down = wait_for_down(&mut supervisor_rx, Duration::from_millis(500)).await;
+    let down = wait_for_down(&mut supervisor_rx).await;
     assert!(
         down.is_some(),
         "__DOWN__ must be delivered even on Shutdown exit"
@@ -362,7 +388,13 @@ async fn test_monitor_down_on_shutdown() {
 /// Test 9: Multiple demonitor calls for the same ref are idempotent.
 #[tokio::test]
 async fn test_demonitor_idempotent() {
-    let node = Arc::new(NodeBuilder::new("node1").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let worker_id = test_runtime_actor_id("worker", "node1");
     let supervisor_id = test_runtime_actor_id("supervisor", "node1");

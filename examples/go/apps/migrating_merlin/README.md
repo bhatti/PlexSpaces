@@ -35,5 +35,5 @@ cd examples/go/apps/migrating_merlin
 
 ## References
 
-- [Python migrating_merlin](../python/apps/migrating_merlin/README.md) for full comparison and metrics.
+- [Python migrating_merlin](../../../python/apps/migrating_merlin/README.md) for full comparison and metrics.
 - [Go SDK](../../../../sdks/go/README.md)

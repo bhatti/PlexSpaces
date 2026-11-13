@@ -48,5 +48,4 @@ flowchart LR
 
 - [Architecture](../../../../docs/architecture.md)
 - [SDK](../../../../docs/sdk.md)
-- [Apps checklist](../SDK_WIT_APPS_CHECKLIST.md)
 - [Embedded entity_recognition](../../embedded/entity_recognition/README.md)

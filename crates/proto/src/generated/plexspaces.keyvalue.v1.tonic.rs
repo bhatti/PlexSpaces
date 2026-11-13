@@ -288,36 +288,6 @@ pub mod key_value_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        pub async fn refresh_ttl(
-            &mut self,
-            request: impl tonic::IntoRequest<super::RefreshTtlRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::RefreshTtlResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::new(
-                        tonic::Code::Unknown,
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/plexspaces.keyvalue.v1.KeyValueService/RefreshTtl",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "plexspaces.keyvalue.v1.KeyValueService",
-                        "RefreshTtl",
-                    ),
-                );
-            self.inner.unary(req, path, codec).await
-        }
         pub async fn get_ttl(
             &mut self,
             request: impl tonic::IntoRequest<super::GetTtlRequest>,
@@ -426,93 +396,6 @@ pub mod key_value_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        pub async fn clear_prefix(
-            &mut self,
-            request: impl tonic::IntoRequest<super::ClearPrefixRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::ClearPrefixResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::new(
-                        tonic::Code::Unknown,
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/plexspaces.keyvalue.v1.KeyValueService/ClearPrefix",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "plexspaces.keyvalue.v1.KeyValueService",
-                        "ClearPrefix",
-                    ),
-                );
-            self.inner.unary(req, path, codec).await
-        }
-        pub async fn count_prefix(
-            &mut self,
-            request: impl tonic::IntoRequest<super::CountPrefixRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CountPrefixResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::new(
-                        tonic::Code::Unknown,
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/plexspaces.keyvalue.v1.KeyValueService/CountPrefix",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "plexspaces.keyvalue.v1.KeyValueService",
-                        "CountPrefix",
-                    ),
-                );
-            self.inner.unary(req, path, codec).await
-        }
-        pub async fn get_stats(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetStatsRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetStatsResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::new(
-                        tonic::Code::Unknown,
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/plexspaces.keyvalue.v1.KeyValueService/GetStats",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new("plexspaces.keyvalue.v1.KeyValueService", "GetStats"),
-                );
-            self.inner.unary(req, path, codec).await
-        }
     }
 }
 /// Generated server implementations.
@@ -563,13 +446,6 @@ pub mod key_value_service_server {
             tonic::Response<super::PutWithTtlResponse>,
             tonic::Status,
         >;
-        async fn refresh_ttl(
-            &self,
-            request: tonic::Request<super::RefreshTtlRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::RefreshTtlResponse>,
-            tonic::Status,
-        >;
         async fn get_ttl(
             &self,
             request: tonic::Request<super::GetTtlRequest>,
@@ -590,27 +466,6 @@ pub mod key_value_service_server {
             request: tonic::Request<super::DecrementRequest>,
         ) -> std::result::Result<
             tonic::Response<super::DecrementResponse>,
-            tonic::Status,
-        >;
-        async fn clear_prefix(
-            &self,
-            request: tonic::Request<super::ClearPrefixRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::ClearPrefixResponse>,
-            tonic::Status,
-        >;
-        async fn count_prefix(
-            &self,
-            request: tonic::Request<super::CountPrefixRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CountPrefixResponse>,
-            tonic::Status,
-        >;
-        async fn get_stats(
-            &self,
-            request: tonic::Request<super::GetStatsRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetStatsResponse>,
             tonic::Status,
         >;
     }
@@ -1058,52 +913,6 @@ pub mod key_value_service_server {
                     };
                     Box::pin(fut)
                 }
-                "/plexspaces.keyvalue.v1.KeyValueService/RefreshTtl" => {
-                    #[allow(non_camel_case_types)]
-                    struct RefreshTtlSvc<T: KeyValueService>(pub Arc<T>);
-                    impl<
-                        T: KeyValueService,
-                    > tonic::server::UnaryService<super::RefreshTtlRequest>
-                    for RefreshTtlSvc<T> {
-                        type Response = super::RefreshTtlResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::RefreshTtlRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as KeyValueService>::refresh_ttl(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let inner = inner.0;
-                        let method = RefreshTtlSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
                 "/plexspaces.keyvalue.v1.KeyValueService/GetTtl" => {
                     #[allow(non_camel_case_types)]
                     struct GetTtlSvc<T: KeyValueService>(pub Arc<T>);
@@ -1272,144 +1081,6 @@ pub mod key_value_service_server {
                     let fut = async move {
                         let inner = inner.0;
                         let method = DecrementSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/plexspaces.keyvalue.v1.KeyValueService/ClearPrefix" => {
-                    #[allow(non_camel_case_types)]
-                    struct ClearPrefixSvc<T: KeyValueService>(pub Arc<T>);
-                    impl<
-                        T: KeyValueService,
-                    > tonic::server::UnaryService<super::ClearPrefixRequest>
-                    for ClearPrefixSvc<T> {
-                        type Response = super::ClearPrefixResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::ClearPrefixRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as KeyValueService>::clear_prefix(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let inner = inner.0;
-                        let method = ClearPrefixSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/plexspaces.keyvalue.v1.KeyValueService/CountPrefix" => {
-                    #[allow(non_camel_case_types)]
-                    struct CountPrefixSvc<T: KeyValueService>(pub Arc<T>);
-                    impl<
-                        T: KeyValueService,
-                    > tonic::server::UnaryService<super::CountPrefixRequest>
-                    for CountPrefixSvc<T> {
-                        type Response = super::CountPrefixResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::CountPrefixRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as KeyValueService>::count_prefix(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let inner = inner.0;
-                        let method = CountPrefixSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/plexspaces.keyvalue.v1.KeyValueService/GetStats" => {
-                    #[allow(non_camel_case_types)]
-                    struct GetStatsSvc<T: KeyValueService>(pub Arc<T>);
-                    impl<
-                        T: KeyValueService,
-                    > tonic::server::UnaryService<super::GetStatsRequest>
-                    for GetStatsSvc<T> {
-                        type Response = super::GetStatsResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::GetStatsRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as KeyValueService>::get_stats(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let inner = inner.0;
-                        let method = GetStatsSvc(inner);
                         let codec = tonic::codec::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

@@ -41,14 +41,11 @@ pub use plexspaces_actor::behavior; // OTP-style behaviors
 pub use plexspaces_actor::supervisor as supervision; // Pillar 2: Fault tolerance (merged into actor crate)
 pub use plexspaces_facet as facet; // Dynamic behavior composition
 pub use plexspaces_keyvalue as keyvalue;
-pub use plexspaces_lattice as lattice;
-pub use plexspaces_mailbox as mailbox;
+pub use plexspaces_tuplespace::crdt as lattice;
+pub use plexspaces_channel::mailbox; // Actor mailboxes
 pub use plexspaces_node as node; // Distribution and clustering
-pub use plexspaces_persistence as journal; // Pillar 3: Durable execution
+pub use plexspaces_journaling as journal; // Pillar 3: Durable execution
 pub use plexspaces_tuplespace as tuplespace; // Pillar 1: Universal coordination // Storage backend for registry and coordination
-
-// Re-export release parser from common crate
-pub use plexspaces_common::release_parser as release;
 
 // Re-export proto definitions from the proto crate (if available)
 pub use plexspaces_proto as proto;
@@ -61,7 +58,7 @@ pub use core::actor_types::Actor;
 pub use core::{
     ActorContext, ActorError, ActorId, ActorRef, BehaviorContext, BehaviorError, BehaviorType,
 };
-pub use journal::{Journal, JournalEntry, MemoryJournal};
+pub use journal::{JournalEntry, JournalStorage};
 pub use lattice::{
     ConsistencyLevel, CounterLattice, LWWLattice, Lattice, OrSetLattice, SetLattice, VectorClock,
 };

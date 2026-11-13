@@ -4,15 +4,14 @@ use plexspaces_actor::ServiceLocator;
 use plexspaces_actor::TestServiceLocatorStub;
 use plexspaces_journaling::SqliteJournalStorage;
 use plexspaces_sdk::{
-    create_facets_with_storage, event_actor, gen_server_actor, handler, json, new_message,
-    plexspaces_handlers, query_handler, run_handler, signal_handler, workflow_actor, Actor,
+    create_facets_with_storage, event_actor, gen_server_actor, json, new_message,
+    plexspaces_handlers, workflow_actor, Actor,
     ActorContext, BehaviorError, DeclaredFacets, Message, Value,
 };
 use std::sync::Arc;
 
 #[gen_server_actor(facets = ["virtual_actor", "durability", "timer", "reminder"])]
 struct AbstractionsActor {
-    actor_id: String,
     count: i64,
 }
 
@@ -141,7 +140,8 @@ fn abstractions_channel_declares_expected_facets_and_behavior() {
 
 #[tokio::test]
 async fn abstractions_facets_include_timer_reminder_durability_and_virtual_actor() {
-    let service_locator: Arc<dyn ServiceLocator> = Arc::new(TestServiceLocatorStub::new());
+    let service_locator: Arc<dyn ServiceLocator> =
+        plexspaces_node::service_locator_helpers::create_default_service_locator(None, None).await;
     let storage = Arc::new(
         SqliteJournalStorage::new(":memory:")
             .await
@@ -158,6 +158,7 @@ async fn abstractions_facets_include_timer_reminder_durability_and_virtual_actor
         Some(storage),
         service_locator,
     )
+    .await
     .expect("facets");
 
     let facet_types: Vec<&str> = facets.iter().map(|facet| facet.facet_type()).collect();
@@ -169,7 +170,8 @@ async fn abstractions_facets_include_timer_reminder_durability_and_virtual_actor
 
 #[tokio::test]
 async fn abstractions_non_durable_virtual_actor_uses_virtual_actor_facet_only() {
-    let service_locator: Arc<dyn ServiceLocator> = Arc::new(TestServiceLocatorStub::new());
+    let service_locator: Arc<dyn ServiceLocator> =
+        plexspaces_node::service_locator_helpers::create_default_service_locator(None, None).await;
     let storage = Arc::new(
         SqliteJournalStorage::new(":memory:")
             .await
@@ -182,6 +184,7 @@ async fn abstractions_non_durable_virtual_actor_uses_virtual_actor_facet_only() 
         Some(storage),
         service_locator,
     )
+    .await
     .expect("facets");
 
     let facet_types: Vec<&str> = facets.iter().map(|facet| facet.facet_type()).collect();

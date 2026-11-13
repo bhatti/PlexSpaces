@@ -125,6 +125,23 @@ class DispatchResponse(betterproto.Message):
 
 
 @dataclass(eq=False, repr=False)
+class OutboxScope(betterproto.Message):
+    """
+    Tenant scope of an outbox limiter or relay. The scope labels the component's metrics and
+     keeps one tenant's flow-control state from being shared with another; it is not part of
+     OutboxConfig because the same config is reused across tenants.
+    """
+
+    tenant_id: str = betterproto.string_field(1)
+    """Tenant the component acts for (required, non-empty)."""
+
+    namespace: str = betterproto.string_field(2)
+    """
+    Namespace within the tenant (may be empty for tenant-wide components).
+    """
+
+
+@dataclass(eq=False, repr=False)
 class OutboxConfig(betterproto.Message):
     """Full configuration for an outbox relay."""
 

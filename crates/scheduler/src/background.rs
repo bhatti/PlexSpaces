@@ -34,8 +34,8 @@ use crate::state_store::SchedulingStateStore;
 use futures::StreamExt;
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_channel::Channel;
-use plexspaces_locks::{
-    AcquireLockOptions, Lock, LockError, LockManager, ReleaseLockOptions, RenewLockOptions,
+use plexspaces_keyvalue::locks::{
+    AcquireLockOptions, LockManager, ReleaseLockOptions, RenewLockOptions,
 };
 use plexspaces_proto::{
     common::v1::Message,
@@ -130,7 +130,7 @@ pub struct BackgroundScheduler {
     /// Heartbeat interval (seconds)
     heartbeat_interval_secs: u32,
     /// Current lease (if acquired)
-    current_lease: Arc<RwLock<Option<plexspaces_locks::Lock>>>,
+    current_lease: Arc<RwLock<Option<plexspaces_keyvalue::locks::Lock>>>,
     /// Shutdown flag
     shutdown: Arc<tokio::sync::Notify>,
 }
@@ -163,9 +163,11 @@ impl BackgroundScheduler {
         }
     }
 
-    /// RequestContext for system operations (admin context with empty tenant/namespace).
+    /// RequestContext for system operations (cross-tenant admin scope).
     fn default_context(&self) -> RequestContext {
-        RequestContext::new_without_auth(String::new(), String::new()).with_admin(true)
+        // system-scope: the background scheduler is a node process that serves queued requests
+        // of every tenant; it is not a request handler.
+        RequestContext::system_admin()
     }
 
     fn claim_node_start(&self) -> BackgroundSchedulerResult<()> {
@@ -253,53 +255,19 @@ impl BackgroundScheduler {
     }
 
     /// Acquire scheduler lease (public for re-acquisition after expiration)
-    pub(crate) async fn acquire_lease(&self) -> BackgroundSchedulerResult<plexspaces_locks::Lock> {
+    pub(crate) async fn acquire_lease(&self) -> BackgroundSchedulerResult<plexspaces_keyvalue::locks::Lock> {
         let options = AcquireLockOptions {
             lock_key: self.lease_key.clone(),
             holder_id: self.node_id.clone(),
             lease_duration_secs: self.lease_duration_secs,
-            additional_wait_time_ms: 0, // Don't wait, fail fast if already held
-            refresh_period_ms: 100,
-            metadata: std::collections::HashMap::new(),
+            ..Default::default()
         };
 
         let ctx = self.default_context();
         self.lock_manager
-            .acquire_lock(&ctx, options)
+            .try_acquire_lock(&ctx, options)
             .await
             .map_err(|e| BackgroundSchedulerError::LockError(e.to_string()))
-    }
-
-    fn lock_is_live(lock: &Lock) -> bool {
-        if !lock.locked {
-            return false;
-        }
-        let now_secs = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        lock.expires_at
-            .as_ref()
-            .map(|ts| ts.seconds > now_secs)
-            .unwrap_or(false)
-    }
-
-    async fn adopt_current_lease_if_same_holder(&self) -> BackgroundSchedulerResult<bool> {
-        let ctx = self.default_context();
-        let current_lock = self
-            .lock_manager
-            .get_lock(&ctx, &self.lease_key)
-            .await
-            .map_err(|e| BackgroundSchedulerError::LockError(e.to_string()))?;
-
-        match current_lock {
-            Some(lock) if lock.holder_id == self.node_id && Self::lock_is_live(&lock) => {
-                let mut current = self.current_lease.write().await;
-                *current = Some(lock);
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
     }
 
     /// Renew lease (heartbeat)
@@ -325,20 +293,6 @@ impl BackgroundScheduler {
                     *current = Some(renewed);
                     Ok(())
                 }
-                Err(LockError::VersionMismatch { .. }) => {
-                    if self.adopt_current_lease_if_same_holder().await? {
-                        warn!(
-                            node_id = %self.node_id,
-                            lease_key = %self.lease_key,
-                            "Recovered scheduler lease after version mismatch by adopting current lock state"
-                        );
-                        Ok(())
-                    } else {
-                        Err(BackgroundSchedulerError::LockError(
-                            "Version mismatch and no recoverable current lease found".to_string(),
-                        ))
-                    }
-                }
                 Err(e) => Err(BackgroundSchedulerError::LockError(e.to_string())),
             }
         } else {
@@ -360,7 +314,7 @@ impl BackgroundScheduler {
                 lock_key: self.lease_key.clone(),
                 holder_id: self.node_id.clone(),
                 version: lease.version.clone(),
-                delete_lock: false, // Keep for audit
+                delete_lock: false, // SQL keeps the row unlocked; Redis has no row and deletes it
             };
 
             let ctx = self.default_context();
@@ -519,10 +473,9 @@ impl BackgroundScheduler {
 
         info!("Processing scheduling request: {}", request.request_id);
 
-        // Create admin RequestContext for background scheduling operations
-        // NOTE: tenant_id and namespace have been removed from SchedulingRequest.
-        // The background scheduler operates as a system process with admin privileges.
-        let ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+        // system-scope: the background scheduler is a system process: a queued request carries no
+        // tenant or namespace, and node capacities are cluster-wide.
+        let ctx = RequestContext::system_admin();
 
         // Get node capacities (use request context - capacity tracking may filter by tenant)
         let node_capacities = self
@@ -591,16 +544,16 @@ mod tests {
     use crate::state_store::sql::SqliteSchedulingStateStore;
     use plexspaces_actor::ObjectRegistry;
     use plexspaces_channel::InMemoryChannel;
-    use plexspaces_locks::sql::SqliteLockManager;
-    use plexspaces_object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+    use plexspaces_keyvalue::locks::sql::SqlLockManager;
+    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
     use plexspaces_proto::channel::v1::ChannelConfig;
     use std::collections::HashMap;
     use std::sync::Arc;
-    use tokio::time::{sleep, Duration};
+    use tokio::time::Duration;
 
     async fn create_test_scheduler() -> (
         Arc<BackgroundScheduler>,
-        Arc<SqliteLockManager>,
+        Arc<SqlLockManager>,
         Arc<SqliteSchedulingStateStore>,
         Arc<dyn Channel>,
     ) {
@@ -613,14 +566,14 @@ mod tests {
         node_id: &str,
     ) -> (
         Arc<BackgroundScheduler>,
-        Arc<SqliteLockManager>,
+        Arc<SqlLockManager>,
         Arc<SqliteSchedulingStateStore>,
         Arc<dyn Channel>,
     ) {
-        let lock_manager = Arc::new(SqliteLockManager::new(":memory:").await.unwrap());
+        let lock_manager = Arc::new(SqlLockManager::new_sqlite("sqlite::memory:").await.unwrap());
         let state_store = Arc::new(SqliteSchedulingStateStore::new(":memory:").await.unwrap());
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:")
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
                 .await
                 .unwrap(),
         );
@@ -638,7 +591,12 @@ mod tests {
                 as i32,
             ..Default::default()
         };
-        let channel = Arc::new(InMemoryChannel::new(channel_config).await.unwrap());
+        let channel = Arc::new(InMemoryChannel::new(
+                &plexspaces_channel::ChannelScope::new("test-tenant", "test-ns"),
+                channel_config,
+            )
+            .await
+            .unwrap());
 
         let scheduler = Arc::new(BackgroundScheduler::new(
             node_id.to_string(),
@@ -665,7 +623,7 @@ mod tests {
     async fn test_acquire_lease_already_held() {
         let (scheduler1, lock_manager, state_store, channel) = create_test_scheduler().await;
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:")
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
                 .await
                 .unwrap(),
         );
@@ -699,9 +657,6 @@ mod tests {
             let mut current = scheduler.current_lease.write().await;
             *current = Some(lease);
         }
-
-        // Wait a bit to ensure timestamp changes
-        sleep(Duration::from_millis(100)).await;
 
         // Renew lease with timeout
         let result = tokio::time::timeout(Duration::from_secs(2), scheduler.renew_lease()).await;
@@ -765,7 +720,7 @@ mod tests {
         let (scheduler1, lock_manager, state_store, channel) =
             create_test_scheduler_with_id(&node_id).await;
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:")
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
                 .await
                 .unwrap(),
         );
@@ -786,19 +741,22 @@ mod tests {
             tokio::spawn(async move { scheduler.start().await })
         };
 
+        // The scheduler claims its node before it takes the lease, so waiting for the lease
+        // means the claim is in place.
         let ctx = scheduler1.default_context();
-        for _ in 0..20 {
-            if scheduler1
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while scheduler1
                 .lock_manager
                 .get_lock(&ctx, &scheduler1.lease_key)
                 .await
                 .unwrap()
-                .is_some()
+                .is_none()
             {
-                break;
+                tokio::task::yield_now().await;
             }
-            sleep(Duration::from_millis(10)).await;
-        }
+        })
+        .await
+        .expect("the first scheduler takes its lease");
 
         // scheduler1 has inserted node_id into the global active set; scheduler2 must be rejected.
         let duplicate_start = scheduler2.start().await;
@@ -912,10 +870,17 @@ mod tests {
             uri_method: String::new(),
         };
 
-        // Process request (will fail because no nodes available, but tests the flow)
-        let result = scheduler.process_request(&msg).await;
-        // Should handle gracefully even if no nodes available
-        assert!(result.is_ok() || result.is_err()); // Either is fine for this test
+        // No node is registered, so no node can be selected: the request is handled, and
+        // recorded as failed with the reason.
+        scheduler.process_request(&msg).await.expect("an unschedulable request is handled");
+        let stored = state_store
+            .get_request(&scheduler.default_context(), "test-request-1")
+            .await
+            .unwrap()
+            .expect("the request is still stored");
+        assert_eq!(stored.status, SchedulingStatus::SchedulingStatusFailed as i32);
+        assert!(!stored.error_message.is_empty(), "the failure names its reason");
+        assert!(stored.selected_node_id.is_empty());
     }
 
     #[tokio::test]
@@ -926,14 +891,18 @@ mod tests {
         let scheduler_clone = scheduler.clone();
         let handle = tokio::spawn(async move { scheduler_clone.start().await });
 
-        // Wait a bit
-        sleep(Duration::from_millis(100)).await;
-
-        // Stop scheduler
+        // A stop that arrives before the scheduler waits for it is kept as a permit, so no
+        // pause is needed for the start to get ahead of it.
         scheduler.stop();
 
-        // Wait for shutdown
-        let _ = handle.await;
-        // Should complete without error
+        let stopped = tokio::time::timeout(Duration::from_secs(30), handle)
+            .await
+            .expect("the scheduler stops")
+            .expect("scheduler task should join");
+        assert!(stopped.is_ok(), "the scheduler stops cleanly: {stopped:?}");
+        assert!(
+            scheduler.current_lease.read().await.is_none(),
+            "the lease is released on stop"
+        );
     }
 }

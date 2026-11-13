@@ -2,7 +2,7 @@
 
 **Purpose**: Demonstrate in-memory timers using PlexSpaces `TimerFacet` with **SDK annotations** and comprehensive metrics.
 
-**PlexSpaces APIs**: `TimerFacet`, `register_once()`, `register_periodic()`, `cancel()`, **SDK annotations**, `CoordinationComputeTracker`
+**PlexSpaces APIs**: `TimerFacet`, `register_once()`, `register_periodic()`, `unregister_timer()`, **SDK annotations**, `CoordinationComputeTracker`
 
 ## Quick Start
 
@@ -18,7 +18,7 @@ cargo run
 2. **TimerFacet attachment**: Attach timer capability to actors via `spawn_with_facets`
 3. **One-shot timers**: `register_once(name, delay)` - fire once after delay
 4. **Periodic timers**: `register_periodic(name, interval)` - fire repeatedly
-5. **Timer cancellation**: `cancel(name)` - stop a timer
+5. **Timer cancellation**: `unregister_timer(name)` - stop a timer
 6. **Performance Metrics**: `CoordinationComputeTracker` tracks coordination overhead vs timer processing
 
 ## Use Case
@@ -75,7 +75,8 @@ use plexspaces_node::NodeBuilder;
 use plexspaces_core::ActorId;
 
 // Create TimerFacet
-let timer_facet = Box::new(TimerFacet::new(json!({}), 50, service_locator.clone()));
+let actor_service = service_locator.get_actor_service().await?;
+let timer_facet = Box::new(TimerFacet::new(json!({}), 50, actor_service));
 
 // Spawn with SDK helper and attach the timer facet
 let actor_ref = spawn_with_facets(
@@ -105,7 +106,7 @@ timer_facet.register_once("retry", Duration::from_secs(2)).await?;
 
 ```rust
 // Cancel on user activity (reset timeout)
-timer_facet.cancel("idle_timeout").await?;
+timer_facet.unregister_timer("idle_timeout").await?;
 
 // Re-register idle_timeout (reset timer)
 timer_facet.register_once("idle_timeout", Duration::from_secs(30)).await?;
@@ -223,7 +224,7 @@ Granularity Analysis:
 | **Fire message** | Timer fires message to `handle_message()` |
 | **register_once** | One-shot timer (idle timeout, retry) |
 | **register_periodic** | Repeating timer (heartbeat, polling) |
-| **cancel** | Stop an active timer |
+| **unregister_timer** | Stop an active timer |
 
 ## Use Cases
 

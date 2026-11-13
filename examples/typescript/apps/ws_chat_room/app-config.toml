@@ -1,6 +1,4 @@
-name = "ts-ws-chat-room"
 version = "1.0.0"
-tenant_id = "default"
 seed_nodes = []
 
 [static]
@@ -33,4 +31,3 @@ facets = [
   { type = "reminder", priority = 80, config = {} }
 ]
 
-tenant_id = "default"

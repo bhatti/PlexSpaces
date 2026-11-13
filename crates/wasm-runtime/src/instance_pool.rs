@@ -28,7 +28,7 @@
 use crate::{WasmConfig, WasmError, WasmInstance, WasmModule, WasmResult};
 use std::sync::Arc;
 use tokio::sync::{Mutex, Semaphore};
-use wasmtime::{Engine, StoreLimitsBuilder};
+use wasmtime::Engine;
 
 /// Pool statistics
 #[derive(Debug, Clone, Default)]
@@ -146,16 +146,14 @@ impl InstancePool {
         let actor_id =
             plexspaces_actor::ActorId::new(name, &self.actor_type, &self.namespace, &self.node_id)
                 .map_err(|e| WasmError::ActorFunctionError(e.to_string()))?;
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(self.config.limits.max_memory_bytes as usize)
-            .build();
+        let limits = crate::runtime::store_limits(&self.config.limits);
 
         WasmInstance::new(
             &self.engine,
             self.module.clone(),
             actor_id,
             &[],
-            self.config.capabilities.clone(),
+            self.config.allowed_service_links.clone(),
             limits,
             self.config.limits.max_fuel,
             None, // ChannelService not available at pool level
@@ -172,9 +170,12 @@ impl InstancePool {
             self.config.durability_enabled,
             None,          // global_reinstantiation_semaphore - pool not tied to runtime
             None,          // shared_timer_pool - pool instances don't track timers
-            String::new(), // tenant_id - pool instances are not tied to a specific tenant
-            String::new(), // default_namespace - pool instances are not tied to a specific namespace
-            String::new(), // node_grpc_address - pool instances are not tied to a specific node
+            self.config.tenant_id.clone(),
+            self.config.default_namespace.clone(),
+            self.config.node_id.clone(),
+            self.config.node_grpc_address.clone(),
+            None,          // outbox_scopes - pool instances never dispatch outbox messages
+            None,          // reminder_wake - pool instances are not tied to a node
         )
         .await
     }
@@ -350,7 +351,10 @@ mod tests {
             runtime.engine(),
             module,
             capacity,
-            WasmConfig::default(),
+            WasmConfig {
+                tenant_id: "test-tenant".to_string(),
+                ..Default::default()
+            },
             "test-pool",
             "test-namespace",
             "test-node",
@@ -443,7 +447,7 @@ mod tests {
                 let handle = tokio::spawn(async move {
                     let instance = pool.checkout().await.unwrap();
                     let actor_id = instance.instance().actor_id().to_string();
-                    tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+                    tokio::task::yield_now().await;
                     format!("task-{} used {}", i, actor_id)
                 });
                 handles.push(handle);
@@ -451,7 +455,6 @@ mod tests {
             for handle in handles {
                 let _ = handle.await.unwrap();
             }
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
             pool.stats().await
         };
         let stats = match tokio::time::timeout(std::time::Duration::from_secs(15), run).await {
@@ -478,7 +481,10 @@ mod tests {
             runtime.engine(),
             module,
             0,
-            WasmConfig::default(),
+            WasmConfig {
+                tenant_id: "test-tenant".to_string(),
+                ..Default::default()
+            },
             "test-pool",
             "test-namespace",
             "test-node",
@@ -487,5 +493,113 @@ mod tests {
 
         assert!(result.is_err());
         assert!(matches!(result, Err(WasmError::ConfigurationError(_))));
+    }
+
+    async fn pooled_host_functions(
+        node_id: &str,
+        address: &str,
+    ) -> std::sync::Arc<crate::host_functions::HostFunctions> {
+        let runtime = WasmRuntime::new().await.unwrap();
+        let wasm_bytes = wat::parse_str(SIMPLE_WASM).unwrap();
+        let module = runtime
+            .load_module("test-node-id", "1.0.0", &wasm_bytes)
+            .await
+            .unwrap();
+        let pool = InstancePool::new(
+            runtime.engine(),
+            module,
+            1,
+            WasmConfig {
+                tenant_id: "test-tenant".to_string(),
+                node_id: node_id.to_string(),
+                node_grpc_address: address.to_string(),
+                ..Default::default()
+            },
+            "test-pool",
+            "test-namespace",
+            "test-node",
+        )
+        .await
+        .unwrap();
+        let pooled = pool.checkout().await.unwrap();
+        pooled.instance().host_functions().await
+    }
+
+    #[cfg(feature = "component-model")]
+    fn application_row(
+        node_id: &str,
+        address: &str,
+    ) -> plexspaces_proto::object_registry::v1::ObjectRegistration {
+        plexspaces_proto::object_registry::v1::ObjectRegistration {
+            object_type: plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeApplication
+                as i32,
+            node_id: node_id.to_string(),
+            grpc_address: address.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pooled_instance_carries_node_identity() {
+        let host = pooled_host_functions("node-a", "http://node-a:9001").await;
+        assert_eq!(host.node_id, "node-a");
+        assert_eq!(host.node_grpc_address, "http://node-a:9001");
+    }
+
+    #[cfg(feature = "component-model")]
+    #[tokio::test]
+    async fn test_pooled_instance_pins_application_row_to_its_node() {
+        let host = pooled_host_functions("node-a", "http://node-a:9001").await;
+
+        // A row without node fields is stored with the node's own values.
+        let mut row = application_row("", "");
+        crate::component_host::admit_guest_registration(&host, &mut row).unwrap();
+        assert_eq!(row.node_id, "node-a");
+        assert_eq!(row.grpc_address, "http://node-a:9001");
+
+        // The node's own values are accepted.
+        let mut own = application_row("node-a", "http://node-a:9001");
+        assert!(crate::component_host::admit_guest_registration(&host, &mut own).is_ok());
+
+        // Another node's id or address is refused.
+        let mut other_id = application_row("node-b", "");
+        assert!(crate::component_host::admit_guest_registration(&host, &mut other_id).is_err());
+        let mut other_addr = application_row("", "http://evil:9001");
+        assert!(
+            crate::component_host::admit_guest_registration(&host, &mut other_addr).is_err()
+        );
+    }
+
+    #[cfg(feature = "component-model")]
+    #[tokio::test]
+    async fn test_application_row_without_node_identity_fails_closed() {
+        let host = pooled_host_functions("", "").await;
+        let mut row = application_row("", "");
+        assert!(crate::component_host::admit_guest_registration(&host, &mut row).is_err());
+        assert!(row.node_id.is_empty() && row.grpc_address.is_empty());
+    }
+
+    #[cfg(feature = "component-model")]
+    #[tokio::test]
+    async fn test_non_application_row_is_stamped_with_the_nodes_own_values() {
+        let host = pooled_host_functions("node-a", "http://node-a:9001").await;
+        let mut row = application_row("node-b", "http://node-b:9001");
+        row.object_type = plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeService
+            as i32;
+        crate::component_host::admit_guest_registration(&host, &mut row).unwrap();
+        assert_eq!(row.node_id, "node-a");
+        assert_eq!(row.grpc_address, "http://node-a:9001");
+    }
+
+    #[cfg(feature = "component-model")]
+    #[tokio::test]
+    async fn test_guest_node_registration_is_refused() {
+        let host = pooled_host_functions("node-a", "http://node-a:9001").await;
+        for (node_id, address) in [("", ""), ("node-a", "http://node-a:9001")] {
+            let mut row = application_row(node_id, address);
+            row.object_type =
+                plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeNode as i32;
+            assert!(crate::component_host::admit_guest_registration(&host, &mut row).is_err());
+        }
     }
 }

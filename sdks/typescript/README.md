@@ -141,7 +141,7 @@ The SDK automatically handles logging via `host.log()` for error reporting and o
 - **TupleSpace**: Prefer `host.ts` (list-in, list-out): `host.ts.write(tuple)`, `host.ts.take(pattern)` → tuple or null, `host.ts.readAll(pattern)` → tuple[]. Use `null` in patterns for wildcards. Low-level: `ts_write(tupleJson)`, `ts_take(patternJson)`, etc.
 - **Process groups**: `host.processGroups.broadcast(group, msgType, payload)` — `msgType` is used by the host for routing; payload can be data-only.
 - **Elastic pool**: `host.poolCheckout(poolName, timeoutMs)` → `{ actor_id, pool_name, checkout_id } | null`; `host.poolCheckin(poolName, actorId, checkoutId, healthy)`; `host.poolGetMetrics(poolName)` → metrics object or null. When the pool is not configured, checkout returns null; use process group broadcast as fallback. See [Parameter sweep (migrating_merlin)](../../examples/typescript/apps/migrating_merlin/README.md).
-- **Object Registry**: `host.registry.register(reg)`, `host.registry.lookup(id, type)`, `host.registry.lookupByAlias(alias)`, `host.registry.discover(opts)`, `host.registry.heartbeat(id, type)`. All wire encoding is proto-first (see below).
+- **Object Registry**: `host.registry.register(reg)`, `host.registry.lookup(id, type)`, `host.registry.lookupByAlias(alias)`, `host.registry.discover(opts)` (one page), `host.registry.discoverAll(opts)`, `host.registry.heartbeat(id, type)`. All wire encoding is proto-first (see below).
 - See `wit/plexspaces-actor/world.wit` for complete interface
 
 **Note**: The SDK uses `host.log()` internally for error logging. For custom logging in your actors, you can import and use host functions directly using the virtual import pattern (future enhancement: SDK may provide helper methods).
@@ -207,12 +207,29 @@ const reg = host.registry.lookup(actorId, RegistryObjectType.ACTOR);
 // Lookup by alias
 const reg2 = host.registry.lookupByAlias("my-service-alias");
 
-// Discover all actors of a type
-const regs = host.registry.discover({ objectType: RegistryObjectType.ACTOR });
+// Every actor of a type: follows nextPageToken (default limit 100 pages)
+const regs = host.registry.discoverAll({ objectType: RegistryObjectType.ACTOR, healthStatus: "healthy" });
+
+// One page; hasMore says the result is incomplete
+const page = host.registry.discover({ objectType: RegistryObjectType.ACTOR, pageSize: 50 });
+// page.registrations, page.hasMore, page.nextPageToken, page.totalCount
+const next = host.registry.discover({
+  objectType: RegistryObjectType.ACTOR, pageSize: 50, pageToken: page.nextPageToken,
+});
 
 // Send heartbeat to refresh liveness
 host.registry.heartbeat(actorId, RegistryObjectType.ACTOR);
 ```
+
+**Object types**: `objectType` on `register` is the lowercase name `actor`, `tuplespace`, `service`, `vm`, `application`, `workflow`, `node`, `process_group`, or the exact proto name (`OBJECT_TYPE_ACTOR`, ...); nothing else (`ACTOR` is rejected). The numeric `objectType` of `unregister`, `lookup` and `heartbeat` must be a `RegistryObjectType` value. Empty, unknown, or `0` values throw before the host is called. `discover` treats an omitted `objectType` as no filter.
+
+**Health filters**: `healthStatus` and `healthStatuses` take `healthy`, `degraded`, `dead`, `starting`, `stopping`, `unknown` or the exact `HEALTH_STATUS_*` names; a registration matches if its status is in the union.
+
+**Paging**: `discover` returns one `DiscoverPage`. The host caps a page (100 by default, 1000 at most; `pageSize` 0 selects the default), so a page with `hasMore` set holds only part of the matches. `discoverAll(options, maxPages = 100)` follows `nextPageToken` and throws instead of returning a truncated list when more than `maxPages` pages remain; `options.pageToken` must be unset for it.
+
+`ObjectRegistration.createdAt`, `updatedAt` and `lastHeartbeat` are not decoded from the wire yet and are never set. The wire bytes are pinned against the Python and Go SDKs by `sdks/testdata/registry_golden.json`.
+
+`decodeGetApplicationStatusResponse` returns `application` (id, name, `tenant_id`, `version`, `status` as the enum name, `namespace`, `metrics` with `supervisor_count`; `null` when absent), `error` (`null` when absent), `node_id` and `node_address`. A truncated field ends the decode with the fields before it kept (it never throws). The bytes are pinned against the Go and Python SDKs and prost by `sdks/testdata/application_status_golden.json`.
 
 **Tenant isolation**: `tenant_id` is injected by the host from the deployment context (JWT for API deploys, or `tenant_id` in `app-config.toml` for file-copy deploys). Any `tenant_id` in the SDK call is silently overridden. `namespace` may be supplied; empty string falls back to the application's default namespace.
 

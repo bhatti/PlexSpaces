@@ -30,6 +30,7 @@ use std::time::Duration;
 /// - **Compute Time**: Time spent in actual computation (matrix-vector product)
 /// - **Coordination Time**: Time spent in communication (scatter, broadcast, gather, barrier)
 /// - **Granularity Ratio**: Compute / Coordination (should be >> 10x for efficiency)
+#[derive(Debug)]
 pub struct ComputeMetrics {
     // Problem size
     num_rows: usize,
@@ -151,10 +152,11 @@ impl ComputeMetrics {
     /// Coordination operations count
     pub fn coordination_operations(&self) -> usize {
         // Scatter: num_workers writes
-        // Broadcast: 1 write + num_workers reads
+        // Broadcast: 1 write
+        // Compute dispatch: num_workers casts
+        // Barrier: 1 framework barrier round
         // Gather: num_workers reads
-        // Barrier: num_workers writes + num_workers waits
-        self.num_workers * 4 + 1
+        self.num_workers * 3 + 2
     }
 
     /// Print detailed metrics report
@@ -269,14 +271,9 @@ mod tests {
     fn test_coordination_operations_count() {
         let metrics = ComputeMetrics::new(8, 4, 2);
 
-        // 2 workers:
-        // Scatter: 2 writes
-        // Broadcast: 1 write + 2 reads = 3
-        // Gather: 2 reads
-        // Barrier: 2 writes + 2 waits = 4
-        // Total: 2 + 3 + 2 + 4 = 11? No wait...
-        // Formula: num_workers * 4 + 1 = 2 * 4 + 1 = 9
-        assert_eq!(metrics.coordination_operations(), 9);
+        // 2 workers: 2 scatter writes + 1 broadcast write + 2 dispatch casts
+        // + 1 barrier + 2 gather reads
+        assert_eq!(metrics.coordination_operations(), 8);
     }
 
     #[test]

@@ -14,13 +14,6 @@ protocol = "sparse"
 [http]
 multiplexing = true
 
-[env]
-# Enable incremental compilation in shells that invoke cargo outside the Makefile.
-CARGO_INCREMENTAL = "1"
-# Compiler cache: enabled when sccache is installed (brew install sccache).
-# Falls back gracefully to no-cache if binary is absent.
-RUSTC_WRAPPER = "sccache"
-
 [target.'cfg(target_os = "linux")']
 # Optimize compilation flags for faster builds on Linux
 # Use lld linker for faster linking (only available on Linux)
@@ -28,11 +21,10 @@ rustflags = [
     "-C", "link-arg=-fuse-ld=lld",
 ]
 
-[target.'cfg(target_os = "macos")']
-# Work around Apple clang/ld crashes seen when linking large test binaries.
-# Alternative: `brew install llvm` then use `-C linker=clang -C link-arg=-fuse-ld=lld`
-rustflags = [
-    "-C", "link-arg=-Wl,-ld_classic",
-]
-
-# Windows uses the default linker (no special flags needed)
+# macOS and Windows use the default linker. Decision: the macOS `-Wl,-ld_classic` flag
+# (a workaround for an Xcode 15.0 linker crash on large test binaries) was removed
+# because Apple's current parallel ld is ~2x faster; if linking a large test binary
+# crashes again, restore `rustflags = ["-C", "link-arg=-Wl,-ld_classic"]` under
+# [target.'cfg(target_os = "macos")'].
+# Compiler caching (sccache) is opt-in via the Makefile only: it cannot cache
+# incremental builds, so it gives nothing for the local edit-compile loop.

@@ -9,10 +9,6 @@ pub struct GetRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub key: ::prost::alloc::string::String,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="3")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// Get response
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -39,10 +35,6 @@ pub struct PutRequest {
     /// Value to store
     #[prost(bytes="vec", tag="3")]
     pub value: ::prost::alloc::vec::Vec<u8>,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="4")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// Put response
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -63,20 +55,14 @@ pub struct DeleteRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub key: ::prost::alloc::string::String,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="3")]
-    pub namespace: ::prost::alloc::string::String,
 }
-/// Delete response
+/// Delete response. Deleting is idempotent and the store does not report whether a key was
+/// present, so success is the only signal.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteResponse {
-    /// Whether key was deleted (false if key didn't exist)
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
-    #[prost(bool, tag="2")]
-    pub deleted: bool,
 }
 /// Exists request
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -87,10 +73,6 @@ pub struct ExistsRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub key: ::prost::alloc::string::String,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="3")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// Exists response
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -111,10 +93,6 @@ pub struct ListRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub prefix: ::prost::alloc::string::String,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="3")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// List response
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -135,10 +113,6 @@ pub struct MultiGetRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, repeated, tag="2")]
     pub keys: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="3")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// MultiGet response
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -173,10 +147,6 @@ pub struct MultiPutRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(message, repeated, tag="2")]
     pub pairs: ::prost::alloc::vec::Vec<KeyValuePair>,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="3")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// Key-value pair
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -214,42 +184,11 @@ pub struct PutWithTtlRequest {
     /// Time-to-live
     #[prost(message, optional, tag="4")]
     pub ttl: ::core::option::Option<::prost_types::Duration>,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="5")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// PutWithTtl response
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PutWithTtlResponse {
-    /// Success flag
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(bool, tag="2")]
-    pub success: bool,
-}
-/// RefreshTtl request
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct RefreshTtlRequest {
-    /// Key to refresh
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub key: ::prost::alloc::string::String,
-    /// New TTL
-    #[prost(message, optional, tag="3")]
-    pub ttl: ::core::option::Option<::prost_types::Duration>,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="4")]
-    pub namespace: ::prost::alloc::string::String,
-}
-/// RefreshTtl response
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct RefreshTtlResponse {
     /// Success flag
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
@@ -265,23 +204,16 @@ pub struct GetTtlRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub key: ::prost::alloc::string::String,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="3")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// GetTtl response
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetTtlResponse {
-    /// TTL remaining if key exists with TTL
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
+    /// TTL remaining. Unset when the key is missing or has no TTL; use Exists to tell those apart.
     #[prost(message, optional, tag="2")]
     pub ttl: ::core::option::Option<::prost_types::Duration>,
-    /// Whether key exists
-    #[prost(bool, tag="3")]
-    pub exists: bool,
 }
 /// Cas request
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -300,10 +232,6 @@ pub struct CasRequest {
     /// New value
     #[prost(bytes="vec", tag="4")]
     pub new_value: ::prost::alloc::vec::Vec<u8>,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="5")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// Cas response
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -327,10 +255,6 @@ pub struct IncrementRequest {
     /// Delta to add
     #[prost(int64, tag="3")]
     pub delta: i64,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="4")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// Increment response
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -354,10 +278,6 @@ pub struct DecrementRequest {
     /// Delta to subtract
     #[prost(int64, tag="3")]
     pub delta: i64,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="4")]
-    pub namespace: ::prost::alloc::string::String,
 }
 /// Decrement response
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -368,81 +288,6 @@ pub struct DecrementResponse {
     pub request_id: ::prost::alloc::string::String,
     #[prost(int64, tag="2")]
     pub value: i64,
-}
-/// ClearPrefix request
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ClearPrefixRequest {
-    /// Prefix to clear
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub prefix: ::prost::alloc::string::String,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="3")]
-    pub namespace: ::prost::alloc::string::String,
-}
-/// ClearPrefix response
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ClearPrefixResponse {
-    /// Number of keys deleted
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(uint64, tag="2")]
-    pub deleted_count: u64,
-}
-/// CountPrefix request
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CountPrefixRequest {
-    /// Prefix to count
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub prefix: ::prost::alloc::string::String,
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="3")]
-    pub namespace: ::prost::alloc::string::String,
-}
-/// CountPrefix response
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CountPrefixResponse {
-    /// Number of keys with prefix
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(uint64, tag="2")]
-    pub count: u64,
-}
-/// GetStats request
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetStatsRequest {
-    /// Namespace for tenant isolation (optional; empty string = default).
-    /// Tenant-id comes from auth (JWT/mTLS), not from this request.
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub namespace: ::prost::alloc::string::String,
-}
-/// GetStats response
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetStatsResponse {
-    /// Total number of keys
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(uint64, tag="2")]
-    pub total_keys: u64,
-    /// Total size in bytes (approximate)
-    #[prost(uint64, tag="3")]
-    pub total_size_bytes: u64,
-    /// Backend type (e.g., "InMemory", "SQLite", "Redis", "PostgreSQL")
-    #[prost(string, tag="4")]
-    pub backend_type: ::prost::alloc::string::String,
 }
 /// Error codes for key-value store operations.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -488,35 +333,6 @@ impl KeyValueStoreErrorCode {
         }
     }
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.keyvalue.v1.tonic.rs");
 // @@protoc_insertion_point(module)

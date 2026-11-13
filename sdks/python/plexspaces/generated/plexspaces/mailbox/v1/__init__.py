@@ -109,6 +109,20 @@ class MailboxError(betterproto.Enum):
     SERIALIZATION = 6
     """Serialization/deserialization failed"""
 
+    PERSISTENCE_UNAVAILABLE = 7
+    """
+    Durable delivery was requested (a persistent channel provider or an injected channel) but
+     the backend cannot provide it: it is in-memory, best-effort, or lacks explicit ack and
+     redelivery. A configuration error returned at mailbox creation, never downgraded silently.
+    """
+
+    CLOSED = 8
+    """
+    The mailbox no longer accepts data messages because its actor is draining for a graceful
+     stop. The refused message is handed back to the sender, which delivers it again to the
+     actor's next incarnation; control messages are never refused.
+    """
+
 
 @dataclass(eq=False, repr=False)
 class MailboxConfig(betterproto.Message):

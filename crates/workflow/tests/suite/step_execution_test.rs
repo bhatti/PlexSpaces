@@ -22,6 +22,7 @@
 //! Tests for tracking individual step executions within workflows.
 //! Following TDD principles - these tests are written FIRST.
 
+use super::paged::full_history;
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_workflow::*;
 use serde_json::json;
@@ -29,7 +30,7 @@ use serde_json::json;
 /// Test recording step execution start
 #[tokio::test]
 async fn test_record_step_execution_start() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage = SqlWorkflowStorage::new_in_memory().await?;
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -44,7 +45,7 @@ async fn test_record_step_execution_start() -> Result<(), Box<dyn std::error::Er
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -59,10 +60,10 @@ async fn test_record_step_execution_start() -> Result<(), Box<dyn std::error::Er
         .await?;
 
     let step_exec_id = storage
-        .create_step_execution(&execution_id, "step-1", json!({"input": "test"}))
+        .create_step_execution(&ctx, &execution_id, "step-1", json!({"input": "test"}))
         .await?;
 
-    let step_exec = storage.get_step_execution(&step_exec_id).await?;
+    let step_exec = storage.get_step_execution(&ctx, &step_exec_id).await?;
     assert_eq!(step_exec.step_id, "step-1");
     assert_eq!(step_exec.execution_id, execution_id);
     assert_eq!(step_exec.step_status(), StepStatus::StepStatusRunning);
@@ -74,7 +75,7 @@ async fn test_record_step_execution_start() -> Result<(), Box<dyn std::error::Er
 /// Test recording step execution completion
 #[tokio::test]
 async fn test_record_step_execution_completion() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage = SqlWorkflowStorage::new_in_memory().await?;
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -89,7 +90,7 @@ async fn test_record_step_execution_completion() -> Result<(), Box<dyn std::erro
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -104,11 +105,12 @@ async fn test_record_step_execution_completion() -> Result<(), Box<dyn std::erro
         .await?;
 
     let step_exec_id = storage
-        .create_step_execution(&execution_id, "step-1", json!({}))
+        .create_step_execution(&ctx, &execution_id, "step-1", json!({}))
         .await?;
 
     storage
         .complete_step_execution(
+            &ctx,
             &step_exec_id,
             StepStatus::StepStatusCompleted,
             Some(json!({"result": "success"})),
@@ -116,7 +118,7 @@ async fn test_record_step_execution_completion() -> Result<(), Box<dyn std::erro
         )
         .await?;
 
-    let step_exec = storage.get_step_execution(&step_exec_id).await?;
+    let step_exec = storage.get_step_execution(&ctx, &step_exec_id).await?;
     assert_eq!(step_exec.step_status(), StepStatus::StepStatusCompleted);
     let output = step_exec.output_value().expect("Step should have output");
     assert_eq!(output["result"], "success");
@@ -127,7 +129,7 @@ async fn test_record_step_execution_completion() -> Result<(), Box<dyn std::erro
 /// Test recording step execution failure
 #[tokio::test]
 async fn test_record_step_execution_failure() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage = SqlWorkflowStorage::new_in_memory().await?;
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -142,7 +144,7 @@ async fn test_record_step_execution_failure() -> Result<(), Box<dyn std::error::
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -157,11 +159,12 @@ async fn test_record_step_execution_failure() -> Result<(), Box<dyn std::error::
         .await?;
 
     let step_exec_id = storage
-        .create_step_execution(&execution_id, "step-1", json!({}))
+        .create_step_execution(&ctx, &execution_id, "step-1", json!({}))
         .await?;
 
     storage
         .complete_step_execution(
+            &ctx,
             &step_exec_id,
             StepStatus::StepStatusFailed,
             None,
@@ -169,7 +172,7 @@ async fn test_record_step_execution_failure() -> Result<(), Box<dyn std::error::
         )
         .await?;
 
-    let step_exec = storage.get_step_execution(&step_exec_id).await?;
+    let step_exec = storage.get_step_execution(&ctx, &step_exec_id).await?;
     assert_eq!(step_exec.step_status(), StepStatus::StepStatusFailed);
     assert_eq!(step_exec.error, "Network timeout");
 
@@ -179,7 +182,7 @@ async fn test_record_step_execution_failure() -> Result<(), Box<dyn std::error::
 /// Test retry tracking with attempt numbers
 #[tokio::test]
 async fn test_step_execution_retry_tracking() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage = SqlWorkflowStorage::new_in_memory().await?;
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -194,7 +197,7 @@ async fn test_step_execution_retry_tracking() -> Result<(), Box<dyn std::error::
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -209,13 +212,14 @@ async fn test_step_execution_retry_tracking() -> Result<(), Box<dyn std::error::
         .await?;
 
     let step_exec_id_1 = storage
-        .create_step_execution(&execution_id, "step-1", json!({}))
+        .create_step_execution(&ctx, &execution_id, "step-1", json!({}))
         .await?;
-    let step_exec_1 = storage.get_step_execution(&step_exec_id_1).await?;
+    let step_exec_1 = storage.get_step_execution(&ctx, &step_exec_id_1).await?;
     assert_eq!(step_exec_1.attempt, 1);
 
     storage
         .complete_step_execution(
+            &ctx,
             &step_exec_id_1,
             StepStatus::StepStatusFailed,
             None,
@@ -224,9 +228,9 @@ async fn test_step_execution_retry_tracking() -> Result<(), Box<dyn std::error::
         .await?;
 
     let step_exec_id_2 = storage
-        .create_step_execution_with_attempt(&execution_id, "step-1", json!({}), 2)
+        .create_step_execution_with_attempt(&ctx, &execution_id, "step-1", json!({}), 2)
         .await?;
-    let step_exec_2 = storage.get_step_execution(&step_exec_id_2).await?;
+    let step_exec_2 = storage.get_step_execution(&ctx, &step_exec_id_2).await?;
     assert_eq!(step_exec_2.attempt, 2);
 
     Ok(())
@@ -235,7 +239,7 @@ async fn test_step_execution_retry_tracking() -> Result<(), Box<dyn std::error::
 /// Test retrieving step execution history
 #[tokio::test]
 async fn test_get_step_execution_history() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage = SqlWorkflowStorage::new_in_memory().await?;
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -251,7 +255,7 @@ async fn test_get_step_execution_history() -> Result<(), Box<dyn std::error::Err
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "step-2",
                 "Step 2",
@@ -260,7 +264,7 @@ async fn test_get_step_execution_history() -> Result<(), Box<dyn std::error::Err
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -276,10 +280,11 @@ async fn test_get_step_execution_history() -> Result<(), Box<dyn std::error::Err
         .await?;
 
     let step1_id = storage
-        .create_step_execution(&execution_id, "step-1", json!({}))
+        .create_step_execution(&ctx, &execution_id, "step-1", json!({}))
         .await?;
     storage
         .complete_step_execution(
+            &ctx,
             &step1_id,
             StepStatus::StepStatusCompleted,
             Some(json!({})),
@@ -288,10 +293,11 @@ async fn test_get_step_execution_history() -> Result<(), Box<dyn std::error::Err
         .await?;
 
     let step2_id = storage
-        .create_step_execution(&execution_id, "step-2", json!({}))
+        .create_step_execution(&ctx, &execution_id, "step-2", json!({}))
         .await?;
     storage
         .complete_step_execution(
+            &ctx,
             &step2_id,
             StepStatus::StepStatusCompleted,
             Some(json!({})),
@@ -299,7 +305,7 @@ async fn test_get_step_execution_history() -> Result<(), Box<dyn std::error::Err
         )
         .await?;
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].step_id, "step-1");
     assert_eq!(history[1].step_id, "step-2");

@@ -66,4 +66,3 @@ See [`native/skypilot_ref.md`](native/skypilot_ref.md).
 
 - [SkyPilot](https://skypilot.readthedocs.io/)
 - [PlexSpaces architecture](../../../../docs/architecture.md)
-- [SDK + WIT checklist](../SDK_WIT_APPS_CHECKLIST.md)

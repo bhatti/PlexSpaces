@@ -2,7 +2,7 @@
 
 **Purpose**: Demonstrate DURABLE reminders using PlexSpaces `ReminderFacet` with **SDK annotations**, showing the industry-standard distinction between transient timers and durable reminders.
 
-**PlexSpaces APIs**: `ReminderFacet`, `TimerFacet`, `ReminderRegistration`, `JournalStorage`, **SDK annotations**, `CoordinationComputeTracker`
+**PlexSpaces APIs**: `ReminderFacet`, `TimerFacet`, `ReminderRegistration`, the node's reminder dispatcher, **SDK annotations**, `CoordinationComputeTracker`
 
 ## Quick Start
 
@@ -16,9 +16,9 @@ cargo run
 
 1. **SDK Annotations**: `#[actor]`, `#[plexspaces_handlers]`, `#[handler]` for clean actor definitions
 2. **TimerFacet vs ReminderFacet**: Demonstrates the Orleans model distinction (transient vs durable)
-3. **ReminderFacet attachment**: Attach durable reminder capability to actors via `spawn_with_facets`
-4. **ReminderRegistration**: Configure reminder with interval, first fire time, persist_across_activations
-5. **Persistence**: Reminders survive crashes (backed by JournalStorage)
+3. **ReminderFacet attachment**: Build the facet from the node's facet registry (it is wired to the node's journal storage and reminder dispatcher) and attach it via `spawn_with_facets`
+4. **ReminderRegistration**: Configure reminder with interval, first fire time and max occurrences; the facet fills in the owning actor, tenant and namespace
+5. **Durability and delivery**: Every reminder is stored in the node's journal storage and delivered by the node-level dispatcher, at least once, even while the actor is deactivated
 6. **CoordinationComputeTracker**: Metrics for coordination vs computation overhead analysis
 7. **Real-world scenario**: Subscription billing system with 50 subscriptions, trial management, monthly billing, and health monitoring
 
@@ -30,7 +30,13 @@ cargo run
 
 This demonstrates the industry-standard Orleans model where:
 - **Timer** = transient, fast, no persistence overhead
-- **Reminder** = durable, requires storage, survives crashes
+- **Reminder** = durable, stored by the node, survives crashes and deactivation
+
+Reminders are owned by the node, not by the facet: one dispatcher per node polls storage for due
+reminders of every tenant, leases each one (so several nodes can share a database without
+double delivery), sends `ReminderFired` under the reminder's own tenant and namespace, and then
+reschedules or retires it. Delivery is **at least once**, so keep `ReminderFired` handlers
+idempotent. See [Durability](../../../../docs/durability.md#reminders).
 
 ## PlexSpaces SDK Usage
 
@@ -59,7 +65,7 @@ impl SubscriptionActor {
         Ok(())
     }
     
-    #[handler("reminder_fired", cast)]  // Durable reminder events
+    #[handler("ReminderFired", cast)]  // Durable reminder events (delivered at least once)
     async fn handle_reminder_fired(&mut self, _ctx: &ActorContext, msg: &Message) -> Result<(), BehaviorError> {
         // Handle billing, trial expiration
         Ok(())
@@ -70,13 +76,14 @@ impl SubscriptionActor {
 ### Spawn Actor with Both Facets
 
 ```rust
-use plexspaces_journaling::{SqliteJournalStorage, ReminderFacet, TimerFacet};
+use plexspaces_journaling::TimerFacet;
 use plexspaces_facet::Facet;
 
-// ReminderFacet requires JournalStorage for persistence
-let storage = Arc::new(SqliteJournalStorage::new(":memory:").await?);
-let timer_facet = Box::new(TimerFacet::new(json!({}), 50)) as Box<dyn Facet>;
-let reminder_facet = Box::new(ReminderFacet::new(storage, json!({}), 50)) as Box<dyn Facet>;
+let actor_service = service_locator.get_actor_service().await?;
+let facet_registry = service_locator.get_facet_registry().await?.inner_clone();
+let timer_facet = Box::new(TimerFacet::new(json!({}), 50, actor_service)) as Box<dyn Facet>;
+// The registry builds the ReminderFacet over the node's journal storage and dispatcher.
+let reminder_facet = facet_registry.create_facet("reminder", json!({})).await?;
 
 // Spawn with SDK helper
 let actor_ref = spawn_with_facets(
@@ -99,7 +106,7 @@ use plexspaces_core::ServiceLocator;
 
 let facets_arc = node
     .service_locator()
-    .facet_container_for_actor(actor_id.as_str())
+    .facet_container_for_actor(&ctx, actor_id.as_str())
     .await
     .ok_or_else(|| anyhow::anyhow!("Facets not found"))?;
 let facets_guard = facets_arc.read().await;
@@ -123,10 +130,10 @@ if let Some(reminder_facet_arc) = facets_guard.get_facet("reminder") {
                 seconds: 30 * 24 * 60 * 60, // 30 days
                 nanos: 0,
             }),
-            first_fire_time: None,
+            first_fire_time: None, // fire at once, then every interval
             callback_data: vec![],
-            persist_across_activations: true, // KEY: Survives crashes!
             max_occurrences: 0, // Unlimited
+            ..Default::default() // actor, tenant and namespace come from the facet's actor
         };
         reminder_facet.register_reminder(registration).await?;
     }
@@ -139,16 +146,21 @@ if let Some(reminder_facet_arc) = facets_guard.get_facet("reminder") {
 |---------|-----------|---------------|
 | Persistence | In-memory | Durable (DB) |
 | Survives crash | No | Yes |
-| Storage required | No | Yes (JournalStorage) |
+| Fires while actor is deactivated | No | Yes (wakes virtual actors) |
+| Delivery | Once per tick | At least once (idempotent handlers) |
+| Storage required | No | Node journal storage |
 | Performance | Fast | Slower (I/O) |
 | Use case | Heartbeat, retry | Billing, notifications |
-| Message type | `timer_fired` | `reminder_fired` |
+| Message type | `timer_fired` | `ReminderFired` |
 
 ## Expected Output
 
 The example creates 50 subscriptions with:
 - 50 transient timers (heartbeat monitoring)
 - 67 durable reminders (monthly billing + trial warnings)
+
+After 12 s each subscription is asked for its stats: 117 reminders were delivered (100 billings,
+two per subscription, plus 17 trial warnings).
 
 **Sample Output**:
 ```
@@ -158,6 +170,7 @@ Execution Summary
   Timers registered: 50 (transient heartbeats)
   Reminders registered: 67 (durable billing)
   Total operations: 117
+  Reminders delivered: 117 (100 billings)
 
 Coordination vs Computation Breakdown:
   Coordination time: 21.00ms (0.2%)
@@ -201,7 +214,7 @@ The example includes comprehensive metrics:
 | `#[actor(facets = ["timer", "reminder"])]` | Marks struct as actor with both facets |
 | `#[plexspaces_handlers(custom)]` | Generates Actor impl with dispatch |
 | `#[handler("timer_fired", cast)]` | Fire-and-forget handler for transient timer events |
-| `#[handler("reminder_fired", cast)]` | Fire-and-forget handler for durable reminder events |
+| `#[handler("ReminderFired", cast)]` | Fire-and-forget handler for durable reminder events |
 | `spawn_with_facets(..., facets)` | Spawn actor with facets attached |
 
 ## Key Code Patterns
@@ -239,7 +252,7 @@ let metrics = metrics_tracker.finalize();
 ## Design Principles
 
 - **Industry Standard**: Follows Orleans model (Timer = transient, Reminder = durable)
-- **No Configuration Flags**: The naming convention IS the API contract
+- **No Configuration Flags**: The naming convention IS the API contract (there is no per-reminder persistence flag)
 - **Proper Tenant Isolation**: Uses `RequestContext` with explicit tenant/namespace
 - **Observability**: Comprehensive metrics via `CoordinationComputeTracker`
 - **Production-Grade**: Simple, robust, well-tested patterns

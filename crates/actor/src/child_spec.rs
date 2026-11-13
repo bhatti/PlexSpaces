@@ -27,8 +27,7 @@
 //! All data fields (role, restart_policy, metadata, facets, shutdown_timeout) are
 //! accessed directly on the embedded proto message.
 
-use crate::actor_ref::ActorRef;
-use crate::core::{ActorError, ActorId, ActorIdError};
+use crate::{ActorError, ActorId, ActorIdError};
 use crate::ActorInstance;
 use plexspaces_proto::supervision::v1::ChildSpec as ProtoChildSpec;
 pub use plexspaces_proto::supervision::v1::RestartPolicy as ProtoRestartPolicy;
@@ -81,18 +80,11 @@ pub type StartFn =
     Arc<dyn Fn() -> BoxFuture<'static, Result<StartedChild, ActorError>> + Send + Sync>;
 
 /// Result of starting a child
-///
-/// Large variant size difference is intentional: Supervisor trees are typically
-/// small compared to the number of Worker actors; boxing would add a heap indirection
-/// on the common path.
-#[allow(clippy::large_enum_variant)]
 pub enum StartedChild {
     /// Worker child (actor)
     Worker {
-        /// The actor instance that was started.
-        actor: ActorInstance,
-        /// Reference to the running actor.
-        actor_ref: ActorRef,
+        /// The actor instance that was started (boxed: far larger than the supervisor variant).
+        actor: Box<ActorInstance>,
     },
     /// Supervisor child (nested supervisor)
     Supervisor {
@@ -138,14 +130,12 @@ impl ChildSpec {
     pub fn worker_sync(
         child_actor_id: ActorId,
         sync_factory: Arc<dyn Fn() -> Result<ActorInstance, ActorError> + Send + Sync>,
-        actor_ref: ActorRef,
     ) -> Self {
         let start_fn: StartFn = Arc::new(move || {
             let factory = sync_factory.clone();
-            let actor_ref = actor_ref.clone();
             Box::pin(async move {
                 let actor = factory()?;
-                Ok(StartedChild::Worker { actor, actor_ref })
+                Ok(StartedChild::Worker { actor: Box::new(actor) })
             })
         });
         Self::worker(child_actor_id, start_fn)

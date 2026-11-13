@@ -19,20 +19,17 @@ struct Actor {
     state: Arc<RwLock<HashMap<String, Vec<u8>>>>,
     facets: Arc<RwLock<Vec<Box<dyn Facet>>>>,
     inbox: mpsc::Receiver<Message>,
-    outbox: mpsc::Sender<Message>,
 }
 
 impl Actor {
     fn new(id: impl Into<String>) -> (Self, mpsc::Sender<Message>) {
         let (tx, rx) = mpsc::channel(100);
-        let (outbox, _) = mpsc::channel(100);
 
         let actor = Actor {
             id: id.into(),
             state: Arc::new(RwLock::new(HashMap::new())),
             facets: Arc::new(RwLock::new(Vec::new())),
             inbox: rx,
-            outbox,
         };
 
         (actor, tx)
@@ -101,7 +98,6 @@ struct Message {
     from: String,
     to: String,
     msg_type: String,
-    payload: Vec<u8>,
 }
 
 impl Message {
@@ -110,13 +106,7 @@ impl Message {
             from: from.into(),
             to: to.into(),
             msg_type: msg_type.into(),
-            payload: Vec::new(),
         }
-    }
-
-    fn with_payload(mut self, payload: Vec<u8>) -> Self {
-        self.payload = payload;
-        self
     }
 }
 
@@ -258,12 +248,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_message_creation() {
-        let msg = Message::new("from", "to", "type").with_payload(b"data".to_vec());
+        let msg = Message::new("from", "to", "type");
 
         assert_eq!(msg.from, "from");
         assert_eq!(msg.to, "to");
         assert_eq!(msg.msg_type, "type");
-        assert_eq!(msg.payload, b"data");
     }
 
     #[tokio::test]

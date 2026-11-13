@@ -2,17 +2,17 @@
 
 ## Overview
 
-This example demonstrates **high-level MPI collective operations** (scatter, broadcast, gather, reduce, barrier) using PlexSpaces TupleSpace. It implements **parallel matrix-vector multiplication** using classical HPC patterns from MPI (Message Passing Interface).
+This example demonstrates **MPI-style collective operations** (scatter, broadcast, gather, barrier) on PlexSpaces. The workers are a framework **shard group** created through the SDK; rows and the vector move through the node's scoped TupleSpace, and the compute phase is closed by the framework **shard-group barrier**. It implements **parallel matrix-vector multiplication** using classical HPC patterns from MPI (Message Passing Interface).
 
 ## Key Features
 
 - **SDK Annotations**: Uses `#[event_actor]`, `#[plexspaces_handlers(event)]`, `#[handler]` for clean actor definitions
-- **SDK Spawn Helpers**: Uses `spawn()` instead of low-level ActorFactory APIs
-- **SDK Message Helpers**: Uses `cast_message()` for fire-and-forget messages
-- **TupleSpace for Dataflow**: Uses TupleSpace for coordination (designed for dataflow patterns)
-- **Actor-based Workers**: Worker actors process matrix rows in parallel
-- **ConfigBootstrap**: Erlang/OTP-style configuration loading
-- **CoordinationComputeTracker**: Framework metrics for coordination vs compute
+- **Shard group workers**: `ShardGroupClientLocal::create_shard_group` creates the workers from a behavior registered in the node's `BehaviorRegistry`
+- **Framework barrier**: `barrier(group_id, "compute", 0, 0)` returns once every shard has processed the `Compute` cast sent before it (round `0` = next round, `min_acks` `0` = all shards); no polling, no sleeps
+- **SDK Message Helpers**: Uses `cast_message()` for the fire-and-forget `Compute` message
+- **Scoped TupleSpace for dataflow**: scatter, broadcast and gather use the space from `ServiceLocator::get_tuplespace_factory().space(tenant, namespace)`; workers reach the same space through `ActorContext::get_tuplespace()`
+- **ConfigBootstrap**: environment-driven configuration
+- **Measured phase timings**: `ComputeMetrics` reports scatter, broadcast, compute (longest worker), barrier and gather
 
 ## Problem: Parallel Matrix-Vector Multiplication
 
@@ -52,9 +52,8 @@ Worker 1: Rows 4-7 → [30, 40, 50, 60]
 |---------------|---------|-------------------|
 | **MPI_Scatter** | Distribute matrix rows to workers | `("scatter", "matrix_rows", worker_id, row_data)` |
 | **MPI_Bcast** | Broadcast vector to all workers | `("broadcast", "vector", vector_data)` |
-| **MPI_Barrier** | Synchronize all workers | `space.barrier(name, pattern, count)` |
-| **MPI_Gather** | Collect results from workers | `("gather", "result", worker_id, partial_result)` |
-| **MPI_Reduce** | Aggregate with operation (sum, max) | `("reduce", "operation", values...)` |
+| **MPI_Barrier** | Synchronize all workers | framework `barrier` on the shard group (no tuples) |
+| **MPI_Gather** | Collect results from workers | `("gather", "partial_result", worker_id, partial_result, compute_micros)` |
 
 ### Workflow
 
@@ -75,9 +74,8 @@ Worker 0: [1,2,3,4] × rows → [30,70,10,20]
 Worker 1: [1,2,3,4] × rows → [30,40,50,60]
 
 Phase 4: BARRIER (Synchronize)
-Worker 0 ━━━┓
-Worker 1 ━━━┫ BARRIER → All done
-Master   ━━━┛
+Master casts Compute to each shard, then barrier(group, "compute", round 0):
+each shard acks only after processing the Compute ahead of it in its mailbox
 
 Phase 5: GATHER (Workers → Master)
 Worker 0 →→→ [30,70,10,20] →→→ ┐
@@ -89,28 +87,20 @@ Worker 1 →→→ [30,40,50,60] →→→ ├→ Master assembles [30,70,10,20,
 ### Quick Start (Local Mode)
 
 ```bash
-# Default: 2 workers, 8×4 matrix (from release.toml)
-cargo run
+# Default: 4 workers, 2000x2000 matrix
+cargo run --release
 
-# With environment variable overrides
+# Override the problem size through environment variables
 MATRIX_VECTOR_MPI_NUM_ROWS=16 \
 MATRIX_VECTOR_MPI_NUM_COLS=8 \
 MATRIX_VECTOR_MPI_NUM_WORKERS=4 \
-cargo run
+cargo run --release
 ```
 
 ### Configuration
 
-Configuration is loaded using `ConfigBootstrap` from `release.toml`:
-
-```toml
-[matrix_vector_mpi]
-num_rows = 8
-num_cols = 4
-num_workers = 2
-```
-
-Environment variables can override these values (with `MATRIX_VECTOR_MPI_` prefix).
+`MatrixVectorConfig` is loaded with `ConfigBootstrap::load_from_env_with_prefix("MATRIX_VECTOR_MPI")`.
+Unset values fall back to `num_rows = 2000`, `num_cols = 2000`, `num_workers = 4`; `num_rows` must be at least `num_workers`.
 
 ### Using Test Scripts
 
@@ -120,20 +110,17 @@ Environment variables can override these values (with `MATRIX_VECTOR_MPI_` prefi
 
 # Run E2E test only (shows detailed metrics)
 ./scripts/run_e2e.sh
-
-# Run distributed multi-node tests
-./scripts/run_distributed_tests.sh
 ```
 
 ## Key Framework Features Used
 
 1. **SDK Annotations**: `#[event_actor]` for GenEvent behavior, `#[plexspaces_handlers(event)]` for handler dispatch
-2. **SDK Spawn Helpers**: `spawn()` for actor creation (simplifies ActorFactory usage)
-3. **SDK Message Helpers**: `cast_message()` for fire-and-forget messages
-4. **ConfigBootstrap**: Erlang/OTP-style configuration loading
-5. **CoordinationComputeTracker**: Metrics for coordination vs compute
+2. **Shard groups**: `ShardGroupClientLocal` creates the worker group; the behavior is registered in the node's `BehaviorRegistry`
+3. **Shard-group barrier**: framework-owned synchronization of the compute phase
+4. **SDK Message Helpers**: `cast_message()` for fire-and-forget messages
+5. **ConfigBootstrap**: environment-driven configuration
 6. **NodeBuilder**: Fluent API for node creation
-7. **TupleSpace**: Dataflow coordination (scatter, broadcast, gather, barrier)
+7. **Scoped TupleSpace**: Dataflow for scatter, broadcast and gather
 
 ## Implementation Details
 
@@ -145,62 +132,43 @@ Worker actors (`WorkerActor`) use SDK annotations:
 - `#[handler("Compute", cast)]` - Handles Compute messages
 
 Worker behavior:
-- Read assigned matrix rows from TupleSpace (scatter pattern)
-- Read broadcast vector from TupleSpace
-- Compute local matrix-vector product
-- Write results back to TupleSpace (gather pattern)
-- Signal barrier completion
+- Read assigned matrix rows from the scoped TupleSpace (scatter pattern)
+- Read the broadcast vector
+- Compute the local matrix-vector product and time it
+- Write the partial result and compute time back for the gather
+
+The worker does not signal completion: the framework barrier does.
 
 **File**: `src/worker_actor.rs`
 
-### Main Entry Point
+### Orchestration
 
-The `main.rs` demonstrates:
-- SDK spawn helpers: `spawn()` for actor creation
-- SDK message helpers: `cast_message()` for fire-and-forget messages
-- `NodeBuilder` for node creation
-- ConfigBootstrap for configuration
-- CoordinationComputeTracker for metrics
-- TupleSpace for dataflow coordination
-
-**File**: `src/main.rs`
+`src/runner.rs` (`multiply`) registers the worker behavior, creates the shard group, scatters and
+broadcasts through the tuple space, casts `Compute` to every shard with
+`ActorService::send`, calls the barrier, verifies that every shard arrived and gathers the
+results. `src/main.rs` loads the configuration, runs `multiply`, checks the result against the
+sequential product and prints the metrics.
 
 ### SDK Pattern Example
 
 ```rust
-// Define actor with SDK annotation
-#[event_actor]
-pub struct WorkerActor {
-    tuplespace: Arc<TupleSpace>,
-    worker_id: usize,
+// Worker shards are created from a behavior registered on the node
+registry.register_simple("matrix_vector_worker", move || async move {
+    Ok(Box::new(WorkerActor::new(next_id())) as Box<dyn Actor>)
+}).await;
+
+let mut shard_groups = ShardGroupClientLocal::new(service_locator).await?
+    .with_namespace("mpi", "matrix-vector");
+let group = shard_groups
+    .create_shard_group("matrix-vector-workers".into(), "matrix_vector_worker".into(),
+                        num_workers, PartitionStrategy::PartitionStrategyHash, None)
+    .await?;
+
+// Cast Compute to each shard, then synchronize on the framework barrier
+for shard in &group.shard_actor_ids {
+    actor_service.send(&ctx, shard, cast_message(json!({ "action": "Compute" }))).await?;
 }
-
-// Generate handler dispatch
-#[plexspaces_handlers(event)]
-impl WorkerActor {
-    #[handler("Compute", cast)]
-    async fn handle_compute(&mut self, _ctx: &ActorContext, msg: &Message) -> Result<(), BehaviorError> {
-        // Process computation
-        self.compute().await?;
-        Ok(())
-    }
-}
-
-// Spawn actor using SDK helper
-let actor_ref = spawn(
-    &ctx,
-    service_locator,
-    actor_id,
-    "matrix-vector-mpi",
-    worker_actor,
-).await?;
-
-// Send message using SDK helper
-let message = cast_message(json!({
-    "action": "Compute",
-    "worker_id": worker_id,
-}));
-actor_ref.tell(message).await?;
+shard_groups.barrier("matrix-vector-workers".into(), "compute".into(), 0, 0).await?;
 ```
 
 ## Performance Characteristics
@@ -294,8 +262,9 @@ This example demonstrates patterns used in:
 
 ## Further Reading
 
-- SDK documentation: `docs/sdk.md`
-- Framework behavior documentation: `crates/behavior/src/mod.rs`
-- Config bootstrap: `crates/node/src/config_bootstrap.rs`
-- Metrics helper: `crates/node/src/metrics_helper.rs`
+- [SDK documentation](../../../../docs/sdk.md)
+- [Architecture](../../../../docs/architecture.md)
+- [Getting started](../../../../docs/getting-started.md)
+- Shard-group client: `sdks/rust/plexspaces-sdk/src/shard_group.rs`
+- Config bootstrap: `crates/node/src/config/bootstrap.rs`
 - TupleSpace: `crates/tuplespace/src/lib.rs`

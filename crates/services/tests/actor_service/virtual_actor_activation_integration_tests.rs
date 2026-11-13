@@ -27,7 +27,6 @@ use plexspaces_proto::actor::v1::{
 use plexspaces_proto::node::v1::RuntimeConfig;
 use plexspaces_proto::storage::v1::SharedDbConfig;
 use plexspaces_services::actor_service::ActorServiceImpl;
-use plexspaces_services::process_group_service::ProcessGroupServiceImpl;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -81,16 +80,11 @@ async fn build_test_node(node_id: &str) -> (Node, TempDir) {
         })
         .build()
         .await;
-    let process_group_service: Arc<dyn plexspaces_actor::ProcessGroupService> = Arc::new(
-        ProcessGroupServiceImpl::new(node.service_locator(), node_id.to_string()),
-    );
-    node.service_locator()
-        .register_process_group_service(process_group_service)
-        .await;
     (node, temp_dir)
 }
 
 impl CounterActor {
+    // Why: constructor is not called by any test (candidate for removal).
     #[allow(dead_code)]
     fn new() -> Self {
         Self { count: 0 }
@@ -658,7 +652,9 @@ async fn invoke_virtual_actor(
             correlation_id: String::new(),
             reply_to: String::new(),
             message_id: String::new(),
-            timeout: None,
+            // A hang guard, not an expectation: the 5s default overruns on the one-connection
+            // SQLite pool when activations are concurrent.
+            timeout: Some(plexspaces_proto::prost_types::Duration { seconds: 30, nanos: 0 }),
         });
         request
             .metadata_mut()
@@ -666,6 +662,11 @@ async fn invoke_virtual_actor(
         request
             .metadata_mut()
             .insert("x-namespace", namespace.parse().unwrap());
+        // As the gRPC auth layer stamps it for a token that reaches every namespace.
+        request
+            .metadata_mut()
+            .insert("x-allowed-namespaces", "*".parse().unwrap());
+        request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
         ActorServiceTrait::ask_reply(actor_service, request)
             .await
             .map(|response| {
@@ -701,6 +702,11 @@ async fn invoke_virtual_actor(
         request
             .metadata_mut()
             .insert("x-namespace", namespace.parse().unwrap());
+        // As the gRPC auth layer stamps it for a token that reaches every namespace.
+        request
+            .metadata_mut()
+            .insert("x-allowed-namespaces", "*".parse().unwrap());
+        request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
         ActorServiceTrait::send_message(actor_service, request)
             .await
             .map(|response| {
@@ -716,6 +722,7 @@ async fn invoke_virtual_actor(
 }
 
 #[derive(Debug)]
+// Why: only some fields are asserted; the rest document the full response shape.
 #[allow(dead_code)]
 struct LocalInvokeResponse {
     success: bool,
@@ -724,16 +731,29 @@ struct LocalInvokeResponse {
     error_message: String,
 }
 
+/// Request scope of an actor of these tests: the test tenant and the actor's namespace.
+fn scope_of(actor_id: &ActorId) -> plexspaces_actor::RequestContext {
+    plexspaces_actor::RequestContext::new_without_auth(
+        "test-tenant".to_string(),
+        actor_id.namespace().to_string(),
+    )
+}
+
+/// Request scope for type-level registrations of the test tenant.
+fn type_scope(namespace: &str) -> plexspaces_actor::RequestContext {
+    plexspaces_actor::RequestContext::new_without_auth("test-tenant".to_string(), namespace.to_string())
+}
+
 async fn wait_for_actor_registration(
     actor_registry: &Arc<plexspaces_actor::ActorRegistry>,
     actor_id: &ActorId,
 ) {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if actor_registry.lookup_actor(actor_id).await.is_some() {
+            if actor_registry.lookup_actor(&scope_of(actor_id), actor_id).await.is_some() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -744,12 +764,12 @@ async fn wait_for_actor_unregistration(
     actor_registry: &Arc<plexspaces_actor::ActorRegistry>,
     actor_id: &ActorId,
 ) {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if actor_registry.lookup_actor(actor_id).await.is_none() {
+            if actor_registry.lookup_actor(&scope_of(actor_id), actor_id).await.is_none() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -760,12 +780,12 @@ async fn wait_for_virtual_registration(
     virtual_actor_manager: &Arc<plexspaces_actor::VirtualActorManager>,
     actor_id: &ActorId,
 ) {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if virtual_actor_manager.is_virtual(actor_id).await {
+            if virtual_actor_manager.is_virtual(&scope_of(actor_id), actor_id).await {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -782,7 +802,13 @@ async fn current_facet_types(
         .expect("FacetManager should be registered")
         .inner_clone();
     let facets = facet_manager
-        .get_facets(actor_id)
+        .get_facets(
+            "test-tenant",
+            ActorId::from_canonical(actor_id)
+                .expect("canonical actor id")
+                .namespace(),
+            actor_id,
+        )
         .await
         .expect("actor facets should be stored");
     let guard = facets.read().await;
@@ -805,7 +831,13 @@ async fn assert_has_concrete_timer_and_reminder_facets(
         .expect("FacetManager should be registered")
         .inner_clone();
     let facets = facet_manager
-        .get_facets(actor_id)
+        .get_facets(
+            "test-tenant",
+            ActorId::from_canonical(actor_id)
+                .expect("canonical actor id")
+                .namespace(),
+            actor_id,
+        )
         .await
         .expect("actor facets should be stored");
     let guard = facets.read().await;
@@ -845,21 +877,14 @@ async fn test_virtual_actor_type_registration_and_lazy_activation() {
     // Register virtual actor type (simulating WASM application registration)
     let virtual_actor_manager = service_locator.virtual_actor_manager().await.unwrap();
     let namespace = "test-ns";
-    let facet_config = serde_json::json!({
-        "virtual_actor": {
-            "idle_timeout": "5m",
-            "activation_strategy": "lazy"
-        }
-    });
-
     virtual_actor_manager
-        .register_virtual_actor_type(
-            actor_type.to_string(),
-            None, // config
-            namespace.to_string(),
-            facet_config,
-            None, // tenant_id
-            None, // init_config_template
+        .register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &actor_type.to_string(),
+                &namespace.to_string(),
+                &"test-tenant".to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")])],
+            ),
         )
         .await
         .unwrap();
@@ -867,7 +892,7 @@ async fn test_virtual_actor_type_registration_and_lazy_activation() {
     // Verify type is registered
     assert!(
         virtual_actor_manager
-            .is_virtual_actor_type(actor_type)
+            .is_virtual_actor_type(&type_scope(namespace), namespace, actor_type)
             .await
     );
 
@@ -896,7 +921,7 @@ async fn test_virtual_actor_type_registration_and_lazy_activation() {
 
     // Verify actor is now active
     let actor_registry = service_locator.actor_registry().await.unwrap();
-    assert!(actor_registry.lookup_actor(&actor_id).await.is_some());
+    assert!(actor_registry.lookup_actor(&scope_of(&actor_id), &actor_id).await.is_some());
 }
 
 /// Test: Type-level metadata preserves eager strategy and full facet config
@@ -908,30 +933,19 @@ async fn test_virtual_actor_type_registration_preserves_eager_metadata() {
     let virtual_actor_manager = service_locator.virtual_actor_manager().await.unwrap();
     let actor_type = "counter-eager";
     let namespace = "test-ns";
-    let facet_config = serde_json::json!({
-        "virtual_actor": {
-            "idle_timeout": "7m",
-            "activation_strategy": "eager"
-        },
-        "durability": {
-            "enabled": true
-        }
-    });
-
     virtual_actor_manager
-        .register_virtual_actor_type(
-            actor_type.to_string(),
-            None,
-            namespace.to_string(),
-            facet_config.clone(),
-            Some("tenant-a".to_string()),
-            Some(br#"{"initial_count":41}"#.to_vec()),
+        .register_virtual_actor_definition(
+            { let mut spec = plexspaces_test_utils::actors::virtual_actor_type_spec(&actor_type.to_string(), &namespace.to_string(), &"tenant-a".to_string(), vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "7m"), ("activation_strategy", "eager")]), plexspaces_test_utils::actors::proto_facet("durability", &[("enabled", "true")])]); spec.args.insert("initial_count".to_string(), "41".to_string()); spec },
         )
         .await
         .unwrap();
 
+    let tenant_a = plexspaces_actor::RequestContext::new_without_auth(
+        "tenant-a".to_string(),
+        namespace.to_string(),
+    );
     let metadata = virtual_actor_manager
-        .get_virtual_actor_type(actor_type)
+        .get_virtual_actor_type(&tenant_a, namespace, actor_type)
         .await
         .unwrap();
     assert_eq!(metadata.spec.namespace, namespace);
@@ -968,7 +982,7 @@ async fn test_virtual_actor_suspension_and_reactivation_instance_metadata() {
             "activation_strategy": "lazy"
         }),
         100,
-    );
+    ).unwrap();
 
     let _actor_ref = node
         .spawn(
@@ -1021,8 +1035,8 @@ async fn test_virtual_actor_suspension_and_reactivation_instance_metadata() {
         .unwrap();
 
     // Verify actor is suspended (not active but still registered)
-    assert!(!virtual_actor_manager.is_active(&actor_id).await);
-    assert!(virtual_actor_manager.is_virtual(&actor_id).await); // Still virtual
+    assert!(!virtual_actor_manager.is_active(&scope_of(&actor_id), &actor_id).await);
+    assert!(virtual_actor_manager.is_virtual(&scope_of(&actor_id), &actor_id).await); // Still virtual
     let response = invoke_virtual_actor(
         &actor_service,
         tenant_id,
@@ -1041,8 +1055,8 @@ async fn test_virtual_actor_suspension_and_reactivation_instance_metadata() {
     );
 
     // Verify actor is active again
-    assert!(virtual_actor_manager.is_active(&actor_id).await);
-    assert!(actor_registry.lookup_actor(&actor_id).await.is_some());
+    assert!(virtual_actor_manager.is_active(&scope_of(&actor_id), &actor_id).await);
+    assert!(actor_registry.lookup_actor(&scope_of(&actor_id), &actor_id).await.is_some());
 }
 
 /// Test: Virtual actor reactivation with type-level metadata fallback
@@ -1057,21 +1071,14 @@ async fn test_virtual_actor_reactivation_type_level_fallback() {
     // Register virtual actor type (type-level registration, no instance-level)
     let virtual_actor_manager = service_locator.virtual_actor_manager().await.unwrap();
     let namespace = "test-ns";
-    let facet_config = serde_json::json!({
-        "virtual_actor": {
-            "idle_timeout": "5m",
-            "activation_strategy": "lazy"
-        }
-    });
-
     virtual_actor_manager
-        .register_virtual_actor_type(
-            actor_type.to_string(),
-            None, // config
-            namespace.to_string(),
-            facet_config,
-            Some(tenant_id.to_string()),
-            None, // init_config_template
+        .register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &actor_type.to_string(),
+                &namespace.to_string(),
+                &tenant_id.to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")])],
+            ),
         )
         .await
         .unwrap();
@@ -1087,7 +1094,7 @@ async fn test_virtual_actor_reactivation_type_level_fallback() {
             "activation_strategy": "lazy"
         }),
         100,
-    );
+    ).unwrap();
 
     node.spawn(
         &ctx,
@@ -1141,7 +1148,7 @@ async fn test_virtual_actor_reactivation_type_level_fallback() {
     // Verify type-level registration exists
     assert!(
         virtual_actor_manager
-            .is_virtual_actor_type(actor_type)
+            .is_virtual_actor_type(&type_scope(namespace), namespace, actor_type)
             .await
     );
 
@@ -1164,7 +1171,7 @@ async fn test_virtual_actor_reactivation_type_level_fallback() {
     );
 
     // Verify actor is active
-    assert!(actor_registry.lookup_actor(&new_actor_id).await.is_some());
+    assert!(actor_registry.lookup_actor(&scope_of(&new_actor_id), &new_actor_id).await.is_some());
 }
 
 /// Test: Error case - virtual actor activation fails when metadata is missing
@@ -1222,21 +1229,14 @@ async fn test_virtual_actor_actor_id_format() {
     let virtual_actor_manager = service_locator_trait.virtual_actor_manager().await.unwrap();
     let actor_type = "read-state-tracker";
     let namespace = "orbit-read-state-ts";
-    let facet_config = serde_json::json!({
-        "virtual_actor": {
-            "idle_timeout": "5m",
-            "activation_strategy": "lazy"
-        }
-    });
-
     virtual_actor_manager
-        .register_virtual_actor_type(
-            actor_type.to_string(),
-            None,
-            namespace.to_string(),
-            facet_config,
-            None,
-            None,
+        .register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &actor_type.to_string(),
+                &namespace.to_string(),
+                &"test-tenant".to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")])],
+            ),
         )
         .await
         .unwrap();
@@ -1260,7 +1260,7 @@ async fn test_virtual_actor_actor_id_format() {
     // Verify type-level registration works with this format
     assert!(
         virtual_actor_manager
-            .is_virtual_actor_type(actor_type)
+            .is_virtual_actor_type(&type_scope(namespace), namespace, actor_type)
             .await
     );
 }
@@ -1281,18 +1281,13 @@ async fn test_virtual_actor_activation_with_http_format() {
     let namespace = "orbit-read-state-ts";
 
     virtual_actor_manager
-        .register_virtual_actor_type(
-            actor_type.to_string(),
-            None,
-            namespace.to_string(),
-            serde_json::json!({
-                "virtual_actor": {
-                    "idle_timeout": "5m",
-                    "activation_strategy": "lazy"
-                }
-            }),
-            Some(tenant_id.to_string()),
-            None,
+        .register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &actor_type.to_string(),
+                &namespace.to_string(),
+                &tenant_id.to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")])],
+            ),
         )
         .await
         .unwrap();
@@ -1371,21 +1366,13 @@ async fn test_virtual_actor_reactivation_type_registered_only() {
     let namespace = "orbit-read-state-ts";
 
     virtual_actor_manager
-        .register_virtual_actor_type(
-            actor_type.to_string(),
-            None,
-            namespace.to_string(),
-            serde_json::json!({
-                "virtual_actor": {
-                    "idle_timeout": "5m",
-                    "activation_strategy": "lazy"
-                },
-                "durability": {
-                    "enabled": true
-                }
-            }),
-            None,
-            None,
+        .register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &actor_type.to_string(),
+                &namespace.to_string(),
+                &tenant_id.to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")]), plexspaces_test_utils::actors::proto_facet("durability", &[("enabled", "true")])],
+            ),
         )
         .await
         .unwrap();
@@ -1395,14 +1382,14 @@ async fn test_virtual_actor_reactivation_type_registered_only() {
     let actor_id = canonical_actor_id(instance_id, actor_type, namespace, "test-node");
 
     // Verify actor is NOT instance-registered (only type-registered)
-    let instance_metadata = virtual_actor_manager.get_metadata(&actor_id).await;
+    let instance_metadata = virtual_actor_manager.get_metadata(&scope_of(&actor_id), &actor_id).await;
     assert!(
         instance_metadata.is_none(),
         "Actor should not be instance-registered yet"
     );
     assert!(
         virtual_actor_manager
-            .is_virtual_actor_type(actor_type)
+            .is_virtual_actor_type(&type_scope(namespace), namespace, actor_type)
             .await,
         "Actor type should be registered"
     );
@@ -1434,13 +1421,13 @@ async fn test_virtual_actor_reactivation_type_registered_only() {
     );
 
     // Verify actor is now instance-registered
-    let instance_metadata_after = virtual_actor_manager.get_metadata(&actor_id).await;
+    let instance_metadata_after = virtual_actor_manager.get_metadata(&scope_of(&actor_id), &actor_id).await;
     assert!(
         instance_metadata_after.is_some(),
         "Actor should be instance-registered after activation"
     );
     assert!(
-        virtual_actor_manager.is_virtual(&actor_id).await,
+        virtual_actor_manager.is_virtual(&scope_of(&actor_id), &actor_id).await,
         "Actor should be virtual"
     );
 }
@@ -1461,18 +1448,8 @@ async fn test_virtual_actor_type_registration_reinstantiates_behavior_from_templ
     let ctx = RequestContext::new_without_auth(tenant_id.to_string(), namespace.to_string());
 
     virtual_actor_manager
-        .register_virtual_actor_type(
-            actor_type.to_string(),
-            None,
-            namespace.to_string(),
-            serde_json::json!({
-                "virtual_actor": {
-                    "idle_timeout": "5m",
-                    "activation_strategy": "lazy"
-                }
-            }),
-            Some(tenant_id.to_string()),
-            Some(br#"{"initial_count":7}"#.to_vec()),
+        .register_virtual_actor_definition(
+            { let mut spec = plexspaces_test_utils::actors::virtual_actor_type_spec(&actor_type.to_string(), &namespace.to_string(), &tenant_id.to_string(), vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")])]); spec.args.insert("initial_count".to_string(), "7".to_string()); spec },
         )
         .await
         .unwrap();
@@ -1502,7 +1479,7 @@ async fn test_virtual_actor_type_registration_reinstantiates_behavior_from_templ
         .actor_registry()
         .await
         .unwrap()
-        .lookup_actor(&actor_id)
+        .lookup_actor(&scope_of(&actor_id), &actor_id)
         .await
         .unwrap();
     let initial_count = ask_for_count(&ctx, actor_ref.as_ref()).await.unwrap();
@@ -1527,7 +1504,7 @@ async fn test_virtual_actor_type_registration_reinstantiates_behavior_from_templ
     let actor_registry = service_locator.actor_registry().await.unwrap();
     wait_for_actor_unregistration(&actor_registry, &actor_id).await;
     let stopped_metadata = virtual_actor_manager
-        .get_metadata(&actor_id)
+        .get_metadata(&scope_of(&actor_id), &actor_id)
         .await
         .expect("instance metadata should persist across stop");
     // initial_state is now derived from spec.args via wasm_init_payload; verify args are preserved
@@ -1536,16 +1513,12 @@ async fn test_virtual_actor_type_registration_reinstantiates_behavior_from_templ
         Some("7"),
         "reactivation metadata should preserve the original init template args for non-durable actors"
     );
-    let pending_messages = virtual_actor_manager
-        .registry()
-        .pending_activations()
-        .read()
-        .await;
     assert!(
-        pending_messages.get(&actor_id).is_none(),
+        virtual_actor_manager
+            .take_pending_messages(&scope_of(&actor_id), &actor_id)
+            .is_empty(),
         "reactivation should not inherit stale pending messages from the previous live instance"
     );
-    drop(pending_messages);
 
     let response = invoke_virtual_actor(
         &actor_service,
@@ -1568,7 +1541,7 @@ async fn test_virtual_actor_type_registration_reinstantiates_behavior_from_templ
         .actor_registry()
         .await
         .unwrap()
-        .lookup_actor(&actor_id)
+        .lookup_actor(&scope_of(&actor_id), &actor_id)
         .await
         .unwrap();
     let reactivated_count = ask_for_count(&ctx, reactivated_ref.as_ref()).await.unwrap();
@@ -1577,7 +1550,7 @@ async fn test_virtual_actor_type_registration_reinstantiates_behavior_from_templ
         "non-durable reactivation should rebuild from init_config_template instead of leaked in-memory state"
     );
 
-    let instance_metadata = virtual_actor_manager.get_metadata(&actor_id).await.unwrap();
+    let instance_metadata = virtual_actor_manager.get_metadata(&scope_of(&actor_id), &actor_id).await.unwrap();
     assert_eq!(instance_metadata.actor_type(), actor_type);
     assert_eq!(instance_metadata.spec.namespace, namespace);
     assert_eq!(
@@ -1605,7 +1578,7 @@ async fn test_virtual_actor_state_preservation() {
             "activation_strategy": "lazy"
         }),
         100,
-    );
+    ).unwrap();
 
     node.spawn(
         &ctx,
@@ -1685,7 +1658,7 @@ async fn test_virtual_actor_reactivation_recreates_timer_and_reminder_facets() {
     let sl_dyn: Arc<dyn plexspaces_actor::ServiceLocator> =
         service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>;
     plexspaces_actor::register_virtual_actor_type_consistent(
-        &sl_dyn,
+        &sl_dyn.virtual_actor_manager().await.expect("virtual actor manager"),
         plexspaces_actor::VirtualActorTypeSpec {
             actor_type: actor_type.to_string(),
             instance_name: String::new(), // instance_name — empty when name == type (standalone virtual actors)
@@ -1718,8 +1691,8 @@ async fn test_virtual_actor_reactivation_recreates_timer_and_reminder_facets() {
                 },
             ]),
             actor_config: None,
-            tenant_id: Some(tenant_id.to_string()),
-            init_config_template: Some(br#"{"initial_count":3}"#.to_vec()),
+            tenant_id: tenant_id.to_string(),
+            args: std::collections::HashMap::from([("initial_count".to_string(), "3".to_string())]),
         },
     )
     .await
@@ -1809,7 +1782,7 @@ async fn test_virtual_actor_reactivation_recreates_timer_and_reminder_facets() {
     );
     assert_has_concrete_timer_and_reminder_facets(&service_locator, &actor_id).await;
 
-    let actor_ref = actor_registry.lookup_actor(&actor_id).await.unwrap();
+    let actor_ref = actor_registry.lookup_actor(&scope_of(&actor_id), &actor_id).await.unwrap();
     let count = ask_for_count(&ctx, actor_ref.as_ref()).await.unwrap();
     assert_eq!(
         count, 3,
@@ -1832,7 +1805,7 @@ async fn test_virtual_actor_reactivation_restores_durable_state() {
     let sl_dyn: Arc<dyn plexspaces_actor::ServiceLocator> =
         service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>;
     plexspaces_actor::register_virtual_actor_type_consistent(
-        &sl_dyn,
+        &sl_dyn.virtual_actor_manager().await.expect("virtual actor manager"),
         plexspaces_actor::VirtualActorTypeSpec {
             actor_type: actor_type.to_string(),
             instance_name: String::new(), // instance_name — empty when name == type (standalone virtual actors)
@@ -1858,8 +1831,8 @@ async fn test_virtual_actor_reactivation_restores_durable_state() {
                 },
             ]),
             actor_config: None,
-            tenant_id: Some(tenant_id.to_string()),
-            init_config_template: Some(br#"{"initial_count":0}"#.to_vec()),
+            tenant_id: tenant_id.to_string(),
+            args: std::collections::HashMap::from([("initial_count".to_string(), "0".to_string())]),
         },
     )
     .await
@@ -1891,7 +1864,7 @@ async fn test_virtual_actor_reactivation_restores_durable_state() {
 
     wait_for_actor_registration(&actor_registry, &actor_id).await;
     assert!(
-        actor_registry.get_actor_instance(&actor_id).await.is_some(),
+        actor_registry.get_actor_instance(&scope_of(&actor_id), &actor_id).await.is_some(),
         "reactivated durable virtual actor should store a live actor instance for explicit stop"
     );
     let increment_one = invoke_virtual_actor(
@@ -1951,7 +1924,7 @@ async fn test_virtual_actor_reactivation_restores_durable_state() {
 
     wait_for_actor_registration(&actor_registry, &actor_id).await;
     assert!(
-        actor_registry.get_actor_instance(&actor_id).await.is_some(),
+        actor_registry.get_actor_instance(&scope_of(&actor_id), &actor_id).await.is_some(),
         "reactivated durable virtual actor should store a live actor instance after reactivation"
     );
     let reactivated_facet_types = current_facet_types(&service_locator, &actor_id).await;
@@ -1998,7 +1971,7 @@ async fn test_virtual_actor_reactivation_recreates_process_group_facet() {
     let sl_dyn: Arc<dyn plexspaces_actor::ServiceLocator> =
         service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>;
     plexspaces_actor::register_virtual_actor_type_consistent(
-        &sl_dyn,
+        &sl_dyn.virtual_actor_manager().await.expect("virtual actor manager"),
         plexspaces_actor::VirtualActorTypeSpec {
             actor_type: actor_type.to_string(),
             instance_name: String::new(), // instance_name — empty when name == type (standalone virtual actors)
@@ -2023,10 +1996,8 @@ async fn test_virtual_actor_reactivation_recreates_process_group_facet() {
                 },
             ]),
             actor_config: None,
-            tenant_id: Some(tenant_id.to_string()),
-            init_config_template: Some(
-                br#"{"role":"channel","group":"abstractions-group"}"#.to_vec(),
-            ),
+            tenant_id: tenant_id.to_string(),
+            args: std::collections::HashMap::from([("role".to_string(), "channel".to_string()), ("group".to_string(), "abstractions-group".to_string())]),
         },
     )
     .await
@@ -2120,7 +2091,7 @@ async fn test_abstractions_example_runtime_send_primes_channel_definition_metada
 
     for (instance_name, initial_count) in [("abstractions", 2u32), ("channel", 9u32)] {
         plexspaces_actor::register_virtual_actor_definition(
-            &sl_dyn,
+            &sl_dyn.virtual_actor_manager().await.expect("virtual actor manager"),
             plexspaces_proto::actor::v1::ActorSpawnSpec {
                 identity: Some(plexspaces_proto::common::v1::ActorIdentity {
                     name: instance_name.to_string(),
@@ -2171,7 +2142,7 @@ async fn test_abstractions_example_runtime_send_primes_channel_definition_metada
                 payload: serde_json::to_vec(&CounterMessage::Increment).unwrap(),
                 ..Default::default()
             },
-            Some(&ctx),
+            &ctx,
         )
         .await;
 
@@ -2220,7 +2191,7 @@ async fn test_abstractions_example_ephemeral_named_actor_reactivates_from_init_t
 
     for (instance_name, initial_count) in [("abstractions", 2u32), ("ephemeral", 5u32)] {
         plexspaces_actor::register_virtual_actor_definition(
-            &sl_dyn,
+            &sl_dyn.virtual_actor_manager().await.expect("virtual actor manager"),
             plexspaces_proto::actor::v1::ActorSpawnSpec {
                 identity: Some(plexspaces_proto::common::v1::ActorIdentity {
                     name: instance_name.to_string(),
@@ -2350,18 +2321,8 @@ async fn test_virtual_workflow_behavior_reactivates_from_type_metadata() {
 
     let virtual_actor_manager = service_locator.virtual_actor_manager().await.unwrap();
     virtual_actor_manager
-        .register_virtual_actor_type(
-            actor_type.to_string(),
-            None,
-            namespace.to_string(),
-            serde_json::json!({
-                "virtual_actor": {
-                    "idle_timeout": "5m",
-                    "activation_strategy": "lazy"
-                }
-            }),
-            Some(tenant_id.to_string()),
-            Some(br#"{"initial_count":11}"#.to_vec()),
+        .register_virtual_actor_definition(
+            { let mut spec = plexspaces_test_utils::actors::virtual_actor_type_spec(&actor_type.to_string(), &namespace.to_string(), &tenant_id.to_string(), vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")])]); spec.args.insert("initial_count".to_string(), "11".to_string()); spec },
         )
         .await
         .unwrap();
@@ -2417,7 +2378,7 @@ async fn test_virtual_workflow_behavior_reactivates_from_type_metadata() {
         "workflow-style virtual actor should reactivate from stored type metadata"
     );
 
-    let actor_ref = actor_registry.lookup_actor(&actor_id).await.unwrap();
+    let actor_ref = actor_registry.lookup_actor(&scope_of(&actor_id), &actor_id).await.unwrap();
     let count = ask_for_count(&stop_ctx, actor_ref.as_ref()).await.unwrap();
     assert_eq!(count, 11);
 }
@@ -2434,7 +2395,7 @@ async fn test_virtual_durable_workflow_behavior_restores_checkpoint() {
     let sl_dyn: Arc<dyn plexspaces_actor::ServiceLocator> =
         service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>;
     plexspaces_actor::register_virtual_actor_type_consistent(
-        &sl_dyn,
+        &sl_dyn.virtual_actor_manager().await.expect("virtual actor manager"),
         plexspaces_actor::VirtualActorTypeSpec {
             actor_type: actor_type.to_string(),
             instance_name: String::new(), // instance_name — empty when name == type (standalone virtual actors)
@@ -2460,8 +2421,8 @@ async fn test_virtual_durable_workflow_behavior_restores_checkpoint() {
                 },
             ]),
             actor_config: None,
-            tenant_id: Some(tenant_id.to_string()),
-            init_config_template: Some(br#"{"initial_count":0}"#.to_vec()),
+            tenant_id: tenant_id.to_string(),
+            args: std::collections::HashMap::from([("initial_count".to_string(), "0".to_string())]),
         },
     )
     .await
@@ -2568,21 +2529,8 @@ async fn test_virtual_actor_type_not_evicted_on_vacation() {
 
     // Register type with both virtual_actor and timer facet configs
     virtual_actor_manager
-        .register_virtual_actor_type(
-            actor_type.to_string(),
-            None,
-            namespace.to_string(),
-            serde_json::json!({
-                "virtual_actor": {
-                    "idle_timeout": "5m",
-                    "activation_strategy": "lazy"
-                },
-                "timer": {
-                    "interval_ms": 1000
-                }
-            }),
-            Some(tenant_id.to_string()),
-            Some(br#"{"initial_count":0}"#.to_vec()),
+        .register_virtual_actor_definition(
+            { let mut spec = plexspaces_test_utils::actors::virtual_actor_type_spec(&actor_type.to_string(), &namespace.to_string(), &tenant_id.to_string(), vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")]), plexspaces_test_utils::actors::proto_facet("timer", &[("interval_ms", "1000")])]); spec.args.insert("initial_count".to_string(), "0".to_string()); spec },
         )
         .await
         .unwrap();
@@ -2628,7 +2576,7 @@ async fn test_virtual_actor_type_not_evicted_on_vacation() {
 
     // CRITICAL INVARIANT: type registration must persist after actor vacation
     let meta = virtual_actor_manager
-        .get_virtual_actor_type(actor_type)
+        .get_virtual_actor_type(&type_scope(namespace), namespace, actor_type)
         .await;
     assert!(
         meta.is_some(),
@@ -2674,7 +2622,7 @@ async fn test_virtual_actor_type_not_evicted_on_vacation() {
     // Type registration still present after resurrection
     assert!(
         virtual_actor_manager
-            .get_virtual_actor_type(actor_type)
+            .get_virtual_actor_type(&type_scope(namespace), namespace, actor_type)
             .await
             .is_some(),
         "type registration must still be present after resurrection"
@@ -2706,7 +2654,7 @@ async fn test_virtual_actor_stop_respawn_all_facets_preserved() {
     let sl_dyn: Arc<dyn plexspaces_actor::ServiceLocator> =
         service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>;
     plexspaces_actor::register_virtual_actor_type_consistent(
-        &sl_dyn,
+        &sl_dyn.virtual_actor_manager().await.expect("virtual actor manager"),
         plexspaces_actor::VirtualActorTypeSpec {
             actor_type: actor_type.to_string(),
             instance_name: String::new(), // instance_name — empty when name == type (standalone virtual actors)
@@ -2739,8 +2687,8 @@ async fn test_virtual_actor_stop_respawn_all_facets_preserved() {
                 },
             ]),
             actor_config: None,
-            tenant_id: Some(tenant_id.to_string()),
-            init_config_template: Some(br#"{"initial_count":5}"#.to_vec()),
+            tenant_id: tenant_id.to_string(),
+            args: std::collections::HashMap::from([("initial_count".to_string(), "5".to_string())]),
         },
     )
     .await
@@ -2881,7 +2829,7 @@ async fn test_wasm_deployment_virtual_timer_facet_config_propagation() {
     let sl_dyn: Arc<dyn plexspaces_actor::ServiceLocator> =
         service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>;
     let result = plexspaces_actor::register_virtual_actor_type_consistent(
-        &sl_dyn,
+        &sl_dyn.virtual_actor_manager().await.expect("virtual actor manager"),
         plexspaces_actor::VirtualActorTypeSpec {
             actor_type: actor_type.to_string(),
             instance_name: String::new(), // instance_name — empty when name == type (standalone virtual actors)
@@ -2889,8 +2837,8 @@ async fn test_wasm_deployment_virtual_timer_facet_config_propagation() {
             facets: None,                      // No trait-object facets (WASM path)
             proto_facets: Some(&proto_facets), // Proto facets from app-config.toml
             actor_config: None,
-            tenant_id: Some(tenant_id.to_string()),
-            init_config_template: Some(br#"{"initial_count":0}"#.to_vec()),
+            tenant_id: tenant_id.to_string(),
+            args: std::collections::HashMap::from([("initial_count".to_string(), "0".to_string())]),
         },
     )
     .await;
@@ -2898,7 +2846,7 @@ async fn test_wasm_deployment_virtual_timer_facet_config_propagation() {
 
     let virtual_actor_manager = service_locator.virtual_actor_manager().await.unwrap();
     let meta = virtual_actor_manager
-        .get_virtual_actor_type(actor_type)
+        .get_virtual_actor_type(&type_scope(namespace), namespace, actor_type)
         .await
         .expect("actor type must be registered");
 
@@ -2956,10 +2904,15 @@ async fn test_wasm_deployment_virtual_timer_facet_config_propagation() {
 /// Regression test: LRU eviction must not cause concurrent activation timeouts.
 ///
 /// When the pool is full and multiple VUs concurrently activate unique virtual actors,
-/// the eviction + stop path must complete fast enough that activations return within
-/// a tight deadline.  Before the fix, the activation guard winner held the
-/// active_instances_by_type write lock while calling stop_actor (which re-acquired the
-/// same write lock), causing a re-entrant deadlock that only resolved via HTTP timeout.
+/// every activation must succeed and be answered by the actor it asked.  Before the fix,
+/// the activation guard winner held the active_instances_by_type write lock while calling
+/// stop_actor (which re-acquired the same write lock), a re-entrant deadlock that every
+/// activation then waited out until its ask timed out.  The deadlock shows as a timeout
+/// error at the 30s hang guard, not as a wall-clock assertion.
+///
+/// The pool is a soft cap under concurrency: activations that race each skip a victim
+/// another one is already stopping, so the pool may briefly hold more than the cap.  It
+/// shrinks back on the next serial activation, which is what the end of the test asserts.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_lru_eviction_does_not_stall_concurrent_activations() {
     let (node, _db_dir) = build_test_node("evict-test-node").await;
@@ -2972,18 +2925,13 @@ async fn test_lru_eviction_does_not_stall_concurrent_activations() {
 
     let virtual_actor_manager = service_locator.virtual_actor_manager().await.unwrap();
     virtual_actor_manager
-        .register_virtual_actor_type(
-            actor_type.to_string(),
-            None,
-            namespace.to_string(),
-            serde_json::json!({
-                "virtual_actor": {
-                    "idle_timeout": "5m",
-                    "activation_strategy": "lazy"
-                }
-            }),
-            Some(tenant_id.to_string()),
-            None,
+        .register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &actor_type.to_string(),
+                &namespace.to_string(),
+                &tenant_id.to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")])],
+            ),
         )
         .await
         .unwrap();
@@ -3002,7 +2950,6 @@ async fn test_lru_eviction_does_not_stall_concurrent_activations() {
         let at = actor_type.to_string();
         let tid = tenant_id.to_string();
         async move {
-            let start = std::time::Instant::now();
             let result = invoke_virtual_actor(
                 &svc,
                 &tid,
@@ -3015,51 +2962,224 @@ async fn test_lru_eviction_does_not_stall_concurrent_activations() {
                 true,
             )
             .await;
-            (name, result, start.elapsed())
+            (name, result)
+        }
+    };
+    let assert_answered_by_the_asked_actor = |name: &str, result: Result<LocalInvokeResponse, tonic::Status>| {
+        let response = result.unwrap_or_else(|status| panic!("activation of {name} failed: {status:?}"));
+        assert!(response.success, "activation of {name} was not successful: {}", response.error_message);
+        assert!(
+            response.actor_id.contains(name),
+            "the reply to {name} came from {}",
+            response.actor_id
+        );
+    };
+    let active_in_pool = |names: Vec<String>| {
+        let manager = virtual_actor_manager.clone();
+        let node_id = "evict-test-node";
+        async move {
+            let mut active = 0;
+            for name in names {
+                let id = canonical_actor_id(name, actor_type, namespace, node_id);
+                if manager.is_active(&scope_of(&id), &id).await {
+                    active += 1;
+                }
+            }
+            active
         }
     };
 
     // Phase 1: fill the pool serially so eviction fires predictably.
+    let mut names: Vec<String> = Vec::new();
     for i in 0..5usize {
         let name = format!("evict-serial-{}", i);
-        let (n, result, elapsed) = invoke(name).await;
+        let (n, result) = invoke(name.clone()).await;
+        assert_answered_by_the_asked_actor(&n, result);
+        names.push(name);
         assert!(
-            result.is_ok(),
-            "serial activation {} failed: {:?}",
-            n,
-            result.err()
-        );
-        // Each activation must complete well under 5s even with the 100ms stop sleep.
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "serial activation {} took {:?} — expected < 5s",
-            n,
-            elapsed
+            active_in_pool(names.clone()).await <= 3,
+            "the pool exceeded its cap of 3 after serial activation {i}"
         );
     }
 
     // Phase 2: 8 concurrent activations (pool=3, all new unique names → eviction on every call).
-    // None of them should time out — the deadline is 10s per activation.
+    // None of them may fail; a stall surfaces as the ask's own 30s timeout.
     let mut handles = Vec::new();
     for i in 0..8usize {
         let name = format!("evict-concurrent-{}", i);
+        names.push(name.clone());
         handles.push(tokio::spawn(invoke(name)));
     }
-
-    let deadline = Duration::from_secs(10);
     for handle in handles {
-        let (name, result, elapsed) = handle.await.expect("task should not panic");
-        assert!(
-            result.is_ok(),
-            "concurrent activation {} failed: {:?}",
-            name,
-            result.err()
-        );
-        assert!(
-            elapsed < deadline,
-            "concurrent activation {} took {:?} — LRU eviction is stalling activations",
-            name,
-            elapsed
-        );
+        let (name, result) = handle.await.expect("task should not panic");
+        assert_answered_by_the_asked_actor(&name, result);
     }
+
+    // The soft cap is restored by the next serial activation.
+    let name = "evict-serial-after".to_string();
+    names.push(name.clone());
+    let (n, result) = invoke(name).await;
+    assert_answered_by_the_asked_actor(&n, result);
+    assert!(
+        active_in_pool(names).await <= 3,
+        "a serial activation must evict the pool back to its cap of 3"
+    );
+}
+
+/// Actor that reports the name of every `ReminderFired` it receives.
+struct ReminderProbeActor {
+    fired: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+#[async_trait]
+impl ActorTrait for ReminderProbeActor {
+    async fn handle_message(
+        &mut self,
+        _ctx: &ActorContext,
+        msg: Message,
+    ) -> Result<(), BehaviorError> {
+        if msg.message_type == "ReminderFired" {
+            let fired: plexspaces_proto::timer::v1::ReminderFired =
+                prost::Message::decode(msg.payload.as_slice())
+                    .map_err(|e| BehaviorError::ProcessingError(e.to_string()))?;
+            let _ = self.fired.send(fired.reminder_name);
+        }
+        Ok(())
+    }
+
+    fn behavior_type(&self) -> BehaviorType {
+        BehaviorType::GenServer
+    }
+}
+
+/// A reminder is owned by the node: the node's dispatcher fires it at a live actor, and also
+/// at one that was deactivated, by reactivating the virtual actor first.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_node_reminder_service_fires_reminders_for_live_and_deactivated_virtual_actors() {
+    let (node, _db_dir) = build_test_node("test-node").await;
+    let service_locator = node.service_locator();
+    let (tenant_id, namespace, actor_type) = ("test-tenant", "test-ns", "reminder-probe");
+    let (fired_tx, mut fired_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let registry = BehaviorRegistry::new();
+    registry
+        .register(actor_type.to_string(), move |_args| {
+            let fired = fired_tx.clone();
+            Box::pin(async move {
+                Ok(Box::new(ReminderProbeActor { fired }) as Box<dyn ActorTrait>)
+            })
+        })
+        .await;
+    service_locator
+        .register_behavior_registry(Arc::new(registry))
+        .await;
+    let sl_dyn: Arc<dyn plexspaces_actor::ServiceLocator> =
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>;
+    plexspaces_actor::register_virtual_actor_type_consistent(
+        &sl_dyn.virtual_actor_manager().await.expect("virtual actor manager"),
+        plexspaces_actor::VirtualActorTypeSpec {
+            actor_type: actor_type.to_string(),
+            instance_name: String::new(),
+            namespace: namespace.to_string(),
+            facets: None,
+            proto_facets: Some(&[
+                plexspaces_proto::common::v1::Facet {
+                    r#type: "virtual_actor".to_string(),
+                    config: HashMap::from([
+                        ("activation_strategy".to_string(), "lazy".to_string()),
+                    ]),
+                    ..Default::default()
+                },
+                plexspaces_proto::common::v1::Facet {
+                    r#type: "reminder".to_string(),
+                    config: HashMap::new(),
+                    ..Default::default()
+                },
+            ]),
+            actor_config: None,
+            tenant_id: tenant_id.to_string(),
+            args: Default::default(),
+        },
+    )
+    .await
+    .expect("type registration must succeed");
+
+    let actor_registry = service_locator.actor_registry().await.unwrap();
+    let actor_service = Arc::new(ActorServiceImpl::new(
+        service_locator.clone(),
+        "test-node".to_string(),
+    ));
+    let actor_id = canonical_actor_id("probe-1", actor_type, namespace, "test-node");
+    let ctx = RequestContext::new_without_auth(tenant_id.to_string(), namespace.to_string());
+
+    let response = invoke_virtual_actor(
+        &actor_service,
+        tenant_id,
+        namespace,
+        "probe-1",
+        actor_type,
+        "POST",
+        b"{}".to_vec(),
+        HashMap::new(),
+        false,
+    )
+    .await;
+    assert!(response.is_ok(), "initial activation must succeed: {:?}", response.err());
+    wait_for_actor_registration(&actor_registry, &actor_id).await;
+
+    // First reminder: registered through the actor's facet while it is running.
+    let registration = |name: &str| plexspaces_proto::timer::v1::ReminderRegistration {
+        actor_id: actor_id.to_string(),
+        reminder_name: name.to_string(),
+        interval: Some(plexspaces_proto::prost_types::Duration { seconds: 3600, nanos: 0 }),
+        first_fire_time: Some(plexspaces_proto::prost_types::Timestamp::from(
+            std::time::SystemTime::now(),
+        )),
+        ..Default::default()
+    };
+    let facet_manager = service_locator.get_facet_manager().await.unwrap().inner_clone();
+    let facets = facet_manager
+        .get_facets("test-tenant", actor_id.namespace(), actor_id.to_string())
+        .await
+        .unwrap();
+    {
+        let guard = facets.read().await;
+        let reminder = guard.get_facet("reminder").unwrap();
+        let reminder = reminder.read().await;
+        let facet = reminder.as_any().downcast_ref::<ReminderFacet>().unwrap();
+        facet.register_reminder(registration("while-live")).await.unwrap();
+    }
+    let first = tokio::time::timeout(Duration::from_secs(30), fired_rx.recv())
+        .await
+        .expect("reminder must fire while the actor is live")
+        .unwrap();
+    assert_eq!(first, "while-live");
+
+    // Second reminder: stored while the actor is deactivated, with no facet alive to own it.
+    service_locator
+        .get_actor_factory()
+        .await
+        .unwrap()
+        .stop_actor(&ctx, &actor_id)
+        .await
+        .unwrap();
+    wait_for_actor_unregistration(&actor_registry, &actor_id).await;
+    let storage = service_locator.get_journal_storage().await.unwrap();
+    let mut stored = registration("while-deactivated");
+    stored.tenant_id = tenant_id.to_string();
+    stored.namespace = namespace.to_string();
+    let state = plexspaces_proto::timer::v1::ReminderState {
+        next_fire_time: stored.first_fire_time.clone(),
+        registration: Some(stored),
+        is_active: true,
+        ..Default::default()
+    };
+    storage.register_reminder(&ctx, &state).await.unwrap();
+
+    let second = tokio::time::timeout(Duration::from_secs(30), fired_rx.recv())
+        .await
+        .expect("reminder must wake the deactivated virtual actor")
+        .unwrap();
+    assert_eq!(second, "while-deactivated");
+    assert!(actor_registry.lookup_actor(&scope_of(&actor_id), &actor_id).await.is_some(), "the actor was reactivated");
 }

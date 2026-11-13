@@ -20,14 +20,23 @@
 
 use plexspaces_actor::ActorRef;
 use plexspaces_actor::{
-    ActorId, ActorRegistry, MessageSender, RequestContext, RequestContextExt, VirtualActorMetadata,
+    ActorId, ActorRegistry, RequestContext, RequestContextExt, VirtualActorMetadata,
 };
 use plexspaces_node::Node;
-use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 use tonic::metadata::MetadataValue;
 use tonic::Request;
+
+/// Stamps `req` as the gRPC auth layer would for a caller whose token reaches every namespace of
+/// its tenant (`x-allowed-namespaces: *`) and marks it as processed by a layer that
+/// authenticates. Tests that call a service in process with auth on bypass the layer, so without
+/// this the service sees no grant and refuses every namespace, and a request without the marker
+/// is not authenticated.
+pub fn grant_all_namespaces<T>(req: &mut Request<T>) {
+    req.metadata_mut()
+        .insert("x-allowed-namespaces", MetadataValue::from_static("*"));
+    req.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+}
 
 /// Builds a gRPC Request with x-tenant-id and x-namespace metadata so ApplicationService
 /// (request_context_from_grpc_request) accepts the request when auth is enabled.
@@ -39,7 +48,20 @@ pub fn app_request_with_tenant<T: Send>(body: T) -> Request<T> {
     );
     req.metadata_mut()
         .insert("x-namespace", MetadataValue::try_from("default").unwrap());
+    grant_all_namespaces(&mut req);
     req
+}
+
+/// Scope of the tenant [`app_request_with_tenant`] deploys under, for asking the application
+/// manager about an application of that tenant.
+pub fn app_tenant_ctx() -> RequestContext {
+    RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string())
+}
+
+/// Request scope of the actors node integration tests spawn: the `default` tenant and the
+/// namespace of the actor id.
+pub fn helper_ctx(actor_id: &ActorId) -> RequestContext {
+    RequestContext::new_without_auth("default".to_string(), actor_id.namespace().to_string())
 }
 
 /// Build a canonical actor ID for tests that register concrete runtime actors.
@@ -64,10 +86,10 @@ pub async fn check_virtual_actor_exists_triplet(
     let Some(manager) = node.service_locator().virtual_actor_manager().await else {
         return (false, false, false);
     };
-    let exists = manager.get_metadata(actor_id).await.is_some();
-    let is_virtual = manager.is_virtual(actor_id).await;
+    let exists = manager.get_metadata(&helper_ctx(actor_id), actor_id).await.is_some();
+    let is_virtual = manager.is_virtual(&helper_ctx(actor_id), actor_id).await;
     let is_active = if is_virtual {
-        manager.is_active(actor_id).await
+        manager.is_active(&helper_ctx(actor_id), actor_id).await
     } else {
         false
     };
@@ -80,25 +102,11 @@ pub async fn virtual_actor_metadata_optional(
     actor_id: &ActorId,
 ) -> Option<VirtualActorMetadata> {
     let manager = node.service_locator().virtual_actor_manager().await?;
-    manager.get_metadata(actor_id).await
-}
-
-/// Registered actor ids from the node's actor registry.
-pub async fn registered_actor_ids_from_node(
-    node: &Node,
-) -> Result<HashSet<ActorId>, plexspaces_node::NodeError> {
-    let registry = node
-        .service_locator()
-        .actor_registry()
-        .await
-        .ok_or_else(|| {
-            plexspaces_node::NodeError::ConfigError("ActorRegistry not found".to_string())
-        })?;
-    Ok(registry.registered_actor_ids().await)
+    manager.get_metadata(&helper_ctx(actor_id), actor_id).await
 }
 
 async fn actor_exists_locally(actor_registry: &ActorRegistry, actor_id: &ActorId) -> bool {
-    if actor_registry.lookup_actor(actor_id).await.is_some() {
+    if actor_registry.lookup_actor(&helper_ctx(actor_id), actor_id).await.is_some() {
         return true;
     }
     if actor_registry
@@ -123,6 +131,15 @@ pub async fn lookup_actor_ref(
     node: &Node,
     actor_id: &ActorId,
 ) -> Result<Option<ActorRef>, plexspaces_node::NodeError> {
+    lookup_actor_ref_in(node, &helper_ctx(actor_id), actor_id).await
+}
+
+/// [`lookup_actor_ref`] in an explicit tenant scope.
+pub async fn lookup_actor_ref_in(
+    node: &Node,
+    ctx: &RequestContext,
+    actor_id: &ActorId,
+) -> Result<Option<ActorRef>, plexspaces_node::NodeError> {
     let actor_registry: Arc<ActorRegistry> = node
         .service_locator()
         .actor_registry()
@@ -132,7 +149,7 @@ pub async fn lookup_actor_ref(
         })?;
 
     // Return the live ActorRef by downcasting the registered MessageSender directly.
-    if let Some(sender) = actor_registry.lookup_actor(actor_id).await {
+    if let Some(sender) = actor_registry.lookup_actor(ctx, actor_id).await {
         if let Some(actor_ref) = sender.as_any().downcast_ref::<ActorRef>() {
             return Ok(Some(actor_ref.clone()));
         }
@@ -157,7 +174,7 @@ pub async fn registry_tell(
         .ok_or_else(|| {
             plexspaces_node::NodeError::ConfigError("ActorRegistry not found".to_string())
         })?;
-    let ctx = RequestContext::new_without_auth("default".to_string(), actor_id.namespace().to_string());
+    let ctx = helper_ctx(actor_id);
     actor_registry
         .tell(&ctx, actor_id, message)
         .await
@@ -190,48 +207,16 @@ pub async fn registry_ask(
         .map_err(|e| plexspaces_node::NodeError::ConfigError(e.to_string()))
 }
 
-/// Wait for virtual actor to be activated (polls VirtualActorManager)
-/// NOTE: This should only be needed if activation is truly async (e.g., via message queue)
-/// For synchronous activation via activate_virtual_actor(), this should not be needed
-pub async fn wait_for_virtual_actor_activation(
-    node: &Node,
-    actor_id: &ActorId,
-    timeout: Duration,
-) -> bool {
-    use plexspaces_actor::VirtualActorManager;
-    use tokio::task::yield_now;
-    use tokio::time::Instant;
-
-    let manager: Arc<VirtualActorManager> = node
-        .service_locator()
-        .virtual_actor_manager()
-        .await
-        .expect("VirtualActorManager not found");
-
-    let start = Instant::now();
-    let mut last_check = Instant::now();
-
-    while start.elapsed() < timeout {
-        if manager.is_active(actor_id).await {
-            return true;
-        }
-
-        // Adaptive polling: check more frequently at first, then back off
-        let elapsed = last_check.elapsed();
-        let sleep_duration = if elapsed < Duration::from_millis(100) {
-            Duration::from_millis(10) // Fast polling initially
-        } else if elapsed < Duration::from_millis(500) {
-            Duration::from_millis(50) // Medium polling
-        } else {
-            Duration::from_millis(100) // Slower polling after 500ms
-        };
-
-        yield_now().await;
-        tokio::time::sleep(sleep_duration).await;
-        last_check = Instant::now();
-    }
-
-    false
+/// Asserts that a virtual actor is active.
+///
+/// `ActorRegistry::tell`/`ask` await activation before returning, so the actor is already
+/// active once the triggering call has completed; no waiting or polling is needed.
+pub async fn assert_virtual_actor_active(node: &Node, actor_id: &ActorId) {
+    let (_, is_active, _) = check_virtual_actor_exists_triplet(node, actor_id).await;
+    assert!(
+        is_active,
+        "virtual actor {actor_id} should be active after the triggering message completed"
+    );
 }
 
 /// Activate a virtual actor (replaces Node::activate_virtual_actor)
@@ -250,7 +235,7 @@ pub async fn activate_virtual_actor(
 
     // Use ActorFactory to activate
     actor_factory
-        .activate_virtual_actor(actor_id)
+        .activate_virtual_actor(&helper_ctx(actor_id), actor_id)
         .await
         .map_err(|e| {
             plexspaces_node::NodeError::ActorRegistrationFailed(
@@ -265,27 +250,33 @@ pub async fn activate_virtual_actor(
         .ok_or_else(|| plexspaces_node::NodeError::ActorNotFound(actor_id.to_string()))
 }
 
-/// Spawn actor builder (replaces Node::spawn_actor_builder)
-/// Note: Use ActorBuilder from actor crate directly
-pub fn spawn_actor_builder_helper(_node: &Node) {
-    // NodeActorBuilder removed - use ActorBuilder from actor crate directly
-    // This helper is kept for compatibility but doesn't do anything
-    // Tests should use ActorBuilder::new(...).spawn(node.service_locator().clone())
-}
-
-/// Helper to register an actor with MessageSender (replaces register_local)
+/// Helper to register an actor with MessageSender (replaces register_local) without a tenant,
+/// the scope of the system-operations context.
 pub async fn register_actor_with_message_sender(
     node: &Node,
     actor_id: &ActorId,
-    mailbox: Arc<plexspaces_mailbox::Mailbox>,
+    mailbox: Arc<plexspaces_channel::mailbox::Mailbox>,
 ) {
-    use plexspaces_actor::MessageSender;
+    register_actor_for_tenant(node, "", actor_id, mailbox).await;
+}
+
+/// Registers an actor with MessageSender in the given tenant.
+pub async fn register_actor_for_tenant(
+    node: &Node,
+    tenant_id: &str,
+    actor_id: &ActorId,
+    mailbox: Arc<plexspaces_channel::mailbox::Mailbox>,
+) {
+    let ctx = plexspaces_actor::RequestContext::new_without_auth(
+        tenant_id.to_string(),
+        actor_id.namespace().to_string(),
+    );
     let wrapper = Arc::new(ActorRef::local(
         actor_id.clone(),
-        String::new(),
-        String::new(),
+        tenant_id.to_string(),
+        ctx.namespace().to_string(),
         mailbox,
-        node.service_locator().clone(),
+        node.service_locator().actor_registry().await.expect("actor registry"),
         plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry: Arc<ActorRegistry> = node
@@ -296,10 +287,6 @@ pub async fn register_actor_with_message_sender(
             plexspaces_node::NodeError::ConfigError("ActorRegistry not found".to_string())
         })
         .unwrap();
-    let ctx = plexspaces_actor::RequestContext::new_without_auth(
-        String::new(),
-        "default".to_string(),
-    );
     actor_registry
         .register_actor(
             &ctx,
@@ -329,7 +316,7 @@ pub async fn unregister_actor_helper(
             plexspaces_node::NodeError::ConfigError("ActorRegistry not found".to_string())
         })?;
     actor_registry
-        .unregister_with_cleanup(actor_id)
+        .unregister_with_cleanup(&helper_ctx(actor_id), actor_id)
         .await
         .map_err(|e| {
             plexspaces_node::NodeError::ActorRegistrationFailed(actor_id.clone(), e.to_string())
@@ -376,21 +363,22 @@ pub async fn spawn_actor_helper(
     actor: plexspaces_actor::ActorInstance,
 ) -> Result<ActorRef, plexspaces_node::NodeError> {
     use plexspaces_actor::ActorFactoryImpl;
+    use plexspaces_common::service_name_ext::ServiceNameExt;
 
-    // Get ActorFactory from ServiceLocator
-    let actor_factory: Arc<dyn plexspaces_actor::ActorFactory> = node
+    // spawn_built_actor_impl (registers a pre-built actor without the BehaviorRegistry) is
+    // only on the concrete ActorFactoryImpl, registered by name in the ServiceLocator.
+    let factory_impl: Arc<ActorFactoryImpl> = node
         .service_locator()
-        .get_actor_factory()
+        .get_service_by_name(plexspaces_actor::ServiceName::ServiceNameActorFactoryImpl.as_str())
         .await
         .ok_or_else(|| {
             plexspaces_node::NodeError::ConfigError(
-                "ActorFactory not found in ServiceLocator. Ensure Node::start() has been called."
+                "ActorFactoryImpl not found in ServiceLocator. Ensure Node::start() has been called."
                     .to_string(),
             )
         })?;
 
-    // Extract actor_id and actor_type before spawning
-    let actor_id = actor.id().clone();
+    // Extract actor_type before spawning
     let behavior_type = actor.behavior().read().await.behavior_type();
     let actor_type_str = match behavior_type {
         plexspaces_actor::BehaviorType::GenServer => "GenServer".to_string(),
@@ -405,24 +393,13 @@ pub async fn spawn_actor_helper(
         "default".to_string(),
     );
 
-    // Downcast to ActorFactoryImpl to use spawn_built_actor_impl, which registers
-    // the pre-built actor directly without going through BehaviorRegistry.
-    let factory_impl = actor_factory
-        .as_any()
-        .downcast_ref::<ActorFactoryImpl>()
-        .ok_or_else(|| {
-            plexspaces_node::NodeError::ConfigError(
-                "ActorFactory is not ActorFactoryImpl — cannot spawn pre-built actor".to_string(),
-            )
-        })?;
-
     factory_impl
         .spawn_built_actor_impl(
             &ctx,
             Arc::new(actor),
             actor_type_str,
-            vec![],
             std::collections::HashMap::new(),
+            vec![],
         )
         .await
         .map_err(|e| {
@@ -431,4 +408,269 @@ pub async fn spawn_actor_helper(
                 e
             ))
         })
+}
+
+/// Builds a JSON-payload mailbox message with the given `message_type`.
+pub fn json_message(
+    value: &serde_json::Value,
+    message_type: &str,
+) -> plexspaces_channel::mailbox::Message {
+    let mut message = plexspaces_channel::mailbox::new_message(
+        serde_json::to_vec(value).expect("Failed to serialize JSON message"),
+    );
+    message.message_type = message_type.to_string();
+    message
+}
+
+/// No-op GenServer behavior: facets intercept the messages under test and reply themselves.
+pub struct FacetEchoBehavior;
+
+#[async_trait::async_trait]
+impl plexspaces_actor::Actor for FacetEchoBehavior {
+    async fn handle_message(
+        &mut self,
+        _ctx: &plexspaces_actor::ActorContext,
+        _message: plexspaces_proto::common::v1::Message,
+    ) -> Result<(), plexspaces_actor::BehaviorError> {
+        Ok(())
+    }
+
+    fn behavior_type(&self) -> plexspaces_actor::BehaviorType {
+        plexspaces_actor::BehaviorType::GenServer
+    }
+}
+
+/// Builds an in-memory node whose `gen_server` behavior is [`FacetEchoBehavior`].
+pub async fn build_facet_test_node(node_id: &str) -> Arc<Node> {
+    use plexspaces_actor::behavior_factory::BehaviorRegistry;
+    use plexspaces_actor::InitializableServiceLocator;
+
+    let node = Arc::new(
+        plexspaces_node::NodeBuilder::new(node_id)
+            .with_in_memory_backends()
+            .build()
+            .await,
+    );
+    let registry = BehaviorRegistry::new();
+    registry
+        .register_simple("gen_server", || {
+            Box::pin(async move {
+                Ok(Box::new(FacetEchoBehavior) as Box<dyn plexspaces_actor::Actor>)
+            })
+        })
+        .await;
+    node.service_locator()
+        .register_behavior_registry(Arc::new(registry))
+        .await;
+    node
+}
+
+/// Spawns a `gen_server` actor carrying `facets` and returns its live `ActorRef`.
+///
+/// `Node::spawn` returns only after the actor is registered, so no waiting is needed.
+pub async fn spawn_facet_actor(
+    node: &Node,
+    ctx: &RequestContext,
+    actor_name: &str,
+    facets: Vec<Box<dyn plexspaces_facet::Facet>>,
+) -> (ActorRef, ActorId) {
+    let actor_id = ActorId::new(
+        actor_name,
+        "gen_server",
+        ctx.namespace(),
+        node.id().as_str(),
+    )
+    .expect("test actor id should be valid");
+    node.spawn(
+        ctx,
+        &actor_id,
+        "gen_server",
+        vec![],
+        None,
+        std::collections::HashMap::new(),
+        facets,
+    )
+    .await
+    .expect("Failed to spawn actor");
+    let actor_ref = lookup_actor_ref_in(node, ctx, &actor_id)
+        .await
+        .expect("lookup should succeed")
+        .expect("spawned actor should be registered");
+    (actor_ref, actor_id)
+}
+
+pub use plexspaces_test_utils::wait::HANG_GUARD;
+
+/// A node serving on a task of its own. The task is aborted when this is dropped, so the server
+/// does not outlive the test that started it.
+#[derive(Debug)]
+pub struct RunningNode {
+    task: tokio::task::JoinHandle<Result<(), plexspaces_node::NodeError>>,
+}
+
+impl Drop for RunningNode {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Runs `node.start()` on a task and returns once [`Node::wait_ready`] says the node serves, or
+/// with the error `start()` gave up with (a configuration the node refuses to run with).
+///
+/// # Panics
+/// If `start()` returns without an error, or the node is not ready within [`HANG_GUARD`].
+pub async fn start_node_until_listening(
+    node: Arc<Node>,
+) -> Result<RunningNode, plexspaces_node::NodeError> {
+    let ready_node = node.clone();
+    let task = tokio::spawn(async move { node.start().await });
+    let ready = tokio::time::timeout(HANG_GUARD, ready_node.wait_ready())
+        .await
+        .expect("node was not ready in time");
+    match ready {
+        Ok(()) => Ok(RunningNode { task }),
+        // `wait_ready` gives up only once `start` has ended, so the task's result is at hand.
+        Err(not_ready) => match task.await.expect("node start task panicked") {
+            Err(error) => Err(error),
+            Ok(()) => panic!("node stopped while starting: {not_ready}"),
+        },
+    }
+}
+
+/// The next `__DOWN__` in `mailbox`, skipping other messages; each wait for a message lasts at
+/// most `wait`.
+async fn next_down(
+    mailbox: &mut plexspaces_channel::mailbox::MailboxReceiver,
+    wait: std::time::Duration,
+) -> Option<plexspaces_proto::common::v1::Message> {
+    while let Some(message) = mailbox.dequeue_with_timeout(Some(wait)).await {
+        if message.message_type == "__DOWN__"
+            || message.headers.get("type").is_some_and(|kind| kind == "__DOWN__")
+        {
+            return Some(message);
+        }
+    }
+    None
+}
+
+/// Waits for a `__DOWN__` to reach `mailbox`; `None` only when none arrives within
+/// [`HANG_GUARD`].
+pub async fn wait_for_down(
+    mailbox: &mut plexspaces_channel::mailbox::MailboxReceiver,
+) -> Option<plexspaces_proto::common::v1::Message> {
+    next_down(mailbox, HANG_GUARD).await
+}
+
+/// A `__DOWN__` already in `mailbox`, without waiting. For asserting that none was delivered
+/// after the call that would have delivered it has returned: DOWN is delivered inside that call,
+/// so there is nothing left to wait for.
+pub async fn down_already_delivered(
+    mailbox: &mut plexspaces_channel::mailbox::MailboxReceiver,
+) -> Option<plexspaces_proto::common::v1::Message> {
+    next_down(mailbox, std::time::Duration::ZERO).await
+}
+
+/// Waits until the actors registered on `node` satisfy `ready`, re-checking on every lifecycle
+/// event of the registry. Returns false if that does not happen within [`HANG_GUARD`].
+///
+/// The subscription is taken before the first check, so a registration that lands between the
+/// check and the wait still wakes the next one.
+pub async fn wait_until_registered(
+    node: &Node,
+    ready: impl Fn(&std::collections::HashSet<ActorId>) -> bool,
+) -> bool {
+    use plexspaces_actor::ServiceLocator;
+    let registry = node
+        .service_locator()
+        .actor_registry()
+        .await
+        .expect("ActorRegistry not found");
+    let system = node
+        .service_locator()
+        .request_context_for_system_operations()
+        .await;
+    let mut subscription = registry
+        .subscribe_lifecycle_events(&system)
+        .expect("lifecycle subscription");
+    let satisfied = async {
+        loop {
+            if ready(&registry.registered_actor_ids().await) {
+                return true;
+            }
+            if subscription.events.recv().await.is_none() {
+                return false;
+            }
+        }
+    };
+    let outcome = tokio::time::timeout(HANG_GUARD, satisfied)
+        .await
+        .unwrap_or(false);
+    registry.unsubscribe_lifecycle_events(subscription.id);
+    outcome
+}
+
+/// Collects everything a `tracing` subscriber writes.
+#[derive(Clone, Default)]
+pub struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl LogCapture {
+    /// Everything logged so far.
+    pub fn output(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = LogCapture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Captures what the current thread logs until the returned guard is dropped. The test runtime
+/// is single-threaded, so the thread-local default also covers the tasks a test spawns.
+pub fn capture_logs() -> (LogCapture, tracing::subscriber::DefaultGuard) {
+    let logs = LogCapture::default();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    (logs, guard)
+}
+
+/// Waits until a node whose `start()` runs on another task has registered itself in the node
+/// registry, which `start()` does before it serves. The deadline only guards against a node
+/// that never starts.
+pub async fn wait_for_node_registered(node: &Arc<Node>) {
+    use plexspaces_actor::ServiceLocator;
+    let node_id = node.id().as_str().to_string();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline {
+        tokio::task::yield_now().await;
+        let Some(registry) = node.service_locator().get_node_registry().await else {
+            continue;
+        };
+        let ctx = node
+            .service_locator()
+            .request_context_for_system_operations()
+            .await;
+        if let Ok((nodes, _)) = registry.list_nodes(&ctx, None, 100, "").await {
+            if nodes.iter().any(|n| n.node_id == node_id) {
+                return;
+            }
+        }
+    }
+    panic!("node {node_id} did not register within 30s");
 }

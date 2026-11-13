@@ -2,17 +2,36 @@
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
 # Docker Compose for PlexSpaces deployment
-# Production-ready setup with PostgreSQL and an S3-compatible object store
+# Single node with PostgreSQL and an S3-compatible object store, authentication ON.
 #
 # This setup demonstrates:
 # - Empty node with default application (no actors)
-# - Shared PostgreSQL database for scheduler, workflow, object-registry, journaling, blob, locks
-# - SQLite for channels (single-node durability)
+# - Shared PostgreSQL database for scheduler, workflow, object-registry, journaling, blob
+#   metadata, locks and the key-value store
+# - In-memory channels; tuple spaces in a SQLite file under /app/data (named volume)
 # - RustFS for blob storage (S3-compatible, pure Rust)
+# - Authentication enabled: the node refuses to start without an ES256 JWT key
 #
-# Configuration is managed via release.yaml and environment variables
-
-version: '3.8'
+# Before `docker compose up`, create the JWT key once (the file must exist, otherwise Docker
+# creates a directory at that path; there is no CLI command that generates it):
+#
+#   mkdir -p certs
+#   openssl ecparam -genkey -name prime256v1 -noout -out certs/jwt-es256.pem
+#   chmod 600 certs/jwt-es256.pem
+#
+# The container runs as uid 1000, so on Linux the file must be readable by that user (for
+# example `sudo chown 1000 certs/jwt-es256.pem`). It is mounted read-only, so the node only
+# reads it. Use the same key file on every node of a cluster.
+#
+# For a throwaway local run without authentication (no key file needed):
+#   PLEXSPACES_DISABLE_AUTH=1 PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1 docker compose up
+# (the key bind mount below still requires the host file to exist).
+#
+# Configuration is managed via config/release.yaml (mounted below) and environment variables.
+# The node logs a startup note (info, since it has no seed nodes) that tuplespace storage uses a
+# node-local SQLite file while the shared database is Postgres: that is intended for this
+# single node (set
+# TUPLESPACE_BACKEND=postgres and TUPLESPACE_DATABASE_URL to share it between nodes).
 
 services:
   # PostgreSQL for shared relational database
@@ -68,36 +87,34 @@ services:
       - GRPC_ADDRESS=0.0.0.0:8000
 
       # Release configuration
-      - PLEXSPACES_RELEASE_CONFIG=/app/config/release.yaml
+      - PLEXSPACES_RELEASE_CONFIG_PATH=/app/config/release.yaml
 
-      # Database configuration
+      # Database configuration: the shared database, and the lock and key-value stores on it
+      # (config/release.yaml reads these variables; the connection-string scheme picks the engine)
       - DATABASE_URL=postgres://plexspaces:plexspaces@postgres:5432/plexspaces
-
-      # Backend configurations (all using PostgreSQL)
       - LOCKS_BACKEND=postgres
-      - LOCKS_POSTGRES_URL=postgres://plexspaces:plexspaces@postgres:5432/plexspaces
-      - CHANNEL_BACKEND=sqlite
-      - CHANNEL_SQLITE_PATH=:memory:
-      - KEYVALUE_BACKEND=sql
-      - TUPLESPACE_BACKEND=sql
+      - LOCKS_DATABASE_URL=postgres://plexspaces:plexspaces@postgres:5432/plexspaces
+      - KEYVALUE_BACKEND=postgres
+      - KEYVALUE_DATABASE_URL=postgres://plexspaces:plexspaces@postgres:5432/plexspaces
+      - CHANNEL_BACKEND=in_memory
 
       # Blob storage configuration (external object-store container)
       - BLOB_BACKEND=embedded
       - BLOB_BUCKET=plexspaces
       - BLOB_ENDPOINT=http://object-store:9000
 
-      # Security configuration
-      # Auth is ENABLED by default (production-ready)
-      # To disable auth for testing, uncomment the line below or override via:
-      # docker-compose run -e PLEXSPACES_DISABLE_AUTH=1 plexspaces-node
-      # - PLEXSPACES_DISABLE_AUTH=1
+      # Security: authentication is ON. The image defaults to auth OFF for local development, so
+      # both switches are set explicitly here; override from the shell only for throwaway runs.
+      - PLEXSPACES_DISABLE_AUTH=${PLEXSPACES_DISABLE_AUTH:-0}
+      - PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=${PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND:-0}
 
-      # JWT configuration (required when auth is enabled)
-      # Set JWT secret for production, or disable auth for testing
-      - PLEXSPACES_JWT_SECRET=${PLEXSPACES_JWT_SECRET:-test-secret}
+      # JWT: the persistent ES256 key mounted read-only below (see the header for how to create
+      # it). Every token, including node-to-node tokens, is signed with it, so the node
+      # refuses to start without it. HS256 secrets (PLEXSPACES_JWT_SECRET) are not supported.
+      - PLEXSPACES_JWT_PRIVATE_KEY_FILE=/app/jwt/jwt-es256.pem
 
-      # mTLS configuration (optional, can use auto-generation)
-      # Uncomment and mount certs volume for production:
+      # mTLS configuration (optional; needed for multi-node clusters with seed nodes):
+      # Uncomment and mount a certs volume:
       # - PLEXSPACES_MTLS_CA_CERT=/app/certs/ca.crt
       # - PLEXSPACES_MTLS_SERVER_CERT=/app/certs/server.crt
       # - PLEXSPACES_MTLS_SERVER_KEY=/app/certs/server.key
@@ -106,6 +123,9 @@ services:
       - RUST_LOG=${RUST_LOG:-info}
     volumes:
       - ./config:/app/config:ro
+      - ./certs/jwt-es256.pem:/app/jwt/jwt-es256.pem:ro
+      # Deployed WASM applications and the tuple-space SQLite file survive container recreation.
+      - plexspaces-data:/app/data
     healthcheck:
       test: ["CMD", "grpc_health_probe", "-addr=:8000", "-service=readiness"]
       interval: 10s
@@ -123,6 +143,7 @@ services:
 volumes:
   postgres-data:
   object-store-data:
+  plexspaces-data:
 
 networks:
   plexspaces-net:

@@ -272,7 +272,7 @@ Builds use the **workspace shared target** (`.cargo/config.toml` → `target-dir
 
 ```bash
 # Run the example
-cd /Users/shahzadbhatti/workspace/myspaces/examples/rust/embedded/migrating_temporal
+cd <repo>/examples/rust/embedded/migrating_temporal
 cargo run
 
 # Run tests
@@ -366,6 +366,6 @@ cargo run
 ## References
 
 - [Temporal Documentation](https://docs.temporal.io/)
-- [PlexSpaces WorkflowBehavior](../../../../crates/behavior)
+- [PlexSpaces WorkflowBehavior](../../../../crates/actor/src/behavior)
 - [PlexSpaces DurabilityFacet](../../../../crates/journaling)
-- [PlexSpaces Workflow Design](../../../../docs/WORKFLOW_DESIGN.md)
+- [PlexSpaces Workflows](../../../../docs/detailed-design.md)

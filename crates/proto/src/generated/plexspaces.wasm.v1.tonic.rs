@@ -7,17 +7,16 @@ pub mod wasm_runtime_service_client {
     /** WASM Runtime Service
 
  ## Purpose
- gRPC service for WASM module deployment, actor instantiation, and migration.
+ gRPC service for WASM module deployment. Actors are created through the
+ application deployment path, not through this service.
 
  ## Why This Exists
  - **Module Lifecycle**: Deploy, cache, evict modules
- - **Actor Lifecycle**: Instantiate, migrate, terminate actors
- - **Cluster Coordination**: Distributed module registry and actor placement
+ - **Cluster Coordination**: Distributed module registry
 
  ## Design Notes
  - Service runs on every node (peer-to-peer, no central coordinator)
  - Module registry can be backed by Redis, etcd, S3
- - Actor placement can use consistent hashing or load-based scheduling
 */
     #[derive(Debug, Clone)]
     pub struct WasmRuntimeServiceClient<T> {
@@ -131,70 +130,6 @@ pub mod wasm_runtime_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** Instantiate actor from deployed module
-*/
-        pub async fn instantiate_actor(
-            &mut self,
-            request: impl tonic::IntoRequest<super::InstantiateActorRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::InstantiateActorResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::new(
-                        tonic::Code::Unknown,
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/plexspaces.wasm.v1.WasmRuntimeService/InstantiateActor",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "plexspaces.wasm.v1.WasmRuntimeService",
-                        "InstantiateActor",
-                    ),
-                );
-            self.inner.unary(req, path, codec).await
-        }
-        /** Migrate actor to different node
-*/
-        pub async fn migrate_actor(
-            &mut self,
-            request: impl tonic::IntoRequest<super::MigrateActorRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::MigrateActorResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::new(
-                        tonic::Code::Unknown,
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/plexspaces.wasm.v1.WasmRuntimeService/MigrateActor",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(
-                    GrpcMethod::new(
-                        "plexspaces.wasm.v1.WasmRuntimeService",
-                        "MigrateActor",
-                    ),
-                );
-            self.inner.unary(req, path, codec).await
-        }
     }
 }
 /// Generated server implementations.
@@ -213,39 +148,20 @@ pub mod wasm_runtime_service_server {
             tonic::Response<super::DeployWasmModuleResponse>,
             tonic::Status,
         >;
-        /** Instantiate actor from deployed module
-*/
-        async fn instantiate_actor(
-            &self,
-            request: tonic::Request<super::InstantiateActorRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::InstantiateActorResponse>,
-            tonic::Status,
-        >;
-        /** Migrate actor to different node
-*/
-        async fn migrate_actor(
-            &self,
-            request: tonic::Request<super::MigrateActorRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::MigrateActorResponse>,
-            tonic::Status,
-        >;
     }
     /** WASM Runtime Service
 
  ## Purpose
- gRPC service for WASM module deployment, actor instantiation, and migration.
+ gRPC service for WASM module deployment. Actors are created through the
+ application deployment path, not through this service.
 
  ## Why This Exists
  - **Module Lifecycle**: Deploy, cache, evict modules
- - **Actor Lifecycle**: Instantiate, migrate, terminate actors
- - **Cluster Coordination**: Distributed module registry and actor placement
+ - **Cluster Coordination**: Distributed module registry
 
  ## Design Notes
  - Service runs on every node (peer-to-peer, no central coordinator)
  - Module registry can be backed by Redis, etcd, S3
- - Actor placement can use consistent hashing or load-based scheduling
 */
     #[derive(Debug)]
     pub struct WasmRuntimeServiceServer<T: WasmRuntimeService> {
@@ -358,103 +274,6 @@ pub mod wasm_runtime_service_server {
                     let fut = async move {
                         let inner = inner.0;
                         let method = DeployModuleSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/plexspaces.wasm.v1.WasmRuntimeService/InstantiateActor" => {
-                    #[allow(non_camel_case_types)]
-                    struct InstantiateActorSvc<T: WasmRuntimeService>(pub Arc<T>);
-                    impl<
-                        T: WasmRuntimeService,
-                    > tonic::server::UnaryService<super::InstantiateActorRequest>
-                    for InstantiateActorSvc<T> {
-                        type Response = super::InstantiateActorResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::InstantiateActorRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as WasmRuntimeService>::instantiate_actor(
-                                        &inner,
-                                        request,
-                                    )
-                                    .await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let inner = inner.0;
-                        let method = InstantiateActorSvc(inner);
-                        let codec = tonic::codec::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/plexspaces.wasm.v1.WasmRuntimeService/MigrateActor" => {
-                    #[allow(non_camel_case_types)]
-                    struct MigrateActorSvc<T: WasmRuntimeService>(pub Arc<T>);
-                    impl<
-                        T: WasmRuntimeService,
-                    > tonic::server::UnaryService<super::MigrateActorRequest>
-                    for MigrateActorSvc<T> {
-                        type Response = super::MigrateActorResponse;
-                        type Future = BoxFuture<
-                            tonic::Response<Self::Response>,
-                            tonic::Status,
-                        >;
-                        fn call(
-                            &mut self,
-                            request: tonic::Request<super::MigrateActorRequest>,
-                        ) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as WasmRuntimeService>::migrate_actor(&inner, request)
-                                    .await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let inner = inner.0;
-                        let method = MigrateActorSvc(inner);
                         let codec = tonic::codec::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

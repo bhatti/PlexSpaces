@@ -1,6 +1,7 @@
 # PlexSpaces — Project Context
 
 Authoritative reference for PlexSpaces. Read this at the start of every session — it replaces mining archived docs and scattered READMEs.
+USE RUST STYLES FROM https://google.github.io/styleguide/rustguide.html
 
 ---
 
@@ -9,7 +10,7 @@ Authoritative reference for PlexSpaces. Read this at the start of every session 
 | Attribute | Value |
 |---|---|
 | Name | PlexSpaces |
-| Language | Rust (28 crates) + polyglot actors via WASM (Python, TypeScript, Go) |
+| Language | Rust (23 crate directories under `crates/`, 22 of them workspace members, plus `db` and the Rust SDK crates) + polyglot actors via WASM (Python, TypeScript, Go) |
 | Inspiration | Erlang/OTP (supervision, behaviors), Restate (durable execution), Orleans (virtual actors), wasmCloud (WASM polyglot), Linda (TupleSpace) |
 | License | AGPL-3.0-or-later — every file must carry the SPDX header |
 | Source of truth for status | `PROJECT_TRACKER.md` |
@@ -74,12 +75,12 @@ Pattern matching with wildcards. Backends: SQLite in-memory (tests), Redis (prod
 
 ### Pillar 5 — Firecracker Isolation
 
-Each actor in its own Firecracker microVM for strong multi-tenant sandboxing:
+Firecracker microVMs for strong multi-tenant sandboxing. The decided unit of isolation is one VM per **application** (or tenant), not per actor. **Status: partial, the VM integration is not complete.**
 
-- Boot time: <125ms
-- CPU/memory/I/O quotas per actor
-- Strong isolation guarantees (no shared kernel namespaces)
-- Managed by `crates/firecracker/`
+- Exists: VM lifecycle control (create, boot, pause, resume, stop, health checks, supervision, discovery) in `crates/firecracker/`, and the `plexspaces vm start|stop|list|status` CLI (cargo feature `firecracker`).
+- Not done: there is no in-VM PlexSpaces runtime, and the `FirecrackerVmService` gRPC service is not registered on the node's gRPC server (its `DeployApplication` is a placeholder).
+- Design targets, not measured results: boot time of about 125ms (likely needs snapshots), CPU/memory/I/O quotas per VM.
+- Design and open questions: `archived_docs/firecracker-integration-design.md`
 
 ---
 
@@ -125,79 +126,71 @@ Proto tree: `proto/plexspaces/v1/` (public APIs) and `proto/plexspaces/prv/` (in
 
 ## 4. Crate Dependency Layers
 
-28 crates under `crates/`, all prefixed `plexspaces-`. Dependencies flow bottom-up; cross-layer imports are forbidden.
+23 crate directories under `crates/`, all named `plexspaces-<directory>`. Workspace members (`Cargo.toml`): the root package `plexspaces`, `db` (`plexspaces-db`: unified SQL migrations and the SQL pool), 22 of the `crates/` directories, and the Rust SDK crates `sdks/rust/plexspaces-sdk` and `sdks/rust/plexspaces-sdk-macros`. `crates/blob` is not a workspace member: `node`, `services` and `wasm-runtime` depend on it by path. Regular dependencies flow bottom-up (a crate may depend on an earlier one in the same layer); dev-dependencies close test loops. The layers below follow the `[dependencies]` tables.
 
 ```
 Layer 0 — Wire types (generated):
   proto (plexspaces-proto)
   └── Root of the dependency graph. Everything depends on this.
 
-Layer 1 — Shared primitives (no internal deps):
-  common    — ConfigManager, KeyValueStore trait, ReleaseSpec/RuntimeConfig
-  lattice   — CRDT implementations (G-Counter, OR-Set)
+Layer 1 — Shared primitives:
+  common    — config_manager (env overrides/defaults), RequestContext ext, retry, circuit breaker, KeyValueStore trait (depends on proto)
+  db        — plexspaces-db: unified SQLite/Postgres migrations (edited in place) and `SqlPool` (depends on common)
 
-Layer 2 — Storage backends:
-  keyvalue        — Multi-backend KV store (SQLite/Postgres/Redis/DynamoDB)
-  locks           — Distributed lock/lease coordination
-  tuplespace      — Linda-style TupleSpace (uses lattice CRDTs)
-  blob            — S3-compatible blob storage
-  object-registry — Distributed actor/service registry (Orleans grain directory)
-  scheduler       — Resource-aware scheduling; uses locks + object-registry + channel
+Layer 2 — Storage backends and capabilities:
+  keyvalue        — Multi-backend KV store (SQLite/Postgres/Redis/DynamoDB) plus the `locks` module (distributed lock/lease coordination)
+  tuplespace      — Linda-style TupleSpace; `crdt` module holds the lattice CRDTs (G-Counter, OR-Set)
+  facet           — Facet trait and FacetManager, cross-cutting capability injection (depends on keyvalue)
 
 Layer 3 — Trait firewall (CRITICAL — breaks service↔actor cycles):
-  service-traits  — ServiceLocatorBase, ActorFactory, JournalStorage,
+  service-traits  — ActorService, ActorFactory, JournalStorage,
                     OutboundHttpClient, WasmRuntimeTrait, ActorTransportClient,
                     NodeTransportClient, BlobServiceTrait, MetricsServiceAccess,
                     MessageSender, ChannelService, TupleSpaceProvider, etc.
                     This crate is the seam between actor and services.
+  elastic-pool    — Auto-scaling elastic worker pool (depends only on proto + service-traits)
+  test-utils      — Shared test helpers (message builders and similar; eliminates test duplication)
 
-Layer 4 — Messaging primitives:
+Layer 4 — Messaging and storage services:
+  blob      — S3-compatible blob storage (path dependency, not a workspace member)
+  journaling — DurabilityFacet, ContractFacet, TrajectoryExportFacet, reminders/timers, and the event-sourcing/journal storage backends (`storage/`)
   channel   — Extensible pub/sub + queue abstraction; observability.rs for metrics
-  mailbox   — Per-actor inbox; composable; supports priority ordering
+                (`plexspaces_channel::mailbox` — per-actor inbox; composable; priority ordering; feature `mailbox`, `mailbox-sqlite` for the durable SQLite writer)
+                (`plexspaces_channel::outbox`, feature `outbox` — flow-controlled messaging: ConcurrencyLimiter (AIMD, also usable standalone for outbound throttling), OutboxRelay with real send_at backoff (deferred re-delivery via DB timestamp), PartitionedOutboxRelay (N-partition hash-routed scale-out), DeliveryError typed enum (Capacity → AIMD decrease, Transient → preserved), dispatch helpers. Channel nack() accepts optional delay → sets send_at = now + delay; dequeue query filters send_at <= now. delivery_count persisted in DB, survives relay restarts.)
 
 Layer 5 — Actor core:
-  facet     — FacetManager, Facet trait, cross-cutting capability injection
   actor     — ActorContext, ActorRef (local/remote), ActorRegistry, Actor trait,
-              BehaviorFactory, BehaviorRegistry, supervisor trees,
+              OTP-style behaviors (`behavior/`: GenServer, GenEvent, GenStateMachine, Workflow),
+              supervisor trees (`supervisor/`), the object registry (`object_registry/`, Orleans grain
+              directory), process groups, BehaviorFactory, BehaviorRegistry,
               VirtualActorManager, GrpcConnectionManager, ActorBuilder,
-              ServiceLocator trait (full extension of ServiceLocatorBase)
+              ServiceLocator trait (single locator trait; ServiceLocatorBase merged in)
+              Depends on service-traits, facet, keyvalue, channel, tuplespace, journaling, common, db.
 
-Layer 6 — Execution engines:
-  journaling    — DurabilityFacet, ContractFacet, TrajectoryExportFacet, reminders/timers
-  persistence   — Event-sourcing state persistence
+Layer 6 — Engines and utilities built on actor:
+  workflow      — Durable workflow orchestration (built on actor + facet + db)
+  scheduler     — Resource-aware scheduling; uses actor + channel + keyvalue (locks)
   wasm-runtime  — wasmtime Component Model execution engine
-  workflow      — Durable workflow orchestration (built on actor + persistence + facet)
-  elastic-pool  — Auto-scaling elastic worker pool
-  outbox        — Flow-controlled messaging: ConcurrencyLimiter (AIMD, also usable
-                  standalone for outbound throttling), OutboxRelay with real send_at
-                  backoff (deferred re-delivery via DB timestamp), PartitionedOutboxRelay
-                  (N-partition hash-routed scale-out), DeliveryError typed enum
-                  (Capacity → AIMD decrease, Transient → preserved), dispatch helpers.
-                  Channel nack() accepts optional delay → sets send_at = now + delay;
-                  dequeue query filters send_at <= now. delivery_count persisted in DB,
-                  survives relay restarts.
+  firecracker   — Firecracker microVM integration (built on actor + wasm-runtime)
+  grpc-middleware — gRPC/HTTP server builder, JWT and node-token authentication primitives, interceptor library
+  http-client   — ResilientOutboundHttpClient (circuit breaker + retry)
 
 Layer 7 — Application lifecycle:
   application   — Deploy/start/stop multi-actor applications; WASM component loading;
                   translates ChildSpec → ActorSpawnSpec
 
 Layer 8 — Service implementations + gRPC handlers:
-  services      — ServiceLocatorImpl (lives here), all gRPC service impls
-                  (ActorService, NodeService, ApplicationService, BlobService,
-                  MetricsService, DashboardService, TupleService, WorkflowService,
-                  ObjectRegistryService, ProcessGroupService, SystemService, etc.)
+  services      — ServiceLocatorImpl (lives here), the gRPC service impls
+                  (ActorService, NodeService, ApplicationService, MetricsService,
+                  DashboardService, TupleService, KeyValueService, WorkflowService,
+                  ObjectRegistryService, ProcessGroupService, SystemService, UserService, etc.)
+                  The BlobService gRPC server is in `blob` (`server/grpc.rs`), registered by node.
 
-Layer 9 — Node binary + HTTP gateway:
+Layer 9 — Node binary, dashboard and CLI:
+  dashboard     — Monitoring dashboard service + UI
   node          — Top-level binary: gRPC server, Axum REST gateway, WebSocket,
-                  TLS, JWT auth, SWIM node registry, WASM app loader
-
-Layer 10 — Tooling + infrastructure:
-  grpc-middleware — Production gRPC middleware: metrics, auth, rate limiting, tracing
-  http-client     — ResilientOutboundHttpClient (circuit breaker + retry)
-  dashboard       — Monitoring dashboard service + UI
-  firecracker     — Firecracker microVM integration
-  cli             — plexspaces CLI tool
-  test-utils      — TestServiceLocator and shared test helpers (eliminates test duplication)
+                  JWT auth, outbound node-to-node TLS, SWIM node registry, WASM app loader
+  cli           — plexspaces CLI tool (depends on node, services, grpc-middleware, firecracker)
 ```
 
 **The `service-traits` crate is the most important architectural seam.** It prevents `actor` from directly importing `services`, keeping the dependency graph acyclic in production code. Tests use dev-dependencies to close the loop.
@@ -212,9 +205,8 @@ The central DI mechanism. All service access goes through it — never import se
 
 | Variant | Location | Scope |
 |---|---|---|
-| `ServiceLocatorBase` | `service-traits/src/service_locator_base.rs` | Minimal; shared by `actor` and `journaling` without pulling in `services` |
-| `ServiceLocator` (full) | `actor/src/service_locator_trait.rs` | Full extension; adds channel, tuplespace, object-registry, facet, WASM, blob, transport, etc. |
-| `ServiceLocatorImpl` | `services/src/service_locator.rs` | Production implementation; `Arc<RwLock<Option<Arc<dyn T>>>>` per service field |
+| `ServiceLocator` | `actor/src/service_locator_trait.rs` | Single read-only locator trait (actor service/factory, storage, channel, tuplespace, object-registry, facet, WASM, blob, transport, etc.). Leaf crates (journaling facets, channel) take narrow `Arc<dyn Trait>` services through constructors instead. |
+| `ServiceLocatorImpl` | `services/src/service_locator/` | Production implementation; `Arc<RwLock<Option<Arc<dyn T>>>>` per service field |
 | `TestServiceLocator` | `actor/src/test_service_locator.rs` | Test stub; returns `None` for everything (overridable) |
 
 ```rust
@@ -623,7 +615,7 @@ Each storage crate exposes a proto-config-driven factory:
 
 ```rust
 // Example: keyvalue factory
-KeyValueStoreImpl::from_config(&SharedDbConfig) -> Arc<dyn KeyValueStore>
+create_keyvalue_store_from_runtime(&RuntimeConfig) -> Arc<dyn KeyValueStore>
 ```
 
 `initialize_services_impl` in `services` is a thin orchestrator that calls these factories and registers the trait objects into `ServiceLocatorImpl`. No environment variable reading in service initialization code — `ConfigManager` owns all env-var binding.
@@ -646,6 +638,8 @@ Backends by environment:
 **Logging**: All debug logs must be gated. Use structured logging via `tracing` crate. No `eprintln!` in committed code. No temporary debug logs.
 
 **Tracing**: `request_id` (ULID) propagates across the entire workspace for end-to-end correlation. `grpc-middleware` handles distributed tracing instrumentation.
+
+**Histogram quantiles**: histograms render as Prometheus summaries; each quantile is a separate series. Default is p50/p90 only. Override globally with `RuntimeConfig.metrics.quantiles` (release YAML `runtime.metrics.quantiles`, validated by `plexspaces_common::metrics_config`). The recorder is process-global (`install_metrics_recorder(&MetricsConfig)`, first installer wins); the exporter has no per-metric quantiles.
 
 **Actor-level metrics**: `ActorMetrics` (unified, replaces old per-crate `lazy_static!` prometheus metrics). Labels scoped to `(tenant_id, namespace, actor_type)` — never per-instance, which would cause cardinality explosion at scale.
 
@@ -938,8 +932,34 @@ The OutboxRelay now uses **real** exponential backoff via the `send_at` DB colum
 
 ### Observability
 
-Flow control metrics emitted:
-- `plexspaces_channel_nack_delayed_total` — counter of nacks with send_at delay
-- `plexspaces_channel_nack_delay_seconds` — histogram of delay durations
-- `plexspaces_outbox_relay_backoff_seconds` — histogram of relay-computed backoff values
-- `plexspaces_channel_nack_total`, `plexspaces_channel_ack_total`, `plexspaces_channel_dlq_total` — existing counters
+Channel, mailbox and outbox metrics are bounded counters/gauges only (no histograms); the authoritative list is in [docs/metrics.md](docs/metrics.md) (`plexspaces_channel_backend_operations_total`, `plexspaces_mailbox_*`, `plexspaces_outbox_*`).
+
+---
+
+## 22. Simplification Effort — per-crate design changes
+
+Ongoing crate-by-crate pass (plan: `~/.claude/plans/…`). Rules: every design decision is approved first; proto-first; no dead code or backward-compat shims; only `cargo check/test -p` until the whole effort ends. Decisions: summary quantiles only (global, default p50/p90); integration tests move to node; leaf crates merge into hosts (~21–24 packages, persistence/journaling stay separate); `ServiceLocatorBase` merged into `ServiceLocator` after narrow DI (done). Each crate must also meet: file names match contents, no oversized functions, zero warnings, README/docs accurate.
+
+**Done**
+
+| Crate | Key changes |
+|---|---|
+| `proto` | `RuntimeConfig.metrics` (`MetricsConfig.quantiles`). `config.proto` moved to `proto/plexspaces/v1/config/` (Go allows one package per directory; `make proto` now succeeds for Rust/Python/TS/Go). Unused `prv/persistence` proto and `ReleaseError`/`ReleaseErrorCode` removed. `build.rs` grpc-gate post-processing is idempotent. Default restart window (60s) documented in `supervision.proto`. |
+| `actor` / `application` / `grpc-middleware` (proto-mirror cleanup) | `ActorState` is the proto enum (failure text lives in `error_message`). Proto→runtime conversions are single `TryFrom<&SupervisorSpec> for SupervisionStrategy`, `TryFrom<&ChildSpec> for RestartPolicy` and `RestartPolicy::to_proto`; unknown enum values now error instead of silently defaulting. grpc-middleware `LogLevel` removed (uses `tracing::Level`). Still hand-written on purpose (carry data the proto lacks): `ExitReason`, persistence `JournalEntry`/`ExecutionContext`, firecracker supervisor types. |
+| `lattice` → `tuplespace` | CRDTs are `plexspaces_tuplespace::crdt` (also `plexspaces::lattice`); the `lattice` crate is gone. |
+| `common` | TOML release parser deleted (node loads YAML only; docs say `release.yaml`). New `metrics_config` (quantile validation). Removed dead `aws_config` module, ~15 zero-use pub items, unused deps, the `RequestContextExt::to_proto` shim. `circuit_breaker` is one file. `initialize` is 21 lines of named steps (`apply_storage_paths`, `apply_provider_defaults`, `apply_node_overrides`, `apply_security_overrides`, …; env > spec > default via `env_then_spec`). `create_default_release_config` is sync, built from `default_node/runtime/security`. README added. |
+| `services` / `node` (touched) | `install_metrics_recorder(&MetricsConfig)` runs after runtime config resolution; node no longer falls back to an unparsable `release.toml`. |
+
+| `tuplespace` (+ `service-traits`, `actor`, `services`, `application`, `node`) | Spaces are scoped per `(tenant, namespace)` and created by `TupleSpaceFactory` (`RuntimeConfig.tuplespace_provider`; unset = in-memory; SQL providers use `RuntimeConfig.db`). Callers (gRPC, `ActorContext::get_tuplespace`, WASM, dashboard) resolve the space from the caller's tenant/namespace; the shared blank-tenant space and four wrapper copies are gone. Storage backends (SQL/Redis/DynamoDB) implement `TupleSpaceStorage::scoped` and atomic `take(limit)`; one conformance suite covers all. `tuplespace/src/mod.rs` split into `tuple`/`pattern`/`lease`/`error`/`space`/`factory`. |
+| `locks` → `keyvalue::locks` (+ `facet`, `actor`, `scheduler`, `journaling`, `wasm-runtime`) | The crate is gone; `plexspaces_keyvalue::locks`. `LockManager` has required `try_acquire_lock` and a provided waiting `acquire_lock` (honours `additional_wait_time_ms`/`refresh_period_ms`). Every backend is atomic: SQL `SqlLockManager` (one upsert/conditional statement per op, Postgres works), Redis (hash + Lua, `key_segment`-encoded keys), DynamoDB (conditional Put/Update/Delete), memory (single critical section). Shared `conformance` suite runs on all five backends. Renew checks holder + liveness, not version; a new holder starts with empty metadata. Facet uses `LockManager` directly (duplicate trait and both adapters deleted). Unused error variants, per-op metrics, DDB GSI/`schema_version` removed. |
+| `keyvalue` (+ `actor`, `services`, `node`) | One KV trait (`plexspaces_common::KeyValueStore`); backends `SqlKVStore` (SQLite+PostgreSQL via shared `sql_pool`), `RedisKVStore` (per-scope key index, Lua `cas`/`increment`), `DynamoDBKVStore`, `BlobKVStore` all pass one `conformance.rs`, verified on Postgres 16 / Redis 7 / DynamoDB Local. Uniform semantics: literal prefix listing, whole-second TTL (zero = expired, `put` clears, `cas`/`increment` keep), 8-byte BE counters, overflow = `SerializationError`, exact (tenant, namespace) scoping. Factory: `create_keyvalue_store_from_runtime` (`RuntimeConfig.keyvalue_provider`, field 20, else `db`). gRPC `KeyValueService` (`services/keyvalue_service.rs`) is a thin one-call-per-RPC wrapper that validates the proto limits and takes tenant+namespace only from auth. TTL writes amortize best-effort sweeps (SQL every 32nd, blob every 64th, Redis index prune every 64th). |
+| `blob` (+ `node`, `services`, `application`, `dashboard`) | Depends on `common`/`service-traits`/`keyvalue` (shared `build_object_store`), not `actor`; startup wiring is `node/src/blob_startup.rs`; REST runs behind the node's JWT check (`verify_request_claims`, cookie auth only for GET); every repository op scopes to exactly (tenant, namespace) (SQL and DynamoDB; DynamoDB keys use `key_segment`); gRPC download streams; presigned URLs only for s3/embedded (`s3-backend`). Hyper handler, orphan config and `services/blob_service` deleted. |
+| `facet` + `service-traits` + `elastic-pool` + `test-utils` (+ `actor`, `journaling`, `channel`, `services`, `node`) | `facet` is split into named files (no `mod.rs`/`r#mod`); container keeps facet types separately so locked facets are never skipped; metrics are bounded counters (no `method` label, no per-call histograms); `ExitReason` bridge is a typed `From` in `actor`; the five integration tests live in `node/tests/suite/facet_*`; facet has no dev-dependencies. `ServiceLocatorBase` is merged into `ServiceLocator`; journaling facet factories, `TimerFacet`, `ReminderFacet` and `ProcessGroupChannel` take narrow dependencies; `ActorFactory::as_any`, `get_actor_state_checker`, `NodeConnectionInfo` removed. `elastic-pool` depends only on proto + service-traits (not yet registered by the node - TODO); `test-utils` stays a dev-only crate with a README. |
+| `channel` (+ `mailbox`, `outbox`, `db`, `keyvalue`, `actor`, `node`, `application`, `wasm-runtime`, `service-traits`) — phases 1-2 | **Scoping**: `create_channel(&RequestContext, config)` and every backend constructor take a `ChannelScope` (tenant+namespace, injective names); `ChannelService` methods take `&RequestContext`; one node-wide `ChannelServiceImpl` (registered in the locator in `initialize_services`, bounded: 10_000 messages/channel with a 5s send timeout → `ChannelError::Timeout`, 1024-message topic buffers with lag disconnect, 10_000 channels with idle eviction); wasm host uses the deploy-time tenant/namespace. **Queue contract** (`Channel` trait docs, `channel.proto`, README): `receive` claims for `visibility_timeout` (default 30s), `ack` deletes, `nack(requeue)` → `delivery_count+1`, expiry redelivers, retry budget → DLQ/drop, settle without claim → `MessageNotFound`; in-memory claims only with `delivery=AT_LEAST_ONCE`. Providers: in-memory (injected `Clock`), SQLite/Postgres `SqlChannel` (atomic claim, `SKIP LOCKED`, migration `008_channel_messages`), Redis (leases + Lua), SQS, Kafka; NATS/UDP/process-group `NotSupported`; capabilities incl. `competing_consumers`, `claim_expiry`. One shared `conformance.rs`. `SqlPool` lives in `plexspaces-db`. Metrics are bounded counters only (`plexspaces_channel_backend_operations_total`, `plexspaces_wasm_channel_operations_total`, `plexspaces_mailbox_*`). **Mailbox**: no `mod.rs`; one `MessageQueue`; durability decided in `persistence.rs` (durable provider or injected durable channel, else `MailboxError::PersistenceUnavailable`; no silent memory fallback); durable delivery is at-least-once (pump claims, actor loop acks/nacks, idempotency `claim`/`complete_record`/`abort_record`); overwrite is O(log n). **Outbox**: relays + AIMD limiter, histograms dropped. Phase 3 (done): `mailbox` and `outbox` are `plexspaces_channel::mailbox` / `::outbox` (features `mailbox`, `mailbox-sqlite`, `outbox`; the crates `mailbox` and `outbox` no longer exist); `OutboxScope` proto + `&RequestContext` constructors for `ConcurrencyLimiter`/`OutboxRelay`/`PartitionedOutboxRelay`; metrics labelled with tenant_id/namespace. Backlog: one wasm-runtime limiter per (tenant, namespace) across actors; broken examples (`genomic_workflow_pipeline`, `heat_diffusion`, `genomics_pipeline`, `matrix_vector_mpi`). Open: ack/fencing receipts in the `ChannelService` trait, typed timeout error to WASM guests, idempotency store for actor mailboxes, nack backoff. **Review round 1 invariants** (2026-10-20): a mailbox closes only channels it created and always stops its pump; idempotency keys are per mailbox (`<len>:<mailbox_id>:<key>`) with a read-only `peek`; the spawn caller's tenant is authoritative for mailbox+channel scope; every backend constructor rejects an empty tenant (`ChannelScope::validate`); `ChannelServiceImpl` is bounded per scope (1000 channels, 1 MiB messages) and globally (10_000 channels), eviction never calls backends, `shutdown` closes it for good; wasm guest channel API is at-most-once (`channel_ack/nack/subscribe` return `not-supported`, `timeout-ms = 0` polls); SQL expired-claim redelivery can lag one sweep interval; SQL/Redis dead-letter contents are not readable through the Channel API; SQLite pools keep `wal_autocheckpoint=1000`; db migrations are edited in place (001-019). |
+| `workflow` storage + `common` paging (+ `services`, `node`) | `WorkflowStorage` has two backends (SQL on SQLite/PostgreSQL, DynamoDB) behind one conformance suite; `RuntimeConfig.workflow_provider` (field 21) selects the store through `create_workflow_storage_from_runtime`, unset = shared `db`. Resume replays the step history (`ResumeLog`), the executor heartbeats and writes are fenced (a closed step or a final execution is never rewritten, `ConcurrentUpdate`). See `crates/workflow/README.md` and [installation.md](docs/installation.md#workflow-storage-provider). |
+| `common::paging` (+ `workflow`, `services`) | One keyset paging helper (`PageRequest`, `Page`, scope-bound `v1.` tokens, `MAX_PAGE_SIZE` 1000 / default 100); storages reject bad limits, services clamp; all workflow storage lists, `ResumeLog::load` and the workflow service lists page, offset paging is gone there. DynamoDB layout: tenant-scoped keys, range-condition continuation on immutable sort keys. Known unbounded paths: [detailed-design.md](docs/detailed-design.md#known-unbounded-paths-backlog). |
+| `workflow` runner (+ `node`) | The node owns one `WorkflowRunner` whenever workflow storage opens: it owns and heartbeats its executions (heartbeat in its own task), claims and resumes stale ones of dead nodes, and on stop aborts, joins and releases ownership. Parallel and map branches run inside the run's future; width is bounded. See [installation.md](docs/installation.md#workflow-runner). |
+| `application` (tenant stamping) | `ApplicationManager::register(ctx, app)` binds a native application to the caller's tenant (a spec naming another tenant is refused). Caveat for failed registrations: [detailed-design.md](docs/detailed-design.md#application-tenant). |
+| `examples/genomics_pipeline`, `examples/genomic_workflow_pipeline` | `genomics_pipeline` runs as four authenticated nodes (local scripts or docker compose, per-node pool sizes through `APP_CONFIG_PATH`, one shared ES256 key, development key only); `genomic_workflow_pipeline` demonstrates workflow storage, resume and auto-recovery with its `scripts/`. See [genomics_pipeline](examples/rust/embedded/genomics_pipeline/README.md) and [genomic_workflow_pipeline](examples/rust/embedded/genomic_workflow_pipeline/README.md). |
+
+**Open items carried forward**: Node re-calls `install_metrics_recorder` only to fetch the handle (add a handle getter); tests for first-install-wins and `runtime.metrics` reaching the recorder; `docs/openapi.json` regeneration; single serde-on-proto loader to replace the YAML mirror structs (~1k LOC, node pass); `ExitReason` dedupe, persistence-vs-journaling stack, `test_helpers`/`config_manager` renames, moving `KeyValueStore` out of `common`. Crate-3 carry-overs: wasm-runtime `Any` downcast of `BlobServiceTrait` and empty-tenant blob calls from `simple_component_host.rs`; blob `expires_at` is never enforced; DynamoDB blob repo and S3 presigning are compile-checked only; `tuple_service`/`keyvalue_service` still hold a `ServiceLocator` for auth; coverage not measured.

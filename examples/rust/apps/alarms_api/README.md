@@ -44,7 +44,7 @@ npm install -g @bytecodealliance/jco
 
 ```bash
 # Start PlexSpaces node (separate terminal)
-PLEXSPACES_JWT_SECRET=test cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:8091
+PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:8091 --release-config release-auth.yaml
 
 # Run test
 ./test.sh

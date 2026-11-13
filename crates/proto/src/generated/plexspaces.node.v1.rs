@@ -25,7 +25,9 @@ pub struct ServiceLinkConfig {
     pub name: ::prost::alloc::string::String,
     #[prost(enumeration="OutboundTransport", tag="2")]
     pub transport: i32,
-    /// Base URL e.g. <https://api.example.com> (no trailing slash required).
+    /// Base URL e.g. <https://api.example.com> (no trailing slash required). Scheme must be http,
+    /// https, grpc or grpcs; userinfo, query and fragment are refused (INVALID_ARGUMENT). The
+    /// rule lives in plexspaces_common::service_link_url, the one parser every door uses.
     #[prost(string, tag="3")]
     pub base_url: ::prost::alloc::string::String,
     #[prost(bool, tag="4")]
@@ -40,6 +42,12 @@ pub struct ServiceLinkConfig {
     pub bearer_token_env_var: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="9")]
     pub policy_template: ::core::option::Option<::prost::alloc::string::String>,
+    /// Tenants whose applications may use this link. Empty means every tenant.
+    ///
+    /// Enforced when an application declares the link in required_service_links (deploy is
+    /// rejected for other tenants) and again on every http-fetch call.
+    #[prost(string, repeated, tag="10")]
+    pub allowed_tenants: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 // ---------------------------------------------------------------------------
 // ServiceLinkService — runtime management of outbound service links
@@ -174,7 +182,6 @@ pub struct ReleaseSpec {
     #[prost(string, repeated, tag="6")]
     pub system_applications: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// User applications (business logic)
-    /// NOTE: ApplicationConfig has been merged into ApplicationSpec
     #[prost(message, repeated, tag="7")]
     pub applications: ::prost::alloc::vec::Vec<super::super::application::v1::ApplicationSpec>,
     /// Environment variables for all applications
@@ -537,6 +544,123 @@ pub struct RuntimeConfig {
     /// Format: "<mount>:<path>\[:<mount2>:<path2>...\]"
     #[prost(message, repeated, tag="17")]
     pub static_dirs: ::prost::alloc::vec::Vec<StaticDirMount>,
+    /// Prometheus exposition settings. When unset, MetricsConfig defaults apply.
+    #[prost(message, optional, tag="18")]
+    pub metrics: ::core::option::Option<MetricsConfig>,
+    /// TupleSpace storage provider configuration
+    ///
+    /// Supports: postgres, sqlite, redis, dynamodb (sqlite/postgres use the shared `db`).
+    /// Unset means in-memory spaces. One storage is shared by all spaces; each space is scoped
+    /// to a (tenant_id, namespace) pair.
+    #[prost(message, optional, tag="19")]
+    pub tuplespace_provider: ::core::option::Option<super::super::storage::v1::StorageProviderConfig>,
+    /// Key-value storage provider configuration
+    ///
+    /// Supports: postgres, sqlite, redis, dynamodb (sqlite/postgres use the shared `db` unless the
+    /// provider carries its own). Unset means the shared `db`.
+    #[prost(message, optional, tag="20")]
+    pub keyvalue_provider: ::core::option::Option<super::super::storage::v1::StorageProviderConfig>,
+    /// Workflow storage provider configuration
+    ///
+    /// Supports: postgres, sqlite, dynamodb (sqlite/postgres use the shared `db` unless the
+    /// provider carries its own, and are then migrated at startup; dynamodb needs a build with the
+    /// `ddb-backend` feature and fails startup with a configuration error without it). Redis is
+    /// refused: there is no Redis workflow backend. Unset means the shared `db`.
+    #[prost(message, optional, tag="21")]
+    pub workflow_provider: ::core::option::Option<super::super::storage::v1::StorageProviderConfig>,
+    /// Settings of the node's workflow runner (heartbeats, crash recovery, graceful release of the
+    /// workflow executions the node runs). The runner starts whenever the workflow storage opens at
+    /// node start; unset means every default of WorkflowRunnerConfig.
+    #[prost(message, optional, tag="22")]
+    pub workflow_runner: ::core::option::Option<WorkflowRunnerConfig>,
+}
+/// Settings of the node's workflow runner.
+///
+/// ## Purpose
+/// The runner owns the workflow executions a node runs: it creates them owned by the node, keeps
+/// their heartbeat fresh, takes over the executions of nodes that died (stale scan) and releases
+/// its own executions when the node shuts down. These values tune that.
+///
+/// ## Defaults
+/// Every field left at 0 takes its default, filled in by RunnerConfig::from_proto (the workflow
+/// crate; the YAML/config layer passes the zeros through), not by proto3:
+/// stale_threshold_seconds 300; scan_interval_seconds stale_threshold / 2; heartbeat_interval_seconds
+/// stale_threshold / 3 capped at 30; max_concurrent_runs 256; max_concurrent_resumes 16;
+/// drain_seconds 0 (abort the runs at once when the node stops); max_resume_attempts 5;
+/// resume_backoff_initial_seconds stale_threshold; resume_backoff_max_seconds 3600, or the
+/// initial wait when that is longer.
+///
+/// ## Validation (at node start)
+/// A heartbeat interval at or above the stale threshold (in whole seconds, as the storage compares
+/// it) is refused (a live run would be claimed away from under itself). The check runs BEFORE the
+/// workflow storage is opened, so a bad block refuses the start on a node without workflow storage
+/// too. A threshold below 3 x the heartbeat interval is accepted with a
+/// warning (one late or lost beat is then enough to get a live run claimed). A backoff initial
+/// above an explicit backoff maximum is refused; an unset maximum is raised to the initial wait.
+///
+/// ## Poison executions
+/// Each takeover is counted in the execution row and delays the next one (the model of a queue's
+/// maximum receive count plus visibility timeout). An execution taken over max_resume_attempts
+/// times is marked FAILED with the reason in its error field, loses its owner (so the node that
+/// last ran it stops at its next heartbeat) and is never recovered again. The
+/// count is reset when a run outlives its backoff (a heartbeat after the wait) or the node
+/// releases the execution on a graceful stop. Existing workflow databases and tables must be
+/// recreated for the two new columns.
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WorkflowRunnerConfig {
+    /// An execution whose last heartbeat is older than this many seconds is stale and may be taken
+    /// over by any node. Default 300. Must be longer than the longest pause of a node (GC, network).
+    #[prost(uint32, tag="1")]
+    pub stale_threshold_seconds: u32,
+    /// Seconds between two stale scans (jittered). Default stale_threshold / 2.
+    #[prost(uint32, tag="2")]
+    pub scan_interval_seconds: u32,
+    /// Seconds between the heartbeats of a running execution. Default stale_threshold / 3, at most
+    /// 30. The executor clamps it to 100 ms .. 1 h.
+    #[prost(uint32, tag="3")]
+    pub heartbeat_interval_seconds: u32,
+    /// Most executions this node runs at once that were started on it. Default 256.
+    #[prost(uint32, tag="4")]
+    pub max_concurrent_runs: u32,
+    /// Most executions this node resumes at once after taking them over from a dead node. Counted
+    /// apart from max_concurrent_runs so that recovery cannot starve new starts, and the other way
+    /// round. The scan claims only as many executions as it has free capacity, so the rest stay
+    /// stale for other nodes. Default 16.
+    #[prost(uint32, tag="5")]
+    pub max_concurrent_resumes: u32,
+    /// Seconds the node lets its running executions finish when it shuts down, before it aborts
+    /// them. Default 0: abort at once. It runs inside the shutdown grace period.
+    #[prost(uint32, tag="6")]
+    pub drain_seconds: u32,
+    /// Times an execution is taken over before the runner fails it as exhausted (the poison
+    /// execution limit; the count is stored with the execution, so a restart or another node does
+    /// not forget it). Default 5.
+    #[prost(uint32, tag="7")]
+    pub max_resume_attempts: u32,
+    /// Seconds an execution is left alone after its first takeover; doubles with every further
+    /// takeover (jittered down by up to 20 %) up to resume_backoff_max_seconds. Default
+    /// stale_threshold_seconds. Must not exceed an explicit resume_backoff_max_seconds.
+    #[prost(uint32, tag="8")]
+    pub resume_backoff_initial_seconds: u32,
+    /// Longest such wait in seconds. Default 3600, raised to resume_backoff_initial_seconds when
+    /// that is longer; an explicit value below the initial wait is refused.
+    #[prost(uint32, tag="9")]
+    pub resume_backoff_max_seconds: u32,
+}
+/// Prometheus exposition settings for `metrics` histograms.
+///
+/// ## Purpose
+/// Histograms render as summaries; every quantile is a separate series per label set.
+/// Defaults keep only p50 and p90; a wider set applies to all histograms.
+///
+/// The recorder is process-global and installed once; the first installer's config wins.
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MetricsConfig {
+    /// Quantiles (0.0-1.0) emitted for all histograms. Empty means \[0.5, 0.9\].
+    #[prost(double, repeated, packed="false", tag="1")]
+    pub quantiles: ::prost::alloc::vec::Vec<f64>,
 }
 /// A single static file directory mount.
 ///
@@ -571,6 +695,25 @@ pub struct GrpcConfig {
     /// Middleware stack (order matters!)
     #[prost(message, repeated, tag="5")]
     pub middleware: ::prost::alloc::vec::Vec<MiddlewareConfig>,
+    /// Wire compression for node gRPC (server services and node-to-node clients).
+    /// Unset means GRPC_COMPRESSION_MODE_OFF.
+    #[prost(message, optional, tag="6")]
+    pub compression: ::core::option::Option<GrpcCompressionConfig>,
+    /// Browser origins (for example "<https://console.example.com">) allowed to call the node's
+    /// HTTP and gRPC-Web endpoints cross-origin. Empty (the default) sends no CORS headers, so
+    /// browsers only allow same-origin pages. The single entry "*" allows any origin and is
+    /// meant for local development only. Native gRPC clients are not subject to CORS.
+    #[prost(string, repeated, tag="7")]
+    pub cors_allowed_origins: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+/// Node gRPC compression settings.
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GrpcCompressionConfig {
+    #[prost(enumeration="GrpcCompressionMode", tag="1")]
+    pub mode: i32,
+    #[prost(enumeration="GrpcCompressionAlgorithm", tag="2")]
+    pub algorithm: i32,
 }
 /// Middleware configuration
 ///
@@ -620,7 +763,7 @@ pub struct HealthConfig {
 /// ## Design
 /// - Service-to-service: mTLS with X.509 certificates
 /// - Public APIs: JWT authentication
-/// - Service credentials: API keys
+/// - No static API keys: tokens are signed JWTs
 ///
 /// ## Security Best Practices
 /// - Store secrets in environment variables or secret management systems
@@ -632,8 +775,10 @@ pub struct HealthConfig {
 pub struct SecurityConfig {
     /// Service identity for this node (mTLS)
     ///
-    /// Used for service-to-service authentication.
-    /// Each node should have its own service identity.
+    /// Accepted and converted from the release YAML, but NOT read at runtime today. It is the
+    /// placeholder for the per-node credentials design (per-node asymmetric keys with a replay
+    /// cache, then tenant/method-bound tokens); until that lands, node-to-node calls
+    /// authenticate with the cluster JWT key and outbound mTLS paths come from `mtls`.
     #[prost(message, optional, tag="1")]
     pub service_identity: ::core::option::Option<super::super::security::v1::ServiceIdentity>,
     /// mTLS configuration
@@ -648,201 +793,140 @@ pub struct SecurityConfig {
     /// Required if JWT authentication is enabled in middleware.
     #[prost(message, optional, tag="3")]
     pub jwt: ::core::option::Option<super::super::security::v1::JwtConfig>,
-    /// API keys for service authentication
-    ///
-    /// List of API keys this node can use for authentication.
-    /// Keys are service-scoped (not user-scoped).
-    #[prost(message, repeated, tag="4")]
-    pub api_keys: ::prost::alloc::vec::Vec<super::super::security::v1::ApiKey>,
     /// Disable authentication (default: false)
     ///
     /// Security: Only for integration tests and local development.
     /// Can be enabled via PLEXSPACES_DISABLE_AUTH env variable or this config.
     /// Never use in production - always keep auth enabled.
-    #[prost(bool, tag="5")]
+    #[prost(bool, tag="4")]
     pub disable_auth: bool,
     /// OIDC/OAuth2 configuration for dashboard UI login.
     ///
     /// Only active when disable_auth = false. In non-auth mode everyone is admin.
     /// Supports any OIDC-compliant provider (Google, GitHub, Okta, Auth0, etc.)
     /// Client secret should be set via PLEXSPACES_OIDC_CLIENT_SECRET env var.
-    #[prost(message, optional, tag="6")]
+    #[prost(message, optional, tag="5")]
     pub oidc: ::core::option::Option<super::super::security::v1::OidcConfig>,
-}
-/// Application configuration (in release)
-///
-/// ## Purpose
-/// Defines which applications to load and their startup/shutdown behavior.
-///
-/// ## Dependency Resolution
-/// Applications with dependencies will start AFTER their dependencies.
-/// Uses topological sort (Kahn's algorithm) to determine startup order.
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ApplicationConfig {
-    /// Application name (must match .app.toml)
-    #[prost(string, tag="1")]
-    pub name: ::prost::alloc::string::String,
-    /// Application version
-    #[prost(string, tag="2")]
-    pub version: ::prost::alloc::string::String,
-    /// Path to application config file (e.g., "apps/byzantine/byzantine.app.toml")
-    #[prost(string, tag="3")]
-    pub config_path: ::prost::alloc::string::String,
-    /// Enable this application
-    #[prost(bool, tag="4")]
-    pub enabled: bool,
-    /// Auto-start on node boot
-    #[prost(bool, tag="5")]
-    pub auto_start: bool,
-    /// Shutdown timeout (seconds)
-    /// 0 = immediate (brutal_kill)
-    /// >0 = graceful with timeout
-    /// Special value -1 = infinity (wait forever)
-    #[prost(int64, tag="6")]
-    pub shutdown_timeout_seconds: i64,
-    /// Shutdown strategy
-    #[prost(enumeration="ShutdownStrategy", tag="7")]
-    pub shutdown_strategy: i32,
-    /// Dependencies (other application names)
-    /// This application will start AFTER all dependencies have started.
-    /// Used for topological sort during node startup.
+    /// Allow the node token to be sent over plaintext node-to-node connections (default: false).
     ///
-    /// ## Examples
-    /// - \["tuplespace-service"\] - Requires TupleSpace to be running first
-    /// - \["actor-registry", "node-registry"\] - Requires both registries
-    #[prost(string, repeated, tag="8")]
-    pub dependencies: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The node token authenticates this node to its peers. Without TLS (inter-node TLS enabled
+    /// with mtls.enable_mtls and its certificate paths, or terminated by a proxy/mesh that the
+    /// node dials as https://) anyone on the path can capture and replay it, so with
+    /// authentication enabled the node refuses to start unless this is set. Only for development
+    /// and isolated test clusters.
+    /// With this set the token is attached only to peers named in cluster_seed_nodes.
+    #[prost(bool, tag="6")]
+    pub allow_insecure_node_transport: bool,
+    /// Allow disabled authentication on a non-loopback bind (default: false).
+    ///
+    /// With disable_auth the node serves every caller as a tenant admin. A node bound to a
+    /// loopback address is reachable only from its own host, so that is allowed; a node bound to
+    /// any other address (0.0.0.0, a LAN or public address) refuses to start unless this is set.
+    /// Setting it logs a prominent warning at startup. Only for isolated development networks.
+    #[prost(bool, tag="7")]
+    pub allow_unauthenticated_public_bind: bool,
 }
 /// Shutdown configuration (node-level)
 ///
 /// ## Purpose
-/// Global shutdown settings for the entire node.
+/// Time limits of a graceful node shutdown. The limits nest: global > grace and drain.
+/// For every field 0 (or unset) means the default and the maximum is 3600 seconds. The release
+/// loader rejects grace or drain above global; the node also warns at startup when grace is
+/// below 10 seconds.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ShutdownConfig {
-    /// Global shutdown timeout (seconds)
-    /// If node shutdown exceeds this, force-kill all remaining processes
+    /// Hard bound of the whole shutdown, in seconds (default 30). When it expires the node logs
+    /// one summary naming the stage and the applications that did not finish, skips the remaining
+    /// stages (the node is not unregistered) and returns an error; whatever is still running is
+    /// abandoned, there is no force-kill.
     #[prost(uint64, tag="1")]
     pub global_timeout_seconds: u64,
-    /// Grace period after deregistration (seconds)
-    /// Allows time for cluster to route work away from this node
+    /// Budget for stopping the applications, in seconds (default 25), counted from the start of
+    /// that stage and global. Applications stop one after another; each gets the smaller of its own
+    /// ApplicationSpec.shutdown_timeout (when set and above 0) and what is left of the grace
+    /// period, and an application that finishes early returns its time. Applications not reached
+    /// when the grace period ends are not stopped and are reported as failures by name.
     #[prost(uint64, tag="2")]
     pub grace_period_seconds: u64,
-    /// gRPC drain timeout (seconds)
-    /// How long to wait for in-flight gRPC requests to complete
+    /// Cap, in seconds, on waiting for in-flight requests to finish after the node reports
+    /// NOT_SERVING (default 10). The wait ends as soon as none are in flight.
     #[prost(uint64, tag="3")]
     pub grpc_drain_timeout_seconds: u64,
 }
-/// Release error message
+/// How a node uses gRPC message compression (tonic transport feature, negotiated per call
+/// through `grpc-encoding` / `grpc-accept-encoding`).
 ///
-/// ## Purpose
-/// Structured error information for release operations.
-/// Used in gRPC responses and internal error handling.
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ReleaseError {
-    /// Error code
-    #[prost(enumeration="ReleaseErrorCode", tag="1")]
-    pub code: i32,
-    /// Human-readable error message
-    #[prost(string, tag="2")]
-    pub message: ::prost::alloc::string::String,
-    /// Additional context (e.g., application name, dependency name)
-    #[prost(map="string, string", tag="3")]
-    pub context: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
-}
-/// Shutdown strategy (Erlang/OTP-inspired)
+/// ## Rolling out
+/// A tonic client cannot learn whether a server accepts compressed requests, so a node that
+/// compresses requests to a peer without ACCEPT_ONLY/ENABLED fails those calls with
+/// UNIMPLEMENTED. Roll a cluster out in two steps: ACCEPT_ONLY on every node, then ENABLED.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
-pub enum ShutdownStrategy {
-    /// Unspecified (default to graceful)
-    ShutdownStrategyUnspecified = 0,
-    /// Graceful shutdown with cleanup
-    /// Equivalent to Erlang's `shutdown: Timeout`
-    ShutdownStrategyGraceful = 1,
-    /// Immediate termination (no cleanup)
-    /// Equivalent to Erlang's `shutdown: brutal_kill`
-    ShutdownStrategyBrutalKill = 2,
-    /// Wait indefinitely for graceful shutdown
-    /// Equivalent to Erlang's `shutdown: infinity`
-    ShutdownStrategyInfinity = 3,
+pub enum GrpcCompressionMode {
+    /// Same as OFF.
+    GrpcCompressionModeUnspecified = 0,
+    /// Neither accepts nor sends compressed messages.
+    GrpcCompressionModeOff = 1,
+    /// Accepts compressed requests (gzip and zstd) and compresses responses to callers that
+    /// advertise support; requests this node sends stay uncompressed.
+    GrpcCompressionModeAcceptOnly = 2,
+    /// ACCEPT_ONLY, and compresses the requests this node sends to peers. Every peer must
+    /// already be in ACCEPT_ONLY or ENABLED.
+    GrpcCompressionModeEnabled = 3,
 }
-impl ShutdownStrategy {
+impl GrpcCompressionMode {
     /// String value of the enum field names used in the ProtoBuf definition.
     ///
     /// The values are not transformed in any way and thus are considered stable
     /// (if the ProtoBuf definition does not change) and safe for programmatic use.
     pub fn as_str_name(&self) -> &'static str {
         match self {
-            ShutdownStrategy::ShutdownStrategyUnspecified => "SHUTDOWN_STRATEGY_UNSPECIFIED",
-            ShutdownStrategy::ShutdownStrategyGraceful => "SHUTDOWN_STRATEGY_GRACEFUL",
-            ShutdownStrategy::ShutdownStrategyBrutalKill => "SHUTDOWN_STRATEGY_BRUTAL_KILL",
-            ShutdownStrategy::ShutdownStrategyInfinity => "SHUTDOWN_STRATEGY_INFINITY",
+            GrpcCompressionMode::GrpcCompressionModeUnspecified => "GRPC_COMPRESSION_MODE_UNSPECIFIED",
+            GrpcCompressionMode::GrpcCompressionModeOff => "GRPC_COMPRESSION_MODE_OFF",
+            GrpcCompressionMode::GrpcCompressionModeAcceptOnly => "GRPC_COMPRESSION_MODE_ACCEPT_ONLY",
+            GrpcCompressionMode::GrpcCompressionModeEnabled => "GRPC_COMPRESSION_MODE_ENABLED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
     pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
         match value {
-            "SHUTDOWN_STRATEGY_UNSPECIFIED" => Some(Self::ShutdownStrategyUnspecified),
-            "SHUTDOWN_STRATEGY_GRACEFUL" => Some(Self::ShutdownStrategyGraceful),
-            "SHUTDOWN_STRATEGY_BRUTAL_KILL" => Some(Self::ShutdownStrategyBrutalKill),
-            "SHUTDOWN_STRATEGY_INFINITY" => Some(Self::ShutdownStrategyInfinity),
+            "GRPC_COMPRESSION_MODE_UNSPECIFIED" => Some(Self::GrpcCompressionModeUnspecified),
+            "GRPC_COMPRESSION_MODE_OFF" => Some(Self::GrpcCompressionModeOff),
+            "GRPC_COMPRESSION_MODE_ACCEPT_ONLY" => Some(Self::GrpcCompressionModeAcceptOnly),
+            "GRPC_COMPRESSION_MODE_ENABLED" => Some(Self::GrpcCompressionModeEnabled),
             _ => None,
         }
     }
 }
-/// Release error types
-///
-/// ## Purpose
-/// Defines all error conditions that can occur during release
-/// loading, dependency resolution, and application lifecycle.
+/// Algorithm for the requests this node compresses in ENABLED mode. Every node accepts both;
+/// a response uses the first encoding the caller advertises (gzip), as chosen by tonic.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
-pub enum ReleaseErrorCode {
-    /// Unknown error
-    ReleaseErrorCodeUnspecified = 0,
-    /// IO error reading release file
-    ReleaseErrorCodeIoError = 1,
-    /// TOML parsing error
-    ReleaseErrorCodeTomlParseError = 2,
-    /// Circular dependency detected in application dependencies
-    /// e.g., app-a depends on app-b, app-b depends on app-a
-    ReleaseErrorCodeCircularDependency = 3,
-    /// Missing dependency: application depends on another application
-    /// that is not included in the release
-    ReleaseErrorCodeMissingDependency = 4,
-    /// Application not found in release
-    ReleaseErrorCodeApplicationNotFound = 5,
-    /// Invalid configuration (malformed or conflicting settings)
-    ReleaseErrorCodeInvalidConfig = 6,
+pub enum GrpcCompressionAlgorithm {
+    /// Same as GZIP.
+    GrpcCompressionAlgorithmUnspecified = 0,
+    GrpcCompressionAlgorithmGzip = 1,
+    GrpcCompressionAlgorithmZstd = 2,
 }
-impl ReleaseErrorCode {
+impl GrpcCompressionAlgorithm {
     /// String value of the enum field names used in the ProtoBuf definition.
     ///
     /// The values are not transformed in any way and thus are considered stable
     /// (if the ProtoBuf definition does not change) and safe for programmatic use.
     pub fn as_str_name(&self) -> &'static str {
         match self {
-            ReleaseErrorCode::ReleaseErrorCodeUnspecified => "RELEASE_ERROR_CODE_UNSPECIFIED",
-            ReleaseErrorCode::ReleaseErrorCodeIoError => "RELEASE_ERROR_CODE_IO_ERROR",
-            ReleaseErrorCode::ReleaseErrorCodeTomlParseError => "RELEASE_ERROR_CODE_TOML_PARSE_ERROR",
-            ReleaseErrorCode::ReleaseErrorCodeCircularDependency => "RELEASE_ERROR_CODE_CIRCULAR_DEPENDENCY",
-            ReleaseErrorCode::ReleaseErrorCodeMissingDependency => "RELEASE_ERROR_CODE_MISSING_DEPENDENCY",
-            ReleaseErrorCode::ReleaseErrorCodeApplicationNotFound => "RELEASE_ERROR_CODE_APPLICATION_NOT_FOUND",
-            ReleaseErrorCode::ReleaseErrorCodeInvalidConfig => "RELEASE_ERROR_CODE_INVALID_CONFIG",
+            GrpcCompressionAlgorithm::GrpcCompressionAlgorithmUnspecified => "GRPC_COMPRESSION_ALGORITHM_UNSPECIFIED",
+            GrpcCompressionAlgorithm::GrpcCompressionAlgorithmGzip => "GRPC_COMPRESSION_ALGORITHM_GZIP",
+            GrpcCompressionAlgorithm::GrpcCompressionAlgorithmZstd => "GRPC_COMPRESSION_ALGORITHM_ZSTD",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
     pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
         match value {
-            "RELEASE_ERROR_CODE_UNSPECIFIED" => Some(Self::ReleaseErrorCodeUnspecified),
-            "RELEASE_ERROR_CODE_IO_ERROR" => Some(Self::ReleaseErrorCodeIoError),
-            "RELEASE_ERROR_CODE_TOML_PARSE_ERROR" => Some(Self::ReleaseErrorCodeTomlParseError),
-            "RELEASE_ERROR_CODE_CIRCULAR_DEPENDENCY" => Some(Self::ReleaseErrorCodeCircularDependency),
-            "RELEASE_ERROR_CODE_MISSING_DEPENDENCY" => Some(Self::ReleaseErrorCodeMissingDependency),
-            "RELEASE_ERROR_CODE_APPLICATION_NOT_FOUND" => Some(Self::ReleaseErrorCodeApplicationNotFound),
-            "RELEASE_ERROR_CODE_INVALID_CONFIG" => Some(Self::ReleaseErrorCodeInvalidConfig),
+            "GRPC_COMPRESSION_ALGORITHM_UNSPECIFIED" => Some(Self::GrpcCompressionAlgorithmUnspecified),
+            "GRPC_COMPRESSION_ALGORITHM_GZIP" => Some(Self::GrpcCompressionAlgorithmGzip),
+            "GRPC_COMPRESSION_ALGORITHM_ZSTD" => Some(Self::GrpcCompressionAlgorithmZstd),
             _ => None,
         }
     }
@@ -1526,8 +1610,6 @@ pub struct SendHeartbeatRequest {
     pub node_id: ::prost::alloc::string::String,
     #[prost(message, optional, tag="3")]
     pub capacity: ::core::option::Option<NodeCapacity>,
-    #[prost(map="string, double", tag="4")]
-    pub metrics: ::std::collections::HashMap<::prost::alloc::string::String, f64>,
 }
 /// SendHeartbeat response
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -1969,42 +2051,6 @@ impl MemberState {
         }
     }
 }
-/// Shutdown coordinator error codes
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
-#[repr(i32)]
-pub enum ShutdownErrorCode {
-    ShutdownErrorUnspecified = 0,
-    /// A shutdown phase failed (phase name + error in message)
-    ShutdownErrorPhaseFailed = 1,
-    /// Shutdown sequence timed out
-    ShutdownErrorTimeout = 2,
-    /// Other shutdown error
-    ShutdownErrorOther = 3,
-}
-impl ShutdownErrorCode {
-    /// String value of the enum field names used in the ProtoBuf definition.
-    ///
-    /// The values are not transformed in any way and thus are considered stable
-    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
-    pub fn as_str_name(&self) -> &'static str {
-        match self {
-            ShutdownErrorCode::ShutdownErrorUnspecified => "SHUTDOWN_ERROR_UNSPECIFIED",
-            ShutdownErrorCode::ShutdownErrorPhaseFailed => "SHUTDOWN_ERROR_PHASE_FAILED",
-            ShutdownErrorCode::ShutdownErrorTimeout => "SHUTDOWN_ERROR_TIMEOUT",
-            ShutdownErrorCode::ShutdownErrorOther => "SHUTDOWN_ERROR_OTHER",
-        }
-    }
-    /// Creates an enum from field names used in the ProtoBuf definition.
-    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
-        match value {
-            "SHUTDOWN_ERROR_UNSPECIFIED" => Some(Self::ShutdownErrorUnspecified),
-            "SHUTDOWN_ERROR_PHASE_FAILED" => Some(Self::ShutdownErrorPhaseFailed),
-            "SHUTDOWN_ERROR_TIMEOUT" => Some(Self::ShutdownErrorTimeout),
-            "SHUTDOWN_ERROR_OTHER" => Some(Self::ShutdownErrorOther),
-            _ => None,
-        }
-    }
-}
 /// Health check error codes
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -2162,6 +2208,8 @@ pub enum TaskRouterErrorCode {
     TaskRouterErrorChannelError = 3,
     /// Routing strategy is not valid for this request
     TaskRouterErrorInvalidStrategy = 4,
+    /// The request context carries no tenant id
+    TaskRouterErrorMissingTenant = 5,
 }
 impl TaskRouterErrorCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2175,6 +2223,7 @@ impl TaskRouterErrorCode {
             TaskRouterErrorCode::TaskRouterErrorNoActorsInGroup => "TASK_ROUTER_ERROR_NO_ACTORS_IN_GROUP",
             TaskRouterErrorCode::TaskRouterErrorChannelError => "TASK_ROUTER_ERROR_CHANNEL_ERROR",
             TaskRouterErrorCode::TaskRouterErrorInvalidStrategy => "TASK_ROUTER_ERROR_INVALID_STRATEGY",
+            TaskRouterErrorCode::TaskRouterErrorMissingTenant => "TASK_ROUTER_ERROR_MISSING_TENANT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2185,39 +2234,11 @@ impl TaskRouterErrorCode {
             "TASK_ROUTER_ERROR_NO_ACTORS_IN_GROUP" => Some(Self::TaskRouterErrorNoActorsInGroup),
             "TASK_ROUTER_ERROR_CHANNEL_ERROR" => Some(Self::TaskRouterErrorChannelError),
             "TASK_ROUTER_ERROR_INVALID_STRATEGY" => Some(Self::TaskRouterErrorInvalidStrategy),
+            "TASK_ROUTER_ERROR_MISSING_TENANT" => Some(Self::TaskRouterErrorMissingTenant),
             _ => None,
         }
     }
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.node.v1.tonic.rs");
 // @@protoc_insertion_point(module)

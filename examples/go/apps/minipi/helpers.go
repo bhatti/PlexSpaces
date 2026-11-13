@@ -104,13 +104,14 @@ func pgFirst(group string) (string, error) {
 
 // registryFirst discovers the first actor of the given category via the object registry.
 func registryFirst(category, fallbackGroup string, capabilities ...string) (string, error) {
-	regs, err := host.Registry().Discover(plexspaces.DiscoverOptions{
-		ObjectType:     1,
+	page, err := host.Registry().Discover(plexspaces.DiscoverOptions{
+		ObjectType:     plexspaces.ObjectType.ACTOR,
 		ObjectCategory: category,
 		Capabilities:   capabilities,
+		PageSize:       1,
 	})
-	if err == nil && len(regs) > 0 {
-		return regs[0].ObjectID, nil
+	if err == nil && len(page.Registrations) > 0 {
+		return page.Registrations[0].ObjectID, nil
 	}
 	return host.PG().First(fallbackGroup)
 }

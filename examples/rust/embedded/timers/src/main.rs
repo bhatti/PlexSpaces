@@ -172,6 +172,10 @@ async fn main() -> Result<()> {
     let node = NodeBuilder::new("timers-node").build_started().await;
     let service_locator = node.service_locator();
     let ctx = RequestContext::new_without_auth("acme-corp".to_string(), "sessions".to_string());
+    let actor_service = service_locator
+        .get_actor_service()
+        .await
+        .expect("node registers an ActorService");
     
     let node_time = node_start.elapsed();
     metrics_tracker.end_coordinate();
@@ -196,7 +200,7 @@ async fn main() -> Result<()> {
         let actor_name = format!("session-{}", user_id);
         
         // Create TimerFacet for this session
-        let timer_facet = Box::new(TimerFacet::new(json!({}), 50, service_locator.clone()));
+        let timer_facet = Box::new(TimerFacet::new(json!({}), 50, actor_service.clone()));
         
         // Spawn actor with TimerFacet attached
         let actor_ref = spawn_with_facets(
@@ -241,7 +245,7 @@ async fn main() -> Result<()> {
         // Get TimerFacet from node (facets are configured with actor_ref and actor_service after spawn)
         let facets_arc = node
             .service_locator()
-            .facet_container_for_actor(actor_id.as_str())
+            .facet_container_for_actor(&ctx, actor_id.as_str())
             .await
             .ok_or_else(|| anyhow::anyhow!("Facets not found for actor {}", actor_id))?;
         
@@ -322,7 +326,7 @@ async fn main() -> Result<()> {
         // Get TimerFacet from node
         let facets_arc = node
             .service_locator()
-            .facet_container_for_actor(actor_id.as_str())
+            .facet_container_for_actor(&ctx, actor_id.as_str())
             .await
             .ok_or_else(|| anyhow::anyhow!("Failed to get facets for {}", actor_id))?;
         let facets_guard = facets_arc.read().await;

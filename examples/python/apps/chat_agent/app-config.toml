@@ -3,9 +3,7 @@
 #
 # Equivalent to Cloudflare wrangler.toml with AI binding + Durable Object.
 
-name = "py-chat-agent"
 version = "1.0.0"
-tenant_id = "default"
 
 [supervisor]
 strategy = "one_for_one"
@@ -17,7 +15,6 @@ name = "ChatAgentActor"
 actor_type = "ChatAgentActor"
 restart = "permanent"
 shutdown_timeout_seconds = 10
-tenant_id = "default"
 facets = [
   # virtual_actor: durable actor lifecycle (like a Durable Object instance)
   { type = "virtual_actor", priority = 100, config = { idle_timeout = "30m", activation_strategy = "lazy" } },
@@ -25,13 +22,10 @@ facets = [
   { type = "reminder", priority = 90, config = {} }
 ]
 
-# Service links — equivalent to Cloudflare AI binding (env.AI).
-# Requires ANTHROPIC_API_KEY in the environment.
-[service_links]
-[service_links.llm-link]
-url = "https://api.anthropic.com"
-
-[service_links.llm-link.headers]
-"x-api-key" = "${ANTHROPIC_API_KEY}"
-"anthropic-version" = "2023-06-01"
-"content-type" = "application/json"
+# Service link — equivalent to Cloudflare AI binding (env.AI).
+# The app declares the link it uses; the node operator defines "llm-link" (base URL and
+# credentials, e.g. api_key_env_var = ANTHROPIC_API_KEY) under runtime.service_links in
+# the release config (release.yaml / release-auth.yaml). Deploy is rejected if the link is
+# not defined there, and http-fetch only reaches declared links.
+[[required_service_links]]
+link_name = "llm-link"

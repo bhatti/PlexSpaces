@@ -10,9 +10,8 @@ repository = "https://github.com/plexobject/plexspaces"
 [dependencies]
 async-trait = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
-tokio-stream = { workspace = true }
+tokio-stream = { workspace = true, optional = true }
 thiserror = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
@@ -20,8 +19,6 @@ ulid = { workspace = true }
 sha2 = "0.10"
 hex = "0.4"
 bytes = "1.5"
-futures = "0.3"
-tokio-util = { version = "0.7", features = ["io"] }
 tempfile = "3.10"
 which = "6"
 reqwest = { version = "0.12", features = ["json"] }
@@ -45,27 +42,23 @@ sqlx = { workspace = true, optional = true }
 plexspaces-proto = { path = "../proto" }
 prost-types = { workspace = true }
 
-# Actor for Service trait
-plexspaces-actor = { path = "../actor" }
+# Shared request context and the BlobServiceTrait seam (no dependency on the actor layer)
+plexspaces-common = { path = "../common" }
+plexspaces-service-traits = { path = "../service-traits" }
+# Shared object-store builder (S3/GCS/Azure/local)
+plexspaces-keyvalue = { path = "../keyvalue", features = ["blob-backend"] }
 
 # HTTP server support (optional, for HTTP handlers)
 tonic = { workspace = true, optional = true }
-hyper = { version = "1.0", features = ["full"], optional = true }
-tower = { version = "0.4", features = ["util"], optional = true }
-tower-http = { version = "0.5", features = ["cors", "fs"], optional = true }
-multer = { version = "2.1", optional = true }
-http-body-util = { version = "0.1", optional = true }
 axum = { version = "0.7", features = ["multipart"], optional = true }
 
 [dev-dependencies]
-tokio-test = "0.4"
-anyhow = "1.0"
-env_logger = "0.11"
-serial_test = "3.0"
-hyper = { version = "1.0", features = ["full"] }
-http-body-util = "0.1"
+futures = { workspace = true }
 # Ensure sqlx is available in tests
 sqlx = { workspace = true }
+# Applies the unified migrations to the PostgreSQL test database
+plexspaces-db = { path = "../../db" }
+tower = { version = "0.4", features = ["util"] }
 # Test helpers for checking DynamoDB Local availability
 plexspaces-common = { path = "../common", features = ["test-helpers"] }
 
@@ -73,10 +66,10 @@ plexspaces-common = { path = "../common", features = ["test-helpers"] }
 default = []
 sql-backend = ["sqlx"]
 ddb-backend = ["aws-sdk-dynamodb", "aws-config"]
+# S3 bucket auto-creation and presigned URLs (s3 and embedded backends)
 s3-backend = ["aws-sdk-s3", "aws-config"]
 all-backends = ["sql-backend", "ddb-backend", "s3-backend"]
-server = ["tonic", "hyper", "tower", "tower-http", "multer", "http-body-util", "axum"]
-presigned-urls = ["aws-sdk-s3", "aws-config"]
+server = ["tonic", "axum", "tokio-stream"]
 
 [lib]
 doctest = false

@@ -24,13 +24,11 @@ use plexspaces_actor::{
     ActorRegistry, BehaviorError, BehaviorType, InitializableServiceLocator, NodeRegistryTrait,
     RequestContext, RequestContextExt,
 };
-use plexspaces_common::ServiceNameExt;
-use plexspaces_object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService as ActorServiceTrait, CreateShardGroupRequest,
 };
 use plexspaces_proto::node::v1::NodeCapacity;
-use plexspaces_proto::object_registry::v1::ObjectRegistration;
 use plexspaces_proto::v1::actor::ActorResourceRequirements;
 use plexspaces_services::actor_service::ActorServiceImpl;
 use std::collections::HashMap;
@@ -132,106 +130,11 @@ fn test_request<T>(inner: T) -> Request<T> {
         .insert("x-tenant-id", "test-tenant".parse().unwrap());
     req.metadata_mut()
         .insert("x-namespace", "test".parse().unwrap());
+    // As the gRPC auth layer stamps it for a token that reaches every namespace.
+    req.metadata_mut()
+        .insert("x-allowed-namespaces", "*".parse().unwrap());
+    req.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
     req
-}
-
-// Helper adapter for ObjectRegistry (same as shard_group_tests.rs)
-struct ObjectRegistryAdapter {
-    inner: Arc<ObjectRegistryImpl>,
-}
-
-#[async_trait]
-impl ObjectRegistryTrait for ObjectRegistryAdapter {
-    async fn lookup(
-        &self,
-        ctx: &RequestContext,
-        object_id: &str,
-        object_type: Option<plexspaces_proto::object_registry::v1::ObjectType>,
-    ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        let obj_type = object_type
-            .unwrap_or(plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeUnspecified);
-        self.inner
-            .lookup(ctx, obj_type, object_id)
-            .await
-            .map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-    }
-
-    async fn lookup_full(
-        &self,
-        ctx: &RequestContext,
-        object_type: plexspaces_proto::object_registry::v1::ObjectType,
-        object_id: &str,
-    ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        self.inner
-            .lookup_full(ctx, object_type, object_id)
-            .await
-            .map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-    }
-
-    async fn register(
-        &self,
-        ctx: &RequestContext,
-        registration: ObjectRegistration,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.inner.register(ctx, registration).await.map_err(|e| {
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                e.to_string(),
-            )) as Box<dyn std::error::Error + Send + Sync>
-        })
-    }
-
-    async fn discover(
-        &self,
-        _ctx: &RequestContext,
-        _opts: plexspaces_actor::DiscoverOptions,
-    ) -> Result<Vec<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(vec![])
-    }
-
-    async fn unregister(
-        &self,
-        ctx: &RequestContext,
-        object_type: plexspaces_proto::object_registry::v1::ObjectType,
-        object_id: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.inner
-            .unregister(ctx, object_type, object_id)
-            .await
-            .map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-    }
-
-    async fn heartbeat(
-        &self,
-        ctx: &RequestContext,
-        object_type: plexspaces_proto::object_registry::v1::ObjectType,
-        object_id: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.inner
-            .heartbeat(ctx, object_type, object_id)
-            .await
-            .map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -409,14 +312,12 @@ async fn test_capabilities_to_labels_mapping() {
     use std::time::Duration;
 
     let object_repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );
     let object_registry_impl = Arc::new(ObjectRegistryImpl::new(object_repo));
-    let object_registry: Arc<dyn ObjectRegistryTrait> = Arc::new(ObjectRegistryAdapter {
-        inner: object_registry_impl.clone(),
-    });
+    let object_registry: Arc<dyn ObjectRegistryTrait> = object_registry_impl.clone();
 
     // Enable shared DB so registration persists to ObjectRegistry
     let mut config = NodeRegistryConfig::default();
@@ -432,9 +333,10 @@ async fn test_capabilities_to_labels_mapping() {
         "127.0.0.1:8000".to_string(),
         config,
         None,
+        Arc::new(plexspaces_common::SystemClock),
     );
 
-    let ctx = RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
+    let ctx = RequestContext::system_admin();
 
     // Create NodeRegistration with capabilities (as ConnectNodes would set)
     let mut capabilities = HashMap::new();
@@ -456,9 +358,6 @@ async fn test_capabilities_to_labels_mapping() {
         .register_node(&ctx, node_reg.clone())
         .await
         .expect("Failed to register node");
-
-    // Give it a moment for async DB write
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // NodeRegistry stores nodes using its internal system context which has empty tenant_id
     // and uses the cluster label as the namespace (here "prod" from capabilities).

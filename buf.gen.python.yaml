@@ -14,5 +14,8 @@ plugins:
   # betterproto local plugin: generates idiomatic Python dataclasses (no protobuf runtime required).
   # Install: source ~/venv/bin/activate && pip install "betterproto[compiler]>=2.0.0b7"
   # (activates the protoc-gen-python_betterproto binary in the venv)
+  # strategy: all runs the plugin once over every file; the default (per directory) re-emits
+  # the shared dependency files (google/*, buf/validate) once per directory and buf warns.
   - local: protoc-gen-python_betterproto
+    strategy: all
     out: sdks/python/plexspaces/generated

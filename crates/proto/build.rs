@@ -165,11 +165,27 @@ fn post_process(mut content: String) -> String {
 
 /// Gate tonic client/server includes behind the grpc feature so message-only users
 /// can consume generated protobuf models without pulling transport dependencies.
+///
+/// Runs on already-processed files every build, so it must be idempotent: it adds the gate only
+/// when absent and collapses repeated gates.
 fn gate_tonic_includes(content: String) -> String {
-    content.replace(
-        "include!(\"plexspaces.",
-        "#[cfg(feature = \"grpc\")]\ninclude!(\"plexspaces.",
-    )
+    const GATE: &str = "#[cfg(feature = \"grpc\")]";
+    let mut out = String::with_capacity(content.len());
+    let mut previous_is_gate = false;
+    for line in content.lines() {
+        let is_gate = line.trim() == GATE;
+        if is_gate && previous_is_gate {
+            continue;
+        }
+        if line.trim_start().starts_with("include!(\"plexspaces.") && !previous_is_gate {
+            out.push_str(GATE);
+            out.push('\n');
+        }
+        out.push_str(line);
+        out.push('\n');
+        previous_is_gate = is_gate;
+    }
+    out
 }
 
 /// Recursively find all .proto files in a directory, excluding a path.

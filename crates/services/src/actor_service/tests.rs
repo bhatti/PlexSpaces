@@ -19,11 +19,21 @@
 //! Tests for ActorServiceImpl.
 
 use super::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use plexspaces_actor::{
-    InitializableServiceLocator, MessageSender, ObjectRegistry as ObjectRegistryTrait,
+    ActorId, ActorRegistry, RequestContext, RequestContextExt,
+    ServiceLocator as ServiceLocatorTrait,
 };
-use plexspaces_mailbox::{mailbox_config_default, Mailbox, MailboxReceiver};
-use plexspaces_object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+use plexspaces_proto::actor::v1::{
+    actor_service_server::ActorService as ActorServiceTrait, ActorState, GetActorStatesRequest,
+    SendMessageRequest,
+};
+use plexspaces_proto::common::v1::Message;
+use plexspaces_actor::{InitializableServiceLocator, MessageSender};
+use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox};
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::actor::v1::{NodePlacement, NodePlacementStrategy};
 use plexspaces_proto::node::v1::{NodeCapacity, NodeRegistration};
 use plexspaces_proto::object_registry::v1::ObjectRegistration;
@@ -62,12 +72,6 @@ fn create_test_send_message_request(message: Message) -> SendMessageRequest {
         message_id: message.id,
         request_id: ulid::Ulid::new().to_string(),
     }
-}
-
-/// Simple wrapper to adapt ObjectRegistryImpl to ObjectRegistryTrait
-#[allow(dead_code)]
-struct ObjectRegistryAdapter {
-    inner: Arc<ObjectRegistryImpl>,
 }
 
 struct MockNodeRegistry {
@@ -157,111 +161,9 @@ impl plexspaces_actor::NodeRegistryTrait for MockNodeRegistry {
     }
 }
 
-#[async_trait::async_trait]
-impl ObjectRegistryTrait for ObjectRegistryAdapter {
-    async fn lookup(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        object_id: &str,
-        object_type: Option<plexspaces_proto::object_registry::v1::ObjectType>,
-    ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        let obj_type = object_type
-            .unwrap_or(plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeUnspecified);
-        self.inner.lookup(ctx, obj_type, object_id).await.map_err(
-            |e| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                ))
-            },
-        )
-    }
-
-    async fn lookup_full(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        object_type: plexspaces_proto::object_registry::v1::ObjectType,
-        object_id: &str,
-    ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        self.inner
-            .lookup_full(ctx, object_type, object_id)
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                ))
-            })
-    }
-
-    async fn register(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        registration: ObjectRegistration,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.inner.register(ctx, registration).await.map_err(
-            |e| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                ))
-            },
-        )
-    }
-
-    async fn discover(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        opts: plexspaces_actor::DiscoverOptions,
-    ) -> Result<Vec<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        self.inner.discover(ctx, opts).await.map_err(
-            |e| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                ))
-            },
-        )
-    }
-
-    async fn unregister(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        object_type: plexspaces_proto::object_registry::v1::ObjectType,
-        object_id: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.inner
-            .unregister(ctx, object_type, object_id)
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                ))
-            })
-    }
-
-    async fn heartbeat(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        object_type: plexspaces_proto::object_registry::v1::ObjectType,
-        object_id: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.inner
-            .heartbeat(ctx, object_type, object_id)
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                ))
-            })
-    }
-}
-
 /// Helper to create a test ActorRegistry
 async fn create_test_registry(local_node_id: &str) -> Arc<ActorRegistry> {
-    Arc::new(ActorRegistry::new(local_node_id.to_string()))
+    Arc::new(ActorRegistry::new(local_node_id.to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)))
 }
 
 /// Helper to create ActorServiceImpl with proper ServiceLocator setup for tests
@@ -269,14 +171,29 @@ async fn create_test_actor_service(
     actor_registry: Arc<ActorRegistry>,
     node_id: String,
 ) -> ActorServiceImpl {
+    create_test_actor_service_with_auth(actor_registry, node_id, false).await
+}
+
+/// Like [`create_test_actor_service`]; `auth_enabled` makes requests need the identity headers
+/// the auth layer stamps (tenant, namespace, allowed namespaces).
+async fn create_test_actor_service_with_auth(
+    actor_registry: Arc<ActorRegistry>,
+    node_id: String,
+    auth_enabled: bool,
+) -> ActorServiceImpl {
     use crate::service_locator::ServiceLocatorImpl;
     use plexspaces_actor::ServiceLocator as ServiceLocatorTrait;
     // Create ServiceLocatorImpl directly
     let service_locator_impl = Arc::new(ServiceLocatorImpl::new());
-    // Disable auth so tests can call gRPC methods without JWT
+    if auth_enabled {
+        // Frozen as the node does at start, so PLEXSPACES_DISABLE_AUTH set by other tests of
+        // this process cannot switch authentication off under this one.
+        service_locator_impl.freeze_auth_disabled(false).unwrap();
+    }
+    // Unless the test needs authentication, disable it so tests can call gRPC methods without JWT
     service_locator_impl
         .register_security_config(plexspaces_proto::node::v1::SecurityConfig {
-            disable_auth: true,
+            disable_auth: !auth_enabled,
             oidc: None,
             ..Default::default()
         })
@@ -296,6 +213,16 @@ async fn create_test_actor_service(
                 clustering_enabled: true,
                 ..Default::default()
             }),
+            // Each test node gets its own in-memory database; the default shared file would be
+            // migrated by every test in parallel
+            runtime: Some(plexspaces_proto::node::v1::RuntimeConfig {
+                db: Some(plexspaces_proto::storage::v1::SharedDbConfig {
+                    connection_string: "sqlite::memory:".to_string(),
+                    auto_migrate: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
             ..Default::default()
         }))
         .await;
@@ -303,7 +230,7 @@ async fn create_test_actor_service(
     // VirtualActorManager must always be present in the actor-registry; set it here.
     {
         use plexspaces_actor::VirtualActorManager;
-        let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone()));
+        let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
         actor_registry
             .set_virtual_actor_manager(virtual_actor_manager)
             .await;
@@ -337,18 +264,38 @@ async fn register_test_actor(
     actor_type: &str,
     namespace: &str,
 ) {
-    // CRITICAL: Pass tenant_id from RequestContext to ActorRef (empty for tests)
-    let sender: Arc<dyn MessageSender> = Arc::new(plexspaces_actor::ActorRef::local(
-        actor_id.clone(),
-        String::new(), // Test context uses empty tenant_id
-        namespace.to_string(),
+    // Requests without authentication belong to the no-auth tenant, so that is the tenant the
+    // test actors live in.
+    register_test_actor_in_tenant(
+        actor_registry,
+        actor_id,
         mailbox,
         service_locator,
+        actor_type,
+        (plexspaces_common::NO_AUTH_TENANT_ID, namespace),
+    )
+    .await
+}
+
+/// Registers a test actor in `(tenant, namespace)`.
+async fn register_test_actor_in_tenant(
+    actor_registry: Arc<ActorRegistry>,
+    actor_id: ActorId,
+    mailbox: Arc<Mailbox>,
+    service_locator: Arc<dyn ServiceLocatorTrait>,
+    actor_type: &str,
+    (tenant, namespace): (&str, &str),
+) {
+    let sender: Arc<dyn MessageSender> = Arc::new(plexspaces_actor::ActorRef::local(
+        actor_id.clone(),
+        tenant.to_string(),
+        namespace.to_string(),
+        mailbox,
+        service_locator.actor_registry().await.expect("actor registry"),
         plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
     ));
-    // Tenant comes from auth, not config - use empty strings for test actor registration
     use plexspaces_actor::RequestContext;
-    let ctx = RequestContext::new_without_auth(String::new(), namespace.to_string());
+    let ctx = RequestContext::new_without_auth(tenant.to_string(), namespace.to_string());
     actor_registry
         .register_actor(
             &ctx,
@@ -375,7 +322,7 @@ async fn create_test_registry_with_node(
     node_address: &str,
 ) -> Arc<ActorRegistry> {
     let object_repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );
@@ -398,7 +345,7 @@ async fn create_test_registry_with_node(
         .await
         .unwrap();
 
-    Arc::new(ActorRegistry::new(local_node_id.to_string()))
+    Arc::new(ActorRegistry::new(local_node_id.to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)))
 }
 
 #[tokio::test]
@@ -554,25 +501,34 @@ async fn test_register_and_unregister_local_actor() {
     )
     .await;
 
+    // The test actor is registered in the no-auth tenant (see `register_test_actor`).
+    let scope = plexspaces_actor::RequestContext::new_without_auth(
+        plexspaces_common::NO_AUTH_TENANT_ID.to_string(),
+        "default".to_string(),
+    );
+
     // ASSERT: Actor is in cache
     {
         let is_activated = service
             .get_actor_registry()
             .await
-            .is_actor_activated(&actor_id)
+            .is_actor_activated(&scope, &actor_id)
             .await;
         assert!(is_activated);
     }
 
     // ACT: Unregister actor
-    actor_registry.unregister(&actor_id).await.unwrap();
+    actor_registry
+        .unregister_with_cleanup(&scope, &actor_id)
+        .await
+        .unwrap();
 
     // ASSERT: Actor is removed from cache
     {
         let is_activated = service
             .get_actor_registry()
             .await
-            .is_actor_activated(&actor_id)
+            .is_actor_activated(&scope, &actor_id)
             .await;
         assert!(!is_activated);
     }
@@ -610,7 +566,10 @@ async fn test_canonical_actor_id_from_client_target_resolves_bare_live_actor_typ
         .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
     let actor_id = test_actor_id("controller", "controller", "app-ns", "node1");
-    let ctx = RequestContext::new_without_auth(String::new(), "app-ns".to_string());
+    let ctx = RequestContext::new_without_auth(
+        plexspaces_common::NO_AUTH_TENANT_ID.to_string(),
+        "app-ns".to_string(),
+    );
 
     register_test_actor(
         actor_registry,
@@ -703,6 +662,7 @@ async fn test_canonical_actor_id_from_client_target_virtual_definition_name_look
                 actor_type: "weather_actor_wasm".to_string(),
             }),
             namespace: "app-ns".to_string(),
+            tenant_id: "test-tenant".to_string(),
             behavior_kind: "GenServer".to_string(),
             ..Default::default()
         };
@@ -712,7 +672,7 @@ async fn test_canonical_actor_id_from_client_target_virtual_definition_name_look
             .unwrap();
     }
 
-    let ctx = RequestContext::new_without_auth(String::new(), "app-ns".to_string());
+    let ctx = RequestContext::new_without_auth("test-tenant".to_string(), "app-ns".to_string());
 
     // weather:session-1 → definition name "weather" maps to "weather_actor_wasm",
     // instance name = "session-1" → session-1//weather_actor_wasm::app-ns@node1
@@ -739,6 +699,7 @@ async fn test_canonical_actor_id_from_client_target_bare_definition_name_lookup(
             }),
             role: "worker".to_string(),
             namespace: "audit-log-test".to_string(),
+            tenant_id: "test-tenant".to_string(),
             behavior_kind: "GenEvent".to_string(),
             ..Default::default()
         };
@@ -748,7 +709,7 @@ async fn test_canonical_actor_id_from_client_target_bare_definition_name_lookup(
             .unwrap();
     }
 
-    let ctx = RequestContext::new_without_auth(String::new(), "audit-log-test".to_string());
+    let ctx = RequestContext::new_without_auth("test-tenant".to_string(), "audit-log-test".to_string());
     let resolved = service
         .canonical_actor_id_from_client_target(&ctx, "audit-log-test")
         .await;
@@ -773,6 +734,53 @@ async fn test_canonical_actor_id_from_client_target_canonical_id_passthrough() {
         .await;
 
     assert_eq!(resolved, Some(canonical.to_string()));
+}
+
+/// An authenticated caller of tenant `t1` in namespace `ns` holding `held`.
+fn authenticated_caller(ns: &str, held: &[&str]) -> RequestContext {
+    let mut skeleton = RequestContext::new_without_auth("t1".to_string(), ns.to_string());
+    skeleton.allowed_namespaces = held.iter().map(|n| n.to_string()).collect();
+    RequestContext::from_auth(skeleton, true, None).unwrap()
+}
+
+#[test]
+fn routing_context_authorizes_the_namespace_and_stays_restricted() {
+    let caller = authenticated_caller("a", &["a"]);
+    // The caller's own namespace is the default.
+    assert_eq!(ActorServiceImpl::routing_context(&caller, "").unwrap().namespace(), "a");
+    let routed = ActorServiceImpl::routing_context(&caller, "a").unwrap();
+    assert!(routed.auth_enabled, "a routing context must stay restricted");
+    assert_eq!(routed.allowed_namespaces, caller.allowed_namespaces);
+    // Another namespace is refused with the same status whether or not it exists.
+    let denied = ActorServiceImpl::routing_context(&caller, "b").unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    // A wildcard holder may route anywhere, a caller without a grant nowhere.
+    assert!(ActorServiceImpl::routing_context(&authenticated_caller("a", &["*"]), "zzz").is_ok());
+    let none = ActorServiceImpl::routing_context(&authenticated_caller("", &[]), "a").unwrap_err();
+    assert_eq!(none.code(), tonic::Code::PermissionDenied);
+}
+
+#[tokio::test]
+async fn a_canonical_actor_id_of_another_namespace_is_refused_before_any_lookup() {
+    let actor_registry = create_test_registry("node1").await;
+    let service = create_test_actor_service(actor_registry, "node1".to_string()).await;
+    let caller = authenticated_caller("a", &["a"]);
+    let message = || create_test_message(b"x".to_vec());
+
+    // The id names namespace "b": the caller reached it through the type segment.
+    let denied = service
+        .route_actor_request(caller.clone(), "x//t::b@node1", message(), false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    assert_eq!(denied.message(), plexspaces_actor::RequestContextError::NamespaceNotAllowed.to_string());
+
+    // Its own namespace passes authorization and fails later, as a missing actor.
+    let missing = service
+        .route_actor_request(caller, "x//t::a@node1", message(), false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::NotFound);
 }
 
 #[test]
@@ -837,7 +845,10 @@ async fn test_route_message_local_routing() {
     let message_id = message.id.to_string();
 
     // ACT: Route message via route_message() entry point
-    let ctx = RequestContext::new_without_auth("test".to_string(), "default".to_string());
+    let ctx = RequestContext::new_without_auth(
+        plexspaces_common::NO_AUTH_TENANT_ID.to_string(),
+        "default".to_string(),
+    );
     let result = service
         .route_message(ctx, actor_id.as_str(), message, false, None)
         .await;
@@ -1106,3 +1117,162 @@ async fn test_route_remote_error_handling() {
         err.message()
     );
 }
+
+fn down_notification(reason: &str, is_link_signal: bool) -> plexspaces_proto::actor::v1::ActorDownNotification {
+    plexspaces_proto::actor::v1::ActorDownNotification {
+        monitor_ref: "ref-1".to_string(),
+        reason: reason.to_string(),
+        is_link_signal,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_abnormal_link_signal_is_delivered_as_an_exit_message() {
+    let terminated = test_actor_id("peer", "worker", "ns", "node2");
+
+    let message = supervision::down_or_exit_signal(&down_notification("boom", true), &terminated)
+        .expect("abnormal link signals propagate");
+
+    assert_eq!(message.message_type, "__EXIT__");
+    assert_eq!(message.headers["exit_from"], terminated.to_string());
+    assert_eq!(message.headers["exit_reason"], "boom");
+}
+
+#[test]
+fn a_normal_or_shutdown_link_signal_does_not_propagate() {
+    let terminated = test_actor_id("peer", "worker", "ns", "node2");
+
+    assert!(supervision::down_or_exit_signal(&down_notification("normal", true), &terminated).is_none());
+    assert!(supervision::down_or_exit_signal(&down_notification("shutdown", true), &terminated).is_none());
+}
+
+#[test]
+fn a_monitor_notification_is_delivered_as_a_down_message_whatever_the_reason() {
+    let terminated = test_actor_id("peer", "worker", "ns", "node2");
+
+    let message = supervision::down_or_exit_signal(&down_notification("normal", false), &terminated)
+        .expect("monitors always hear");
+
+    assert_eq!(message.message_type, "__DOWN__");
+    assert_eq!(message.headers["monitor_ref"], "ref-1");
+    assert_eq!(message.headers["down_reason"], "normal");
+}
+
+// ========================================================================
+// GetActorStates
+// ========================================================================
+
+fn states_request(actor_ids: Vec<String>) -> tonic::Request<GetActorStatesRequest> {
+    tonic::Request::new(GetActorStatesRequest {
+        request_id: ulid::Ulid::new().to_string(),
+        actor_ids,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_get_actor_states_skips_malformed_ids_and_answers_the_rest() {
+    let actor_registry = create_test_registry("node1").await;
+    let service = create_test_actor_service(actor_registry.clone(), "node1".to_string()).await;
+    let known = test_actor_id("known", "test_actor", "default", "node1");
+    let unknown = test_actor_id("unknown", "test_actor", "default", "node1");
+    let (mailbox, _rx) = Mailbox::new(
+        mailbox_config_default(),
+        known.to_string(),
+        String::new(),
+        String::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("mailbox");
+    register_test_actor(
+        actor_registry.clone(),
+        known.clone(),
+        Arc::new(mailbox),
+        service.service_locator.clone(),
+        "test_actor",
+        "default",
+    )
+    .await;
+
+    let response = ActorServiceTrait::get_actor_states(
+        &service,
+        states_request(vec![
+            known.to_string(),
+            "not a canonical id".to_string(),
+            unknown.to_string(),
+        ]),
+    )
+    .await
+    .expect("one malformed id must not fail the batch")
+    .into_inner();
+
+    assert_eq!(response.states.len(), 2);
+    assert_ne!(
+        response.states[&known.to_string()],
+        ActorState::ActorStateTerminated as i32
+    );
+    assert_eq!(
+        response.states[&unknown.to_string()],
+        ActorState::ActorStateTerminated as i32
+    );
+    assert!(!response.states.contains_key("not a canonical id"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_get_actor_states_rejects_oversized_batch() {
+    let actor_registry = create_test_registry("node1").await;
+    let service = create_test_actor_service(actor_registry, "node1".to_string()).await;
+    let ids = vec!["x".to_string(); plexspaces_actor::MAX_ACTOR_STATES_PER_REQUEST + 1];
+
+    let err = ActorServiceTrait::get_actor_states(&service, states_request(ids))
+        .await
+        .expect_err("batch above the cap must be rejected");
+
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_get_actor_states_accepts_batch_at_the_cap() {
+    let actor_registry = create_test_registry("node1").await;
+    let service = create_test_actor_service(actor_registry, "node1".to_string()).await;
+    let ids: Vec<String> = (0..plexspaces_actor::MAX_ACTOR_STATES_PER_REQUEST)
+        .map(|i| test_actor_id(&format!("a{i}"), "test_actor", "default", "node1").to_string())
+        .collect();
+
+    let response = ActorServiceTrait::get_actor_states(&service, states_request(ids))
+        .await
+        .expect("batch at the cap is allowed")
+        .into_inner();
+
+    assert_eq!(
+        response.states.len(),
+        plexspaces_actor::MAX_ACTOR_STATES_PER_REQUEST
+    );
+}
+
+#[test]
+fn actors_never_receive_credentials_or_identity_headers_on_any_entry_path() {
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for name in super::service::CREDENTIAL_HEADERS
+        .into_iter()
+        .chain(plexspaces_grpc_middleware::jwt::IDENTITY_HEADERS)
+        .chain([plexspaces_actor::NODE_CALL_KIND_HEADER])
+    {
+        headers.insert(name.to_string(), "secret".to_string());
+    }
+    headers.insert("Authorization".to_string(), "Bearer forged".to_string());
+    headers.insert("X-Admin".to_string(), "true".to_string());
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    headers.insert("x-request-id".to_string(), "r-1".to_string());
+
+    let metadata = ActorServiceImpl::build_message_metadata(&headers, "/p", "");
+
+    let mut names: Vec<_> = metadata.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["content-type", "http_path", "x-request-id"]);
+    assert_eq!(metadata["content-type"], "application/json");
+}
+
+mod namespace_auth;

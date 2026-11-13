@@ -27,12 +27,7 @@ mod tests {
 
     fn create_test_tuplespace() -> Arc<dyn plexspaces_actor::TupleSpaceProvider> {
         // Create an in-memory tuplespace for testing
-        let tuplespace = TupleSpace::with_tenant_namespace("test-tenant", "test-namespace");
-        Arc::new(
-            plexspaces_actor::service_wrappers::TupleSpaceProviderWrapper::new(Arc::new(
-                tuplespace,
-            )),
-        )
+        Arc::new(TupleSpace::with_tenant_namespace("test-tenant", "test-namespace"))
     }
 
     #[tokio::test]
@@ -45,13 +40,7 @@ mod tests {
         let mut tuplespace_impl =
             TuplespaceImpl::new(Some(tuplespace_provider.clone()), actor_id.clone());
 
-        // Convert test tuple to WIT format
-        let tuple = Tuple::new(vec![
-            TupleField::String("test".to_string()),
-            TupleField::Integer(42),
-        ]);
-
-        // Convert to WIT format (simulate what component would send)
+        // WIT format (simulate what component would send)
         let wit_tuple = vec![
             types::TupleField::StringVal("test".to_string()),
             types::TupleField::IntVal(42),
@@ -370,14 +359,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_tuplespace_type_conversion() {
+        use plexspaces_tuplespace::OrderedFloat;
+        use plexspaces_wasm_runtime::component_host::plexspaces::actor::types;
+        use TuplespaceHost;
         // ARRANGE
         let tuplespace_provider = create_test_tuplespace();
         let actor_id = ActorId::new("test-actor", "test-type", "test-ns", "test-node").unwrap();
-        let tuplespace_impl = TuplespaceImpl::new(Some(tuplespace_provider), actor_id);
+        let mut tuplespace_impl =
+            TuplespaceImpl::new(Some(tuplespace_provider.clone()), actor_id);
 
-        use plexspaces_wasm_runtime::component_host::plexspaces::actor::types;
-
-        // Test all field types
+        // ACT: write every WIT field type; the host converts it to the internal tuple
         let wit_tuple = vec![
             types::TupleField::StringVal("string".to_string()),
             types::TupleField::IntVal(42),
@@ -386,61 +377,70 @@ mod tests {
             types::TupleField::BoolVal(true),
             types::TupleField::NullVal,
         ];
+        tuplespace_impl
+            .write(test_context("", ""), wit_tuple)
+            .await
+            .expect("write should succeed");
 
-        // ACT: Convert to internal tuple
-        // NOTE: convert_wit_tuple_to_internal is private, so we can't test it directly
-        // This test is disabled - conversion is tested indirectly through write/read operations
-        // let result = tuplespace_impl.convert_wit_tuple_to_internal(&wit_tuple);
-        return; // Skip this test for now
-
-        // ASSERT - This code is unreachable but kept for reference
-        // assert!(result.is_ok(), "type conversion should succeed");
-        // let tuple = result.unwrap();
-        // assert_eq!(tuple.fields().len(), 6);
-        //
-        // // Verify field types
-        // match tuple.fields()[0] {
-        //     TupleField::String(ref s) => assert_eq!(s, "string"),
-        //     _ => panic!("Expected String field"),
-        // }
-        // match tuple.fields()[1] {
-        //     TupleField::Integer(i) => assert_eq!(i, 42),
-        //     _ => panic!("Expected Integer field"),
-        // }
-        // match tuple.fields()[4] {
-        //     TupleField::Boolean(b) => assert!(b),
-        //     _ => panic!("Expected Boolean field"),
-        // }
-        // match tuple.fields()[5] {
-        //     TupleField::Null => {},
-        //     _ => panic!("Expected Null field"),
-        // }
+        // ASSERT: the stored tuple has the matching internal field types
+        let pattern = Pattern::new(vec![PatternField::Wildcard; 6]);
+        let tuples = tuplespace_provider.read(&pattern).await.unwrap();
+        assert_eq!(tuples.len(), 1);
+        assert_eq!(
+            tuples[0].fields(),
+            &[
+                TupleField::String("string".to_string()),
+                TupleField::Integer(42),
+                TupleField::Float(OrderedFloat::new(3.14)),
+                TupleField::Binary(vec![1, 2, 3]),
+                TupleField::Boolean(true),
+                TupleField::Null,
+            ]
+        );
     }
 
     #[tokio::test]
     async fn test_tuplespace_pattern_conversion() {
+        use plexspaces_wasm_runtime::component_host::plexspaces::actor::types;
+        use TuplespaceHost;
         // ARRANGE
         let tuplespace_provider = create_test_tuplespace();
         let actor_id = ActorId::new("test-actor", "test-type", "test-ns", "test-node").unwrap();
-        let tuplespace_impl = TuplespaceImpl::new(Some(tuplespace_provider), actor_id);
+        let mut tuplespace_impl =
+            TuplespaceImpl::new(Some(tuplespace_provider.clone()), actor_id);
+        // Matches the pattern below: exact, anything, then an integer
+        tuplespace_provider
+            .write(Tuple::new(vec![
+                TupleField::String("exact".to_string()),
+                TupleField::String("any".to_string()),
+                TupleField::Integer(5),
+            ]))
+            .await
+            .unwrap();
+        // Same prefix but the third field is not an integer
+        tuplespace_provider
+            .write(Tuple::new(vec![
+                TupleField::String("exact".to_string()),
+                TupleField::String("any".to_string()),
+                TupleField::String("not-an-int".to_string()),
+            ]))
+            .await
+            .unwrap();
 
-        use plexspaces_wasm_runtime::component_host::plexspaces::actor::types;
-
-        // Test pattern with exact, any, and typed fields
+        // ACT: read with exact, any and typed pattern fields
         let wit_pattern = vec![
             types::PatternField::Exact(types::TupleField::StringVal("exact".to_string())),
             types::PatternField::Any,
             types::PatternField::Typed(types::FieldType::IntType),
         ];
+        let found = tuplespace_impl
+            .read(test_context("", ""), wit_pattern)
+            .await
+            .expect("read should succeed")
+            .expect("the integer-typed tuple should match");
 
-        // ACT: Convert to internal pattern
-        // NOTE: convert_wit_pattern_to_internal is private, so we can't test it directly
-        // This test is disabled - conversion is tested indirectly through read/take operations
-        return; // Skip this test for now
-
-        // ASSERT - This code is unreachable but kept for reference
-        // assert!(result.is_ok(), "pattern conversion should succeed");
-        // let pattern = result.unwrap();
-        // assert_eq!(pattern.fields().len(), 3);
+        // ASSERT
+        assert!(matches!(found[0], types::TupleField::StringVal(ref s) if s == "exact"));
+        assert!(matches!(found[2], types::TupleField::IntVal(5)));
     }
 }

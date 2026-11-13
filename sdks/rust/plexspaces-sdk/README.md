@@ -469,7 +469,7 @@ let final_result = client.reduce(
 ).await?;
 ```
 
-See [examples/rust/apps/data_parallel_worker](../examples/rust/apps/data_parallel_worker) for a deployable WASM example (shard group + scatter/gather, SDK + WIT).
+See [examples/rust/apps/data_parallel_worker](../../../examples/rust/apps/data_parallel_worker) for a deployable WASM example (shard group + scatter/gather, SDK + WIT).
 
 ## Leader-worker (multi-node)
 
@@ -552,9 +552,9 @@ let ctx = RequestContext::new_without_auth("tenant".into(), "namespace".into());
 
 ## Examples
 
-- [Entity Recognition](../examples/rust/apps/entity_recognition) - GenServer with specific handlers
-- [Data Parallel Worker](../examples/rust/apps/data_parallel_worker) - WASM leader/worker, scatter/gather over shard group
-- [Bank Account](../examples/rust/apps/bank_account) - Durable actor with storage
+- [Entity Recognition](../../../examples/rust/apps/entity_recognition) - GenServer with specific handlers
+- [Data Parallel Worker](../../../examples/rust/apps/data_parallel_worker) - WASM leader/worker, scatter/gather over shard group
+- [Bank Account](../../../examples/rust/embedded/bank_account) - Durable actor with storage
 
 ## Tier 1 WASM Actor Helpers (`simple_actor`)
 
@@ -669,4 +669,4 @@ This design allows:
 - [Main SDK Documentation](../../../docs/sdk.md) - Comprehensive SDK reference
 - [Architecture Documentation](../../../docs/architecture.md) - System architecture
 - [Concepts Documentation](../../../docs/concepts.md) - Core concepts and patterns
-- [Behavior Documentation](../../../crates/behavior/README.md) - Behavior implementation details
+- [Actor crate (behaviors)](../../../crates/actor/README.md) - Behavior implementation details

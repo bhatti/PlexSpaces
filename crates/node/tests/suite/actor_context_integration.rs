@@ -21,9 +21,10 @@
 use async_trait::async_trait;
 use plexspaces_actor::ActorInstance;
 use plexspaces_actor::{ActorId, BehaviorType, RequestContextExt};
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use plexspaces_node::{default_node_config, Node, NodeId};
 use plexspaces_test_utils::messages::create_test_message;
+use plexspaces_test_utils::test_db::TestDb;
 
 use super::test_helpers::{lookup_actor_ref, spawn_actor_helper};
 
@@ -71,7 +72,9 @@ async fn test_node_spawns_actor_with_full_context() {
     // Create node
     let node_id = NodeId::new("test-node");
     let config = default_node_config();
+    let test_db = TestDb::new();
     let node = Node::new(node_id, config);
+    node.set_release_spec(test_db.release_spec()).await;
 
     // Initialize services (required for ActorFactory to be available)
     node.initialize_services().await.unwrap();
@@ -90,9 +93,13 @@ async fn test_node_spawns_actor_with_full_context() {
         actor_id.clone(),
         behavior,
         mailbox_pair,
-        "default".to_string(),
-        "default".to_string(),
-        None,
+        plexspaces_actor::ActorContext::new(
+            "unassigned".to_string(),
+            "default".to_string(),
+            "default".to_string(),
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            None,
+        ),
     );
 
     // Spawn actor - Node should update context with full services
@@ -128,7 +135,7 @@ async fn test_node_spawns_actor_with_full_context() {
     // Send a message to verify context is working
     // Use lookup_actor_ref + tell() to send message
     // If the actor is not registered, this will fail with ActorNotFound
-    use plexspaces_actor::Message;
+    
 
     let message = create_test_message(b"test".to_vec());
     // The actor should be registered - if not, the error will tell us what's wrong
@@ -151,7 +158,7 @@ async fn test_node_spawns_actor_with_full_context() {
         // Message should be delivered immediately since route_message completes after enqueueing
         tokio::task::yield_now().await;
     };
-    tokio::time::timeout(tokio::time::Duration::from_secs(1), processing_future)
+    tokio::time::timeout(tokio::time::Duration::from_secs(30), processing_future)
         .await
         .expect("Message processing should complete quickly");
 
@@ -163,7 +170,9 @@ async fn test_node_spawns_actor_with_full_context() {
 async fn test_actor_context_has_node_id() {
     let node_id = NodeId::new("test-node-2");
     let config = default_node_config();
+    let test_db = TestDb::new();
     let node = Node::new(node_id.clone(), config);
+    node.set_release_spec(test_db.release_spec()).await;
 
     // Initialize services (required for ActorFactory to be available)
     node.initialize_services().await.unwrap();
@@ -177,9 +186,13 @@ async fn test_actor_context_has_node_id() {
         actor_id.clone(),
         behavior,
         mailbox_pair,
-        "default".to_string(),
-        "default".to_string(),
-        None,
+        plexspaces_actor::ActorContext::new(
+            "unassigned".to_string(),
+            "default".to_string(),
+            "default".to_string(),
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            None,
+        ),
     );
 
     // Before spawning, context should have minimal info

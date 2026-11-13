@@ -5,59 +5,73 @@
 // - TupleSpaces: Coordination primitives (Linda model)
 // - Services: Microservices and gRPC endpoints
 //
-// All functions use `payload = list<u8>` for structured input/output (JSON-encoded).
+// All functions use `payload = list<u8>` for structured input/output, encoded as protobuf
+// messages from proto/plexspaces/v1/registry/object_registry.proto (not JSON).
 // This keeps flat param counts below the canonical-ABI indirect-lowering threshold (16)
 // and aligns all SDK languages on the same wire format.
+//
+// The host runs every call as the calling actor's tenant and in the namespace the actor's
+// application was deployed under. A namespace named in a request is ignored: the deployed
+// namespace is always used, so a guest cannot read or write another namespace's objects.
 
 interface registry {
     use types.{payload, actor-error};
 
     /// Register an object (actor, tuplespace, or service).
     ///
-    /// `request` is a JSON-encoded object with fields:
-    ///   object_id: string, object_type: string, grpc_address: string,
-    ///   object_category?: string, capabilities?: string[], labels?: {key,value}[],
-    ///   tenant_id?: string, namespace?: string, alias?: string
+    /// `request` is a protobuf-encoded `RegisterRequest`. Its `registration` field
+    /// (`ObjectRegistration`) is required and carries object_id, object_type (the
+    /// `ObjectType` enum), grpc_address, object_category, capabilities, labels
+    /// (`repeated string`), namespace, alias and so on. An empty grpc_address is filled
+    /// with the node's own gRPC address.
     register: func(request: payload) -> result<_, actor-error>;
 
     /// Unregister an object.
     ///
-    /// `request` is a JSON-encoded object with fields:
-    ///   object_type: string, object_id: string,
-    ///   tenant_id?: string, namespace?: string
+    /// `request` is a protobuf-encoded `UnregisterRequest` (object_id, object_type as the
+    /// `ObjectType` enum, namespace).
     unregister: func(request: payload) -> result<_, actor-error>;
 
     /// Lookup a specific object by ID.
     ///
-    /// `request` is a JSON-encoded object with fields:
-    ///   object_type: string, object_id: string,
-    ///   tenant_id?: string, namespace?: string
+    /// `request` is a protobuf-encoded `LookupRequest` (object_id, object_type as the
+    /// `ObjectType` enum, namespace). A non-empty `alias` field looks the object up by
+    /// alias instead.
     ///
-    /// Returns JSON-encoded `object-registration` or null if not found.
+    /// Returns a protobuf-encoded `LookupResponse` (`found` and `registration`), or an
+    /// empty payload if the object is not found.
     lookup: func(request: payload) -> result<payload, actor-error>;
 
     /// Discover objects with optional filtering.
     ///
-    /// `request` is a JSON-encoded object with optional fields:
-    ///   object_type?: string, object_category?: string,
-    ///   capabilities?: string[], labels?: string[],
-    ///   health_status?: string, offset?: u32, limit?: u32,
-    ///   tenant_id?: string, namespace?: string
+    /// `request` is a protobuf-encoded `DiscoverRequest`; every filter is optional
+    /// (object_type as the `ObjectType` enum, object_category, capabilities, labels,
+    /// health_status / health_statuses). The request's namespace and tenant_id are ignored:
+    /// the search is scoped to the caller's tenant and deployed namespace. The `node_id` and
+    /// `max_heartbeat_age` filters are not supported and are rejected with `invalid-input`,
+    /// as are `sort_by` / `descending` (results come in registry-key order), a malformed
+    /// `page_token`, a negative `page_size`, and an `object_type` or health status value this
+    /// host does not know (an unknown filter value is never dropped, since that would widen the
+    /// result).
+    /// Results are paged: `page_size` (0 selects the default 100; a larger value is clamped to
+    /// 1000) and `page_token` select the page.
     ///
-    /// Returns JSON-encoded array of `object-registration`.
+    /// Returns a protobuf-encoded `DiscoverResponse` (`registrations`, `total_count`,
+    /// `next_page_token`, `has_more`). `total_count` is the number of registrations in this
+    /// page, not of all matches. Pass `next_page_token` back as `page_token` while
+    /// `has_more` is true.
     discover: func(request: payload) -> result<payload, actor-error>;
 
     /// Update the heartbeat for a registered object.
     ///
-    /// `request` is a JSON-encoded object with fields:
-    ///   object_type: string, object_id: string,
-    ///   tenant_id?: string, namespace?: string
+    /// `request` is a protobuf-encoded `HeartbeatRequest` (object_id, object_type as the
+    /// `ObjectType` enum, namespace).
     heartbeat: func(request: payload) -> result<_, actor-error>;
 
     /// Lookup an object by alias (Orleans grain directory pattern).
     ///
     /// `alias` format: "{actor_type}:{name}:{namespace}:{tenant_id}"
     ///
-    /// Returns JSON-encoded `object-registration` or null if not found.
+    /// Returns a protobuf-encoded `LookupResponse`, or an empty payload if not found.
     lookup-by-alias: func(alias: string) -> result<payload, actor-error>;
 }

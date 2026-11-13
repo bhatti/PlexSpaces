@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+#
+# This file is part of PlexSpaces.
+
+# Shared workspace target directory (CLAUDE.md "Examples: Shared target directory"): the
+# framework is built once for every example.
+[build]
+target-dir = "../../../../target"

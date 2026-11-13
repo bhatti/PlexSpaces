@@ -10,12 +10,20 @@ pub mod helpers_tests;
 #[cfg(feature = "sql-backend")]
 pub mod integration_tests;
 #[cfg(feature = "sql-backend")]
+pub mod repository_scenarios;
+#[cfg(feature = "sql-backend")]
 pub mod repository_tests;
+#[cfg(feature = "sql-backend")]
+pub mod postgres_tests;
+#[cfg(feature = "sql-backend")]
+pub mod service_scenarios;
 #[cfg(feature = "sql-backend")]
 pub mod service_tests;
 
 #[cfg(feature = "ddb-backend")]
 pub mod ddb_repository_integration_tests;
 
-#[cfg(feature = "server")]
-pub mod http_handler_tests;
+#[cfg(all(feature = "server", feature = "sql-backend"))]
+pub mod grpc_tests;
+#[cfg(all(feature = "server", feature = "sql-backend"))]
+pub mod http_axum_tests;

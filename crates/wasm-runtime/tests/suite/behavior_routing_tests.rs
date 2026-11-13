@@ -150,7 +150,7 @@ async fn test_genserver_routes_call_to_handle_request() {
         module,
         ActorId::new("genserver-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -167,9 +167,12 @@ async fn test_genserver_routes_call_to_handle_request() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -203,7 +206,7 @@ async fn test_genevent_routes_cast_to_handle_event() {
         module,
         ActorId::new("genevent-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -220,9 +223,12 @@ async fn test_genevent_routes_cast_to_handle_event() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -255,7 +261,7 @@ async fn test_genevent_routes_info_to_handle_event() {
         module,
         ActorId::new("genevent-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -272,9 +278,12 @@ async fn test_genevent_routes_info_to_handle_event() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -306,7 +315,7 @@ async fn test_genfsm_routes_to_handle_transition() {
         module,
         ActorId::new("genfsm-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -323,9 +332,12 @@ async fn test_genfsm_routes_to_handle_transition() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -358,7 +370,7 @@ async fn test_fallback_to_handle_message() {
         module,
         ActorId::new("fallback-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -375,9 +387,12 @@ async fn test_fallback_to_handle_message() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -409,7 +424,7 @@ async fn test_genserver_fallback_on_missing_handle_request() {
         module,
         ActorId::new("fallback-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -426,9 +441,12 @@ async fn test_genserver_fallback_on_missing_handle_request() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");

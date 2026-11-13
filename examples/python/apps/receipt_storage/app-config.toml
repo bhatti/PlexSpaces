@@ -1,6 +1,4 @@
-name = "receipt-storage-test"
 version = "1.0.0"
-tenant_id = "default"
 
 [supervisor]
 strategy = "one_for_one"

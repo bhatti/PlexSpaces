@@ -1,72 +1,38 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+#
+# Stops the four genomics-pipeline nodes with SIGTERM, node 1 first (it dials the others), and
+# waits for each to exit within its shutdown bound. A node that does not exit is reported and
+# left running (never SIGKILLed): that is a shutdown bug to look at, not to hide.
 
-set -e
+set -uo pipefail
 
-# Colors for output
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m' # No Color
+RUN_DIR="${GENOMICS_RUN_DIR:-/tmp/genomics-pipeline}"
+EXIT_ATTEMPTS="${EXIT_ATTEMPTS:-250}"   # x 0.2 s = 50 s (global shutdown bound 30 s + margin)
+status=0
 
-echo -e "${BLUE}=== Stopping Genomics Pipeline Multi-Node Cluster ===${NC}"
+for n in 1 2 3 4; do
+  pid_file="$RUN_DIR/node$n.pid"
+  [ -f "$pid_file" ] || continue
+  pid="$(cat "$pid_file")"
+  # A pid file can outlive its node; only signal a live process that is a genomics-node, never
+  # an unrelated process that reused the pid.
+  if kill -0 "$pid" 2>/dev/null && [ "$(ps -p "$pid" -o comm= 2>/dev/null | xargs basename 2>/dev/null)" = "genomics-node" ]; then
+    echo "Stopping node $n (PID $pid) ..."
+    kill -TERM "$pid"
+    attempt=0
+    while kill -0 "$pid" 2>/dev/null; do
+      attempt=$((attempt + 1))
+      if [ "$attempt" -ge "$EXIT_ATTEMPTS" ]; then
+        echo "ERROR: node $n (PID $pid) did not exit after SIGTERM; see $RUN_DIR/node$n.log" >&2
+        status=1
+        break
+      fi
+      sleep 0.2
+    done
+  fi
+  [ "$status" -eq 0 ] && rm -f "$pid_file"
+done
 
-PID_DIR="/tmp/genomics-pipeline"
-
-# Check if cluster is running
-if [ ! -d "$PID_DIR" ] || [ ! -f "$PID_DIR/coordinator.pid" ]; then
-    echo -e "${YELLOW}No running cluster found${NC}"
-    exit 0
-fi
-
-# Stop nodes in reverse order (coordinator first, workers last)
-stop_node() {
-    local node=$1
-    local pid_file="$PID_DIR/$node.pid"
-
-    if [ -f "$pid_file" ]; then
-        PID=$(cat "$pid_file")
-        if ps -p $PID > /dev/null 2>&1; then
-            echo -e "${BLUE}Stopping $node (PID: $PID)...${NC}"
-            kill -TERM $PID || true
-
-            # Wait for graceful shutdown (max 10 seconds)
-            for i in {1..10}; do
-                if ! ps -p $PID > /dev/null 2>&1; then
-                    echo -e "${GREEN}  ✓ $node stopped${NC}"
-                    rm -f "$pid_file"
-                    return 0
-                fi
-                sleep 1
-            done
-
-            # Force kill if still running
-            if ps -p $PID > /dev/null 2>&1; then
-                echo -e "${YELLOW}  Force killing $node...${NC}"
-                kill -9 $PID || true
-                sleep 1
-            fi
-
-            echo -e "${GREEN}  ✓ $node stopped${NC}"
-            rm -f "$pid_file"
-        else
-            echo -e "${YELLOW}  $node not running (stale PID file)${NC}"
-            rm -f "$pid_file"
-        fi
-    fi
-}
-
-# Stop in order: coordinator, workers, then leaf nodes
-stop_node "coordinator"
-sleep 1
-stop_node "node2"
-stop_node "node3"
-stop_node "node4"
-
-# Clean up PID directory
-rm -rf "$PID_DIR"
-
-echo ""
-echo -e "${GREEN}✅ Multi-node cluster stopped successfully${NC}"
+exit "$status"

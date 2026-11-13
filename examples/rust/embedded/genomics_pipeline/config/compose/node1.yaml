@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+#
+# This file is part of PlexSpaces.
+
+# Docker Compose variant of ../node1.yaml (coordinator): binds 0.0.0.0 inside the container and
+# dials the other nodes by their compose host names. Authentication is on; the shared ES256 key
+# is mounted at /run/secrets/jwt_key (docker-compose.yml).
+
+name: genomics-pipeline
+version: 0.1.0
+description: "Genomics pipeline, node 1 (coordinator), docker compose"
+
+node:
+  id: genomics-node-1
+  listen_addr: 0.0.0.0:8000
+  cluster_seed_nodes:
+    - genomics-node2:8001
+    - genomics-node3:8002
+    - genomics-node4:8003
+
+runtime:
+  grpc:
+    enabled: true
+    # The address this node ADVERTISES to peers (the bind address is node.listen_addr): the
+    # compose host name, not 0.0.0.0, which peers would dial as localhost.
+    address: genomics-node1:8000
+    max_connections: 100
+    keepalive_interval_seconds: 30
+    middleware: []
+
+  health:
+    heartbeat_interval_seconds: 5
+    heartbeat_timeout_seconds: 30
+    registry_url: ""
+
+  security:
+    # The node token travels in plaintext inside the private compose network: local demo only.
+    allow_insecure_node_transport: true
+    jwt:
+      enable_jwt: true
+      private_key_pem: ""
+      private_key_file: ""   # reads PLEXSPACES_JWT_PRIVATE_KEY_FILE
+    mtls:
+      enable_mtls: false
+    disable_auth: false
+
+system_applications: []
+
+applications: []
+
+env: {}
+
+shutdown:
+  global_timeout_seconds: 30
+  grace_period_seconds: 25
+  grpc_drain_timeout_seconds: 10

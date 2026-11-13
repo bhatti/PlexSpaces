@@ -653,7 +653,7 @@ message ActorConfig {
   // - StatelessWorkerConfig (Orleans-inspired worker pools)
   // - DataParallelConfig (CRDT-based coordination-free parallelism)
   //
-  // See PROTO_FIRST_AUDIT.md for why execution modes were removed.
+  // See archived_docs/PROTO_FIRST_AUDIT.md for why there are no execution modes.
 
   // Schema version of properties map for configuration evolution
   //
@@ -787,17 +787,15 @@ message DataParallelConfig {
     lte: 1000000000
   }];
 
-  reserved 3;
-  reserved "shard_id"; // Removed: shard identity is index in ShardGroup.shard_actor_ids
 
   // Partitioning strategy
-  PartitionStrategy partition_strategy = 4;
+  PartitionStrategy partition_strategy = 3;
 
   // Rebalancing policy
-  RebalancePolicy rebalance_policy = 5;
+  RebalancePolicy rebalance_policy = 4;
 
   // Node placement for multi-node leader-worker (same_node, from_registry, node_ids)
-  NodePlacement placement = 6;
+  NodePlacement placement = 5;
 }
 
 // ============================================================================
@@ -816,6 +814,8 @@ message ShardGroup {
   google.protobuf.Timestamp created_at = 5;
   map<string, string> metadata = 6;
   RebalanceStatus rebalance_status = 7;
+  // Highest completed barrier round per barrier_id (see BarrierShardGroupRequest.round)
+  map<string, uint64> barrier_rounds = 8;
 }
 
 enum ShardGroupState {
@@ -1370,6 +1370,15 @@ message AllReduceShardGroupResponse {
   ScatterGatherStats stats = 4;
 }
 
+// Drains the mailboxes of a shard group: each shard acknowledges the barrier message in mailbox
+// order, so an ack proves every message sent to that shard earlier has been processed. The
+// barrier is a per-coordinator drain, not a rendezvous between coordinators: concurrent callers
+// each run their own drain and none waits for another. The group is looked up in the caller's
+// tenant and namespace (NOT_FOUND otherwise).
+//
+// Errors: INVALID_ARGUMENT (empty barrier_id, min_acks above the shard count),
+// NOT_FOUND (unknown group), FAILED_PRECONDITION (group without shards, out-of-sequence round,
+// or fewer than the required acks within the timeout; a failed barrier records no round).
 message BarrierShardGroupRequest {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -1396,8 +1405,18 @@ message BarrierShardGroupRequest {
       max_len: 255
     }
   ];
+  // Round to run for this barrier_id. Rounds are sequential: the framework accepts the round after
+  // the last completed one, or the last completed one again (an idempotent retry). 0 means "the
+  // next round". Any other value is rejected with FAILED_PRECONDITION.
+  // The round is resolved against the group state when the request arrives and recorded (never
+  // lowered) only when the barrier succeeds. Coordinators that pass the same explicit round, or 0
+  // while that round is still the next one, run the same round and all succeed; a coordinator
+  // that sends 0 after another's round completed gets the following round.
   uint64 round = 4;
+  // Time each shard has to ack; the barrier returns as soon as min_acks shards have acked.
   google.protobuf.Duration timeout = 5;
+  // Shards that must arrive; 0 means every shard in the group. The barrier returns once this many
+  // have acked and cancels the wait for the others, which are reported in missing_shard_ids.
   uint32 min_acks = 6;
 }
 
@@ -1411,6 +1430,14 @@ message BarrierShardGroupResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   repeated ShardQueryResponse shard_responses = 2;
   ScatterGatherStats stats = 3;
+  // Round that completed
+  uint64 round = 4;
+  // Shards that acked by the time the barrier returned (at least min_acks); every message sent
+  // to them before the barrier has been processed
+  uint32 arrived_shards = 5;
+  // Actor IDs of shards that had not acked when the barrier returned (only non-empty when
+  // min_acks < shard count)
+  repeated string missing_shard_ids = 6;
 }
 
 // Scale shard group (add/remove shards with rebalancing)
@@ -1975,6 +2002,10 @@ message ActorLifecycleEvent {
 
   // When event occurred
   google.protobuf.Timestamp timestamp = 2 [(google.api.field_behavior) = REQUIRED];
+
+  // Tenant the actor belongs to. Subscribers receive only the events of their own tenant;
+  // only the system scope sees every tenant's events.
+  string tenant_id = 3 [(buf.validate.field).string.max_len = 255];
 
   // Event-specific data (oneof ensures type safety)
   oneof event_type {
@@ -3475,21 +3506,15 @@ message VirtualActorLifecycle {
   // Last time actor was activated (loaded into memory)
   google.protobuf.Timestamp last_activated = 1;
 
-  // Last time actor received a message or performed an operation
-  google.protobuf.Timestamp last_accessed = 2;
-
   // Idle timeout before deactivation (from facet config)
-  google.protobuf.Duration idle_timeout = 3;
+  google.protobuf.Duration idle_timeout = 2;
 
   // Number of times this actor has been activated
-  uint32 activation_count = 4;
-
-  // Is currently activating (prevents duplicate activations)
-  bool is_activating = 5;
+  uint32 activation_count = 3;
 
   // Messages queued during activation (processed after activation completes)
   // Note: This is a simplified representation - actual queue is in Node
-  uint32 pending_message_count = 6;
+  uint32 pending_message_count = 4;
 }
 
 // Virtual Actor Configuration (for VirtualActorFacet)

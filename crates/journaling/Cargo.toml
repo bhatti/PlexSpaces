@@ -29,7 +29,6 @@ authors = ["Shahzad A. Bhatti <bhatti@plexobject.com>"]
 plexspaces-common = { path = "../common" }
 plexspaces-service-traits = { path = "../service-traits" }
 plexspaces-proto = { path = "../proto" }
-plexspaces-mailbox = { path = "../mailbox" }
 plexspaces-facet = { path = "../facet" }
 
 # Async runtime
@@ -38,7 +37,7 @@ async-trait = { workspace = true }
 
 # Database backends (all optional)
 sqlx = { workspace = true, optional = true }
-redis = { version = "0.24", features = ["tokio-comp", "connection-manager"], optional = true }
+plexspaces-db = { path = "../../db", optional = true }
 aws-sdk-dynamodb = { version = "1", optional = true }
 aws-config = { version = "1", optional = true }
 
@@ -52,16 +51,13 @@ serde_json = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 
-# Distributed locking (optional feature)
-plexspaces-locks = { path = "../locks", optional = true }
-
 # Error handling
 thiserror = { workspace = true }
 
 # Utilities
 ulid = { workspace = true }
 tracing = { workspace = true }
-chrono = { workspace = true }
+chrono = { workspace = true, optional = true }
 
 # JSON Schema validation (full draft-7) — used by SchemaValidationFacet
 jsonschema = { version = "0.17", default-features = false }
@@ -73,20 +69,16 @@ metrics = "0.23"
 default = ["sqlite-backend"]
 
 # Backend features
-postgres-backend = ["sqlx", "sqlx/postgres"]
-redis-backend = ["redis"]
-sqlite-backend = ["sqlx", "sqlx/sqlite"]
+postgres-backend = ["sqlx", "sqlx/postgres", "dep:chrono"]
+sqlite-backend = ["sqlx", "sqlx/sqlite", "dep:plexspaces-db"]
 ddb-backend = ["aws-sdk-dynamodb", "aws-config"]
-
-# Distributed locking (for multi-node timer protection)
-locks = ["plexspaces-locks"]
 
 # Compression features
 compression-zstd = ["zstd"]
 compression-snappy = ["snap"]
 
 # All backends
-all-backends = ["postgres-backend", "redis-backend", "sqlite-backend", "ddb-backend"]
+all-backends = ["postgres-backend", "sqlite-backend", "ddb-backend"]
 
 # All compression
 all-compression = ["compression-zstd", "compression-snappy"]
@@ -95,10 +87,14 @@ all-compression = ["compression-zstd", "compression-snappy"]
 full = ["all-backends", "all-compression"]
 
 [dev-dependencies]
-plexspaces-services = { path = "../services" }
+plexspaces-test-utils = { workspace = true }
+tempfile = { workspace = true }
+metrics-util = { version = "0.17", default-features = false, features = ["debugging"] }  # Counter label assertions in unit tests
+plexspaces-db = { path = "../../db" }  # Applies the PostgreSQL migrations in the ignored Postgres tests
 plexspaces-node = { path = "../node" }
-tokio-test = "0.4"
-plexspaces-actor = { path = "../actor" }
-plexspaces-locks = { path = "../locks" }  # For facet factory tests
-# Test helpers for checking DynamoDB Local availability
+plexspaces-actor = { path = "../actor", features = ["test-support"] }
+plexspaces-channel = { workspace = true, features = ["mailbox"] }  # mailbox pairs for actor replay tests
+# Test helpers: AWS local env setup and DynamoDB Local endpoint
 plexspaces-common = { path = "../common", features = ["test-helpers"] }
+# Paused-clock tests (start_paused, time::advance) for timer and virtual actor facets
+tokio = { workspace = true, features = ["test-util"] }

@@ -1,10 +1,4 @@
-# Archived: Service links / WIT design notes
-
-**Superseded by:** [`docs/wit-design.md`](../docs/wit-design.md) (canonical WIT interface and service-link architecture), [`docs/services.md`](../docs/services.md) (operations), [`component-services-design.md`](component-services-design.md) (internal design), and [`component-services-roadmap.md`](component-services-roadmap.md) (implementation phases).
-
-The remainder of this file is kept for historical reference only.
-
----
+**Related:** [`services.md`](services.md) (operations: service links, facets, ObjectRegistry discovery). Earlier design drafts (component-services design and roadmap) are archived, historical only, and not published.
 
 # Service links, outbound clients, and Wasm boundaries
 
@@ -25,16 +19,16 @@ This document describes how PlexSpaces models **declarative external dependencie
 | Static catalog entry | `ServiceLinkConfig` in `RuntimeConfig.service_links` |
 | App requirement | `ApplicationServiceLinkRequirement` in `ApplicationSpec.required_service_links` |
 | Merged timeouts / retry / breaker | `ClientTransportPolicy`; optional `RuntimeConfig.outbound_policy_templates` |
-| Wire transport | `OutboundTransport` (`HTTP`, `GRPC`, `CHANNEL`) — **HTTP client path is implemented**; gRPC channel-by-link is planned (see archived `wit-plan.md`). |
+| Wire transport | `OutboundTransport` (`HTTP`, `GRPC`, `CHANNEL`) — **HTTP client path is implemented**; gRPC channel-by-link is planned (see the archived WIT plan, not published). |
 
 `ObjectRegistration.grpc_address` is the **primary connect URI** (HTTP(S) origin or gRPC endpoint), not “gRPC-only” in meaning.
 
 ## Data flow
 
-1. **Declare** — Operators add `[[runtime.service_links]]` in `release.toml` (see `plexspaces_common::release_parser`). Applications declare `[[applications.required_service_links]]`.
+1. **Declare** — Operators add `runtime.service_links` entries in `release.yaml`. Applications declare `required_service_links` in their `applications` entry.
 2. **Validate** — Deploy merges app spec with node `RuntimeConfig`; `plexspaces_http_client::validate_application_service_links` ensures every required link exists and optional policy templates are defined.
 3. **Resolve** — `ServiceLocator` exposes `OutboundHttpClient` built from merged `ClientTransportPolicy` per link (`plexspaces-http-client`).
-4. **Optional discovery** — If `publish_to_registry` is true, the node registers an `ObjectTypeService` row via `object_registry_helpers::register_outbound_service_link` (metadata labels `plexspaces.link_name`, `plexspaces.transport`).
+4. **Optional discovery** — If `publish_to_registry` is true, the node registers an `ObjectTypeService` row via `object_registrations::register_outbound_service_link` (metadata labels `plexspaces.link_name`, `plexspaces.transport`).
 
 ## Traits and layering (Rust)
 
@@ -70,8 +64,8 @@ Avoid duplicate registries: one **ObjectRegistry** with documented labels for li
 | Policy enforcement | Central host (preferred) | Per-SDK divergent stacks |
 | Link resolution | Config-only | Config + ObjectRegistry publish |
 
-## References (historical)
+## References
 
-- Polyglot model: [`docs/polyglot.md`](../docs/polyglot.md)
-- Architecture: [`docs/architecture.md`](../docs/architecture.md)
-- Examples: `examples/*/apps/components/`
+- Polyglot model: [`polyglot.md`](polyglot.md)
+- Architecture: [`architecture.md`](architecture.md)
+- Examples: the `weather_actor` example (`examples/{go,python,rust,typescript}/apps/weather_actor/`) uses an outbound service link

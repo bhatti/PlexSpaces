@@ -1,6 +1,4 @@
-name = "ts-ai-monitor-link-supervision"
 version = "1.0.0"
-tenant_id = "default"
 seed_nodes = ["localhost:8091", "localhost:8094"]
 
 [supervisor]
@@ -63,4 +61,3 @@ behavior_kind = "GenEvent"
 facets = [
   { type = "virtual_actor", priority = 100, config = { idle_timeout = "60m", activation_strategy = "lazy" } }
 ]
-tenant_id = "default"

@@ -266,6 +266,8 @@ pub enum BehaviorErrorCode {
     BehaviorErrorUnsupportedMessage = 2,
     BehaviorErrorTransitionFailed = 3,
     BehaviorErrorProcessingError = 4,
+    /// Runtime instance can no longer run; the actor must restart
+    BehaviorErrorInstancePoisoned = 5,
 }
 impl BehaviorErrorCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -279,6 +281,7 @@ impl BehaviorErrorCode {
             BehaviorErrorCode::BehaviorErrorUnsupportedMessage => "BEHAVIOR_ERROR_UNSUPPORTED_MESSAGE",
             BehaviorErrorCode::BehaviorErrorTransitionFailed => "BEHAVIOR_ERROR_TRANSITION_FAILED",
             BehaviorErrorCode::BehaviorErrorProcessingError => "BEHAVIOR_ERROR_PROCESSING_ERROR",
+            BehaviorErrorCode::BehaviorErrorInstancePoisoned => "BEHAVIOR_ERROR_INSTANCE_POISONED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -289,6 +292,7 @@ impl BehaviorErrorCode {
             "BEHAVIOR_ERROR_UNSUPPORTED_MESSAGE" => Some(Self::BehaviorErrorUnsupportedMessage),
             "BEHAVIOR_ERROR_TRANSITION_FAILED" => Some(Self::BehaviorErrorTransitionFailed),
             "BEHAVIOR_ERROR_PROCESSING_ERROR" => Some(Self::BehaviorErrorProcessingError),
+            "BEHAVIOR_ERROR_INSTANCE_POISONED" => Some(Self::BehaviorErrorInstancePoisoned),
             _ => None,
         }
     }
@@ -794,7 +798,7 @@ pub struct ActorConfig {
     // - StatelessWorkerConfig (Orleans-inspired worker pools)
     // - DataParallelConfig (CRDT-based coordination-free parallelism)
     //
-    // See PROTO_FIRST_AUDIT.md for why execution modes were removed.
+    // See archived_docs/PROTO_FIRST_AUDIT.md for why there are no execution modes.
 
     /// Schema version of properties map for configuration evolution
     ///
@@ -892,13 +896,13 @@ pub struct DataParallelConfig {
     #[prost(uint32, tag="2")]
     pub shard_count: u32,
     /// Partitioning strategy
-    #[prost(enumeration="PartitionStrategy", tag="4")]
+    #[prost(enumeration="PartitionStrategy", tag="3")]
     pub partition_strategy: i32,
     /// Rebalancing policy
-    #[prost(enumeration="RebalancePolicy", tag="5")]
+    #[prost(enumeration="RebalancePolicy", tag="4")]
     pub rebalance_policy: i32,
     /// Node placement for multi-node leader-worker (same_node, from_registry, node_ids)
-    #[prost(message, optional, tag="6")]
+    #[prost(message, optional, tag="5")]
     pub placement: ::core::option::Option<NodePlacement>,
 }
 // ============================================================================
@@ -927,6 +931,9 @@ pub struct ShardGroup {
     pub metadata: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
     #[prost(message, optional, tag="7")]
     pub rebalance_status: ::core::option::Option<RebalanceStatus>,
+    /// Highest completed barrier round per barrier_id (see BarrierShardGroupRequest.round)
+    #[prost(map="string, uint64", tag="8")]
+    pub barrier_rounds: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
 }
 /// Rebalancing status for shard groups
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -1322,6 +1329,15 @@ pub struct AllReduceShardGroupResponse {
     #[prost(message, optional, tag="4")]
     pub stats: ::core::option::Option<ScatterGatherStats>,
 }
+/// Drains the mailboxes of a shard group: each shard acknowledges the barrier message in mailbox
+/// order, so an ack proves every message sent to that shard earlier has been processed. The
+/// barrier is a per-coordinator drain, not a rendezvous between coordinators: concurrent callers
+/// each run their own drain and none waits for another. The group is looked up in the caller's
+/// tenant and namespace (NOT_FOUND otherwise).
+///
+/// Errors: INVALID_ARGUMENT (empty barrier_id, min_acks above the shard count),
+/// NOT_FOUND (unknown group), FAILED_PRECONDITION (group without shards, out-of-sequence round,
+/// or fewer than the required acks within the timeout; a failed barrier records no round).
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BarrierShardGroupRequest {
@@ -1331,10 +1347,20 @@ pub struct BarrierShardGroupRequest {
     pub group_id: ::prost::alloc::string::String,
     #[prost(string, tag="3")]
     pub barrier_id: ::prost::alloc::string::String,
+    /// Round to run for this barrier_id. Rounds are sequential: the framework accepts the round after
+    /// the last completed one, or the last completed one again (an idempotent retry). 0 means "the
+    /// next round". Any other value is rejected with FAILED_PRECONDITION.
+    /// The round is resolved against the group state when the request arrives and recorded (never
+    /// lowered) only when the barrier succeeds. Coordinators that pass the same explicit round, or 0
+    /// while that round is still the next one, run the same round and all succeed; a coordinator
+    /// that sends 0 after another's round completed gets the following round.
     #[prost(uint64, tag="4")]
     pub round: u64,
+    /// Time each shard has to ack; the barrier returns as soon as min_acks shards have acked.
     #[prost(message, optional, tag="5")]
     pub timeout: ::core::option::Option<::prost_types::Duration>,
+    /// Shards that must arrive; 0 means every shard in the group. The barrier returns once this many
+    /// have acked and cancels the wait for the others, which are reported in missing_shard_ids.
     #[prost(uint32, tag="6")]
     pub min_acks: u32,
 }
@@ -1347,6 +1373,17 @@ pub struct BarrierShardGroupResponse {
     pub shard_responses: ::prost::alloc::vec::Vec<ShardQueryResponse>,
     #[prost(message, optional, tag="3")]
     pub stats: ::core::option::Option<ScatterGatherStats>,
+    /// Round that completed
+    #[prost(uint64, tag="4")]
+    pub round: u64,
+    /// Shards that acked by the time the barrier returned (at least min_acks); every message sent
+    /// to them before the barrier has been processed
+    #[prost(uint32, tag="5")]
+    pub arrived_shards: u32,
+    /// Actor IDs of shards that had not acked when the barrier returned (only non-empty when
+    /// min_acks < shard count)
+    #[prost(string, repeated, tag="6")]
+    pub missing_shard_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// Scale shard group (add/remove shards with rebalancing)
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -1678,6 +1715,10 @@ pub struct ActorLifecycleEvent {
     /// When event occurred
     #[prost(message, optional, tag="2")]
     pub timestamp: ::core::option::Option<::prost_types::Timestamp>,
+    /// Tenant the actor belongs to. Subscribers receive only the events of their own tenant;
+    /// only the system scope sees every tenant's events.
+    #[prost(string, tag="3")]
+    pub tenant_id: ::prost::alloc::string::String,
     /// Event-specific data (oneof ensures type safety)
     #[prost(oneof="actor_lifecycle_event::EventType", tags="10, 11, 12, 13, 14, 15, 16, 17")]
     pub event_type: ::core::option::Option<actor_lifecycle_event::EventType>,
@@ -2370,21 +2411,15 @@ pub struct VirtualActorLifecycle {
     /// Last time actor was activated (loaded into memory)
     #[prost(message, optional, tag="1")]
     pub last_activated: ::core::option::Option<::prost_types::Timestamp>,
-    /// Last time actor received a message or performed an operation
-    #[prost(message, optional, tag="2")]
-    pub last_accessed: ::core::option::Option<::prost_types::Timestamp>,
     /// Idle timeout before deactivation (from facet config)
-    #[prost(message, optional, tag="3")]
+    #[prost(message, optional, tag="2")]
     pub idle_timeout: ::core::option::Option<::prost_types::Duration>,
     /// Number of times this actor has been activated
-    #[prost(uint32, tag="4")]
+    #[prost(uint32, tag="3")]
     pub activation_count: u32,
-    /// Is currently activating (prevents duplicate activations)
-    #[prost(bool, tag="5")]
-    pub is_activating: bool,
     /// Messages queued during activation (processed after activation completes)
     /// Note: This is a simplified representation - actual queue is in Node
-    #[prost(uint32, tag="6")]
+    #[prost(uint32, tag="4")]
     pub pending_message_count: u32,
 }
 /// Virtual Actor Configuration (for VirtualActorFacet)
@@ -3404,35 +3439,6 @@ impl ActorHealthStatus {
         }
     }
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.actor.v1.tonic.rs");
 // @@protoc_insertion_point(module)

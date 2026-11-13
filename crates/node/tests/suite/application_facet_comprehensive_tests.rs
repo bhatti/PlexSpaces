@@ -33,17 +33,16 @@
 //! - Verify graceful shutdown with all facets
 
 use async_trait::async_trait;
+use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
-    ActorId, ApplicationManager, InitializableServiceLocator, RequestContext, RequestContextExt,
-    ServiceLocator,
+    ApplicationManager, RequestContext, RequestContextExt,
 };
 use plexspaces_application::{
-    Application, ApplicationError, ApplicationManagerImpl, ApplicationNode,
+    Application, ApplicationNode,
 };
 use plexspaces_facet::{Facet, FacetError, FacetFactory, FacetMetadata};
 use plexspaces_node::{Node, NodeBuilder};
-use plexspaces_proto::application::v1::{ApplicationSpec, ShutdownStrategy};
-use plexspaces_proto::common::v1::ActorIdentity;
+use plexspaces_proto::application::v1::ApplicationSpec;
 use plexspaces_proto::common::v1::Facet as ProtoFacet;
 use plexspaces_proto::supervision::v1::{
     ChildSpec, RestartPolicy, SupervisionStrategy, SupervisorSpec,
@@ -52,10 +51,15 @@ use prost_types::Duration as ProstDuration;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
+use tokio::time::Duration;
 
 fn app_ctx(name: &str) -> RequestContext {
-    RequestContext::new_without_auth(String::new(), name.to_string())
+    RequestContext::new_without_auth("test-tenant".to_string(), name.to_string())
+}
+
+/// Context of the tenant the tests deploy under, for operations that only name an application.
+fn ctx() -> RequestContext {
+    app_ctx("ns")
 }
 
 /// Facet factory for TimerFacet
@@ -72,11 +76,12 @@ impl FacetFactory for TimerFacetFactory {
             .and_then(|v| v.as_i64())
             .map(|p| p as i32)
             .unwrap_or(50);
-        Ok(Box::new(TimerFacet::new(
-            config,
-            priority,
-            self.service_locator.clone(),
-        )))
+        let actor_service = self
+            .service_locator
+            .get_actor_service()
+            .await
+            .ok_or_else(|| FacetError::InvalidConfig("ActorService not registered".to_string()))?;
+        Ok(Box::new(TimerFacet::new(config, priority, actor_service)))
     }
 
     fn metadata(&self) -> FacetMetadata {
@@ -90,9 +95,7 @@ impl FacetFactory for TimerFacetFactory {
 }
 
 /// Facet factory for ReminderFacet
-struct ReminderFacetFactory {
-    service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
-}
+struct ReminderFacetFactory;
 
 #[async_trait]
 impl FacetFactory for ReminderFacetFactory {
@@ -106,11 +109,12 @@ impl FacetFactory for ReminderFacetFactory {
         // Create ReminderFacet with SQLite :memory: storage for tests
         // ReminderFacet::new() takes Arc<S> where S: JournalStorage
         let storage = Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
+        // This test registers facets by hand, without the node's reminder dispatcher.
         Ok(Box::new(ReminderFacet::new(
             storage,
             config,
             priority,
-            self.service_locator.clone(),
+            Arc::new(tokio::sync::Notify::new()),
         )))
     }
 
@@ -163,7 +167,7 @@ impl FacetFactory for VirtualActorFacetFactory {
             .and_then(|v| v.as_i64())
             .map(|p| p as i32)
             .unwrap_or(200);
-        Ok(Box::new(VirtualActorFacet::new(config, priority)))
+        Ok(Box::new(VirtualActorFacet::new(config, priority)?))
     }
 
     fn metadata(&self) -> FacetMetadata {
@@ -194,9 +198,7 @@ async fn register_all_facet_factories(
     );
     new_registry.register(
         "reminder".to_string(),
-        Arc::new(ReminderFacetFactory {
-            service_locator: service_locator.clone(),
-        }),
+        Arc::new(ReminderFacetFactory),
     );
     new_registry.register("durability".to_string(), Arc::new(DurabilityFacetFactory));
     new_registry.register(
@@ -216,8 +218,14 @@ async fn register_all_facet_factories(
 /// multiple facet types in ChildSpec, all facets are attached correctly.
 #[tokio::test]
 async fn test_application_deploy_with_multiple_facet_types() {
+    let test_db = TestDb::new();
     // ARRANGE: Create node with FacetRegistry registered
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     node.initialize_services()
         .await
         .expect("Failed to initialize services");
@@ -270,15 +278,12 @@ async fn test_application_deploy_with_multiple_facet_types() {
 
     // Start application
     app_manager
-        .start("test-app-multi")
+        .start(&ctx(), "test-app-multi")
         .await
         .expect("Failed to start application");
 
-    // Wait for application to start
-    sleep(Duration::from_millis(500)).await;
-
     // ASSERT: Verify application is running
-    let app_state = app_manager.get_state("test-app-multi").await;
+    let app_state = app_manager.get_state(&ctx(), "test-app-multi").await;
     assert!(app_state.is_some(), "Application should be registered");
 
     // Verify metrics are recorded (check that metrics counters exist)
@@ -293,8 +298,14 @@ async fn test_application_deploy_with_multiple_facet_types() {
 /// are properly cleaned up and resources are released.
 #[tokio::test]
 async fn test_application_undeploy_with_multiple_facets_cleanup() {
+    let test_db = TestDb::new();
     // ARRANGE: Create node with FacetRegistry registered
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     node.initialize_services()
         .await
         .expect("Failed to initialize services");
@@ -347,24 +358,18 @@ async fn test_application_undeploy_with_multiple_facets_cleanup() {
 
     // Start application
     app_manager
-        .start("test-app-undeploy-multi")
+        .start(&ctx(), "test-app-undeploy-multi")
         .await
         .expect("Failed to start application");
 
-    // Wait for application to start
-    sleep(Duration::from_millis(500)).await;
-
     // ACT: Stop application (undeploy)
     app_manager
-        .stop("test-app-undeploy-multi", Duration::from_secs(5))
+        .stop(&ctx(), "test-app-undeploy-multi", Duration::from_secs(5))
         .await
         .expect("Failed to stop application");
 
-    // Wait for shutdown to complete
-    sleep(Duration::from_millis(500)).await;
-
     // ASSERT: Verify application is stopped
-    let app_state = app_manager.get_state("test-app-undeploy-multi").await;
+    let app_state = app_manager.get_state(&ctx(), "test-app-undeploy-multi").await;
     assert!(
         app_state.is_none()
             || matches!(app_state, Some(state) if state == plexspaces_proto::application::v1::ApplicationState::ApplicationStateStopped),
@@ -382,8 +387,14 @@ async fn test_application_undeploy_with_multiple_facets_cleanup() {
 /// Verify application deploy/undeploy with TimerFacet only.
 #[tokio::test]
 async fn test_application_with_timer_facet_only() {
+    let test_db = TestDb::new();
     // ARRANGE: Create node with FacetRegistry registered
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     node.initialize_services()
         .await
         .expect("Failed to initialize services");
@@ -443,24 +454,22 @@ async fn test_application_with_timer_facet_only() {
     app_manager.set_node_context(node_app_node.clone()).await;
 
     app_manager
-        .start("test-app-timer")
+        .start(&ctx(), "test-app-timer")
         .await
         .expect("Failed to start application");
-    sleep(Duration::from_millis(500)).await;
 
     // Verify running
-    let app_state = app_manager.get_state("test-app-timer").await;
+    let app_state = app_manager.get_state(&ctx(), "test-app-timer").await;
     assert!(app_state.is_some(), "Application should be registered");
 
     // Undeploy
     app_manager
-        .stop("test-app-timer", Duration::from_secs(5))
+        .stop(&ctx(), "test-app-timer", Duration::from_secs(5))
         .await
         .expect("Failed to stop application");
-    sleep(Duration::from_millis(500)).await;
 
     // Verify stopped
-    let app_state_after = app_manager.get_state("test-app-timer").await;
+    let app_state_after = app_manager.get_state(&ctx(), "test-app-timer").await;
     assert!(
         app_state_after.is_none()
             || matches!(app_state_after, Some(state) if state == plexspaces_proto::application::v1::ApplicationState::ApplicationStateStopped),
@@ -474,9 +483,15 @@ async fn test_application_with_timer_facet_only() {
 /// Verify application deploy/undeploy with ReminderFacet only.
 #[tokio::test]
 async fn test_application_with_reminder_facet_only() {
+    let test_db = TestDb::new();
     // Similar to test_application_with_timer_facet_only but with ReminderFacet
     // ARRANGE
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     node.initialize_services()
         .await
         .expect("Failed to initialize services");
@@ -488,9 +503,7 @@ async fn test_application_with_reminder_facet_only() {
     let mut new_registry = plexspaces_facet::FacetRegistry::new();
     new_registry.register(
         "reminder".to_string(),
-        Arc::new(ReminderFacetFactory {
-            service_locator: service_locator.clone(),
-        }),
+        Arc::new(ReminderFacetFactory),
     );
 
     let new_wrapper = Arc::new(FacetRegistryServiceWrapper::new(Arc::new(new_registry)));
@@ -535,21 +548,19 @@ async fn test_application_with_reminder_facet_only() {
     app_manager.set_node_context(node_app_node.clone()).await;
 
     app_manager
-        .start("test-app-reminder")
+        .start(&ctx(), "test-app-reminder")
         .await
         .expect("Failed to start application");
-    sleep(Duration::from_millis(500)).await;
 
-    let app_state = app_manager.get_state("test-app-reminder").await;
+    let app_state = app_manager.get_state(&ctx(), "test-app-reminder").await;
     assert!(app_state.is_some(), "Application should be registered");
 
     app_manager
-        .stop("test-app-reminder", Duration::from_secs(5))
+        .stop(&ctx(), "test-app-reminder", Duration::from_secs(5))
         .await
         .expect("Failed to stop application");
-    sleep(Duration::from_millis(500)).await;
 
-    let app_state_after = app_manager.get_state("test-app-reminder").await;
+    let app_state_after = app_manager.get_state(&ctx(), "test-app-reminder").await;
     assert!(
         app_state_after.is_none()
             || matches!(app_state_after, Some(state) if state == plexspaces_proto::application::v1::ApplicationState::ApplicationStateStopped),
@@ -563,8 +574,14 @@ async fn test_application_with_reminder_facet_only() {
 /// Verify application deploy/undeploy with DurabilityFacet only.
 #[tokio::test]
 async fn test_application_with_durability_facet_only() {
+    let test_db = TestDb::new();
     // Similar pattern but with DurabilityFacet
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     node.initialize_services()
         .await
         .expect("Failed to initialize services");
@@ -617,21 +634,19 @@ async fn test_application_with_durability_facet_only() {
     app_manager.set_node_context(node_app_node.clone()).await;
 
     app_manager
-        .start("test-app-durability")
+        .start(&ctx(), "test-app-durability")
         .await
         .expect("Failed to start application");
-    sleep(Duration::from_millis(500)).await;
 
-    let app_state = app_manager.get_state("test-app-durability").await;
+    let app_state = app_manager.get_state(&ctx(), "test-app-durability").await;
     assert!(app_state.is_some(), "Application should be registered");
 
     app_manager
-        .stop("test-app-durability", Duration::from_secs(5))
+        .stop(&ctx(), "test-app-durability", Duration::from_secs(5))
         .await
         .expect("Failed to stop application");
-    sleep(Duration::from_millis(500)).await;
 
-    let app_state_after = app_manager.get_state("test-app-durability").await;
+    let app_state_after = app_manager.get_state(&ctx(), "test-app-durability").await;
     assert!(
         app_state_after.is_none()
             || matches!(app_state_after, Some(state) if state == plexspaces_proto::application::v1::ApplicationState::ApplicationStateStopped),
@@ -645,8 +660,14 @@ async fn test_application_with_durability_facet_only() {
 /// Verify application deploy/undeploy with VirtualActorFacet only.
 #[tokio::test]
 async fn test_application_with_virtual_actor_facet_only() {
+    let test_db = TestDb::new();
     // Similar pattern but with VirtualActorFacet
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     node.initialize_services()
         .await
         .expect("Failed to initialize services");
@@ -702,21 +723,19 @@ async fn test_application_with_virtual_actor_facet_only() {
     app_manager.set_node_context(node_app_node.clone()).await;
 
     app_manager
-        .start("test-app-virtual")
+        .start(&ctx(), "test-app-virtual")
         .await
         .expect("Failed to start application");
-    sleep(Duration::from_millis(500)).await;
 
-    let app_state = app_manager.get_state("test-app-virtual").await;
+    let app_state = app_manager.get_state(&ctx(), "test-app-virtual").await;
     assert!(app_state.is_some(), "Application should be registered");
 
     app_manager
-        .stop("test-app-virtual", Duration::from_secs(5))
+        .stop(&ctx(), "test-app-virtual", Duration::from_secs(5))
         .await
         .expect("Failed to stop application");
-    sleep(Duration::from_millis(500)).await;
 
-    let app_state_after = app_manager.get_state("test-app-virtual").await;
+    let app_state_after = app_manager.get_state(&ctx(), "test-app-virtual").await;
     assert!(
         app_state_after.is_none()
             || matches!(app_state_after, Some(state) if state == plexspaces_proto::application::v1::ApplicationState::ApplicationStateStopped),
@@ -806,11 +825,11 @@ fn create_application_spec_with_multiple_facets(name: &str, version: &str) -> Ap
             seconds: 60,
             nanos: 0,
         }),
-        shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
         seed_nodes: vec![],
         required_service_links: vec![],
         metadata: None,
         static_mount: String::new(),
+        start_timeout: None,
     }
 }
 
@@ -866,11 +885,11 @@ fn create_application_spec_with_single_facet(
             seconds: 60,
             nanos: 0,
         }),
-        shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
         seed_nodes: vec![],
         required_service_links: vec![],
         metadata: None,
         static_mount: String::new(),
+        start_timeout: None,
     }
 }
 
@@ -907,8 +926,14 @@ async fn test_supervisor_shutdown_with_multiple_facets() {
 /// - Facet DOWN handling (on_down)
 #[tokio::test]
 async fn test_observability_metrics_for_facet_lifecycle() {
+    let test_db = TestDb::new();
     // ARRANGE: Create node with FacetRegistry registered
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     node.initialize_services()
         .await
         .expect("Failed to initialize services");
@@ -957,13 +982,12 @@ async fn test_observability_metrics_for_facet_lifecycle() {
 
     // Start application
     app_manager
-        .start("test-app-observability")
+        .start(&ctx(), "test-app-observability")
         .await
         .expect("Failed to start application");
-    sleep(Duration::from_millis(500)).await;
 
     // ASSERT: Verify application is running
-    let app_state = app_manager.get_state("test-app-observability").await;
+    let app_state = app_manager.get_state(&ctx(), "test-app-observability").await;
     assert!(app_state.is_some(), "Application should be registered");
 
     // Verify metrics are available (metrics are recorded by facets during lifecycle)
@@ -973,13 +997,12 @@ async fn test_observability_metrics_for_facet_lifecycle() {
 
     // Undeploy
     app_manager
-        .stop("test-app-observability", Duration::from_secs(5))
+        .stop(&ctx(), "test-app-observability", Duration::from_secs(5))
         .await
         .expect("Failed to stop application");
-    sleep(Duration::from_millis(500)).await;
 
     // Verify stopped
-    let app_state_after = app_manager.get_state("test-app-observability").await;
+    let app_state_after = app_manager.get_state(&ctx(), "test-app-observability").await;
     assert!(
         app_state_after.is_none()
             || matches!(app_state_after, Some(state) if state == plexspaces_proto::application::v1::ApplicationState::ApplicationStateStopped),
@@ -997,8 +1020,14 @@ async fn test_observability_metrics_for_facet_lifecycle() {
 /// - Application shutdown duration (plexspaces_application_shutdown_duration_seconds)
 #[tokio::test]
 async fn test_application_metrics_for_deploy_undeploy() {
+    let test_db = TestDb::new();
     // ARRANGE: Create node
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     node.initialize_services()
         .await
         .expect("Failed to initialize services");
@@ -1047,24 +1076,22 @@ async fn test_application_metrics_for_deploy_undeploy() {
 
     // Start application (should record startup metrics)
     app_manager
-        .start("test-app-metrics")
+        .start(&ctx(), "test-app-metrics")
         .await
         .expect("Failed to start application");
-    sleep(Duration::from_millis(500)).await;
 
     // Verify running
-    let app_state = app_manager.get_state("test-app-metrics").await;
+    let app_state = app_manager.get_state(&ctx(), "test-app-metrics").await;
     assert!(app_state.is_some(), "Application should be registered");
 
     // Stop application (should record shutdown metrics)
     app_manager
-        .stop("test-app-metrics", Duration::from_secs(5))
+        .stop(&ctx(), "test-app-metrics", Duration::from_secs(5))
         .await
         .expect("Failed to stop application");
-    sleep(Duration::from_millis(500)).await;
 
     // Verify stopped
-    let app_state_after = app_manager.get_state("test-app-metrics").await;
+    let app_state_after = app_manager.get_state(&ctx(), "test-app-metrics").await;
     assert!(
         app_state_after.is_none()
             || matches!(app_state_after, Some(state) if state == plexspaces_proto::application::v1::ApplicationState::ApplicationStateStopped),

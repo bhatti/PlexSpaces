@@ -2,8 +2,6 @@
 #
 # Requires the "weather-api" service link in RuntimeConfig.
 
-tenant_id = "default"
-
 [supervisor]
 strategy = "one_for_one"
 max_restarts = 10
@@ -11,7 +9,6 @@ max_restart_window_seconds = 60
 
 [[supervisor.children]]
 name = "weather"
-tenant_id = "default"
 actor_type = "weather"
 restart = "permanent"
 shutdown_timeout_seconds = 10
@@ -22,7 +19,6 @@ facets = [
   { type = "metrics", priority = 50 }
 ]
 
-[[applications.required_service_links]]
-name = "weather-api"
-description = "Outbound HTTP link to weather forecast API"
-tenant_id = "default"
+# Outbound HTTP link to the weather forecast API. http-fetch only reaches declared links.
+[[required_service_links]]
+link_name = "weather-api"

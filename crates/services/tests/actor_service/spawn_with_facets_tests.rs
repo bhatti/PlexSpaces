@@ -20,7 +20,6 @@ use tonic::Request;
 
 /// Helper to create a test service locator with required services
 async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
-    use plexspaces_actor::actor_context::ObjectRegistry as ObjectRegistryTrait;
     use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
     use plexspaces_actor::{
         ActorRegistry, FacetManager, FacetManagerServiceWrapper, FacetRegistryServiceWrapper,
@@ -28,128 +27,17 @@ async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
     };
     use plexspaces_facet::FacetRegistry;
     use plexspaces_node::create_default_service_locator;
-    use plexspaces_object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 
     // Create object registry adapter (using SQLite :memory:)
     let object_repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );
     let _object_registry_impl = Arc::new(ObjectRegistryImpl::new(object_repo));
 
-    // Create an adapter struct inline
-    #[allow(dead_code)]
-    struct ObjectRegistryAdapter {
-        inner: Arc<ObjectRegistryImpl>,
-    }
-
-    #[async_trait::async_trait]
-    impl ObjectRegistryTrait for ObjectRegistryAdapter {
-        async fn lookup(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            object_id: &str,
-            object_type: Option<plexspaces_proto::object_registry::v1::ObjectType>,
-        ) -> Result<
-            Option<plexspaces_proto::object_registry::v1::ObjectRegistration>,
-            Box<dyn std::error::Error + Send + Sync>,
-        > {
-            let obj_type = object_type.unwrap_or(
-                plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeUnspecified,
-            );
-            self.inner.lookup(ctx, obj_type, object_id).await.map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    ))
-                },
-            )
-        }
-
-        async fn lookup_full(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            object_type: plexspaces_proto::object_registry::v1::ObjectType,
-            object_id: &str,
-        ) -> Result<
-            Option<plexspaces_proto::object_registry::v1::ObjectRegistration>,
-            Box<dyn std::error::Error + Send + Sync>,
-        > {
-            self.inner
-                .lookup_full(ctx, object_type, object_id)
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    ))
-                })
-        }
-
-        async fn register(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            registration: plexspaces_proto::object_registry::v1::ObjectRegistration,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.inner.register(ctx, registration).await.map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    ))
-                },
-            )
-        }
-
-        async fn discover(
-            &self,
-            _ctx: &plexspaces_actor::RequestContext,
-            _opts: plexspaces_actor::DiscoverOptions,
-        ) -> Result<
-            Vec<plexspaces_proto::object_registry::v1::ObjectRegistration>,
-            Box<dyn std::error::Error + Send + Sync>,
-        > {
-            Ok(vec![])
-        }
-
-        async fn unregister(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            object_type: plexspaces_proto::object_registry::v1::ObjectType,
-            object_id: &str,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.inner
-                .unregister(ctx, object_type, object_id)
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    ))
-                })
-        }
-
-        async fn heartbeat(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            object_type: plexspaces_proto::object_registry::v1::ObjectType,
-            object_id: &str,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.inner
-                .heartbeat(ctx, object_type, object_id)
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    ))
-                })
-        }
-    }
-
-    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string()));
+    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
 
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     service_locator
@@ -157,7 +45,7 @@ async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
         .await;
 
     // Register VirtualActorManager
-    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone()));
+    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
     service_locator
         .register_service(virtual_actor_manager)
         .await;
@@ -187,7 +75,7 @@ async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
                 .unwrap_or(100);
             Ok(Box::new(plexspaces_journaling::VirtualActorFacet::new(
                 config, priority,
-            )))
+            ).unwrap()))
         }
 
         fn metadata(&self) -> plexspaces_facet::FacetMetadata {
@@ -276,6 +164,11 @@ async fn test_spawn_actor_with_virtual_actor_facet() {
     grpc_request
         .metadata_mut()
         .insert("x-namespace", "test-namespace".parse().unwrap());
+    // As the gRPC auth layer stamps it for a token that reaches every namespace.
+    grpc_request
+        .metadata_mut()
+        .insert("x-allowed-namespaces", "*".parse().unwrap());
+    grpc_request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
 
     // Spawn actor via gRPC handler
     use plexspaces_proto::v1::actor::actor_service_server::ActorService as ActorServiceTrait;
@@ -377,6 +270,11 @@ async fn test_spawn_actor_with_multiple_facets() {
     grpc_request
         .metadata_mut()
         .insert("x-namespace", "test-namespace".parse().unwrap());
+    // As the gRPC auth layer stamps it for a token that reaches every namespace.
+    grpc_request
+        .metadata_mut()
+        .insert("x-allowed-namespaces", "*".parse().unwrap());
+    grpc_request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
 
     use plexspaces_proto::v1::actor::actor_service_server::ActorService as ActorServiceTrait;
     let wrapper = ActorServiceWrapper::new(Arc::new(actor_service));
@@ -440,6 +338,11 @@ async fn test_spawn_actor_without_facets() {
     grpc_request
         .metadata_mut()
         .insert("x-namespace", "test-namespace".parse().unwrap());
+    // As the gRPC auth layer stamps it for a token that reaches every namespace.
+    grpc_request
+        .metadata_mut()
+        .insert("x-allowed-namespaces", "*".parse().unwrap());
+    grpc_request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
 
     use plexspaces_proto::v1::actor::actor_service_server::ActorService as ActorServiceTrait;
     let wrapper = ActorServiceWrapper::new(Arc::new(actor_service));

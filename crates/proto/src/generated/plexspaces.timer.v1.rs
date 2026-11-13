@@ -48,21 +48,27 @@ pub struct ReminderRegistration {
     /// Unique name for this reminder within the actor
     #[prost(string, tag="2")]
     pub reminder_name: ::prost::alloc::string::String,
-    /// How often the reminder fires
+    /// How often the reminder fires. Registration rejects zero and anything above the proto
+    /// Duration maximum (315,576,000,000 s); a missing interval makes a one-shot reminder.
     #[prost(message, optional, tag="3")]
     pub interval: ::core::option::Option<::prost_types::Duration>,
-    /// When to fire for the first time
+    /// When to fire for the first time (a time in the past fires at once). Fire times have
+    /// millisecond resolution.
     #[prost(message, optional, tag="4")]
     pub first_fire_time: ::core::option::Option<::prost_types::Timestamp>,
     /// Optional data passed to reminder callback
     #[prost(bytes="vec", tag="5")]
     pub callback_data: ::prost::alloc::vec::Vec<u8>,
-    /// If true, reminder persists across actor deactivation/reactivation
-    #[prost(bool, tag="6")]
-    pub persist_across_activations: bool,
     /// Maximum number of times to fire (0 = infinite)
-    #[prost(int32, tag="7")]
+    #[prost(int32, tag="6")]
     pub max_occurrences: i32,
+    /// Tenant of the owning actor. The node-level reminder dispatcher scans due reminders across
+    /// all scopes and uses this to act on each one under its own tenant.
+    #[prost(string, tag="7")]
+    pub tenant_id: ::prost::alloc::string::String,
+    /// Namespace of the owning actor (see tenant_id)
+    #[prost(string, tag="8")]
+    pub namespace: ::prost::alloc::string::String,
 }
 /// Reminder fired event
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -96,6 +102,13 @@ pub struct ReminderState {
     /// Is this reminder currently active
     #[prost(bool, tag="5")]
     pub is_active: bool,
+    /// Delivery attempts since the last successful delivery. The dispatcher's lease claim counts
+    /// an attempt before sending and a successful delivery resets it to 0, so it is the number of
+    /// consecutive failed or unfinished attempts. It sets the next retry delay (exponential, capped)
+    /// and, at the attempt limit, retires the reminder. Runtime state, not user intent: it is not
+    /// part of the registration.
+    #[prost(uint32, tag="6")]
+    pub delivery_attempts: u32,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -189,35 +202,6 @@ pub struct ListRemindersResponse {
     #[prost(message, repeated, tag="2")]
     pub reminders: ::prost::alloc::vec::Vec<ReminderState>,
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.timer.v1.tonic.rs");
 // @@protoc_insertion_point(module)

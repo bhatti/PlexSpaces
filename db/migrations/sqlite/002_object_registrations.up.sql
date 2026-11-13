@@ -19,7 +19,9 @@ CREATE TABLE IF NOT EXISTS object_registrations (
     alias TEXT,
     max_heartbeat_failures INTEGER NOT NULL DEFAULT 3,
     heartbeat_failure_count INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (tenant_id, namespace, object_id)
+    -- Interval slot of the last idempotent failure record; NULL after a heartbeat or a put.
+    failure_slot BIGINT,
+    PRIMARY KEY (tenant_id, namespace, object_type, object_id)
 );
 CREATE INDEX IF NOT EXISTS idx_object_registrations_type ON object_registrations(tenant_id, namespace, object_type);
 CREATE INDEX IF NOT EXISTS idx_object_registrations_node ON object_registrations(tenant_id, namespace, node_id);
@@ -28,4 +30,6 @@ CREATE INDEX IF NOT EXISTS idx_object_registrations_heartbeat ON object_registra
 CREATE INDEX IF NOT EXISTS idx_object_registrations_health ON object_registrations(tenant_id, namespace, health_status);
 CREATE INDEX IF NOT EXISTS idx_object_registrations_category ON object_registrations(tenant_id, namespace, object_category);
 CREATE INDEX IF NOT EXISTS idx_object_registrations_type_health ON object_registrations(tenant_id, namespace, object_type, health_status);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_object_registrations_alias ON object_registrations(alias) WHERE alias IS NOT NULL AND alias != '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_object_registrations_alias ON object_registrations(tenant_id, namespace, alias) WHERE alias IS NOT NULL AND alias != '';
+CREATE INDEX IF NOT EXISTS idx_object_registrations_owner_key ON object_registrations(node_id, tenant_id, namespace, object_type, object_id);
+CREATE INDEX IF NOT EXISTS idx_object_registrations_stale ON object_registrations(object_type, health_status, last_heartbeat);

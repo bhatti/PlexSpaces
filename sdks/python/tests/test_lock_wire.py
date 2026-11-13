@@ -1,8 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 import json
 import importlib
 
 host_module = importlib.import_module("plexspaces.host")
-from plexspaces.proto_wire import _encode_length_delimited, _encode_varint, decode_lock_response
+from plexspaces.proto_wire import decode_lock_response
+from plexspaces.wire_primitives import _encode_length_delimited, _encode_varint
 
 
 def _encode_timestamp(seconds: int, nanos: int = 0) -> bytes:
@@ -60,12 +62,8 @@ def test_host_lock_helpers_return_json_from_wit_lock_payload():
         host_module._host_impl = _FakeWitLockHost()
         host_module._host_init_attempted = True
 
-        acquired = host_module.host.lock_acquire(
-            "default", "default", "sched-1", "kueue-allocator", 10, 5000
-        )
-        renewed = host_module.host.lock_renew(
-            "kueue-allocator", "default", "default", "sched-1", "v123", 10
-        )
+        acquired = host_module.host.lock_acquire("sched-1", "kueue-allocator", 10, 5000)
+        renewed = host_module.host.lock_renew("kueue-allocator", "sched-1", "v123", 10)
 
         assert json.loads(acquired)["version"] == "v123"
         assert json.loads(acquired)["lock_key"] == "kueue-allocator"

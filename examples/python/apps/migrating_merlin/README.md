@@ -68,6 +68,5 @@ See **`native/merlin_ref.md`** for Merlin/HPC parameter-sweep concepts and the P
 
 ## References
 
-- [PLAN.md – migrating_merlin](../../../../PLAN.md)
 - [Python SDK – host.ts and process groups](../../../../sdks/python/README.md)
 - [Merlin (LLNL)](https://github.com/LLNL/merlin)

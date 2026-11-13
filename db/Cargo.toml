@@ -15,7 +15,9 @@ description = "Unified database migrations for PlexSpaces (SQLite and PostgreSQL
 [dependencies]
 sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "sqlite", "postgres", "migrate"] }
 tracing = "0.1"
+tokio = { version = "1", features = ["time"] }
+plexspaces-common = { path = "../crates/common" }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }

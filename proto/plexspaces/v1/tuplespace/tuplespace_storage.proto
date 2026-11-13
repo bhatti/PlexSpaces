@@ -56,7 +56,7 @@ option java_package = "com.bhatti.plexspaces.tuplespace.v1";
 
 // NOTE: Storage provider configurations removed - tuplespace now uses shared database
 // from RuntimeConfig.db. Storage backends are selected via factory methods in Rust code
-// (see crates/tuplespace/src/storage.rs create_storage()).
+// (see crates/tuplespace/src/factory.rs create_tuplespace_factory_from_runtime()).
 
 // Storage statistics
 message StorageStats {

@@ -7,6 +7,7 @@
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
     use plexspaces_facet::Facet;
+    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -59,14 +60,14 @@ mod sqlite_tests {
         };
 
         // Append entry
-        let sequence = storage.append_entry(&entry).await.unwrap();
+        let sequence = storage.append_entry(&test_ctx(), &entry).await.unwrap();
         assert_eq!(sequence, 1);
 
         // Flush to ensure write
         storage.flush().await.unwrap();
 
         // Replay from sequence 0
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 1, "Should have 1 entry");
         assert_eq!(entries[0].sequence, 1);
         assert_eq!(entries[0].actor_id, actor_id);
@@ -99,7 +100,7 @@ mod sqlite_tests {
                 ),
             };
 
-            let sequence = storage.append_entry(&entry).await.unwrap();
+            let sequence = storage.append_entry(&test_ctx(), &entry).await.unwrap();
             assert_eq!(sequence, i);
         }
 
@@ -107,7 +108,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Replay all entries
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 5, "Should have 5 entries");
 
         // Verify sequences are correct
@@ -146,7 +147,7 @@ mod sqlite_tests {
         }
 
         // Append batch
-        let (first_seq, last_seq, count) = storage.append_batch(&entries).await.unwrap();
+        let (first_seq, last_seq, count) = storage.append_batch(&test_ctx(), &entries).await.unwrap();
         assert_eq!(first_seq, 1);
         assert_eq!(last_seq, 3);
         assert_eq!(count, 3);
@@ -155,7 +156,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Replay all entries
-        let replayed = storage.replay_from(actor_id, 0).await.unwrap();
+        let replayed = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(replayed.len(), 3, "Should have 3 entries");
     }
 
@@ -186,13 +187,13 @@ mod sqlite_tests {
                 ),
             };
 
-            storage.append_entry(&entry).await.unwrap();
+            storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
 
         storage.flush().await.unwrap();
 
         // Replay from sequence 5
-        let entries = storage.replay_from(actor_id, 5).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 5).await.unwrap();
         assert_eq!(entries.len(), 6, "Should have 6 entries (sequences 5-10)");
         assert_eq!(entries[0].sequence, 5);
         assert_eq!(entries[5].sequence, 10);
@@ -209,6 +210,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
@@ -216,7 +218,7 @@ mod sqlite_tests {
 
         // Attach facet
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -231,7 +233,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify entry was written
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 1, "Should have 1 entry after before_method");
 
         use plexspaces_proto::v1::journaling::journal_entry::Entry;
@@ -254,6 +256,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
@@ -261,7 +264,7 @@ mod sqlite_tests {
 
         // Attach facet
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -287,7 +290,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify both entries were written
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries.len(),
             2,
@@ -310,6 +313,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
@@ -317,7 +321,7 @@ mod sqlite_tests {
 
         // Attach facet
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -344,7 +348,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify all entries
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 10, "Should have 10 entries (5 * 2)");
 
         // Verify sequences are monotonic
@@ -364,6 +368,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let actor_id = "test-actor-attach-no-replay";
@@ -389,7 +394,7 @@ mod sqlite_tests {
                 ),
             };
 
-            storage.append_entry(&entry).await.unwrap();
+            storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
 
         storage.flush().await.unwrap();
@@ -397,7 +402,7 @@ mod sqlite_tests {
         // Now attach facet (should initialize sequence from existing entries)
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -414,7 +419,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify new entries have correct sequences (4, 5)
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 5, "Should have 5 entries (3 old + 2 new)");
         assert_eq!(entries[3].sequence, 4);
         assert_eq!(entries[4].sequence, 5);
@@ -431,6 +436,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let actor_id = "test-actor-attach-replay";
@@ -456,7 +462,7 @@ mod sqlite_tests {
                 ),
             };
 
-            storage.append_entry(&entry).await.unwrap();
+            storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
 
         storage.flush().await.unwrap();
@@ -464,7 +470,7 @@ mod sqlite_tests {
         // Now attach facet with replay enabled
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -481,7 +487,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify new entries have correct sequences (4, 5)
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 5, "Should have 5 entries (3 old + 2 new)");
         assert_eq!(entries[3].sequence, 4);
         assert_eq!(entries[4].sequence, 5);
@@ -498,6 +504,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let actor_id = "test-actor-detach-reattach";
@@ -505,7 +512,7 @@ mod sqlite_tests {
         // First facet: create entries
         let mut facet1 = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         facet1
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -533,13 +540,13 @@ mod sqlite_tests {
         facet1.on_detach(actor_id).await.unwrap();
 
         // Verify entries still exist
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 6, "Should have 6 entries after detach");
 
         // Reattach with new facet
         let mut facet2 = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         facet2
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -556,7 +563,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify all entries
-        let all_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let all_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             all_entries.len(),
             8,
@@ -578,6 +585,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
@@ -585,7 +593,7 @@ mod sqlite_tests {
 
         // Attach with replay enabled
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -608,7 +616,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify entries exist (this is where the failing test fails)
-        let entries_before = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_before = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries_before.len(),
             10,

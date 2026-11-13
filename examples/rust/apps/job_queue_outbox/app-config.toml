@@ -9,9 +9,7 @@
 #   - ask WIT call for upgrade simulation (request-reply to workers)
 #   - OVERWRITE conflict resolution for LWW heartbeat deduplication
 
-name = "rust-job-queue-outbox"
 version = "1.0.0"
-tenant_id = "default"
 
 [supervisor]
 strategy = "one_for_one"

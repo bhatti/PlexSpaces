@@ -5,7 +5,7 @@
 #   HTTP_PORT: PlexSpaces HTTP gateway port (default: 8091)
 #
 # Prerequisites: Start PlexSpaces node first:
-#   PLEXSPACES_JWT_SECRET=test cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:8091
+#   PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:8091
 # (HTTP gateway will be on 8091 + 1 = 8091)
 
 set -euo pipefail
@@ -13,7 +13,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WASM_FILE="$SCRIPT_DIR/sensor_aggregation.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
-HTTP_PORT="${1:-8091}"
+HTTP_PORT="${1:-${HTTP_PORT:-8091}}"
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -77,7 +77,7 @@ zip -j "$APP_ZIP" "$WASM_FILE" "$CONFIG_FILE" >/dev/null
 HTTP_CHECK=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:$HTTP_PORT/" 2>/dev/null) || HTTP_CHECK="000"
 if [ "$HTTP_CHECK" = "000" ]; then
     echo -e "${RED}Cannot connect to node at localhost:$HTTP_PORT${NC}"
-    echo "Start node first: PLEXSPACES_JWT_SECRET=test cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:$((HTTP_PORT - 1))"
+    echo "Start node first: PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:$((HTTP_PORT - 1))"
     exit 1
 fi
 echo -e "${GREEN}Node is running${NC}"

@@ -1,0 +1,87 @@
+{
+  "description": "Golden protobuf wire vectors for plexspaces.application.v1.GetApplicationStatusResponse (proto/plexspaces/v1/application/application.proto), the payload of the get-application-status host import. Hex is canonical protobuf as the Rust host's prost encoder emits it (fields in ascending order, defaults omitted). Every vector is a response: decoding `hex` must produce `fields`; keys absent from `fields` hold their default (empty string, 0, empty map, no application, no metrics). `status` is the enum name (an application without a `status` key has APPLICATION_STATUS_UNSPECIFIED). Decoders ignore fields they do not surface (`request_id`, `state`, `deployed_at`) and unknown fields. A truncated field ends the decode with everything decoded before it kept and nothing after it: no exception, no error. `host` says what the Rust test (crates/wasm-runtime/tests/suite/application_status_golden_wire_tests.rs) checks against prost: `encodes` = encoding `fields` yields `hex` and decoding `hex` yields the same message; `decodes` = decoding `hex` yields the message the fields describe (the bytes are not what prost would emit from them); `rejects` = prost refuses the bytes (the SDKs keep the prefix). Consumed by the Python, Go and TypeScript SDK tests.",
+  "vectors": [
+    {
+      "name": "full_response_with_state",
+      "message": "GetApplicationStatusResponse",
+      "kind": "response",
+      "host": "encodes",
+      "hex": "0a0172123b0a0a617070406e6f64652d3112036170701a0461636d652205312e302e3028033a140a0a0a06776f726b657210021001182a2007280142036170701a0a0a03617070100318e8072a066e6f64652d313212687474703a2f2f6e6f64652d313a39303030",
+      "fields": {
+        "request_id": "r",
+        "application": {
+          "application_id": "app@node-1",
+          "name": "app",
+          "tenant_id": "acme",
+          "version": "1.0.0",
+          "status": "APPLICATION_STATUS_RUNNING",
+          "namespace": "app",
+          "metrics": {
+            "actor_counts": {"worker": 2},
+            "supervisor_count": 1,
+            "uptime_seconds": 42,
+            "message_count": 7,
+            "error_count": 1
+          }
+        },
+        "state": {"name": "app", "status": "APPLICATION_STATUS_RUNNING", "start_timestamp_ms": 1000},
+        "node_id": "node-1",
+        "node_address": "http://node-1:9000"
+      }
+    },
+    {
+      "name": "error_only",
+      "message": "GetApplicationStatusResponse",
+      "kind": "response",
+      "host": "encodes",
+      "hex": "0a017222184170706c69636174696f6e206e6f7420666f756e643a20782a066e6f64652d31",
+      "fields": {
+        "request_id": "r",
+        "error": "Application not found: x",
+        "node_id": "node-1"
+      }
+    },
+    {
+      "name": "empty",
+      "message": "GetApplicationStatusResponse",
+      "kind": "response",
+      "host": "encodes",
+      "hex": "",
+      "fields": {}
+    },
+    {
+      "name": "failed_application_with_deployed_at",
+      "message": "GetApplicationStatusResponse",
+      "kind": "response",
+      "host": "encodes",
+      "hex": "1209120178280632020801",
+      "fields": {
+        "application": {
+          "name": "x",
+          "status": "APPLICATION_STATUS_FAILED",
+          "deployed_at_seconds": 1
+        }
+      }
+    },
+    {
+      "name": "application_at_field_one_is_not_the_application",
+      "message": "GetApplicationStatusResponse",
+      "kind": "response",
+      "host": "decodes",
+      "hex": "0a030a016122046f6f7073",
+      "fields": {
+        "error": "oops"
+      }
+    },
+    {
+      "name": "truncated_field_keeps_the_prefix",
+      "message": "GetApplicationStatusResponse",
+      "kind": "response",
+      "host": "rejects",
+      "hex": "22036261642a0a6e6f",
+      "fields": {
+        "error": "bad"
+      }
+    }
+  ]
+}

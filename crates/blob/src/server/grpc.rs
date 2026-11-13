@@ -20,11 +20,20 @@
 //!
 //! ## Purpose
 //! Implements the BlobService gRPC interface for blob storage operations.
-//! This enables clients to upload, download, and manage blobs via gRPC and HTTP/REST.
+//!
+//! ## Security
+//! The caller's tenant comes from the `x-tenant-id` metadata, which the node's `AuthInterceptor`
+//! strips from the client request and sets from the verified JWT (see [`super::context`]).
+//! Every RPC maps [`BlobError`] to a gRPC status through [`BlobError::to_status`]:
+//! `NOT_FOUND`, `INVALID_ARGUMENT` and `UNAUTHENTICATED` for the matching variants, `INTERNAL`
+//! for everything else, so a storage outage never looks like a missing blob.
 
-use crate::{repository::ListFilters, BlobService};
+use super::context::authorized_blob_context;
+use crate::helpers::{datetime_to_timestamp, duration_from_proto, expiry_from};
+use crate::{repository::ListFilters, BlobError, BlobService, UploadBlobParams};
 use chrono::{Duration, Utc};
-use plexspaces_actor::{RequestContext, RequestContextExt};
+use plexspaces_common::RequestContext;
+use plexspaces_proto::common::v1::PageResponse;
 use plexspaces_proto::storage::v1::{
     blob_service_server::BlobService as BlobServiceTrait, DeleteBlobRequest, DeleteBlobResponse,
     DownloadBlobRequest, DownloadBlobResponse, GeneratePresignedUrlRequest,
@@ -32,13 +41,34 @@ use plexspaces_proto::storage::v1::{
     ListBlobsRequest, ListBlobsResponse, UploadBlobRequest, UploadBlobResponse,
 };
 use std::sync::Arc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 use tonic::{Request, Response, Status};
+
+/// Largest payload of one `DownloadBlob` stream message.
+const DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
+/// Validity of a presigned URL when the request names none.
+const DEFAULT_PRESIGN_EXPIRY: Duration = Duration::hours(1);
 
 /// gRPC service implementation for blob storage operations
 pub struct BlobServiceImpl {
     /// Blob service for actual operations
     blob_service: Arc<BlobService>,
+}
+
+/// `Some(value)` unless `value` is empty.
+fn non_empty(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
+}
+
+/// The client-supplied duration, or `None` when the request names none.
+///
+/// `INVALID_ARGUMENT` for a negative or out-of-range duration; client input never panics.
+#[allow(clippy::result_large_err)]
+fn requested_duration(d: Option<prost_types::Duration>) -> Result<Option<Duration>, Status> {
+    d.as_ref()
+        .map(duration_from_proto)
+        .transpose()
+        .map_err(|e| e.to_status())
 }
 
 impl BlobServiceImpl {
@@ -47,186 +77,144 @@ impl BlobServiceImpl {
         Self { blob_service }
     }
 
-    /// Extract RequestContext from gRPC request metadata
+    /// Build the [`RequestContext`] from gRPC metadata and the auth layer's marker, authorized
+    /// for the request's namespace (the chokepoint every RPC of this service calls).
     ///
-    /// ## Security Note
-    /// When JWT authentication is enabled, the AuthInterceptor removes any user-provided
-    /// x-tenant-id, x-user-id, and x-user-roles headers and sets them ONLY from JWT claims.
-    /// This prevents header injection attacks. These headers must come from JWT, not from client.
-    ///
-    /// Extracts tenant_id from:
-    /// 1. `x-tenant-id` header (set by JWT middleware, NOT from client)
-    /// 2. `tenant_id` in request labels (fallback, only if auth disabled)
-    /// 3. Error if not found (production should always have JWT)
+    /// The identity and the grant are only trustworthy because the node's gRPC auth layer
+    /// replaced any client-supplied values with the verified ones and marked the request; a
+    /// request without the marker or with a missing or empty tenant is `UNAUTHENTICATED`, a
+    /// namespace outside the grant `PERMISSION_DENIED`.
     #[allow(clippy::result_large_err)] // tonic::Status is the canonical gRPC error type
     fn extract_context<T>(request: &Request<T>) -> Result<RequestContext, Status> {
-        let metadata = request.metadata();
+        let headers = request.metadata().clone().into_headers();
+        authorized_blob_context(&headers, request.extensions()).map_err(|e| e.to_status())
+    }
+}
 
-        // Extract tenant_id from headers (set by JWT middleware, not from client)
-        // AuthInterceptor ensures these headers come from JWT, not user input
-        let tenant_id = metadata
-            .get("x-tenant-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                Status::unauthenticated("Missing x-tenant-id header. JWT authentication required.")
-            })?;
+/// Resolve the requested page into `(limit, offset)`, rejecting values that cannot be served.
+#[allow(clippy::result_large_err)]
+fn page_window(
+    page: Option<&plexspaces_proto::common::v1::PageRequest>,
+) -> Result<(i64, i64), Status> {
+    let (limit, offset) = page.map_or((0, 0), |p| (p.limit, p.offset));
+    if offset < 0 {
+        return Err(Status::invalid_argument("page offset must be non-negative"));
+    }
+    let limit = plexspaces_common::clamp_page_size(limit)
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+    Ok((limit as i64, offset as i64))
+}
 
-        // namespace is required - must be provided in header or use default from config
-        let namespace = metadata
-            .get("x-namespace")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(""); // Default namespace (can be empty)
+#[cfg(test)]
+mod page_window_tests {
+    use super::page_window;
+    use plexspaces_proto::common::v1::PageRequest;
 
-        // Extract user_id from headers (set by JWT middleware, not from client)
-        let user_id = metadata
-            .get("x-user-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty());
+    fn window(limit: i32, offset: i32) -> Result<(i64, i64), tonic::Code> {
+        let page = PageRequest { limit, offset, ..Default::default() };
+        page_window(Some(&page)).map_err(|status| status.code())
+    }
 
-        let mut ctx =
-            RequestContext::new_without_auth(tenant_id.to_string(), namespace.to_string());
-
-        if let Some(uid) = user_id {
-            ctx = ctx.with_user_id(uid.to_string());
-        }
-
-        Ok(ctx)
+    #[test]
+    fn the_limit_follows_the_common_rule_and_a_negative_value_is_refused() {
+        let default = plexspaces_common::DEFAULT_PAGE_SIZE as i64;
+        let max = plexspaces_common::MAX_PAGE_SIZE as i64;
+        assert_eq!(page_window(None).map_err(|status| status.code()), Ok((default, 0)));
+        assert_eq!(window(0, 3), Ok((default, 3)));
+        assert_eq!(window(max as i32 + 1, 0), Ok((max, 0)));
+        assert_eq!(window(-1, 0), Err(tonic::Code::InvalidArgument));
+        assert_eq!(window(5, -1), Err(tonic::Code::InvalidArgument));
     }
 }
 
 #[tonic::async_trait]
 impl BlobServiceTrait for BlobServiceImpl {
-    type DownloadBlobStream =
-        tokio_stream::wrappers::ReceiverStream<Result<DownloadBlobResponse, Status>>;
+    type DownloadBlobStream = ReceiverStream<Result<DownloadBlobResponse, Status>>;
+
     /// Upload a blob
     async fn upload_blob(
         &self,
         request: Request<UploadBlobRequest>,
     ) -> Result<Response<UploadBlobResponse>, Status> {
-        // Extract RequestContext from metadata (tenant_id from JWT middleware)
         let ctx = Self::extract_context(&request)?;
         let req = request.into_inner();
 
-        // Validate required fields
-        if req.name.is_empty() {
-            return Err(Status::invalid_argument("name is required"));
-        }
-        if req.data.is_empty() {
-            return Err(Status::invalid_argument("data cannot be empty"));
-        }
-
-        // Convert expires_after Duration to chrono Duration
-        let expires_after = req
-            .expires_after
-            .map(|d| Duration::seconds(d.seconds) + Duration::nanoseconds(d.nanos as i64));
-
-        // Upload blob (tenant_id and namespace from RequestContext)
         let metadata = self
             .blob_service
             .upload_blob(
                 &ctx,
-                crate::UploadBlobParams {
+                UploadBlobParams {
                     name: req.name,
-                    data: req.data,
-                    content_type: if req.content_type.is_empty() {
-                        None
-                    } else {
-                        Some(req.content_type)
-                    },
-                    blob_group: if req.blob_group.is_empty() {
-                        None
-                    } else {
-                        Some(req.blob_group)
-                    },
-                    kind: if req.kind.is_empty() {
-                        None
-                    } else {
-                        Some(req.kind)
-                    },
+                    data: req.data.into(),
+                    content_type: non_empty(req.content_type),
+                    blob_group: non_empty(req.blob_group),
+                    kind: non_empty(req.kind),
                     metadata: req.metadata,
                     tags: req.tags,
-                    expires_after,
+                    expires_after: requested_duration(req.expires_after)?,
                 },
             )
             .await
-            .map_err(|e| Status::internal(format!("Failed to upload blob: {}", e)))?;
+            .map_err(|e| e.to_status())?;
 
         Ok(Response::new(UploadBlobResponse {
-            request_id: req.request_id.clone(),
+            request_id: req.request_id,
             metadata: Some(metadata),
         }))
     }
 
-    /// Download a blob (streaming)
+    /// Download a blob (streaming): the metadata first, then the content in chunks
     async fn download_blob(
         &self,
         request: Request<DownloadBlobRequest>,
     ) -> Result<Response<Self::DownloadBlobStream>, Status> {
-        // Extract RequestContext from metadata (tenant_id from JWT middleware)
         let ctx = Self::extract_context(&request)?;
         let req = request.into_inner();
-
         if req.blob_id.is_empty() {
             return Err(Status::invalid_argument("blob_id is required"));
         }
 
-        // Get metadata first (automatically filtered by tenant_id)
-        let metadata = self
+        let (metadata, object) = self
             .blob_service
-            .get_metadata(&ctx, &req.blob_id)
+            .open_blob(&ctx, &req.blob_id)
             .await
-            .map_err(|e| Status::not_found(format!("Blob not found: {}", e)))?;
+            .map_err(|e| e.to_status())?;
 
-        // Download blob data (automatically filtered by tenant_id)
-        let data = self
-            .blob_service
-            .download_blob(&ctx, &req.blob_id)
-            .await
-            .map_err(|e| Status::internal(format!("Failed to download blob: {}", e)))?;
-
-        // Create streaming response
-        // First send metadata, then data in chunks
-        let (tx, rx) = tokio::sync::mpsc::channel(10);
-
-        // Spawn task to send data
-        let metadata_clone = metadata.clone();
-        let request_id_clone = req.request_id.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let request_id = req.request_id;
         tokio::spawn(async move {
-            // Send metadata first
-            if tx
-                .send(Ok(DownloadBlobResponse {
-                    request_id: request_id_clone.clone(),
-                    metadata: Some(metadata_clone),
-                    data: vec![],
-                }))
-                .await
-                .is_err()
-            {
+            let head = DownloadBlobResponse {
+                request_id: request_id.clone(),
+                metadata: Some(metadata),
+                data: vec![],
+            };
+            if tx.send(Ok(head)).await.is_err() {
                 return;
             }
-
-            // Send data in chunks (64KB chunks)
-            const CHUNK_SIZE: usize = 64 * 1024;
-            for chunk in data.chunks(CHUNK_SIZE) {
-                if tx
-                    .send(Ok(DownloadBlobResponse {
-                        request_id: request_id_clone.clone(),
-                        metadata: None,
-                        data: chunk.to_vec(),
-                    }))
-                    .await
-                    .is_err()
-                {
-                    break;
+            let mut content = object.into_stream();
+            while let Some(chunk) = content.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        for part in bytes.chunks(DOWNLOAD_CHUNK_SIZE) {
+                            let message = DownloadBlobResponse {
+                                request_id: request_id.clone(),
+                                metadata: None,
+                                data: part.to_vec(),
+                            };
+                            if tx.send(Ok(message)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(BlobError::from(e).to_status())).await;
+                        return;
+                    }
                 }
             }
         });
 
-        // Create streaming response
-        let stream = ReceiverStream::new(rx);
-        Ok(Response::new(stream))
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     /// Get blob metadata
@@ -234,91 +222,59 @@ impl BlobServiceTrait for BlobServiceImpl {
         &self,
         request: Request<GetBlobMetadataRequest>,
     ) -> Result<Response<GetBlobMetadataResponse>, Status> {
-        // Extract RequestContext from metadata (tenant_id from JWT middleware)
         let ctx = Self::extract_context(&request)?;
         let req = request.into_inner();
-
         if req.blob_id.is_empty() {
             return Err(Status::invalid_argument("blob_id is required"));
         }
 
-        // Get metadata (automatically filtered by tenant_id)
         let metadata = self
             .blob_service
             .get_metadata(&ctx, &req.blob_id)
             .await
-            .map_err(|e| Status::not_found(format!("Blob not found: {}", e)))?;
+            .map_err(|e| e.to_status())?;
 
         Ok(Response::new(GetBlobMetadataResponse {
-            request_id: req.request_id.clone(),
+            request_id: req.request_id,
             metadata: Some(metadata),
         }))
     }
 
-    /// List blobs
+    /// List blobs, newest first
     async fn list_blobs(
         &self,
         request: Request<ListBlobsRequest>,
     ) -> Result<Response<ListBlobsResponse>, Status> {
-        // Extract RequestContext from metadata (tenant_id from JWT middleware)
         let ctx = Self::extract_context(&request)?;
         let req = request.into_inner();
 
-        // Build filters
         let filters = ListFilters {
-            name_prefix: if req.name_prefix.is_empty() {
-                None
-            } else {
-                Some(req.name_prefix)
-            },
-            blob_group: if req.blob_group.is_empty() {
-                None
-            } else {
-                Some(req.blob_group)
-            },
-            kind: if req.kind.is_empty() {
-                None
-            } else {
-                Some(req.kind)
-            },
-            sha256: if req.sha256.is_empty() {
-                None
-            } else {
-                Some(req.sha256)
-            },
+            name: None,
+            name_prefix: non_empty(req.name_prefix),
+            blob_group: non_empty(req.blob_group),
+            kind: non_empty(req.kind),
+            sha256: non_empty(req.sha256),
         };
+        let (limit, offset) = page_window(req.page.as_ref())?;
 
-        // Get pagination params
-        let offset = req.page.as_ref().map(|p| p.offset.max(0)).unwrap_or(0) as i64;
-        let limit = req
-            .page
-            .as_ref()
-            .map(|p| p.limit.clamp(1, 1000))
-            .unwrap_or(100) as i64;
-        let page = (offset / limit) + 1;
-
-        // List blobs (tenant_id and namespace from RequestContext)
         let (blobs, total_count) = self
             .blob_service
-            .list_blobs(&ctx, &filters, limit, page)
+            .list_blobs(&ctx, &filters, limit, offset)
             .await
-            .map_err(|e| Status::internal(format!("Failed to list blobs: {}", e)))?;
+            .map_err(|e| e.to_status())?;
 
-        // Build page response
-        use plexspaces_proto::common::v1::PageResponse;
-        let has_next = (offset + limit) < total_count;
-        let page_response = PageResponse {
+        let page = PageResponse {
             request_id: ulid::Ulid::new().to_string(),
-            total_size: total_count as i32,
+            total_size: i32::try_from(total_count).unwrap_or(i32::MAX),
+            total_size_known: true,
             offset: offset as i32,
             limit: limit as i32,
-            has_next,
+            has_next: offset + limit < total_count,
         };
-
         Ok(Response::new(ListBlobsResponse {
-            request_id: req.request_id.clone(),
+            request_id: req.request_id,
             blobs,
-            page: Some(page_response),
+            page: Some(page),
         }))
     }
 
@@ -327,34 +283,29 @@ impl BlobServiceTrait for BlobServiceImpl {
         &self,
         request: Request<DeleteBlobRequest>,
     ) -> Result<Response<DeleteBlobResponse>, Status> {
-        // Extract RequestContext from metadata (tenant_id from JWT middleware)
         let ctx = Self::extract_context(&request)?;
         let req = request.into_inner();
-
         if req.blob_id.is_empty() {
             return Err(Status::invalid_argument("blob_id is required"));
         }
 
-        // Delete blob (automatically filtered by tenant_id)
         self.blob_service
             .delete_blob(&ctx, &req.blob_id)
             .await
-            .map_err(|e| Status::internal(format!("Failed to delete blob: {}", e)))?;
+            .map_err(|e| e.to_status())?;
 
         Ok(Response::new(DeleteBlobResponse {
-            request_id: req.request_id.clone(),
+            request_id: req.request_id,
         }))
     }
 
-    /// Generate presigned URL
+    /// Generate presigned URL (`s3` and `embedded` backends only)
     async fn generate_presigned_url(
         &self,
         request: Request<GeneratePresignedUrlRequest>,
     ) -> Result<Response<GeneratePresignedUrlResponse>, Status> {
-        // Extract RequestContext from metadata (tenant_id from JWT middleware)
         let ctx = Self::extract_context(&request)?;
         let req = request.into_inner();
-
         if req.blob_id.is_empty() {
             return Err(Status::invalid_argument("blob_id is required"));
         }
@@ -362,27 +313,24 @@ impl BlobServiceTrait for BlobServiceImpl {
             return Err(Status::invalid_argument("operation is required"));
         }
 
-        let expires_after = req
-            .expires_after
-            .map(|d| Duration::seconds(d.seconds) + Duration::nanoseconds(d.nanos as i64))
-            .unwrap_or_else(|| Duration::hours(1));
-
-        // Generate presigned URL (automatically filtered by tenant_id)
+        let expires_after =
+            requested_duration(req.expires_after)?.unwrap_or(DEFAULT_PRESIGN_EXPIRY);
+        let expires_at = expiry_from(Utc::now(), expires_after).map_err(|e| e.to_status())?;
         let url = self
             .blob_service
             .generate_presigned_url(&ctx, &req.blob_id, &req.operation, expires_after)
             .await
-            .map_err(|e| Status::internal(format!("Failed to generate presigned URL: {}", e)))?;
-
-        // Calculate expiration time
-        let expires_at = Some(crate::helpers::datetime_to_timestamp(
-            Utc::now() + expires_after,
-        ));
+            .map_err(|e| e.to_status())?
+            .ok_or_else(|| {
+                Status::failed_precondition(
+                    "presigned URLs are not supported by the configured blob backend",
+                )
+            })?;
 
         Ok(Response::new(GeneratePresignedUrlResponse {
-            request_id: req.request_id.clone(),
+            request_id: req.request_id,
             url,
-            expires_at,
+            expires_at: Some(datetime_to_timestamp(expires_at)),
         }))
     }
 }

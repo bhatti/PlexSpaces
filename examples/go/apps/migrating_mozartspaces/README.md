@@ -56,5 +56,4 @@ See **`native/mozartspaces_ref.md`** for XVSM/Linda coordination concepts and th
 
 ## References
 
-- [PLAN.md – migrating_mozartspaces](../../../../PLAN.md)
 - [Go SDK – host.TS(), host.PG(), Lock](../../../../sdks/go/README.md)

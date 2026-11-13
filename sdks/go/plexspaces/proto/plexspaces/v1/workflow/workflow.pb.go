@@ -279,6 +279,8 @@ const (
 	WorkflowError_WORKFLOW_ERROR_EXECUTION WorkflowError = 5
 	// Concurrent update conflict (optimistic locking failure)
 	WorkflowError_WORKFLOW_ERROR_CONCURRENT_UPDATE WorkflowError = 6
+	// Caller's tenant/namespace scope is missing, malformed or not allowed
+	WorkflowError_WORKFLOW_ERROR_PERMISSION_DENIED WorkflowError = 7
 )
 
 // Enum value maps for WorkflowError.
@@ -291,6 +293,7 @@ var (
 		4: "WORKFLOW_ERROR_INVALID_DEFINITION",
 		5: "WORKFLOW_ERROR_EXECUTION",
 		6: "WORKFLOW_ERROR_CONCURRENT_UPDATE",
+		7: "WORKFLOW_ERROR_PERMISSION_DENIED",
 	}
 	WorkflowError_value = map[string]int32{
 		"WORKFLOW_ERROR_UNSPECIFIED":        0,
@@ -300,6 +303,7 @@ var (
 		"WORKFLOW_ERROR_INVALID_DEFINITION": 4,
 		"WORKFLOW_ERROR_EXECUTION":          5,
 		"WORKFLOW_ERROR_CONCURRENT_UPDATE":  6,
+		"WORKFLOW_ERROR_PERMISSION_DENIED":  7,
 	}
 )
 
@@ -469,8 +473,8 @@ type Step struct {
 	Retry *v1.RetryPolicy `protobuf:"bytes,6,opt,name=retry,proto3" json:"retry,omitempty"`
 	// Step ID to run on error (compensation/saga)
 	OnError string `protobuf:"bytes,7,opt,name=on_error,json=onError,proto3" json:"on_error,omitempty"`
-	// Type-specific configuration (JSON)
-	Config        *structpb.Struct `protobuf:"bytes,8,opt,name=config,proto3" json:"config,omitempty"`
+	// Type-specific configuration (any JSON value)
+	Config        *structpb.Value `protobuf:"bytes,8,opt,name=config,proto3" json:"config,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -554,7 +558,7 @@ func (x *Step) GetOnError() string {
 	return ""
 }
 
-func (x *Step) GetConfig() *structpb.Struct {
+func (x *Step) GetConfig() *structpb.Value {
 	if x != nil {
 		return x.Config
 	}
@@ -576,10 +580,10 @@ type WorkflowExecution struct {
 	Status ExecutionStatus `protobuf:"varint,4,opt,name=status,proto3,enum=plexspaces.workflow.v1.ExecutionStatus" json:"status,omitempty"`
 	// Currently executing step ID
 	CurrentStepId string `protobuf:"bytes,5,opt,name=current_step_id,json=currentStepId,proto3" json:"current_step_id,omitempty"`
-	// Initial workflow input
-	Input *structpb.Struct `protobuf:"bytes,6,opt,name=input,proto3" json:"input,omitempty"`
-	// Final workflow output (if completed)
-	Output *structpb.Struct `protobuf:"bytes,7,opt,name=output,proto3" json:"output,omitempty"`
+	// Initial workflow input (any JSON value; unset = no input)
+	Input *structpb.Value `protobuf:"bytes,6,opt,name=input,proto3" json:"input,omitempty"`
+	// Final workflow output (any JSON value, if completed)
+	Output *structpb.Value `protobuf:"bytes,7,opt,name=output,proto3" json:"output,omitempty"`
 	// Error message (if failed)
 	Error string `protobuf:"bytes,8,opt,name=error,proto3" json:"error,omitempty"`
 	// Node executing this workflow
@@ -596,6 +600,14 @@ type WorkflowExecution struct {
 	Labels map[string]string `protobuf:"bytes,14,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Last heartbeat timestamp (set by update_heartbeat, tracks node liveness)
 	LastHeartbeat *timestamppb.Timestamp `protobuf:"bytes,15,opt,name=last_heartbeat,json=lastHeartbeat,proto3,oneof" json:"last_heartbeat,omitempty"`
+	// Times a node took this execution over from a dead or silent owner without the run living
+	// past its backoff since (the claim increments it; a heartbeat that arrives after
+	// `not_before`, or a graceful release, resets it). A runner fails the execution once the
+	// count reaches its `max_resume_attempts` (the reason is in `error`).
+	ResumeAttempts uint32 `protobuf:"varint,16,opt,name=resume_attempts,json=resumeAttempts,proto3" json:"resume_attempts,omitempty"`
+	// Earliest time the execution may be claimed again (set by a claim: now + the retry delay).
+	// Unset when the execution is not backed off. Compared with the storage's own clock.
+	NotBefore     *timestamppb.Timestamp `protobuf:"bytes,17,opt,name=not_before,json=notBefore,proto3,oneof" json:"not_before,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -665,14 +677,14 @@ func (x *WorkflowExecution) GetCurrentStepId() string {
 	return ""
 }
 
-func (x *WorkflowExecution) GetInput() *structpb.Struct {
+func (x *WorkflowExecution) GetInput() *structpb.Value {
 	if x != nil {
 		return x.Input
 	}
 	return nil
 }
 
-func (x *WorkflowExecution) GetOutput() *structpb.Struct {
+func (x *WorkflowExecution) GetOutput() *structpb.Value {
 	if x != nil {
 		return x.Output
 	}
@@ -735,6 +747,20 @@ func (x *WorkflowExecution) GetLastHeartbeat() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *WorkflowExecution) GetResumeAttempts() uint32 {
+	if x != nil {
+		return x.ResumeAttempts
+	}
+	return 0
+}
+
+func (x *WorkflowExecution) GetNotBefore() *timestamppb.Timestamp {
+	if x != nil {
+		return x.NotBefore
+	}
+	return nil
+}
+
 // Step execution (metadata)
 //
 // Stored in database for history/monitoring. Full state in journal.
@@ -748,10 +774,10 @@ type StepExecution struct {
 	StepId string `protobuf:"bytes,3,opt,name=step_id,json=stepId,proto3" json:"step_id,omitempty"`
 	// Step status
 	Status StepStatus `protobuf:"varint,4,opt,name=status,proto3,enum=plexspaces.workflow.v1.StepStatus" json:"status,omitempty"`
-	// Step input
-	Input *structpb.Struct `protobuf:"bytes,5,opt,name=input,proto3" json:"input,omitempty"`
-	// Step output
-	Output *structpb.Struct `protobuf:"bytes,6,opt,name=output,proto3" json:"output,omitempty"`
+	// Step input (any JSON value)
+	Input *structpb.Value `protobuf:"bytes,5,opt,name=input,proto3" json:"input,omitempty"`
+	// Step output (any JSON value)
+	Output *structpb.Value `protobuf:"bytes,6,opt,name=output,proto3" json:"output,omitempty"`
 	// Error message (if failed)
 	Error string `protobuf:"bytes,7,opt,name=error,proto3" json:"error,omitempty"`
 	// Retry attempt number
@@ -822,14 +848,14 @@ func (x *StepExecution) GetStatus() StepStatus {
 	return StepStatus_STEP_STATUS_UNSPECIFIED
 }
 
-func (x *StepExecution) GetInput() *structpb.Struct {
+func (x *StepExecution) GetInput() *structpb.Value {
 	if x != nil {
 		return x.Input
 	}
 	return nil
 }
 
-func (x *StepExecution) GetOutput() *structpb.Struct {
+func (x *StepExecution) GetOutput() *structpb.Value {
 	if x != nil {
 		return x.Output
 	}
@@ -1080,12 +1106,24 @@ func (x *GetDefinitionResponse) GetDefinition() *WorkflowDefinition {
 	return nil
 }
 
+// Keyset paging (owner decision 2026-11-04, same convention as object_registry.proto):
+// `page_size` 0 = server default, values above the server maximum are clamped, a negative
+// value is rejected; `page_token` is empty for the first page and otherwise the
+// `next_page_token` of the previous response. A response with an empty `next_page_token` is the
+// last page; a page can hold fewer items than `page_size` while `next_page_token` is set (a
+// backend may stop a read early), so a client follows the token, never the page length. A token
+// is bound to the caller's tenant and namespace ONLY (not to the list it came from): it is
+// validated for each query and a token that does not fit it, or names another scope, is
+// INVALID_ARGUMENT. The `max_len` of every token is the workflow storage
+// bound (`MAX_PAGE_TOKEN_LEN` in crates/workflow/src/storage/paging.rs). There is no total
+// count: a keyset page cannot know it without a second query.
 type ListDefinitionsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	Page          *v1.PageRequest        `protobuf:"bytes,2,opt,name=page,proto3" json:"page,omitempty"`
-	LabelFilter   map[string]string      `protobuf:"bytes,3,rep,name=label_filter,json=labelFilter,proto3" json:"label_filter,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	NamePrefix    string                 `protobuf:"bytes,4,opt,name=name_prefix,json=namePrefix,proto3" json:"name_prefix,omitempty"`
+	LabelFilter   map[string]string      `protobuf:"bytes,2,rep,name=label_filter,json=labelFilter,proto3" json:"label_filter,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	NamePrefix    string                 `protobuf:"bytes,3,opt,name=name_prefix,json=namePrefix,proto3" json:"name_prefix,omitempty"`
+	PageSize      int32                  `protobuf:"varint,4,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	PageToken     string                 `protobuf:"bytes,5,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1127,13 +1165,6 @@ func (x *ListDefinitionsRequest) GetRequestId() string {
 	return ""
 }
 
-func (x *ListDefinitionsRequest) GetPage() *v1.PageRequest {
-	if x != nil {
-		return x.Page
-	}
-	return nil
-}
-
 func (x *ListDefinitionsRequest) GetLabelFilter() map[string]string {
 	if x != nil {
 		return x.LabelFilter
@@ -1148,11 +1179,25 @@ func (x *ListDefinitionsRequest) GetNamePrefix() string {
 	return ""
 }
 
+func (x *ListDefinitionsRequest) GetPageSize() int32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListDefinitionsRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
 type ListDefinitionsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	Definitions   []*WorkflowDefinition  `protobuf:"bytes,2,rep,name=definitions,proto3" json:"definitions,omitempty"`
-	Page          *v1.PageResponse       `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	NextPageToken string                 `protobuf:"bytes,3,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1201,11 +1246,11 @@ func (x *ListDefinitionsResponse) GetDefinitions() []*WorkflowDefinition {
 	return nil
 }
 
-func (x *ListDefinitionsResponse) GetPage() *v1.PageResponse {
+func (x *ListDefinitionsResponse) GetNextPageToken() string {
 	if x != nil {
-		return x.Page
+		return x.NextPageToken
 	}
-	return nil
+	return ""
 }
 
 type UpdateDefinitionRequest struct {
@@ -1377,8 +1422,8 @@ type StartExecutionRequest struct {
 	RequestId         string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	DefinitionId      string                 `protobuf:"bytes,2,opt,name=definition_id,json=definitionId,proto3" json:"definition_id,omitempty"`
 	DefinitionVersion string                 `protobuf:"bytes,3,opt,name=definition_version,json=definitionVersion,proto3" json:"definition_version,omitempty"` // Empty = latest version
-	Input             *structpb.Struct       `protobuf:"bytes,4,opt,name=input,proto3" json:"input,omitempty"`
-	ExecutionId       string                 `protobuf:"bytes,5,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"` // Optional - auto-generate if empty
+	Input             *structpb.Value        `protobuf:"bytes,4,opt,name=input,proto3" json:"input,omitempty"`                                                  // Any JSON value; unset = {}
+	ExecutionId       string                 `protobuf:"bytes,5,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`                   // Optional - auto-generate if empty
 	Labels            map[string]string      `protobuf:"bytes,6,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
@@ -1435,7 +1480,7 @@ func (x *StartExecutionRequest) GetDefinitionVersion() string {
 	return ""
 }
 
-func (x *StartExecutionRequest) GetInput() *structpb.Struct {
+func (x *StartExecutionRequest) GetInput() *structpb.Value {
 	if x != nil {
 		return x.Input
 	}
@@ -1612,15 +1657,21 @@ func (x *GetExecutionResponse) GetExecution() *WorkflowExecution {
 	return nil
 }
 
+// Paging as for ListDefinitionsRequest. `definition_id` is a filter of the storage query (not
+// applied to a page after it is read), so every page but the last is full and a token never
+// accompanies an empty page that the filter caused, except when the storage's per-call read
+// cap is hit (DynamoDB: the page is then short but carries a cursor). `definition_id` must
+// not contain a byte below '#' (control characters, space, '!', '"') or '#': INVALID_ARGUMENT.
 type ListExecutionsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	Page          *v1.PageRequest        `protobuf:"bytes,2,opt,name=page,proto3" json:"page,omitempty"`
-	DefinitionId  string                 `protobuf:"bytes,3,opt,name=definition_id,json=definitionId,proto3" json:"definition_id,omitempty"`
-	Status        ExecutionStatus        `protobuf:"varint,4,opt,name=status,proto3,enum=plexspaces.workflow.v1.ExecutionStatus" json:"status,omitempty"`
-	LabelFilter   map[string]string      `protobuf:"bytes,5,rep,name=label_filter,json=labelFilter,proto3" json:"label_filter,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	StartedAfter  *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=started_after,json=startedAfter,proto3" json:"started_after,omitempty"`
-	StartedBefore *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=started_before,json=startedBefore,proto3" json:"started_before,omitempty"`
+	DefinitionId  string                 `protobuf:"bytes,2,opt,name=definition_id,json=definitionId,proto3" json:"definition_id,omitempty"`
+	Status        ExecutionStatus        `protobuf:"varint,3,opt,name=status,proto3,enum=plexspaces.workflow.v1.ExecutionStatus" json:"status,omitempty"`
+	LabelFilter   map[string]string      `protobuf:"bytes,4,rep,name=label_filter,json=labelFilter,proto3" json:"label_filter,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	StartedAfter  *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=started_after,json=startedAfter,proto3" json:"started_after,omitempty"`
+	StartedBefore *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=started_before,json=startedBefore,proto3" json:"started_before,omitempty"`
+	PageSize      int32                  `protobuf:"varint,7,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	PageToken     string                 `protobuf:"bytes,8,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1662,13 +1713,6 @@ func (x *ListExecutionsRequest) GetRequestId() string {
 	return ""
 }
 
-func (x *ListExecutionsRequest) GetPage() *v1.PageRequest {
-	if x != nil {
-		return x.Page
-	}
-	return nil
-}
-
 func (x *ListExecutionsRequest) GetDefinitionId() string {
 	if x != nil {
 		return x.DefinitionId
@@ -1704,11 +1748,25 @@ func (x *ListExecutionsRequest) GetStartedBefore() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *ListExecutionsRequest) GetPageSize() int32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListExecutionsRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
 type ListExecutionsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	Executions    []*WorkflowExecution   `protobuf:"bytes,2,rep,name=executions,proto3" json:"executions,omitempty"`
-	Page          *v1.PageResponse       `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	NextPageToken string                 `protobuf:"bytes,3,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1757,11 +1815,11 @@ func (x *ListExecutionsResponse) GetExecutions() []*WorkflowExecution {
 	return nil
 }
 
-func (x *ListExecutionsResponse) GetPage() *v1.PageResponse {
+func (x *ListExecutionsResponse) GetNextPageToken() string {
 	if x != nil {
-		return x.Page
+		return x.NextPageToken
 	}
-	return nil
+	return ""
 }
 
 type CancelExecutionRequest struct {
@@ -2008,7 +2066,8 @@ type GetStepExecutionsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	ExecutionId   string                 `protobuf:"bytes,2,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
-	Page          *v1.PageRequest        `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	PageSize      int32                  `protobuf:"varint,3,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	PageToken     string                 `protobuf:"bytes,4,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2057,18 +2116,26 @@ func (x *GetStepExecutionsRequest) GetExecutionId() string {
 	return ""
 }
 
-func (x *GetStepExecutionsRequest) GetPage() *v1.PageRequest {
+func (x *GetStepExecutionsRequest) GetPageSize() int32 {
 	if x != nil {
-		return x.Page
+		return x.PageSize
 	}
-	return nil
+	return 0
 }
 
+func (x *GetStepExecutionsRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
+// Paging as for ListDefinitionsRequest; steps come oldest first.
 type GetStepExecutionsResponse struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	RequestId      string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	StepExecutions []*StepExecution       `protobuf:"bytes,2,rep,name=step_executions,json=stepExecutions,proto3" json:"step_executions,omitempty"`
-	Page           *v1.PageResponse       `protobuf:"bytes,3,opt,name=page,proto3" json:"page,omitempty"`
+	NextPageToken  string                 `protobuf:"bytes,3,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2117,11 +2184,11 @@ func (x *GetStepExecutionsResponse) GetStepExecutions() []*StepExecution {
 	return nil
 }
 
-func (x *GetStepExecutionsResponse) GetPage() *v1.PageResponse {
+func (x *GetStepExecutionsResponse) GetNextPageToken() string {
 	if x != nil {
-		return x.Page
+		return x.NextPageToken
 	}
-	return nil
+	return ""
 }
 
 var File_plexspaces_v1_workflow_workflow_proto protoreflect.FileDescriptor
@@ -2144,7 +2211,7 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01:v\x92As\n" +
-	"q*\x13Workflow Definition2<Versioned workflow template defining steps and configuration\xd2\x01\x02id\xd2\x01\x04name\xd2\x01\aversion\xd2\x01\x05steps\"\xe0\x03\n" +
+	"q*\x13Workflow Definition2<Versioned workflow template defining steps and configuration\xd2\x01\x02id\xd2\x01\x04name\xd2\x01\aversion\xd2\x01\x05steps\"\xdf\x03\n" +
 	"\x04Step\x12\x1d\n" +
 	"\x02id\x18\x01 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\x02id\x12!\n" +
 	"\x04name\x18\x02 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\x04name\x129\n" +
@@ -2153,17 +2220,17 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"depends_on\x18\x04 \x03(\tB\b\xbaH\x05\x92\x01\x02\x10dR\tdependsOn\x12@\n" +
 	"\atimeout\x18\x05 \x01(\v2\x19.google.protobuf.DurationB\v\xbaH\b\xaa\x01\x05\"\x03\b\x90\x1cR\atimeout\x127\n" +
 	"\x05retry\x18\x06 \x01(\v2!.plexspaces.common.v1.RetryPolicyR\x05retry\x12#\n" +
-	"\bon_error\x18\a \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\aonError\x12/\n" +
-	"\x06config\x18\b \x01(\v2\x17.google.protobuf.StructR\x06config:a\x92A^\n" +
-	"\\*\rWorkflow Step28Single step in workflow with type-specific configuration\xd2\x01\x02id\xd2\x01\x04name\xd2\x01\x04type\"\xcb\b\n" +
+	"\bon_error\x18\a \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\aonError\x12.\n" +
+	"\x06config\x18\b \x01(\v2\x16.google.protobuf.ValueR\x06config:a\x92A^\n" +
+	"\\*\rWorkflow Step28Single step in workflow with type-specific configuration\xd2\x01\x02id\xd2\x01\x04name\xd2\x01\x04type\"\xcb\t\n" +
 	"\x11WorkflowExecution\x12.\n" +
 	"\fexecution_id\x18\x01 \x01(\tB\v\xe0A\x03\xbaH\x05r\x03\x18\xff\x01R\vexecutionId\x122\n" +
 	"\rdefinition_id\x18\x02 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\fdefinitionId\x12;\n" +
 	"\x12definition_version\x18\x03 \x01(\tB\f\xe0A\x02\xbaH\x06r\x04\x10\x01\x18@R\x11definitionVersion\x12D\n" +
 	"\x06status\x18\x04 \x01(\x0e2'.plexspaces.workflow.v1.ExecutionStatusB\x03\xe0A\x03R\x06status\x123\n" +
-	"\x0fcurrent_step_id\x18\x05 \x01(\tB\v\xe0A\x03\xbaH\x05r\x03\x18\xff\x01R\rcurrentStepId\x12-\n" +
-	"\x05input\x18\x06 \x01(\v2\x17.google.protobuf.StructR\x05input\x124\n" +
-	"\x06output\x18\a \x01(\v2\x17.google.protobuf.StructB\x03\xe0A\x03R\x06output\x12!\n" +
+	"\x0fcurrent_step_id\x18\x05 \x01(\tB\v\xe0A\x03\xbaH\x05r\x03\x18\xff\x01R\rcurrentStepId\x12,\n" +
+	"\x05input\x18\x06 \x01(\v2\x16.google.protobuf.ValueR\x05input\x123\n" +
+	"\x06output\x18\a \x01(\v2\x16.google.protobuf.ValueB\x03\xe0A\x03R\x06output\x12!\n" +
 	"\x05error\x18\b \x01(\tB\v\xe0A\x03\xbaH\x05r\x03\x18\x80\x10R\x05error\x12$\n" +
 	"\anode_id\x18\t \x01(\tB\v\xe0A\x03\xbaH\x05r\x03\x18\xff\x01R\x06nodeId\x12>\n" +
 	"\n" +
@@ -2175,19 +2242,23 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"\n" +
 	"updated_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x03R\tupdatedAt\x12M\n" +
 	"\x06labels\x18\x0e \x03(\v25.plexspaces.workflow.v1.WorkflowExecution.LabelsEntryR\x06labels\x12K\n" +
-	"\x0elast_heartbeat\x18\x0f \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x03H\x00R\rlastHeartbeat\x88\x01\x01\x1a9\n" +
+	"\x0elast_heartbeat\x18\x0f \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x03H\x00R\rlastHeartbeat\x88\x01\x01\x12,\n" +
+	"\x0fresume_attempts\x18\x10 \x01(\rB\x03\xe0A\x03R\x0eresumeAttempts\x12C\n" +
+	"\n" +
+	"not_before\x18\x11 \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x03H\x01R\tnotBefore\x88\x01\x01\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01:~\x92A{\n" +
 	"y*\x12Workflow Execution2&Running or completed workflow instance\xd2\x01\fexecution_id\xd2\x01\rdefinition_id\xd2\x01\x12definition_version\xd2\x01\x06statusB\x11\n" +
-	"\x0f_last_heartbeat\"\xa4\x04\n" +
+	"\x0f_last_heartbeatB\r\n" +
+	"\v_not_before\"\xa2\x04\n" +
 	"\rStepExecution\x124\n" +
 	"\x11step_execution_id\x18\x01 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\x0fstepExecutionId\x12+\n" +
 	"\fexecution_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\vexecutionId\x12!\n" +
 	"\astep_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\x06stepId\x12:\n" +
-	"\x06status\x18\x04 \x01(\x0e2\".plexspaces.workflow.v1.StepStatusR\x06status\x12-\n" +
-	"\x05input\x18\x05 \x01(\v2\x17.google.protobuf.StructR\x05input\x12/\n" +
-	"\x06output\x18\x06 \x01(\v2\x17.google.protobuf.StructR\x06output\x12\x1e\n" +
+	"\x06status\x18\x04 \x01(\x0e2\".plexspaces.workflow.v1.StepStatusR\x06status\x12,\n" +
+	"\x05input\x18\x05 \x01(\v2\x16.google.protobuf.ValueR\x05input\x12.\n" +
+	"\x06output\x18\x06 \x01(\v2\x16.google.protobuf.ValueR\x06output\x12\x1e\n" +
 	"\x05error\x18\a \x01(\tB\b\xbaH\x05r\x03\x18\x80\x10R\x05error\x12\"\n" +
 	"\aattempt\x18\b \x01(\rB\b\xbaH\x05*\x03\x18\xe8\aR\aattempt\x129\n" +
 	"\n" +
@@ -2217,22 +2288,24 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12J\n" +
 	"\n" +
 	"definition\x18\x02 \x01(\v2*.plexspaces.workflow.v1.WorkflowDefinitionR\n" +
-	"definition\"\xc6\x02\n" +
+	"definition\"\xde\x02\n" +
 	"\x16ListDefinitionsRequest\x12&\n" +
 	"\n" +
-	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x125\n" +
-	"\x04page\x18\x02 \x01(\v2!.plexspaces.common.v1.PageRequestR\x04page\x12b\n" +
-	"\flabel_filter\x18\x03 \x03(\v2?.plexspaces.workflow.v1.ListDefinitionsRequest.LabelFilterEntryR\vlabelFilter\x12)\n" +
-	"\vname_prefix\x18\x04 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\n" +
-	"namePrefix\x1a>\n" +
+	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12b\n" +
+	"\flabel_filter\x18\x02 \x03(\v2?.plexspaces.workflow.v1.ListDefinitionsRequest.LabelFilterEntryR\vlabelFilter\x12)\n" +
+	"\vname_prefix\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\n" +
+	"namePrefix\x12$\n" +
+	"\tpage_size\x18\x04 \x01(\x05B\a\xbaH\x04\x1a\x02(\x00R\bpageSize\x12'\n" +
+	"\n" +
+	"page_token\x18\x05 \x01(\tB\b\xbaH\x05r\x03\x18\xe9GR\tpageToken\x1a>\n" +
 	"\x10LabelFilterEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd2\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xcc\x01\n" +
 	"\x17ListDefinitionsResponse\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12W\n" +
-	"\vdefinitions\x18\x02 \x03(\v2*.plexspaces.workflow.v1.WorkflowDefinitionB\t\xbaH\x06\x92\x01\x03\x10\x90NR\vdefinitions\x126\n" +
-	"\x04page\x18\x03 \x01(\v2\".plexspaces.common.v1.PageResponseR\x04page\"\x92\x01\n" +
+	"\vdefinitions\x18\x02 \x03(\v2*.plexspaces.workflow.v1.WorkflowDefinitionB\t\xbaH\x06\x92\x01\x03\x10\x90NR\vdefinitions\x120\n" +
+	"\x0fnext_page_token\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xe9GR\rnextPageToken\"\x92\x01\n" +
 	"\x17UpdateDefinitionRequest\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12O\n" +
@@ -2249,13 +2322,13 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12\x1d\n" +
 	"\x02id\x18\x02 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\x02id\x12!\n" +
-	"\aversion\x18\x03 \x01(\tB\a\xbaH\x04r\x02\x18@R\aversion\"\x95\x03\n" +
+	"\aversion\x18\x03 \x01(\tB\a\xbaH\x04r\x02\x18@R\aversion\"\x94\x03\n" +
 	"\x15StartExecutionRequest\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x122\n" +
 	"\rdefinition_id\x18\x02 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\fdefinitionId\x126\n" +
-	"\x12definition_version\x18\x03 \x01(\tB\a\xbaH\x04r\x02\x18@R\x11definitionVersion\x12-\n" +
-	"\x05input\x18\x04 \x01(\v2\x17.google.protobuf.StructR\x05input\x12+\n" +
+	"\x12definition_version\x18\x03 \x01(\tB\a\xbaH\x04r\x02\x18@R\x11definitionVersion\x12,\n" +
+	"\x05input\x18\x04 \x01(\v2\x16.google.protobuf.ValueR\x05input\x12+\n" +
 	"\fexecution_id\x18\x05 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\vexecutionId\x12Q\n" +
 	"\x06labels\x18\x06 \x03(\v29.plexspaces.workflow.v1.StartExecutionRequest.LabelsEntryR\x06labels\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
@@ -2272,26 +2345,28 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"\x14GetExecutionResponse\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12G\n" +
-	"\texecution\x18\x02 \x01(\v2).plexspaces.workflow.v1.WorkflowExecutionR\texecution\"\x8d\x04\n" +
+	"\texecution\x18\x02 \x01(\v2).plexspaces.workflow.v1.WorkflowExecutionR\texecution\"\xa5\x04\n" +
 	"\x15ListExecutionsRequest\x12&\n" +
 	"\n" +
-	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x125\n" +
-	"\x04page\x18\x02 \x01(\v2!.plexspaces.common.v1.PageRequestR\x04page\x12-\n" +
-	"\rdefinition_id\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\fdefinitionId\x12?\n" +
-	"\x06status\x18\x04 \x01(\x0e2'.plexspaces.workflow.v1.ExecutionStatusR\x06status\x12a\n" +
-	"\flabel_filter\x18\x05 \x03(\v2>.plexspaces.workflow.v1.ListExecutionsRequest.LabelFilterEntryR\vlabelFilter\x12?\n" +
-	"\rstarted_after\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\fstartedAfter\x12A\n" +
-	"\x0estarted_before\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\rstartedBefore\x1a>\n" +
+	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12-\n" +
+	"\rdefinition_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\fdefinitionId\x12?\n" +
+	"\x06status\x18\x03 \x01(\x0e2'.plexspaces.workflow.v1.ExecutionStatusR\x06status\x12a\n" +
+	"\flabel_filter\x18\x04 \x03(\v2>.plexspaces.workflow.v1.ListExecutionsRequest.LabelFilterEntryR\vlabelFilter\x12?\n" +
+	"\rstarted_after\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\fstartedAfter\x12A\n" +
+	"\x0estarted_before\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\rstartedBefore\x12$\n" +
+	"\tpage_size\x18\a \x01(\x05B\a\xbaH\x04\x1a\x02(\x00R\bpageSize\x12'\n" +
+	"\n" +
+	"page_token\x18\b \x01(\tB\b\xbaH\x05r\x03\x18\xe9GR\tpageToken\x1a>\n" +
 	"\x10LabelFilterEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xce\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc8\x01\n" +
 	"\x16ListExecutionsResponse\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12T\n" +
 	"\n" +
 	"executions\x18\x02 \x03(\v2).plexspaces.workflow.v1.WorkflowExecutionB\t\xbaH\x06\x92\x01\x03\x10\x90NR\n" +
-	"executions\x126\n" +
-	"\x04page\x18\x03 \x01(\v2\".plexspaces.common.v1.PageResponseR\x04page\"\x94\x01\n" +
+	"executions\x120\n" +
+	"\x0fnext_page_token\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xe9GR\rnextPageToken\"\x94\x01\n" +
 	"\x16CancelExecutionRequest\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x120\n" +
@@ -2313,17 +2388,19 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"\x16QueryExecutionResponse\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12.\n" +
-	"\x06result\x18\x02 \x01(\v2\x16.google.protobuf.ValueR\x06result\"\xab\x01\n" +
+	"\x06result\x18\x02 \x01(\v2\x16.google.protobuf.ValueR\x06result\"\xc3\x01\n" +
 	"\x18GetStepExecutionsRequest\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x120\n" +
-	"\fexecution_id\x18\x02 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\vexecutionId\x125\n" +
-	"\x04page\x18\x03 \x01(\v2!.plexspaces.common.v1.PageRequestR\x04page\"\xd6\x01\n" +
+	"\fexecution_id\x18\x02 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\vexecutionId\x12$\n" +
+	"\tpage_size\x18\x03 \x01(\x05B\a\xbaH\x04\x1a\x02(\x00R\bpageSize\x12'\n" +
+	"\n" +
+	"page_token\x18\x04 \x01(\tB\b\xbaH\x05r\x03\x18\xe9GR\tpageToken\"\xd0\x01\n" +
 	"\x19GetStepExecutionsResponse\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12Y\n" +
-	"\x0fstep_executions\x18\x02 \x03(\v2%.plexspaces.workflow.v1.StepExecutionB\t\xbaH\x06\x92\x01\x03\x10\x90NR\x0estepExecutions\x126\n" +
-	"\x04page\x18\x03 \x01(\v2\".plexspaces.common.v1.PageResponseR\x04page*\xa4\x01\n" +
+	"\x0fstep_executions\x18\x02 \x03(\v2%.plexspaces.workflow.v1.StepExecutionB\t\xbaH\x06\x92\x01\x03\x10\x90NR\x0estepExecutions\x120\n" +
+	"\x0fnext_page_token\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xe9GR\rnextPageToken*\xa4\x01\n" +
 	"\bStepType\x12\x19\n" +
 	"\x15STEP_TYPE_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eSTEP_TYPE_TASK\x10\x01\x12\x16\n" +
@@ -2348,7 +2425,7 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"\x15STEP_STATUS_COMPLETED\x10\x03\x12\x16\n" +
 	"\x12STEP_STATUS_FAILED\x10\x04\x12\x18\n" +
 	"\x14STEP_STATUS_RETRYING\x10\x05\x12\x19\n" +
-	"\x15STEP_STATUS_CANCELLED\x10\x06*\xf6\x01\n" +
+	"\x15STEP_STATUS_CANCELLED\x10\x06*\x9c\x02\n" +
 	"\rWorkflowError\x12\x1e\n" +
 	"\x1aWORKFLOW_ERROR_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16WORKFLOW_ERROR_STORAGE\x10\x01\x12 \n" +
@@ -2356,7 +2433,8 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"\x18WORKFLOW_ERROR_NOT_FOUND\x10\x03\x12%\n" +
 	"!WORKFLOW_ERROR_INVALID_DEFINITION\x10\x04\x12\x1c\n" +
 	"\x18WORKFLOW_ERROR_EXECUTION\x10\x05\x12$\n" +
-	" WORKFLOW_ERROR_CONCURRENT_UPDATE\x10\x062\x84\x19\n" +
+	" WORKFLOW_ERROR_CONCURRENT_UPDATE\x10\x06\x12$\n" +
+	" WORKFLOW_ERROR_PERMISSION_DENIED\x10\a2\x84\x19\n" +
 	"\x0fWorkflowService\x12\x81\x02\n" +
 	"\x10CreateDefinition\x12/.plexspaces.workflow.v1.CreateDefinitionRequest\x1a0.plexspaces.workflow.v1.CreateDefinitionResponse\"\x89\x01\x92A^\n" +
 	"\vDefinitions\x12\x1aCreate Workflow Definition\x1a3Create a new versioned workflow definition template\x82\xd3\xe4\x93\x02\":\x01*\"\x1d/api/v1/workflows/definitions\x12\x91\x02\n" +
@@ -2455,11 +2533,8 @@ var file_plexspaces_v1_workflow_workflow_proto_goTypes = []any{
 	(*durationpb.Duration)(nil),       // 34: google.protobuf.Duration
 	(*v1.RetryPolicy)(nil),            // 35: plexspaces.common.v1.RetryPolicy
 	(*timestamppb.Timestamp)(nil),     // 36: google.protobuf.Timestamp
-	(*structpb.Struct)(nil),           // 37: google.protobuf.Struct
-	(*v1.PageRequest)(nil),            // 38: plexspaces.common.v1.PageRequest
-	(*v1.PageResponse)(nil),           // 39: plexspaces.common.v1.PageResponse
-	(*structpb.Value)(nil),            // 40: google.protobuf.Value
-	(*v1.Empty)(nil),                  // 41: plexspaces.common.v1.Empty
+	(*structpb.Value)(nil),            // 37: google.protobuf.Value
+	(*v1.Empty)(nil),                  // 38: plexspaces.common.v1.Empty
 }
 var file_plexspaces_v1_workflow_workflow_proto_depIdxs = []int32{
 	5,  // 0: plexspaces.workflow.v1.WorkflowDefinition.steps:type_name -> plexspaces.workflow.v1.Step
@@ -2471,74 +2546,69 @@ var file_plexspaces_v1_workflow_workflow_proto_depIdxs = []int32{
 	0,  // 6: plexspaces.workflow.v1.Step.type:type_name -> plexspaces.workflow.v1.StepType
 	34, // 7: plexspaces.workflow.v1.Step.timeout:type_name -> google.protobuf.Duration
 	35, // 8: plexspaces.workflow.v1.Step.retry:type_name -> plexspaces.common.v1.RetryPolicy
-	37, // 9: plexspaces.workflow.v1.Step.config:type_name -> google.protobuf.Struct
+	37, // 9: plexspaces.workflow.v1.Step.config:type_name -> google.protobuf.Value
 	1,  // 10: plexspaces.workflow.v1.WorkflowExecution.status:type_name -> plexspaces.workflow.v1.ExecutionStatus
-	37, // 11: plexspaces.workflow.v1.WorkflowExecution.input:type_name -> google.protobuf.Struct
-	37, // 12: plexspaces.workflow.v1.WorkflowExecution.output:type_name -> google.protobuf.Struct
+	37, // 11: plexspaces.workflow.v1.WorkflowExecution.input:type_name -> google.protobuf.Value
+	37, // 12: plexspaces.workflow.v1.WorkflowExecution.output:type_name -> google.protobuf.Value
 	36, // 13: plexspaces.workflow.v1.WorkflowExecution.created_at:type_name -> google.protobuf.Timestamp
 	36, // 14: plexspaces.workflow.v1.WorkflowExecution.started_at:type_name -> google.protobuf.Timestamp
 	36, // 15: plexspaces.workflow.v1.WorkflowExecution.completed_at:type_name -> google.protobuf.Timestamp
 	36, // 16: plexspaces.workflow.v1.WorkflowExecution.updated_at:type_name -> google.protobuf.Timestamp
 	30, // 17: plexspaces.workflow.v1.WorkflowExecution.labels:type_name -> plexspaces.workflow.v1.WorkflowExecution.LabelsEntry
 	36, // 18: plexspaces.workflow.v1.WorkflowExecution.last_heartbeat:type_name -> google.protobuf.Timestamp
-	2,  // 19: plexspaces.workflow.v1.StepExecution.status:type_name -> plexspaces.workflow.v1.StepStatus
-	37, // 20: plexspaces.workflow.v1.StepExecution.input:type_name -> google.protobuf.Struct
-	37, // 21: plexspaces.workflow.v1.StepExecution.output:type_name -> google.protobuf.Struct
-	36, // 22: plexspaces.workflow.v1.StepExecution.started_at:type_name -> google.protobuf.Timestamp
-	36, // 23: plexspaces.workflow.v1.StepExecution.completed_at:type_name -> google.protobuf.Timestamp
-	4,  // 24: plexspaces.workflow.v1.CreateDefinitionRequest.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
-	4,  // 25: plexspaces.workflow.v1.CreateDefinitionResponse.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
-	4,  // 26: plexspaces.workflow.v1.GetDefinitionResponse.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
-	38, // 27: plexspaces.workflow.v1.ListDefinitionsRequest.page:type_name -> plexspaces.common.v1.PageRequest
+	36, // 19: plexspaces.workflow.v1.WorkflowExecution.not_before:type_name -> google.protobuf.Timestamp
+	2,  // 20: plexspaces.workflow.v1.StepExecution.status:type_name -> plexspaces.workflow.v1.StepStatus
+	37, // 21: plexspaces.workflow.v1.StepExecution.input:type_name -> google.protobuf.Value
+	37, // 22: plexspaces.workflow.v1.StepExecution.output:type_name -> google.protobuf.Value
+	36, // 23: plexspaces.workflow.v1.StepExecution.started_at:type_name -> google.protobuf.Timestamp
+	36, // 24: plexspaces.workflow.v1.StepExecution.completed_at:type_name -> google.protobuf.Timestamp
+	4,  // 25: plexspaces.workflow.v1.CreateDefinitionRequest.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
+	4,  // 26: plexspaces.workflow.v1.CreateDefinitionResponse.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
+	4,  // 27: plexspaces.workflow.v1.GetDefinitionResponse.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
 	31, // 28: plexspaces.workflow.v1.ListDefinitionsRequest.label_filter:type_name -> plexspaces.workflow.v1.ListDefinitionsRequest.LabelFilterEntry
 	4,  // 29: plexspaces.workflow.v1.ListDefinitionsResponse.definitions:type_name -> plexspaces.workflow.v1.WorkflowDefinition
-	39, // 30: plexspaces.workflow.v1.ListDefinitionsResponse.page:type_name -> plexspaces.common.v1.PageResponse
-	4,  // 31: plexspaces.workflow.v1.UpdateDefinitionRequest.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
-	4,  // 32: plexspaces.workflow.v1.UpdateDefinitionResponse.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
-	37, // 33: plexspaces.workflow.v1.StartExecutionRequest.input:type_name -> google.protobuf.Struct
-	32, // 34: plexspaces.workflow.v1.StartExecutionRequest.labels:type_name -> plexspaces.workflow.v1.StartExecutionRequest.LabelsEntry
-	6,  // 35: plexspaces.workflow.v1.GetExecutionResponse.execution:type_name -> plexspaces.workflow.v1.WorkflowExecution
-	38, // 36: plexspaces.workflow.v1.ListExecutionsRequest.page:type_name -> plexspaces.common.v1.PageRequest
-	1,  // 37: plexspaces.workflow.v1.ListExecutionsRequest.status:type_name -> plexspaces.workflow.v1.ExecutionStatus
-	33, // 38: plexspaces.workflow.v1.ListExecutionsRequest.label_filter:type_name -> plexspaces.workflow.v1.ListExecutionsRequest.LabelFilterEntry
-	36, // 39: plexspaces.workflow.v1.ListExecutionsRequest.started_after:type_name -> google.protobuf.Timestamp
-	36, // 40: plexspaces.workflow.v1.ListExecutionsRequest.started_before:type_name -> google.protobuf.Timestamp
-	6,  // 41: plexspaces.workflow.v1.ListExecutionsResponse.executions:type_name -> plexspaces.workflow.v1.WorkflowExecution
-	39, // 42: plexspaces.workflow.v1.ListExecutionsResponse.page:type_name -> plexspaces.common.v1.PageResponse
-	40, // 43: plexspaces.workflow.v1.SignalExecutionRequest.data:type_name -> google.protobuf.Value
-	40, // 44: plexspaces.workflow.v1.QueryExecutionResponse.result:type_name -> google.protobuf.Value
-	38, // 45: plexspaces.workflow.v1.GetStepExecutionsRequest.page:type_name -> plexspaces.common.v1.PageRequest
-	7,  // 46: plexspaces.workflow.v1.GetStepExecutionsResponse.step_executions:type_name -> plexspaces.workflow.v1.StepExecution
-	39, // 47: plexspaces.workflow.v1.GetStepExecutionsResponse.page:type_name -> plexspaces.common.v1.PageResponse
-	8,  // 48: plexspaces.workflow.v1.WorkflowService.CreateDefinition:input_type -> plexspaces.workflow.v1.CreateDefinitionRequest
-	10, // 49: plexspaces.workflow.v1.WorkflowService.GetDefinition:input_type -> plexspaces.workflow.v1.GetDefinitionRequest
-	12, // 50: plexspaces.workflow.v1.WorkflowService.ListDefinitions:input_type -> plexspaces.workflow.v1.ListDefinitionsRequest
-	14, // 51: plexspaces.workflow.v1.WorkflowService.UpdateDefinition:input_type -> plexspaces.workflow.v1.UpdateDefinitionRequest
-	16, // 52: plexspaces.workflow.v1.WorkflowService.DeleteDefinition:input_type -> plexspaces.workflow.v1.DeleteDefinitionRequest
-	17, // 53: plexspaces.workflow.v1.WorkflowService.StartExecution:input_type -> plexspaces.workflow.v1.StartExecutionRequest
-	19, // 54: plexspaces.workflow.v1.WorkflowService.GetExecution:input_type -> plexspaces.workflow.v1.GetExecutionRequest
-	21, // 55: plexspaces.workflow.v1.WorkflowService.ListExecutions:input_type -> plexspaces.workflow.v1.ListExecutionsRequest
-	23, // 56: plexspaces.workflow.v1.WorkflowService.CancelExecution:input_type -> plexspaces.workflow.v1.CancelExecutionRequest
-	24, // 57: plexspaces.workflow.v1.WorkflowService.SignalExecution:input_type -> plexspaces.workflow.v1.SignalExecutionRequest
-	25, // 58: plexspaces.workflow.v1.WorkflowService.QueryExecution:input_type -> plexspaces.workflow.v1.QueryExecutionRequest
-	27, // 59: plexspaces.workflow.v1.WorkflowService.GetStepExecutions:input_type -> plexspaces.workflow.v1.GetStepExecutionsRequest
-	9,  // 60: plexspaces.workflow.v1.WorkflowService.CreateDefinition:output_type -> plexspaces.workflow.v1.CreateDefinitionResponse
-	11, // 61: plexspaces.workflow.v1.WorkflowService.GetDefinition:output_type -> plexspaces.workflow.v1.GetDefinitionResponse
-	13, // 62: plexspaces.workflow.v1.WorkflowService.ListDefinitions:output_type -> plexspaces.workflow.v1.ListDefinitionsResponse
-	15, // 63: plexspaces.workflow.v1.WorkflowService.UpdateDefinition:output_type -> plexspaces.workflow.v1.UpdateDefinitionResponse
-	41, // 64: plexspaces.workflow.v1.WorkflowService.DeleteDefinition:output_type -> plexspaces.common.v1.Empty
-	18, // 65: plexspaces.workflow.v1.WorkflowService.StartExecution:output_type -> plexspaces.workflow.v1.StartExecutionResponse
-	20, // 66: plexspaces.workflow.v1.WorkflowService.GetExecution:output_type -> plexspaces.workflow.v1.GetExecutionResponse
-	22, // 67: plexspaces.workflow.v1.WorkflowService.ListExecutions:output_type -> plexspaces.workflow.v1.ListExecutionsResponse
-	41, // 68: plexspaces.workflow.v1.WorkflowService.CancelExecution:output_type -> plexspaces.common.v1.Empty
-	41, // 69: plexspaces.workflow.v1.WorkflowService.SignalExecution:output_type -> plexspaces.common.v1.Empty
-	26, // 70: plexspaces.workflow.v1.WorkflowService.QueryExecution:output_type -> plexspaces.workflow.v1.QueryExecutionResponse
-	28, // 71: plexspaces.workflow.v1.WorkflowService.GetStepExecutions:output_type -> plexspaces.workflow.v1.GetStepExecutionsResponse
-	60, // [60:72] is the sub-list for method output_type
-	48, // [48:60] is the sub-list for method input_type
-	48, // [48:48] is the sub-list for extension type_name
-	48, // [48:48] is the sub-list for extension extendee
-	0,  // [0:48] is the sub-list for field type_name
+	4,  // 30: plexspaces.workflow.v1.UpdateDefinitionRequest.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
+	4,  // 31: plexspaces.workflow.v1.UpdateDefinitionResponse.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
+	37, // 32: plexspaces.workflow.v1.StartExecutionRequest.input:type_name -> google.protobuf.Value
+	32, // 33: plexspaces.workflow.v1.StartExecutionRequest.labels:type_name -> plexspaces.workflow.v1.StartExecutionRequest.LabelsEntry
+	6,  // 34: plexspaces.workflow.v1.GetExecutionResponse.execution:type_name -> plexspaces.workflow.v1.WorkflowExecution
+	1,  // 35: plexspaces.workflow.v1.ListExecutionsRequest.status:type_name -> plexspaces.workflow.v1.ExecutionStatus
+	33, // 36: plexspaces.workflow.v1.ListExecutionsRequest.label_filter:type_name -> plexspaces.workflow.v1.ListExecutionsRequest.LabelFilterEntry
+	36, // 37: plexspaces.workflow.v1.ListExecutionsRequest.started_after:type_name -> google.protobuf.Timestamp
+	36, // 38: plexspaces.workflow.v1.ListExecutionsRequest.started_before:type_name -> google.protobuf.Timestamp
+	6,  // 39: plexspaces.workflow.v1.ListExecutionsResponse.executions:type_name -> plexspaces.workflow.v1.WorkflowExecution
+	37, // 40: plexspaces.workflow.v1.SignalExecutionRequest.data:type_name -> google.protobuf.Value
+	37, // 41: plexspaces.workflow.v1.QueryExecutionResponse.result:type_name -> google.protobuf.Value
+	7,  // 42: plexspaces.workflow.v1.GetStepExecutionsResponse.step_executions:type_name -> plexspaces.workflow.v1.StepExecution
+	8,  // 43: plexspaces.workflow.v1.WorkflowService.CreateDefinition:input_type -> plexspaces.workflow.v1.CreateDefinitionRequest
+	10, // 44: plexspaces.workflow.v1.WorkflowService.GetDefinition:input_type -> plexspaces.workflow.v1.GetDefinitionRequest
+	12, // 45: plexspaces.workflow.v1.WorkflowService.ListDefinitions:input_type -> plexspaces.workflow.v1.ListDefinitionsRequest
+	14, // 46: plexspaces.workflow.v1.WorkflowService.UpdateDefinition:input_type -> plexspaces.workflow.v1.UpdateDefinitionRequest
+	16, // 47: plexspaces.workflow.v1.WorkflowService.DeleteDefinition:input_type -> plexspaces.workflow.v1.DeleteDefinitionRequest
+	17, // 48: plexspaces.workflow.v1.WorkflowService.StartExecution:input_type -> plexspaces.workflow.v1.StartExecutionRequest
+	19, // 49: plexspaces.workflow.v1.WorkflowService.GetExecution:input_type -> plexspaces.workflow.v1.GetExecutionRequest
+	21, // 50: plexspaces.workflow.v1.WorkflowService.ListExecutions:input_type -> plexspaces.workflow.v1.ListExecutionsRequest
+	23, // 51: plexspaces.workflow.v1.WorkflowService.CancelExecution:input_type -> plexspaces.workflow.v1.CancelExecutionRequest
+	24, // 52: plexspaces.workflow.v1.WorkflowService.SignalExecution:input_type -> plexspaces.workflow.v1.SignalExecutionRequest
+	25, // 53: plexspaces.workflow.v1.WorkflowService.QueryExecution:input_type -> plexspaces.workflow.v1.QueryExecutionRequest
+	27, // 54: plexspaces.workflow.v1.WorkflowService.GetStepExecutions:input_type -> plexspaces.workflow.v1.GetStepExecutionsRequest
+	9,  // 55: plexspaces.workflow.v1.WorkflowService.CreateDefinition:output_type -> plexspaces.workflow.v1.CreateDefinitionResponse
+	11, // 56: plexspaces.workflow.v1.WorkflowService.GetDefinition:output_type -> plexspaces.workflow.v1.GetDefinitionResponse
+	13, // 57: plexspaces.workflow.v1.WorkflowService.ListDefinitions:output_type -> plexspaces.workflow.v1.ListDefinitionsResponse
+	15, // 58: plexspaces.workflow.v1.WorkflowService.UpdateDefinition:output_type -> plexspaces.workflow.v1.UpdateDefinitionResponse
+	38, // 59: plexspaces.workflow.v1.WorkflowService.DeleteDefinition:output_type -> plexspaces.common.v1.Empty
+	18, // 60: plexspaces.workflow.v1.WorkflowService.StartExecution:output_type -> plexspaces.workflow.v1.StartExecutionResponse
+	20, // 61: plexspaces.workflow.v1.WorkflowService.GetExecution:output_type -> plexspaces.workflow.v1.GetExecutionResponse
+	22, // 62: plexspaces.workflow.v1.WorkflowService.ListExecutions:output_type -> plexspaces.workflow.v1.ListExecutionsResponse
+	38, // 63: plexspaces.workflow.v1.WorkflowService.CancelExecution:output_type -> plexspaces.common.v1.Empty
+	38, // 64: plexspaces.workflow.v1.WorkflowService.SignalExecution:output_type -> plexspaces.common.v1.Empty
+	26, // 65: plexspaces.workflow.v1.WorkflowService.QueryExecution:output_type -> plexspaces.workflow.v1.QueryExecutionResponse
+	28, // 66: plexspaces.workflow.v1.WorkflowService.GetStepExecutions:output_type -> plexspaces.workflow.v1.GetStepExecutionsResponse
+	55, // [55:67] is the sub-list for method output_type
+	43, // [43:55] is the sub-list for method input_type
+	43, // [43:43] is the sub-list for extension type_name
+	43, // [43:43] is the sub-list for extension extendee
+	0,  // [0:43] is the sub-list for field type_name
 }
 
 func init() { file_plexspaces_v1_workflow_workflow_proto_init() }

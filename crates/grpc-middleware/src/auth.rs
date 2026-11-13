@@ -6,33 +6,49 @@
 //! ## Purpose
 //! Validates JWT tokens and enforces RBAC policies for gRPC requests.
 //!
+//! Library building block: the node does not wire this interceptor (its gRPC auth is
+//! `plexspaces_node::grpc_auth`, ES256 user tokens plus node tokens).
+//!
 //! ## Features
-//! - JWT token validation (HS256, RS256)
+//! - JWT token validation (ES256 only, the same rules as the node's user tokens)
 //! - Role-Based Access Control (RBAC)
 //! - Service/method-level permissions
 //! - Optional permissive mode (allow unauthenticated)
 //!
 //! ## Configuration
 //! Uses proto `AuthMiddlewareConfig`:
-//! - `jwt_key`: Secret (HS256) or public key path (RS256)
+//! - `jwt_key`: ES256 public key, either inline PEM or the path of a PEM file
 //! - `rbac`: Role definitions and user assignments
 //! - `allow_unauthenticated`: Permissive mode flag
 
 use crate::chain::{Interceptor, InterceptorError};
+use crate::jwt::{validate_es256_token, JwtClaims, IDENTITY_HEADERS};
 use async_trait::async_trait;
-use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::DecodingKey;
 use plexspaces_proto::grpc::v1::{
     AuthMethod, AuthMiddlewareConfig, InterceptorDecision, InterceptorRequest, InterceptorResponse,
     InterceptorResult,
 };
-use serde::{Deserialize, Serialize};
 use std::fs;
 
-/// JWT algorithm pinned to key type — prevents algorithm-confusion attacks.
-#[derive(Clone, Copy)]
-enum JwtKeyType {
-    Hmac, // HS256
-    Rsa,  // RS256
+/// Headers a client could use to claim a peer identity. Identity comes only from the
+/// verified certificate in `InterceptorRequest.peer_certificate`, so these are always removed.
+const PEER_IDENTITY_HEADERS: [&str; 4] = [
+    "x-peer-service-id",
+    "x-peer-certificate",
+    "x-forwarded-client-cert",
+    "x-client-cert",
+];
+
+/// Marks every client-supplied peer identity header for removal (empty value = remove).
+fn strip_peer_headers(mut result: InterceptorResult) -> InterceptorResult {
+    for name in PEER_IDENTITY_HEADERS {
+        result
+            .modified_headers
+            .entry(name.to_string())
+            .or_default();
+    }
+    result
 }
 
 /// JWT Authentication Interceptor
@@ -42,45 +58,18 @@ enum JwtKeyType {
 ///
 /// ## Design
 /// - Extracts JWT from "Bearer <token>" header
-/// - Validates signature using configured key
+/// - Verifies the ES256 signature with the configured public key
 /// - Checks expiration (exp claim)
 /// - Enforces RBAC if configured
 ///
 /// ## Proto Integration
 /// - Config: `AuthMiddlewareConfig` from proto
-/// - Claims: Maps JWT to proto `JwtClaims`
 /// - RBAC: Uses proto `RbacConfig`
 pub struct AuthInterceptor {
     config: AuthMiddlewareConfig,
+    /// ES256 public key; present exactly when the method is JWT.
     decoding_key: Option<DecodingKey>,
-    /// Pinned algorithm from key type (never trust token's alg header).
-    jwt_algorithm: Option<JwtKeyType>,
     mtls_trusted_services: std::collections::HashSet<String>,
-}
-
-/// Internal JWT claims for jsonwebtoken crate
-///
-/// ## Design Note
-/// This is a Rust-side mirror of proto `JwtClaims` for deserialization.
-/// We extract from JWT, then can convert to proto type if needed.
-/// Standard: sub, exp, iat (RFC 7519). Custom: tenant_id, roles, groups, is_admin.
-#[derive(Debug, Serialize, Deserialize)]
-struct InternalJwtClaims {
-    sub: String,
-    exp: i64,
-    iat: i64,
-    #[serde(default)]
-    iss: String,
-    #[serde(default)]
-    aud: Vec<String>,
-    #[serde(default)]
-    roles: Vec<String>,
-    #[serde(default)]
-    tenant_id: String,
-    #[serde(default)]
-    groups: Vec<String>,
-    #[serde(default)]
-    is_admin: bool,
 }
 
 impl AuthInterceptor {
@@ -96,11 +85,10 @@ impl AuthInterceptor {
     /// - Invalid JWT key format
     /// - Unreadable public key file
     pub fn new(config: AuthMiddlewareConfig) -> Result<Self, InterceptorError> {
-        let (decoding_key, jwt_algorithm) = if config.method == AuthMethod::AuthMethodJwt as i32 {
-            let (key, key_type) = Self::load_decoding_key_and_algorithm(&config.jwt_key)?;
-            (Some(key), Some(key_type))
+        let decoding_key = if config.method == AuthMethod::AuthMethodJwt as i32 {
+            Some(Self::load_decoding_key(&config.jwt_key)?)
         } else {
-            (None, None)
+            None
         };
 
         // Build trusted services set for mTLS
@@ -110,45 +98,34 @@ impl AuthInterceptor {
         Ok(Self {
             config,
             decoding_key,
-            jwt_algorithm,
             mtls_trusted_services,
         })
     }
 
-    /// Load JWT decoding key and expected algorithm from config
+    /// Load the ES256 public key named by `AuthMiddlewareConfig.jwt_key`.
     ///
     /// ## Arguments
-    /// * `key_str` - Either secret string or path to public key file
+    /// * `key_str` - Inline PEM (starts with `-----BEGIN`) or the path of a PEM file
     ///
-    /// ## Returns
-    /// DecodingKey for JWT validation
-    ///
-    /// ## Supports
-    /// - HS256: Direct secret string
-    /// - RS256: Path to PEM public key file
-    ///
-    /// ## Security
-    /// Returns expected algorithm so we never trust the token's alg header (algorithm-confusion).
-    fn load_decoding_key_and_algorithm(
-        key_str: &str,
-    ) -> Result<(DecodingKey, JwtKeyType), InterceptorError> {
-        if key_str.ends_with(".pem") || key_str.starts_with("/") || key_str.starts_with("./") {
-            let pem_data = fs::read(key_str).map_err(|e| {
-                InterceptorError::AuthenticationFailed(format!(
-                    "Failed to read public key file {}: {}",
-                    key_str, e
-                ))
-            })?;
-            let key = DecodingKey::from_rsa_pem(&pem_data).map_err(|e| {
-                InterceptorError::AuthenticationFailed(format!("Invalid RSA public key: {}", e))
-            })?;
-            Ok((key, JwtKeyType::Rsa))
-        } else {
-            Ok((
-                DecodingKey::from_secret(key_str.as_bytes()),
-                JwtKeyType::Hmac,
-            ))
+    /// ## Errors
+    /// An empty value, an unreadable file, or a PEM that is not an EC public key.
+    fn load_decoding_key(key_str: &str) -> Result<DecodingKey, InterceptorError> {
+        let invalid = |reason: String| InterceptorError::AuthenticationFailed(reason);
+        let key_str = key_str.trim();
+        if key_str.is_empty() {
+            return Err(invalid(
+                "jwt_key is required for the JWT method (ES256 public key PEM or file path)"
+                    .to_string(),
+            ));
         }
+        let pem = if key_str.starts_with("-----BEGIN") {
+            key_str.as_bytes().to_vec()
+        } else {
+            fs::read(key_str)
+                .map_err(|e| invalid(format!("Failed to read public key file {key_str}: {e}")))?
+        };
+        DecodingKey::from_ec_pem(&pem)
+            .map_err(|e| invalid(format!("Invalid ES256 public key: {e}")))
     }
 
     /// Extract JWT token from authorization header
@@ -176,34 +153,20 @@ impl AuthInterceptor {
     /// Validated JWT claims
     ///
     /// ## Validates
-    /// - Signature (using configured key)
+    /// - Signature (ES256, algorithm fixed by the validator)
     /// - Expiration (exp claim)
-    /// - Issuer (if configured)
-    fn validate_jwt(&self, token: &str) -> Result<InternalJwtClaims, InterceptorError> {
+    /// - Node tokens, an empty `tenant_id` and a reserved or malformed `tenant_id` are rejected
+    ///   (same rules as the node's validators)
+    fn validate_jwt(&self, token: &str) -> Result<JwtClaims, InterceptorError> {
         let decoding_key = self.decoding_key.as_ref().ok_or_else(|| {
             InterceptorError::AuthenticationFailed("JWT decoding key not configured".to_string())
         })?;
-
-        // SECURITY: Pin algorithm from our key type; never trust token's alg header (algorithm-confusion).
-        let alg = self.jwt_algorithm.ok_or_else(|| {
-            InterceptorError::AuthenticationFailed("JWT algorithm not configured".to_string())
+        let claims = validate_es256_token(decoding_key, token)
+            .map_err(InterceptorError::AuthenticationFailed)?;
+        plexspaces_common::validate_tenant_name(&claims.tenant_id, true).map_err(|e| {
+            InterceptorError::AuthenticationFailed(format!("invalid tenant_id: {e}"))
         })?;
-        let expected_alg = match alg {
-            JwtKeyType::Hmac => Algorithm::HS256,
-            JwtKeyType::Rsa => Algorithm::RS256,
-        };
-        let mut validation = Validation::new(expected_alg);
-
-        // Disable audience validation (can enable if needed)
-        validation.validate_aud = false;
-
-        // Decode and validate
-        let token_data =
-            decode::<InternalJwtClaims>(token, decoding_key, &validation).map_err(|e| {
-                InterceptorError::AuthenticationFailed(format!("JWT validation failed: {}", e))
-            })?;
-
-        Ok(token_data.claims)
+        Ok(claims)
     }
 
     /// Check RBAC permissions
@@ -219,7 +182,7 @@ impl AuthInterceptor {
     /// 1. Extract service and method from path
     /// 2. For each user role, check if role has permission
     /// 3. Allow if ANY role grants access
-    fn check_rbac(&self, claims: &InternalJwtClaims, method: &str) -> Result<(), InterceptorError> {
+    fn check_rbac(&self, claims: &JwtClaims, method: &str) -> Result<(), InterceptorError> {
         let rbac = match &self.config.rbac {
             Some(r) => r,
             None => return Ok(()), // No RBAC configured, allow
@@ -290,58 +253,61 @@ impl AuthInterceptor {
     /// Validate mTLS service identity
     ///
     /// ## Arguments
-    /// * `peer_service_id` - Service ID extracted from peer certificate
-    ///
-    /// ## Returns
-    /// `Ok(())` if service is trusted, error otherwise
+    /// * `service_ids` - Identities extracted from the verified peer certificate
     ///
     /// ## Logic
-    /// 1. If trusted services list is empty, allow all (permissive)
-    /// 2. Otherwise, check if service_id is in trusted services list
-    fn validate_mtls_service(&self, peer_service_id: &str) -> Result<(), InterceptorError> {
-        // If no trusted services specified, allow all (permissive mode)
+    /// 1. If the trusted services list is empty, any certificate holder is accepted
+    /// 2. Otherwise at least one certificate identity must be in the list
+    fn validate_mtls_service(&self, service_ids: &[String]) -> Result<(), InterceptorError> {
         if self.mtls_trusted_services.is_empty() {
             return Ok(());
         }
-
-        // Check if service is in trusted list
-        if self.mtls_trusted_services.contains(peer_service_id) {
+        if service_ids
+            .iter()
+            .any(|id| self.mtls_trusted_services.contains(id))
+        {
             Ok(())
         } else {
             Err(InterceptorError::AuthenticationFailed(format!(
                 "Service '{}' is not in trusted services list",
-                peer_service_id
+                service_ids.join(",")
             )))
         }
     }
 
-    /// Extract service identity from peer certificate
+    /// Extract the service identities a peer certificate asserts.
     ///
     /// ## Arguments
-    /// * `peer_certificate` - PEM-encoded certificate
+    /// * `peer_certificate` - PEM of the leaf certificate the TLS layer verified
     ///
     /// ## Returns
-    /// Service ID (CN or first SAN DNS name)
+    /// The DNS subjectAltName entries. The subject common name is deliberately ignored
+    /// (deprecated for service identity by RFC 6125).
     ///
-    /// ## Note
-    /// This is a simplified implementation. Full implementation would:
-    /// - Parse X.509 certificate
-    /// - Extract CN from subject
-    /// - Extract DNS names from SAN extension
-    /// - Validate certificate chain
-    fn extract_service_id_from_certificate(
-        _peer_certificate: &str,
-    ) -> Result<String, InterceptorError> {
-        // TODO: Implement full certificate parsing
-        // For now, this is a placeholder that will be implemented with rustls/x509-parser
-        // The actual implementation should:
-        // 1. Parse PEM certificate
-        // 2. Extract CN from subject
-        // 3. Extract DNS names from SAN
-        // 4. Return first available service identifier
-        Err(InterceptorError::AuthenticationFailed(
-            "Certificate parsing not yet implemented".to_string(),
-        ))
+    /// ## Security
+    /// This only reads names out of the certificate. Chain and signature verification is the
+    /// TLS layer's job; the PEM must come from the verified handshake, never from a header.
+    fn extract_service_ids_from_certificate(
+        peer_certificate: &str,
+    ) -> Result<Vec<String>, InterceptorError> {
+        let invalid = |reason: String| {
+            InterceptorError::AuthenticationFailed(format!("Invalid peer certificate: {reason}"))
+        };
+        let der = rustls_pemfile::certs(&mut peer_certificate.as_bytes())
+            .next()
+            .ok_or_else(|| invalid("no PEM certificate found".to_string()))?
+            .map_err(|e| invalid(e.to_string()))?;
+        let cert =
+            webpki::EndEntityCert::try_from(&der).map_err(|e| invalid(format!("{e:?}")))?;
+
+        let ids: Vec<String> = cert.valid_dns_names().map(str::to_string).collect();
+        if ids.is_empty() {
+            return Err(invalid(
+                "no DNS subjectAltName present (the subject common name is not used, RFC 6125)"
+                    .to_string(),
+            ));
+        }
+        Ok(ids)
     }
 
     /// Handle mTLS authentication
@@ -370,16 +336,10 @@ impl AuthInterceptor {
             }
         }
 
-        // Extract service identity from certificate or use provided peer_service_id
-        let service_id = if !context.peer_service_id.is_empty() {
-            // Service ID already extracted by TLS layer
-            context.peer_service_id.clone()
-        } else {
-            // Extract from certificate (fallback)
-            Self::extract_service_id_from_certificate(&context.peer_certificate)?
-        };
-
-        self.validate_mtls_service(&service_id)?;
+        // SECURITY: the identity comes only from the certificate. `peer_service_id` is never
+        // consulted: nothing proves who filled it in.
+        let service_ids = Self::extract_service_ids_from_certificate(&context.peer_certificate)?;
+        self.validate_mtls_service(&service_ids)?;
 
         // mTLS peer validated (cert chain + trusted service list). Headers from trusted
         // peers are accepted as-is — the calling node already validated the original
@@ -397,40 +357,69 @@ impl AuthInterceptor {
         &self,
         context: &InterceptorRequest,
     ) -> Result<InterceptorResult, InterceptorError> {
-        let token = match Self::extract_token(&context.headers) {
-            Some(t) => t,
-            None => {
-                if self.config.allow_unauthenticated {
-                    return Ok(InterceptorResult {
-                        decision: InterceptorDecision::InterceptorDecisionAllow as i32,
-                        error_message: String::new(),
-                        modified_headers: std::collections::HashMap::new(),
-                        metrics: vec![],
-                    });
-                } else {
-                    metrics::counter!("plexspaces_auth_token_validations_total", "status" => "missing").increment(1);
-                    if tracing::enabled!(tracing::Level::WARN) {
-                        tracing::warn!(
-                            method = %context.method,
-                            remote_addr = %context.remote_addr,
-                            "auth.token.missing"
-                        );
-                    }
-                    return Ok(InterceptorResult {
-                        decision: InterceptorDecision::InterceptorDecisionDeny as i32,
-                        error_message: "Missing Authorization header (Bearer token required). For local testing, set PLEXSPACES_DISABLE_AUTH=1.".to_string(),
-                        modified_headers: std::collections::HashMap::new(),
-                        metrics: vec![],
-                    });
-                }
-            }
+        let Some(token) = Self::extract_token(&context.headers) else {
+            return Ok(self.missing_token_result(context));
         };
+        let claims = self.validate_token_recorded(&token, context)?;
+        self.check_rbac_recorded(&claims, context)?;
 
-        let claims = match self.validate_jwt(&token) {
-            Ok(c) => {
+        metrics::counter!("plexspaces_auth_logins_total", "status" => "success").increment(1);
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                user_id = %claims.sub,
+                tenant_id = %claims.tenant_id,
+                method = %context.method,
+                "auth.login.success"
+            );
+        }
+
+        // Authentication and authorization successful
+        Ok(InterceptorResult {
+            decision: InterceptorDecision::InterceptorDecisionAllow as i32,
+            error_message: String::new(),
+            modified_headers: Self::identity_headers(&claims),
+            metrics: vec![],
+        })
+    }
+
+    /// A request without a bearer token: allowed in permissive mode, denied otherwise.
+    fn missing_token_result(&self, context: &InterceptorRequest) -> InterceptorResult {
+        if self.config.allow_unauthenticated {
+            return InterceptorResult {
+                decision: InterceptorDecision::InterceptorDecisionAllow as i32,
+                error_message: String::new(),
+                modified_headers: std::collections::HashMap::new(),
+                metrics: vec![],
+            };
+        }
+        metrics::counter!("plexspaces_auth_token_validations_total", "status" => "missing")
+            .increment(1);
+        if tracing::enabled!(tracing::Level::WARN) {
+            tracing::warn!(
+                method = %context.method,
+                remote_addr = %context.remote_addr,
+                "auth.token.missing"
+            );
+        }
+        InterceptorResult {
+            decision: InterceptorDecision::InterceptorDecisionDeny as i32,
+            error_message: "Missing Authorization header (Bearer token required). For local testing, set PLEXSPACES_DISABLE_AUTH=1.".to_string(),
+            modified_headers: std::collections::HashMap::new(),
+            metrics: vec![],
+        }
+    }
+
+    /// Validates the token, counting the outcome and logging a rejection.
+    fn validate_token_recorded(
+        &self,
+        token: &str,
+        context: &InterceptorRequest,
+    ) -> Result<JwtClaims, InterceptorError> {
+        match self.validate_jwt(token) {
+            Ok(claims) => {
                 metrics::counter!("plexspaces_auth_token_validations_total", "status" => "valid")
                     .increment(1);
-                c
+                Ok(claims)
             }
             Err(e) => {
                 metrics::counter!("plexspaces_auth_token_validations_total", "status" => "invalid")
@@ -443,11 +432,18 @@ impl AuthInterceptor {
                         "auth.token.invalid"
                     );
                 }
-                return Err(e);
+                Err(e)
             }
-        };
+        }
+    }
 
-        if let Err(e) = self.check_rbac(&claims, &context.method) {
+    /// Checks RBAC, counting and logging a denial.
+    fn check_rbac_recorded(
+        &self,
+        claims: &JwtClaims,
+        context: &InterceptorRequest,
+    ) -> Result<(), InterceptorError> {
+        self.check_rbac(claims, &context.method).inspect_err(|_| {
             let (svc, _) = Self::parse_method(&context.method);
             metrics::counter!("plexspaces_auth_rbac_denials_total",
                 "service" => svc.to_string()
@@ -461,100 +457,43 @@ impl AuthInterceptor {
                     "auth.rbac.denied"
                 );
             }
-            return Err(e);
-        }
-
-        metrics::counter!("plexspaces_auth_logins_total", "status" => "success").increment(1);
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!(
-                user_id = %claims.sub,
-                tenant_id = %claims.tenant_id,
-                method = %context.method,
-                "auth.login.success"
-            );
-        }
-
-        // SECURITY: Remove any user-provided headers to prevent header injection attacks
-        // These headers must ONLY come from JWT, not from client
-        // When auth is enabled, we explicitly remove these headers and only set them from JWT
-        let mut modified_headers = std::collections::HashMap::new();
-
-        // Remove any existing headers (to prevent injection)
-        // Setting them to empty string signals removal to the interceptor chain
-        modified_headers.insert("x-tenant-id".to_string(), String::new());
-        modified_headers.insert("x-user-id".to_string(), String::new());
-        modified_headers.insert("x-user-roles".to_string(), String::new());
-        modified_headers.insert("x-user-groups".to_string(), String::new());
-        modified_headers.insert("x-admin".to_string(), String::new());
-
-        // Now set them ONLY from JWT claims (not from incoming headers)
-        // This ensures security: users cannot spoof tenant_id/user_id via headers
-        // Only add headers if they have values (remove empty ones)
-        if !claims.tenant_id.is_empty() {
-            modified_headers.insert("x-tenant-id".to_string(), claims.tenant_id.clone());
-        } else {
-            modified_headers.remove("x-tenant-id");
-        }
-        modified_headers.insert("x-user-id".to_string(), claims.sub.clone());
-        if !claims.roles.is_empty() {
-            modified_headers.insert("x-user-roles".to_string(), claims.roles.join(","));
-        } else {
-            modified_headers.remove("x-user-roles");
-        }
-        if !claims.groups.is_empty() {
-            modified_headers.insert("x-user-groups".to_string(), claims.groups.join(","));
-        } else {
-            modified_headers.remove("x-user-groups");
-        }
-        modified_headers.insert(
-            "x-admin".to_string(),
-            if claims.is_admin { "true" } else { "false" }.to_string(),
-        );
-
-        // Authentication and authorization successful
-        Ok(InterceptorResult {
-            decision: InterceptorDecision::InterceptorDecisionAllow as i32,
-            error_message: String::new(),
-            modified_headers,
-            metrics: vec![],
         })
     }
-}
 
-impl Default for AuthInterceptor {
-    fn default() -> Self {
-        Self {
-            config: AuthMiddlewareConfig {
-                method: AuthMethod::AuthMethodUnspecified as i32,
-                jwt_key: String::new(),
-                rbac: None,
-                allow_unauthenticated: true,
-                mtls_ca_certificate: String::new(),
-                mtls_trusted_services: vec![],
-            },
-            decoding_key: None,
-            jwt_algorithm: None,
-            mtls_trusted_services: std::collections::HashSet::new(),
-        }
+    /// SECURITY: identity headers may only come from the verified token. Stamps them with the
+    /// shared implementation, then reports every identity header: its stamped value, or an
+    /// empty string meaning "remove the client's value" (see
+    /// `InterceptorChain::apply_modified_headers`).
+    fn identity_headers(claims: &JwtClaims) -> std::collections::HashMap<String, String> {
+        let mut stamped = axum::http::HeaderMap::new();
+        claims.stamp_identity_headers(&mut stamped);
+        IDENTITY_HEADERS
+            .iter()
+            .map(|name| {
+                let value = stamped
+                    .get(*name)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                (name.to_string(), value.to_string())
+            })
+            .collect()
     }
 }
 
-#[async_trait]
-impl Interceptor for AuthInterceptor {
-    async fn before_request(
+impl AuthInterceptor {
+    /// Picks the authentication path for a request (certificate, JWT, or none).
+    async fn authenticate(
         &self,
         context: &InterceptorRequest,
     ) -> Result<InterceptorResult, InterceptorError> {
         // Simplified auth model:
-        // 1. mTLS peer present → trusted cluster node, accept headers as-is (delegated context)
+        // 1. Peer certificate present → trusted cluster node, accept headers as-is (delegated context)
         // 2. JWT Bearer token present → external client, extract tenant from claims
         // 3. Neither → check allow_unauthenticated
         //
-        // Security: peer_certificate and peer_service_id are populated by the TLS layer
-        // (rustls/tonic), NOT from HTTP headers. External HTTP clients cannot spoof these
-        // fields — they are only set when a valid client certificate is presented during
-        // the TLS handshake.
-        if !context.peer_certificate.is_empty() || !context.peer_service_id.is_empty() {
+        // Security: `peer_certificate` is populated by the TLS layer from the verified
+        // handshake, never from request headers. `peer_service_id` is not trusted at all.
+        if !context.peer_certificate.is_empty() {
             return self.handle_mtls_auth(context).await;
         }
 
@@ -583,6 +522,33 @@ impl Interceptor for AuthInterceptor {
                 }
             }
         }
+    }
+}
+
+impl Default for AuthInterceptor {
+    fn default() -> Self {
+        Self {
+            config: AuthMiddlewareConfig {
+                method: AuthMethod::AuthMethodUnspecified as i32,
+                jwt_key: String::new(),
+                rbac: None,
+                allow_unauthenticated: true,
+                mtls_ca_certificate: String::new(),
+                mtls_trusted_services: vec![],
+            },
+            decoding_key: None,
+            mtls_trusted_services: std::collections::HashSet::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl Interceptor for AuthInterceptor {
+    async fn before_request(
+        &self,
+        context: &InterceptorRequest,
+    ) -> Result<InterceptorResult, InterceptorError> {
+        self.authenticate(context).await.map(strip_peer_headers)
     }
 
     async fn after_response(
@@ -614,6 +580,18 @@ impl Interceptor for AuthInterceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jwt::sign_jwt_with_keypair;
+    use crate::jwt::test_support;
+    use crate::jwt_keys::JwtKeyPair;
+    use jsonwebtoken::errors::ErrorKind;
+
+    fn test_public_key_pem() -> String {
+        JwtKeyPair::generate_es256()
+            .unwrap()
+            .public_key_pem()
+            .unwrap()
+            .to_string()
+    }
 
     #[test]
     fn test_parse_method() {
@@ -646,7 +624,7 @@ mod tests {
     async fn test_permissive_mode_allows_unauthenticated() {
         let config = AuthMiddlewareConfig {
             method: AuthMethod::AuthMethodJwt as i32,
-            jwt_key: "test-secret".to_string(),
+            jwt_key: test_public_key_pem(),
             rbac: None,
             allow_unauthenticated: true,
             mtls_ca_certificate: String::new(),
@@ -677,7 +655,7 @@ mod tests {
     async fn test_strict_mode_denies_unauthenticated() {
         let config = AuthMiddlewareConfig {
             method: AuthMethod::AuthMethodJwt as i32,
-            jwt_key: "test-secret".to_string(),
+            jwt_key: test_public_key_pem(),
             rbac: None,
             allow_unauthenticated: false,
             mtls_ca_certificate: String::new(),
@@ -712,5 +690,343 @@ mod tests {
             "expected Bearer hint in message: {:?}",
             result.error_message
         );
+    }
+
+    fn cert_pem(cn: Option<&str>, sans: &[&str]) -> String {
+        let mut params =
+            rcgen::CertificateParams::new(sans.iter().map(|s| s.to_string()).collect::<Vec<String>>())
+                .unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        if let Some(cn) = cn {
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, cn);
+        }
+        let key = rcgen::KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().pem()
+    }
+
+    fn mtls_interceptor(trusted: &[&str], allow_unauthenticated: bool) -> AuthInterceptor {
+        AuthInterceptor::new(AuthMiddlewareConfig {
+            method: AuthMethod::AuthMethodMtls as i32,
+            allow_unauthenticated,
+            mtls_trusted_services: trusted.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn peer_request(
+        pem: &str,
+        peer_service_id: &str,
+        headers: &[(&str, &str)],
+    ) -> InterceptorRequest {
+        InterceptorRequest {
+            method: "/ActorService/SpawnActor".to_string(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            remote_addr: "127.0.0.1:12345".to_string(),
+            timestamp: None,
+            request_id: ulid::Ulid::new().to_string(),
+            peer_certificate: pem.to_string(),
+            peer_service_id: peer_service_id.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_certificate_ids_come_from_san_only() {
+        let pem = cert_pem(Some("cn-name"), &["svc-a.internal", "svc-b.internal"]);
+        let ids = AuthInterceptor::extract_service_ids_from_certificate(&pem).unwrap();
+        assert_eq!(ids, vec!["svc-a.internal", "svc-b.internal"]);
+    }
+
+    #[test]
+    fn test_certificate_cn_only_rejected_with_clear_error() {
+        let pem = cert_pem(Some("scheduler-service"), &[]);
+        let err = AuthInterceptor::extract_service_ids_from_certificate(&pem).unwrap_err();
+        assert!(err.to_string().contains("no DNS subjectAltName"), "{err}");
+    }
+
+    #[test]
+    fn test_certificate_without_identity_rejected() {
+        let pem = cert_pem(None, &[]);
+        assert!(AuthInterceptor::extract_service_ids_from_certificate(&pem).is_err());
+    }
+
+    #[test]
+    fn test_garbage_certificate_rejected() {
+        assert!(AuthInterceptor::extract_service_ids_from_certificate("not a cert").is_err());
+        let truncated = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        assert!(AuthInterceptor::extract_service_ids_from_certificate(truncated).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_mtls_trusted_service_from_real_certificate() {
+        let interceptor = mtls_interceptor(&["scheduler-service"], false);
+        let pem = cert_pem(None, &["scheduler-service"]);
+        let result = interceptor
+            .before_request(&peer_request(&pem, "", &[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.decision,
+            InterceptorDecision::InterceptorDecisionAllow as i32
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mtls_untrusted_certificate_rejected() {
+        let interceptor = mtls_interceptor(&["scheduler-service"], false);
+        let pem = cert_pem(Some("other-service"), &["other.internal"]);
+        let err = interceptor
+            .before_request(&peer_request(&pem, "", &[]))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not in trusted services"));
+    }
+
+    #[tokio::test]
+    async fn test_mtls_ignores_claimed_peer_service_id() {
+        let interceptor = mtls_interceptor(&["scheduler-service"], false);
+        let pem = cert_pem(None, &["other-service"]);
+        let err = interceptor
+            .before_request(&peer_request(&pem, "scheduler-service", &[]))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not in trusted services"));
+    }
+
+    #[tokio::test]
+    async fn test_peer_service_id_without_certificate_grants_nothing() {
+        let interceptor = mtls_interceptor(&["scheduler-service"], false);
+        let result = interceptor
+            .before_request(&peer_request("", "scheduler-service", &[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.decision,
+            InterceptorDecision::InterceptorDecisionDeny as i32
+        );
+    }
+
+    #[tokio::test]
+    async fn test_client_supplied_peer_headers_are_ignored_and_stripped() {
+        let interceptor = mtls_interceptor(&["scheduler-service"], false);
+        let headers = [
+            ("x-peer-service-id", "scheduler-service"),
+            ("x-client-cert", "forged"),
+        ];
+        let denied = interceptor
+            .before_request(&peer_request("", "", &headers))
+            .await
+            .unwrap();
+        assert_eq!(
+            denied.decision,
+            InterceptorDecision::InterceptorDecisionDeny as i32
+        );
+
+        let pem = cert_pem(None, &["scheduler-service"]);
+        let allowed = interceptor
+            .before_request(&peer_request(&pem, "", &headers))
+            .await
+            .unwrap();
+        for name in PEER_IDENTITY_HEADERS {
+            assert_eq!(allowed.modified_headers.get(name).map(String::as_str), Some(""));
+        }
+    }
+
+    fn jwt_interceptor(kp: &JwtKeyPair) -> AuthInterceptor {
+        AuthInterceptor::new(AuthMiddlewareConfig {
+            method: AuthMethod::AuthMethodJwt as i32,
+            jwt_key: kp.public_key_pem().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    /// Signs raw claims (so `aud` can take any JSON shape) with the key pair's ES256 key.
+    fn es256_token_with_aud(kp: &JwtKeyPair, aud: serde_json::Value) -> String {
+        let exp = chrono::Utc::now().timestamp() + 3600;
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256),
+            &serde_json::json!({
+                "sub": "u1", "exp": exp, "iat": 0, "tenant_id": "t1", "aud": aud
+            }),
+            kp.encoding_key(),
+        )
+        .unwrap()
+    }
+
+    fn user_claims(tenant_id: &str) -> JwtClaims {
+        let now = chrono::Utc::now().timestamp();
+        JwtClaims {
+            sub: "u1".to_string(),
+            exp: now + 3600,
+            iat: now,
+            iss: String::new(),
+            aud: vec![],
+            tenant_id: tenant_id.to_string(),
+            roles: vec![],
+            groups: vec![],
+            is_admin: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_validate_jwt_accepts_string_and_array_aud() {
+        let kp = JwtKeyPair::generate_es256().unwrap();
+        let interceptor = jwt_interceptor(&kp);
+        let single = interceptor
+            .validate_jwt(&es256_token_with_aud(&kp, serde_json::json!("plexspaces-api")))
+            .unwrap();
+        assert_eq!(single.aud, vec!["plexspaces-api"]);
+        let many = interceptor
+            .validate_jwt(&es256_token_with_aud(&kp, serde_json::json!(["a", "b"])))
+            .unwrap();
+        assert_eq!(many.aud, vec!["a", "b"]);
+        let absent = interceptor
+            .validate_jwt(&es256_token_with_aud(&kp, serde_json::Value::Null))
+            .is_err();
+        assert!(absent, "null aud is not a valid RFC 7519 audience");
+    }
+
+    #[test]
+    fn test_validate_jwt_accepts_token_from_matching_key_only() {
+        let kp = JwtKeyPair::generate_es256().unwrap();
+        let interceptor = jwt_interceptor(&kp);
+        let good = sign_jwt_with_keypair(&kp, &user_claims("t1")).unwrap();
+        assert_eq!(interceptor.validate_jwt(&good).unwrap().tenant_id, "t1");
+
+        let other = JwtKeyPair::generate_es256().unwrap();
+        let forged = sign_jwt_with_keypair(&other, &user_claims("t1")).unwrap();
+        let err = interceptor.validate_jwt(&forged).unwrap_err();
+        assert_eq!(
+            test_support::rejection_kind(kp.decoding_key(), &forged),
+            ErrorKind::InvalidSignature
+        );
+        test_support::assert_rejected_because(&err.to_string(), ErrorKind::InvalidSignature);
+    }
+
+    /// Algorithm confusion: an attacker HMACs the claims with the (public) PEM text as the
+    /// secret. The control token carries identical claims and passes, so the HS256 token can
+    /// only be refused for its algorithm.
+    #[test]
+    fn test_validate_jwt_rejects_hs256_token_signed_with_the_public_key() {
+        let kp = JwtKeyPair::generate_es256().unwrap();
+        let interceptor = jwt_interceptor(&kp);
+        let claims = user_claims("t1");
+
+        let control = sign_jwt_with_keypair(&kp, &claims).unwrap();
+        assert_eq!(interceptor.validate_jwt(&control).unwrap().tenant_id, "t1");
+
+        let confused = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(kp.public_key_pem().unwrap().as_bytes()),
+        )
+        .unwrap();
+        let err = interceptor.validate_jwt(&confused).unwrap_err();
+        assert_eq!(
+            test_support::rejection_kind(kp.decoding_key(), &confused),
+            ErrorKind::InvalidAlgorithm
+        );
+        test_support::assert_rejected_because(&err.to_string(), ErrorKind::InvalidAlgorithm);
+    }
+
+    #[test]
+    fn test_validate_jwt_rejects_expired_and_tenantless_tokens() {
+        let kp = JwtKeyPair::generate_es256().unwrap();
+        let interceptor = jwt_interceptor(&kp);
+        let mut expired = user_claims("t1");
+        expired.exp = chrono::Utc::now().timestamp() - 3600;
+        let expired_token = sign_jwt_with_keypair(&kp, &expired).unwrap();
+        let err = interceptor.validate_jwt(&expired_token).unwrap_err();
+        assert_eq!(
+            test_support::rejection_kind(kp.decoding_key(), &expired_token),
+            ErrorKind::ExpiredSignature
+        );
+        test_support::assert_rejected_because(&err.to_string(), ErrorKind::ExpiredSignature);
+
+        let err = interceptor
+            .validate_jwt(&sign_jwt_with_keypair(&kp, &user_claims("")).unwrap())
+            .unwrap_err();
+        assert!(err.to_string().contains("missing tenant_id"), "{err}");
+    }
+
+    #[test]
+    fn test_validate_jwt_rejects_reserved_tenants_ignoring_case() {
+        let kp = JwtKeyPair::generate_es256().unwrap();
+        let interceptor = jwt_interceptor(&kp);
+        for tenant in ["system", "SYSTEM", "default", "Default", "a b"] {
+            let token = sign_jwt_with_keypair(&kp, &user_claims(tenant)).unwrap();
+            let err = interceptor.validate_jwt(&token).unwrap_err();
+            assert!(err.to_string().contains("invalid tenant_id"), "{tenant}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_jwt_key_may_be_a_pem_file_path() {
+        let kp = JwtKeyPair::generate_es256().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jwt-public.pem");
+        std::fs::write(&path, kp.public_key_pem().unwrap()).unwrap();
+        let interceptor = AuthInterceptor::new(AuthMiddlewareConfig {
+            method: AuthMethod::AuthMethodJwt as i32,
+            jwt_key: path.to_str().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let token = sign_jwt_with_keypair(&kp, &user_claims("t1")).unwrap();
+        assert!(interceptor.validate_jwt(&token).is_ok());
+    }
+
+    #[test]
+    fn test_jwt_method_rejects_unusable_keys() {
+        let jwt = |key: &str| {
+            AuthInterceptor::new(AuthMiddlewareConfig {
+                method: AuthMethod::AuthMethodJwt as i32,
+                jwt_key: key.to_string(),
+                ..Default::default()
+            })
+        };
+        let empty = jwt("").err().unwrap();
+        assert!(empty.to_string().contains("jwt_key is required"), "{empty}");
+        // A shared secret is not an ES256 key: it is treated as a file path and not found.
+        let secret = jwt("test-secret").err().unwrap();
+        assert!(secret.to_string().contains("Failed to read public key file"), "{secret}");
+        let garbage = jwt("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n")
+            .err()
+            .unwrap();
+        assert!(garbage.to_string().contains("Invalid ES256 public key"), "{garbage}");
+    }
+
+    #[test]
+    fn test_non_jwt_methods_do_not_require_a_key() {
+        assert!(AuthInterceptor::new(AuthMiddlewareConfig {
+            method: AuthMethod::AuthMethodMtls as i32,
+            ..Default::default()
+        })
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_bearer_token_is_authenticated_and_identity_headers_stamped() {
+        let kp = JwtKeyPair::generate_es256().unwrap();
+        let interceptor = jwt_interceptor(&kp);
+        let token = sign_jwt_with_keypair(&kp, &user_claims("t1")).unwrap();
+        let mut request = peer_request("", "", &[("x-tenant-id", "victim")]);
+        request
+            .headers
+            .insert("authorization".to_string(), format!("Bearer {token}"));
+        let result = interceptor.before_request(&request).await.unwrap();
+        assert_eq!(
+            result.decision,
+            InterceptorDecision::InterceptorDecisionAllow as i32
+        );
+        assert_eq!(result.modified_headers["x-tenant-id"], "t1");
+        assert_eq!(result.modified_headers["x-user-id"], "u1");
     }
 }

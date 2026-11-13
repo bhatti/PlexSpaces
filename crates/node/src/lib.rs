@@ -26,8 +26,10 @@
 
 // Main node module
 
-mod r#mod;
-pub use r#mod::*;
+mod node;
+pub use node::*;
+
+mod actor_liveness;
 
 // Cluster management (ClusterManager, ClusterConfig)
 pub mod cluster;
@@ -38,9 +40,26 @@ pub mod grpc_client;
 
 // HTTP router for blob service endpoints
 pub mod blob_http_router;
+pub mod blob_startup;
 
 // JWT validation for HTTP gateway (tenant_id from claims when auth enabled)
 pub mod http_jwt;
+
+// Authentication layer for all gRPC services
+pub mod grpc_auth;
+mod grpc_stream_expiry;
+
+// Guard tests: where every gRPC method authorizes its namespace
+#[cfg(test)]
+mod namespace_gate;
+
+// Source-tree helpers shared by the guard tests (one definition)
+#[cfg(test)]
+mod test_sources;
+
+// Guard test: identity header names are spelled once, as constants
+#[cfg(test)]
+mod header_literals;
 
 // HTTP gateway module (types, helpers, middleware for actor ask/tell via HTTP)
 pub mod http_gateway;
@@ -61,17 +80,11 @@ pub mod tracing_setup;
 // Standard gRPC Health Service implementation (Phase 5)
 pub mod standard_health_service;
 
-// gRPC health service with dependency checks
-pub mod grpc_health_service;
-
 // Automatic dependency registration (includes built-in dependencies)
 pub mod dependency_registration;
 
 // External dependency health checkers (embedded object store, DynamoDB, SQS)
 pub mod external_dependency_checkers;
-
-// Graceful shutdown coordinator (Phase 5)
-pub mod shutdown_coordinator;
 
 // Actor builder for fluent actor creation API
 
@@ -81,16 +94,6 @@ pub mod service_wrappers;
 // TODO: regular_actor_wrapper module file missing - commented out until file is created
 // pub mod regular_actor_wrapper;
 pub use node_builder::NodeBuilder;
-
-// Make Node implement Service trait for ServiceLocator
-impl plexspaces_actor::Service for Node {
-    fn service_name(&self) -> String {
-        use plexspaces_common::ServiceNameExt;
-        plexspaces_actor::ServiceName::ServiceNameNode
-            .as_str()
-            .to_string()
-    }
-}
 
 /// Config module - consolidated configuration loading and bootstrapping
 pub mod config;

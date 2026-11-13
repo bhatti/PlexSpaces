@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
-# Extract TODO/FIXME/XXX/HACK comments from Rust source files
+# extract-todos.sh - list TODO/FIXME/XXX/HACK comments of all .rs files (excluding target/) as
+# markdown, written to PHASE1_TODOS_EXTRACTED.md in the repository root (overwritten each run).
+#
+# Usage:   scripts/extract-todos.sh
+# Example: scripts/extract-todos.sh && grep -c '^### TODO' PHASE1_TODOS_EXTRACTED.md
 
 set -e
 

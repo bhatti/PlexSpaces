@@ -85,12 +85,12 @@ pub async fn create_default_service_locator(
     effective_release.runtime = Some(effective_runtime);
 
     // Initialize services using ServiceLocator trait
-    // ServiceLocator now creates all default services including facet factories, ActorFactoryImpl, ActorServiceImpl, and TupleSpaceProvider
+    // ServiceLocator now creates all default services including facet factories, ActorFactoryImpl, ActorServiceImpl, and TupleSpaceFactory
     service_locator_impl
         .initialize_services(Some(effective_release))
         .await;
 
-    // Note: ActorFactoryImpl, facet factories, ActorServiceImpl, and TupleSpaceProvider are now
+    // Note: ActorFactoryImpl, facet factories, ActorServiceImpl, and TupleSpaceFactory are now
     // created automatically by ServiceLocator::initialize_services() since services crate depends on actor crate.
 
     service_locator_impl

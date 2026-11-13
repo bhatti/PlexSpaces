@@ -66,6 +66,4 @@ cd examples/rust/apps/migrating_temporal
 
 ## References
 
-- [PLAN.md – Workflow behavior](../../../../PLAN.md)
 - [Rust embedded example](../../embedded/migrating_temporal) (in-process Node + WorkflowBehavior)
-- [SDK + WIT checklist](../SDK_WIT_APPS_CHECKLIST.md)

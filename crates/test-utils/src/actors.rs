@@ -8,6 +8,8 @@
 //! Helpers for creating test actor IDs and request contexts.
 
 use plexspaces_common::{RequestContext, RequestContextExt};
+use plexspaces_proto::actor::v1::ActorSpawnSpec;
+use plexspaces_proto::common::v1::{ActorIdentity, Facet};
 use plexspaces_service_traits::ActorId;
 use ulid::Ulid;
 
@@ -43,9 +45,56 @@ pub fn default_test_context() -> RequestContext {
     create_test_request_context("test-tenant", "test-namespace")
 }
 
+/// Builds a proto facet from string key/value config pairs.
+pub fn proto_facet(facet_type: &str, config: &[(&str, &str)]) -> Facet {
+    Facet {
+        r#type: facet_type.to_string(),
+        config: config
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Builds the spec of a type-level virtual actor definition (no instance name) with the
+/// given facets, ready for `register_virtual_actor_definition`.
+pub fn virtual_actor_type_spec(
+    actor_type: &str,
+    namespace: &str,
+    tenant_id: &str,
+    facets: Vec<Facet>,
+) -> ActorSpawnSpec {
+    ActorSpawnSpec {
+        identity: Some(ActorIdentity {
+            name: String::new(),
+            actor_type: actor_type.to_string(),
+        }),
+        namespace: namespace.to_string(),
+        tenant_id: tenant_id.to_string(),
+        facets,
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_actor_type_spec_has_type_identity_and_facets() {
+        let spec = virtual_actor_type_spec(
+            "counter",
+            "ns",
+            "tenant",
+            vec![proto_facet("virtual_actor", &[("activation_strategy", "lazy")])],
+        );
+        let identity = spec.identity.unwrap();
+        assert_eq!(identity.actor_type, "counter");
+        assert!(identity.name.is_empty());
+        assert_eq!((spec.namespace.as_str(), spec.tenant_id.as_str()), ("ns", "tenant"));
+        assert_eq!(spec.facets[0].config["activation_strategy"], "lazy");
+    }
 
     #[test]
     fn test_create_test_actor_id_unique() {

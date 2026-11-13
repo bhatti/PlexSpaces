@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+
+//! The gRPC `UserService` surface: OIDC login, user and tenant listing, and API token
+//! management. Every handler first resolves the caller's verified context and confines the
+//! operation to the caller's tenant (see [`resolve_tenant_filter`]).
+
+use plexspaces_common::request_context_ext::RequestContextExt;
+use plexspaces_common::validate_namespace_entries;
+use plexspaces_grpc_middleware::{cap_requested_namespaces, JwtClaims};
+use plexspaces_proto::security::v1::{
+    user_service_server::UserService, ApiToken, CreateApiTokenRequest, CreateApiTokenResponse,
+    DeleteApiTokenRequest, DeleteApiTokenResponse, GetOrCreateByEmailRequest,
+    GetOrCreateByEmailResponse, ListApiTokensRequest, ListApiTokensResponse, ListTenantsRequest,
+    ListTenantsResponse, ListUsersRequest, ListUsersResponse, SetUserGrantsRequest,
+    SetUserGrantsResponse, UpdateUserRequest, UpdateUserResponse, User,
+};
+use tonic::{Request, Response, Status};
+
+use super::api_token_repository::ApiTokenRepositoryError;
+use super::repository::UserRepositoryError;
+use super::service::{build_page_response, page_bounds, UserServiceImpl};
+use super::tenant_scope::resolve_tenant_filter;
+
+/// Scopes of a token that names none.
+fn token_scopes(req: &CreateApiTokenRequest) -> Vec<String> {
+    if req.scopes.is_empty() {
+        vec!["read".into(), "write".into()]
+    } else {
+        req.scopes.clone()
+    }
+}
+
+/// Unix expiry of a new token: the requested ttl, 90 days by default.
+fn token_expiry(req: &CreateApiTokenRequest) -> Option<i64> {
+    let ttl_secs = req
+        .ttl
+        .as_ref()
+        .map(|d| d.seconds)
+        .unwrap_or(90 * 24 * 3600);
+    Some(chrono::Utc::now().timestamp() + ttl_secs)
+}
+
+fn token_error_status(error: ApiTokenRepositoryError) -> Status {
+    match error {
+        ApiTokenRepositoryError::NotFound(msg) => Status::not_found(msg),
+        ApiTokenRepositoryError::PermissionDenied(msg) => Status::permission_denied(msg),
+        ApiTokenRepositoryError::Database(msg) => Status::internal(msg),
+    }
+}
+
+fn user_error_status(error: UserRepositoryError) -> Status {
+    match error {
+        UserRepositoryError::InvalidNamespaces(_) => Status::invalid_argument(error.to_string()),
+        other => Status::internal(other.to_string()),
+    }
+}
+
+/// Namespaces for a new token minted over gRPC, or the status refusing the request.
+///
+/// Invalid entries are `INVALID_ARGUMENT`; entries the caller does not hold are
+/// `PERMISSION_DENIED`. The minter's claims are rebuilt from the request context, which carries
+/// the namespace grant the auth layer stamped from the verified token (`allowed_namespaces`), so
+/// a token is capped at what its minter holds; an admin may grant any valid entry of its tenant.
+fn token_namespaces(
+    ctx: &plexspaces_common::RequestContext,
+    req: &CreateApiTokenRequest,
+) -> Result<Vec<String>, Status> {
+    validate_namespace_entries(&req.namespaces)
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+    let minter = JwtClaims {
+        tenant_id: ctx.tenant_id().to_string(),
+        is_admin: ctx.is_admin(),
+        namespaces: ctx.allowed_namespaces.clone(),
+        ..Default::default()
+    };
+    cap_requested_namespaces(&minter, ctx.tenant_id(), None, &req.namespaces)
+        .map_err(|e| Status::permission_denied(e.to_string()))
+}
+
+/// Most roles, and most groups, one user may hold.
+const MAX_LABELS: usize = 64;
+/// Longest role or group name in bytes.
+const MAX_LABEL_BYTES: usize = 128;
+/// Tokens read per page when looking for the ones a user's namespaces no longer cover.
+const TOKEN_PAGE_SIZE: i32 = 200;
+
+/// Checks a role or group list: bounded, no empty entry, and no `,` or control character, which
+/// would corrupt the comma-joined `x-user-roles` / `x-user-groups` headers.
+fn validate_labels(kind: &str, labels: &[String]) -> Result<(), Status> {
+    if labels.len() > MAX_LABELS {
+        return Err(Status::invalid_argument(format!("more than {MAX_LABELS} {kind}")));
+    }
+    for label in labels {
+        if label.is_empty()
+            || label.len() > MAX_LABEL_BYTES
+            || label.chars().any(|c| c == ',' || c.is_control())
+        {
+            return Err(Status::invalid_argument(format!("invalid entry in {kind}: {label:?}")));
+        }
+    }
+    Ok(())
+}
+
+impl UserServiceImpl {
+    /// Revokes every active API token of `user` whose namespaces the user's stored grant no
+    /// longer covers, and returns how many. A user who is an admin, or holds `"*"`, covers all.
+    ///
+    /// Design decision: revoke through the token repository (and so its revocation cache) at
+    /// grant-change time, and do it on every call instead of only when the set shrank: a
+    /// retry after a failed revocation then finishes the job. Rejected alternative: checking
+    /// the user's current grant on every request, which costs a lookup per call.
+    async fn revoke_uncovered_tokens(
+        &self,
+        ctx: &plexspaces_common::RequestContext,
+        user: &User,
+    ) -> Result<i32, Status> {
+        let holder = JwtClaims {
+            tenant_id: user.tenant_id.clone(),
+            is_admin: user.admin,
+            namespaces: user.allowed_namespaces.clone(),
+            ..Default::default()
+        };
+        let mut uncovered = Vec::new();
+        let mut offset = 0;
+        loop {
+            let (page, total) = self
+                .token_repo
+                .list_for_user(&user.user_id, offset, TOKEN_PAGE_SIZE)
+                .await
+                .map_err(token_error_status)?;
+            uncovered.extend(
+                page.iter()
+                    .filter(|t| {
+                        cap_requested_namespaces(&holder, &t.tenant_id, None, &t.namespaces)
+                            .is_err()
+                    })
+                    .map(|t| t.token_id.clone()),
+            );
+            offset += page.len() as i32;
+            if page.is_empty() || offset >= total {
+                break;
+            }
+        }
+        for token_id in &uncovered {
+            self.token_repo.revoke(ctx, token_id).await.map_err(token_error_status)?;
+        }
+        Ok(uncovered.len() as i32)
+    }
+}
+
+/// The calling user of a token operation, or `UNAUTHENTICATED` when the token carries none.
+fn caller_user_id(ctx: &plexspaces_common::RequestContext) -> Result<String, Status> {
+    Ok(ctx
+        .user_id()
+        .ok_or_else(|| Status::unauthenticated("user_id missing from token"))?
+        .to_string())
+}
+
+#[tonic::async_trait]
+impl UserService for UserServiceImpl {
+    // ── OIDC login flow ──────────────────────────────────────────────────────
+
+    async fn get_or_create_by_email(
+        &self,
+        request: Request<GetOrCreateByEmailRequest>,
+    ) -> Result<Response<GetOrCreateByEmailResponse>, Status> {
+        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+
+        let req = request.into_inner();
+
+        if req.email.is_empty() {
+            return Err(Status::invalid_argument("email is required"));
+        }
+        if req.tenant_id.is_empty() {
+            return Err(Status::invalid_argument("tenant_id is required"));
+        }
+        // A caller provisions users only inside its own tenant.
+        resolve_tenant_filter(&ctx, &req.tenant_id)?;
+
+        let (user, created) = self
+            .user_repo
+            .get_or_create_by_email(&req)
+            .await
+            .map_err(user_error_status)?;
+
+        if created {
+            metrics::counter!("plexspaces_auth_logins_total", "status" => "created").increment(1);
+            tracing::info!(email = %req.email, tenant_id = %req.tenant_id, "auth.user.created");
+        } else {
+            metrics::counter!("plexspaces_auth_logins_total", "status" => "existing").increment(1);
+            tracing::info!(email = %req.email, "auth.login.success");
+        }
+
+        Ok(Response::new(GetOrCreateByEmailResponse {
+            request_id: req.request_id.clone(),
+            user: Some(user),
+            created,
+        }))
+    }
+
+    // ── User management ──────────────────────────────────────────────────────
+
+    // Decision: the request carries no privilege fields (admin, roles, groups, allowed
+    // namespaces) on purpose; only `set_user_grants` changes them, so an ordinary profile update
+    // can never widen a user's reach. Rejected alternative: privilege fields on this request
+    // guarded by a per-field check (one forgotten check is a privilege escalation).
+    async fn update_user(
+        &self,
+        request: Request<UpdateUserRequest>,
+    ) -> Result<Response<UpdateUserResponse>, Status> {
+        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+
+        // Only admins may update other users; non-admins may only update themselves.
+        let req = request.into_inner();
+
+        if req.user_id.is_empty() {
+            return Err(Status::invalid_argument("user_id is required"));
+        }
+
+        // The target must live in the caller's tenant (the system scope may update any user); a
+        // user of another tenant is reported as absent so ids of other tenants are not probed.
+        let target = self
+            .user_repo
+            .find_by_id(&req.user_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .filter(|user| ctx.is_system_admin() || user.tenant_id == ctx.tenant_id())
+            .ok_or_else(|| Status::not_found("user not found"))?;
+
+        let caller_is_owner = ctx.user_id().map_or(false, |uid| uid == target.user_id);
+        if !ctx.is_admin() && !caller_is_owner {
+            return Err(Status::permission_denied(
+                "Only an admin or the account owner may update this user",
+            ));
+        }
+
+        // Non-admins cannot promote themselves to admin.
+        if !ctx.is_admin() {
+            if let Some(true) = req.admin {
+                return Err(Status::permission_denied(
+                    "Only an admin may change admin status",
+                ));
+            }
+        }
+
+        let user = self
+            .user_repo
+            .update_user(&req)
+            .await
+            .map_err(user_error_status)?;
+
+        Ok(Response::new(UpdateUserResponse {
+            request_id: req.request_id.clone(),
+            user: Some(user),
+        }))
+    }
+
+    /// Replaces a user's roles, groups and allowed namespaces.
+    ///
+    /// Design decision: a dedicated admin RPC instead of fields of `update_user`, which a
+    /// member may call on its own account; otherwise an account owner could grant itself
+    /// namespaces and groups. Caps: the caller must be an admin of the user's tenant (the
+    /// system scope may name any), and every namespace must be covered by the caller, so a
+    /// grant never exceeds the granting side. Roles and groups carry no privilege of their
+    /// own in the code (the OIDC `admin_groups` and `group_namespaces` mappings key on stored
+    /// groups, but only an admin of the tenant, who already holds all of it, can set them);
+    /// they are validated for shape only.
+    async fn set_user_grants(
+        &self,
+        request: Request<SetUserGrantsRequest>,
+    ) -> Result<Response<SetUserGrantsResponse>, Status> {
+        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let req = request.into_inner();
+
+        if req.user_id.is_empty() {
+            return Err(Status::invalid_argument("user_id is required"));
+        }
+        if !ctx.is_admin() {
+            return Err(Status::permission_denied("Only an admin may change a user's grants"));
+        }
+        // A user of another tenant is reported as absent so ids of other tenants are not probed.
+        let target = self
+            .user_repo
+            .find_by_id(&req.user_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .filter(|user| ctx.is_system_admin() || user.tenant_id == ctx.tenant_id())
+            .ok_or_else(|| Status::not_found("user not found"))?;
+
+        validate_labels("roles", &req.roles)?;
+        validate_labels("groups", &req.groups)?;
+        validate_namespace_entries(&req.allowed_namespaces)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let granter = JwtClaims {
+            tenant_id: ctx.tenant_id().to_string(),
+            is_admin: ctx.is_admin(),
+            ..Default::default()
+        };
+        cap_requested_namespaces(&granter, &target.tenant_id, None, &req.allowed_namespaces)
+            .map_err(|e| Status::permission_denied(e.to_string()))?;
+
+        let user = self.user_repo.set_user_grants(&req).await.map_err(user_error_status)?;
+        let revoked_api_tokens = self.revoke_uncovered_tokens(&ctx, &user).await?;
+
+        // Decision: the `plexspaces_user_` prefix belongs to the series tenants record through
+        // `RecordMetric`, which the namespace-restricted metric views show to every caller of
+        // the tenant; a framework series must never carry it, so this one is `plexspaces_auth_`.
+        // Rejected alternative: keeping the user-management name (it would be shown as a
+        // tenant series).
+        metrics::counter!("plexspaces_auth_grants_changed_total").increment(1);
+        tracing::info!(
+            user_id = %user.user_id,
+            tenant_id = %user.tenant_id,
+            revoked_api_tokens,
+            "auth.user.grants_changed"
+        );
+        Ok(Response::new(SetUserGrantsResponse {
+            request_id: req.request_id.clone(),
+            user: Some(user),
+            revoked_api_tokens,
+        }))
+    }
+
+    async fn list_users(
+        &self,
+        request: Request<ListUsersRequest>,
+    ) -> Result<Response<ListUsersResponse>, Status> {
+        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+
+        let req = request.into_inner();
+        let (offset, limit) = page_bounds(req.page);
+
+        // Only the system scope may query another tenant or span all of them.
+        let tenant_filter = resolve_tenant_filter(&ctx, &req.tenant_id_filter)?;
+
+        let (users, total) = self
+            .user_repo
+            .list_users(tenant_filter.as_deref(), offset, limit)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        Ok(Response::new(ListUsersResponse {
+            request_id: req.request_id.clone(),
+            users,
+            page: Some(build_page_response(total, offset, limit)),
+        }))
+    }
+
+    // ── Tenant management ────────────────────────────────────────────────────
+
+    async fn list_tenants(
+        &self,
+        request: Request<ListTenantsRequest>,
+    ) -> Result<Response<ListTenantsResponse>, Status> {
+        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+
+        let req = request.into_inner();
+        let (offset, limit) = page_bounds(req.page);
+
+        if ctx.is_system_admin() {
+            let (tenants, total) = self
+                .tenant_repo
+                .list_tenants(offset, limit)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+
+            Ok(Response::new(ListTenantsResponse {
+                request_id: req.request_id.clone(),
+                tenants,
+                page: Some(build_page_response(total, offset, limit)),
+            }))
+        } else {
+            // Everyone else, tenant admins included, sees only their own tenant.
+            let tenant = self
+                .tenant_repo
+                .get_tenant(ctx.tenant_id())
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+
+            let tenants: Vec<_> = tenant.into_iter().collect();
+            let total = tenants.len() as i32;
+            Ok(Response::new(ListTenantsResponse {
+                request_id: req.request_id.clone(),
+                tenants,
+                page: Some(build_page_response(total, 0, limit)),
+            }))
+        }
+    }
+
+    async fn create_api_token(
+        &self,
+        request: Request<CreateApiTokenRequest>,
+    ) -> Result<Response<CreateApiTokenResponse>, Status> {
+        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let user_id = caller_user_id(&ctx)?;
+
+        let req = request.into_inner();
+
+        if req.name.is_empty() {
+            return Err(Status::invalid_argument("name is required"));
+        }
+
+        let scopes = token_scopes(&req);
+        let namespaces = token_namespaces(&ctx, &req)?;
+        let expires_at = token_expiry(&req);
+
+        let token_id = ulid::Ulid::new().to_string();
+
+        let record = ApiToken {
+            token_id: token_id.clone(),
+            user_id: user_id.clone(),
+            tenant_id: ctx.tenant_id().to_string(),
+            name: req.name.clone(),
+            scopes,
+            namespaces,
+            expires_at: expires_at.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
+            is_admin: ctx.is_admin(),
+            ..Default::default()
+        };
+        let token = self
+            .token_repo
+            .create(&record)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        metrics::counter!("plexspaces_api_tokens_created_total").increment(1);
+        tracing::info!(user_id = %user_id, token_id = %token.token_id, name = %req.name, "auth.api_token.created");
+
+        // The plaintext JWT is generated by the caller (HTTP route handler)
+        // which has access to the signing key. The gRPC layer returns token_id
+        // so the caller can embed it as the JWT jti claim.
+        Ok(Response::new(CreateApiTokenResponse {
+            request_id: req.request_id.clone(),
+            token: Some(token),
+            plaintext: token_id,
+        }))
+    }
+
+    async fn delete_api_token(
+        &self,
+        request: Request<DeleteApiTokenRequest>,
+    ) -> Result<Response<DeleteApiTokenResponse>, Status> {
+        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let user_id = caller_user_id(&ctx)?;
+
+        let req = request.into_inner();
+
+        if req.token_id.is_empty() {
+            return Err(Status::invalid_argument("token_id is required"));
+        }
+
+        self.token_repo
+            .revoke(&ctx, &req.token_id)
+            .await
+            .map_err(token_error_status)?;
+
+        metrics::counter!("plexspaces_api_tokens_revoked_total").increment(1);
+        tracing::info!(user_id = %user_id, token_id = %req.token_id, "auth.api_token.revoked");
+
+        Ok(Response::new(DeleteApiTokenResponse {
+            request_id: req.request_id.clone(),
+        }))
+    }
+
+    async fn list_api_tokens(
+        &self,
+        request: Request<ListApiTokensRequest>,
+    ) -> Result<Response<ListApiTokensResponse>, Status> {
+        let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
+        let user_id = caller_user_id(&ctx)?;
+
+        let req = request.into_inner();
+        let (offset, limit) = page_bounds(req.page);
+
+        let (tokens, total) = self
+            .token_repo
+            .list_for_user(&user_id, offset, limit)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        Ok(Response::new(ListApiTokensResponse {
+            request_id: req.request_id.clone(),
+            tokens,
+            page: Some(build_page_response(total, offset, limit)),
+        }))
+    }
+}

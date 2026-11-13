@@ -25,28 +25,21 @@ use plexspaces_proto::grpc::v1::{
 use tonic::Status;
 
 use crate::chain::{Interceptor, InterceptorError};
+use crate::method_labels::MethodLabels;
 
 /// Metrics interceptor: records standard gRPC server metrics into the process-wide `metrics` recorder.
-pub struct MetricsInterceptor;
+///
+/// Service/method label values are bounded by [`MethodLabels`] because the method path is
+/// client-controlled.
+pub struct MetricsInterceptor {
+    labels: MethodLabels,
+}
 
 impl MetricsInterceptor {
     /// Create a new metrics interceptor.
     pub fn new() -> Self {
-        Self
-    }
-
-    fn parse_method(method: &str) -> (&str, &str) {
-        if let Some(slash_pos) = method.rfind('/') {
-            let service_path = &method[1..slash_pos];
-            let method_name = &method[slash_pos + 1..];
-            let service_name = if let Some(dot_pos) = service_path.rfind('.') {
-                &service_path[dot_pos + 1..]
-            } else {
-                service_path
-            };
-            (service_name, method_name)
-        } else {
-            ("unknown", method)
+        Self {
+            labels: MethodLabels::new(),
         }
     }
 }
@@ -63,9 +56,7 @@ impl Interceptor for MetricsInterceptor {
         &self,
         context: &InterceptorRequest,
     ) -> Result<InterceptorResult, InterceptorError> {
-        let (service, method) = Self::parse_method(&context.method);
-        let svc = service.to_string();
-        let mth = method.to_string();
+        let (svc, mth) = self.labels.labels(&context.method);
 
         metrics::counter!(
             "grpc_server_started_total",
@@ -93,9 +84,7 @@ impl Interceptor for MetricsInterceptor {
         &self,
         context: &InterceptorResponse,
     ) -> Result<InterceptorResult, InterceptorError> {
-        let (service, method) = Self::parse_method(&context.method);
-        let svc = service.to_string();
-        let mth = method.to_string();
+        let (svc, mth) = self.labels.labels(&context.method);
 
         metrics::gauge!(
             "grpc_server_active_requests",
@@ -169,12 +158,14 @@ mod tests {
 
     #[test]
     fn test_parse_method() {
-        let (service, method) =
-            MetricsInterceptor::parse_method("/plexspaces.actor.v1.ActorService/SpawnActor");
+        let interceptor = MetricsInterceptor::new();
+        let (service, method) = interceptor
+            .labels
+            .labels("/plexspaces.actor.v1.ActorService/SpawnActor");
         assert_eq!(service, "ActorService");
         assert_eq!(method, "SpawnActor");
 
-        let (service, method) = MetricsInterceptor::parse_method("/Service/Method");
+        let (service, method) = interceptor.labels.labels("/Service/Method");
         assert_eq!(service, "Service");
         assert_eq!(method, "Method");
     }

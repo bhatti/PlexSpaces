@@ -27,7 +27,7 @@
 //! `proto/plexspaces/v1/grpc/middleware.proto`
 //!
 //! ## Architecture Context
-//! - **PlexSpacesNode**: Loads middleware chain from release.toml configuration
+//! - **PlexSpacesNode**: Loads middleware chain from release.yaml configuration
 //! - **ActorService**: All gRPC services use the middleware chain
 //! - **Proto Types**: InterceptorRequest, InterceptorResponse, InterceptorResult
 
@@ -311,7 +311,8 @@ impl InterceptorChain {
     ///
     /// ## Purpose
     /// Runs all interceptors' before_request() in priority order.
-    /// Stops on first DENY decision.
+    /// Stops on first DENY decision. Header modifications are discarded here; callers that
+    /// forward the request must use [`Self::before_request_headers`] instead.
     ///
     /// ## Arguments
     /// * `context` - Proto InterceptorRequest with request metadata
@@ -319,32 +320,47 @@ impl InterceptorChain {
     /// ## Returns
     /// `Ok(())` if all interceptors pass, error otherwise
     pub async fn before_request(&self, context: &InterceptorRequest) -> Result<(), Status> {
-        // Execute interceptors in priority order
-        for interceptor in &self.interceptors {
-            let result = interceptor.before_request(context).await?;
+        self.before_request_headers(context).await.map(|_| ())
+    }
 
-            // Check decision
-            match result.decision() {
-                InterceptorDecision::InterceptorDecisionAllow => {
-                    // Continue to next interceptor
-                    continue;
-                }
-                InterceptorDecision::InterceptorDecisionDeny => {
-                    // Reject request
-                    return Err(Status::permission_denied(result.error_message));
-                }
-                InterceptorDecision::InterceptorDecisionModify => {
-                    // TODO: Apply modified headers to request
-                    continue;
-                }
-                InterceptorDecision::InterceptorDecisionUnspecified => {
-                    // Treat as ALLOW
-                    continue;
-                }
+    /// Like [`Self::before_request`], but returns the request headers after applying every
+    /// interceptor's `modified_headers`.
+    ///
+    /// Later interceptors see the headers as modified by earlier ones. See
+    /// [`Self::apply_modified_headers`] for the removal convention.
+    pub async fn before_request_headers(
+        &self,
+        context: &InterceptorRequest,
+    ) -> Result<std::collections::HashMap<String, String>, Status> {
+        let mut current = context.clone();
+        for interceptor in &self.interceptors {
+            let result = interceptor.before_request(&current).await?;
+
+            if result.decision() == InterceptorDecision::InterceptorDecisionDeny {
+                return Err(Status::permission_denied(result.error_message));
             }
+            // ALLOW, MODIFY and UNSPECIFIED all continue; any modified headers are applied.
+            Self::apply_modified_headers(&mut current.headers, &result.modified_headers);
         }
 
-        Ok(())
+        Ok(current.headers)
+    }
+
+    /// Applies an interceptor's `modified_headers` to a header map.
+    ///
+    /// An empty value is a removal marker: the header is deleted, so a client-supplied value
+    /// cannot survive when the interceptor has nothing to replace it with. Names are lowercase.
+    pub fn apply_modified_headers(
+        headers: &mut std::collections::HashMap<String, String>,
+        modified: &std::collections::HashMap<String, String>,
+    ) {
+        for (name, value) in modified {
+            if value.is_empty() {
+                headers.remove(name);
+            } else {
+                headers.insert(name.clone(), value.clone());
+            }
+        }
     }
 
     /// Execute all interceptors after response
@@ -361,7 +377,7 @@ impl InterceptorChain {
         // Execute interceptors in reverse order
         for interceptor in self.interceptors.iter().rev() {
             let _result = interceptor.after_response(context).await?;
-            // TODO: Apply modified headers if decision=MODIFY
+            // Response-header modification is not applied: the chain has no response to mutate.
         }
 
         Ok(())
@@ -506,5 +522,21 @@ mod tests {
 
         let result = chain.after_response(&context).await;
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_apply_modified_headers_empty_value_removes() {
+        let mut headers = std::collections::HashMap::from([
+            ("x-user-roles".to_string(), "forged".to_string()),
+            ("keep".to_string(), "1".to_string()),
+        ]);
+        let modified = std::collections::HashMap::from([
+            ("x-user-roles".to_string(), String::new()),
+            ("x-tenant-id".to_string(), "t1".to_string()),
+        ]);
+        InterceptorChain::apply_modified_headers(&mut headers, &modified);
+        assert!(!headers.contains_key("x-user-roles"));
+        assert_eq!(headers["x-tenant-id"], "t1");
+        assert_eq!(headers["keep"], "1");
     }
 }

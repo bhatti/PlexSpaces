@@ -316,11 +316,11 @@ Virtual actors are activated automatically on first message:
 // Create virtual actor facet
 let virtual_facet = Box::new(VirtualActorFacet::new(
     serde_json::json!({
-        "idle_timeout_seconds": 300,
+        "idle_timeout": "5m",
         "activation_strategy": "lazy"
     }),
     100, // priority
-));
+)?);
 
 // Spawn actor using SDK (recommended)
 use plexspaces_sdk::{spawn_with_facets, VirtualActorFacet};
@@ -346,8 +346,8 @@ actor_ref.tell(event).await?;  // Activates actor automatically
 
 Actors support graceful shutdown:
 
-1. **Stop Accepting New Messages**: Mailbox stops accepting new messages
-2. **Process Remaining Messages**: Actor drains the internal delivery queue
+1. **Stop Accepting New Messages**: the mailbox is closed to new data messages; a sender gets the message back as `ActorRefError::ActorStopping` (control messages such as `__PING__` are still accepted)
+2. **Process Remaining Messages**: the actor handles the message in flight and then everything already queued, for at most the drain timeout (5 s)
 3. **Call Terminate Hook**: `terminate()` lifecycle hook is called
 4. **Cleanup Resources**: Facets are detached, resources are freed
 5. **State Transition**: Actor transitions to `Terminated` state
@@ -360,7 +360,11 @@ actor.stop().await?;
 supervisor.stop_child(&actor_id).await?;
 ```
 
-**Shutdown Timeout**: If shutdown takes longer than `shutdown_timeout_ms`, actor is forcefully terminated.
+**Drain timeout**: messages still queued after the 5 s drain deadline are dropped, logged and counted in `plexspaces_actor_drain_dropped_total`, and a handler still running then is cancelled after another 5 s (its message nacked; an in-memory mailbox cannot redeliver it, so it is counted as dropped too). A durable mailbox keeps both for the next incarnation. Crashes, EXIT-signal terminations and supervisor `BrutalKill` do not drain.
+
+**The teardown is cancel-safe**: the sequence above runs in a task of its own, so a caller that times out only stops waiting, and a second stop of an actor that is already being torn down joins the running teardown instead of starting another (`terminate()` runs once).
+
+**Virtual actors** are stopped this way when the pool is full (LRU eviction) and when they are idle (passivation). A message that arrives while the victim drains is not lost: the registry puts it on the instance's bounded successor queue (FIFO) and returns at once, and one task per instance delivers the queue to a freshly activated incarnation after the old one has finished, so a caller cannot tell the actor was evicted and a handler that messages its own draining actor cannot deadlock against the teardown. A full queue fails the send; mail that cannot be delivered is dropped and counted (see [metrics](metrics.md)). Idle passivation stops at most 16 instances at a time and checks idleness again under the activation guard, which it releases before the stop. See [detailed design: virtual actors](detailed-design.md) and the actor crate README, "Draining on a graceful stop".
 
 ---
 
@@ -426,7 +430,7 @@ graph LR
 
 #### OneForAll
 
-All children are restarted if one fails:
+All children are restarted if one fails. The whole group is stopped first, last started first, and only then started again in start order, so a restarted child never runs next to an old-generation sibling it depends on (the budget is charged to the failing child; a temporary sibling is stopped and not restarted):
 
 ```mermaid
 graph LR
@@ -486,16 +490,20 @@ Supervisors track restart intensity to prevent restart loops:
 
 - **Max Restarts**: Maximum number of restarts allowed
 - **Max Restart Window**: Time window for counting restarts
-- **Exponential Backoff**: Delay between restarts increases exponentially
+- **Exponential Backoff**: A child with the `EXPONENTIAL_BACKOFF` restart policy waits `initial_delay * factor^n` (capped at `max_delay`) before each restart, where `n` is the number of its restarts inside the restart window. The wait uses the tokio clock and does not hold up the restarts of other children
+- **Serialized decisions**: A supervisor handles one child failure at a time. When two children of a one-for-all group crash together, the second exit report is recognised as stale after the group was restarted, so the group restarts once
+- **Escalation**: When a child supervisor exhausts its budget, its parent restarts that child supervisor within the parent's own budget; when the parent's budget is spent too, the exhaustion is reported to the grandparent, up the tree
 
 ```rust
-let supervisor = Supervisor::new(
-    "root".to_string(),
-    SupervisionStrategy::OneForOne,
-    RestartIntensity {
+// The label is the supervisor's canonical ActorId string; the registries come from the node.
+let (supervisor, events) = Supervisor::new(
+    root_supervisor_id.to_string(),
+    SupervisionStrategy::OneForOne {
         max_restarts: 5,
-        max_restart_window: Duration::from_secs(60),
+        within_seconds: 60,
     },
+    actor_registry,
+    facet_registry,
 );
 ```
 
@@ -539,6 +547,10 @@ sequenceDiagram
     App-->>Node: application stopped
 ```
 
+#### Applications are named per tenant
+
+`ApplicationManager` keys applications by `(tenant, name)`. Two tenants may deploy the same name and each starts, stops, health-checks and undeploys its own independently. Every operation that names an application (`start`, `stop`, `health_check`, `unregister`, `update_metrics`, `merge_metrics`, `update_actor_count`, `update_supervisor_count`, `with_application`, `get_state`, `get_application_info`, `get_application_metrics`, `list_applications`, ...) takes the caller's `RequestContext` and looks the name up under that context's tenant only; an application of another tenant is `NotFound` (the error carries only the name asked for, never the owning tenant), and a context without a tenant, including the system scope, reaches no application. Node-internal paths use the tenant their source names: the release config uses the `tenant_id` of the application spec (or the no-auth tenant when authentication is disabled, the rule a startup deploy registers under), and node shutdown stops every tenant's running applications by their stored keys. The detailed layout is in the [`plexspaces-application` README](../crates/application/README.md).
+
 ### ApplicationSpec Example
 
 ```protobuf
@@ -560,7 +572,7 @@ message ApplicationSpec {
         facets: [
           {
             type: "virtual_actor";
-            config: { "idle_timeout_seconds": 300 };
+            config: { "idle_timeout": "5m" };
             priority: 100;
           }
         ];
@@ -828,7 +840,7 @@ let virtual_facet = Box::new(VirtualActorFacet::new(
         "activation_strategy": "lazy"  // Optional: defaults to RuntimeConfig.default_virtual_actor_config.activation_strategy
     }),
     100, // priority
-));
+)?);
 
 // Spawn actor using SDK (recommended)
 let actor_ref = spawn_with_facets(
@@ -855,16 +867,17 @@ Automatic persistence and recovery (Restate-inspired):
 - Periodic snapshots for fast recovery
 - Automatic recovery from failures
 - Deterministic replay from any point
-- Exactly-once message processing
+- `ctx.run` side effects journaled per step and not repeated on replay (the message in flight at a crash is delivered again)
 - Time-travel debugging
 
-**Configuration**:
+**Configuration** (full table in [Durability](durability.md#durabilityconfig)):
 ```json
 {
-  "journal_backend": "sqlite",  // or "postgres", "redis", "memory"
-  "replay_on_restart": true,
+  "replay_on_activation": true,
   "checkpoint_interval": 1000,
-  "cache_side_effects": true
+  "cache_side_effects": true,
+  "checkpoint_retention_count": 2,
+  "auto_truncate": false
 }
 ```
 
@@ -873,8 +886,7 @@ Automatic persistence and recovery (Restate-inspired):
 let durability_facet = Box::new(DurabilityFacet::new(
     journal,
     serde_json::json!({
-        "journal_backend": "sqlite",
-        "replay_on_restart": true,
+        "replay_on_activation": true,
         "checkpoint_interval": 1000
     }),
     50, // priority (runs after business logic)
@@ -907,73 +919,47 @@ Non-durable, in-memory timers (like `setInterval`):
 
 **Example**:
 ```rust
-let timer_facet = Box::new(TimerFacet::new(
-    serde_json::json!({
-        "timers": [
-            {
-                "id": "heartbeat",
-                "interval_ms": 1000,
-                "repeating": true
-            }
-        ]
-    }),
-    200, // priority
-));
+// TimerFacet delivers TimerFired messages through the node's ActorService.
+let actor_service = service_locator.get_actor_service().await.expect("node registers an ActorService");
+let timer_facet = TimerFacet::new(serde_json::json!({}), 200, actor_service);
 
-// Timer fires and sends TimerFired message to actor
+// Once attached to an actor, register timers on the facet:
+timer_facet.register_once("idle_timeout", Duration::from_secs(30)).await?;   // fires once, 30s from now
+timer_facet.register_periodic("heartbeat", Duration::from_secs(1)).await?;   // first fire after 1s, then every 1s
+timer_facet.unregister_timer("heartbeat").await?;
+
+// A fired timer sends a TimerFired message to the actor. A one-shot timer removes itself
+// when it fires, so its name can be registered again.
 ```
+
+Timers are held in the facet's memory and are cancelled when the facet is detached or the actor
+receives an EXIT signal. Declare `timer` in `app-config.toml` to have the node's
+`TimerFacetFactory` build the facet.
 
 ### Reminder Facet
 
 Durable, persistent reminders (like cron jobs):
 
 **Features**:
-- Survives deactivation/restart
-- Persisted to storage
-- Triggers auto-activation
+- Always durable: stored in the node's journal storage, scoped to the actor's tenant and namespace
+- Owned by the node: one node-level dispatcher delivers them, so they fire after the actor (or
+  the facet) is gone and wake a deactivated virtual actor
+- Delivered at least once: the dispatcher leases a due reminder (30 s) before sending, a failed
+  send is retried when the lease expires, so keep `ReminderFired` handlers idempotent
 - Use for billing, SLA, cron jobs
 
 **Example**:
 ```rust
-let reminder_facet = Box::new(ReminderFacet::new(
-    journal_storage,
-    serde_json::json!({
-        "reminders": [
-            {
-                "id": "daily-report",
-                "schedule": "0 0 * * *",  // Daily at midnight
-                "repeating": true
-            }
-        ]
-    }),
-    200, // priority
-));
+// The node's facet registry builds the facet over the node's journal storage and wires it to
+// the node's reminder dispatcher.
+let registry = service_locator.get_facet_registry().await?.inner_clone();
+let reminder_facet = registry.create_facet("reminder", serde_json::json!({})).await?;
 
-// Reminder fires and sends ReminderFired message to actor
-// Actor is automatically activated if inactive
+// Reminders are registered on the attached facet (`register_reminder`); a fired reminder sends
+// a ReminderFired message to the actor, activating it first if it is inactive.
 ```
 
-### Event Sourcing Facet
-
-Temporal-inspired event sourcing:
-
-**Features**:
-- Complete event history
-- Deterministic replay
-- Time-travel debugging
-- Audit trail
-
-**Example**:
-```rust
-let event_sourcing_facet = Box::new(EventSourcingFacet::new(
-    journal,
-    serde_json::json!({
-        "event_store": "postgres",
-        "snapshot_interval": 100
-    }),
-    50, // priority
-));
-```
+See [Durability](durability.md#reminders) for the lease and delivery semantics.
 
 ### Workflow Facet
 
@@ -1013,10 +999,12 @@ Distributed lock coordination for task queues, resource coordination, and leader
 - `"get_lock"`: Get current lock state
 
 **Backend**: Uses LockManager from ServiceLocator (configured via node-config/runtimeconfig, not hardcoded)
-- MemoryLockManager (testing)
-- SQLiteLockManager (production)
+- MemoryLockManager (single node, testing)
+- SqlLockManager (SQLite or PostgreSQL)
 - DynamoDBLockManager (distributed)
 - RedisLockManager (distributed)
+
+Locks are scoped to the tenant and namespace the actor was spawned with.
 
 **Use Cases**:
 - Distributed task queues (ensure only one worker processes each job)
@@ -1045,7 +1033,7 @@ let reply = actor_ref.ask(msg.to_proto(), Duration::from_secs(5)).await?;
 // LockFacet handled the operation, actor's handle() was never called
 ```
 
-**See Also**: [Task Queue Example](../../examples/python/apps/task-queue/) - Complete distributed task queue implementation
+**See Also**: [Task Queue Example](../examples/python/apps/task-queue/) - Complete distributed task queue implementation
 
 #### ProcessGroupFacet
 
@@ -1166,7 +1154,7 @@ sequenceDiagram
 
 - **Where state lives:** Monitor entries are stored on the **node that hosts the monitored actor** (`actor_id`). `Node::monitor` (or gRPC `MonitorActor` against that node) registers `supervisor_id` there.
 - **How `__DOWN__` is delivered:** When that node runs `ActorRegistry::handle_actor_termination`, it sends a **`__DOWN__` mailbox message** to each monitoring actor’s canonical `ActorId` via `ActorRegistry::tell`. For a supervisor on another node, `tell` routes over **gRPC** (`ActorService` / `SendMessage`), same family of path as remote `ActorRef::tell`.
-- **RequestContext flow:** The monitor registration stores the caller’s `RequestContext`. On remote `__DOWN__` delivery, the framework reuses that stored context so **tenant_id** remains the one derived from JWT/mTLS at the original API boundary and **namespace** remains the one supplied by the gRPC request when the monitor was established.
+- **RequestContext flow:** The monitor registration stores the caller’s `RequestContext`. On remote `__DOWN__` delivery, the framework reuses that stored context so **tenant_id** remains the one derived from the verified JWT at the original API boundary and **namespace** remains the one supplied by the gRPC request when the monitor was established.
 - **Demonitor:** `DemonitorActor` (or local `demonitor`) runs on the **monitored actor’s host** and removes the entry; the caller must pass the `monitor_ref` returned from `MonitorActor`.
 - **Proto `supervisor_callback`:** Required on the wire; the Rust server does not use it for DOWN delivery (DOWN goes to `supervisor_id`’s mailbox). See `MonitorActorRequest` in `actor_runtime.proto`.
 
@@ -1402,26 +1390,28 @@ Counters and gauges are recorded with the in-process `metrics` crate and rendere
 
 - `plexspaces_actor_spawn_total` (counter) - Actors created
 - `plexspaces_actor_active` (gauge) - Currently active actors
-- `plexspaces_actor_message_received_total` (counter) - Messages received
-- `plexspaces_actor_message_processed_duration_seconds` (histogram) - Processing latency
-- `plexspaces_actor_error_total` (counter) - Errors by actor type
+- `plexspaces_actor_messages_received_total` / `plexspaces_actor_messages_processed_total{outcome}` (counters) - Messages received and handler results, by bounded `message_type`
+- `plexspaces_actor_message_processing_duration_seconds` (histogram) - Handler latency
+- `plexspaces_actor_message_processing_errors_total{reason}` (counter) - Handler failures by error variant
+
+All carry `tenant_id` and `namespace`; the actor id and type are never labels. The full catalog is in [Metrics](metrics.md).
 
 #### Supervision Metrics
 
-- `plexspaces_supervisor_restart_total` (counter) - Restarts by strategy
-- `plexspaces_supervisor_child_failure_total` (counter) - Child failures
-- `plexspaces_supervisor_recovery_duration_seconds` (histogram) - Recovery time
+- `plexspaces_supervisor_child_started_total`, `plexspaces_supervisor_child_restarted_total`, `plexspaces_supervisor_child_shutdown_total` (counters) - Child starts, restarts and shutdowns, labelled by `tenant_id` and `namespace` (the supervisor and child ids are never labels)
+- `SupervisorStats.failure_patterns` - Failures by exit-reason kind (a closed set), not by message text
 
-#### Remoting Metrics
+#### Routing Metrics
 
-- `plexspaces_remote_message_sent_total` (counter) - Remote messages
-- `plexspaces_remote_message_latency_seconds` (histogram) - Network latency
-- `plexspaces_registry_lookup_total` (counter) - Registry lookups
+- `plexspaces_actor_messages_routed_total`, `plexspaces_actor_message_routing_duration_seconds` - Messages routed (local or remote) and their latency, per tenant and target namespace
+- `plexspaces_actor_registry_tell_total{outcome}`, `plexspaces_actor_ref_ask_total{outcome}`, `plexspaces_actor_ask_errors_total{reason}`, `plexspaces_actor_tell_reliable_total{outcome}` - Tell and ask outcomes with closed-set labels
+- Scopes without a registered actor share one `other` series set, so a caller cannot create series by naming namespaces
 
 ### Prometheus Export
 
 ```bash
-# Scrape metrics
+# Scrape metrics (authentication off; with authentication on add
+# -H "Authorization: Bearer $PLEXSPACES_TOKEN", see docs/metrics.md)
 curl http://localhost:8000/metrics
 
 # Prometheus configuration
@@ -1446,11 +1436,9 @@ debug!(actor_id = %actor_id, message_count = count, "Processing messages");
 
 ### Health Checks
 
-**HTTP Endpoints**:
-- `GET /health/live` - Liveness probe (Kubernetes liveness probe)
-- `GET /health/ready` - Readiness probe (Kubernetes readiness probe)
-- `GET /health/startup` - Startup probe (Kubernetes startup probe)
-- `GET /v1/system/health` - Detailed health with dependency checks
+**HTTP**: the node serves no health route (`/health/*`, `/api/v1/health` and the like do not
+exist). Probe it through the standard gRPC health service `grpc.health.v1.Health/Check`
+(open without a token) or the public dashboard page `GET /dashboard`.
 
 **gRPC Endpoints** (via `SystemService`):
 - `SystemService.liveness_probe()` - Liveness check (is node alive?)
@@ -1496,8 +1484,6 @@ Internal dashboard available at `/dashboard` showing:
 - Automatic span creation for actor operations
 - Trace export to Jaeger/Zipkin
 - Distributed tracing for multi-actor workflows
-
-See [Actor System Improvements Plan](actor-system-improvements-plan.md) for implementation details.
 
 ---
 
@@ -1553,24 +1539,14 @@ let count = actor_ref.ask(request, Duration::from_secs(5)).await?;
 ```rust
 // Create virtual actor with timer facet
 let virtual_facet = Box::new(VirtualActorFacet::new(
-    serde_json::json!({
-        "idle_timeout_seconds": 300
-    }),
+    serde_json::json!({ "idle_timeout": "5m" }),
     100,
-));
+)?);
 
-let timer_facet = Box::new(TimerFacet::new(
-    serde_json::json!({
-        "timers": [
-            {
-                "id": "heartbeat",
-                "interval_ms": 1000,
-                "repeating": true
-            }
-        ]
-    }),
-    200,
-));
+let actor_service = service_locator.get_actor_service().await.expect("node registers an ActorService");
+let timer_facet = Box::new(TimerFacet::new(serde_json::json!({}), 200, actor_service));
+// After spawning, register timers through the facet:
+// timer_facet.register_periodic("heartbeat", Duration::from_secs(1)).await?;
 
 // Spawn actor using SDK (recommended)
 use plexspaces_sdk::{spawn_with_facets, VirtualActorFacet, TimerFacet};
@@ -1587,7 +1563,7 @@ let actor_ref = spawn_with_facets(
 ).await?;
 
 // Actor is virtual - activated on first message
-// Timer fires every second while active
+// The heartbeat timer fires every second while the actor is active
 ```
 
 ### Example 3: Durable Workflow Actor
@@ -1597,8 +1573,7 @@ let actor_ref = spawn_with_facets(
 let durability_facet = Box::new(DurabilityFacet::new(
     journal,
     serde_json::json!({
-        "journal_backend": "sqlite",
-        "replay_on_restart": true
+        "replay_on_activation": true
     }),
     50,
 ));
@@ -1657,7 +1632,7 @@ message DeployApplicationRequest {
           facets: [
             {
               type: "virtual_actor";
-              config: { "idle_timeout_seconds": 300 };
+              config: { "idle_timeout": "5m" };
             }
           ];
         },

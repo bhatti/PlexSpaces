@@ -3,9 +3,7 @@
 # Leader-only config — workers created at runtime via CreateShardGroup.
 # The leader spawns 1000 JobQueueWorker shards across available nodes.
 
-name = "py-job-queue-outbox"
 version = "1.0.0"
-tenant_id = "default"
 
 [supervisor]
 strategy = "one_for_one"

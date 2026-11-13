@@ -145,4 +145,4 @@ This example demonstrates similar capabilities to Ray's time-series forecasting:
 
 - [Ray Time-Series Forecasting Example](https://docs.ray.io/en/latest/ray-overview/examples/e2e-timeseries/README.html)
 - [DLinear Paper](https://arxiv.org/abs/2205.13504)
-- [PlexSpaces Actor Model](../README.md)
+- [PlexSpaces Overview](../../../../README.md)

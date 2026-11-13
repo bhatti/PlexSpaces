@@ -89,14 +89,14 @@ async fn test_virtual_actor_type_registration_on_spawn() {
     // Check if actor type is registered (behavior class slug for gen_server_actor)
     assert!(
         virtual_actor_manager
-            .is_virtual_actor_type("gen_server")
+            .is_virtual_actor_type(&ctx, "test-namespace", "gen_server")
             .await,
         "gen_server type should be registered as virtual actor"
     );
 
     // Get type metadata
     let type_metadata = virtual_actor_manager
-        .get_virtual_actor_type("gen_server")
+        .get_virtual_actor_type(&ctx, "test-namespace", "gen_server")
         .await;
     assert!(type_metadata.is_some(), "Type metadata should exist");
     let metadata = type_metadata.unwrap();
@@ -155,14 +155,14 @@ async fn test_virtual_actor_type_registration_on_spawn() {
     // Check if actor type is virtual (should be, because we registered it)
     assert!(
         virtual_actor_manager
-            .is_virtual_actor_type("gen_server")
+            .is_virtual_actor_type(&ctx, "test-namespace", "gen_server")
             .await,
         "gen_server type should still be registered"
     );
 
     // Verify we can get type metadata for activation
     let type_metadata_for_activation = virtual_actor_manager
-        .get_virtual_actor_type("gen_server")
+        .get_virtual_actor_type(&ctx, "test-namespace", "gen_server")
         .await;
     assert!(
         type_metadata_for_activation.is_some(),
@@ -183,7 +183,7 @@ async fn test_virtual_actor_type_registration_on_spawn() {
         "test-tenant".to_string(),
         "test-namespace".to_string(),
         node.id().as_str().to_string(),
-        service_locator.clone(),
+        service_locator.actor_registry().await.expect("actor registry"),
         plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
     );
     let get_msg = call_message(json!({}));
@@ -233,7 +233,7 @@ async fn test_virtual_actor_type_registration_idempotent() {
     // Get initial metadata
     let virtual_actor_manager = service_locator.virtual_actor_manager().await.unwrap();
     let metadata1 = virtual_actor_manager
-        .get_virtual_actor_type("gen_server")
+        .get_virtual_actor_type(&ctx, "test-namespace", "gen_server")
         .await
         .unwrap();
 
@@ -253,7 +253,7 @@ async fn test_virtual_actor_type_registration_idempotent() {
 
     // Get metadata again - should still exist (idempotent registration)
     let metadata2 = virtual_actor_manager
-        .get_virtual_actor_type("gen_server")
+        .get_virtual_actor_type(&ctx, "test-namespace", "gen_server")
         .await
         .unwrap();
 

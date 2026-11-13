@@ -19,15 +19,14 @@
 //! Trace exporter trait and built-in implementations.
 //!
 //! ## Purpose
-//! Provides the `TraceExporter` trait and two implementations:
-//! - `KvTraceExporter` — writes traces to a `KeyValueStore` under `trace:{trace_id}`,
-//!   with a per-actor index at `trace_index:{actor_id}` (append-only list of trace IDs)
-//! - `NoopTraceExporter` — discards all traces, useful for tests
+//! Provides the `TraceExporter` trait and its key-value implementation:
+//! - `KvTraceExporter` — writes traces to a `KeyValueStore` under `trace:{trace_id}` with a
+//!   TTL, plus a bounded per-actor index at `trace_index:{actor_id}`
 //!
 //! ## Storage layout
 //! ```text
-//! trace:{trace_id}          → JSON-serialised ExecutionTrace (full)
-//! trace_index:{actor_id}    → JSON array of trace_id strings (ordered, append-only)
+//! trace:{trace_id}          → JSON-serialised ExecutionTrace (full), expires after the TTL
+//! trace_index:{actor_id}    → JSON array of the newest trace_id strings (oldest first, bounded)
 //! ```
 //!
 //! This layout mirrors how distributed tracing systems (Jaeger, Zipkin) work:
@@ -35,11 +34,12 @@
 //! "find all traces for actor X" without full-table scan.
 
 use async_trait::async_trait;
-use plexspaces_common::{KeyValueStore, RequestContext};
+use plexspaces_common::{KeyValueStore, KeyValueStoreError, RequestContext};
 use plexspaces_facet::FacetError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 // ─── Data types ──────────────────────────────────────────────────────────────
 
@@ -95,7 +95,7 @@ pub struct ExecutionTrace {
     pub actor_id: String,
     /// Ordered steps in method-invocation order
     pub steps: Vec<TraceStep>,
-    /// Outcome: "completed", "error", "killed", "timeout"
+    /// Outcome: "completed", "error", "killed" (or "in_progress" for a live snapshot)
     pub outcome: String,
     /// Human-readable detail about the outcome (e.g. error message)
     #[serde(default)]
@@ -130,8 +130,7 @@ impl ExecutionTrace {
 
 /// Export a completed `ExecutionTrace` to a backend.
 ///
-/// Implemented by `KvTraceExporter` (default) and `NoopTraceExporter` (testing).
-/// Custom exporters can write to any sink: message queues, observability pipelines,
+/// Implemented by `KvTraceExporter`. Custom exporters can write to any sink: message queues, observability pipelines,
 /// databases, etc.
 #[async_trait]
 pub trait TraceExporter: Send + Sync {
@@ -142,44 +141,57 @@ pub trait TraceExporter: Send + Sync {
     async fn export(&self, ctx: &RequestContext, trace: &ExecutionTrace) -> Result<(), FacetError>;
 }
 
-// ─── NoopTraceExporter ───────────────────────────────────────────────────────
-
-/// A trace exporter that discards all traces.  Use in tests or when observability
-/// is intentionally disabled.
-pub struct NoopTraceExporter;
-
-#[async_trait]
-impl TraceExporter for NoopTraceExporter {
-    async fn export(
-        &self,
-        _ctx: &RequestContext,
-        _trace: &ExecutionTrace,
-    ) -> Result<(), FacetError> {
-        Ok(())
-    }
-}
-
 // ─── KvTraceExporter ─────────────────────────────────────────────────────────
+
+/// How long a stored trace blob lives; the index drops its id earlier or at the same time.
+const DEFAULT_TRACE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Newest trace ids kept per actor in the index.
+const DEFAULT_MAX_INDEXED_TRACES: usize = 1000;
+
+/// Attempts at the compare-and-swap index update before giving up under contention.
+const INDEX_CAS_ATTEMPTS: usize = 8;
 
 /// Writes traces to a `KeyValueStore`.
 ///
 /// ## Storage layout
 /// ```text
-/// trace:{trace_id}        → JSON-serialised ExecutionTrace (full)
-/// trace_index:{actor_id}  → JSON-serialised Vec<String> of trace IDs (append-only)
+/// trace:{trace_id}        → JSON-serialised ExecutionTrace (full), with a TTL
+/// trace_index:{actor_id}  → JSON-serialised Vec<String> of the newest trace IDs (bounded)
 /// ```
 ///
 /// This enables two access patterns:
 /// 1. Retrieve a specific trace: `kv.get("trace:{id}")`
-/// 2. Retrieve all traces for an actor: `kv.get("trace_index:{actor_id}")` → list of IDs
+/// 2. Retrieve the recent traces of an actor: `kv.get("trace_index:{actor_id}")` → list of IDs
+///
+/// The index is updated with compare-and-swap, so concurrent exporters for the same actor id
+/// (for example after a restart on another node) never lose entries. A trace whose id fell off
+/// the index still exists until its TTL elapses.
 pub struct KvTraceExporter {
     kv: Arc<dyn KeyValueStore>,
+    trace_ttl: Duration,
+    max_indexed_traces: usize,
 }
 
 impl KvTraceExporter {
-    /// Create a new `KvTraceExporter` backed by `kv`.
+    /// Create a new `KvTraceExporter` backed by `kv`, keeping traces for 7 days and the
+    /// newest 1000 trace ids per actor.
     pub fn new(kv: Arc<dyn KeyValueStore>) -> Self {
-        Self { kv }
+        Self::with_retention(kv, DEFAULT_TRACE_TTL, DEFAULT_MAX_INDEXED_TRACES)
+    }
+
+    /// Create an exporter with explicit retention: `trace_ttl` for each stored trace and at
+    /// most `max_indexed_traces` ids (at least one) in each actor's index.
+    pub fn with_retention(
+        kv: Arc<dyn KeyValueStore>,
+        trace_ttl: Duration,
+        max_indexed_traces: usize,
+    ) -> Self {
+        Self {
+            kv,
+            trace_ttl,
+            max_indexed_traces: max_indexed_traces.max(1),
+        }
     }
 
     /// KV key for the full trace blob.
@@ -191,12 +203,54 @@ impl KvTraceExporter {
     fn index_key(actor_id: &str) -> String {
         format!("trace_index:{}", actor_id)
     }
+
+    /// Appends `trace_id` to the actor's index, dropping the oldest ids beyond the bound.
+    async fn append_to_index(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        trace_id: &str,
+    ) -> Result<(), FacetError> {
+        let index_key = Self::index_key(actor_id);
+        let failure = |what: &str, e: &dyn std::fmt::Display| {
+            FacetError::InterceptionFailed(format!(
+                "KvTraceExporter: {what} for '{actor_id}' failed: {e}"
+            ))
+        };
+
+        for _ in 0..INDEX_CAS_ATTEMPTS {
+            // A failed read aborts: writing a fresh index would erase the existing one.
+            let current = self
+                .kv
+                .get(ctx, &index_key)
+                .await
+                .map_err(|e| failure("reading index", &e))?;
+            let mut ids: Vec<String> = match &current {
+                Some(bytes) => serde_json::from_slice(bytes).unwrap_or_else(|error| {
+                    tracing::warn!(actor_id = %actor_id, %error, "Replacing unreadable trace index");
+                    Vec::new()
+                }),
+                None => Vec::new(),
+            };
+            ids.push(trace_id.to_string());
+            let excess = ids.len().saturating_sub(self.max_indexed_traces);
+            ids.drain(..excess);
+
+            let index_json =
+                serde_json::to_vec(&ids).map_err(|e| failure("serialising index", &e))?;
+            match self.kv.cas(ctx, &index_key, current, index_json).await {
+                Ok(true) => return Ok(()),
+                Ok(false) | Err(KeyValueStoreError::CasConflict) => continue,
+                Err(e) => return Err(failure("writing index", &e)),
+            }
+        }
+        Err(failure("updating index (contention)", &"too many conflicting writers"))
+    }
 }
 
 #[async_trait]
 impl TraceExporter for KvTraceExporter {
     async fn export(&self, ctx: &RequestContext, trace: &ExecutionTrace) -> Result<(), FacetError> {
-        // 1. Serialise and write the full trace.
         let trace_json = serde_json::to_vec(trace).map_err(|e| {
             FacetError::InterceptionFailed(format!(
                 "KvTraceExporter: failed to serialise trace '{}': {}",
@@ -205,7 +259,12 @@ impl TraceExporter for KvTraceExporter {
         })?;
 
         self.kv
-            .put(ctx, &Self::trace_key(&trace.trace_id), trace_json)
+            .put_with_ttl(
+                ctx,
+                &Self::trace_key(&trace.trace_id),
+                trace_json,
+                self.trace_ttl,
+            )
             .await
             .map_err(|e| {
                 FacetError::InterceptionFailed(format!(
@@ -214,379 +273,24 @@ impl TraceExporter for KvTraceExporter {
                 ))
             })?;
 
-        // 2. Append to the per-actor index (read-modify-write; not atomic, acceptable
-        //    here because the actor is the only writer for its own index and actors
-        //    process one message at a time).
-        let index_key = Self::index_key(&trace.actor_id);
-        let mut ids: Vec<String> = match self.kv.get(ctx, &index_key).await {
-            Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Ok(None) => Vec::new(),
-            Err(e) => {
-                tracing::warn!(
-                    actor_id = %trace.actor_id,
-                    error = %e,
-                    "KvTraceExporter: could not read existing index, starting fresh"
-                );
-                Vec::new()
-            }
-        };
+        self.append_to_index(ctx, &trace.actor_id, &trace.trace_id)
+            .await?;
 
-        ids.push(trace.trace_id.clone());
-
-        let index_json = serde_json::to_vec(&ids).map_err(|e| {
-            FacetError::InterceptionFailed(format!(
-                "KvTraceExporter: failed to serialise index for '{}': {}",
-                trace.actor_id, e
-            ))
-        })?;
-
-        self.kv
-            .put(ctx, &index_key, index_json)
-            .await
-            .map_err(|e| {
-                FacetError::InterceptionFailed(format!(
-                    "KvTraceExporter: kv.put index for '{}' failed: {}",
-                    trace.actor_id, e
-                ))
-            })?;
-
-        tracing::debug!(
-            trace_id = %trace.trace_id,
-            actor_id = %trace.actor_id,
-            steps = trace.steps.len(),
-            outcome = %trace.outcome,
-            duration_ms = trace.duration_ms(),
-            "KvTraceExporter: exported trace"
-        );
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                trace_id = %trace.trace_id,
+                actor_id = %trace.actor_id,
+                steps = trace.steps.len(),
+                outcome = %trace.outcome,
+                duration_ms = trace.duration_ms(),
+                "KvTraceExporter: exported trace"
+            );
+        }
 
         Ok(())
     }
 }
 
-// ─── Tests ───────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use async_trait::async_trait;
-    use plexspaces_common::{KeyValueStoreError, RequestContext, RequestContextExt};
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    // Minimal in-memory KV store for testing.
-    struct MemKv {
-        data: Mutex<HashMap<String, Vec<u8>>>,
-    }
-
-    impl MemKv {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                data: Mutex::new(HashMap::new()),
-            })
-        }
-
-        fn get_json<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Option<T> {
-            let data = self.data.lock().unwrap();
-            data.get(key).and_then(|b| serde_json::from_slice(b).ok())
-        }
-    }
-
-    #[async_trait]
-    impl KeyValueStore for MemKv {
-        async fn get(
-            &self,
-            _: &RequestContext,
-            key: &str,
-        ) -> Result<Option<Vec<u8>>, KeyValueStoreError> {
-            Ok(self.data.lock().unwrap().get(key).cloned())
-        }
-        async fn put(
-            &self,
-            _: &RequestContext,
-            key: &str,
-            value: Vec<u8>,
-        ) -> Result<(), KeyValueStoreError> {
-            self.data.lock().unwrap().insert(key.to_string(), value);
-            Ok(())
-        }
-        async fn put_with_ttl(
-            &self,
-            ctx: &RequestContext,
-            key: &str,
-            value: Vec<u8>,
-            _: std::time::Duration,
-        ) -> Result<(), KeyValueStoreError> {
-            self.put(ctx, key, value).await
-        }
-        async fn delete(&self, _: &RequestContext, key: &str) -> Result<(), KeyValueStoreError> {
-            self.data.lock().unwrap().remove(key);
-            Ok(())
-        }
-        async fn exists(&self, _: &RequestContext, key: &str) -> Result<bool, KeyValueStoreError> {
-            Ok(self.data.lock().unwrap().contains_key(key))
-        }
-        async fn list_keys(
-            &self,
-            _: &RequestContext,
-            prefix: &str,
-        ) -> Result<Vec<String>, KeyValueStoreError> {
-            Ok(self
-                .data
-                .lock()
-                .unwrap()
-                .keys()
-                .filter(|k| k.starts_with(prefix))
-                .cloned()
-                .collect())
-        }
-        async fn cas(
-            &self,
-            _: &RequestContext,
-            key: &str,
-            expected: Option<Vec<u8>>,
-            new_value: Vec<u8>,
-        ) -> Result<bool, KeyValueStoreError> {
-            let mut data = self.data.lock().unwrap();
-            if data.get(key).cloned() == expected {
-                data.insert(key.to_string(), new_value);
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        }
-        async fn increment(
-            &self,
-            _: &RequestContext,
-            key: &str,
-            delta: i64,
-        ) -> Result<i64, KeyValueStoreError> {
-            let mut data = self.data.lock().unwrap();
-            let v: i64 = data
-                .get(key)
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0)
-                + delta;
-            data.insert(key.to_string(), v.to_string().into_bytes());
-            Ok(v)
-        }
-        async fn get_ttl(
-            &self,
-            _: &RequestContext,
-            _key: &str,
-        ) -> Result<Option<std::time::Duration>, KeyValueStoreError> {
-            Ok(None)
-        }
-        async fn multi_get(
-            &self,
-            ctx: &RequestContext,
-            keys: &[&str],
-        ) -> Result<Vec<Option<Vec<u8>>>, KeyValueStoreError> {
-            let mut results = Vec::with_capacity(keys.len());
-            for k in keys {
-                results.push(self.get(ctx, k).await?);
-            }
-            Ok(results)
-        }
-        async fn multi_put(
-            &self,
-            ctx: &RequestContext,
-            pairs: &[(&str, Vec<u8>)],
-        ) -> Result<(), KeyValueStoreError> {
-            for (k, v) in pairs {
-                self.put(ctx, k, v.clone()).await?;
-            }
-            Ok(())
-        }
-    }
-
-    fn ctx() -> RequestContext {
-        RequestContext::new_without_auth("tenant".to_string(), "ns".to_string())
-    }
-
-    fn make_trace(trace_id: &str, actor_id: &str, steps: usize) -> ExecutionTrace {
-        let step_list: Vec<TraceStep> = (0..steps)
-            .map(|i| TraceStep {
-                step_id: format!("step-{}", i),
-                method: "handle_request".to_string(),
-                label: "handle_request".to_string(),
-                input: vec![],
-                output: vec![],
-                started_at_ms: 1000 + i as i64 * 10,
-                completed_at_ms: 1005 + i as i64 * 10,
-                success: true,
-                error: String::new(),
-                metadata: HashMap::new(),
-            })
-            .collect();
-
-        ExecutionTrace {
-            trace_id: trace_id.to_string(),
-            actor_id: actor_id.to_string(),
-            steps: step_list,
-            outcome: "completed".to_string(),
-            outcome_detail: String::new(),
-            started_at_ms: 1000,
-            completed_at_ms: 2000,
-            metadata: HashMap::new(),
-        }
-    }
-
-    // ── TraceStep ─────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_trace_step_duration() {
-        let step = TraceStep {
-            step_id: "s1".into(),
-            method: "m".into(),
-            label: "m".into(),
-            input: vec![],
-            output: vec![],
-            started_at_ms: 1000,
-            completed_at_ms: 1050,
-            success: true,
-            error: String::new(),
-            metadata: HashMap::new(),
-        };
-        assert_eq!(step.duration_ms(), 50);
-    }
-
-    #[test]
-    fn test_execution_trace_counts() {
-        let mut trace = make_trace("t1", "a1", 3);
-        trace.steps[1].success = false;
-        trace.steps[1].error = "oops".into();
-
-        assert_eq!(trace.success_count(), 2);
-        assert_eq!(trace.error_count(), 1);
-        assert_eq!(trace.duration_ms(), 1000);
-    }
-
-    // ── NoopTraceExporter ─────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_noop_exporter_always_succeeds() {
-        let exporter = NoopTraceExporter;
-        let trace = make_trace("t1", "actor-1", 2);
-        let result = exporter.export(&ctx(), &trace).await;
-        assert!(result.is_ok());
-    }
-
-    // ── KvTraceExporter ───────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_kv_exporter_writes_trace() {
-        let kv = MemKv::new();
-        let exporter = KvTraceExporter::new(kv.clone());
-        let trace = make_trace("trace-001", "actor-abc", 3);
-
-        exporter.export(&ctx(), &trace).await.unwrap();
-
-        // Trace should be stored at "trace:trace-001"
-        let stored: ExecutionTrace = kv.get_json("trace:trace-001").expect("trace not found");
-        assert_eq!(stored.trace_id, "trace-001");
-        assert_eq!(stored.steps.len(), 3);
-        assert_eq!(stored.outcome, "completed");
-    }
-
-    #[tokio::test]
-    async fn test_kv_exporter_writes_index() {
-        let kv = MemKv::new();
-        let exporter = KvTraceExporter::new(kv.clone());
-        let trace = make_trace("trace-001", "actor-abc", 1);
-
-        exporter.export(&ctx(), &trace).await.unwrap();
-
-        // Index should be at "trace_index:actor-abc"
-        let index: Vec<String> = kv
-            .get_json("trace_index:actor-abc")
-            .expect("index not found");
-        assert_eq!(index, vec!["trace-001"]);
-    }
-
-    #[tokio::test]
-    async fn test_kv_exporter_appends_to_index() {
-        let kv = MemKv::new();
-        let exporter = KvTraceExporter::new(kv.clone());
-
-        // Export two traces for the same actor
-        exporter
-            .export(&ctx(), &make_trace("t1", "actor-abc", 1))
-            .await
-            .unwrap();
-        exporter
-            .export(&ctx(), &make_trace("t2", "actor-abc", 2))
-            .await
-            .unwrap();
-
-        let index: Vec<String> = kv.get_json("trace_index:actor-abc").unwrap();
-        assert_eq!(index.len(), 2);
-        assert!(index.contains(&"t1".to_string()));
-        assert!(index.contains(&"t2".to_string()));
-    }
-
-    #[tokio::test]
-    async fn test_kv_exporter_different_actors_separate_indexes() {
-        let kv = MemKv::new();
-        let exporter = KvTraceExporter::new(kv.clone());
-
-        exporter
-            .export(&ctx(), &make_trace("t1", "actor-A", 1))
-            .await
-            .unwrap();
-        exporter
-            .export(&ctx(), &make_trace("t2", "actor-B", 1))
-            .await
-            .unwrap();
-
-        let idx_a: Vec<String> = kv.get_json("trace_index:actor-A").unwrap();
-        let idx_b: Vec<String> = kv.get_json("trace_index:actor-B").unwrap();
-        assert_eq!(idx_a, vec!["t1"]);
-        assert_eq!(idx_b, vec!["t2"]);
-    }
-
-    #[tokio::test]
-    async fn test_kv_exporter_preserves_metadata() {
-        let kv = MemKv::new();
-        let exporter = KvTraceExporter::new(kv.clone());
-
-        let mut trace = make_trace("t1", "actor-x", 1);
-        trace
-            .metadata
-            .insert("eval_run_id".into(), "run-007".into());
-        trace
-            .metadata
-            .insert("scenario_id".into(), "sc-math-01".into());
-
-        exporter.export(&ctx(), &trace).await.unwrap();
-
-        let stored: ExecutionTrace = kv.get_json("trace:t1").unwrap();
-        assert_eq!(
-            stored.metadata.get("eval_run_id").map(|s| s.as_str()),
-            Some("run-007")
-        );
-        assert_eq!(
-            stored.metadata.get("scenario_id").map(|s| s.as_str()),
-            Some("sc-math-01")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_kv_exporter_preserves_error_steps() {
-        let kv = MemKv::new();
-        let exporter = KvTraceExporter::new(kv.clone());
-
-        let mut trace = make_trace("t1", "actor-x", 2);
-        trace.steps[0].success = false;
-        trace.steps[0].error = "tool_call schema validation failed".into();
-        trace.outcome = "error".into();
-        trace.outcome_detail = "step 0 failed".into();
-
-        exporter.export(&ctx(), &trace).await.unwrap();
-
-        let stored: ExecutionTrace = kv.get_json("trace:t1").unwrap();
-        assert_eq!(stored.outcome, "error");
-        assert!(!stored.steps[0].success);
-        assert_eq!(stored.steps[0].error, "tool_call schema validation failed");
-    }
-}
+#[path = "trace_exporter_tests.rs"]
+mod tests;

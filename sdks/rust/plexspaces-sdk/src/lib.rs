@@ -221,10 +221,6 @@ pub use plexspaces_actor::behavior::EventHandler;
 #[cfg(feature = "native")]
 pub use plexspaces_actor::behavior::Workflow;
 
-/// Re-export ExecutionContext for workflow handlers
-#[cfg(feature = "native")]
-pub use plexspaces_actor::behavior::ExecutionContext;
-
 /// Re-export async_trait for use with macros
 #[cfg(feature = "native")]
 pub use async_trait::async_trait;
@@ -388,7 +384,7 @@ where
     B: plexspaces_actor::actor_types::Actor + DeclaredFacets + Send + 'static,
 {
     let declared = B::declared_facets();
-    let facets = create_facets(declared, &serde_json::json!({}), service_locator.clone())?;
+    let facets = create_facets(declared, &serde_json::json!({}), service_locator.clone()).await?;
     spawn_with_facets(
         ctx,
         service_locator,
@@ -440,7 +436,8 @@ where
         &serde_json::json!({}),
         Some(storage),
         service_locator.clone(),
-    )?;
+    )
+    .await?;
     spawn_with_facets(
         ctx,
         service_locator,
@@ -511,8 +508,12 @@ where
         let behavior_type = behavior.behavior_type();
         let actor_type = actor_type_from_behavior(&behavior_type);
 
+        let manager = service_locator
+            .virtual_actor_manager()
+            .await
+            .ok_or("VirtualActorManager not available")?;
         let _ = plexspaces_actor::register_virtual_actor_definition(
-            &service_locator,
+            &manager,
             plexspaces_proto::actor::v1::ActorSpawnSpec {
                 identity: Some(plexspaces_proto::common::v1::ActorIdentity {
                     name: String::new(), // standalone virtual actors: name == type
@@ -565,22 +566,18 @@ where
 /// ```ignore
 /// // Register behavior first
 /// let registry = BehaviorRegistry::new();
-/// registry.register("MyBehavior", |state: &[u8]| {
-///     Box::pin(async move {
-///         Ok(Box::new(MyActor::from_state(state)) as Box<dyn Actor>)
-///     })
-/// }).await;
+/// registry
+///     .register_simple("MyBehavior", || async { Ok(Box::new(MyActor::new()) as Box<dyn Actor>) })
+///     .await;
 /// service_locator.register_behavior_registry(Arc::new(registry)).await;
 ///
 /// // Then spawn using behavior type name
 /// let actor_ref = spawn_with_behavior_type(
 ///     &ctx,
 ///     service_locator,
-///     "my-actor//my_behavior::default@node-1",
-///     "default",
+///     "my-actor",
 ///     "MyBehavior",
-///     serde_json::to_vec(&initial_state)?,
-///     vec![Box::new(TimerFacet::new(json!({}), 50))],
+///     vec![],
 /// ).await?;
 /// ```
 #[cfg(feature = "native")]
@@ -588,9 +585,7 @@ pub async fn spawn_with_behavior_type(
     ctx: &RequestContext,
     service_locator: std::sync::Arc<dyn plexspaces_actor::ServiceLocator>,
     actor_name: impl Into<String>,
-    _namespace: impl AsRef<str>,
     behavior_type: impl AsRef<str>,
-    _initial_state: Vec<u8>,
     facets: Vec<Box<dyn plexspaces_facet::Facet>>,
 ) -> Result<ActorRef, Box<dyn std::error::Error + Send + Sync>> {
     let actor_name = actor_name.into();
@@ -666,7 +661,6 @@ fn actor_type_from_behavior(behavior_type: &plexspaces_actor::BehaviorType) -> S
 /// - `"timer"` - TimerFacet (requires plexspaces-journaling)
 /// - `"durability"` - DurabilityFacet (requires plexspaces-journaling + storage config)
 /// - `"logging"` - LoggingFacet
-/// - `"caching"` - CachingFacet
 ///
 /// ## Example
 /// ```ignore
@@ -678,7 +672,7 @@ fn actor_type_from_behavior(behavior_type: &plexspaces_actor::BehaviorType) -> S
 /// For facets requiring complex configuration (e.g., DurabilityFacet with storage backend),
 /// create them manually instead of using this helper.
 #[cfg(feature = "native")]
-pub fn create_facets(
+pub async fn create_facets(
     facet_names: &[&str],
     config: &serde_json::Value,
     service_locator: std::sync::Arc<dyn plexspaces_actor::ServiceLocator>,
@@ -689,32 +683,28 @@ pub fn create_facets(
         match *name {
             "timer" => {
                 let timer_config =
-                    plexspaces_actor::facet_helpers::facet_config_value(config, "timer");
-                let timer = plexspaces_journaling::TimerFacet::new(
-                    timer_config,
-                    50,
-                    service_locator.clone(),
-                );
+                    plexspaces_actor::facet_config::facet_config_value(config, "timer");
+                let actor_service = service_locator
+                    .get_actor_service()
+                    .await
+                    .ok_or("timer facet requires an ActorService registered in the ServiceLocator")?;
+                let timer = plexspaces_journaling::TimerFacet::new(timer_config, 50, actor_service);
                 facets.push(Box::new(timer));
             }
             "virtual_actor" => {
                 let facet_config =
-                    plexspaces_actor::facet_helpers::default_virtual_actor_facet_config(Some(
+                    plexspaces_actor::facet_config::default_virtual_actor_facet_config(Some(
                         config,
                     ));
                 use plexspaces_journaling::VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY;
                 let virtual_facet = plexspaces_journaling::VirtualActorFacet::new(
                     facet_config,
                     VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY,
-                );
+                )?;
                 facets.push(Box::new(virtual_facet));
             }
             "logging" => {
                 // LoggingFacet is in plexspaces_facet
-                // For now, skip - users should create manually if needed
-            }
-            "caching" => {
-                // CachingFacet is in plexspaces_facet
                 // For now, skip - users should create manually if needed
             }
             "durability" => {
@@ -741,6 +731,8 @@ pub fn create_facets(
 /// - `"timer"` - TimerFacet (in-memory timers)
 /// - `"virtual_actor"` - VirtualActorFacet (Orleans-style lifecycle)
 /// - `"durability"` - DurabilityFacet (state persistence via journaling)
+/// - `"reminder"` - ReminderFacet from the node's facet registry (durable reminders, delivered
+///   by the node-level reminder dispatcher)
 ///
 /// ## Example
 /// ```ignore
@@ -754,7 +746,7 @@ pub fn create_facets(
 /// )?;
 /// ```
 #[cfg(feature = "native")]
-pub fn create_facets_with_storage(
+pub async fn create_facets_with_storage(
     facet_names: &[&str],
     config: &serde_json::Value,
     storage: Option<std::sync::Arc<dyn plexspaces_journaling::JournalStorage>>,
@@ -766,30 +758,30 @@ pub fn create_facets_with_storage(
         match *name {
             "timer" => {
                 let timer_config =
-                    plexspaces_actor::facet_helpers::facet_config_value(config, "timer");
-                let timer = plexspaces_journaling::TimerFacet::new(
-                    timer_config,
-                    50,
-                    service_locator.clone(),
-                );
+                    plexspaces_actor::facet_config::facet_config_value(config, "timer");
+                let actor_service = service_locator
+                    .get_actor_service()
+                    .await
+                    .ok_or("timer facet requires an ActorService registered in the ServiceLocator")?;
+                let timer = plexspaces_journaling::TimerFacet::new(timer_config, 50, actor_service);
                 facets.push(Box::new(timer));
             }
             "virtual_actor" => {
                 let facet_config =
-                    plexspaces_actor::facet_helpers::default_virtual_actor_facet_config(Some(
+                    plexspaces_actor::facet_config::default_virtual_actor_facet_config(Some(
                         config,
                     ));
                 use plexspaces_journaling::VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY;
                 let virtual_facet = plexspaces_journaling::VirtualActorFacet::new(
                     facet_config,
                     VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY,
-                );
+                )?;
                 facets.push(Box::new(virtual_facet));
             }
             "durability" => {
                 if let Some(ref storage) = storage {
                     let facet_config =
-                        plexspaces_actor::facet_helpers::facet_config_value(config, "durability");
+                        plexspaces_actor::facet_config::facet_config_value(config, "durability");
                     let durability_facet = plexspaces_journaling::DurabilityFacet::new(
                         storage.clone(),
                         facet_config,
@@ -799,17 +791,18 @@ pub fn create_facets_with_storage(
                 }
             }
             "reminder" => {
-                if let Some(ref storage) = storage {
-                    let facet_config =
-                        plexspaces_actor::facet_helpers::facet_config_value(config, "reminder");
-                    let reminder_facet = plexspaces_journaling::ReminderFacet::new(
-                        storage.clone(),
-                        facet_config,
-                        plexspaces_journaling::REMINDER_FACET_DEFAULT_PRIORITY,
-                        service_locator.clone(),
-                    );
-                    facets.push(Box::new(reminder_facet));
-                }
+                // The node's registry holds the journal storage and the handle of the node's
+                // reminder dispatcher, which delivers every reminder.
+                let facet_config =
+                    plexspaces_actor::facet_config::facet_config_value(config, "reminder");
+                let registry = service_locator.get_facet_registry().await.ok_or(
+                    "reminder facet requires a FacetRegistry registered in the ServiceLocator",
+                )?;
+                let reminder_facet = registry
+                    .inner_clone()
+                    .create_facet("reminder", facet_config)
+                    .await?;
+                facets.push(reminder_facet);
             }
             _ => {
                 // Unknown facet - ignore silently
@@ -862,37 +855,46 @@ pub use plexspaces_facet::Facet;
 
 /// AIMD-based concurrency limiter (sender-side flow control).
 #[cfg(feature = "native")]
-pub use plexspaces_outbox::{ConcurrencyLimiter, Permit};
+pub use plexspaces_channel::outbox::{ConcurrencyLimiter, Permit};
 
 /// Outbox relay: DB-backed channel + controlled-rate delivery.
 #[cfg(feature = "native")]
-pub use plexspaces_outbox::{DeliveryError, MessageDelivery, OutboxRelay, RelayStats};
+pub use plexspaces_channel::outbox::{DeliveryError, MessageDelivery, OutboxRelay, RelayStats};
 
 /// Dispatcher helpers for building outbox dispatch request/response protos.
 #[cfg(feature = "native")]
-pub use plexspaces_outbox::{build_dispatch_response, build_dispatcher_status, parse_dispatch_request, validate_config};
+pub use plexspaces_channel::outbox::{build_dispatch_response, build_dispatcher_status, parse_dispatch_request, validate_config};
 
 /// Partitioned outbox relay: N independent partitions with hash routing for scale.
 #[cfg(feature = "native")]
-pub use plexspaces_outbox::{HashRouter, PartitionedOutboxRelay};
+pub use plexspaces_channel::outbox::{HashRouter, PartitionedOutboxRelay};
 
 /// Re-export the RESOURCE_EXHAUSTED sentinel constant.
 #[cfg(feature = "native")]
-pub use plexspaces_outbox::RESOURCE_EXHAUSTED;
+pub use plexspaces_channel::outbox::RESOURCE_EXHAUSTED;
 
-/// Create a `ConcurrencyLimiter` with custom AIMD settings.
+/// Create a `ConcurrencyLimiter` for the tenant scope of `ctx` with custom AIMD settings.
 ///
 /// Use this when you need a non-default concurrency profile for your outbox relay
 /// or WASM dispatch. For most cases, `default_outbox_limiter()` is sufficient.
+///
+/// # Errors
+/// `ChannelError::InvalidConfiguration` when `ctx` has an empty tenant.
 #[cfg(feature = "native")]
-pub fn outbox_limiter(config: &plexspaces_proto::outbox::v1::ConcurrencyConfig) -> std::sync::Arc<ConcurrencyLimiter> {
-    std::sync::Arc::new(ConcurrencyLimiter::new(config))
+pub fn outbox_limiter(
+    ctx: &plexspaces_common::RequestContext,
+    config: &plexspaces_proto::outbox::v1::ConcurrencyConfig,
+) -> plexspaces_channel::ChannelResult<std::sync::Arc<ConcurrencyLimiter>> {
+    Ok(std::sync::Arc::new(ConcurrencyLimiter::new(ctx, config)?))
 }
 
-/// Create a `ConcurrencyLimiter` with default AIMD settings (10/1/100).
+/// Create a `ConcurrencyLimiter` for the tenant scope of `ctx` with default AIMD settings
+/// (10/1/100).
 #[cfg(feature = "native")]
-pub fn default_outbox_limiter() -> std::sync::Arc<ConcurrencyLimiter> {
-    outbox_limiter(&plexspaces_proto::outbox::v1::ConcurrencyConfig {
+pub fn default_outbox_limiter(
+    ctx: &plexspaces_common::RequestContext,
+) -> plexspaces_channel::ChannelResult<std::sync::Arc<ConcurrencyLimiter>> {
+    outbox_limiter(ctx, &plexspaces_proto::outbox::v1::ConcurrencyConfig {
         initial_limit: 10,
         min_limit: 1,
         max_limit: 100,
@@ -962,7 +964,7 @@ pub use elastic_pool_client::ElasticPoolClient;
 pub use node_client::{HealthCheckConfig, NodeClient};
 /// Re-export pool service error for elastic pool client callers
 #[cfg(feature = "native")]
-pub use plexspaces_actor::PoolServiceError;
+pub use plexspaces_service_traits::elastic_pool::PoolServiceError;
 #[cfg(feature = "grpc")]
 #[cfg(all(feature = "native", feature = "grpc"))]
 pub use shard_group::{ShardGroupClient, ShardGroupClientGrpc};
@@ -1125,11 +1127,17 @@ where
 mod tests {
     use super::{actor_ref_from_sender, create_facets, create_facets_with_storage};
     use async_trait::async_trait;
-    use plexspaces_actor::{ActorRef, TestServiceLocatorStub};
+    use plexspaces_actor::ActorRef;
     use plexspaces_actor::{Message, MessageSender, ServiceLocator};
     use plexspaces_journaling::SqliteJournalStorage;
     use plexspaces_proto::actor::v1::ActorVisibility;
     use std::sync::Arc;
+
+    /// Fully initialised in-memory locator: facets that need an ActorService, ActorRegistry
+    /// and ActorFactory resolve them from it.
+    async fn test_service_locator() -> Arc<dyn ServiceLocator> {
+        plexspaces_node::service_locator_helpers::create_default_service_locator(None, None).await
+    }
 
     struct NonActorRefSender;
 
@@ -1150,13 +1158,13 @@ mod tests {
 
     #[tokio::test]
     async fn actor_ref_from_sender_returns_actor_ref() {
-        let service_locator: Arc<dyn ServiceLocator> = Arc::new(TestServiceLocatorStub::new());
+        let registry = Arc::new(plexspaces_actor::ActorRegistry::new("test-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
         let actor_ref = ActorRef::remote(
             "sdk-test//SdkTestActor::default@remote-node",
             "",
             "test",
             "remote-node",
-            service_locator,
+            registry,
             ActorVisibility::ActorVisibilityPublic,
         );
         let sender: Arc<dyn MessageSender> = Arc::new(actor_ref.clone());
@@ -1180,8 +1188,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_facets_uses_shared_virtual_actor_defaults() {
-        let service_locator: Arc<dyn ServiceLocator> = Arc::new(TestServiceLocatorStub::new());
+        let service_locator = test_service_locator().await;
         let facets = create_facets(&["virtual_actor"], &serde_json::json!({}), service_locator)
+            .await
             .expect("expected virtual actor facet");
 
         assert_eq!(facets.len(), 1);
@@ -1199,7 +1208,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_facets_with_storage_builds_reminder_and_durability_facets() {
-        let service_locator: Arc<dyn ServiceLocator> = Arc::new(TestServiceLocatorStub::new());
+        let service_locator = test_service_locator().await;
         let storage = Arc::new(
             SqliteJournalStorage::new(":memory:")
                 .await
@@ -1215,6 +1224,7 @@ mod tests {
             Some(storage),
             service_locator,
         )
+        .await
         .expect("expected reminder and durability facets");
 
         assert_eq!(facets.len(), 3);

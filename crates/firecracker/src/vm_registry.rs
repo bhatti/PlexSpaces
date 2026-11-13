@@ -1,25 +1,47 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 //
-//! # VM Registry - Discover and Track Running VMs
+// This file is part of PlexSpaces.
+//
+// PlexSpaces is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// PlexSpaces is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
+
+//! # VM registry
 //!
 //! ## Purpose
-//! Discovers running Firecracker VMs by scanning socket files and provides
-//! a simple registry for VM tracking. Can optionally integrate with ObjectRegistry
-//! for unified service discovery.
+//! Finds the Firecracker VMs of this node and stops one by id, also when another process
+//! started it (the `plexspaces vm` CLI).
 //!
-//! ## Design
-//! - Scans `/tmp` for Firecracker socket files (pattern: `firecracker-*.sock`)
-//! - Extracts VM ID from socket filename
-//! - Connects to VM API to get state
-//! - Provides simple registry interface
-//! - Can register VMs in ObjectRegistry for unified discovery
+//! ## Design Decisions
+//! The registry is fed by the node's [`RuntimeDir`] and nothing else. It does not scan
+//! `/tmp` or any other shared location, and it trusts an entry only when the VM directory is
+//! private to this user and the API socket in it is a real socket owned by this user (see
+//! [`RuntimeDir::trusted_socket`]). A socket another user drops into the directory tree, or
+//! a symlink to a socket elsewhere, is never connected to.
 
 use crate::api_client::FirecrackerApiClient;
 use crate::error::{FirecrackerError, FirecrackerResult};
+use crate::runtime_dir::RuntimeDir;
 use crate::vm::VmState;
-use std::fs;
 use std::path::Path;
+use tokio::net::UnixStream;
+use tokio::time::{sleep, timeout, Duration};
+
+/// How long one state query may take before the VM counts as not responding.
+const STATE_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Pause between checks of whether a VM's socket still accepts connections.
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// VM registry entry
 #[derive(Debug, Clone)]
@@ -37,77 +59,66 @@ pub struct VmRegistryEntry {
     pub config: Option<crate::config::VmConfig>,
 }
 
-/// VM Registry for discovering and tracking VMs
-pub struct VmRegistry;
+/// VM Registry for discovering and tracking the VMs of one runtime directory
+#[derive(Debug, Clone)]
+pub struct VmRegistry {
+    runtime: RuntimeDir,
+}
 
 impl VmRegistry {
-    /// Discover all running VMs by scanning socket files
+    /// A registry over `runtime`.
+    pub fn new(runtime: RuntimeDir) -> Self {
+        Self { runtime }
+    }
+
+    /// A registry over the default runtime directory ([`RuntimeDir::open_default`]).
+    ///
+    /// # Errors
+    /// Those of [`RuntimeDir::open_default`].
+    pub fn open_default() -> FirecrackerResult<Self> {
+        Ok(Self::new(RuntimeDir::open_default()?))
+    }
+
+    /// Discover the VMs in the runtime directory
     ///
     /// ## Returns
-    /// List of discovered VM entries
-    ///
-    /// ## Design Notes
-    /// - Scans `/tmp` for `firecracker-*.sock` files
-    /// - Extracts VM ID from filename
-    /// - Connects to each VM to get current state
-    pub async fn discover_vms() -> FirecrackerResult<Vec<VmRegistryEntry>> {
-        let tmp_dir = Path::new("/tmp");
+    /// One entry per VM directory that holds a trusted API socket. A VM that does not answer
+    /// on its socket is listed as `Stopped`.
+    pub async fn discover_vms(&self) -> FirecrackerResult<Vec<VmRegistryEntry>> {
         let mut vms = Vec::new();
-
-        // Scan for socket files
-        let entries = fs::read_dir(tmp_dir).map_err(|e| {
-            FirecrackerError::VmOperationFailed(format!("Failed to read /tmp: {}", e))
-        })?;
-
-        for entry in entries {
-            let entry = entry.map_err(|e| {
-                FirecrackerError::VmOperationFailed(format!(
-                    "Failed to read directory entry: {}",
-                    e
-                ))
-            })?;
-
-            let path = entry.path();
-            if let Some(file_name) = path.file_name() {
-                let name = file_name.to_string_lossy();
-                if name.starts_with("firecracker-") && name.ends_with(".sock") {
-                    // Extract VM ID from filename: firecracker-{vm_id}.sock
-                    let vm_id = name
-                        .strip_prefix("firecracker-")
-                        .and_then(|s| s.strip_suffix(".sock"))
-                        .unwrap_or("unknown")
-                        .to_string();
-
-                    // Try to connect and get state
-                    let socket_path = path.to_string_lossy().to_string();
-                    if let Ok(state) = Self::get_vm_state(&socket_path).await {
-                        vms.push(VmRegistryEntry {
-                            vm_id,
-                            socket_path,
-                            state,
-                            config: None,
-                        });
-                    }
-                }
+        for vm_id in self.runtime.list_vm_ids()? {
+            if let Some(entry) = self.entry_for(&vm_id).await? {
+                vms.push(entry);
             }
         }
-
         Ok(vms)
     }
 
+    async fn entry_for(&self, vm_id: &str) -> FirecrackerResult<Option<VmRegistryEntry>> {
+        let Some(socket) = self.runtime.trusted_socket(vm_id)? else {
+            return Ok(None);
+        };
+        let state = Self::get_vm_state(&socket).await;
+        Ok(Some(VmRegistryEntry {
+            vm_id: vm_id.to_string(),
+            socket_path: socket.to_string_lossy().into_owned(),
+            state,
+            config: None,
+        }))
+    }
+
     /// Get VM state by connecting to socket
-    async fn get_vm_state(socket_path: &str) -> FirecrackerResult<VmState> {
+    async fn get_vm_state(socket_path: &Path) -> VmState {
         let client = FirecrackerApiClient::new(socket_path);
-        match client.get_instance_info().await {
-            Ok(info) => {
-                // Map Firecracker state string to VmState
-                match info.state.as_str() {
-                    "Running" => Ok(VmState::Running),
-                    "Paused" => Ok(VmState::Paused),
-                    _ => Ok(VmState::Ready), // Default to Ready for other states
-                }
-            }
-            Err(_) => Ok(VmState::Stopped), // Socket exists but VM not responding
+        match timeout(STATE_QUERY_TIMEOUT, client.get_instance_info()).await {
+            // Map Firecracker state string to VmState
+            Ok(Ok(info)) => match info.state.as_str() {
+                "Running" => VmState::Running,
+                "Paused" => VmState::Paused,
+                _ => VmState::Ready, // Default to Ready for other states
+            },
+            // Socket exists but the VM is not answering
+            Ok(Err(_)) | Err(_) => VmState::Stopped,
         }
     }
 
@@ -118,9 +129,11 @@ impl VmRegistry {
     ///
     /// ## Returns
     /// VM registry entry if found
-    pub async fn find_vm(vm_id: &str) -> FirecrackerResult<Option<VmRegistryEntry>> {
-        let vms = Self::discover_vms().await?;
-        Ok(vms.into_iter().find(|vm| vm.vm_id == vm_id))
+    ///
+    /// ## Errors
+    /// [`FirecrackerError::InvalidId`] for an id that is not `[A-Za-z0-9_-]{1,64}`.
+    pub async fn find_vm(&self, vm_id: &str) -> FirecrackerResult<Option<VmRegistryEntry>> {
+        self.entry_for(vm_id).await
     }
 
     /// Get VM socket path from VM ID
@@ -130,11 +143,65 @@ impl VmRegistry {
     ///
     /// ## Returns
     /// Socket path if VM is running
-    pub async fn get_vm_socket_path(vm_id: &str) -> FirecrackerResult<Option<String>> {
-        if let Some(entry) = Self::find_vm(vm_id).await? {
-            Ok(Some(entry.socket_path))
+    pub async fn get_vm_socket_path(&self, vm_id: &str) -> FirecrackerResult<Option<String>> {
+        Ok(self.find_vm(vm_id).await?.map(|entry| entry.socket_path))
+    }
+
+    /// Stops the VM `vm_id` of this runtime directory, whichever process started it.
+    ///
+    /// Sends Ctrl+Alt+Del, waits up to `grace` for the API socket to stop accepting
+    /// connections (the Firecracker process has exited), and otherwise sends SIGKILL to the
+    /// pid recorded when the VM was started and waits up to `grace` again. The VM's files
+    /// are removed once it is gone.
+    ///
+    /// The pid file lives in the private VM directory and the kill is sent only while the
+    /// socket still answers, so a recycled pid is not signalled.
+    ///
+    /// ## Errors
+    /// - [`FirecrackerError::VmNotFound`]: no trusted socket for `vm_id`
+    /// - [`FirecrackerError::VmOperationFailed`]: the process is still alive after the kill
+    ///   or no pid was recorded to kill
+    pub async fn stop_vm(&self, vm_id: &str, grace: Duration) -> FirecrackerResult<()> {
+        let socket = self
+            .runtime
+            .trusted_socket(vm_id)?
+            .ok_or_else(|| FirecrackerError::VmNotFound(vm_id.to_string()))?;
+
+        let client = FirecrackerApiClient::new(&socket);
+        if let Err(e) = timeout(grace, client.send_ctrl_alt_del()).await.unwrap_or_else(|_| {
+            Err(FirecrackerError::VmOperationFailed(
+                "Ctrl+Alt+Del timed out".to_string(),
+            ))
+        }) {
+            tracing::warn!(vm_id = %vm_id, error = %e, "Graceful shutdown request failed; will kill");
+        }
+
+        if !wait_until_unreachable(&socket, grace).await {
+            self.kill(vm_id, &socket, grace).await?;
+        }
+        self.runtime.remove_vm_dir(vm_id)
+    }
+
+    async fn kill(&self, vm_id: &str, socket: &Path, grace: Duration) -> FirecrackerResult<()> {
+        let pid = self.runtime.read_pid(vm_id)?.ok_or_else(|| {
+            FirecrackerError::VmOperationFailed(format!(
+                "VM {vm_id} did not exit and no pid was recorded to kill"
+            ))
+        })?;
+        let raw = i32::try_from(pid).map_err(|_| {
+            FirecrackerError::VmOperationFailed(format!("Invalid pid {pid} recorded for VM {vm_id}"))
+        })?;
+        tracing::warn!(vm_id = %vm_id, pid, "VM did not exit gracefully; sending SIGKILL");
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), nix::sys::signal::Signal::SIGKILL)
+            .map_err(|e| {
+                FirecrackerError::VmOperationFailed(format!("Failed to kill pid {pid}: {e}"))
+            })?;
+        if wait_until_unreachable(socket, grace).await {
+            Ok(())
         } else {
-            Ok(None)
+            Err(FirecrackerError::VmOperationFailed(format!(
+                "VM {vm_id} is still running after SIGKILL"
+            )))
         }
     }
 
@@ -153,7 +220,7 @@ impl VmRegistry {
     /// This enables VM discovery alongside actors, tuplespaces, and services.
     pub async fn register_in_object_registry(
         ctx: &plexspaces_actor::RequestContext,
-        registry: &plexspaces_object_registry::ObjectRegistry,
+        registry: &plexspaces_actor::object_registry::ObjectRegistryImpl,
         vm_entry: &VmRegistryEntry,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectRegistration, ObjectType};
@@ -186,4 +253,14 @@ impl VmRegistry {
         registry.register(ctx, registration).await?;
         Ok(())
     }
+}
+
+/// True once `socket` refuses connections (its process is gone) within `bound`.
+async fn wait_until_unreachable(socket: &Path, bound: Duration) -> bool {
+    let gone = async {
+        while UnixStream::connect(socket).await.is_ok() {
+            sleep(EXIT_POLL_INTERVAL).await;
+        }
+    };
+    timeout(bound, gone).await.is_ok()
 }

@@ -26,26 +26,43 @@
 //! ## Design
 //! - Stores facets for all actors (normal and virtual)
 //! - Provides facet access via get_facet()
-//! - Handles facet setup after actor spawn (TimerFacet, ReminderFacet)
 //! - Independent of Node - can be used by ActorFactory
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-// No dependency on core - FacetManager uses String for IDs to avoid circular dependency
-
 use crate::FacetContainer;
 
-type FacetStorage = Arc<RwLock<HashMap<String, Arc<RwLock<FacetContainer>>>>>;
+/// Storage key: an actor id scoped to its tenant and namespace, so two tenants running an
+/// actor with the same id never share (or tear down) each other's facets.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FacetKey {
+    tenant_id: String,
+    namespace: String,
+    actor_id: String,
+}
+
+impl FacetKey {
+    fn new(tenant_id: &str, namespace: &str, actor_id: &str) -> Self {
+        Self {
+            tenant_id: tenant_id.to_string(),
+            namespace: namespace.to_string(),
+            actor_id: actor_id.to_string(),
+        }
+    }
+}
+
+type FacetStorage = Arc<RwLock<HashMap<FacetKey, Arc<RwLock<FacetContainer>>>>>;
 
 /// Facet Manager - manages actor facets
 ///
 /// ## Purpose
 /// Centralizes facet storage and access, separating facet concerns from ActorRegistry.
 /// This allows ActorFactory to manage facets without depending on Node.
+/// Every operation is scoped by tenant and namespace.
 pub struct FacetManager {
-    /// Facet storage: actor_id -> FacetContainer
+    /// Facet storage: (tenant, namespace, actor_id) -> FacetContainer
     facet_storage: FacetStorage,
 }
 
@@ -57,101 +74,50 @@ impl FacetManager {
         }
     }
 
-    /// Store facets for an actor
-    ///
-    /// ## Arguments
-    /// * `actor_id` - Actor ID
-    /// * `facets` - Facet container to store
+    /// Stores the facets of an actor within its tenant/namespace scope.
     pub async fn store_facets(
         &self,
+        tenant_id: &str,
+        namespace: &str,
         actor_id: impl AsRef<str>,
         facets: Arc<RwLock<FacetContainer>>,
     ) {
-        let mut storage = self.facet_storage.write().await;
-        storage.insert(actor_id.as_ref().to_string(), facets);
+        let key = FacetKey::new(tenant_id, namespace, actor_id.as_ref());
+        self.facet_storage.write().await.insert(key, facets);
     }
 
-    /// Get facets for an actor
-    ///
-    /// ## Arguments
-    /// * `actor_id` - Actor ID
-    ///
-    /// ## Returns
-    /// Some(facets) if found, None otherwise
+    /// Returns the facets of an actor within its tenant/namespace scope, if any.
     pub async fn get_facets(
         &self,
+        tenant_id: &str,
+        namespace: &str,
         actor_id: impl AsRef<str>,
     ) -> Option<Arc<RwLock<FacetContainer>>> {
-        let storage = self.facet_storage.read().await;
-        storage.get(actor_id.as_ref()).cloned()
+        let key = FacetKey::new(tenant_id, namespace, actor_id.as_ref());
+        self.facet_storage.read().await.get(&key).cloned()
     }
 
-    /// Remove facets for an actor
-    ///
-    /// ## Arguments
-    /// * `actor_id` - Actor ID
-    pub async fn remove_facets(&self, actor_id: impl AsRef<str>) {
-        let mut storage = self.facet_storage.write().await;
-        storage.remove(actor_id.as_ref());
+    /// Removes the facets of an actor within its tenant/namespace scope only.
+    pub async fn remove_facets(&self, tenant_id: &str, namespace: &str, actor_id: impl AsRef<str>) {
+        let key = FacetKey::new(tenant_id, namespace, actor_id.as_ref());
+        self.facet_storage.write().await.remove(&key);
     }
 
-    /// Setup facets for an actor after spawn
+    /// Calls `on_down()` on every facet of the monitoring actor when a monitored actor
+    /// terminates, so facets can update metrics or trigger retry logic.
     ///
-    /// ## Purpose
-    /// Configures facets that need actor_ref, node_id, or actor_service after actor is spawned.
-    /// Currently handles TimerFacet and ReminderFacet setup.
-    ///
-    /// ## Note
-    /// TimerFacet is in the journaling crate, which core doesn't depend on.
-    /// This method uses dynamic downcasting via Any trait to avoid the dependency.
-    /// The actual setup is done by the caller (Node) which has access to journaling crate.
-    ///
-    /// Setup facets for an actor after spawn
-    ///
-    /// ## Arguments
-    /// * `actor_id` - Actor ID
-    /// * `actor_ref` - ActorRef for the actor
-    /// * `node_id` - Node ID
-    /// * `actor_service` - ActorService for sending messages
-    ///
-    /// ## Purpose
-    /// Configures facets that need actor_ref, node_id, or actor_service after actor is spawned.
-    /// Currently handles TimerFacet and ReminderFacet setup.
-    ///
-    /// ## Note
-    /// This method is a placeholder - actual setup should be done in Node or ActorFactory
-    /// which have access to journaling crate and core types.
-    /// This method exists for API completeness but doesn't require core dependency.
-    pub async fn setup_facets_for_actor(&self, _actor_id: impl AsRef<str>) {
-        // Note: TimerFacet setup requires journaling crate, which core doesn't depend on.
-        // This method is a placeholder - actual setup should be done in Node or ActorFactory
-        // which have access to journaling crate.
-        // TODO: Move this logic to Node or create a trait-based approach
-    }
-
-    /// Call on_down() for all facets on an actor (Phase 4: Monitoring/Linking Integration)
-    ///
-    /// ## Purpose
-    /// Calls facet.on_down() for all facets on the monitoring actor when a monitored actor terminates.
-    /// This allows facets to handle DOWN notifications (e.g., update metrics, trigger retry logic).
-    ///
-    /// ## Arguments
-    /// * `monitoring_actor_id` - ID of the actor that is monitoring
-    /// * `monitored_actor_id` - ID of the actor that terminated
-    /// * `reason` - Exit reason for termination (as string representation)
-    ///
-    /// ## Returns
-    /// Ok(Vec<FacetError>) with any errors encountered (continues calling even if one fails)
-    /// Err(String) if facets not found for this actor
+    /// Returns the errors the facets reported (all facets are called even if one fails), or
+    /// `Err` if the monitoring actor has no facets in this scope.
     pub async fn call_on_down(
         &self,
+        tenant_id: &str,
+        namespace: &str,
         monitoring_actor_id: impl AsRef<str>,
         monitored_actor_id: impl AsRef<str>,
         reason: &crate::ExitReason,
     ) -> Result<Vec<crate::FacetError>, String> {
-        // Get facets for the monitoring actor
         let facets = self
-            .get_facets(monitoring_actor_id.as_ref())
+            .get_facets(tenant_id, namespace, monitoring_actor_id.as_ref())
             .await
             .ok_or_else(|| {
                 format!(
@@ -160,7 +126,6 @@ impl FacetManager {
                 )
             })?;
 
-        // Call facet.on_down() for all facets (reason is already facet::ExitReason)
         let mut facets_guard = facets.write().await;
         let errors = facets_guard
             .call_on_down(
@@ -172,11 +137,6 @@ impl FacetManager {
 
         Ok(errors)
     }
-
-    /// Get facet storage (for internal access)
-    pub fn facet_storage(&self) -> &FacetStorage {
-        &self.facet_storage
-    }
 }
 
 impl Default for FacetManager {
@@ -185,4 +145,72 @@ impl Default for FacetManager {
     }
 }
 
-// FacetManager doesn't implement Service here - core provides a wrapper if needed
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExitReason;
+
+    fn container() -> Arc<RwLock<FacetContainer>> {
+        Arc::new(RwLock::new(FacetContainer::new()))
+    }
+
+    #[tokio::test]
+    async fn store_get_and_remove_facets() {
+        let manager = FacetManager::new();
+        manager.store_facets("t", "ns", "a", container()).await;
+
+        assert!(manager.get_facets("t", "ns", "a").await.is_some());
+        manager.remove_facets("t", "ns", "a").await;
+        assert!(manager.get_facets("t", "ns", "a").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn removal_is_scoped_to_tenant_and_namespace() {
+        let manager = FacetManager::new();
+        manager.store_facets("t1", "ns", "a", container()).await;
+        manager.store_facets("t2", "ns", "a", container()).await;
+        manager.store_facets("t1", "other", "a", container()).await;
+
+        manager.remove_facets("t1", "ns", "a").await;
+
+        assert!(manager.get_facets("t1", "ns", "a").await.is_none());
+        assert!(manager.get_facets("t2", "ns", "a").await.is_some());
+        assert!(manager.get_facets("t1", "other", "a").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn call_on_down_reports_missing_actor() {
+        let manager = FacetManager::new();
+
+        let err = manager
+            .call_on_down("t", "ns", "missing", "other", &ExitReason::Normal)
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("missing"));
+    }
+
+    #[tokio::test]
+    async fn call_on_down_does_not_cross_tenants() {
+        let manager = FacetManager::new();
+        manager.store_facets("t1", "ns", "a", container()).await;
+
+        assert!(manager
+            .call_on_down("t2", "ns", "a", "b", &ExitReason::Killed)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn call_on_down_runs_for_stored_container() {
+        let manager = FacetManager::new();
+        manager.store_facets("t", "ns", "a", container()).await;
+
+        let errors = manager
+            .call_on_down("t", "ns", "a", "b", &ExitReason::Killed)
+            .await
+            .unwrap();
+
+        assert!(errors.is_empty());
+    }
+}

@@ -26,25 +26,10 @@ use plexspaces_actor::{ActorId, RequestContext, RequestContextExt};
 use std::sync::Arc;
 use wasmtime::Result as WasmtimeResult;
 
+use crate::channel_metrics::{self, ChannelOperation, ChannelOutcome, ACK_UNSUPPORTED, SUBSCRIBE_UNSUPPORTED};
+
 // Note: bindgen! macro generates types under plexspaces::actor::registry
 // These are used in conversion functions below
-
-/// Helper function to convert WIT context to RequestContext
-/// Uses tenant_id/namespace from WIT context (from gRPC request), or empty strings if not provided.
-/// Also propagates auth/credential headers from the WIT context.
-fn context_to_request_context(ctx: &plexspaces::actor::types::Context) -> RequestContext {
-    // Use tenant_id/namespace from WIT context (which comes from gRPC request)
-    // If empty, use empty strings (works when auth is disabled)
-    let rc = RequestContext::new_without_auth(ctx.tenant_id.clone(), ctx.namespace.clone());
-    // Propagate headers from WIT context (auth credentials, custom headers)
-    if ctx.headers.is_empty() {
-        rc
-    } else {
-        let headers: std::collections::HashMap<String, String> =
-            ctx.headers.iter().cloned().collect();
-        rc.with_headers(headers)
-    }
-}
 
 /// Create a structured error string for WIT actor-error type
 ///
@@ -68,6 +53,19 @@ fn make_actor_error(code: &str, message: impl Into<String>) -> String {
         code,
         msg.replace('"', "\\\"")
     )
+}
+
+/// Longest prefix of guest-supplied text that is written to logs.
+#[cfg(feature = "component-model")]
+const MAX_LOGGED_GUEST_CHARS: usize = 64;
+
+/// `text` cut to [`MAX_LOGGED_GUEST_CHARS`] characters, for logging guest-controlled strings.
+#[cfg(feature = "component-model")]
+fn truncated_for_log(text: &str) -> &str {
+    match text.char_indices().nth(MAX_LOGGED_GUEST_CHARS) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
 }
 
 #[cfg(feature = "component-model")]
@@ -541,18 +539,19 @@ impl plexspaces::actor::messaging::Host for MessagingImpl {
             "wasm_messaging_forward",
             actor_id = %self.actor_id,
             to = %to,
-            original_sender = %original_sender,
             msg_type = %msg_type
         )
         .entered();
 
-        // Forward message using original sender as the 'from' parameter
-        // This makes the message appear to come from the original sender
+        // The sender is always this actor, so `forward` is a plain send: the receiving side
+        // derives tenancy and routing from `from`, and a guest-named `original_sender` must not
+        // be able to impersonate another actor. The name is guest-controlled text, so it is
+        // only logged, truncated, at debug level.
         // Drop span before await to ensure Send
         drop(_span);
         match self
             .host_functions
-            .send_message(&original_sender, &to, &msg_type, &payload)
+            .send_message(&self.actor_id, &to, &msg_type, &payload)
             .await
         {
             Ok(_) => {
@@ -565,7 +564,7 @@ impl plexspaces::actor::messaging::Host for MessagingImpl {
                     tracing::debug!(
                         actor_id = %self.actor_id,
                         to = %to,
-                        original_sender = %original_sender,
+                        original_sender = %truncated_for_log(&original_sender),
                         msg_type = %msg_type,
                         message_id = %message_id,
                         payload_size = payload.len(),
@@ -579,7 +578,6 @@ impl plexspaces::actor::messaging::Host for MessagingImpl {
                 tracing::warn!(
                     actor_id = %self.actor_id,
                     to = %to,
-                    original_sender = %original_sender,
                     error = %e,
                     "Failed to forward message"
                 );
@@ -971,6 +969,7 @@ impl plexspaces::actor::messaging::Host for MessagingImpl {
     }
 
     async fn sleep(&mut self, duration_ms: u64) {
+        let duration_ms = crate::host_functions::clamp_guest_sleep_ms(duration_ms);
         let start_time = std::time::Instant::now();
         metrics::counter!("plexspaces_wasm_messaging_sleep_total").increment(1);
         metrics::histogram!("plexspaces_wasm_messaging_sleep_duration_ms")
@@ -1008,19 +1007,22 @@ impl plexspaces::actor::messaging::Host for MessagingImpl {
         )
         .entered();
 
-        // Generate timer ID
-        let timer_id = ulid::Ulid::new()
-            .to_string()
-            .parse::<u64>()
-            .unwrap_or_else(|_| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs()
-            });
-
         // Drop span before await to ensure Send
         drop(_span);
+
+        let timer_slot = self
+            .host_functions
+            .reserve_timer(delay_ms)
+            .map_err(|err| {
+                let code = match err {
+                    crate::host_functions::TimerError::TooManyPending { .. } => {
+                        "resource-exhausted"
+                    }
+                    crate::host_functions::TimerError::DelayTooLong { .. } => "invalid-input",
+                };
+                make_actor_error(code, err.to_string())
+            })?;
+        let timer_id = self.host_functions.next_timer_id();
 
         // Schedule message to self after delay
         let actor_id_str = self.actor_id.to_string();
@@ -1030,8 +1032,16 @@ impl plexspaces::actor::messaging::Host for MessagingImpl {
         let host_functions_clone = self.host_functions.clone();
         let timers_clone = self.timers.clone();
 
+        // The map lock is taken before the task exists and held until its handle is inserted:
+        // the task removes its own entry when it finishes, and a delay-0 timer could otherwise
+        // finish (and find nothing to remove) before the insert, leaving a finished handle in
+        // the map forever.
+        let mut timers = self.timers.write().await;
+
         // Create abortable task
         let join_handle = tokio::spawn(async move {
+            // Held until the timer fires or the task is aborted, so it counts as pending.
+            let _timer_slot = timer_slot;
             tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
 
             // Send message to actor's mailbox
@@ -1065,10 +1075,8 @@ impl plexspaces::actor::messaging::Host for MessagingImpl {
         });
 
         // Store join handle for cancellation
-        {
-            let mut timers = self.timers.write().await;
-            timers.insert(timer_id, join_handle);
-        }
+        timers.insert(timer_id, join_handle);
+        drop(timers);
 
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(
@@ -1843,24 +1851,30 @@ impl plexspaces::actor::tuplespace::Host for TuplespaceImpl {
 #[cfg(feature = "component-model")]
 pub struct ChannelsImpl {
     pub host_functions: Arc<HostFunctions>,
-    // Subscription tracking: subscription_id -> (topic_name, stream_handle)
-    // Note: Stream cancellation requires proper implementation with AbortHandle or similar
-    subscriptions: Arc<tokio::sync::RwLock<std::collections::HashMap<String, String>>>,
 }
 
 #[cfg(feature = "component-model")]
 impl ChannelsImpl {
     pub fn new(host_functions: Arc<HostFunctions>) -> Self {
-        Self {
-            host_functions,
-            subscriptions: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-        }
+        Self { host_functions }
     }
+}
+
+/// Error for the channel operations the guest ABI declares but this host cannot honour.
+///
+/// Refusing is deliberate: a no-op that reports success would let a guest believe it
+/// acknowledged, nacked or subscribed while nothing happened.
+#[cfg(feature = "component-model")]
+fn channel_unsupported(operation: ChannelOperation, host_functions: &HostFunctions, reason: &str) -> String {
+    channel_metrics::record(host_functions, operation, ChannelOutcome::Unsupported);
+    make_actor_error("not-supported", reason)
 }
 
 #[cfg(feature = "component-model")]
 #[async_trait::async_trait]
 impl plexspaces::actor::channels::Host for ChannelsImpl {
+    // The WIT `ctx` string is ignored: the tenant and namespace of every channel call come from
+    // the actor's `HostFunctions` (injected at deploy time), never from the guest.
     async fn channel_send(
         &mut self,
         _ctx: String,
@@ -1868,30 +1882,24 @@ impl plexspaces::actor::channels::Host for ChannelsImpl {
         msg_type: String,
         payload: plexspaces::actor::types::Payload,
     ) -> Result<plexspaces::actor::types::MessageId, plexspaces::actor::types::ActorError> {
-        let start_time = std::time::Instant::now();
-        metrics::counter!("plexspaces_wasm_channel_send_total", "channel" => channel_name.clone())
-            .increment(1);
-
-        match self
+        let payload_bytes = payload.len();
+        let result = self
             .host_functions
-            .send_to_queue(&channel_name, &msg_type, payload.clone())
-            .await
-        {
+            .send_to_queue(&channel_name, &msg_type, payload)
+            .await;
+        channel_metrics::record_result(&self.host_functions, ChannelOperation::Send, &result);
+        match result {
             Ok(message_id) => {
-                metrics::histogram!("plexspaces_wasm_channel_send_duration_seconds")
-                    .record(start_time.elapsed().as_secs_f64());
-                metrics::counter!("plexspaces_wasm_channel_send_success_total", "channel" => channel_name.clone()).increment(1);
                 tracing::debug!(
                     channel = %channel_name,
                     msg_type = %msg_type,
                     message_id = %message_id,
-                    payload_bytes = payload.len(),
+                    payload_bytes,
                     "channel_send: message enqueued"
                 );
                 Ok(message_id)
             }
             Err(e) => {
-                metrics::counter!("plexspaces_wasm_channel_send_errors_total", "channel" => channel_name.clone()).increment(1);
                 tracing::warn!(channel = %channel_name, error = %e, "channel_send failed");
                 Err(make_actor_error("internal", e))
             }
@@ -1923,19 +1931,19 @@ impl plexspaces::actor::channels::Host for ChannelsImpl {
         Option<plexspaces::actor::channels::ChannelMessage>,
         plexspaces::actor::types::ActorError,
     > {
-        let start_time = std::time::Instant::now();
-        metrics::counter!("plexspaces_wasm_channel_receive_total", "channel" => channel_name.clone()).increment(1);
-
-        match self
+        let result = self
             .host_functions
             .receive_from_queue(&channel_name, timeout_ms)
-            .await
-        {
+            .await;
+        let outcome = match &result {
+            Ok(Some(_)) => ChannelOutcome::Success,
+            Ok(None) => ChannelOutcome::Empty,
+            Err(_) => ChannelOutcome::Error,
+        };
+        channel_metrics::record(&self.host_functions, ChannelOperation::Receive, outcome);
+        match result {
             Ok(Some((msg_type, payload))) => {
                 let message_id = ulid::Ulid::new().to_string();
-                metrics::histogram!("plexspaces_wasm_channel_receive_duration_seconds")
-                    .record(start_time.elapsed().as_secs_f64());
-                metrics::counter!("plexspaces_wasm_channel_receive_success_total", "channel" => channel_name.clone()).increment(1);
                 tracing::debug!(
                     channel = %channel_name,
                     message_id = %message_id,
@@ -1955,14 +1963,8 @@ impl plexspaces::actor::channels::Host for ChannelsImpl {
                     headers: vec![],
                 }))
             }
-            Ok(None) => {
-                metrics::histogram!("plexspaces_wasm_channel_receive_duration_seconds")
-                    .record(start_time.elapsed().as_secs_f64());
-                metrics::counter!("plexspaces_wasm_channel_receive_empty_total", "channel" => channel_name.clone()).increment(1);
-                Ok(None)
-            }
+            Ok(None) => Ok(None),
             Err(e) => {
-                metrics::counter!("plexspaces_wasm_channel_receive_errors_total", "channel" => channel_name.clone()).increment(1);
                 tracing::warn!(channel = %channel_name, error = %e, "channel_receive failed");
                 Err(make_actor_error("internal", e))
             }
@@ -1972,29 +1974,20 @@ impl plexspaces::actor::channels::Host for ChannelsImpl {
     async fn channel_ack(
         &mut self,
         _ctx: String,
-        channel_name: String,
-        message_id: plexspaces::actor::types::MessageId,
+        _channel_name: String,
+        _message_id: plexspaces::actor::types::MessageId,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
-        metrics::counter!("plexspaces_wasm_channel_ack_total", "channel" => channel_name.clone())
-            .increment(1);
-        tracing::debug!(channel = %channel_name, message_id = %message_id, "channel_ack");
-        Ok(())
+        Err(channel_unsupported(ChannelOperation::Ack, &self.host_functions, ACK_UNSUPPORTED))
     }
 
     async fn channel_nack(
         &mut self,
         _ctx: String,
-        channel_name: String,
-        message_id: plexspaces::actor::types::MessageId,
-        requeue: bool,
+        _channel_name: String,
+        _message_id: plexspaces::actor::types::MessageId,
+        _requeue: bool,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
-        metrics::counter!("plexspaces_wasm_channel_nack_total",
-            "channel" => channel_name.clone(),
-            "requeue" => requeue.to_string()
-        )
-        .increment(1);
-        tracing::debug!(channel = %channel_name, message_id = %message_id, requeue, "channel_nack");
-        Ok(())
+        Err(channel_unsupported(ChannelOperation::Nack, &self.host_functions, ACK_UNSUPPORTED))
     }
 
     async fn channel_publish(
@@ -2004,18 +1997,13 @@ impl plexspaces::actor::channels::Host for ChannelsImpl {
         msg_type: String,
         payload: plexspaces::actor::types::Payload,
     ) -> Result<plexspaces::actor::types::MessageId, plexspaces::actor::types::ActorError> {
-        let start_time = std::time::Instant::now();
-        metrics::counter!("plexspaces_wasm_channel_publish_total", "channel" => channel_name.clone()).increment(1);
-
-        match self
+        let result = self
             .host_functions
-            .publish_to_topic(&channel_name, &msg_type, payload.clone())
-            .await
-        {
+            .publish_to_topic(&channel_name, &msg_type, payload)
+            .await;
+        channel_metrics::record_result(&self.host_functions, ChannelOperation::Publish, &result);
+        match result {
             Ok(message_id) => {
-                metrics::histogram!("plexspaces_wasm_channel_publish_duration_seconds")
-                    .record(start_time.elapsed().as_secs_f64());
-                metrics::counter!("plexspaces_wasm_channel_publish_success_total", "channel" => channel_name.clone()).increment(1);
                 tracing::debug!(
                     channel = %channel_name,
                     msg_type = %msg_type,
@@ -2025,7 +2013,6 @@ impl plexspaces::actor::channels::Host for ChannelsImpl {
                 Ok(message_id)
             }
             Err(e) => {
-                metrics::counter!("plexspaces_wasm_channel_publish_errors_total", "channel" => channel_name.clone()).increment(1);
                 tracing::warn!(channel = %channel_name, error = %e, "channel_publish failed");
                 Err(make_actor_error("internal", e))
             }
@@ -2035,63 +2022,17 @@ impl plexspaces::actor::channels::Host for ChannelsImpl {
     async fn channel_subscribe(
         &mut self,
         _ctx: String,
-        channel_name: String,
-        filter: String,
+        _channel_name: String,
+        _filter: String,
     ) -> Result<String, plexspaces::actor::types::ActorError> {
-        let start_time = std::time::Instant::now();
-        metrics::counter!("plexspaces_wasm_channel_subscribe_total", "channel" => channel_name.clone()).increment(1);
-
-        let channel_service = self.host_functions.channel_service().ok_or_else(|| {
-            make_actor_error("internal", "ChannelService not configured".to_string())
-        })?;
-
-        match channel_service.subscribe_to_topic(&channel_name).await {
-            Ok(_stream) => {
-                let subscription_id = ulid::Ulid::new().to_string();
-
-                {
-                    let mut subs = self.subscriptions.write().await;
-                    subs.insert(subscription_id.clone(), channel_name.clone());
-                }
-
-                metrics::histogram!("plexspaces_wasm_channel_subscribe_duration_seconds")
-                    .record(start_time.elapsed().as_secs_f64());
-                metrics::counter!("plexspaces_wasm_channel_subscribe_success_total", "channel" => channel_name.clone()).increment(1);
-                tracing::debug!(
-                    channel = %channel_name,
-                    filter = %filter,
-                    subscription_id = %subscription_id,
-                    "channel_subscribe: subscribed"
-                );
-                Ok(subscription_id)
-            }
-            Err(e) => {
-                metrics::counter!("plexspaces_wasm_channel_subscribe_errors_total", "channel" => channel_name.clone()).increment(1);
-                Err(make_actor_error(
-                    "internal",
-                    format!("channel_subscribe failed: {}", e),
-                ))
-            }
-        }
+        Err(channel_unsupported(ChannelOperation::Subscribe, &self.host_functions, SUBSCRIBE_UNSUPPORTED))
     }
 
     async fn channel_unsubscribe(
         &mut self,
-        subscription_id: String,
+        _subscription_id: String,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
-        metrics::counter!("plexspaces_wasm_channel_unsubscribe_total").increment(1);
-
-        let channel_name = {
-            let mut subs = self.subscriptions.write().await;
-            subs.remove(&subscription_id)
-        };
-
-        if let Some(ch) = channel_name {
-            tracing::debug!(subscription_id = %subscription_id, channel = %ch, "channel_unsubscribe: removed");
-        } else {
-            tracing::warn!(subscription_id = %subscription_id, "channel_unsubscribe: unknown subscription ID");
-        }
-        Ok(())
+        Err(channel_unsupported(ChannelOperation::Unsubscribe, &self.host_functions, SUBSCRIBE_UNSUPPORTED))
     }
 
     async fn channel_create(
@@ -2138,7 +2079,7 @@ pub struct BlobImpl {
 impl plexspaces::actor::blob::Host for BlobImpl {
     async fn upload(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         bucket: String,
         key: String,
         data: plexspaces::actor::types::Payload,
@@ -2160,8 +2101,8 @@ impl plexspaces::actor::blob::Host for BlobImpl {
         // Get BlobService from host_functions
         let blob_service = self.host_functions.blob_service();
         if let Some(blob_service) = blob_service {
-            // Create RequestContext from context (empty strings use defaults)
-            let request_ctx = context_to_request_context(&ctx);
+            // Guest-supplied ctx tenant/namespace are ignored; the actor's deploy-time scope is trusted
+            let request_ctx = self.host_functions.request_context();
 
             // Upload blob using BlobService
             match blob_service
@@ -2169,7 +2110,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
                     &request_ctx,
                     plexspaces_blob::UploadBlobParams {
                         name: key.clone(),
-                        data: data.clone(),
+                        data: data.clone().into(),
                         content_type: content_type.clone(),
                         ..Default::default()
                     },
@@ -2248,7 +2189,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
 
     async fn download(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         blob_id: String,
         bucket: String,
         key: String,
@@ -2284,7 +2225,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
             };
 
             // Build RequestContext from caller's context for tenant-isolated lookup
-            let request_ctx = context_to_request_context(&ctx);
+            let request_ctx = self.host_functions.request_context();
 
             // Download blob using BlobService with caller's context
             match blob_service
@@ -2338,7 +2279,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
 
     async fn delete(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         blob_id: String,
         bucket: String,
         key: String,
@@ -2371,7 +2312,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
             };
 
             // Build RequestContext from caller's context for tenant-isolated lookup
-            let request_ctx = context_to_request_context(&ctx);
+            let request_ctx = self.host_functions.request_context();
 
             // Delete blob using BlobService with caller's context
             match blob_service
@@ -2424,7 +2365,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
 
     async fn exists(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         blob_id: String,
         _bucket: String,
         _key: String,
@@ -2445,7 +2386,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
             };
 
             // Build RequestContext from caller's context for tenant-isolated lookup
-            let request_ctx = context_to_request_context(&ctx);
+            let request_ctx = self.host_functions.request_context();
             match blob_service
                 .get_metadata(&request_ctx, &effective_blob_id)
                 .await
@@ -2472,7 +2413,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
 
     async fn list_blobs(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         bucket: String,
         prefix: String,
         limit: u32,
@@ -2496,8 +2437,8 @@ impl plexspaces::actor::blob::Host for BlobImpl {
         if let Some(blob_service) = blob_service {
             use plexspaces_blob::repository::ListFilters;
 
-            // Create RequestContext from context (empty strings use defaults)
-            let request_ctx = context_to_request_context(&ctx);
+            // Guest-supplied ctx tenant/namespace are ignored; the actor's deploy-time scope is trusted
+            let request_ctx = self.host_functions.request_context();
 
             // Create filters
             let mut filters = ListFilters::default();
@@ -2506,9 +2447,14 @@ impl plexspaces::actor::blob::Host for BlobImpl {
             }
 
             // List blobs using BlobService
-            let page_size = if limit == 0 { 100 } else { limit as i64 }.min(1000); // Cap at 1000
+            let page_size = if limit == 0 {
+                plexspaces_common::DEFAULT_PAGE_SIZE as i64
+            } else {
+                limit as i64
+            }
+            .min(plexspaces_common::MAX_PAGE_SIZE as i64);
             match blob_service
-                .list_blobs(&request_ctx, &filters, page_size, 1)
+                .list_blobs(&request_ctx, &filters, page_size, 0)
                 .await
             {
                 Ok((metadata_list, _total)) => {
@@ -2589,7 +2535,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
 
     async fn metadata(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         blob_id: String,
         bucket: String,
         _key: String,
@@ -2610,7 +2556,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
             };
 
             // Build RequestContext from caller's context for tenant-isolated lookup
-            let request_ctx = context_to_request_context(&ctx);
+            let request_ctx = self.host_functions.request_context();
             match blob_service
                 .get_metadata(&request_ctx, &effective_blob_id)
                 .await
@@ -2677,7 +2623,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
 
     async fn copy(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         source_blob_id: String,
         source_bucket: String,
         source_key: String,
@@ -2713,7 +2659,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
             };
 
             // Build RequestContext from caller's context for tenant-isolated lookup
-            let request_ctx = context_to_request_context(&ctx);
+            let request_ctx = self.host_functions.request_context();
 
             // Get source blob metadata to preserve content_type and other properties
             let source_metadata = blob_service
@@ -2753,7 +2699,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
                     &request_ctx,
                     plexspaces_blob::UploadBlobParams {
                         name: dest_key.clone(),
-                        data,
+                        data: data.into(),
                         content_type,
                         metadata: source_metadata.metadata.clone(),
                         tags: source_metadata.tags.clone(),
@@ -3007,6 +2953,7 @@ impl plexspaces::actor::workflow::Host for WorkflowImpl {
     async fn sleep(&mut self, duration_ms: u64) {
         metrics::counter!("plexspaces_wasm_workflow_sleep_total").increment(1);
         // Use deterministic sleep (same as messaging::sleep)
+        let duration_ms = crate::host_functions::clamp_guest_sleep_ms(duration_ms);
         tokio::time::sleep(tokio::time::Duration::from_millis(duration_ms)).await;
     }
 
@@ -3016,12 +2963,11 @@ impl plexspaces::actor::workflow::Host for WorkflowImpl {
     {
         metrics::counter!("plexspaces_wasm_workflow_get_context_total").increment(1);
 
-        // NOTE: get_workflow_context requires ExecutionContext which is not yet available.
-        // This is an acceptable limitation - workflow context will be available when full
-        // workflow orchestration is implemented.
+        // WASM actors have no workflow context yet; durable steps are exposed to native
+        // actors through `ActorContext::run`.
         Err(make_actor_error(
             "not-implemented",
-            "get_workflow_context not yet implemented - requires ExecutionContext".to_string(),
+            "get_workflow_context is not implemented".to_string(),
         ))
     }
 }
@@ -3096,7 +3042,7 @@ impl plexspaces::actor::durability::Host for DurabilityImpl {
 
         // Drop span before await to ensure Send
         drop(_span);
-        match storage.append_event(&event).await {
+        match storage.append_event(self.host_functions.request_context(), &event).await {
             Ok(sequence) => {
                 let duration = start_time.elapsed();
                 metrics::histogram!("plexspaces_wasm_durability_persist_duration_seconds")
@@ -3177,7 +3123,7 @@ impl plexspaces::actor::durability::Host for DurabilityImpl {
 
         // Drop span before await to ensure Send
         drop(_span);
-        match storage.append_events_batch(&actor_events).await {
+        match storage.append_events_batch(self.host_functions.request_context(), &actor_events).await {
             Ok((first_sequence, _, _)) => {
                 let duration = start_time.elapsed();
                 metrics::histogram!("plexspaces_wasm_durability_persist_batch_duration_seconds")
@@ -3277,7 +3223,7 @@ impl plexspaces::actor::durability::Host for DurabilityImpl {
             metadata: std::collections::HashMap::new(),
         };
 
-        match storage.save_checkpoint(&checkpoint).await {
+        match storage.save_checkpoint(host_functions.request_context(), &checkpoint).await {
             Ok(_) => {
                 let duration = start_time.elapsed();
                 metrics::histogram!("plexspaces_wasm_durability_checkpoint_duration_seconds")
@@ -3324,7 +3270,7 @@ impl plexspaces::actor::durability::Host for DurabilityImpl {
 
         // Get all events for this actor and find the max sequence
         // We use replay_events_from with sequence 0 to get all events, then find the max
-        match storage.replay_events_from(&self.actor_id, 0).await {
+        match storage.replay_events_from(self.host_functions.request_context(), &self.actor_id, 0).await {
             Ok(events) => {
                 let max_sequence = events.iter().map(|e| e.sequence).max().unwrap_or(0);
                 Ok(max_sequence)
@@ -3354,7 +3300,7 @@ impl plexspaces::actor::durability::Host for DurabilityImpl {
             }
         };
 
-        match storage.get_latest_checkpoint(&self.actor_id).await {
+        match storage.get_latest_checkpoint(self.host_functions.request_context(), &self.actor_id).await {
             Ok(checkpoint) => Ok(checkpoint.sequence),
             Err(plexspaces_journaling::JournalError::CheckpointNotFound(_)) => {
                 // No checkpoint exists yet
@@ -3453,7 +3399,7 @@ impl plexspaces::actor::durability::Host for DurabilityImpl {
             };
 
             // Don't fail if journaling fails - side effect is already cached
-            if let Err(e) = storage.append_event(&event).await {
+            if let Err(e) = storage.append_event(self.host_functions.request_context(), &event).await {
                 tracing::warn!(
                     actor_id = %self.actor_id,
                     key = %key,
@@ -3518,7 +3464,11 @@ impl plexspaces::actor::durability::Host for DurabilityImpl {
 
         // Replay events from the specified sequence
         match storage
-            .replay_events_from(&self.actor_id, from_sequence)
+            .replay_events_from(
+                self.host_functions.request_context(),
+                &self.actor_id,
+                from_sequence,
+            )
             .await
         {
             Ok(events) => {
@@ -3659,7 +3609,7 @@ impl plexspaces::actor::durability::Host for DurabilityImpl {
         }
 
         // Truncate journal entries up to the specified sequence
-        match storage.truncate_to(&self.actor_id, up_to_sequence).await {
+        match storage.truncate_to(host_functions.request_context(), &self.actor_id, up_to_sequence).await {
             Ok(deleted_count) => {
                 let duration = start_time.elapsed();
                 metrics::histogram!("plexspaces_wasm_durability_compact_duration_seconds")
@@ -3702,7 +3652,7 @@ pub struct KeyValueImpl {
 impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
     async fn get(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         key: String,
     ) -> Result<Option<plexspaces::actor::types::Payload>, plexspaces::actor::types::ActorError>
     {
@@ -3720,8 +3670,8 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
             make_actor_error("internal", "KeyValue store not configured".to_string())
         })?;
 
-        // Create RequestContext from context (empty strings use defaults)
-        let request_ctx = context_to_request_context(&ctx);
+        // Guest-supplied ctx tenant/namespace are ignored; the actor's deploy-time scope is trusted
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
@@ -3759,7 +3709,7 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
 
     async fn put(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         key: String,
         value: plexspaces::actor::types::Payload,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
@@ -3778,8 +3728,8 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
             make_actor_error("internal", "KeyValue store not configured".to_string())
         })?;
 
-        // Create RequestContext from context (empty strings use defaults)
-        let request_ctx = context_to_request_context(&ctx);
+        // Guest-supplied ctx tenant/namespace are ignored; the actor's deploy-time scope is trusted
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
@@ -3807,7 +3757,7 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
 
     async fn put_with_ttl(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         key: String,
         value: plexspaces::actor::types::Payload,
         ttl_ms: u64,
@@ -3828,8 +3778,8 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
             make_actor_error("internal", "KeyValue store not configured".to_string())
         })?;
 
-        // Create RequestContext from context (empty strings use defaults)
-        let request_ctx = context_to_request_context(&ctx);
+        // Guest-supplied ctx tenant/namespace are ignored; the actor's deploy-time scope is trusted
+        let request_ctx = self.host_functions.request_context();
         let ttl = std::time::Duration::from_millis(ttl_ms);
 
         // Drop span before await to ensure Send
@@ -3860,7 +3810,7 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
 
     async fn delete(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         key: String,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
         let start_time = std::time::Instant::now();
@@ -3877,7 +3827,7 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
             make_actor_error("internal", "KeyValue store not configured".to_string())
         })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
@@ -3905,7 +3855,7 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
 
     async fn exists(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         key: String,
     ) -> Result<bool, plexspaces::actor::types::ActorError> {
         let start_time = std::time::Instant::now();
@@ -3922,7 +3872,7 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
             make_actor_error("internal", "KeyValue store not configured".to_string())
         })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
@@ -3950,7 +3900,7 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
 
     async fn list_keys(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         prefix: String,
         limit: u32,
     ) -> Result<Vec<String>, plexspaces::actor::types::ActorError> {
@@ -3969,7 +3919,7 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
             make_actor_error("internal", "KeyValue store not configured".to_string())
         })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
@@ -4001,7 +3951,7 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
 
     async fn compare_and_swap(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         key: String,
         expected: Option<plexspaces::actor::types::Payload>,
         new_value: plexspaces::actor::types::Payload,
@@ -4020,7 +3970,7 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
             make_actor_error("internal", "KeyValue store not configured".to_string())
         })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
@@ -4050,7 +4000,7 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
 
     async fn increment(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         key: String,
         delta: i64,
     ) -> Result<i64, plexspaces::actor::types::ActorError> {
@@ -4069,7 +4019,7 @@ impl plexspaces::actor::keyvalue::Host for KeyValueImpl {
             make_actor_error("internal", "KeyValue store not configured".to_string())
         })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
@@ -4173,7 +4123,7 @@ pub struct ProcessGroupsImpl {
 impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
     async fn create_group(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         group_name: String,
         namespace: String,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
@@ -4201,7 +4151,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 )
             })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         match registry.create_group(&request_ctx, &group_name).await {
             Ok(_) => {
@@ -4222,7 +4172,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 tracing::warn!(group_name = %group_name, namespace = %namespace, error = %e, "ProcessGroup create_group failed");
                 Err(make_actor_error(
                     error_code,
-                    format!("ProcessGroup create_group failed: {}", e),
+                    crate::simple_component_host::guest_group_error(&e),
                 ))
             }
         }
@@ -4230,7 +4180,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
 
     async fn delete_group(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         group_name: String,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
         let start_time = std::time::Instant::now();
@@ -4253,7 +4203,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 )
             })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
@@ -4275,7 +4225,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 tracing::warn!(group_name = %group_name, error = %e, "ProcessGroup delete_group failed");
                 Err(make_actor_error(
                     "internal",
-                    format!("ProcessGroup delete_group failed: {}", e),
+                    crate::simple_component_host::guest_group_error(&e),
                 ))
             }
         }
@@ -4283,7 +4233,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
 
     async fn join_group(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         group_name: String,
         namespace: String,
         topics: Vec<String>,
@@ -4310,7 +4260,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 )
             })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
         let actor_id = self.actor_id.clone();
 
         // Drop span before await to ensure Send
@@ -4341,7 +4291,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 tracing::warn!(group_name = %group_name, namespace = %namespace, error = %e, "ProcessGroup join_group failed");
                 Err(make_actor_error(
                     error_code,
-                    format!("ProcessGroup join_group failed: {}", e),
+                    crate::simple_component_host::guest_group_error(&e),
                 ))
             }
         }
@@ -4349,7 +4299,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
 
     async fn leave_group(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         group_name: String,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
         let start_time = std::time::Instant::now();
@@ -4372,7 +4322,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 )
             })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
         let actor_id = self.actor_id.clone();
 
         // Drop span before await to ensure Send
@@ -4405,7 +4355,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 tracing::warn!(group_name = %group_name, error = %e, "ProcessGroup leave_group failed");
                 Err(make_actor_error(
                     error_code,
-                    format!("ProcessGroup leave_group failed: {}", e),
+                    crate::simple_component_host::guest_group_error(&e),
                 ))
             }
         }
@@ -4413,7 +4363,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
 
     async fn get_members(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         group_name: String,
     ) -> Result<Vec<plexspaces::actor::types::ActorId>, plexspaces::actor::types::ActorError> {
         let start_time = std::time::Instant::now();
@@ -4436,7 +4386,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 )
             })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
@@ -4465,7 +4415,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 tracing::warn!(group_name = %group_name, error = %e, "ProcessGroup get_members failed");
                 Err(make_actor_error(
                     error_code,
-                    format!("ProcessGroup get_members failed: {}", e),
+                    crate::simple_component_host::guest_group_error(&e),
                 ))
             }
         }
@@ -4473,7 +4423,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
 
     async fn get_local_members(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         group_name: String,
     ) -> Result<Vec<plexspaces::actor::types::ActorId>, plexspaces::actor::types::ActorError> {
         let start_time = std::time::Instant::now();
@@ -4496,7 +4446,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 )
             })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
@@ -4527,7 +4477,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 tracing::warn!(group_name = %group_name, error = %e, "ProcessGroup get_local_members failed");
                 Err(make_actor_error(
                     error_code,
-                    format!("ProcessGroup get_local_members failed: {}", e),
+                    crate::simple_component_host::guest_group_error(&e),
                 ))
             }
         }
@@ -4535,7 +4485,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
 
     async fn list_groups(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
     ) -> Result<Vec<String>, plexspaces::actor::types::ActorError> {
         let start_time = std::time::Instant::now();
         metrics::counter!("plexspaces_wasm_process_groups_list_groups_total").increment(1);
@@ -4556,7 +4506,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 )
             })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
@@ -4578,7 +4528,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 tracing::warn!(error = %e, "ProcessGroup list_groups failed");
                 Err(make_actor_error(
                     "internal",
-                    format!("ProcessGroup list_groups failed: {}", e),
+                    crate::simple_component_host::guest_group_error(&e),
                 ))
             }
         }
@@ -4586,7 +4536,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
 
     async fn publish_to_group(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         group_name: String,
         topic: Option<String>,
         message: plexspaces::actor::types::Payload,
@@ -4613,12 +4563,12 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 )
             })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
         match registry
-            .publish_to_group(&request_ctx, &group_name, topic.as_deref(), message)
+            .recipients_for_publish(&request_ctx, &group_name, topic.as_deref())
             .await
         {
             Ok(recipients) => {
@@ -4647,7 +4597,7 @@ impl plexspaces::actor::process_groups::Host for ProcessGroupsImpl {
                 tracing::warn!(group_name = %group_name, topic = ?topic, error = %e, "ProcessGroup publish_to_group failed");
                 Err(make_actor_error(
                     error_code,
-                    format!("ProcessGroup publish_to_group failed: {}", e),
+                    crate::simple_component_host::guest_group_error(&e),
                 ))
             }
         }
@@ -4665,7 +4615,7 @@ pub struct LocksImpl {
 impl plexspaces::actor::locks::Host for LocksImpl {
     async fn acquire(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         lock_key: String,
         holder_id: String,
         lease_duration_ms: u64,
@@ -4686,7 +4636,7 @@ impl plexspaces::actor::locks::Host for LocksImpl {
             make_actor_error("internal", "LockManager not configured".to_string())
         })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
         let lease_duration_secs = (lease_duration_ms / 1000) as u32;
 
         let options = plexspaces_actor::AcquireLockOptions {
@@ -4745,7 +4695,7 @@ impl plexspaces::actor::locks::Host for LocksImpl {
 
     async fn renew(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         lock_key: String,
         holder_id: String,
         version: String,
@@ -4768,7 +4718,7 @@ impl plexspaces::actor::locks::Host for LocksImpl {
             make_actor_error("internal", "LockManager not configured".to_string())
         })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
         let lease_duration_secs = (lease_duration_ms / 1000) as u32;
 
         let options = plexspaces_actor::RenewLockOptions {
@@ -4832,7 +4782,7 @@ impl plexspaces::actor::locks::Host for LocksImpl {
 
     async fn release(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         lock_key: String,
         holder_id: String,
         version: String,
@@ -4855,7 +4805,7 @@ impl plexspaces::actor::locks::Host for LocksImpl {
             make_actor_error("internal", "LockManager not configured".to_string())
         })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         let options = plexspaces_actor::ReleaseLockOptions {
             lock_key: lock_key.clone(),
@@ -4897,7 +4847,7 @@ impl plexspaces::actor::locks::Host for LocksImpl {
 
     async fn try_acquire(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         lock_key: String,
         holder_id: String,
         lease_duration_ms: u64,
@@ -4918,7 +4868,7 @@ impl plexspaces::actor::locks::Host for LocksImpl {
             make_actor_error("internal", "LockManager not configured".to_string())
         })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
         let lease_duration_secs = (lease_duration_ms / 1000) as u32;
 
         let options = plexspaces_actor::AcquireLockOptions {
@@ -4990,7 +4940,7 @@ impl plexspaces::actor::locks::Host for LocksImpl {
 
     async fn get_lock(
         &mut self,
-        ctx: plexspaces::actor::types::Context,
+        _ctx: plexspaces::actor::types::Context,
         lock_key: String,
     ) -> Result<Option<plexspaces::actor::locks::Lock>, plexspaces::actor::types::ActorError> {
         let start_time = std::time::Instant::now();
@@ -5007,7 +4957,7 @@ impl plexspaces::actor::locks::Host for LocksImpl {
             make_actor_error("internal", "LockManager not configured".to_string())
         })?;
 
-        let request_ctx = context_to_request_context(&ctx);
+        let request_ctx = self.host_functions.request_context();
 
         // Drop span before await to ensure Send
         drop(_span);
@@ -5072,25 +5022,20 @@ pub struct RegistryImpl {
 
 #[cfg(feature = "component-model")]
 impl RegistryImpl {
-    /// Build a RequestContext using the trusted tenant_id from HostFunctions (injected from
-    /// ApplicationSpec at deploy time) and the namespace from the request (user-supplied is
-    /// accepted; falls back to the actor's namespace if empty).
-    fn request_ctx(
-        host_functions: &HostFunctions,
-        req_namespace: &str,
-        actor_id: &ActorId,
-    ) -> RequestContext {
-        let tenant_id = &host_functions.tenant_id;
-        let ns = if req_namespace.is_empty() {
-            if host_functions.default_namespace.is_empty() {
-                actor_id.namespace()
-            } else {
-                &host_functions.default_namespace
-            }
+    /// Build a RequestContext from the trusted tenant_id and namespace the application was
+    /// deployed with. A namespace the guest names in a request is ignored: registry entries are
+    /// scoped to the deployed namespace, so a guest cannot read or write another namespace's.
+    fn request_ctx(host_functions: &HostFunctions, actor_id: &ActorId) -> RequestContext {
+        let ns = if host_functions.default_namespace.is_empty() {
+            actor_id.namespace()
         } else {
-            req_namespace
+            &host_functions.default_namespace
         };
-        RequestContext::new_without_auth(tenant_id.clone(), ns.to_string())
+        // tenant-source: the deploy-time tenant and the deployed namespace, never guest values.
+        // The context carries no namespace grant: deployed code is confined to its deployed
+        // scope by construction here, not by a grant (docs/security.md, "Namespaces confine API
+        // callers, not deployed code").
+        RequestContext::new_without_auth(host_functions.tenant_id.clone(), ns.to_string())
     }
 
     /// Encode a proto ObjectRegistration as proto wire bytes for return to WASM guest.
@@ -5103,18 +5048,31 @@ impl RegistryImpl {
         };
         resp.encode_to_vec()
     }
+}
 
-    fn encode_regs(
-        protos: &[plexspaces_proto::object_registry::v1::ObjectRegistration],
-    ) -> Vec<u8> {
-        use prost::Message;
-        let resp = plexspaces_proto::object_registry::v1::DiscoverResponse {
-            registrations: protos.to_vec(),
-            total_count: protos.len() as i64,
-            ..Default::default()
-        };
-        resp.encode_to_vec()
+/// Admits a guest's registration as the gRPC door does: a NODE row, or an application row naming
+/// another node, is refused; every other row is stamped with the node's own id and address.
+/// Without a node identity it fails closed (docs/security.md, "Application registrations").
+#[cfg(feature = "component-model")]
+pub(crate) fn admit_guest_registration(
+    host_functions: &HostFunctions,
+    registration: &mut plexspaces_proto::object_registry::v1::ObjectRegistration,
+) -> Result<(), plexspaces::actor::types::ActorError> {
+    let (node_id, address) = (&host_functions.node_id, &host_functions.node_grpc_address);
+    if node_id.is_empty() || address.is_empty() {
+        return Err(make_actor_error(
+            "invalid-input",
+            "registry register: registrations need a node identity",
+        ));
     }
+    plexspaces_actor::object_registrations::admit_tenant_registration(
+        registration,
+        node_id,
+        address,
+    )
+    .map_err(|refusal| {
+        make_actor_error("invalid-input", format!("registry register: {}", refusal.message()))
+    })
 }
 
 #[cfg(feature = "component-model")]
@@ -5140,21 +5098,13 @@ impl plexspaces::actor::registry::Host for RegistryImpl {
         })?;
         let object_id = registration.object_id.clone();
 
-        // WASM actors don't know the node's own gRPC address; fill it from NodeConfig
-        // so the registry's required-field validation passes.
-        if registration.grpc_address.is_empty() {
-            registration.grpc_address = self.host_functions.node_grpc_address.clone();
-        }
+        admit_guest_registration(&self.host_functions, &mut registration)?;
 
         let registry = self.host_functions.object_registry().ok_or_else(|| {
             make_actor_error("internal", "ObjectRegistry not configured".to_string())
         })?;
 
-        let request_ctx = Self::request_ctx(
-            &self.host_functions,
-            &registration.namespace,
-            &self.actor_id,
-        );
+        let request_ctx = Self::request_ctx(&self.host_functions, &self.actor_id);
 
         match registry.register(&request_ctx, registration).await {
             Ok(()) => {
@@ -5188,10 +5138,8 @@ impl plexspaces::actor::registry::Host for RegistryImpl {
             make_actor_error("internal", "ObjectRegistry not configured".to_string())
         })?;
 
-        let request_ctx = Self::request_ctx(&self.host_functions, &req.namespace, &self.actor_id);
-        let object_type =
-            plexspaces_proto::object_registry::v1::ObjectType::try_from(req.object_type)
-                .unwrap_or(plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeActor);
+        let request_ctx = Self::request_ctx(&self.host_functions, &self.actor_id);
+        let object_type = guest_object_type(req.object_type)?;
 
         match registry
             .unregister(&request_ctx, object_type, &req.object_id)
@@ -5230,11 +5178,7 @@ impl plexspaces::actor::registry::Host for RegistryImpl {
             make_actor_error("internal", "ObjectRegistry not configured".to_string())
         })?;
 
-        let request_ctx = Self::request_ctx(&self.host_functions, &req.namespace, &self.actor_id);
-        let object_type =
-            plexspaces_proto::object_registry::v1::ObjectType::try_from(req.object_type)
-                .unwrap_or(plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeActor);
-
+        let request_ctx = Self::request_ctx(&self.host_functions, &self.actor_id);
         if !req.alias.is_empty() {
             match registry.lookup_by_alias(&request_ctx, &req.alias).await {
                 Ok(Some(proto_reg)) => {
@@ -5255,6 +5199,7 @@ impl plexspaces::actor::registry::Host for RegistryImpl {
             }
         }
 
+        let object_type = guest_object_type(req.object_type)?;
         match registry
             .lookup(&request_ctx, &req.object_id, Some(object_type))
             .await
@@ -5294,51 +5239,29 @@ impl plexspaces::actor::registry::Host for RegistryImpl {
             make_actor_error("internal", "ObjectRegistry not configured".to_string())
         })?;
 
-        let request_ctx = Self::request_ctx(&self.host_functions, &req.namespace, &self.actor_id);
-        let object_type_opt =
-            plexspaces_proto::object_registry::v1::ObjectType::try_from(req.object_type)
-                .ok()
-                .filter(|t| {
-                    *t != plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeUnspecified
-                });
-        let page_size = if req.page_size > 0 {
-            req.page_size as usize
-        } else {
-            100usize
-        };
-        let category_opt = if req.object_category.is_empty() {
-            None
-        } else {
-            Some(req.object_category.clone())
-        };
-        let caps_opt = if req.capabilities.is_empty() {
-            None
-        } else {
-            Some(req.capabilities.clone())
-        };
-        let labels_opt = if req.labels.is_empty() {
-            None
-        } else {
-            Some(req.labels.clone())
-        };
+        let request_ctx = Self::request_ctx(&self.host_functions, &self.actor_id);
+        // The same request mapping and paging as the gRPC Discover, so a guest sees one contract.
+        let plexspaces_service_traits::DiscoverQuery { options, page_size } =
+            plexspaces_service_traits::DiscoverQuery::from_request(&req)
+                .map_err(|e| make_actor_error("invalid-input", format!("registry discover: {}", e)))?;
 
-        match registry
-            .discover(
-                &request_ctx,
-                plexspaces_actor::DiscoverOptions {
-                    object_type: object_type_opt,
-                    object_category: category_opt,
-                    capabilities: caps_opt,
-                    labels: labels_opt,
-                    limit: page_size,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(registrations) => {
+        match registry.discover(&request_ctx, options).await {
+            Ok(fetched) => {
                 metrics::counter!("plexspaces_wasm_registry_discover_success_total").increment(1);
-                Ok(Self::encode_regs(&registrations))
+                Ok(
+                    plexspaces_service_traits::DiscoverPage::new(fetched, page_size)
+                        .into_response(req.request_id)
+                        .encode_to_vec(),
+                )
+            }
+            Err(e) if matches!(
+                e.downcast_ref::<plexspaces_actor::object_registry::ObjectRegistryError>(),
+                Some(plexspaces_actor::object_registry::ObjectRegistryError::InvalidInput(_))
+            ) =>
+            {
+                // A cursor outside the caller's tenant or namespace is the guest's mistake.
+                metrics::counter!("plexspaces_wasm_registry_discover_errors_total").increment(1);
+                Err(make_actor_error("invalid-input", format!("registry discover: {}", e)))
             }
             Err(e) => {
                 metrics::counter!("plexspaces_wasm_registry_discover_errors_total").increment(1);
@@ -5367,10 +5290,8 @@ impl plexspaces::actor::registry::Host for RegistryImpl {
             make_actor_error("internal", "ObjectRegistry not configured".to_string())
         })?;
 
-        let request_ctx = Self::request_ctx(&self.host_functions, &req.namespace, &self.actor_id);
-        let object_type =
-            plexspaces_proto::object_registry::v1::ObjectType::try_from(req.object_type)
-                .unwrap_or(plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeActor);
+        let request_ctx = Self::request_ctx(&self.host_functions, &self.actor_id);
+        let object_type = guest_object_type(req.object_type)?;
 
         match registry
             .heartbeat(&request_ctx, object_type, &req.object_id)
@@ -5401,7 +5322,7 @@ impl plexspaces::actor::registry::Host for RegistryImpl {
             make_actor_error("internal", "ObjectRegistry not configured".to_string())
         })?;
 
-        let request_ctx = Self::request_ctx(&self.host_functions, "", &self.actor_id);
+        let request_ctx = Self::request_ctx(&self.host_functions, &self.actor_id);
 
         match registry.lookup_by_alias(&request_ctx, &alias).await {
             Ok(Some(proto_reg)) => {
@@ -5435,7 +5356,6 @@ impl plexspaces::actor::registry::Host for RegistryImpl {
 pub struct OutboxImpl {
     actor_id: ActorId,
     host_functions: Arc<HostFunctions>,
-    limiter: std::sync::Arc<plexspaces_outbox::concurrency_limiter::ConcurrencyLimiter>,
     retry_policy: plexspaces_proto::common::v1::RetryPolicy,
 }
 
@@ -5445,7 +5365,6 @@ impl OutboxImpl {
         Self {
             actor_id,
             host_functions,
-            limiter: crate::outbox_host::default_wasm_limiter(),
             retry_policy: plexspaces_common::retry::default_retry_policy(),
         }
     }
@@ -5465,9 +5384,10 @@ impl plexspaces::actor::outbox::Host for OutboxImpl {
         conflict_resolution: String,
     ) -> Result<String, plexspaces::actor::types::ActorError> {
         let actor_id = self.actor_id.to_string();
+        let outbox = self.host_functions.outbox_scope()?;
         crate::outbox_host::outbox_dispatch_impl(
             self.host_functions.as_ref(),
-            &self.limiter,
+            &outbox,
             &self.retry_policy,
             &actor_id,
             &target_actor_ids,
@@ -5484,6 +5404,37 @@ impl plexspaces::actor::outbox::Host for OutboxImpl {
         _ctx: String,
         dispatcher_id: String,
     ) -> Result<String, plexspaces::actor::types::ActorError> {
-        Ok(crate::outbox_host::outbox_status_impl(&dispatcher_id, &self.limiter))
+        let outbox = self.host_functions.outbox_scope()?;
+        Ok(crate::outbox_host::outbox_status_impl(&dispatcher_id, &outbox))
+    }
+}
+
+/// The object type a guest names in a registry call. Ids are unique per object type, so the
+/// registry needs a concrete one: a guest that names none (or an unknown one) is refused, like
+/// the gRPC `ObjectRegistryService` refuses it, instead of being silently treated as an actor.
+fn guest_object_type(
+    raw: i32,
+) -> Result<plexspaces_proto::object_registry::v1::ObjectType, plexspaces::actor::types::ActorError> {
+    use plexspaces_proto::object_registry::v1::ObjectType;
+    ObjectType::try_from(raw)
+        .ok()
+        .filter(|t| *t != ObjectType::ObjectTypeUnspecified)
+        .ok_or_else(|| make_actor_error("invalid-input", "object_type is required".to_string()))
+}
+
+#[cfg(all(test, feature = "component-model"))]
+mod guest_object_type_tests {
+    use super::guest_object_type;
+    use plexspaces_proto::object_registry::v1::ObjectType;
+
+    #[test]
+    fn a_guest_must_name_a_known_object_type() {
+        assert_eq!(
+            guest_object_type(ObjectType::ObjectTypeApplication as i32).unwrap(),
+            ObjectType::ObjectTypeApplication
+        );
+        for unnamed in [ObjectType::ObjectTypeUnspecified as i32, 9_999] {
+            assert!(guest_object_type(unnamed).is_err(), "{unnamed} is refused, not treated as an actor");
+        }
     }
 }

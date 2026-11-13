@@ -23,9 +23,9 @@
 
 #[cfg(feature = "ddb-backend")]
 mod ddb_tests {
-    use plexspaces_actor::{RequestContext, RequestContextExt};
     use plexspaces_blob::{BlobRepository, DynamoDBBlobRepository, ListFilters};
     use plexspaces_common::test_helpers::dynamodb_local_available;
+    use plexspaces_common::{RequestContext, RequestContextExt};
     use plexspaces_proto::storage::v1::BlobMetadata;
     use prost_types::Timestamp;
 
@@ -127,40 +127,6 @@ mod ddb_tests {
     }
 
     #[tokio::test]
-    async fn test_ddb_get_by_sha256() {
-        if !check_ddb_available().await {
-            return;
-        }
-        let repo = create_ddb_repository().await;
-        let ctx = tenant1_ctx();
-
-        let metadata = create_test_metadata(&ctx, "blob-1", "sha256-hash-1");
-        repo.save(&ctx, &metadata).await.unwrap();
-
-        let retrieved = repo.get_by_sha256(&ctx, "sha256-hash-1").await.unwrap();
-        assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap().blob_id, "blob-1");
-    }
-
-    #[tokio::test]
-    async fn test_ddb_update() {
-        if !check_ddb_available().await {
-            return;
-        }
-        let repo = create_ddb_repository().await;
-        let ctx = tenant1_ctx();
-
-        let mut metadata = create_test_metadata(&ctx, "blob-1", "sha256-hash-1");
-        repo.save(&ctx, &metadata).await.unwrap();
-
-        metadata.content_length = 200;
-        repo.update(&ctx, &metadata).await.unwrap();
-
-        let retrieved = repo.get(&ctx, "blob-1").await.unwrap().unwrap();
-        assert_eq!(retrieved.content_length, 200);
-    }
-
-    #[tokio::test]
     async fn test_ddb_delete() {
         if !check_ddb_available().await {
             return;
@@ -229,6 +195,31 @@ mod ddb_tests {
     }
 
     #[tokio::test]
+    async fn test_ddb_save_keeps_only_the_newest_blob_of_a_name() {
+        if !check_ddb_available().await {
+            return;
+        }
+        let repo = create_ddb_repository().await;
+        let ctx = tenant1_ctx();
+
+        let mut old = create_test_metadata(&ctx, "blob-1", "sha256-1");
+        old.name = "same.txt".to_string();
+        let mut new = create_test_metadata(&ctx, "blob-2", "sha256-2");
+        new.name = "same.txt".to_string();
+        new.created_at = Some(prost_types::Timestamp {
+            seconds: old.created_at.unwrap().seconds + 1,
+            nanos: 0,
+        });
+        assert!(repo.save(&ctx, &old).await.unwrap().is_empty());
+        let replaced = repo.save(&ctx, &new).await.unwrap();
+
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].blob_id, "blob-1");
+        assert!(repo.get(&ctx, "blob-1").await.unwrap().is_none());
+        assert!(repo.get(&ctx, "blob-2").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn test_ddb_list_with_blob_group() {
         if !check_ddb_available().await {
             return;
@@ -251,33 +242,6 @@ mod ddb_tests {
         let (results, _) = repo.list(&ctx, &filters, 10, 0).await.unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].blob_group, "group1".to_string());
-    }
-
-    #[tokio::test]
-    async fn test_ddb_find_expired() {
-        if !check_ddb_available().await {
-            return;
-        }
-        let repo = create_ddb_repository().await;
-        let ctx = tenant1_ctx();
-
-        let mut metadata1 = create_test_metadata(&ctx, "blob-1", "sha256-1");
-        metadata1.expires_at = Some(Timestamp {
-            seconds: 100, // Expired (in the past)
-            nanos: 0,
-        });
-        repo.save(&ctx, &metadata1).await.unwrap();
-
-        let mut metadata2 = create_test_metadata(&ctx, "blob-2", "sha256-2");
-        metadata2.expires_at = Some(Timestamp {
-            seconds: chrono::Utc::now().timestamp() + 3600, // Not expired (1 hour from now)
-            nanos: 0,
-        });
-        repo.save(&ctx, &metadata2).await.unwrap();
-
-        let expired = repo.find_expired(&ctx, 10).await.unwrap();
-        assert_eq!(expired.len(), 1);
-        assert_eq!(expired[0].blob_id, "blob-1");
     }
 
     // =========================================================================
@@ -340,5 +304,78 @@ mod ddb_tests {
 
         // Tenant2's blob should still exist
         assert!(repo.get(&ctx2, "blob-1").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_ddb_list_is_newest_first_with_exact_total_and_offset() {
+        if !check_ddb_available().await {
+            return;
+        }
+        let repo = create_ddb_repository().await;
+        let ctx = tenant1_ctx();
+        for (id, created) in [("blob-old", 10), ("blob-new", 30), ("blob-mid", 20)] {
+            let mut metadata = create_test_metadata(&ctx, id, &format!("sha256-{id}"));
+            metadata.created_at = Some(Timestamp {
+                seconds: created,
+                nanos: 0,
+            });
+            repo.save(&ctx, &metadata).await.unwrap();
+        }
+
+        let (page, total) = repo
+            .list(&ctx, &ListFilters::default(), 2, 1)
+            .await
+            .unwrap();
+        assert_eq!(total, 3);
+        let ids: Vec<_> = page.iter().map(|m| m.blob_id.as_str()).collect();
+        assert_eq!(ids, ["blob-mid", "blob-old"]);
+        assert!(repo
+            .list(&ctx, &ListFilters::default(), 2, -1)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_ddb_empty_namespace_is_its_own_scope() {
+        if !check_ddb_available().await {
+            return;
+        }
+        let repo = create_ddb_repository().await;
+        let named = tenant1_ctx();
+        let empty = RequestContext::new_without_auth(named.tenant_id().to_string(), String::new());
+
+        repo.save(&named, &create_test_metadata(&named, "blob-1", "sha256-1"))
+            .await
+            .unwrap();
+        repo.save(&empty, &create_test_metadata(&empty, "blob-2", "sha256-2"))
+            .await
+            .unwrap();
+
+        let (results, total) = repo
+            .list(&empty, &ListFilters::default(), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!((results.len(), total), (1, 1));
+        assert!(repo.get(&empty, "blob-1").await.unwrap().is_none());
+
+        repo.delete(&empty, "blob-2").await.unwrap();
+        assert!(repo.get(&empty, "blob-2").await.unwrap().is_none());
+        assert!(repo.get(&named, "blob-1").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_ddb_ids_containing_the_key_separator_do_not_collide() {
+        if !check_ddb_available().await {
+            return;
+        }
+        let repo = create_ddb_repository().await;
+        let suffix = ulid::Ulid::new().to_string();
+        let first = RequestContext::new_without_auth(format!("a#b{suffix}"), "c".to_string());
+        let second = RequestContext::new_without_auth("a".to_string(), format!("b{suffix}#c"));
+
+        repo.save(&first, &create_test_metadata(&first, "blob-1", "sha256-1"))
+            .await
+            .unwrap();
+        assert!(repo.get(&second, "blob-1").await.unwrap().is_none());
     }
 }

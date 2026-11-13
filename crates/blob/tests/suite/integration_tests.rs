@@ -10,11 +10,11 @@
 //! are skipped with a warning rather than panicking.
 //! Set BLOB_ENDPOINT to use an external endpoint instead.
 
-use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_blob::{
     embedded_object_store::EmbeddedObjectStore, repository::sql::SqlBlobRepository,
     repository::ListFilters, BlobService, UploadBlobParams,
 };
+use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::storage::v1::BlobConfig as ProtoBlobConfig;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -102,7 +102,7 @@ async fn get_test_service() -> Option<Arc<BlobService>> {
         &probe_ctx,
         UploadBlobParams {
             name: "__connectivity_probe__".to_string(),
-            data: b"probe".to_vec(),
+            data: b"probe".to_vec().into(),
             ..Default::default()
         },
     )
@@ -132,7 +132,7 @@ async fn test_upload_and_download_blob() {
             &ctx,
             UploadBlobParams {
                 name: "test.txt".to_string(),
-                data: data.clone(),
+                data: data.clone().into(),
                 content_type: Some("text/plain".to_string()),
                 ..Default::default()
             },
@@ -165,7 +165,7 @@ async fn test_deduplication() {
             &ctx,
             UploadBlobParams {
                 name: "file1.txt".to_string(),
-                data: data.clone(),
+                data: data.clone().into(),
                 ..Default::default()
             },
         )
@@ -176,8 +176,8 @@ async fn test_deduplication() {
         .upload_blob(
             &ctx,
             UploadBlobParams {
-                name: "file2.txt".to_string(),
-                data: data.clone(),
+                name: "file1.txt".to_string(),
+                data: data.clone().into(),
                 ..Default::default()
             },
         )
@@ -201,7 +201,7 @@ async fn test_list_and_delete() {
                 &ctx,
                 UploadBlobParams {
                     name: format!("file{}.txt", i),
-                    data: format!("content{}", i).into_bytes(),
+                    data: format!("content{}", i).into_bytes().into(),
                     ..Default::default()
                 },
             )
@@ -210,7 +210,7 @@ async fn test_list_and_delete() {
     }
 
     let filters = ListFilters::default();
-    let (blobs, total) = service.list_blobs(&ctx, &filters, 10, 1).await.unwrap();
+    let (blobs, total) = service.list_blobs(&ctx, &filters, 10, 0).await.unwrap();
     assert!(total >= 3);
     assert!(!blobs.is_empty());
 
@@ -232,7 +232,7 @@ async fn test_multi_tenancy_isolation() {
             &ctx1,
             UploadBlobParams {
                 name: "file.txt".to_string(),
-                data: b"tenant1".to_vec(),
+                data: b"tenant1".to_vec().into(),
                 ..Default::default()
             },
         )
@@ -244,7 +244,7 @@ async fn test_multi_tenancy_isolation() {
             &ctx2,
             UploadBlobParams {
                 name: "file.txt".to_string(),
-                data: b"tenant2".to_vec(),
+                data: b"tenant2".to_vec().into(),
                 ..Default::default()
             },
         )
@@ -252,7 +252,7 @@ async fn test_multi_tenancy_isolation() {
         .unwrap();
 
     let (blobs, _) = service
-        .list_blobs(&ctx1, &ListFilters::default(), 10, 1)
+        .list_blobs(&ctx1, &ListFilters::default(), 10, 0)
         .await
         .unwrap();
 
@@ -260,7 +260,7 @@ async fn test_multi_tenancy_isolation() {
     assert!(!blobs.iter().any(|b| b.blob_id == metadata2.blob_id));
 }
 
-#[cfg(feature = "presigned-urls")]
+#[cfg(feature = "s3-backend")]
 #[tokio::test]
 async fn test_presigned_url_get() {
     let Some(service) = get_test_service().await else {
@@ -274,7 +274,7 @@ async fn test_presigned_url_get() {
             &ctx,
             UploadBlobParams {
                 name: "presigned-test.txt".to_string(),
-                data: data.clone(),
+                data: data.clone().into(),
                 content_type: Some("text/plain".to_string()),
                 ..Default::default()
             },
@@ -286,7 +286,8 @@ async fn test_presigned_url_get() {
     let presigned_url = service
         .generate_presigned_url(&ctx, &metadata.blob_id, "GET", Duration::hours(1))
         .await
-        .unwrap();
+        .unwrap()
+        .expect("embedded backend supports presigned URLs");
 
     assert!(!presigned_url.is_empty());
     assert!(presigned_url.contains("http://") || presigned_url.contains("https://"));
@@ -298,7 +299,7 @@ async fn test_presigned_url_get() {
     assert_eq!(downloaded_data.as_ref(), data.as_slice());
 }
 
-#[cfg(feature = "presigned-urls")]
+#[cfg(feature = "s3-backend")]
 #[tokio::test]
 async fn test_presigned_url_invalid_operation() {
     let Some(service) = get_test_service().await else {
@@ -311,7 +312,7 @@ async fn test_presigned_url_invalid_operation() {
             &ctx,
             UploadBlobParams {
                 name: "invalid-op-test.txt".to_string(),
-                data: b"Test invalid operation".to_vec(),
+                data: b"Test invalid operation".to_vec().into(),
                 content_type: Some("text/plain".to_string()),
                 ..Default::default()
             },

@@ -1,36 +1,47 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
--- Unified migration: Channel messages (PostgreSQL)
--- Tenant isolation: (tenant_id, namespace, channel_name) mirrors kv_store schema.
+-- Unified migration: Channel messages with visibility-timeout claims (PostgreSQL)
+--
+-- Primary key (tenant_id, namespace, channel_name, id) scopes ids to their channel.
+--
+--   visible_at  epoch milliseconds from which the message can be claimed. A claim sets it to
+--               claim time + visibility timeout; the message is visible again when it passes.
+--   claim_token non-empty while a consumer holds the message (unique per claim).
+--   ack deletes the row, so there is no `acked` flag; `dead_lettered` rows stay for inspection.
 
 CREATE TABLE IF NOT EXISTS channel_messages (
-    id                  TEXT        PRIMARY KEY,
-    tenant_id           TEXT        NOT NULL DEFAULT '',
-    namespace           TEXT        NOT NULL DEFAULT '',
+    tenant_id           TEXT        NOT NULL,
+    namespace           TEXT        NOT NULL,
     channel_name        TEXT        NOT NULL,
+    id                  TEXT        NOT NULL,
     payload             BYTEA       NOT NULL,
     headers_json        JSONB       NOT NULL DEFAULT '{}',
     idempotency_key     TEXT        NOT NULL DEFAULT '',
     conflict_resolution SMALLINT    NOT NULL DEFAULT 0,
     timestamp           TIMESTAMPTZ NOT NULL,
-    acked               BOOLEAN     NOT NULL DEFAULT FALSE,
     dead_lettered       BOOLEAN     NOT NULL DEFAULT FALSE,
     delivery_count      INTEGER     NOT NULL DEFAULT 0,
-    send_at             BIGINT      NOT NULL DEFAULT 0,
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    visible_at          BIGINT      NOT NULL DEFAULT 0,
+    claim_token         TEXT        NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, namespace, channel_name, id)
 );
 
--- Hot path: tenant+namespace-scoped poll of pending unacked messages eligible for delivery.
--- send_at in leading position so the relay query (send_at <= ? OR send_at = 0) uses the index.
-CREATE INDEX IF NOT EXISTS idx_channel_unacked
-    ON channel_messages(tenant_id, namespace, channel_name, send_at, created_at)
-    WHERE acked = FALSE AND dead_lettered = FALSE;
+-- Claim path: walk a channel in send order, skipping messages that are still invisible.
+CREATE INDEX IF NOT EXISTS idx_channel_visible
+    ON channel_messages(tenant_id, namespace, channel_name, created_at)
+    WHERE dead_lettered = FALSE;
 
--- Idempotency OVERWRITE: find+delete existing queued key in O(log n), tenant-scoped
+-- Expiry sweep: claims whose visibility timeout has passed.
+CREATE INDEX IF NOT EXISTS idx_channel_claimed
+    ON channel_messages(tenant_id, namespace, channel_name, visible_at)
+    WHERE dead_lettered = FALSE AND claim_token <> '';
+
+-- Idempotency OVERWRITE: find the queued message with a key in O(log n).
 CREATE INDEX IF NOT EXISTS idx_channel_idempotency
     ON channel_messages(tenant_id, namespace, channel_name, idempotency_key)
-    WHERE idempotency_key != '' AND acked = FALSE;
+    WHERE idempotency_key <> '' AND dead_lettered = FALSE;
 
--- DLQ monitoring queries, tenant-scoped
+-- Dead-letter inspection.
 CREATE INDEX IF NOT EXISTS idx_channel_dlq
-    ON channel_messages(tenant_id, namespace, channel_name, dead_lettered)
+    ON channel_messages(tenant_id, namespace, channel_name)
     WHERE dead_lettered = TRUE;

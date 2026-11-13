@@ -19,37 +19,42 @@
 //! # PlexSpaces Firecracker Integration
 //!
 //! ## Purpose
-//! Provides Firecracker microVM integration for PlexSpaces actors, enabling
-//! strong isolation with < 200ms boot time (target: 125ms).
+//! Launches and controls Firecracker microVMs on the local host: spawn the VMM, configure it
+//! over its REST API, boot, pause, stop, and clean up.
 //!
-//! ## Architecture Context
-//! This crate implements **Walking Skeleton Phase 7** (Week 13-14): Firecracker
-//! as the microVM isolation layer for PlexSpaces actors.
-//!
-//! ### Why Firecracker?
-//! - **Fast boot**: < 125ms from cold start
-//! - **Lightweight**: ~10MB memory overhead per VM
-//! - **Secure**: Strong isolation via KVM virtualization
-//! - **Minimal**: Purpose-built for serverless/container workloads
-//! - **Battle-tested**: Powers AWS Lambda and Fargate
+//! ## Status
+//! Phase 0 (host safety) is done; the VM *product* is not built. Nothing runs a PlexSpaces
+//! application inside a VM: there is no guest image, agent or cluster join, and
+//! [`ApplicationDeployment::deploy`] boots a bare VM. The node does not expose this crate
+//! over gRPC (the `FirecrackerVmService` is built but not registered, and its policy entries
+//! deny every caller). The operator entry point is the `plexspaces vm` CLI.
 //!
 //! ## Key Components
-//! - [`config`]: VM configuration types
+//! - [`config`]: VM configuration types and their validation ([`VmConfig::validate`])
 //! - [`error`]: Firecracker-specific errors
 //! - [`api_client`]: HTTP client for Firecracker REST API
 //! - [`vm`]: VM lifecycle management (create, boot, pause, stop)
-//! - [`network`]: TAP device setup and VM networking
+//! - [`runtime_dir`]: the per-node 0700 directory that holds every VM's socket, pid and log
+//! - [`vm_registry`]: finds and stops the VMs of a runtime directory
+//! - [`health`]: polling health monitor that reports status changes
+//! - [`network`]: TAP device naming and management
 //!
 //! ## Design Philosophy
 //! This crate focuses **only on VM lifecycle management**. It does NOT handle:
 //! - Actor deployment (belongs in application deployment layer)
 //! - WASM execution (belongs in `crates/wasm-runtime/`)
 //! - Application management (belongs in node/application layer)
+//! - Restart policy (belongs to the application supervisor)
 //!
-//! ## Implementation Status
-//! See [IMPLEMENTATION_STATUS.md](../IMPLEMENTATION_STATUS.md) for detailed progress.
+//! ## Host safety
+//! - VM, drive and interface ids are `^[A-Za-z0-9_-]{1,64}$`; vCPU 1-32 and memory
+//!   128-32768 MiB are enforced by [`VmConfig::validate`], called by [`FirecrackerVm::create`]
+//! - All files are in the runtime directory ([`runtime_dir::default_root`], never `/tmp`),
+//!   mode 0700, and every removal proves it stays inside it
+//! - The Firecracker process is killed on drop and on every failed start
+//! - Kernel, rootfs and boot arguments are trusted configuration, never caller input
 //!
-//! ## Usage (Planned)
+//! ## Usage
 //! ```rust,no_run
 //! use plexspaces_firecracker::{FirecrackerVm, VmConfig};
 //!
@@ -57,12 +62,10 @@
 //! // Create VM configuration
 //! let config = VmConfig::default();
 //!
-//! // Create and boot VM
+//! // Create, start the Firecracker process, and boot the VM
 //! let mut vm = FirecrackerVm::create(config).await?;
+//! vm.start_firecracker().await?;
 //! vm.boot().await?;
-//!
-//! // VM is now ready for application deployment
-//! // (Application deployment is handled by node/application layer)
 //!
 //! // Stop VM
 //! vm.stop().await?;
@@ -71,17 +74,22 @@
 //! ```
 //!
 //! ## Requirements
-//! - Linux kernel 4.14+
+//! - Linux kernel 4.14+ with KVM (`/dev/kvm`)
 //! - Firecracker binary (`/usr/bin/firecracker`)
 //! - Kernel image (`/var/lib/firecracker/vmlinux`)
 //! - Rootfs image (`/var/lib/firecracker/rootfs.ext4`)
 //! - Root or `CAP_NET_ADMIN` for TAP devices
 //!
-//! ## Performance Targets
-//! - Boot time: < 200ms (target: 125ms)
+//! ## Design Targets (not measured guarantees)
+//! - Boot time: < 200ms (goal: 125ms)
 //! - Memory overhead: < 10MB per VM
 //! - Network latency: < 1ms VM-to-VM
 //! - Actor instantiation: < 50ms in running VM
+//!
+//! ## Testing
+//! `tests/fake_firecracker` is a stand-in `firecracker` binary that serves the REST API on a
+//! unix socket, records the requests and injects failures, so lifecycle, cleanup and timeout
+//! behavior are tested without KVM. Tests against a real Firecracker are `#[ignore]`d.
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]
@@ -92,7 +100,7 @@ pub mod config;
 pub mod error;
 pub mod health;
 pub mod network;
-pub mod supervisor;
+pub mod runtime_dir;
 pub mod vm;
 pub mod vm_registry;
 
@@ -101,12 +109,15 @@ pub use application_deployment::ApplicationDeployment;
 // Re-exports
 pub use api_client::{FirecrackerApiClient, InstanceInfo};
 pub use config::{
-    BootSource, Drive, DriveConfig, MachineConfig, NetworkInterface, NetworkInterfaceConfig,
-    RateLimiter, TokenBucket, VmConfig,
+    validate_vm_id, BootSource, Drive, DriveConfig, MachineConfig, NetworkInterface,
+    NetworkInterfaceConfig, RateLimiter, TokenBucket, VmConfig,
 };
 pub use error::{FirecrackerError, FirecrackerResult};
 pub use health::{HealthStatus, VmHealthMonitor};
-pub use network::{create_tap_device, delete_tap_device, generate_tap_name};
-pub use supervisor::{BackoffConfig, RestartPolicy, SupervisionStrategy, VmSupervisor};
-pub use vm::{FirecrackerVm, VmState};
+pub use network::{
+    create_tap_device, delete_tap_device, generate_tap_name, tap_name_for, IpTapDevices,
+    NoopTapDevices, TapDevices,
+};
+pub use runtime_dir::{RuntimeDir, VmPaths};
+pub use vm::{FirecrackerVm, VmState, VmTimeouts};
 pub use vm_registry::{VmRegistry, VmRegistryEntry};

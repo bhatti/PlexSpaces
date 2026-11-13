@@ -31,7 +31,7 @@ use plexspaces_proto::{
     },
     ActorServiceClient,
 };
-use tonic::{transport::Channel, Request};
+use tonic::Request;
 
 /// Client for communicating with remote actor nodes via gRPC
 ///
@@ -43,22 +43,15 @@ use tonic::{transport::Channel, Request};
 /// ```no_run
 /// # use plexspaces_node::grpc_client::RemoteActorClient;
 /// # use plexspaces_proto::common::v1::Message as ProtoMessage;
-/// # use plexspaces_proto::v1::common::ActorId as ProtoActorId;
 /// # async fn example() -> Result<(), String> {
 /// let mut client = RemoteActorClient::connect("http://localhost:8000").await?;
 ///
 /// let message = ProtoMessage {
 ///     id: "msg-1".to_string(),
-///     sender: Some(ProtoActorId { id: "sender//gen_server::default@node1".to_string() }),
-///     receiver: Some(ProtoActorId { id: "actor//gen_server::default@node2".to_string() }),
+///     receiver_id: "gen_server".to_string(),
 ///     message_type: "call".to_string(),
 ///     payload: vec![1, 2, 3],
-///     timestamp: None,
-///     priority: 0,
-///     ttl: None,
-///     headers: std::collections::HashMap::new(),
-///     qos_level: 0,
-///     task_priority: 0,
+///     ..Default::default()
 /// };
 ///
 /// client.send_message(message).await?;
@@ -70,7 +63,9 @@ pub struct RemoteActorClient {
     /// Node address
     node_address: String,
     /// gRPC client
-    client: ActorServiceClient<Channel>,
+    client: ActorServiceClient<plexspaces_actor::NodeChannel>,
+    /// User token presented to a node that has authentication enabled.
+    bearer_token: Option<String>,
 }
 
 impl RemoteActorClient {
@@ -79,66 +74,58 @@ impl RemoteActorClient {
     /// Prefer this over [`Self::connect`] when a
     /// [`plexspaces_actor::GrpcConnectionManager`] is available so that TCP
     /// connections are reused across calls.
-    pub fn from_channel(node_address: impl Into<String>, channel: Channel) -> Self {
+    pub fn from_channel(
+        node_address: impl Into<String>,
+        channel: plexspaces_actor::NodeChannel,
+    ) -> Self {
         RemoteActorClient {
             node_address: node_address.into(),
-            client: ActorServiceClient::new(channel),
+            client: plexspaces_actor::grpc_client!(ActorServiceClient, channel),
+            bearer_token: None,
         }
     }
 
-    /// Connect to a remote node
+    /// Presents `token` (an API token or session JWT) as `authorization: Bearer ...` on every
+    /// call. A node with authentication enabled refuses calls without one (`UNAUTHENTICATED`).
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.bearer_token = Some(token.into());
+        self
+    }
+
+    fn authorize<T>(&self, mut request: Request<T>) -> Request<T> {
+        if let Some(token) = &self.bearer_token {
+            if let Ok(value) = format!("Bearer {token}").parse() {
+                request.metadata_mut().insert("authorization", value);
+            }
+        }
+        request
+    }
+
+    /// Connect to a remote node through a dedicated connection manager.
+    ///
+    /// Channels are lazy: an unreachable address surfaces on the first RPC, within
+    /// [`plexspaces_actor::GRPC_CONNECT_TIMEOUT`]. This client presents no node token; it is for
+    /// callers outside the cluster (add a user token with [`Self::with_bearer_token`]; nodes use
+    /// the manager they already have via [`Self::from_channel`]).
     ///
     /// ## Arguments
     /// * `node_address` - Address of the remote node (e.g., "http://localhost:8000")
     ///
-    /// ## Returns
-    /// A connected client instance or error
-    ///
     /// ## Errors
-    /// - Connection failures
     /// - Invalid address format
     pub async fn connect(node_address: &str) -> Result<Self, String> {
-        Self::connect_with_tls(node_address, None).await
-    }
-
-    /// Connect with optional mTLS client credentials.
-    ///
-    /// When `tls_config` is `Some`, the connection uses TLS and the client cert
-    /// is presented during the handshake (mutual TLS).
-    pub async fn connect_with_tls(
-        node_address: &str,
-        tls_config: Option<tonic::transport::ClientTlsConfig>,
-    ) -> Result<Self, String> {
-        // Choose scheme based on whether TLS is configured.
-        let endpoint =
-            if node_address.starts_with("http://") || node_address.starts_with("https://") {
-                node_address.to_string()
-            } else if tls_config.is_some() {
-                format!("https://{}", node_address)
-            } else {
-                format!("http://{}", node_address)
-            };
-
-        let mut builder = Channel::from_shared(endpoint.clone())
-            .map_err(|e| format!("Invalid endpoint: {}", e))?;
-
-        if let Some(cfg) = tls_config {
-            builder = builder
-                .tls_config(cfg)
-                .map_err(|e| format!("TLS config: {}", e))?;
-        }
-
-        let channel = builder
-            .connect()
+        let endpoint = if node_address.starts_with("http://") || node_address.starts_with("https://")
+        {
+            node_address.to_string()
+        } else {
+            format!("http://{}", node_address)
+        };
+        let connections = plexspaces_actor::GrpcConnectionManager::new(Some(1));
+        let channel = connections
+            .get_actor_service_connection(&endpoint, &endpoint)
             .await
-            .map_err(|e| format!("Connection failed: {}", e))?;
-
-        let client = ActorServiceClient::new(channel);
-
-        Ok(RemoteActorClient {
-            node_address: endpoint,
-            client,
-        })
+            .map_err(|e| format!("Invalid endpoint: {}", e))?;
+        Ok(Self::from_channel(endpoint, channel))
     }
 
     /// Send a message to a remote actor
@@ -178,7 +165,7 @@ impl RemoteActorClient {
 
         let response = self
             .client
-            .send_message(request)
+            .send_message(self.authorize(request))
             .await
             .map_err(|e| e.message().to_string())?;
 
@@ -269,7 +256,7 @@ impl RemoteActorClient {
 
         let response = self
             .client
-            .spawn_actor(request)
+            .spawn_actor(self.authorize(request))
             .await
             .map_err(|e| format!("spawn_actor failed: {}", e.message()))?;
 
@@ -299,7 +286,7 @@ impl RemoteActorClient {
         apply_request_context_to_grpc_metadata(ctx, req.metadata_mut());
         let resp = self
             .client
-            .monitor_actor(req)
+            .monitor_actor(self.authorize(req))
             .await
             .map_err(|e| format!("monitor_actor failed: {}", e.message()))?;
 
@@ -322,7 +309,7 @@ impl RemoteActorClient {
         });
         apply_request_context_to_grpc_metadata(ctx, req.metadata_mut());
         self.client
-            .demonitor_actor(req)
+            .demonitor_actor(self.authorize(req))
             .await
             .map_err(|e| format!("demonitor_actor failed: {}", e.message()))?;
         Ok(())
@@ -342,7 +329,7 @@ impl RemoteActorClient {
         });
         apply_request_context_to_grpc_metadata(ctx, req.metadata_mut());
         self.client
-            .link_actor(req)
+            .link_actor(self.authorize(req))
             .await
             .map_err(|e| format!("link_actor failed: {}", e.message()))?;
 
@@ -363,7 +350,7 @@ impl RemoteActorClient {
         });
         apply_request_context_to_grpc_metadata(ctx, req.metadata_mut());
         self.client
-            .unlink_actor(req)
+            .unlink_actor(self.authorize(req))
             .await
             .map_err(|e| format!("unlink_actor failed: {}", e.message()))?;
 
@@ -386,5 +373,18 @@ mod tests {
         // With https scheme
         let addr = "https://localhost:8000";
         assert!(addr.starts_with("https://"));
+    }
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_configured_user_token_is_sent_as_a_bearer_authorization() {
+        let client = RemoteActorClient::connect("http://127.0.0.1:1").await.unwrap();
+        let plain = client.authorize(Request::new(()));
+        assert!(plain.metadata().get("authorization").is_none());
+
+        let authorized = client.with_bearer_token("abc");
+        let request = authorized.authorize(Request::new(()));
+        assert_eq!(request.metadata().get("authorization").unwrap(), "Bearer abc");
     }
 }

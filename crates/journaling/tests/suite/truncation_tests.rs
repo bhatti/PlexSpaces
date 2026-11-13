@@ -5,7 +5,7 @@
 
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
-    use plexspaces_facet::Facet;
+    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use std::collections::HashMap;
@@ -19,10 +19,10 @@ mod sqlite_tests {
     use plexspaces_proto::prost_types;
     use std::time::SystemTime;
 
-    /// Test: Truncation preserves checkpointed entry
-    /// When checkpoint is created at sequence N, entries <= N-1 are truncated
+    /// Test: A checkpoint at sequence N truncates every entry up to and including N, since the
+    /// checkpoint covers them and recovery replays from N + 1
     #[tokio::test]
-    async fn test_truncation_preserves_checkpointed_entry() {
+    async fn test_truncation_removes_entries_covered_by_checkpoint() {
         let storage = create_test_storage().await;
         let actor_id = "test-truncate-preserve";
 
@@ -37,7 +37,7 @@ mod sqlite_tests {
             metadata: HashMap::new(),
         };
 
-        let checkpoint_manager = CheckpointManager::new(storage.clone(), checkpoint_config, 1);
+        let checkpoint_manager = CheckpointManager::new(storage.clone(), test_ctx(), actor_id, checkpoint_config, 1);
 
         // Create entries 1-10
         for i in 1..=10 {
@@ -59,27 +59,24 @@ mod sqlite_tests {
                     ),
                 ),
             };
-            storage.append_entry(&entry).await.unwrap();
+            storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
 
         storage.flush().await.unwrap();
 
         // Trigger checkpoint at sequence 10
-        // This should truncate entries <= 9, keeping entry 10
         let state_data = b"state".to_vec();
         checkpoint_manager
-            .maybe_checkpoint(actor_id, 10, state_data)
+            .maybe_checkpoint(10, state_data)
             .await
             .unwrap();
 
         storage.flush().await.unwrap();
 
-        // Verify: entries 1-9 truncated, entry 10 remains
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
-        assert_eq!(entries.len(), 1, "Should have 1 entry (sequence 10)");
-        assert_eq!(
-            entries[0].sequence, 10,
-            "Remaining entry should be sequence 10"
-        );
+        // Verify: every entry up to the checkpoint is gone, the checkpoint remains
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
+        assert!(entries.is_empty(), "entries covered by the checkpoint are truncated");
+        let checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
+        assert_eq!(checkpoint.sequence, 10);
     }
 }

@@ -4,7 +4,6 @@
 // Integration tests for process-group fan-out via TypeScript chat_room WASM.
 // Verifies that pg_join + pg_broadcast delivers messages through the Rust host to SessionActors.
 
-use plexspaces_actor::{ApplicationManager, ServiceLocator};
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService as ActorServiceTrait, AskReplyRequest,
@@ -18,7 +17,6 @@ use plexspaces_services::application_service::ApplicationServiceImpl;
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
 use tonic::metadata::MetadataValue;
 use tonic::Request;
 
@@ -154,24 +152,6 @@ async fn actor_ask(
         .unwrap_or_else(|e| panic!("payload should be JSON for {}: {}", actor_type_and_name, e))
 }
 
-async fn actor_tell(
-    actor_service: &ActorServiceImpl,
-    tenant_id: &str,
-    namespace: &str,
-    actor_type_and_name: &str,
-    payload: serde_json::Value,
-) {
-    // Use ask with cast message_type to send fire-and-forget (we just ignore result)
-    let _ = actor_ask(
-        actor_service,
-        tenant_id,
-        namespace,
-        actor_type_and_name,
-        payload,
-    )
-    .await;
-}
-
 async fn deploy_chat_room_app(
     service: &ApplicationServiceImpl,
     app_id: &str,
@@ -208,8 +188,6 @@ async fn deploy_chat_room_app(
         app_id
     );
 
-    // Allow actors with eager activation to start
-    sleep(Duration::from_millis(500)).await;
 }
 
 async fn run_chat_room_fanout_test(
@@ -295,7 +273,7 @@ async fn run_chat_room_fanout_test(
     // Step 4: Wait for fan-out to reach Bob (fire-and-forget path through pg_broadcast)
     let mut bob_got_message = false;
     for _ in 0..30 {
-        sleep(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
         let inbox = actor_ask(
             actor_service,
             tenant_id,

@@ -27,8 +27,19 @@
 pub struct ProcessGroup {
     /// Unique group name (within tenant + namespace)
     ///
-    /// Format: lowercase alphanumeric + hyphens + underscores
-    /// Example: "config-updates", "user_events", "cluster-nodes"
+    /// Format: 1 to 255 printable characters: no control character (Unicode Cc), no format
+    /// character (Unicode Cf: bidirectional overrides, zero-width characters), no other
+    /// invisible or blank-looking character (whitespace other than a plain space, variation
+    /// selectors, Hangul filler, braille blank, combining grapheme joiner, ...), and no `:member`
+    /// segment (the substring `:member:`, or the name ending in `:member`). The pattern below is
+    /// only a coarse first filter. The registry (`validate_group_name`) is the authority: it
+    /// enforces the full rule for every operation and answers INVALID_GROUP_NAME. The `:member`
+    /// rule cannot be written as a pattern, and a second copy of the invisible-character list
+    /// in proto would drift. Storage keys
+    /// are `tenant:{tenant_id}:group:{group_name}\[:member:{actor_id}\]`, and a name with a
+    /// `:member` segment would address the member key of another group. A `:` anywhere else is
+    /// allowed and is the usual way to namespace a group ("channel:general").
+    /// Example: "config-updates", "user_events", "channel:general"
     #[prost(string, tag="1")]
     pub group_name: ::prost::alloc::string::String,
     /// Tenant ID for multi-tenancy isolation (stored from auth context when created)
@@ -121,7 +132,7 @@ pub struct GroupMembership {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreateGroupRequest {
-    /// Group name (required)
+    /// Group name (required); the format is the one of `ProcessGroup.group_name`.
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
@@ -333,35 +344,64 @@ pub struct PublishToGroupResponse {
     #[prost(map="string, uint32", tag="4")]
     pub recipients_per_node: ::std::collections::HashMap<::prost::alloc::string::String, u32>,
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
+/// Error codes of process group operations. Each code has ONE fixed gRPC status and HTTP status
+/// (HTTP follows the shared gateway table); the detail of internal failures is logged and never
+/// returned (see docs/detailed-design.md "Error codes").
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ProcessGroupErrorCode {
+    ProcessGroupErrorUnspecified = 0,
+    /// The group does not exist (gRPC NOT_FOUND, HTTP 404).
+    ProcessGroupErrorGroupNotFound = 1,
+    /// The group already exists (gRPC ALREADY_EXISTS, HTTP 409).
+    ProcessGroupErrorGroupAlreadyExists = 2,
+    /// The actor is not a member of the group (gRPC NOT_FOUND, HTTP 404).
+    ProcessGroupErrorActorNotInGroup = 3,
+    /// The group store failed (gRPC INTERNAL, HTTP 500).
+    ProcessGroupErrorStorage = 4,
+    /// A stored group record could not be encoded or decoded (gRPC INTERNAL, HTTP 500).
+    ProcessGroupErrorSerialization = 5,
+    /// The caller's namespace grant does not cover the namespace (gRPC PERMISSION_DENIED, HTTP 403).
+    ProcessGroupErrorPermissionDenied = 6,
+    /// The group name breaks the rule documented on `group_name` (gRPC INVALID_ARGUMENT, HTTP 400).
+    ProcessGroupErrorInvalidGroupName = 7,
+    /// The node is shutting down and refuses new group work (gRPC UNAVAILABLE, HTTP 503).
+    ProcessGroupErrorShuttingDown = 8,
+}
+impl ProcessGroupErrorCode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            ProcessGroupErrorCode::ProcessGroupErrorUnspecified => "PROCESS_GROUP_ERROR_UNSPECIFIED",
+            ProcessGroupErrorCode::ProcessGroupErrorGroupNotFound => "PROCESS_GROUP_ERROR_GROUP_NOT_FOUND",
+            ProcessGroupErrorCode::ProcessGroupErrorGroupAlreadyExists => "PROCESS_GROUP_ERROR_GROUP_ALREADY_EXISTS",
+            ProcessGroupErrorCode::ProcessGroupErrorActorNotInGroup => "PROCESS_GROUP_ERROR_ACTOR_NOT_IN_GROUP",
+            ProcessGroupErrorCode::ProcessGroupErrorStorage => "PROCESS_GROUP_ERROR_STORAGE",
+            ProcessGroupErrorCode::ProcessGroupErrorSerialization => "PROCESS_GROUP_ERROR_SERIALIZATION",
+            ProcessGroupErrorCode::ProcessGroupErrorPermissionDenied => "PROCESS_GROUP_ERROR_PERMISSION_DENIED",
+            ProcessGroupErrorCode::ProcessGroupErrorInvalidGroupName => "PROCESS_GROUP_ERROR_INVALID_GROUP_NAME",
+            ProcessGroupErrorCode::ProcessGroupErrorShuttingDown => "PROCESS_GROUP_ERROR_SHUTTING_DOWN",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROCESS_GROUP_ERROR_UNSPECIFIED" => Some(Self::ProcessGroupErrorUnspecified),
+            "PROCESS_GROUP_ERROR_GROUP_NOT_FOUND" => Some(Self::ProcessGroupErrorGroupNotFound),
+            "PROCESS_GROUP_ERROR_GROUP_ALREADY_EXISTS" => Some(Self::ProcessGroupErrorGroupAlreadyExists),
+            "PROCESS_GROUP_ERROR_ACTOR_NOT_IN_GROUP" => Some(Self::ProcessGroupErrorActorNotInGroup),
+            "PROCESS_GROUP_ERROR_STORAGE" => Some(Self::ProcessGroupErrorStorage),
+            "PROCESS_GROUP_ERROR_SERIALIZATION" => Some(Self::ProcessGroupErrorSerialization),
+            "PROCESS_GROUP_ERROR_PERMISSION_DENIED" => Some(Self::ProcessGroupErrorPermissionDenied),
+            "PROCESS_GROUP_ERROR_INVALID_GROUP_NAME" => Some(Self::ProcessGroupErrorInvalidGroupName),
+            "PROCESS_GROUP_ERROR_SHUTTING_DOWN" => Some(Self::ProcessGroupErrorShuttingDown),
+            _ => None,
+        }
+    }
+}
 #[cfg(feature = "grpc")]
 include!("plexspaces.processgroups.v1.tonic.rs");
 // @@protoc_insertion_point(module)

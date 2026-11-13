@@ -10,7 +10,7 @@
 //! Chromosome workers are configured with durable execution:
 //! - SQLite journal for event sourcing
 //! - Periodic checkpoints for fast recovery (every 10 variants)
-//! - Side effect caching for exactly-once semantics
+//! - `ctx.run` side effects journaled per step and served from the journal on replay
 
 use async_trait::async_trait;
 use plexspaces_application::{Application, ApplicationNode, ApplicationError, HealthStatus};
@@ -37,8 +37,8 @@ use plexspaces_actor::supervisor::{
     SupervisionStrategy,
 };
 use plexspaces_actor::{ChildSpec, child_spec::{ShutdownSpec, StartedChild}, ProtoRestartPolicy, ActorInstance};
-use plexspaces_actor::{ActorId, ActorRef as CoreActorRef};
-use plexspaces_mailbox::{Mailbox, mailbox_config_default, OrderingStrategy, BackpressureStrategy};
+use plexspaces_actor::ActorId;
+use plexspaces_channel::mailbox::{Mailbox, mailbox_config_default, OrderingStrategy, BackpressureStrategy};
 
 /// Genomics Pipeline Application
 ///
@@ -61,10 +61,15 @@ pub struct GenomicsPipelineApplication {
     supervisors: Arc<RwLock<Vec<Arc<RwLock<Supervisor>>>>>,
 }
 
-/// Stable supervisor label (opaque string) — not an [`ActorId`], must not match any child instance name.
-fn supervisor_label(pool: &str, node_id: &str) -> String {
-    let safe = node_id.replace([':', '/', '.'], "-");
-    format!("{pool}-supervisor-{safe}")
+/// The canonical actor id of the supervisor of `pool` on `node_id`. The supervisor registers
+/// itself under this id, so it must be a well-formed [`ActorId`] (`name//type::namespace@node`);
+/// its instance name (`<pool>-supervisor`) never matches a worker name (`qc-0`, ...).
+fn supervisor_label(pool: &str, node_id: &str) -> Result<String, ApplicationError> {
+    ActorId::new(format!("{pool}-supervisor"), "supervisor", "genomics", node_id)
+        .map(|id| id.to_string())
+        .map_err(|e| {
+            ApplicationError::ActorSpawnFailed(format!("{pool}-supervisor"), e.to_string())
+        })
 }
 
 /// Helper to create a ChildSpec from a sync factory
@@ -74,13 +79,7 @@ fn create_child_spec(
     restart: ProtoRestartPolicy,
     shutdown_timeout_ms: Option<u64>,
 ) -> ChildSpec {
-    let actor_ref = CoreActorRef::new(child_actor_id.clone()).expect("Failed to create actor ref");
-
-    ChildSpec::worker_sync(
-        child_actor_id,
-        factory,
-        actor_ref,
-    )
+    ChildSpec::worker_sync(child_actor_id, factory)
     .with_restart(restart)
     .with_shutdown(match shutdown_timeout_ms {
         Some(ms) => ShutdownSpec::Timeout(std::time::Duration::from_millis(ms)),
@@ -141,16 +140,28 @@ impl Application for GenomicsPipelineApplication {
         let mut supervisors = self.supervisors.write().await;
         let node_id = node.id().to_string();
 
-        // Create ServiceLocator for supervisors (use node's or fallback to stub)
-        let service_locator: Arc<dyn plexspaces_actor::ServiceLocator> = node.service_locator()
-            .unwrap_or_else(|| Arc::new(plexspaces_actor::TestServiceLocatorStub::new()));
+        // Supervisors register children in the node's actor registry and create their facets
+        // from its facet registry; children's contexts use the node's service locator.
+        let service_locator: Arc<dyn plexspaces_actor::ServiceLocator> = node
+            .service_locator()
+            .ok_or_else(|| ApplicationError::Other("ServiceLocator not available from node".to_string()))?;
+        let actor_registry = service_locator
+            .actor_registry()
+            .await
+            .ok_or_else(|| ApplicationError::Other("ActorRegistry not available".to_string()))?;
+        let facet_registry = service_locator
+            .get_facet_registry()
+            .await
+            .ok_or_else(|| ApplicationError::Other("FacetRegistry not available".to_string()))?
+            .inner_clone();
 
         // Create supervisor for QC pool
         info!("Creating QC supervisor");
         let (qc_supervisor, _) = Supervisor::new(
-            supervisor_label("qc", &node_id),
+            supervisor_label("qc", &node_id)?,
             SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 5 },
-            service_locator.clone(),
+            actor_registry.clone(),
+            facet_registry.clone(),
         );
 
         for i in 0..self.config.worker_pools.qc {
@@ -160,12 +171,13 @@ impl Application for GenomicsPipelineApplication {
                 })?;
             let child_actor_id_for_factory = child_actor_id.clone();
             let node_id_for_factory = node_id.clone();
+            let locator_for_factory = service_locator.clone();
             let spec = create_child_spec(
                 child_actor_id.clone(),
                 Arc::new(move || {
                     let mut config = mailbox_config_default();
                     config.ordering_strategy = OrderingStrategy::OrderingFifo as i32;
-                    config.backpressure_strategy = BackpressureStrategy::DropOldest as i32;
+                    config.backpressure_strategy = BackpressureStrategy::BackpressureStrategyDropOldest as i32;
                     config.capacity = 1000;
                     let mailbox_pair = tokio::task::block_in_place(|| {
                         tokio::runtime::Handle::current().block_on(Mailbox::new(
@@ -174,6 +186,7 @@ impl Application for GenomicsPipelineApplication {
                             "default".to_string(),
                             "genomics".to_string(),
                             None,
+                            None,
                         ))
                     })
                     .expect("Failed to create mailbox");
@@ -181,9 +194,13 @@ impl Application for GenomicsPipelineApplication {
                         child_actor_id_for_factory.clone(),
                         Box::new(QCWorker::new(child_actor_id_for_factory.name().to_string())),
                         mailbox_pair,
-                        "default".to_string(), // tenant_id
-                        "genomics".to_string(), // namespace
-                        Some(node_id_for_factory.clone()), // node_id
+                        plexspaces_actor::ActorContext::new(
+                            node_id_for_factory.clone(),
+                            "default".to_string(),
+                            "genomics".to_string(),
+                            locator_for_factory.clone(),
+                            None,
+                        ),
                     ))
                 }),
                 ProtoRestartPolicy::RestartPolicyPermanent,
@@ -199,9 +216,10 @@ impl Application for GenomicsPipelineApplication {
         // Create supervisor for alignment pool
         info!("Creating alignment supervisor");
         let (alignment_supervisor, _) = Supervisor::new(
-            supervisor_label("alignment", &node_id),
+            supervisor_label("alignment", &node_id)?,
             SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 5 },
-            service_locator.clone(),
+            actor_registry.clone(),
+            facet_registry.clone(),
         );
 
         for i in 0..self.config.worker_pools.alignment {
@@ -212,12 +230,13 @@ impl Application for GenomicsPipelineApplication {
                     })?;
             let child_actor_id_for_factory = child_actor_id.clone();
             let node_id_for_factory = node_id.clone();
+            let locator_for_factory = service_locator.clone();
             let spec = create_child_spec(
                 child_actor_id.clone(),
                 Arc::new(move || {
                     let mut config = mailbox_config_default();
                     config.ordering_strategy = OrderingStrategy::OrderingFifo as i32;
-                    config.backpressure_strategy = BackpressureStrategy::DropOldest as i32;
+                    config.backpressure_strategy = BackpressureStrategy::BackpressureStrategyDropOldest as i32;
                     config.capacity = 1000;
                     let mailbox_pair = tokio::task::block_in_place(|| {
                         tokio::runtime::Handle::current().block_on(Mailbox::new(
@@ -225,6 +244,7 @@ impl Application for GenomicsPipelineApplication {
                             format!("mailbox-{}", child_actor_id_for_factory.name()),
                             "default".to_string(),
                             "genomics".to_string(),
+                            None,
                             None,
                         ))
                     })
@@ -235,9 +255,13 @@ impl Application for GenomicsPipelineApplication {
                             child_actor_id_for_factory.name().to_string(),
                         )),
                         mailbox_pair,
-                        "default".to_string(), // tenant_id
-                        "genomics".to_string(), // namespace
-                        Some(node_id_for_factory.clone()), // node_id
+                        plexspaces_actor::ActorContext::new(
+                            node_id_for_factory.clone(),
+                            "default".to_string(),
+                            "genomics".to_string(),
+                            locator_for_factory.clone(),
+                            None,
+                        ),
                     ))
                 }),
                 ProtoRestartPolicy::RestartPolicyPermanent,
@@ -253,9 +277,10 @@ impl Application for GenomicsPipelineApplication {
         // Create supervisor for variant calling pool
         info!("Creating variant calling supervisor");
         let (variant_supervisor, _) = Supervisor::new(
-            supervisor_label("variant", &node_id),
+            supervisor_label("variant", &node_id)?,
             SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 5 },
-            service_locator.clone(),
+            actor_registry.clone(),
+            facet_registry.clone(),
         );
 
         for i in 0..self.config.worker_pools.chromosome {
@@ -268,12 +293,13 @@ impl Application for GenomicsPipelineApplication {
             let child_actor_id_for_factory = child_actor_id.clone();
             let chromosome_for_factory = chromosome.clone();
             let node_id_for_factory = node_id.clone();
+            let locator_for_factory = service_locator.clone();
             let spec = create_child_spec(
                 child_actor_id.clone(),
                 Arc::new(move || {
                     let mut config = mailbox_config_default();
                     config.ordering_strategy = OrderingStrategy::OrderingFifo as i32;
-                    config.backpressure_strategy = BackpressureStrategy::DropOldest as i32;
+                    config.backpressure_strategy = BackpressureStrategy::BackpressureStrategyDropOldest as i32;
                     config.capacity = 1000;
                     let mailbox_pair = tokio::task::block_in_place(|| {
                         tokio::runtime::Handle::current().block_on(Mailbox::new(
@@ -281,6 +307,7 @@ impl Application for GenomicsPipelineApplication {
                             format!("mailbox-{}", child_actor_id_for_factory.name()),
                             "default".to_string(),
                             "genomics".to_string(),
+                            None,
                             None,
                         ))
                     })
@@ -292,9 +319,13 @@ impl Application for GenomicsPipelineApplication {
                             chromosome_for_factory.clone(),
                         )),
                         mailbox_pair,
-                        "default".to_string(), // tenant_id
-                        "genomics".to_string(), // namespace
-                        Some(node_id_for_factory.clone()), // node_id
+                        plexspaces_actor::ActorContext::new(
+                            node_id_for_factory.clone(),
+                            "default".to_string(),
+                            "genomics".to_string(),
+                            locator_for_factory.clone(),
+                            None,
+                        ),
                     ))
                 }),
                 ProtoRestartPolicy::RestartPolicyPermanent,
@@ -313,9 +344,10 @@ impl Application for GenomicsPipelineApplication {
         // Create supervisor for annotation pool
         info!("Creating annotation supervisor");
         let (annotation_supervisor, _) = Supervisor::new(
-            supervisor_label("annotation", &node_id),
+            supervisor_label("annotation", &node_id)?,
             SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 5 },
-            service_locator.clone(),
+            actor_registry.clone(),
+            facet_registry.clone(),
         );
 
         for i in 0..self.config.worker_pools.annotation {
@@ -326,12 +358,13 @@ impl Application for GenomicsPipelineApplication {
                     })?;
             let child_actor_id_for_factory = child_actor_id.clone();
             let node_id_for_factory = node_id.clone();
+            let locator_for_factory = service_locator.clone();
             let spec = create_child_spec(
                 child_actor_id.clone(),
                 Arc::new(move || {
                     let mut config = mailbox_config_default();
                     config.ordering_strategy = OrderingStrategy::OrderingFifo as i32;
-                    config.backpressure_strategy = BackpressureStrategy::DropOldest as i32;
+                    config.backpressure_strategy = BackpressureStrategy::BackpressureStrategyDropOldest as i32;
                     config.capacity = 1000;
                     let mailbox_pair = tokio::task::block_in_place(|| {
                         tokio::runtime::Handle::current().block_on(Mailbox::new(
@@ -339,6 +372,7 @@ impl Application for GenomicsPipelineApplication {
                             format!("mailbox-{}", child_actor_id_for_factory.name()),
                             "default".to_string(),
                             "genomics".to_string(),
+                            None,
                             None,
                         ))
                     })
@@ -349,9 +383,13 @@ impl Application for GenomicsPipelineApplication {
                             child_actor_id_for_factory.name().to_string(),
                         )),
                         mailbox_pair,
-                        "default".to_string(), // tenant_id
-                        "genomics".to_string(), // namespace
-                        Some(node_id_for_factory.clone()), // node_id
+                        plexspaces_actor::ActorContext::new(
+                            node_id_for_factory.clone(),
+                            "default".to_string(),
+                            "genomics".to_string(),
+                            locator_for_factory.clone(),
+                            None,
+                        ),
                     ))
                 }),
                 ProtoRestartPolicy::RestartPolicyPermanent,
@@ -367,9 +405,10 @@ impl Application for GenomicsPipelineApplication {
         // Create supervisor for report pool
         info!("Creating report supervisor");
         let (report_supervisor, _) = Supervisor::new(
-            supervisor_label("report", &node_id),
+            supervisor_label("report", &node_id)?,
             SupervisionStrategy::OneForOne { max_restarts: 3, within_seconds: 5 },
-            service_locator.clone(),
+            actor_registry.clone(),
+            facet_registry.clone(),
         );
 
         for i in 0..self.config.worker_pools.report {
@@ -379,12 +418,13 @@ impl Application for GenomicsPipelineApplication {
                 )?;
             let child_actor_id_for_factory = child_actor_id.clone();
             let node_id_for_factory = node_id.clone();
+            let locator_for_factory = service_locator.clone();
             let spec = create_child_spec(
                 child_actor_id.clone(),
                 Arc::new(move || {
                     let mut config = mailbox_config_default();
                     config.ordering_strategy = OrderingStrategy::OrderingFifo as i32;
-                    config.backpressure_strategy = BackpressureStrategy::DropOldest as i32;
+                    config.backpressure_strategy = BackpressureStrategy::BackpressureStrategyDropOldest as i32;
                     config.capacity = 1000;
                     let mailbox_pair = tokio::task::block_in_place(|| {
                         tokio::runtime::Handle::current().block_on(Mailbox::new(
@@ -392,6 +432,7 @@ impl Application for GenomicsPipelineApplication {
                             format!("mailbox-{}", child_actor_id_for_factory.name()),
                             "default".to_string(),
                             "genomics".to_string(),
+                            None,
                             None,
                         ))
                     })
@@ -402,9 +443,13 @@ impl Application for GenomicsPipelineApplication {
                             child_actor_id_for_factory.name().to_string(),
                         )),
                         mailbox_pair,
-                        "default".to_string(), // tenant_id
-                        "genomics".to_string(), // namespace
-                        Some(node_id_for_factory.clone()), // node_id
+                        plexspaces_actor::ActorContext::new(
+                            node_id_for_factory.clone(),
+                            "default".to_string(),
+                            "genomics".to_string(),
+                            locator_for_factory.clone(),
+                            None,
+                        ),
                     ))
                 }),
                 ProtoRestartPolicy::RestartPolicyPermanent,

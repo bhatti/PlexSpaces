@@ -2,8 +2,11 @@
 // Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 
 //! Baseline latency measurements for actor routing.
-//! Run: cargo test -p plexspaces-services --test routing_latency_tests -- --nocapture
-//! Each test has a hard 25-second deadline; hangs = immediate failure.
+//! Benchmarks: wall-clock budgets are machine dependent, so every test here is
+//! `#[ignore = "benchmark"]` and named `bench_*` (the prefix is what `make test-filter`,
+//! `make test-package` and `make test-bench` select on). Run: `make test-bench` or
+//! cargo test -p plexspaces-services --test routing_latency_tests -- --ignored --nocapture
+//! Each test has a hard deadline; hangs = immediate failure.
 
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
@@ -19,7 +22,6 @@ use plexspaces_proto::actor::v1::{
 use plexspaces_proto::node::v1::RuntimeConfig;
 use plexspaces_proto::storage::v1::SharedDbConfig;
 use plexspaces_services::actor_service::ActorServiceImpl;
-use plexspaces_services::process_group_service::ProcessGroupServiceImpl;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -92,10 +94,6 @@ async fn build_test_node(node_id: &str) -> TestNode {
         .build()
         .await;
 
-    let pg: Arc<dyn plexspaces_actor::ProcessGroupService> =
-        Arc::new(ProcessGroupServiceImpl::new(node.service_locator(), node_id.to_string()));
-    node.service_locator().register_process_group_service(pg).await;
-
     let registry = BehaviorRegistry::new();
     registry
         .register("echo".to_string(), |_| Box::pin(async { Ok(Box::new(EchoActor) as Box<dyn ActorTrait>) }))
@@ -129,6 +127,8 @@ async fn timed_ask(svc: &ActorServiceImpl, namespace: &str, name: &str, actor_ty
     });
     req.metadata_mut().insert("x-tenant-id", "test-tenant".parse().unwrap());
     req.metadata_mut().insert("x-namespace", namespace.parse().unwrap());
+    req.metadata_mut().insert("x-allowed-namespaces", "*".parse().unwrap());
+    req.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
     let t = Instant::now();
     ActorServiceTrait::ask_reply(svc, req).await.expect("ask_reply");
     t.elapsed()
@@ -150,7 +150,8 @@ fn print_stats(label: &str, samples: &[Duration]) {
 /// Pre-warmed actor: O(1) registry lookup + mailbox enqueue + reply.
 /// Budget: p99 < 5ms.
 #[tokio::test(flavor = "multi_thread")]
-async fn regular_actor_latency() {
+#[ignore = "benchmark"]
+async fn bench_regular_actor_latency() {
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         let node = build_test_node("lat-regular").await;
         let ns = "lat-ns";
@@ -171,26 +172,27 @@ async fn regular_actor_latency() {
         assert!(p99 < 2_000, "regular actor p99 {p99}µs > 2ms");
     })
     .await;
-    result.expect("regular_actor_latency timed out after 10s");
+    result.expect("bench_regular_actor_latency timed out after 10s");
 }
 
 /// Virtual actor (registered type, no live instance): first call activates; second is warm.
 /// Steady-state p99 budget: < 2ms.
 #[tokio::test(flavor = "multi_thread")]
-async fn virtual_actor_latency() {
+#[ignore = "benchmark"]
+async fn bench_virtual_actor_latency() {
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         let node = build_test_node("lat-virtual").await;
         let ns = "lat-vns";
 
         // Register virtual actor type
         let mgr = node.node.service_locator().virtual_actor_manager().await.unwrap();
-        mgr.register_virtual_actor_type(
-            "echo".to_string(),
-            None,
-            ns.to_string(),
-            serde_json::json!({"virtual_actor": {"idle_timeout": "5m", "activation_strategy": "lazy"}}),
-            None,
-            None,
+        mgr.register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &"echo".to_string(),
+                &ns.to_string(),
+                &"test-tenant".to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")])],
+            ),
         )
         .await
         .unwrap();
@@ -212,14 +214,15 @@ async fn virtual_actor_latency() {
         assert!(p99 < 2_000, "virtual actor steady-state p99 {p99}µs > 2ms");
     })
     .await;
-    result.expect("virtual_actor_latency timed out after 10s — activation path is broken");
+    result.expect("bench_virtual_actor_latency timed out after 10s — activation path is broken");
 }
 
 /// Break down where virtual actor first-activation time goes.
 /// Times each step of the activation path directly against the ServiceLocator.
 #[tokio::test(flavor = "multi_thread")]
-async fn virtual_actor_activation_breakdown() {
-    use plexspaces_actor::{ActorId, InitializableServiceLocator};
+#[ignore = "benchmark"]
+async fn bench_virtual_actor_activation_breakdown() {
+    use plexspaces_actor::ActorId;
 
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         let node = build_test_node("lat-breakdown").await;
@@ -229,13 +232,13 @@ async fn virtual_actor_activation_breakdown() {
         // Step A: register_virtual_actor_type
         let t = Instant::now();
         let mgr = sl.virtual_actor_manager().await.unwrap();
-        mgr.register_virtual_actor_type(
-            "echo".to_string(),
-            None,
-            ns.to_string(),
-            serde_json::json!({"virtual_actor": {"idle_timeout": "5m", "activation_strategy": "lazy"}}),
-            None,
-            None,
+        mgr.register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &"echo".to_string(),
+                &ns.to_string(),
+                &"test-tenant".to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "5m"), ("activation_strategy", "lazy")])],
+            ),
         )
         .await
         .unwrap();
@@ -245,33 +248,37 @@ async fn virtual_actor_activation_breakdown() {
 
         // Step B: prime_instance_from_definition (what routing.rs does before first message)
         let t = Instant::now();
-        let type_meta = mgr.get_virtual_actor_type("echo").await.unwrap();
-        mgr.prime_instance_from_definition(&actor_id, &type_meta).await;
+        let scope = plexspaces_actor::RequestContext::new_without_auth(
+            "test-tenant".to_string(),
+            ns.to_string(),
+        );
+        let type_meta = mgr.get_virtual_actor_type(&scope, ns, "echo").await.unwrap();
+        mgr.prime_instance_from_definition(&scope, &actor_id, &type_meta).await;
         println!("[breakdown] prime_instance_from_definition       {}µs", t.elapsed().as_micros());
 
         // Step C: is_virtual check
         let t = Instant::now();
-        let _ = mgr.is_virtual(&actor_id).await;
+        let _ = mgr.is_virtual(&scope, &actor_id).await;
         println!("[breakdown] is_virtual                           {}µs", t.elapsed().as_micros());
 
         // Step D: is_active check (false — not yet spawned)
         let t = Instant::now();
-        let _ = mgr.is_active(&actor_id).await;
+        let _ = mgr.is_active(&scope, &actor_id).await;
         println!("[breakdown] is_active (before spawn)             {}µs", t.elapsed().as_micros());
 
         // Step E: evict_lru_if_needed
         let t = Instant::now();
-        let _ = mgr.evict_lru_if_needed("echo", Some(sl.clone())).await;
+        let _ = mgr.evict_lru_if_needed(&scope, &actor_id, None).await;
         println!("[breakdown] evict_lru_if_needed                  {}µs", t.elapsed().as_micros());
 
         // Step F: get_metadata (instance-level lookup)
         let t = Instant::now();
-        let _ = mgr.get_metadata(&actor_id).await;
+        let _ = mgr.get_metadata(&scope, &actor_id).await;
         println!("[breakdown] get_metadata                         {}µs", t.elapsed().as_micros());
 
         // Step G: get_virtual_actor_type (type-level lookup for idle_timeout)
         let t = Instant::now();
-        let _ = mgr.get_virtual_actor_type("echo").await;
+        let _ = mgr.get_virtual_actor_type(&scope, ns, "echo").await;
         println!("[breakdown] get_virtual_actor_type               {}µs", t.elapsed().as_micros());
 
         // Step H: spawn_with_facets directly (no routing overhead, just actor creation)
@@ -298,7 +305,7 @@ async fn virtual_actor_activation_breakdown() {
                 "idle_timeout": "5m",
                 "activation_strategy": "eager"
             });
-            let virtual_facet = VirtualActorFacet::new(eager_facet_config, VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY);
+            let virtual_facet = VirtualActorFacet::new(eager_facet_config, VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY).unwrap();
             let t = Instant::now();
             spawn_with_facets(&ctx2, node.node.service_locator(), "bd-virtual-facet", ns, EchoActor, vec![Box::new(virtual_facet)])
                 .await
@@ -307,7 +314,7 @@ async fn virtual_actor_activation_breakdown() {
 
             // H3: Mailbox::new cost (spawns background task — likely dominant)
             {
-                use plexspaces_mailbox::{mailbox_config_default, Mailbox};
+                use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox};
                 let t = Instant::now();
                 for i in 0..5 {
                     let _ = Mailbox::new(
@@ -349,5 +356,5 @@ async fn virtual_actor_activation_breakdown() {
         println!("[breakdown] NOTE: metrics now use tenant_id/namespace/actor_type labels — bounded cardinality, no per-actor DashMap growth");
     })
     .await;
-    result.expect("virtual_actor_activation_breakdown timed out after 10s");
+    result.expect("bench_virtual_actor_activation_breakdown timed out after 10s");
 }

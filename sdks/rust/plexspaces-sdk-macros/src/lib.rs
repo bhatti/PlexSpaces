@@ -32,7 +32,6 @@
 // - timer: In-memory timers (lost on deactivation)
 // - reminder: Durable reminders (persisted, survives restarts)
 // - durability: Restate-inspired durable execution with journaling
-// - event_sourcing: Event sourcing with complete event history
 // - virtual_actor: Automatic activation/deactivation
 // - key_value: Key-value storage capability
 // - http_client: HTTP client capability
@@ -40,7 +39,6 @@
 // - registry: Actor registry/discovery
 // - process_group: Process group coordination
 // - logging: Structured logging
-// - caching: In-memory caching
 // - metrics: Metrics collection
 // - event_emitter: Pub/sub event emission
 
@@ -199,7 +197,6 @@ fn gen_facets_const(name: &syn::Ident, facets: &[String]) -> TokenStream2 {
 /// - `timer`: In-memory timers (lost on deactivation)
 /// - `reminder`: Durable reminders (persisted, survives restarts)
 /// - `durability`: Restate-inspired durable execution
-/// - `event_sourcing`: Event sourcing with complete history
 /// - `virtual_actor`: Automatic activation/deactivation
 /// - `key_value`: Key-value storage capability
 /// - `http_client`: HTTP client capability
@@ -534,12 +531,11 @@ pub fn fsm_actor(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// - `#[signal_handler("name")]` - External events that modify state
 /// - `#[query_handler("name")]` - Read-only queries (can be concurrent)
 ///
-/// ## ExecutionContext
-/// Workflow handlers receive an ExecutionContext with durable operations:
-/// - `ctx.run(name, retry, || ...)` - Execute side-effect durably (retry = None or RetryConfig)
-/// - `ctx.sleep(duration)` - Durable sleep
-/// - `ctx.promise()` - Create awaitable promise
-/// - `ctx.now()` - Deterministic timestamp
+/// ## Durable side effects
+/// Handlers on actors with the durability facet wrap external calls in
+/// `ctx.run(name, effect_type, || async { .. })` (`ActorContext::run`): the result is journaled
+/// when the step runs and returned from the journal, without re-running the call, when the
+/// message is replayed after a crash.
 #[proc_macro_attribute]
 pub fn workflow_actor(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemStruct);

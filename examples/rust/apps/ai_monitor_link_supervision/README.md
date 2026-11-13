@@ -97,4 +97,4 @@ cargo test --lib
 - [Architecture](../../../../docs/architecture.md)
 - [Detailed Design: Supervision](../../../../docs/detailed-design.md)
 - [Getting Started](../../../../docs/getting-started.md)
-- [Other Rust Examples](../../README.md)
+- [Examples Gallery](../../../README.md)

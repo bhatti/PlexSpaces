@@ -6,11 +6,10 @@
 
 use plexspaces_actor::ActorRef;
 use plexspaces_actor::{
-    actor_context::ObjectRegistry as ObjectRegistryTrait, ActorId, ActorRegistry,
-    RequestContextExt, ServiceLocator,
+    ActorId, ActorRegistry,
+    RequestContextExt,
 };
 use plexspaces_proto::actor::v1::ActorVisibility;
-use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
 use plexspaces_test_utils::messages::create_test_message;
 use std::sync::Arc;
@@ -25,120 +24,12 @@ fn test_actor_id(name: &str, node_id: &str, namespace: &str) -> ActorId {
     .expect("test actor id should be valid")
 }
 
-// Helper to wrap ObjectRegistry for ActorRegistry
-struct ObjectRegistryAdapter {
-    inner: Arc<plexspaces_object_registry::ObjectRegistry>,
-}
-
-#[async_trait::async_trait]
-impl ObjectRegistryTrait for ObjectRegistryAdapter {
-    async fn lookup(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        object_id: &str,
-        object_type: Option<ObjectType>,
-    ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        let obj_type = object_type.unwrap_or(ObjectType::ObjectTypeUnspecified);
-        self.inner
-            .lookup(ctx, obj_type, object_id)
-            .await
-            .map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-    }
-
-    async fn lookup_full(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        object_type: ObjectType,
-        object_id: &str,
-    ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        self.inner
-            .lookup_full(ctx, object_type, object_id)
-            .await
-            .map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-    }
-
-    async fn register(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        registration: ObjectRegistration,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.inner.register(ctx, registration).await.map_err(|e| {
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                e.to_string(),
-            )) as Box<dyn std::error::Error + Send + Sync>
-        })
-    }
-
-    async fn discover(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        opts: plexspaces_actor::DiscoverOptions,
-    ) -> Result<Vec<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        self.inner.discover(ctx, opts).await.map_err(|e| {
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                e.to_string(),
-            )) as Box<dyn std::error::Error + Send + Sync>
-        })
-    }
-
-    async fn unregister(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        object_type: ObjectType,
-        object_id: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.inner
-            .unregister(ctx, object_type, object_id)
-            .await
-            .map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-    }
-
-    async fn heartbeat(
-        &self,
-        ctx: &plexspaces_actor::RequestContext,
-        object_type: ObjectType,
-        object_id: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.inner
-            .heartbeat(ctx, object_type, object_id)
-            .await
-            .map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-    }
-}
-
 #[tokio::test]
 async fn test_remote_actor_ref_node_not_found() {
     // Test: Remote ActorRef should handle node not found in registry
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
-    let object_repo = Arc::new(
-        plexspaces_object_registry::SqliteObjectRegistryRepository::new(":memory:")
-            .await
-            .unwrap(),
-    );
-    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string()));
+    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
 
     service_locator
         .register_actor_registry(actor_registry)
@@ -147,10 +38,10 @@ async fn test_remote_actor_ref_node_not_found() {
     // Create remote ActorRef for node that doesn't exist
     let actor_ref = ActorRef::remote(
         test_actor_id("test-actor", "unknown-node", "default"),
-        "test",    // tenant_id
-        "default", // namespace
+        "test",
+        "default",
         "unknown-node",
-        service_locator,
+        service_locator.actor_registry().await.expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -169,18 +60,15 @@ async fn test_remote_actor_ref_connection_failure() {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     let object_repo = Arc::new(
-        plexspaces_object_registry::SqliteObjectRegistryRepository::new(":memory:")
+        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );
     let object_registry_impl =
-        Arc::new(plexspaces_object_registry::ObjectRegistry::new(object_repo));
+        Arc::new(plexspaces_actor::object_registry::ObjectRegistryImpl::new(object_repo));
 
-    // Register node with unreachable address
-    let ctx = plexspaces_actor::RequestContext::new_without_auth(
-        "default".to_string(),
-        "default".to_string(),
-    );
+    // Register node with unreachable address (node rows belong to the system scope)
+    let ctx = plexspaces_actor::RequestContext::system_admin().with_namespace("default".to_string());
     let node_registration = ObjectRegistration {
         object_id: "remote-node".to_string(),
         object_type: ObjectType::ObjectTypeNode as i32,
@@ -193,7 +81,7 @@ async fn test_remote_actor_ref_connection_failure() {
         .await
         .unwrap();
 
-    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string()));
+    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
 
     service_locator
         .register_actor_registry(actor_registry)
@@ -202,10 +90,10 @@ async fn test_remote_actor_ref_connection_failure() {
     // Create remote ActorRef
     let actor_ref = ActorRef::remote(
         test_actor_id("test-actor", "remote-node", "default"),
-        "default", // tenant_id
-        "default", // namespace
+        "default",
+        "default",
         "remote-node",
-        service_locator,
+        service_locator.actor_registry().await.expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -227,12 +115,12 @@ async fn test_remote_actor_ref_ask_timeout() {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     let object_repo = Arc::new(
-        plexspaces_object_registry::SqliteObjectRegistryRepository::new(":memory:")
+        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );
     let object_registry_impl =
-        Arc::new(plexspaces_object_registry::ObjectRegistry::new(object_repo));
+        Arc::new(plexspaces_actor::object_registry::ObjectRegistryImpl::new(object_repo));
 
     // Register node with unreachable address
     let node_registration = ObjectRegistration {
@@ -240,20 +128,17 @@ async fn test_remote_actor_ref_ask_timeout() {
         object_type: ObjectType::ObjectTypeNode as i32,
         object_category: "Node".to_string(),
         grpc_address: "http://127.0.0.1:99999".to_string(),
-        tenant_id: "default".to_string(),
         namespace: "default".to_string(),
         ..Default::default()
     };
-    let ctx = plexspaces_actor::RequestContext::new_without_auth(
-        "default".to_string(),
-        "default".to_string(),
-    );
+    // Node rows belong to the system scope.
+    let ctx = plexspaces_actor::RequestContext::system_admin().with_namespace("default".to_string());
     object_registry_impl
         .register(&ctx, node_registration)
         .await
         .unwrap();
 
-    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string()));
+    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
 
     service_locator
         .register_actor_registry(actor_registry)
@@ -262,10 +147,10 @@ async fn test_remote_actor_ref_ask_timeout() {
     // Create remote ActorRef
     let actor_ref = ActorRef::remote(
         test_actor_id("test-actor", "remote-node", "default"),
-        "default", // tenant_id
-        "default", // namespace
+        "default",
+        "default",
         "remote-node",
-        service_locator,
+        service_locator.actor_registry().await.expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
@@ -283,18 +168,15 @@ async fn test_remote_actor_ref_service_locator_client_caching() {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     let object_repo = Arc::new(
-        plexspaces_object_registry::SqliteObjectRegistryRepository::new(":memory:")
+        plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );
     let object_registry_impl =
-        Arc::new(plexspaces_object_registry::ObjectRegistry::new(object_repo));
+        Arc::new(plexspaces_actor::object_registry::ObjectRegistryImpl::new(object_repo));
 
-    // Register node
-    let ctx = plexspaces_actor::RequestContext::new_without_auth(
-        "default".to_string(),
-        "default".to_string(),
-    );
+    // Register node (node rows belong to the system scope)
+    let ctx = plexspaces_actor::RequestContext::system_admin().with_namespace("default".to_string());
     let node_registration = ObjectRegistration {
         object_id: "remote-node".to_string(),
         object_type: ObjectType::ObjectTypeNode as i32,
@@ -307,7 +189,7 @@ async fn test_remote_actor_ref_service_locator_client_caching() {
         .await
         .unwrap();
 
-    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string()));
+    let actor_registry = Arc::new(ActorRegistry::new("test-node".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
 
     service_locator
         .register_actor_registry(actor_registry)
@@ -316,18 +198,18 @@ async fn test_remote_actor_ref_service_locator_client_caching() {
     // Create multiple ActorRefs to same node
     let actor_ref1 = ActorRef::remote(
         test_actor_id("actor1", "remote-node", "default"),
-        "test",    // tenant_id
-        "default", // namespace
+        "test",
+        "default",
         "remote-node",
-        service_locator.clone(),
+        service_locator.actor_registry().await.expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     let actor_ref2 = ActorRef::remote(
         test_actor_id("actor2", "remote-node", "default"),
-        "test",    // tenant_id
-        "default", // namespace
+        "test",
+        "default",
         "remote-node",
-        service_locator.clone(),
+        service_locator.actor_registry().await.expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 

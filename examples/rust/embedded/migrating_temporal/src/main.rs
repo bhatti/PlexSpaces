@@ -396,7 +396,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_order_workflow() {
-        let node = NodeBuilder::new("test-node").build_started().await;
+        let test_db = plexspaces_test_utils::test_db::TestDb::new();
+        let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build_started()
+            .await;
 
         let order = Order {
             id: "TEST-001".to_string(),

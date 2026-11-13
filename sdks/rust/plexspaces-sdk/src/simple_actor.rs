@@ -409,7 +409,7 @@ macro_rules! export_actor_world_app {
 
 #[cfg(test)]
 mod tests {
-    use super::{kv_get_json, kv_put_json};
+    
     use plexspaces_proto::application::v1::ApplicationMetrics;
     use prost::Message as ProstMessage;
     use serde::{Deserialize, Serialize};
@@ -450,28 +450,6 @@ mod tests {
         let corrupt = b"not-json{";
         let result: Result<Option<Task>, _> = serde_json::from_slice(corrupt).map(Some);
         assert!(result.is_err());
-    }
-
-    // kv_put_json fails for values that can't be serialized
-    #[test]
-    fn kv_put_json_logic_errors_on_bad_value() {
-        // std::collections::HashMap with non-string keys can't serialize to JSON
-        use std::collections::HashMap;
-        let mut m: HashMap<u8, &str> = HashMap::new();
-        m.insert(1, "a");
-        let result = serde_json::to_vec(&m);
-        // serde_json encodes integer map keys as strings — use a truly un-serializable type
-        // A channel cannot be serialized; here we verify the error path via a custom type
-        #[derive(Serialize)]
-        struct Bad {
-            #[serde(serialize_with = "fail_serialize")]
-            val: u32,
-        }
-        fn fail_serialize<S: serde::Serializer>(_: &u32, _: S) -> Result<S::Ok, S::Error> {
-            Err(serde::ser::Error::custom("intentional failure"))
-        }
-        let err = serde_json::to_vec(&Bad { val: 0 });
-        assert!(err.is_err());
     }
 
     // incr_counters encodes ApplicationMetrics protobuf correctly

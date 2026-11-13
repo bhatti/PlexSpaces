@@ -347,6 +347,7 @@ const (
 	BehaviorErrorCode_BEHAVIOR_ERROR_UNSUPPORTED_MESSAGE BehaviorErrorCode = 2
 	BehaviorErrorCode_BEHAVIOR_ERROR_TRANSITION_FAILED   BehaviorErrorCode = 3
 	BehaviorErrorCode_BEHAVIOR_ERROR_PROCESSING_ERROR    BehaviorErrorCode = 4
+	BehaviorErrorCode_BEHAVIOR_ERROR_INSTANCE_POISONED   BehaviorErrorCode = 5 // Runtime instance can no longer run; the actor must restart
 )
 
 // Enum value maps for BehaviorErrorCode.
@@ -357,6 +358,7 @@ var (
 		2: "BEHAVIOR_ERROR_UNSUPPORTED_MESSAGE",
 		3: "BEHAVIOR_ERROR_TRANSITION_FAILED",
 		4: "BEHAVIOR_ERROR_PROCESSING_ERROR",
+		5: "BEHAVIOR_ERROR_INSTANCE_POISONED",
 	}
 	BehaviorErrorCode_value = map[string]int32{
 		"BEHAVIOR_ERROR_UNSPECIFIED":         0,
@@ -364,6 +366,7 @@ var (
 		"BEHAVIOR_ERROR_UNSUPPORTED_MESSAGE": 2,
 		"BEHAVIOR_ERROR_TRANSITION_FAILED":   3,
 		"BEHAVIOR_ERROR_PROCESSING_ERROR":    4,
+		"BEHAVIOR_ERROR_INSTANCE_POISONED":   5,
 	}
 )
 
@@ -944,13 +947,14 @@ const file_plexspaces_v1_actors_types_proto_rawDesc = "" +
 	"\x1aACTOR_ERROR_BEHAVIOR_ERROR\x10\b\x12\x1d\n" +
 	"\x19ACTOR_ERROR_JOURNAL_ERROR\x10\t\x12\"\n" +
 	"\x1eACTOR_ERROR_PLACEMENT_CONFLICT\x10\n" +
-	"*\xcc\x01\n" +
+	"*\xf2\x01\n" +
 	"\x11BehaviorErrorCode\x12\x1e\n" +
 	"\x1aBEHAVIOR_ERROR_UNSPECIFIED\x10\x00\x12$\n" +
 	" BEHAVIOR_ERROR_HANDLER_NOT_FOUND\x10\x01\x12&\n" +
 	"\"BEHAVIOR_ERROR_UNSUPPORTED_MESSAGE\x10\x02\x12$\n" +
 	" BEHAVIOR_ERROR_TRANSITION_FAILED\x10\x03\x12#\n" +
-	"\x1fBEHAVIOR_ERROR_PROCESSING_ERROR\x10\x04*\xbf\x01\n" +
+	"\x1fBEHAVIOR_ERROR_PROCESSING_ERROR\x10\x04\x12$\n" +
+	" BEHAVIOR_ERROR_INSTANCE_POISONED\x10\x05*\xbf\x01\n" +
 	"\x10ActorIdErrorCode\x12\x1e\n" +
 	"\x1aACTOR_ID_ERROR_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bACTOR_ID_ERROR_INVALID_NAME\x10\x01\x12%\n" +

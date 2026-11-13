@@ -50,11 +50,6 @@ class GetRequest(betterproto.Message):
     """Key to get"""
 
     key: str = betterproto.string_field(2)
-    namespace: str = betterproto.string_field(3)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
 
 
 @dataclass(eq=False, repr=False)
@@ -80,12 +75,6 @@ class PutRequest(betterproto.Message):
     value: bytes = betterproto.bytes_field(3)
     """Value to store"""
 
-    namespace: str = betterproto.string_field(4)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
-
 
 @dataclass(eq=False, repr=False)
 class PutResponse(betterproto.Message):
@@ -105,21 +94,16 @@ class DeleteRequest(betterproto.Message):
     """Key to delete"""
 
     key: str = betterproto.string_field(2)
-    namespace: str = betterproto.string_field(3)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
 
 
 @dataclass(eq=False, repr=False)
 class DeleteResponse(betterproto.Message):
-    """Delete response"""
+    """
+    Delete response. Deleting is idempotent and the store does not report whether a key was
+     present, so success is the only signal.
+    """
 
     request_id: str = betterproto.string_field(1)
-    """Whether key was deleted (false if key didn't exist)"""
-
-    deleted: bool = betterproto.bool_field(2)
 
 
 @dataclass(eq=False, repr=False)
@@ -130,11 +114,6 @@ class ExistsRequest(betterproto.Message):
     """Key to check"""
 
     key: str = betterproto.string_field(2)
-    namespace: str = betterproto.string_field(3)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
 
 
 @dataclass(eq=False, repr=False)
@@ -155,11 +134,6 @@ class ListRequest(betterproto.Message):
     """Prefix to list keys with"""
 
     prefix: str = betterproto.string_field(2)
-    namespace: str = betterproto.string_field(3)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
 
 
 @dataclass(eq=False, repr=False)
@@ -180,11 +154,6 @@ class MultiGetRequest(betterproto.Message):
     """Keys to get"""
 
     keys: List[str] = betterproto.string_field(2)
-    namespace: str = betterproto.string_field(3)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
 
 
 @dataclass(eq=False, repr=False)
@@ -219,11 +188,6 @@ class MultiPutRequest(betterproto.Message):
     """Key-value pairs to put"""
 
     pairs: List["KeyValuePair"] = betterproto.message_field(2)
-    namespace: str = betterproto.string_field(3)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
 
 
 @dataclass(eq=False, repr=False)
@@ -261,44 +225,10 @@ class PutWithTtlRequest(betterproto.Message):
     ttl: timedelta = betterproto.message_field(4)
     """Time-to-live"""
 
-    namespace: str = betterproto.string_field(5)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
-
 
 @dataclass(eq=False, repr=False)
 class PutWithTtlResponse(betterproto.Message):
     """PutWithTtl response"""
-
-    request_id: str = betterproto.string_field(1)
-    """Success flag"""
-
-    success: bool = betterproto.bool_field(2)
-
-
-@dataclass(eq=False, repr=False)
-class RefreshTtlRequest(betterproto.Message):
-    """RefreshTtl request"""
-
-    request_id: str = betterproto.string_field(1)
-    """Key to refresh"""
-
-    key: str = betterproto.string_field(2)
-    ttl: timedelta = betterproto.message_field(3)
-    """New TTL"""
-
-    namespace: str = betterproto.string_field(4)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
-
-
-@dataclass(eq=False, repr=False)
-class RefreshTtlResponse(betterproto.Message):
-    """RefreshTtl response"""
 
     request_id: str = betterproto.string_field(1)
     """Success flag"""
@@ -314,11 +244,6 @@ class GetTtlRequest(betterproto.Message):
     """Key to check"""
 
     key: str = betterproto.string_field(2)
-    namespace: str = betterproto.string_field(3)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
 
 
 @dataclass(eq=False, repr=False)
@@ -326,11 +251,10 @@ class GetTtlResponse(betterproto.Message):
     """GetTtl response"""
 
     request_id: str = betterproto.string_field(1)
-    """TTL remaining if key exists with TTL"""
-
     ttl: timedelta = betterproto.message_field(2)
-    exists: bool = betterproto.bool_field(3)
-    """Whether key exists"""
+    """
+    TTL remaining. Unset when the key is missing or has no TTL; use Exists to tell those apart.
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -346,12 +270,6 @@ class CasRequest(betterproto.Message):
 
     new_value: bytes = betterproto.bytes_field(4)
     """New value"""
-
-    namespace: str = betterproto.string_field(5)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
 
 
 @dataclass(eq=False, repr=False)
@@ -375,12 +293,6 @@ class IncrementRequest(betterproto.Message):
     delta: int = betterproto.int64_field(3)
     """Delta to add"""
 
-    namespace: str = betterproto.string_field(4)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
-
 
 @dataclass(eq=False, repr=False)
 class IncrementResponse(betterproto.Message):
@@ -403,12 +315,6 @@ class DecrementRequest(betterproto.Message):
     delta: int = betterproto.int64_field(3)
     """Delta to subtract"""
 
-    namespace: str = betterproto.string_field(4)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
-
 
 @dataclass(eq=False, repr=False)
 class DecrementResponse(betterproto.Message):
@@ -418,84 +324,6 @@ class DecrementResponse(betterproto.Message):
     """New value after decrement"""
 
     value: int = betterproto.int64_field(2)
-
-
-@dataclass(eq=False, repr=False)
-class ClearPrefixRequest(betterproto.Message):
-    """ClearPrefix request"""
-
-    request_id: str = betterproto.string_field(1)
-    """Prefix to clear"""
-
-    prefix: str = betterproto.string_field(2)
-    namespace: str = betterproto.string_field(3)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
-
-
-@dataclass(eq=False, repr=False)
-class ClearPrefixResponse(betterproto.Message):
-    """ClearPrefix response"""
-
-    request_id: str = betterproto.string_field(1)
-    """Number of keys deleted"""
-
-    deleted_count: int = betterproto.uint64_field(2)
-
-
-@dataclass(eq=False, repr=False)
-class CountPrefixRequest(betterproto.Message):
-    """CountPrefix request"""
-
-    request_id: str = betterproto.string_field(1)
-    """Prefix to count"""
-
-    prefix: str = betterproto.string_field(2)
-    namespace: str = betterproto.string_field(3)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
-
-
-@dataclass(eq=False, repr=False)
-class CountPrefixResponse(betterproto.Message):
-    """CountPrefix response"""
-
-    request_id: str = betterproto.string_field(1)
-    """Number of keys with prefix"""
-
-    count: int = betterproto.uint64_field(2)
-
-
-@dataclass(eq=False, repr=False)
-class GetStatsRequest(betterproto.Message):
-    """GetStats request"""
-
-    request_id: str = betterproto.string_field(1)
-    """
-    Namespace for tenant isolation (optional; empty string = default).
-     Tenant-id comes from auth (JWT/mTLS), not from this request.
-    """
-
-    namespace: str = betterproto.string_field(2)
-
-
-@dataclass(eq=False, repr=False)
-class GetStatsResponse(betterproto.Message):
-    """GetStats response"""
-
-    request_id: str = betterproto.string_field(1)
-    """Total number of keys"""
-
-    total_keys: int = betterproto.uint64_field(2)
-    total_size_bytes: int = betterproto.uint64_field(3)
-    """Total size in bytes (approximate)"""
-
-    backend_type: str = betterproto.string_field(4)
-    """Backend type (e.g., "InMemory", "SQLite", "Redis", "PostgreSQL")"""
 
 
 class KeyValueServiceStub(betterproto.ServiceStub):
@@ -635,23 +463,6 @@ class KeyValueServiceStub(betterproto.ServiceStub):
             metadata=metadata,
         )
 
-    async def refresh_ttl(
-        self,
-        refresh_ttl_request: "RefreshTtlRequest",
-        *,
-        timeout: Optional[float] = None,
-        deadline: Optional["Deadline"] = None,
-        metadata: Optional["MetadataLike"] = None
-    ) -> "RefreshTtlResponse":
-        return await self._unary_unary(
-            "/plexspaces.keyvalue.v1.KeyValueService/RefreshTtl",
-            refresh_ttl_request,
-            RefreshTtlResponse,
-            timeout=timeout,
-            deadline=deadline,
-            metadata=metadata,
-        )
-
     async def get_ttl(
         self,
         get_ttl_request: "GetTtlRequest",
@@ -720,57 +531,6 @@ class KeyValueServiceStub(betterproto.ServiceStub):
             metadata=metadata,
         )
 
-    async def clear_prefix(
-        self,
-        clear_prefix_request: "ClearPrefixRequest",
-        *,
-        timeout: Optional[float] = None,
-        deadline: Optional["Deadline"] = None,
-        metadata: Optional["MetadataLike"] = None
-    ) -> "ClearPrefixResponse":
-        return await self._unary_unary(
-            "/plexspaces.keyvalue.v1.KeyValueService/ClearPrefix",
-            clear_prefix_request,
-            ClearPrefixResponse,
-            timeout=timeout,
-            deadline=deadline,
-            metadata=metadata,
-        )
-
-    async def count_prefix(
-        self,
-        count_prefix_request: "CountPrefixRequest",
-        *,
-        timeout: Optional[float] = None,
-        deadline: Optional["Deadline"] = None,
-        metadata: Optional["MetadataLike"] = None
-    ) -> "CountPrefixResponse":
-        return await self._unary_unary(
-            "/plexspaces.keyvalue.v1.KeyValueService/CountPrefix",
-            count_prefix_request,
-            CountPrefixResponse,
-            timeout=timeout,
-            deadline=deadline,
-            metadata=metadata,
-        )
-
-    async def get_stats(
-        self,
-        get_stats_request: "GetStatsRequest",
-        *,
-        timeout: Optional[float] = None,
-        deadline: Optional["Deadline"] = None,
-        metadata: Optional["MetadataLike"] = None
-    ) -> "GetStatsResponse":
-        return await self._unary_unary(
-            "/plexspaces.keyvalue.v1.KeyValueService/GetStats",
-            get_stats_request,
-            GetStatsResponse,
-            timeout=timeout,
-            deadline=deadline,
-            metadata=metadata,
-        )
-
 
 class KeyValueServiceBase(ServiceBase):
 
@@ -804,11 +564,6 @@ class KeyValueServiceBase(ServiceBase):
     ) -> "PutWithTtlResponse":
         raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
 
-    async def refresh_ttl(
-        self, refresh_ttl_request: "RefreshTtlRequest"
-    ) -> "RefreshTtlResponse":
-        raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
-
     async def get_ttl(self, get_ttl_request: "GetTtlRequest") -> "GetTtlResponse":
         raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
 
@@ -823,21 +578,6 @@ class KeyValueServiceBase(ServiceBase):
     async def decrement(
         self, decrement_request: "DecrementRequest"
     ) -> "DecrementResponse":
-        raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
-
-    async def clear_prefix(
-        self, clear_prefix_request: "ClearPrefixRequest"
-    ) -> "ClearPrefixResponse":
-        raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
-
-    async def count_prefix(
-        self, count_prefix_request: "CountPrefixRequest"
-    ) -> "CountPrefixResponse":
-        raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
-
-    async def get_stats(
-        self, get_stats_request: "GetStatsRequest"
-    ) -> "GetStatsResponse":
         raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
 
     async def __rpc_get(
@@ -896,13 +636,6 @@ class KeyValueServiceBase(ServiceBase):
         response = await self.put_with_ttl(request)
         await stream.send_message(response)
 
-    async def __rpc_refresh_ttl(
-        self, stream: "grpclib.server.Stream[RefreshTtlRequest, RefreshTtlResponse]"
-    ) -> None:
-        request = await stream.recv_message()
-        response = await self.refresh_ttl(request)
-        await stream.send_message(response)
-
     async def __rpc_get_ttl(
         self, stream: "grpclib.server.Stream[GetTtlRequest, GetTtlResponse]"
     ) -> None:
@@ -929,27 +662,6 @@ class KeyValueServiceBase(ServiceBase):
     ) -> None:
         request = await stream.recv_message()
         response = await self.decrement(request)
-        await stream.send_message(response)
-
-    async def __rpc_clear_prefix(
-        self, stream: "grpclib.server.Stream[ClearPrefixRequest, ClearPrefixResponse]"
-    ) -> None:
-        request = await stream.recv_message()
-        response = await self.clear_prefix(request)
-        await stream.send_message(response)
-
-    async def __rpc_count_prefix(
-        self, stream: "grpclib.server.Stream[CountPrefixRequest, CountPrefixResponse]"
-    ) -> None:
-        request = await stream.recv_message()
-        response = await self.count_prefix(request)
-        await stream.send_message(response)
-
-    async def __rpc_get_stats(
-        self, stream: "grpclib.server.Stream[GetStatsRequest, GetStatsResponse]"
-    ) -> None:
-        request = await stream.recv_message()
-        response = await self.get_stats(request)
         await stream.send_message(response)
 
     def __mapping__(self) -> Dict[str, grpclib.const.Handler]:
@@ -1002,12 +714,6 @@ class KeyValueServiceBase(ServiceBase):
                 PutWithTtlRequest,
                 PutWithTtlResponse,
             ),
-            "/plexspaces.keyvalue.v1.KeyValueService/RefreshTtl": grpclib.const.Handler(
-                self.__rpc_refresh_ttl,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                RefreshTtlRequest,
-                RefreshTtlResponse,
-            ),
             "/plexspaces.keyvalue.v1.KeyValueService/GetTtl": grpclib.const.Handler(
                 self.__rpc_get_ttl,
                 grpclib.const.Cardinality.UNARY_UNARY,
@@ -1031,23 +737,5 @@ class KeyValueServiceBase(ServiceBase):
                 grpclib.const.Cardinality.UNARY_UNARY,
                 DecrementRequest,
                 DecrementResponse,
-            ),
-            "/plexspaces.keyvalue.v1.KeyValueService/ClearPrefix": grpclib.const.Handler(
-                self.__rpc_clear_prefix,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                ClearPrefixRequest,
-                ClearPrefixResponse,
-            ),
-            "/plexspaces.keyvalue.v1.KeyValueService/CountPrefix": grpclib.const.Handler(
-                self.__rpc_count_prefix,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                CountPrefixRequest,
-                CountPrefixResponse,
-            ),
-            "/plexspaces.keyvalue.v1.KeyValueService/GetStats": grpclib.const.Handler(
-                self.__rpc_get_stats,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                GetStatsRequest,
-                GetStatsResponse,
             ),
         }

@@ -54,7 +54,8 @@
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use plexspaces_common::{RequestContext, RequestContextExt};
-use plexspaces_keyvalue::{KeyValueStore, SqliteKVStore};
+use plexspaces_common::KeyValueStore;
+use plexspaces_keyvalue::sql::SqlKVStore;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -79,11 +80,11 @@ fn test_ctx() -> RequestContext {
 }
 
 /// In-process KV for benchmarks (SQLite `:memory:`).
-fn new_sqlite_memory(rt: &Runtime) -> Arc<SqliteKVStore> {
+fn new_sqlite_memory(rt: &Runtime) -> Arc<SqlKVStore> {
     Arc::new(rt.block_on(async {
-        SqliteKVStore::new(":memory:")
+        SqlKVStore::new_sqlite("sqlite::memory:")
             .await
-            .expect("SqliteKVStore :memory:")
+            .expect("SqlKVStore :memory:")
     }))
 }
 
@@ -95,8 +96,6 @@ struct BenchConfig {
     small_value_size: usize,
     /// Medium value size (10 KB)
     medium_value_size: usize,
-    /// Large value size (1 MB)
-    large_value_size: usize,
 }
 
 impl Default for BenchConfig {
@@ -105,7 +104,6 @@ impl Default for BenchConfig {
             operation_count: 1000,
             small_value_size: 100,
             medium_value_size: 10 * 1024,
-            large_value_size: 1024 * 1024,
         }
     }
 }
@@ -279,9 +277,9 @@ fn bench_bulk_put(c: &mut Criterion) {
             let value = value.clone();
             async move {
                 let store = Arc::new(
-                    SqliteKVStore::new(":memory:")
+                    SqlKVStore::new_sqlite("sqlite::memory:")
                         .await
-                        .expect("SqliteKVStore :memory:"),
+                        .expect("SqlKVStore :memory:"),
                 );
                 let ctx = test_ctx();
                 for i in 0..config.operation_count {
@@ -481,7 +479,7 @@ fn bench_prefix_scan(c: &mut Criterion) {
                     let ctx = test_ctx();
 
                     async move {
-                        let keys = store.list(&ctx, "prefix-a:").await.unwrap();
+                        let keys = store.list_keys(&ctx, "prefix-a:").await.unwrap();
                         black_box(keys);
                     }
                 });

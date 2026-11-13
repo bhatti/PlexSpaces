@@ -16,11 +16,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Channel trait and error types
+//! Channel trait (with the queue contract), capabilities and error types
 
+use crate::scope::ChannelScope;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use plexspaces_proto::channel::v1::{ChannelConfig, ChannelProvider, ChannelStats};
+use plexspaces_common::RequestContext;
+use plexspaces_proto::channel::v1::{
+    ChannelConfig, ChannelErrorCode, ChannelProvider, ChannelStats, DeliveryGuarantee,
+};
 use plexspaces_proto::common::v1::Message;
 use std::time::Duration;
 use thiserror::Error;
@@ -59,12 +63,15 @@ pub enum ChannelError {
     /// Internal error
     #[error("Internal error: {0}")]
     InternalError(String),
+
+    /// The backend does not implement the requested capability (see [`ChannelCapabilities`])
+    #[error("Not supported: {0}")]
+    NotSupported(String),
 }
 
 impl ChannelError {
     /// Returns the proto error code for this error variant.
-    pub fn code(&self) -> plexspaces_proto::channel::v1::ChannelErrorCode {
-        use plexspaces_proto::channel::v1::ChannelErrorCode;
+    pub fn code(&self) -> ChannelErrorCode {
         match self {
             ChannelError::ChannelFull(_) => ChannelErrorCode::ChannelErrorFull,
             ChannelError::ChannelClosed(_) => ChannelErrorCode::ChannelErrorClosed,
@@ -73,6 +80,7 @@ impl ChannelError {
             ChannelError::InvalidConfiguration(_) => {
                 ChannelErrorCode::ChannelErrorInvalidConfiguration
             }
+            ChannelError::NotSupported(_) => ChannelErrorCode::ChannelErrorNotSupported,
             ChannelError::BackendError(_)
             | ChannelError::SerializationError(_)
             | ChannelError::InternalError(_) => ChannelErrorCode::ChannelErrorUnspecified,
@@ -84,6 +92,42 @@ impl ChannelError {
 pub type ChannelResult<T> = Result<T, ChannelError>;
 
 const DEFAULT_MAX_RETRIES: u32 = 3;
+
+/// Visibility timeout used when `ChannelConfig.visibility_timeout` is unset.
+pub const DEFAULT_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Smallest accepted visibility timeout.
+pub const MIN_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Largest accepted visibility timeout (the SQS limit of 12 hours).
+pub const MAX_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// How long a received message stays claimed, from `ChannelConfig.visibility_timeout`.
+///
+/// Unset (or zero) selects [`DEFAULT_VISIBILITY_TIMEOUT`].
+///
+/// ## Errors
+/// - [`ChannelError::InvalidConfiguration`]: negative, below [`MIN_VISIBILITY_TIMEOUT`] or above
+///   [`MAX_VISIBILITY_TIMEOUT`]
+pub fn visibility_timeout_from_config(config: &ChannelConfig) -> ChannelResult<Duration> {
+    let Some(proto) = config.visibility_timeout.as_ref() else {
+        return Ok(DEFAULT_VISIBILITY_TIMEOUT);
+    };
+    if proto.seconds == 0 && proto.nanos == 0 {
+        return Ok(DEFAULT_VISIBILITY_TIMEOUT);
+    }
+    let timeout = u64::try_from(proto.seconds)
+        .ok()
+        .zip(u32::try_from(proto.nanos).ok())
+        .map(|(seconds, nanos)| Duration::new(seconds, nanos))
+        .filter(|t| (MIN_VISIBILITY_TIMEOUT..=MAX_VISIBILITY_TIMEOUT).contains(t));
+    timeout.ok_or_else(|| {
+        ChannelError::InvalidConfiguration(format!(
+            "visibility_timeout must be between {MIN_VISIBILITY_TIMEOUT:?} and \
+             {MAX_VISIBILITY_TIMEOUT:?}"
+        ))
+    })
+}
 
 /// Extract max retry attempts from a ChannelConfig's retry_policy.
 pub fn max_retries_from_config(config: &ChannelConfig) -> u32 {
@@ -105,6 +149,38 @@ pub fn max_retries_from_config(config: &ChannelConfig) -> u32 {
 /// - **Async**: All operations are async for non-blocking I/O
 /// - **Generic Backend**: Implementations can use any transport (memory, network, disk)
 /// - **Proto-Based**: All types come from channel.proto for RPC compatibility
+///
+/// ## Queue contract
+/// Every provider with [`ChannelCapabilities::explicit_ack`] implements the same
+/// claim/ack/nack protocol (SQS and RabbitMQ style), so consumers behave identically on
+/// in-memory, SQL, Redis, SQS and (with the limits in its docs) Kafka channels:
+///
+/// | Step | Effect |
+/// |------|--------|
+/// | `receive` / `try_receive` | **Claims** each returned message for the channel's visibility timeout ([`visibility_timeout_from_config`]). A claimed message is invisible to every other consumer, so any number of competing consumers may read one channel (where [`ChannelCapabilities::competing_consumers`]). |
+/// | `ack` | Deletes the message. |
+/// | `nack(requeue = true)` | The message is visible again at once (after `delay` where supported) with `delivery_count + 1`. |
+/// | `nack(requeue = false)` | Dead-letters the message when `dlq_enabled`, otherwise drops it (counted in the `dropped` outcome). |
+/// | claim not settled in time | When the visibility timeout expires the message becomes visible again with `delivery_count + 1`. |
+/// | retry budget | A nack or expiry of a message already delivered `max_retries_from_config` times dead-letters (or drops) it instead of redelivering. |
+/// | `ack` / `nack` without a live claim | [`ChannelError::MessageNotFound`]: the id is unknown, was already settled, or its claim expired. Acting on an expired claim fails even if nobody re-claimed the message, so the outcome never depends on timing luck. |
+///
+/// `delivery_count` of a received message is the number of earlier deliveries that were nacked
+/// or expired (0 on the first delivery). Ordering is best-effort FIFO: messages are claimed in
+/// send order and a redelivered message returns to its original position where the provider
+/// allows it.
+///
+/// ### At-least-once means idempotent consumers
+/// A consumer that finishes its work but crashes (or is slower than the visibility timeout)
+/// before `ack` sees the message again, and a late `ack` or `nack` from a consumer whose claim
+/// was re-claimed by another acts on the new claim. No message is lost, but any message may be
+/// delivered more than once: handlers must be idempotent (key side effects on the message id
+/// or `idempotency_key`).
+///
+/// ### In-memory channels and `delivery`
+/// An in-memory channel claims only when its config asks for
+/// `DeliveryGuarantee::DeliveryGuaranteeAtLeastOnce`; with the default (at-most-once) `receive` consumes the
+/// message and `ack`/`nack` are no-ops.
 ///
 /// ## Invariants
 /// - Channel name must be unique within a node
@@ -146,11 +222,15 @@ pub trait Channel: Send + Sync {
 
     /// Receive messages from the channel (blocking until available)
     ///
+    /// On channels with [`ChannelCapabilities::explicit_ack`] every returned message is
+    /// **claimed**: invisible to other consumers until it is acked, nacked, or the visibility
+    /// timeout expires and it is redelivered (see the queue contract on [`Channel`]).
+    ///
     /// ## Arguments
     /// * `max_messages` - Maximum number of messages to receive (1 for single message)
     ///
     /// ## Returns
-    /// Vector of messages (may be empty if timeout)
+    /// Vector of claimed messages (may be empty if timeout)
     ///
     /// ## Errors
     /// - [`ChannelError::ChannelClosed`]: Channel has been closed
@@ -163,6 +243,8 @@ pub trait Channel: Send + Sync {
     async fn receive(&self, max_messages: u32) -> ChannelResult<Vec<Message>>;
 
     /// Try to receive messages without blocking
+    ///
+    /// Claims the returned messages exactly like [`Channel::receive`].
     ///
     /// ## Arguments
     /// * `max_messages` - Maximum number of messages to receive
@@ -214,25 +296,38 @@ pub trait Channel: Send + Sync {
     /// Acknowledge message processing (for at-least-once delivery)
     ///
     /// ## Arguments
-    /// * `message_id` - ID of message to acknowledge
+    /// * `message_id` - ID of the received message to acknowledge
     ///
     /// ## Returns
-    /// `Ok(())` if acknowledged successfully
+    /// `Ok(())` if the message was deleted
     ///
     /// ## Design Notes
-    /// Required for at-least-once delivery guarantee. Messages not acknowledged
-    /// within timeout will be redelivered.
+    /// Deletes the message. Messages not acknowledged within the visibility timeout are
+    /// redelivered, so consumers must be idempotent.
+    ///
+    /// ## Errors
+    /// - [`ChannelError::MessageNotFound`]: no live claim for `message_id` (unknown, already
+    ///   settled, or the claim expired)
+    /// - [`ChannelError::NotSupported`]: the backend has no per-message acknowledgement
+    ///   (`ChannelCapabilities::explicit_ack` is false) and cannot make `ack` meaningful.
+    ///   In-memory channels configured for at-most-once delivery accept `ack` as a no-op.
     async fn ack(&self, message_id: &str) -> ChannelResult<()>;
 
     /// Negative acknowledge (requeue message for retry)
     ///
     /// ## Arguments
     /// * `message_id` - ID of message to nack
-    /// * `requeue` - Whether to requeue message (true) or send to DLQ (false)
+    /// * `requeue` - Whether to requeue message (true) or dead-letter it (false; dropped when
+    ///   `dlq_enabled` is off). A requeue past the retry budget dead-letters as well.
     /// * `delay` - Optional delay before the message becomes eligible for re-delivery.
     ///   When set, the backend stores `send_at = now + delay` and the dequeue query
-    ///   skips the message until that timestamp is reached. Backends that do not
-    ///   support delayed redelivery (Kafka, SQS, NATS, etc.) ignore this parameter.
+    ///   skips the message until that timestamp is reached. Backends whose
+    ///   [`ChannelCapabilities::delayed_redelivery`] is false ignore this parameter.
+    ///
+    /// ## Errors
+    /// - [`ChannelError::MessageNotFound`]: no live claim for `message_id`
+    /// - [`ChannelError::NotSupported`]: `requeue` is false (dead-letter) or true on a backend
+    ///   that cannot redeliver or dead-letter (see [`capabilities`]).
     async fn nack(&self, message_id: &str, requeue: bool, delay: Option<Duration>) -> ChannelResult<()>;
 
     /// Get channel statistics
@@ -257,109 +352,248 @@ pub trait Channel: Send + Sync {
     fn get_config(&self) -> &ChannelConfig;
 }
 
-/// Helper to create appropriate channel based on backend type
+/// What a backend can do beyond send and receive.
 ///
 /// ## Purpose
-/// Factory function for creating channel instances based on configuration.
+/// Makes backend limits explicit. [`create_channel`] rejects configurations that request a
+/// capability the provider lacks, and backends return [`ChannelError::NotSupported`] when a
+/// caller uses one anyway, so nothing is silently ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelCapabilities {
+    /// A message sent before any consumer exists is retained for the first consumer (queue
+    /// semantics). When false the channel is live fan-out: only consumers subscribed at send
+    /// time see a message.
+    pub queued: bool,
+    /// Received messages stay in flight until [`Channel::ack`]ed and are redelivered otherwise.
+    pub explicit_ack: bool,
+    /// Any number of consumers may read one channel concurrently; a claimed message goes to
+    /// exactly one of them at a time.
+    pub competing_consumers: bool,
+    /// A claim that is neither acked nor nacked expires after the visibility timeout and the
+    /// message is redelivered. When false, only a restart of the consumer redelivers.
+    pub claim_expiry: bool,
+    /// [`Channel::nack`] can redeliver the message (`requeue = true`).
+    pub redelivery: bool,
+    /// [`Channel::nack`] can move the message to a dead-letter queue (`requeue = false`).
+    pub dead_letter: bool,
+    /// [`Channel::nack`] honours the redelivery `delay`.
+    pub delayed_redelivery: bool,
+    /// [`Channel::subscribe`] and [`Channel::publish`] are implemented.
+    pub publish_subscribe: bool,
+    /// Messages survive a restart of the process that sent them.
+    pub durable: bool,
+}
+
+// Capability table, one const per provider family. Each row is spelled out in full (no
+// builder or shared base beyond `NONE`) because the differences between rows are the
+// semantics; deduplicating them would hide which provider lacks which guarantee.
+const NONE: ChannelCapabilities = ChannelCapabilities {
+    queued: false,
+    explicit_ack: false,
+    competing_consumers: false,
+    claim_expiry: false,
+    redelivery: false,
+    dead_letter: false,
+    delayed_redelivery: false,
+    publish_subscribe: false,
+    durable: false,
+};
+
+const IN_MEMORY: ChannelCapabilities = ChannelCapabilities {
+    queued: true,
+    explicit_ack: true,
+    competing_consumers: true,
+    claim_expiry: true,
+    redelivery: true,
+    dead_letter: true,
+    publish_subscribe: true,
+    ..NONE
+};
+
+/// Live fan-out transports: only publish/subscribe.
+const FAN_OUT: ChannelCapabilities = ChannelCapabilities {
+    publish_subscribe: true,
+    ..NONE
+};
+
+const SQL: ChannelCapabilities = ChannelCapabilities {
+    queued: true,
+    explicit_ack: true,
+    competing_consumers: true,
+    claim_expiry: true,
+    redelivery: true,
+    dead_letter: true,
+    delayed_redelivery: true,
+    durable: true,
+    ..NONE
+};
+
+const REDIS: ChannelCapabilities = ChannelCapabilities {
+    queued: true,
+    explicit_ack: true,
+    competing_consumers: true,
+    claim_expiry: true,
+    redelivery: true,
+    dead_letter: true,
+    publish_subscribe: true,
+    durable: true,
+    ..NONE
+};
+
+/// One consumer per topic: partitions are assigned manually and unacked records are
+/// redelivered when the consumer restarts, not on a timeout.
+const KAFKA: ChannelCapabilities = ChannelCapabilities {
+    queued: true,
+    explicit_ack: true,
+    redelivery: true,
+    dead_letter: true,
+    publish_subscribe: true,
+    durable: true,
+    ..NONE
+};
+
+const SQS: ChannelCapabilities = ChannelCapabilities {
+    queued: true,
+    explicit_ack: true,
+    competing_consumers: true,
+    claim_expiry: true,
+    redelivery: true,
+    dead_letter: true,
+    delayed_redelivery: true,
+    durable: true,
+    ..NONE
+};
+
+/// Capabilities of `provider`.
+pub fn capabilities(provider: ChannelProvider) -> ChannelCapabilities {
+    use ChannelProvider::*;
+    match provider {
+        ChannelProviderInMemory => IN_MEMORY,
+        ChannelProviderUdp | ChannelProviderNats | ChannelProviderProcessGroup
+        | ChannelProviderCustom => FAN_OUT,
+        ChannelProviderSqlite | ChannelProviderPostgres => SQL,
+        ChannelProviderRedis => REDIS,
+        ChannelProviderKafka => KAFKA,
+        ChannelProviderSqs => SQS,
+    }
+}
+
+/// Rejects configurations the provider cannot honour.
+fn validate_config(config: &ChannelConfig) -> ChannelResult<()> {
+    if config.name.is_empty() {
+        return Err(ChannelError::InvalidConfiguration(
+            "channel name must not be empty".to_string(),
+        ));
+    }
+    let caps = capabilities(config.provider());
+    if config.dlq_enabled && !caps.dead_letter {
+        return Err(ChannelError::InvalidConfiguration(format!(
+            "{:?} channels cannot dead-letter messages; unset dlq_enabled",
+            config.provider()
+        )));
+    }
+    if config.dlq_enabled && config.dead_letter_queue.is_empty() {
+        return Err(ChannelError::InvalidConfiguration(
+            "dlq_enabled requires dead_letter_queue to name the dead-letter queue".to_string(),
+        ));
+    }
+    visibility_timeout_from_config(config)?;
+    if config.delivery() == DeliveryGuarantee::DeliveryGuaranteeExactlyOnce {
+        return Err(ChannelError::InvalidConfiguration(
+            "exactly-once delivery is not implemented by any channel backend".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Builds the backend for `$feature` or reports that the feature is disabled.
+macro_rules! feature_backend {
+    ($feature:literal, $name:literal, $build:expr) => {{
+        #[cfg(feature = $feature)]
+        {
+            Ok(Box::new($build.await?) as Box<dyn Channel>)
+        }
+        #[cfg(not(feature = $feature))]
+        {
+            Err(ChannelError::InvalidConfiguration(format!(
+                "{} backend not enabled. Enable the '{}' feature.",
+                $name, $feature
+            )))
+        }
+    }};
+}
+
+/// Creates a channel for the tenant and namespace of `ctx`.
+///
+/// ## Purpose
+/// Factory function for creating channel instances based on configuration. Backend names
+/// (Redis keys, topics, subjects, queues, SQL rows) are derived from the scope of `ctx`
+/// and the channel name, so channels of different tenants or namespaces never share state.
 ///
 /// ## Arguments
+/// * `ctx` - Request context supplying tenant and namespace
 /// * `config` - Channel configuration specifying backend and parameters
 ///
 /// ## Returns
 /// Boxed channel implementation
 ///
 /// ## Errors
-/// - [`ChannelError::InvalidConfiguration`]: Invalid backend or parameters
+/// - [`ChannelError::InvalidConfiguration`]: Invalid backend or parameters, or a requested
+///   capability (dead-lettering, exactly-once) the provider does not have
 /// - [`ChannelError::BackendError`]: Backend initialization failed
 ///
 /// ## Examples
 /// ```rust,no_run
 /// # use plexspaces_channel::*;
+/// # use plexspaces_common::{RequestContext, RequestContextExt};
 /// # use plexspaces_proto::channel::v1::*;
 /// # async fn example() -> ChannelResult<()> {
+/// let ctx = RequestContext::new_without_auth("tenant".to_string(), "ns".to_string());
 /// let config = ChannelConfig {
 ///     name: "my-channel".to_string(),
 ///     provider: ChannelProvider::ChannelProviderInMemory as i32,
 ///     capacity: 100,
 ///     ..Default::default()
 /// };
-/// let channel = create_channel(config).await?;
+/// let channel = create_channel(&ctx, config).await?;
 /// # Ok(())
 /// # }
 /// ```
-pub async fn create_channel(config: ChannelConfig) -> ChannelResult<Box<dyn Channel>> {
-    use crate::InMemoryChannel;
-
+pub async fn create_channel(
+    ctx: &RequestContext,
+    config: ChannelConfig,
+) -> ChannelResult<Box<dyn Channel>> {
+    validate_config(&config)?;
+    let scope = ChannelScope::from_context(ctx)?;
     match config.provider() {
         ChannelProvider::ChannelProviderInMemory => {
-            let channel = InMemoryChannel::new(config).await?;
-            Ok(Box::new(channel))
+            Ok(Box::new(crate::InMemoryChannel::new(&scope, config).await?))
         }
-        #[cfg(feature = "redis-backend")]
         ChannelProvider::ChannelProviderRedis => {
-            use crate::RedisChannel;
-            let channel = RedisChannel::new(config).await?;
-            Ok(Box::new(channel))
+            feature_backend!("redis-backend", "Redis", crate::RedisChannel::new(&scope, config))
         }
-        #[cfg(not(feature = "redis-backend"))]
-        ChannelProvider::ChannelProviderRedis => Err(ChannelError::InvalidConfiguration(
-            "Redis backend not enabled. Enable 'redis-backend' feature.".to_string(),
-        )),
-        #[cfg(feature = "kafka-backend")]
         ChannelProvider::ChannelProviderKafka => {
-            use crate::KafkaChannel;
-            let channel = KafkaChannel::new(config).await?;
-            Ok(Box::new(channel))
+            feature_backend!("kafka-backend", "Kafka", crate::KafkaChannel::new(&scope, config))
         }
-        #[cfg(not(feature = "kafka-backend"))]
-        ChannelProvider::ChannelProviderKafka => Err(ChannelError::InvalidConfiguration(
-            "Kafka backend not enabled. Enable 'kafka-backend' feature.".to_string(),
-        )),
-        #[cfg(feature = "nats-backend")]
         ChannelProvider::ChannelProviderNats => {
-            use crate::NatsChannel;
-            let channel = NatsChannel::new(config).await?;
-            Ok(Box::new(channel))
+            feature_backend!("nats-backend", "NATS", crate::NatsChannel::new(&scope, config))
         }
-        #[cfg(not(feature = "nats-backend"))]
-        ChannelProvider::ChannelProviderNats => Err(ChannelError::InvalidConfiguration(
-            "NATS backend not enabled. Enable 'nats-backend' feature.".to_string(),
-        )),
-        #[cfg(feature = "sqlite-backend")]
         ChannelProvider::ChannelProviderSqlite => {
-            use crate::SqliteChannel;
-            let channel = SqliteChannel::new(config).await?;
-            Ok(Box::new(channel))
+            feature_backend!("sqlite-backend", "SQLite", crate::SqlChannel::open_sqlite(&scope, config))
         }
-        #[cfg(not(feature = "sqlite-backend"))]
-        ChannelProvider::ChannelProviderSqlite => Err(ChannelError::InvalidConfiguration(
-            "SQLite backend not enabled. Enable 'sqlite-backend' feature.".to_string(),
-        )),
-        #[cfg(feature = "sqs-backend")]
         ChannelProvider::ChannelProviderSqs => {
-            use crate::SQSChannel;
-            let channel = SQSChannel::new(config).await?;
-            Ok(Box::new(channel))
+            feature_backend!("sqs-backend", "SQS", crate::SQSChannel::new(&scope, config))
         }
-        #[cfg(not(feature = "sqs-backend"))]
-        ChannelProvider::ChannelProviderSqs => Err(ChannelError::InvalidConfiguration(
-            "SQS backend not enabled. Enable 'sqs-backend' feature.".to_string(),
-        )),
-        #[cfg(feature = "udp-backend")]
         ChannelProvider::ChannelProviderUdp => {
-            use crate::UdpChannel;
-            let channel = UdpChannel::new(config).await?;
-            Ok(Box::new(channel))
+            feature_backend!("udp-backend", "UDP", crate::UdpChannel::new(&scope, config))
         }
-        #[cfg(not(feature = "udp-backend"))]
-        ChannelProvider::ChannelProviderUdp => Err(ChannelError::InvalidConfiguration(
-            "UDP backend not enabled. Enable 'udp-backend' feature.".to_string(),
-        )),
         ChannelProvider::ChannelProviderProcessGroup => Err(ChannelError::InvalidConfiguration(
-            "ProcessGroup backend requires ServiceLocator. Use ProcessGroupChannel::new() directly.".to_string(),
+            "ProcessGroup channels need a ProcessGroupService; use ProcessGroupChannel::new()"
+                .to_string(),
         )),
         ChannelProvider::ChannelProviderPostgres => Err(ChannelError::InvalidConfiguration(
-            "PostgreSQL backend not yet implemented.".to_string(),
+            "PostgreSQL channels share the node's pool; obtain them from the SQL ChannelRepository"
+                .to_string(),
         )),
         ChannelProvider::ChannelProviderCustom => Err(ChannelError::InvalidConfiguration(
             "Custom backend requires manual instantiation".to_string(),
@@ -367,39 +601,162 @@ pub async fn create_channel(config: ChannelConfig) -> ChannelResult<Box<dyn Chan
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plexspaces_proto::channel::v1::{DeliveryGuarantee, OrderingGuarantee};
+    use plexspaces_common::RequestContextExt;
+    use plexspaces_proto::channel::v1::OrderingGuarantee;
 
-    #[tokio::test]
-    async fn test_create_channel_in_memory() {
-        let config = ChannelConfig {
-            name: "test-channel".to_string(),
+    fn ctx() -> RequestContext {
+        RequestContext::new_without_auth("tenant".to_string(), "ns".to_string())
+    }
+
+    fn in_memory(name: &str) -> ChannelConfig {
+        ChannelConfig {
+            name: name.to_string(),
             provider: ChannelProvider::ChannelProviderInMemory as i32,
             capacity: 10,
             delivery: DeliveryGuarantee::DeliveryGuaranteeAtLeastOnce as i32,
             ordering: OrderingGuarantee::OrderingGuaranteeFifo as i32,
             ..Default::default()
-        };
+        }
+    }
 
-        let result = create_channel(config).await;
-        assert!(result.is_ok());
-
-        let channel = result.unwrap();
+    #[tokio::test]
+    async fn creates_in_memory_channel() {
+        let channel = create_channel(&ctx(), in_memory("test-channel")).await.unwrap();
         assert!(!channel.is_closed());
     }
 
     #[tokio::test]
-    async fn test_create_channel_kafka_not_implemented() {
+    async fn rejects_dead_lettering_on_a_provider_without_it() {
         let config = ChannelConfig {
-            name: "test-channel".to_string(),
-            provider: ChannelProvider::ChannelProviderKafka as i32,
-            ..Default::default()
+            provider: ChannelProvider::ChannelProviderUdp as i32,
+            dlq_enabled: true,
+            dead_letter_queue: "dlq".to_string(),
+            ..in_memory("q")
         };
+        let err = create_channel(&ctx(), config).await.err().unwrap();
+        assert!(matches!(err, ChannelError::InvalidConfiguration(m) if m.contains("dead-letter")));
+    }
 
-        let result = create_channel(config).await;
-        assert!(matches!(result, Err(ChannelError::InvalidConfiguration(_))));
+    #[tokio::test]
+    async fn rejects_dlq_without_a_queue_name_exactly_once_and_empty_names() {
+        let sqlite = ChannelConfig {
+            provider: ChannelProvider::ChannelProviderSqlite as i32,
+            dlq_enabled: true,
+            ..in_memory("q")
+        };
+        assert!(matches!(
+            validate_config(&sqlite),
+            Err(ChannelError::InvalidConfiguration(m)) if m.contains("dead_letter_queue")
+        ));
+        let exactly_once = ChannelConfig {
+            delivery: DeliveryGuarantee::DeliveryGuaranteeExactlyOnce as i32,
+            ..in_memory("q")
+        };
+        assert!(validate_config(&exactly_once).is_err());
+        assert!(validate_config(&in_memory("")).is_err());
+    }
+
+    #[tokio::test]
+    async fn providers_needing_external_wiring_are_rejected_with_guidance() {
+        for provider in [
+            ChannelProvider::ChannelProviderProcessGroup,
+            ChannelProvider::ChannelProviderPostgres,
+            ChannelProvider::ChannelProviderCustom,
+        ] {
+            let config = ChannelConfig {
+                provider: provider.clone() as i32,
+                ..in_memory("q")
+            };
+            let err = create_channel(&ctx(), config).await.err().unwrap();
+            assert!(matches!(err, ChannelError::InvalidConfiguration(_)), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn not_supported_maps_to_its_proto_code() {
+        assert_eq!(
+            ChannelError::NotSupported("x".into()).code(),
+            ChannelErrorCode::ChannelErrorNotSupported
+        );
+    }
+
+    #[test]
+    fn only_backends_with_ack_can_dead_letter_or_share_a_channel() {
+        assert!(capabilities(ChannelProvider::ChannelProviderSqlite).dead_letter);
+        assert!(capabilities(ChannelProvider::ChannelProviderInMemory).competing_consumers);
+        assert!(!capabilities(ChannelProvider::ChannelProviderNats).explicit_ack);
+        let kafka = capabilities(ChannelProvider::ChannelProviderKafka);
+        assert!(kafka.explicit_ack && !kafka.competing_consumers && !kafka.claim_expiry);
+    }
+
+    #[test]
+    fn capability_table_covers_every_provider() {
+        use ChannelProvider::*;
+        // Columns: queued, explicit_ack, competing_consumers, claim_expiry, redelivery,
+        // dead_letter, delayed_redelivery, publish_subscribe, durable.
+        let table = [
+            (ChannelProviderInMemory, [1, 1, 1, 1, 1, 1, 0, 1, 0]),
+            (ChannelProviderUdp, [0, 0, 0, 0, 0, 0, 0, 1, 0]),
+            (ChannelProviderNats, [0, 0, 0, 0, 0, 0, 0, 1, 0]),
+            (ChannelProviderProcessGroup, [0, 0, 0, 0, 0, 0, 0, 1, 0]),
+            (ChannelProviderCustom, [0, 0, 0, 0, 0, 0, 0, 1, 0]),
+            (ChannelProviderSqlite, [1, 1, 1, 1, 1, 1, 1, 0, 1]),
+            (ChannelProviderPostgres, [1, 1, 1, 1, 1, 1, 1, 0, 1]),
+            (ChannelProviderRedis, [1, 1, 1, 1, 1, 1, 0, 1, 1]),
+            (ChannelProviderKafka, [1, 1, 0, 0, 1, 1, 0, 1, 1]),
+            (ChannelProviderSqs, [1, 1, 1, 1, 1, 1, 1, 0, 1]),
+        ];
+        for (provider, expected) in table {
+            let c = capabilities(provider.clone());
+            let actual = [
+                c.queued,
+                c.explicit_ack,
+                c.competing_consumers,
+                c.claim_expiry,
+                c.redelivery,
+                c.dead_letter,
+                c.delayed_redelivery,
+                c.publish_subscribe,
+                c.durable,
+            ]
+            .map(u8::from);
+            assert_eq!(actual, expected, "{provider:?}");
+        }
+    }
+
+    fn with_visibility(seconds: i64, nanos: i32) -> ChannelConfig {
+        ChannelConfig {
+            visibility_timeout: Some(prost_types::Duration { seconds, nanos }),
+            ..in_memory("q")
+        }
+    }
+
+    #[test]
+    fn visibility_timeout_defaults_and_is_range_checked() {
+        assert_eq!(
+            visibility_timeout_from_config(&in_memory("q")).unwrap(),
+            DEFAULT_VISIBILITY_TIMEOUT
+        );
+        assert_eq!(
+            visibility_timeout_from_config(&with_visibility(0, 0)).unwrap(),
+            DEFAULT_VISIBILITY_TIMEOUT
+        );
+        assert_eq!(
+            visibility_timeout_from_config(&with_visibility(5, 500_000_000)).unwrap(),
+            Duration::from_millis(5500)
+        );
+        for (seconds, nanos) in [(0, 500_000_000), (43_201, 0), (-5, 0), (5, -1)] {
+            let err = visibility_timeout_from_config(&with_visibility(seconds, nanos)).unwrap_err();
+            assert!(matches!(err, ChannelError::InvalidConfiguration(_)), "{seconds}.{nanos}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_channel_rejects_an_out_of_range_visibility_timeout() {
+        let err = create_channel(&ctx(), with_visibility(100_000, 0)).await.err().unwrap();
+        assert!(matches!(err, ChannelError::InvalidConfiguration(m) if m.contains("visibility_timeout")));
     }
 }

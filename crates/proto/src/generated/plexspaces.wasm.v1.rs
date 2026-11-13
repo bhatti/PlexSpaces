@@ -167,132 +167,49 @@ pub struct ResourceLimits {
     #[prost(uint32, tag="6")]
     pub max_pooled_instances: u32,
 }
-/// WASI capabilities for WASM actors
-///
-/// ## Purpose
-/// Defines what host resources a WASM actor can access. Based on WASI Preview 2
-/// capability-based security model.
-///
-/// ## Why This Exists
-/// - **Principle of Least Privilege**: Actors only get capabilities they need
-/// - **Facets Pattern Revival**: JavaNow-inspired capability composition
-/// - **Security**: Sandboxed actors cannot access unauthorized resources
-/// - **Auditing**: Capabilities are explicit and logged
-///
-/// ## Design Notes
-/// - Capabilities are granted at instantiation time (immutable per instance)
-/// - WASI capabilities (filesystem, network, clocks) use WASI standard
-/// - PlexSpaces capabilities (tuplespace, actors) are custom host functions
-/// - Denied by default (opt-in model)
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct WasmCapabilities {
-    /// Allow filesystem access (WASI filesystem interface)
-    ///
-    /// If true, actor can use WASI file operations (open, read, write).
-    /// Paths are virtualized (actor cannot access arbitrary host paths).
-    #[prost(bool, tag="1")]
-    pub allow_filesystem: bool,
-    /// Filesystem root path (if filesystem access allowed)
-    ///
-    /// Actor's root is mapped to this host path (chroot-style).
-    /// Example: "/actors/{actor_id}/data"
-    #[prost(string, tag="2")]
-    pub filesystem_root: ::prost::alloc::string::String,
-    /// Allow network access (WASI sockets interface)
-    ///
-    /// If true, actor can make outbound network connections.
-    /// Inbound connections not supported (actors receive messages via mailbox).
-    #[prost(bool, tag="3")]
-    pub allow_network: bool,
-    /// Allow environment variables (WASI environment interface)
-    ///
-    /// If true, actor can read environment variables.
-    /// Useful for configuration (but TupleSpace config preferred).
-    #[prost(bool, tag="4")]
-    pub allow_env: bool,
-    /// Allow random number generation (WASI random interface)
-    ///
-    /// If true, actor can use cryptographically secure random.
-    /// Generally safe to allow.
-    #[prost(bool, tag="5")]
-    pub allow_random: bool,
-    /// Allow clock access (WASI clocks interface)
-    ///
-    /// If true, actor can read monotonic and wall-clock time.
-    /// Required for timeouts, timestamps.
-    #[prost(bool, tag="6")]
-    pub allow_clocks: bool,
-    /// Allow TupleSpace operations (PlexSpaces-specific)
-    ///
-    /// If true, actor can call host functions: tuplespace_write, tuplespace_read, etc.
-    /// Most actors need this for coordination.
-    #[prost(bool, tag="7")]
-    pub allow_tuplespace: bool,
-    /// Allow actor spawning (PlexSpaces-specific)
-    ///
-    /// If true, actor can spawn new actors via spawn_actor host function.
-    /// Useful for supervisor actors, not needed for leaf actors.
-    #[prost(bool, tag="8")]
-    pub allow_spawn_actors: bool,
-    /// Allow message sending (PlexSpaces-specific)
-    ///
-    /// If true, actor can send messages to other actors via send_message host function.
-    /// Almost all actors need this (inter-actor communication).
-    #[prost(bool, tag="9")]
-    pub allow_send_messages: bool,
-    /// Allow logging (PlexSpaces-specific)
-    ///
-    /// If true, actor can emit logs via log host function.
-    /// Useful for debugging, not required for production actors.
-    #[prost(bool, tag="10")]
-    pub allow_logging: bool,
-}
 /// WASM actor configuration
 ///
 /// ## Purpose
-/// Combines resource limits and capabilities into a complete configuration
+/// Combines resource limits and runtime switches into a complete configuration
 /// for instantiating a WASM actor. Can be templated per actor type.
 ///
 /// ## Why This Exists
 /// - **Reusable Profiles**: Define once, apply to many actors
-/// - **Security Policies**: Enforce organizational security requirements
 /// - **Resource Management**: Prevent resource exhaustion
 ///
 /// ## Design Notes
-/// - Can create profiles: "untrusted" (minimal caps), "trusted" (full caps)
-/// - Immutable after instantiation (cannot escalate privileges)
+/// - Immutable after instantiation
+/// - There is no capability allow-list: what a guest can call is the set of host
+///    interfaces the host links, and HTTP links are limited to the ones the
+///    application declares in required_service_links
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WasmConfig {
     /// Resource limits for this actor
     #[prost(message, optional, tag="1")]
     pub limits: ::core::option::Option<ResourceLimits>,
-    /// Capabilities granted to this actor
-    #[prost(message, optional, tag="2")]
-    pub capabilities: ::core::option::Option<WasmCapabilities>,
     /// Configuration name (e.g., "default", "untrusted", "compute-intensive")
     ///
     /// Allows reusing configurations across actors.
-    #[prost(string, tag="3")]
+    #[prost(string, tag="2")]
     pub profile_name: ::prost::alloc::string::String,
     /// Enable instance pooling for warm starts
     ///
     /// If true, pre-instantiate instances for faster spawning.
     /// Trade-off: Memory usage vs latency.
-    #[prost(bool, tag="4")]
+    #[prost(bool, tag="3")]
     pub enable_pooling: bool,
     /// Enable ahead-of-time (AOT) compilation
     ///
     /// If true, compile module to native code on deployment.
     /// Trade-off: Deployment time vs execution speed.
-    #[prost(bool, tag="5")]
+    #[prost(bool, tag="4")]
     pub enable_aot: bool,
     /// Enable checkpoint/restore durability (load on init, save on terminate).
     ///
     /// Off by default for performance. When true, actor state is loaded from
     /// journal on init and saved on terminate (Cloudflare Durable Objects pattern).
-    #[prost(bool, tag="6")]
+    #[prost(bool, tag="5")]
     pub durability_enabled: bool,
     /// Use pre-instantiated instance pool (InstancePool) when spawning actors.
     ///
@@ -300,7 +217,7 @@ pub struct WasmConfig {
     /// of instantiating each time (faster spawn when pool has capacity). Requires
     /// deploy-path integration; until then, only engine-level pooling (enable_pooling)
     /// is active for HTTP/deploy.
-    #[prost(bool, tag="7")]
+    #[prost(bool, tag="6")]
     pub use_instance_pool: bool,
     /// Maximum concurrent instantiations (initial + re-instantiation) when pooling is enabled.
     ///
@@ -310,7 +227,7 @@ pub struct WasmConfig {
     /// with headroom). Only used when enable_pooling is true.
     ///
     /// When 0 or not set, uses code default of 8.
-    #[prost(uint32, tag="8")]
+    #[prost(uint32, tag="7")]
     pub max_concurrent_instantiations: u32,
 }
 /// Deploy WASM module request
@@ -405,137 +322,6 @@ pub struct DeployWasmModuleResponse {
     ///
     /// If deployment succeeded, this field is not set (code = OK).
     /// If deployment failed, code indicates failure reason.
-    #[prost(message, optional, tag="5")]
-    pub error: ::core::option::Option<WasmError>,
-}
-/// Instantiate WASM actor request
-///
-/// ## Purpose
-/// Creates a new actor instance from a deployed WASM module. The instance
-/// is initialized with provided state and configuration.
-///
-/// ## Why This Exists
-/// - **Dynamic Actor Creation**: Spawn actors at runtime (like erlang:spawn)
-/// - **State Initialization**: Restore actor from snapshot or start fresh
-/// - **Configuration Flexibility**: Each actor can have custom config
-///
-/// ## Design Notes
-/// - Module must be deployed first (or node will fetch on-demand)
-/// - Initial state is opaque bytes (actor interprets based on module logic)
-/// - Config can override module defaults (e.g., more memory for specific actor)
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct InstantiateActorRequest {
-    /// Module name or hash to instantiate
-    ///
-    /// Supports both:
-    /// - Name: "counter-actor@1.2.3" (fetches from registry)
-    /// - Hash: "a1b2c3d4..." (direct cache lookup)
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub module_ref: ::prost::alloc::string::String,
-    /// Actor ID to assign to this instance
-    ///
-    /// Format: ULID for sortability (see CLAUDE.md Core Principle 0)
-    #[prost(string, tag="3")]
-    pub actor_id: ::prost::alloc::string::String,
-    /// Initial state bytes (opaque to runtime)
-    ///
-    /// Passed to WASM module's init() function.
-    /// Can be:
-    /// - Empty (new actor with default state)
-    /// - Snapshot (restoring actor from checkpoint)
-    /// - Migration state (actor moving to new node)
-    #[prost(bytes="vec", tag="4")]
-    pub initial_state: ::prost::alloc::vec::Vec<u8>,
-    /// Configuration overrides (optional)
-    ///
-    /// If not provided, uses module's default config or system defaults.
-    #[prost(message, optional, tag="5")]
-    pub config: ::core::option::Option<WasmConfig>,
-    /// Node ID to instantiate on (optional)
-    ///
-    /// If not provided, scheduler chooses node based on load balancing.
-    #[prost(string, tag="6")]
-    pub target_node_id: ::prost::alloc::string::String,
-}
-/// Instantiate WASM actor response
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct InstantiateActorResponse {
-    /// Was instantiation successful?
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(bool, tag="2")]
-    pub success: bool,
-    /// Actor ID of instantiated actor
-    #[prost(string, tag="3")]
-    pub actor_id: ::prost::alloc::string::String,
-    /// Node ID where actor is running
-    #[prost(string, tag="4")]
-    pub node_id: ::prost::alloc::string::String,
-    /// Instance creation time
-    #[prost(message, optional, tag="5")]
-    pub created_at: ::core::option::Option<::prost_types::Timestamp>,
-    /// Error details if instantiation failed (replaces error_message)
-    ///
-    /// If instantiation succeeded, this field is not set (code = OK).
-    /// If instantiation failed, code indicates failure reason.
-    #[prost(message, optional, tag="6")]
-    pub error: ::core::option::Option<WasmError>,
-}
-/// Migrate WASM actor request
-///
-/// ## Purpose
-/// Moves a running actor from one node to another. Only state migrates,
-/// code (WASM module) is already cached on destination node.
-///
-/// ## Why This Exists
-/// - **Load Balancing**: Move actors to less loaded nodes
-/// - **Node Shutdown**: Drain actors before maintenance
-/// - **Locality Optimization**: Move actor closer to data
-///
-/// ## Design Notes
-/// - Explicit migration (user-initiated) - simplest approach (User Decision A8)
-/// - Code cached everywhere - only state migrates (10ms vs 500ms)
-/// - Atomic migration: Source actor paused until destination ready
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct MigrateActorRequest {
-    /// Actor ID to migrate
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub actor_id: ::prost::alloc::string::String,
-    /// Source node ID (current location)
-    #[prost(string, tag="3")]
-    pub source_node_id: ::prost::alloc::string::String,
-    /// Destination node ID (target location)
-    #[prost(string, tag="4")]
-    pub target_node_id: ::prost::alloc::string::String,
-    /// Include journal entries (for durable actors)
-    ///
-    /// If true, migrate journal for replay on destination.
-    #[prost(bool, tag="5")]
-    pub include_journal: bool,
-}
-/// Migrate WASM actor response
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct MigrateActorResponse {
-    /// Was migration successful?
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(bool, tag="2")]
-    pub success: bool,
-    /// Migration duration (should be < 10ms for state-only)
-    #[prost(message, optional, tag="3")]
-    pub migration_time: ::core::option::Option<::prost_types::Duration>,
-    /// Size of state transferred (bytes)
-    #[prost(uint64, tag="4")]
-    pub state_size_bytes: u64,
-    /// Error details if migration failed
     #[prost(message, optional, tag="5")]
     pub error: ::core::option::Option<WasmError>,
 }
@@ -717,35 +503,6 @@ impl WasmErrorCode {
         }
     }
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.wasm.v1.tonic.rs");
 // @@protoc_insertion_point(module)

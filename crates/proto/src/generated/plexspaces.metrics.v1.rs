@@ -211,19 +211,18 @@ pub struct RecordChannelMetricsRequest {
     pub channel_name: ::prost::alloc::string::String,
     #[prost(string, tag="3")]
     pub namespace: ::prost::alloc::string::String,
-    /// e.g. "ack", "nack", "dlq", "send", "receive"
+    /// One of "send", "receive", "publish", "subscribe", "ack", "nack", "expire"; anything else
+    /// is counted under "other" so the label set stays closed.
     #[prost(string, tag="4")]
     pub operation: ::prost::alloc::string::String,
+    /// Channel provider label (e.g. "in_memory", "redis", "sqlite"); anything else is counted
+    /// under "other".
     #[prost(string, tag="5")]
     pub backend: ::prost::alloc::string::String,
     #[prost(bool, tag="6")]
     pub success: bool,
     #[prost(message, optional, tag="7")]
     pub duration: ::core::option::Option<::prost_types::Duration>,
-    #[prost(uint32, tag="8")]
-    pub delivery_count: u32,
-    #[prost(string, tag="9")]
-    pub reason: ::prost::alloc::string::String,
 }
 /// Request to get actor metrics
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -706,35 +705,6 @@ impl MetricType {
         }
     }
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.metrics.v1.tonic.rs");
 // @@protoc_insertion_point(module)

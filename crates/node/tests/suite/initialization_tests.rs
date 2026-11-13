@@ -4,29 +4,44 @@
 // Minimal tests to verify Node initialization and service setup
 
 use super::test_helpers::{spawn_actor_helper, test_actor_id};
+use plexspaces_test_utils::test_db::TestDb;
 
 use plexspaces_actor::ServiceLocator;
-use plexspaces_node::{Node, NodeBuilder};
+use plexspaces_node::NodeBuilder;
 use std::sync::Arc;
 
 /// Test 1: Node creation and basic initialization
 #[tokio::test]
 async fn test_01_node_creation() {
-    let node = NodeBuilder::new("test-node").build().await;
+    let test_db = TestDb::new();
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
     assert_eq!(node.id().as_str(), "test-node");
 }
 
 /// Test 2: Node with Arc - should not hang
 #[tokio::test]
 async fn test_02_node_arc_creation() {
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     assert_eq!(node.id().as_str(), "test-node");
 }
 
 /// Test 3: Node clone - should not hang
 #[tokio::test]
 async fn test_03_node_clone() {
-    let node = NodeBuilder::new("test-node").build().await;
+    let test_db = TestDb::new();
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
     let node_clone = node.clone();
     assert_eq!(node_clone.id().as_str(), "test-node");
 }
@@ -34,7 +49,13 @@ async fn test_03_node_clone() {
 /// Test 4: Node Arc clone - should not hang
 #[tokio::test]
 async fn test_04_node_arc_clone() {
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let node_clone = node.clone();
     assert_eq!(node_clone.id().as_str(), "test-node");
 }
@@ -42,11 +63,17 @@ async fn test_04_node_arc_clone() {
 /// Test 5: Access facet storage via facet manager - should not hang
 #[tokio::test]
 async fn test_05_facet_storage_access() {
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let actor_id = test_actor_id("test-actor", "local");
     let facets: Option<Arc<tokio::sync::RwLock<plexspaces_facet::FacetContainer>>> = node
         .service_locator()
-        .facet_container_for_actor(actor_id.as_str())
+        .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
     assert!(facets.is_none()); // No facets stored yet
 }
@@ -57,6 +84,8 @@ async fn test_06_spawn_actor_no_facets() {
     use plexspaces_actor::ActorBuilder;
     use plexspaces_actor::Message;
     use plexspaces_actor::{Actor, ActorContext};
+
+    let test_db = TestDb::new();
 
     struct TestBehavior;
 
@@ -75,11 +104,16 @@ async fn test_06_spawn_actor_no_facets() {
         }
     }
 
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 

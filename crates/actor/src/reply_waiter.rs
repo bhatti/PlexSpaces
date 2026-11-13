@@ -45,7 +45,7 @@
 //! ## Reply Routing Flow
 //!
 //! ### Local Sender (Same Node)
-//! ```
+//! ```text
 //! 1. Actor calls ctx.send_reply()
 //!    └─> ActorService::send_reply() looks up sender's ActorRef in registry
 //!    └─> Calls sender_ref.tell(reply_message) with correlation_id
@@ -55,7 +55,7 @@
 //! ```
 //!
 //! ### Remote Sender (Different Node)
-//! ```
+//! ```text
 //! 1. Actor calls ctx.send_reply()
 //!    └─> ActorService::send_reply() detects remote sender
 //!    └─> Uses gRPC to send reply to remote node

@@ -70,7 +70,7 @@ pub fn sum_sample_values_all_series(exposition: &str, metric_name: &str) -> f64 
 /// Chart-oriented aggregates from one Prometheus text snapshot (local process recorder).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocalPrometheusRecorderChartSummary {
-    /// Weighted mean routing latency (`plexspaces_message_routing_duration_seconds`), milliseconds.
+    /// Weighted mean routing latency (`plexspaces_actor_message_routing_duration_seconds`), milliseconds.
     pub message_routing_latency_avg_ms: f64,
     /// Max finite `le` with positive count across all routing histogram series, milliseconds.
     pub message_routing_latency_max_ms: f64,
@@ -87,7 +87,7 @@ pub fn local_prometheus_recorder_chart_summary(
     exposition: &str,
 ) -> LocalPrometheusRecorderChartSummary {
     let mut out = LocalPrometheusRecorderChartSummary::default();
-    let routing_base = "plexspaces_message_routing_duration_seconds";
+    let routing_base = "plexspaces_actor_message_routing_duration_seconds";
     let actor_base = "plexspaces_actor_message_processing_duration_seconds";
     let sum_r = sum_sample_values_all_series(exposition, &format!("{routing_base}_sum"));
     let cnt_r = sum_sample_values_all_series(exposition, &format!("{routing_base}_count"));
@@ -198,39 +198,43 @@ pub fn max_histogram_bucket_upper_bound_for_labels(
     max_bucket
 }
 
-/// Overwrites operational counter fields on `m` from exposition filtered by `node_id`.
-///
-/// System fields (CPU, memory, uptime, actor counts) are left unchanged.
 /// Builds an [`ActorMetrics`] row for dashboard APIs from Prometheus exposition.
 ///
-/// Namespace-scoped counters use the `namespace` label; shard counters use `node_id`.
+/// Namespace-scoped counters use the `namespace` label and, when `tenant_id` is given, the
+/// `tenant_id` label too; shard counters use `node_id`. Counters the exposition does not carry
+/// per actor are reported as zero.
+///
+/// Decision: a namespace name is only unique within a tenant, so a caller that belongs to one
+/// tenant passes `Some(tenant_id)` and never sums another tenant's namespace of the same name;
+/// the system scope passes `None` (every tenant). The shard counters are node-wide (no tenant or
+/// namespace label), so only the system scope passes `Some(node_id)`; `None` reports them as zero
+/// instead of leaking the traffic of every tenant. Rejected alternative: filtering the shard
+/// series by tenant (the recorder does not label them with one).
 pub fn actor_metrics_from_exposition_for_namespace(
     exposition: &str,
+    tenant_id: Option<&str>,
     namespace: &str,
-    node_id: &str,
+    node_id: Option<&str>,
     is_live: bool,
 ) -> ActorMetrics {
-    let ns = [("namespace", namespace)];
-    let nid = [("node_id", node_id)];
-    let failed = sum_counter_for_labels(exposition, "plexspaces_messages_failed_total", &ns);
+    let in_namespace = |name: &str| match tenant_id {
+        Some(tenant) => sum_counter_for_labels(
+            exposition,
+            name,
+            &[("tenant_id", tenant), ("namespace", namespace)],
+        ),
+        None => sum_counter_for_labels(exposition, name, &[("namespace", namespace)]),
+    };
+    let on_node = |name: &str| {
+        node_id.map_or(0, |node| sum_counter_for_labels(exposition, name, &[("node_id", node)]))
+    };
+    let failed = in_namespace("plexspaces_actor_messages_failed_total");
     ActorMetrics {
-        spawn_total: sum_counter_for_labels(exposition, "plexspaces_actor_spawn_total", &ns),
+        spawn_total: in_namespace("plexspaces_actor_spawn_total"),
         active: u64::from(is_live),
-        messages_routed: sum_counter_for_labels(
-            exposition,
-            "plexspaces_messages_routed_total",
-            &ns,
-        ),
-        local_deliveries: sum_counter_for_labels(
-            exposition,
-            "plexspaces_local_deliveries_total",
-            &ns,
-        ),
-        remote_deliveries: sum_counter_for_labels(
-            exposition,
-            "plexspaces_remote_deliveries_total",
-            &ns,
-        ),
+        messages_routed: in_namespace("plexspaces_actor_messages_routed_total"),
+        local_deliveries: 0,
+        remote_deliveries: 0,
         failed_deliveries: failed,
         error_total: failed,
         init_total: 0,
@@ -242,31 +246,11 @@ pub fn actor_metrics_from_exposition_for_namespace(
         exit_handle_errors_total: 0,
         parent_child_registered_total: 0,
         parent_child_unregistered_total: 0,
-        shard_groups_created_total: sum_counter_for_labels(
-            exposition,
-            "plexspaces_node_shard_groups_created_total",
-            &nid,
-        ),
-        shard_messages_sent_total: sum_counter_for_labels(
-            exposition,
-            "plexspaces_node_shard_messages_sent_total",
-            &nid,
-        ),
-        shard_messages_received_total: sum_counter_for_labels(
-            exposition,
-            "plexspaces_node_shard_messages_received_total",
-            &nid,
-        ),
-        shard_operations_total: sum_counter_for_labels(
-            exposition,
-            "plexspaces_node_shard_operations_total",
-            &nid,
-        ),
-        shard_operations_failed_total: sum_counter_for_labels(
-            exposition,
-            "plexspaces_node_shard_operations_failed_total",
-            &nid,
-        ),
+        shard_groups_created_total: on_node("plexspaces_actor_shard_groups_created_total"),
+        shard_messages_sent_total: on_node("plexspaces_actor_shard_messages_sent_total"),
+        shard_messages_received_total: on_node("plexspaces_actor_shard_messages_received_total"),
+        shard_operations_total: on_node("plexspaces_actor_shard_operations_total"),
+        shard_operations_failed_total: on_node("plexspaces_actor_shard_operations_failed_total"),
     }
 }
 
@@ -287,25 +271,25 @@ pub fn overlay_node_operational_counters_from_exposition(
         sum_counter_for_labels(exposition, "plexspaces_node_failed_deliveries_total", &req);
     m.shard_groups_created = u32::try_from(sum_counter_for_labels(
         exposition,
-        "plexspaces_node_shard_groups_created_total",
+        "plexspaces_actor_shard_groups_created_total",
         &req,
     ))
     .unwrap_or(u32::MAX);
     m.shard_messages_sent = sum_counter_for_labels(
         exposition,
-        "plexspaces_node_shard_messages_sent_total",
+        "plexspaces_actor_shard_messages_sent_total",
         &req,
     );
     m.shard_messages_received = sum_counter_for_labels(
         exposition,
-        "plexspaces_node_shard_messages_received_total",
+        "plexspaces_actor_shard_messages_received_total",
         &req,
     );
     m.shard_operations_total =
-        sum_counter_for_labels(exposition, "plexspaces_node_shard_operations_total", &req);
+        sum_counter_for_labels(exposition, "plexspaces_actor_shard_operations_total", &req);
     m.shard_operations_failed = sum_counter_for_labels(
         exposition,
-        "plexspaces_node_shard_operations_failed_total",
+        "plexspaces_actor_shard_operations_failed_total",
         &req,
     );
 }
@@ -428,10 +412,10 @@ plexspaces_node_messages_routed_total{node_id="b"} 7
 
     #[test]
     fn sum_counter_all_series() {
-        let text = r#"plexspaces_node_shard_operations_total{node_id="n1"} 2
-plexspaces_node_shard_operations_total{node_id="n2"} 5"#;
+        let text = r#"plexspaces_actor_shard_operations_total{node_id="n1"} 2
+plexspaces_actor_shard_operations_total{node_id="n2"} 5"#;
         assert_eq!(
-            sum_counter_all_label_sets(text, "plexspaces_node_shard_operations_total"),
+            sum_counter_all_label_sets(text, "plexspaces_actor_shard_operations_total"),
             7
         );
     }
@@ -439,20 +423,33 @@ plexspaces_node_shard_operations_total{node_id="n2"} 5"#;
     #[test]
     fn actor_metrics_from_exposition_respects_namespace_and_node() {
         let text = r#"
-plexspaces_actor_spawn_total{namespace="app1"} 2
-plexspaces_messages_routed_total{namespace="app1"} 10
-plexspaces_local_deliveries_total{namespace="app1"} 7
-plexspaces_remote_deliveries_total{namespace="app1"} 3
-plexspaces_messages_failed_total{namespace="app1",error_type="x"} 1
-plexspaces_node_shard_operations_total{node_id="n1"} 4
+plexspaces_actor_spawn_total{tenant_id="t1",namespace="app1"} 2
+plexspaces_actor_messages_routed_total{tenant_id="t1",namespace="app1"} 10
+plexspaces_actor_messages_failed_total{tenant_id="t1",namespace="app1",reason="send_failed"} 1
+plexspaces_actor_shard_operations_total{node_id="n1"} 4
 "#;
-        let m = actor_metrics_from_exposition_for_namespace(text, "app1", "n1", true);
+        let m = actor_metrics_from_exposition_for_namespace(text, None, "app1", Some("n1"), true);
         assert_eq!(m.spawn_total, 2);
         assert_eq!(m.active, 1);
         assert_eq!(m.messages_routed, 10);
-        assert_eq!(m.local_deliveries, 7);
-        assert_eq!(m.remote_deliveries, 3);
+        assert_eq!(m.failed_deliveries, 1);
         assert_eq!(m.shard_operations_total, 4);
+    }
+
+    #[test]
+    fn actor_metrics_of_a_tenant_never_sum_another_tenants_namespace_or_node_counters() {
+        let text = r#"
+plexspaces_actor_messages_routed_total{tenant_id="t1",namespace="app1"} 10
+plexspaces_actor_messages_routed_total{tenant_id="t2",namespace="app1"} 7
+plexspaces_actor_shard_operations_total{node_id="n1"} 4
+"#;
+        let t1 = actor_metrics_from_exposition_for_namespace(text, Some("t1"), "app1", None, true);
+        assert_eq!(t1.messages_routed, 10, "the other tenant's namespace of the same name is not summed");
+        assert_eq!(t1.shard_operations_total, 0, "node-wide shard counters are system-scope only");
+
+        let system = actor_metrics_from_exposition_for_namespace(text, None, "app1", Some("n1"), true);
+        assert_eq!(system.messages_routed, 17);
+        assert_eq!(system.shard_operations_total, 4);
     }
 
     #[test]
@@ -461,11 +458,11 @@ plexspaces_node_shard_operations_total{node_id="n1"} 4
 plexspaces_node_local_deliveries_total{node_id="nid"} 4
 plexspaces_node_remote_deliveries_total{node_id="nid"} 5
 plexspaces_node_failed_deliveries_total{node_id="nid"} 1
-plexspaces_node_shard_groups_created_total{node_id="nid"} 2
-plexspaces_node_shard_messages_sent_total{node_id="nid"} 8
-plexspaces_node_shard_messages_received_total{node_id="nid"} 9
-plexspaces_node_shard_operations_total{node_id="nid"} 11
-plexspaces_node_shard_operations_failed_total{node_id="nid"} 1"#;
+plexspaces_actor_shard_groups_created_total{node_id="nid"} 2
+plexspaces_actor_shard_messages_sent_total{node_id="nid"} 8
+plexspaces_actor_shard_messages_received_total{node_id="nid"} 9
+plexspaces_actor_shard_operations_total{node_id="nid"} 11
+plexspaces_actor_shard_operations_failed_total{node_id="nid"} 1"#;
         let mut m = NodeMetrics {
             memory_used_bytes: 0,
             memory_available_bytes: 0,
@@ -545,15 +542,15 @@ plexspaces_actor_message_processing_duration_seconds_bucket{actor_id="a@app",le=
     #[test]
     fn local_recorder_chart_summary_aggregates_histograms_and_supervisor_gauges() {
         let text = r#"
-plexspaces_message_routing_duration_seconds_sum{namespace="app"} 0.06
-plexspaces_message_routing_duration_seconds_count{namespace="app"} 3
-plexspaces_message_routing_duration_seconds_bucket{namespace="app",le="0.05"} 2
-plexspaces_message_routing_duration_seconds_bucket{namespace="app",le="0.1"} 3
+plexspaces_actor_message_routing_duration_seconds_sum{namespace="app"} 0.06
+plexspaces_actor_message_routing_duration_seconds_count{namespace="app"} 3
+plexspaces_actor_message_routing_duration_seconds_bucket{namespace="app",le="0.05"} 2
+plexspaces_actor_message_routing_duration_seconds_bucket{namespace="app",le="0.1"} 3
 plexspaces_actor_message_processing_duration_seconds_sum{actor_id="a",message_type="m"} 0.02
 plexspaces_actor_message_processing_duration_seconds_count{actor_id="a",message_type="m"} 4
 plexspaces_actor_message_processing_duration_seconds_bucket{actor_id="a",message_type="m",le="0.01"} 4
-plexspaces_application_tracked_supervisors{application="app"} 2
-plexspaces_application_tracked_supervisors{application="b"} 1
+plexspaces_application_tracked_supervisors{tenant_id="t",namespace="app"} 2
+plexspaces_application_tracked_supervisors{tenant_id="t",namespace="b"} 1
 "#;
         let s = local_prometheus_recorder_chart_summary(text);
         assert!((s.message_routing_latency_avg_ms - 20.0).abs() < 0.001);

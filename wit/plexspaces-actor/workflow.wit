@@ -58,7 +58,7 @@ interface workflow {
     /// - `err`: Start failed (invalid type, resource limit)
     ///
     /// # Example
-    /// ```rust
+    /// ```text
     /// let workflow_id = workflow::start_workflow(
     ///     "order-processing",
     ///     None,

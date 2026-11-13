@@ -290,8 +290,17 @@ class GetWorkflowsRequest(betterproto.Message):
     status: "__workflow_v1__.ExecutionStatus" = betterproto.enum_field(5)
     """Filter by status (optional)"""
 
-    page: "__common_v1__.PageRequest" = betterproto.message_field(6)
-    """Pagination"""
+    page_size: int = betterproto.int32_field(6)
+    """
+    Keyset paging as for workflow.v1.ListExecutionsRequest: `page_size` 0 = default, clamped to
+     the server maximum; `page_token` is empty for the first page. `definition_id` is a filter
+     of the storage query, so every page but the last is full and a token never accompanies an
+     empty page that the filter caused, except when the storage's per-call read cap is hit
+     (DynamoDB: the page is then short but carries a cursor). A `node_id` filter (field 2) lists
+     the executions that node currently owns in a non-final status only.
+    """
+
+    page_token: str = betterproto.string_field(7)
 
 
 @dataclass(eq=False, repr=False)
@@ -311,7 +320,10 @@ class GetWorkflowsResponse(betterproto.Message):
 
     request_id: str = betterproto.string_field(1)
     workflows: List["WorkflowInfo"] = betterproto.message_field(2)
-    page: "__common_v1__.PageResponse" = betterproto.message_field(3)
+    next_page_token: str = betterproto.string_field(3)
+    """
+    Empty on the last page; there is no total count (a keyset page does not know it)
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -498,19 +510,13 @@ class GetBlobsRequest(betterproto.Message):
     """Filter by node ID (optional, empty = local node)"""
 
     node_id: str = betterproto.string_field(2)
-    tenant_id: str = betterproto.string_field(3)
-    """Filter by tenant ID (optional, from auth context if not provided)"""
-
-    namespace: str = betterproto.string_field(4)
-    """Filter by namespace (optional)"""
-
-    kind: str = betterproto.string_field(5)
+    kind: str = betterproto.string_field(3)
     """Filter by blob kind (optional)"""
 
-    prefix: str = betterproto.string_field(6)
+    prefix: str = betterproto.string_field(4)
     """Filter by blob name prefix (optional)"""
 
-    page: "__common_v1__.PageRequest" = betterproto.message_field(7)
+    page: "__common_v1__.PageRequest" = betterproto.message_field(5)
     """Pagination"""
 
 
@@ -531,14 +537,6 @@ class GetBlobPresignedUrlRequest(betterproto.Message):
     blob_id: str = betterproto.string_field(2)
     node_id: str = betterproto.string_field(3)
     """Node ID where the blob lives (optional, empty = local node)"""
-
-    tenant_id: str = betterproto.string_field(4)
-    """
-    Tenant ID for authorization (optional, from auth context if not provided)
-    """
-
-    namespace: str = betterproto.string_field(5)
-    """Namespace for authorization (optional)"""
 
 
 @dataclass(eq=False, repr=False)

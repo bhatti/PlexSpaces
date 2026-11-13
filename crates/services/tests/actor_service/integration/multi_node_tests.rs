@@ -12,12 +12,11 @@ use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::{actor_factory_impl::ActorFactoryImpl, ActorBuilder};
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorId, ActorRegistry, BehaviorError, BehaviorType,
-    FacetManager, InitializableServiceLocator, Message, MessageSender,
+    FacetManager, Message, MessageSender,
     RequestContext, VirtualActorManager,
 };
 use plexspaces_common::RequestContextExt;
-use plexspaces_object_registry::ObjectRegistry;
-use plexspaces_object_registry::SqliteObjectRegistryRepository;
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService as ActorServiceTrait, SendMessageRequest,
 };
@@ -76,117 +75,14 @@ async fn create_test_registry_with_remote_actors(
     remote_node_id: &str,
     actor_ids: &[&str],
 ) -> (Arc<ActorRegistry>, Arc<ServiceLocatorImpl>) {
-    use plexspaces_actor::actor_context::ObjectRegistry as ObjectRegistryTrait;
-    use plexspaces_proto::object_registry::v1::ObjectRegistration;
-
     let object_repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );
-    let _object_registry_impl = Arc::new(ObjectRegistry::new(object_repo));
+    let _object_registry_impl = Arc::new(ObjectRegistryImpl::new(object_repo));
 
-    #[allow(dead_code)]
-    struct ObjectRegistryAdapter {
-        inner: Arc<ObjectRegistry>,
-    }
-
-    #[async_trait]
-    impl ObjectRegistryTrait for ObjectRegistryAdapter {
-        async fn lookup(
-            &self,
-            ctx: &RequestContext,
-            object_id: &str,
-            object_type: Option<plexspaces_proto::object_registry::v1::ObjectType>,
-        ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-            let obj_type = object_type.unwrap_or(
-                plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeUnspecified,
-            );
-            self.inner
-                .lookup(ctx, obj_type, object_id)
-                .await
-                .map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })
-        }
-
-        async fn lookup_full(
-            &self,
-            ctx: &RequestContext,
-            object_type: plexspaces_proto::object_registry::v1::ObjectType,
-            object_id: &str,
-        ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-            self.inner
-                .lookup_full(ctx, object_type, object_id)
-                .await
-                .map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })
-        }
-
-        async fn register(
-            &self,
-            ctx: &RequestContext,
-            registration: ObjectRegistration,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.inner.register(ctx, registration).await.map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-        }
-
-        async fn discover(
-            &self,
-            _ctx: &RequestContext,
-            _opts: plexspaces_actor::DiscoverOptions,
-        ) -> Result<Vec<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-            Ok(vec![])
-        }
-
-        async fn unregister(
-            &self,
-            ctx: &RequestContext,
-            object_type: plexspaces_proto::object_registry::v1::ObjectType,
-            object_id: &str,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.inner
-                .unregister(ctx, object_type, object_id)
-                .await
-                .map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })
-        }
-
-        async fn heartbeat(
-            &self,
-            ctx: &RequestContext,
-            object_type: plexspaces_proto::object_registry::v1::ObjectType,
-            object_id: &str,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.inner
-                .heartbeat(ctx, object_type, object_id)
-                .await
-                .map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })
-        }
-    }
-
-    let actor_registry = Arc::new(ActorRegistry::new(local_node_id.to_string()));
+    let actor_registry = Arc::new(ActorRegistry::new(local_node_id.to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
     use plexspaces_node::create_default_service_locator;
     let service_locator =
         create_default_service_locator(Some(local_node_id.to_string()), None).await;
@@ -223,7 +119,7 @@ async fn create_test_registry_with_remote_actors(
         .await;
 
     // Create ActorFactory and required services
-    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone()));
+    let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
     use plexspaces_actor::FacetManagerServiceWrapper;
     let facet_manager = Arc::new(FacetManagerServiceWrapper::new(Arc::new(
         FacetManager::new(),

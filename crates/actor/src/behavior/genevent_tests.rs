@@ -23,7 +23,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use crate::core::{Actor, ActorContext, BehaviorContext, BehaviorError, BehaviorType};
+    use crate::{Actor, ActorContext, BehaviorError, BehaviorType};
     use async_trait::async_trait;
     use plexspaces_proto::common::v1::Message;
 
@@ -59,7 +59,7 @@ mod tests {
     impl EventHandler for LoggingHandler {
         async fn handle_event(
             &mut self,
-            _ctx: &crate::core::ActorContext,
+            _ctx: &crate::ActorContext,
             event: Message,
         ) -> Result<(), BehaviorError> {
             let payload = String::from_utf8_lossy(&event.payload);
@@ -78,7 +78,7 @@ mod tests {
     impl EventHandler for FailingHandler {
         async fn handle_event(
             &mut self,
-            _ctx: &crate::core::ActorContext,
+            _ctx: &crate::ActorContext,
             _event: Message,
         ) -> Result<(), BehaviorError> {
             Err(BehaviorError::ProcessingError("Handler failed".to_string()))
@@ -89,7 +89,7 @@ mod tests {
 
     // Helper to create test context and message (Go-style)
     fn create_test_context_and_message(message: Message) -> (Arc<ActorContext>, Message) {
-        let service_locator: Arc<dyn crate::core::ServiceLocator> =
+        let service_locator: Arc<dyn crate::ServiceLocator> =
             Arc::new(crate::TestServiceLocatorStub::new());
         let ctx = Arc::new(ActorContext::new(
             "test-node".to_string(),
@@ -249,7 +249,7 @@ mod tests {
         impl EventHandler for CountingHandler {
             async fn handle_event(
                 &mut self,
-                _ctx: &crate::core::ActorContext,
+                _ctx: &crate::ActorContext,
                 event: Message,
             ) -> Result<(), BehaviorError> {
                 self.count += 1;

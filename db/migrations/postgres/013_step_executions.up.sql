@@ -18,3 +18,9 @@ CREATE TABLE IF NOT EXISTS step_executions (
 CREATE INDEX IF NOT EXISTS idx_step_executions_execution ON step_executions(execution_id);
 CREATE INDEX IF NOT EXISTS idx_step_executions_status ON step_executions(status);
 CREATE INDEX IF NOT EXISTS idx_step_executions_started ON step_executions(started_at DESC);
+-- Keyset paging of get_step_execution_history: WHERE execution_id = ? ORDER BY
+-- step_execution_id COLLATE "C" (byte order, the DynamoDB order). The collation is part of the
+-- index or it cannot serve the ORDER BY and the comparison. Existing databases must be
+-- recreated: this file changed in place.
+CREATE INDEX IF NOT EXISTS idx_step_executions_execution_order
+    ON step_executions(execution_id, step_execution_id COLLATE "C");

@@ -98,34 +98,45 @@ aws s3 ls \
 
 ## Running Tests
 
-With the services running, you can run integration tests:
+The DynamoDB integration tests are `#[ignore]`d and are run with `--ignored`. The shared test
+helpers (`plexspaces_common::test_helpers`) read the endpoint from `DYNAMODB_ENDPOINT_URL`
+(default `http://localhost:8000`) and default the region and the dummy credentials.
+
+### Workflow storage (DynamoDB)
 
 ```bash
-# Set environment variables
+# 1. Start DynamoDB Local (in-memory) on port 8000, with or without LocalStack
+docker-compose -f docker-compose.aws-local.yml up -d dynamodb-local
+
+# 2. Point the tests at it
 export DYNAMODB_ENDPOINT_URL=http://localhost:8000
-export SQS_ENDPOINT_URL=http://localhost:4566
-export S3_ENDPOINT_URL=http://localhost:4566
 export AWS_REGION=us-east-1
 export AWS_ACCESS_KEY_ID=test
 export AWS_SECRET_ACCESS_KEY=test
 
-# Run all AWS integration tests (recommended)
-make test-aws-local
-
-# Or run individual tests manually:
-# Run tests with DDB backend
-cargo test -p plexspaces-locks --features ddb-backend --test ddb_integration
-cargo test -p plexspaces-scheduler --features ddb-backend --test ddb_integration
-cargo test -p plexspaces-keyvalue --features ddb-backend --test ddb_integration_tests
-cargo test -p plexspaces-workflow --features ddb-backend --test ddb_storage_integration_test
-cargo test -p plexspaces-journaling --features ddb-backend --test ddb_integration_tests
-cargo test -p plexspaces-tuplespace --features ddb-backend --test ddb_storage_integration_tests
-cargo test -p plexspaces-blob --features ddb-backend --test ddb_repository_integration_tests
-cargo test -p plexspaces-facet --features ddb-backend --test keyvalue_ddb_tests
-
-# Run tests with SQS backend
-cargo test -p plexspaces-channel --features sqs-backend --test sqs_integration
+# 3. Run the ignored workflow tests
+cargo test -p plexspaces-workflow --features ddb-backend --test integration_tests -- --ignored
 ```
+
+`make test-aws-local` runs the same command (with these variables defaulted to the values
+above), so it only needs DynamoDB Local running (`make docker-compose-aws-local-up`).
+
+The tables are created on first use under the prefix `plexspaces-workflow-test`. A table
+created by an earlier version of the workflow storage lacks the indexes the current version
+queries or has them with other keys or projection (for example the old `recovery_index`), and
+the test setup then fails naming the index: restart the container (the data is in memory), or
+delete the `plexspaces-workflow-test-*` tables.
+
+The stale-execution tests set up staleness by writing old heartbeats through the raw client;
+none of the tests waits for the clock.
+
+### Other backends
+
+The key-value, lock and tuple space DynamoDB tests read their own variables and use their own
+test names; see the README of each crate (for example
+[`crates/keyvalue/README.md`](crates/keyvalue/README.md)) for the exact commands. The `test-aws-local`
+Makefile target runs `scripts/test-aws-integration.sh`, which is not in the repository, so run
+the commands of the crate you are testing directly.
 
 ## Data Persistence
 

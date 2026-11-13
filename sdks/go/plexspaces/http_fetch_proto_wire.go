@@ -96,10 +96,11 @@ func readLengthDelimited(data []byte, pos int) ([]byte, int, error) {
 		return nil, pos, err
 	}
 	pos += n
-	end := pos + int(ln)
-	if end > len(data) {
+	// Compare in uint64 so a hostile length cannot overflow int arithmetic.
+	if ln > uint64(len(data)-pos) {
 		return nil, pos, fmt.Errorf("length-delimited field truncated")
 	}
+	end := pos + int(ln)
 	return data[pos:end], end, nil
 }
 

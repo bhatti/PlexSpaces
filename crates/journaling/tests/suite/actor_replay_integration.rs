@@ -22,21 +22,43 @@ mod actor_integration_tests {
     use plexspaces_actor::ActorInstance as ActorStruct;
     use plexspaces_actor::Message;
     use plexspaces_actor::{
-        Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType, ServiceLocator,
+        Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType,
     };
-    use plexspaces_facet::Facet;
-    #[cfg(feature = "postgres-backend")]
-    use plexspaces_journaling::sql::PostgresJournalStorage;
     #[cfg(feature = "sqlite-backend")]
+    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
-    use plexspaces_mailbox::{mailbox_config_default, Mailbox};
+    use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox};
     use serde_json::Value as JsonValue;
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
     /// `ActorStruct::new` uses a stub service locator without an actor registry.
     /// `start` / facet attach register the actor and require a real `ServiceLocator` (same pattern as `plexspaces_actor` unit tests).
+    /// Waits until the actor has journaled at least `at_least` entries (two per message: received
+    /// and processed). The journal is the observable completion of the message processing; the
+    /// bound only guards against a message that is never processed.
+    async fn wait_for_journal_entries(
+        storage: &Arc<dyn JournalStorage>,
+        actor_id: &ActorId,
+        at_least: usize,
+    ) {
+        tokio::time::timeout(tokio::time::Duration::from_secs(30), async {
+            loop {
+                let entries = storage
+                    .replay_from(&test_ctx(), &actor_id.to_string(), 0)
+                    .await
+                    .unwrap();
+                if entries.len() >= at_least {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the journal should receive the entries of the processed messages");
+    }
+
     fn test_actor_id(name: &str, namespace: &str) -> ActorId {
         ActorId::new(name, "counter", namespace, "test-node").expect("valid actor id")
     }
@@ -44,7 +66,7 @@ mod actor_integration_tests {
     async fn actor_with_service_locator(
         id: ActorId,
         behavior: Box<dyn plexspaces_actor::Actor>,
-        mailbox_pair: (Mailbox, plexspaces_mailbox::MailboxReceiver),
+        mailbox_pair: (Mailbox, plexspaces_channel::mailbox::MailboxReceiver),
         tenant_id: String,
         namespace: String,
     ) -> ActorStruct {
@@ -65,7 +87,7 @@ mod actor_integration_tests {
             )
             .with_self_ref(self_ref),
         );
-        ActorStruct::new(id, behavior, mailbox_pair, tenant_id, namespace, None).set_context(context)
+        ActorStruct::new(id, behavior, mailbox_pair, std::sync::Arc::unwrap_or_clone(context))
     }
 
     /// Test actor: Counter with state
@@ -127,6 +149,7 @@ mod actor_integration_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let behavior = Box::new(CounterActor::new());
@@ -140,8 +163,8 @@ mod actor_integration_tests {
             actor_id.clone(),
             behavior,
             mailbox_pair,
-            "default".to_string(),
-            "default".to_string(),
+            crate::suite::TEST_TENANT.to_string(),
+            crate::suite::TEST_NAMESPACE.to_string(),
         )
         .await;
 
@@ -172,13 +195,13 @@ mod actor_integration_tests {
         }
 
         // Wait for messages to be processed
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        wait_for_journal_entries(&storage, &actor_id, 10).await;
 
         // Flush storage
         storage.flush().await.unwrap();
 
         // Verify journal entries
-        let entries = storage.replay_from(&actor_id.to_string(), 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), &actor_id.to_string(), 0).await.unwrap();
         assert!(entries.len() >= 5, "Should have at least 5 journal entries");
 
         // Stop actor
@@ -193,8 +216,8 @@ mod actor_integration_tests {
             actor_id.clone(),
             behavior2,
             mailbox_pair2,
-            "default".to_string(),
-            "default".to_string(),
+            crate::suite::TEST_TENANT.to_string(),
+            crate::suite::TEST_NAMESPACE.to_string(),
         )
         .await;
 
@@ -215,7 +238,7 @@ mod actor_integration_tests {
         actor2.start().await.unwrap();
 
         // Verify entries still exist
-        let entries_after = storage.replay_from(&actor_id.to_string(), 0).await.unwrap();
+        let entries_after = storage.replay_from(&test_ctx(), &actor_id.to_string(), 0).await.unwrap();
         assert!(
             entries_after.len() >= 5,
             "Entries should persist after restart"
@@ -242,6 +265,7 @@ mod actor_integration_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let behavior = Box::new(CounterActor::new());
@@ -254,8 +278,8 @@ mod actor_integration_tests {
             actor_id.clone(),
             behavior,
             mailbox_pair,
-            "default".to_string(),
-            "default".to_string(),
+            crate::suite::TEST_TENANT.to_string(),
+            crate::suite::TEST_NAMESPACE.to_string(),
         )
         .await;
 
@@ -280,7 +304,7 @@ mod actor_integration_tests {
             actor.send(msg).await.unwrap();
         }
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        wait_for_journal_entries(&storage, &actor_id, 20).await;
         storage.flush().await.unwrap();
 
         // Create checkpoint manually
@@ -295,7 +319,7 @@ mod actor_integration_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
 
         // Process 5 more messages
         for i in 11..=15 {
@@ -305,7 +329,7 @@ mod actor_integration_tests {
             actor.send(msg).await.unwrap();
         }
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        wait_for_journal_entries(&storage, &actor_id, 30).await;
         storage.flush().await.unwrap();
 
         actor.stop().await.unwrap();
@@ -319,8 +343,8 @@ mod actor_integration_tests {
             actor_id.clone(),
             behavior2,
             mailbox_pair2,
-            "default".to_string(),
-            "default".to_string(),
+            crate::suite::TEST_TENANT.to_string(),
+            crate::suite::TEST_NAMESPACE.to_string(),
         )
         .await;
 
@@ -339,7 +363,7 @@ mod actor_integration_tests {
 
         // Verify checkpoint exists (may be higher due to automatic checkpointing)
         let checkpoint_after = storage
-            .get_latest_checkpoint(&actor_id.to_string())
+            .get_latest_checkpoint(&test_ctx(), &actor_id.to_string())
             .await
             .unwrap();
         assert!(
@@ -368,6 +392,7 @@ mod actor_integration_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let counter = Arc::new(RwLock::new(CounterActor::new()));
@@ -383,8 +408,8 @@ mod actor_integration_tests {
             actor_id.clone(),
             behavior,
             mailbox_pair,
-            "default".to_string(),
-            "default".to_string(),
+            crate::suite::TEST_TENANT.to_string(),
+            crate::suite::TEST_NAMESPACE.to_string(),
         )
         .await;
 
@@ -397,7 +422,7 @@ mod actor_integration_tests {
         });
         // checkpoint_timeout is Option<Duration> which doesn't implement Serialize
         // Skip it - DurabilityFacet will use default if not provided
-        let mut facet = DurabilityFacet::new(storage.clone(), config_value, 50);
+        let facet = DurabilityFacet::new(storage.clone(), config_value, 50);
 
         // Set StateLoader for automatic state loading
         let state_loader = CounterStateLoader {
@@ -416,7 +441,7 @@ mod actor_integration_tests {
             actor.send(msg).await.unwrap();
         }
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        wait_for_journal_entries(&storage, &actor_id, 10).await;
         storage.flush().await.unwrap();
 
         // Create checkpoint with state
@@ -431,7 +456,7 @@ mod actor_integration_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
 
         actor.stop().await.unwrap();
 
@@ -447,8 +472,8 @@ mod actor_integration_tests {
             actor_id.clone(),
             behavior2,
             mailbox_pair2,
-            "default".to_string(),
-            "default".to_string(),
+            crate::suite::TEST_TENANT.to_string(),
+            crate::suite::TEST_NAMESPACE.to_string(),
         )
         .await;
 
@@ -461,7 +486,7 @@ mod actor_integration_tests {
         });
         // checkpoint_timeout is Option<Duration> which doesn't implement Serialize
         // Skip it - DurabilityFacet will use default if not provided
-        let mut facet2 = DurabilityFacet::new(storage.clone(), config_value, 50);
+        let facet2 = DurabilityFacet::new(storage.clone(), config_value, 50);
         let state_loader2 = CounterStateLoader {
             counter: Arc::clone(&counter2),
         };

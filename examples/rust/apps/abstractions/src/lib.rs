@@ -1035,7 +1035,7 @@ impl AbstractionsChannel {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use plexspaces_actor::TestServiceLocatorStub;
@@ -1070,7 +1070,9 @@ mod tests {
 
     #[tokio::test]
     async fn facets_cover_virtual_actor_timer_reminder_and_durability() {
-        let service_locator: Arc<dyn ServiceLocator> = Arc::new(TestServiceLocatorStub::new());
+        let service_locator: Arc<dyn ServiceLocator> =
+            plexspaces_node::service_locator_helpers::create_default_service_locator(None, None)
+                .await;
         let storage = Arc::new(
             SqliteJournalStorage::new(":memory:")
                 .await
@@ -1087,6 +1089,7 @@ mod tests {
             Some(storage),
             service_locator,
         )
+        .await
         .expect("facets");
 
         let facet_types: Vec<&str> = facets.iter().map(|facet| facet.facet_type()).collect();
@@ -1098,7 +1101,9 @@ mod tests {
 
     #[tokio::test]
     async fn non_durable_virtual_actor_facets_do_not_include_durability() {
-        let service_locator: Arc<dyn ServiceLocator> = Arc::new(TestServiceLocatorStub::new());
+        let service_locator: Arc<dyn ServiceLocator> =
+            plexspaces_node::service_locator_helpers::create_default_service_locator(None, None)
+                .await;
         let storage = Arc::new(
             SqliteJournalStorage::new(":memory:")
                 .await
@@ -1111,6 +1116,7 @@ mod tests {
             Some(storage),
             service_locator,
         )
+        .await
         .expect("facets");
 
         let facet_types: Vec<&str> = facets.iter().map(|facet| facet.facet_type()).collect();

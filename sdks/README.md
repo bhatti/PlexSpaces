@@ -85,10 +85,6 @@ sdks/
 └── go/                 # Go SDK (go test; generated protos under plexspaces/proto/)
 ```
 
-## Contributing
-
-See [CONTRIBUTING.md](../CONTRIBUTING.md) for guidelines.
-
 ## License
 
 AGPL-3.0-or-later

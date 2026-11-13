@@ -37,5 +37,4 @@ cd examples/python/apps/migrating_temporal
 
 ## References
 
-- [PLAN.md – Workflow behavior](../../../../PLAN.md)
 - [Temporal docs](https://docs.temporal.io)

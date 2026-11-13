@@ -164,22 +164,20 @@ func (l *LeaderActor) run(payloadJSON string) string {
 		}
 	}
 
-	startStatuses := map[string]map[string]any{}
-	startMetrics := map[string]map[string]any{}
+	startMetrics := map[string]plexspaces.ApplicationMetrics{}
 	nodeAddresses := map[string]string{}
 	for _, nodeID := range participantNodeIDs {
 		status, err := host.ApplicationGetStatus(l.ApplicationID(), nodeID)
 		if err != nil {
 			return marshal(map[string]any{"error": fmt.Sprintf("failed to capture application status for %s: %v", nodeID, err)})
 		}
-		startStatuses[nodeID] = status
 		metrics, err := host.ApplicationGetMetrics(l.ApplicationID(), nodeID)
 		if err != nil {
 			return marshal(map[string]any{"error": fmt.Sprintf("failed to capture application metrics for %s: %v", nodeID, err)})
 		}
 		startMetrics[nodeID] = metrics
-		if address, ok := status["node_address"].(string); ok && address != "" {
-			nodeAddresses[nodeID] = address
+		if status.NodeAddress != "" {
+			nodeAddresses[nodeID] = status.NodeAddress
 		}
 	}
 
@@ -352,10 +350,9 @@ func (l *LeaderActor) run(payloadJSON string) string {
 		if err != nil {
 			return marshal(map[string]any{"error": fmt.Sprintf("failed to collect final application metrics for %s: %v", nodeID, err)})
 		}
-		if address, ok := status["node_address"].(string); ok && address != "" {
-			nodeAddresses[nodeID] = address
+		if status.NodeAddress != "" {
+			nodeAddresses[nodeID] = status.NodeAddress
 		}
-		_ = startStatuses[nodeID]
 		applyMetricsDelta(nodeMetrics, roleMetrics, nodeID, startMetrics[nodeID], metrics)
 	}
 
@@ -921,16 +918,16 @@ func applyMetricsDelta(
 	nodeMetrics map[string]map[string]int,
 	roleMetrics map[string]map[string]int,
 	nodeID string,
-	startMetrics map[string]any,
-	endMetrics map[string]any,
+	startMetrics plexspaces.ApplicationMetrics,
+	endMetrics plexspaces.ApplicationMetrics,
 ) {
-	counterDelta := saturatingMapDelta(metricsMap(endMetrics, "counter_metrics"), metricsMap(startMetrics, "counter_metrics"))
-	latencyTotalsDelta := saturatingMapDelta(metricsMap(endMetrics, "latency_totals_ms"), metricsMap(startMetrics, "latency_totals_ms"))
-	latencyMaxEnd := metricsMap(endMetrics, "latency_max_ms")
-	latencyMaxStart := metricsMap(startMetrics, "latency_max_ms")
-	latencySamplesDelta := saturatingMapDelta(metricsMap(endMetrics, "latency_samples"), metricsMap(startMetrics, "latency_samples"))
-	messageDelta := maxInt(anyToInt(endMetrics["message_count"], 0)-anyToInt(startMetrics["message_count"], 0), 0)
-	errorDelta := maxInt(anyToInt(endMetrics["error_count"], 0)-anyToInt(startMetrics["error_count"], 0), 0)
+	counterDelta := saturatingMapDelta(intMap(endMetrics.CounterMetrics), intMap(startMetrics.CounterMetrics))
+	latencyTotalsDelta := saturatingMapDelta(intMap(endMetrics.LatencyTotalsMs), intMap(startMetrics.LatencyTotalsMs))
+	latencyMaxEnd := intMap(endMetrics.LatencyMaxMs)
+	latencyMaxStart := intMap(startMetrics.LatencyMaxMs)
+	latencySamplesDelta := saturatingMapDelta(intMap(endMetrics.LatencySamples), intMap(startMetrics.LatencySamples))
+	messageDelta := maxInt(int(endMetrics.MessageCount)-int(startMetrics.MessageCount), 0)
+	errorDelta := maxInt(int(endMetrics.ErrorCount)-int(startMetrics.ErrorCount), 0)
 	node := ensureNodeMetric(nodeMetrics, nodeID)
 	node["messages"] += messageDelta
 	node["leader_messages"] += counterDelta["leader_messages"]
@@ -969,11 +966,10 @@ func applyMetricsDelta(
 	worker["errors"] += errorDelta
 }
 
-func metricsMap(metrics map[string]any, field string) map[string]int {
-	value, _ := metrics[field].(map[string]any)
-	result := map[string]int{}
-	for key, raw := range value {
-		result[key] = anyToInt(raw, 0)
+func intMap(values map[string]uint64) map[string]int {
+	result := make(map[string]int, len(values))
+	for key, value := range values {
+		result[key] = int(value)
 	}
 	return result
 }

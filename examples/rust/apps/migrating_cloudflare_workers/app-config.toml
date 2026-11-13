@@ -19,8 +19,6 @@
 #   name = "ALARM_DEMO"
 #   class_name = "AlarmDemoActor"
 
-tenant_id = "default"
-
 [supervisor]
 strategy = "one_for_one"
 max_restarts = 10
@@ -29,7 +27,6 @@ max_restart_window_seconds = 60
 # ChatRoomActor (Durable Object: one per room)
 [[supervisor.children]]
 name = "ChatRoomActor"
-tenant_id = "default"
 actor_type = "ChatRoomActor"
 restart = "permanent"
 shutdown_timeout_seconds = 10
@@ -43,7 +40,6 @@ name = "RateLimiterActor"
 actor_type = "RateLimiterActor"
 restart = "permanent"
 shutdown_timeout_seconds = 5
-tenant_id = "default"
 
 [supervisor.children.args]
 max_tokens = "5"
@@ -60,7 +56,6 @@ facets = [
   { type = "virtual_actor", priority = 100, config = { idle_timeout = "1h", activation_strategy = "lazy" } },
   { type = "reminder", priority = 80, config = {} }
 ]
-tenant_id = "default"
 
 [supervisor.children.args]
 tenant_id = "default"

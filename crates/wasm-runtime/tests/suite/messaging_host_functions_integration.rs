@@ -13,7 +13,7 @@ mod tests {
     use async_trait::async_trait;
     use plexspaces_actor::ActorId;
     use plexspaces_wasm_runtime::component_host::plexspaces::actor::messaging::Host;
-    use plexspaces_wasm_runtime::component_host::plexspaces::actor::types as actor_types;
+    
     use plexspaces_wasm_runtime::component_host::MessagingImpl;
     use plexspaces_wasm_runtime::HostFunctions;
     use plexspaces_wasm_runtime::MessageSender;
@@ -268,5 +268,135 @@ mod tests {
             "Error should mention not configured, got: {}",
             error
         );
+    }
+
+    /// Records the `from` of every `send_message`.
+    #[derive(Default)]
+    struct SenderLog {
+        from: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl MessageSender for SenderLog {
+        async fn send_message(&self, from: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
+            self.from.lock().unwrap().push(from.to_string());
+            Ok(())
+        }
+        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, String> {
+            Ok(vec![])
+        }
+        async fn spawn_actor(&self, _: &str, _: &str, _: String, _: Vec<(String, String)>, _: Option<String>) -> Result<String, String> {
+            Err("unused".to_string())
+        }
+        async fn stop_actor(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
+            Err("unused".to_string())
+        }
+        async fn link_actor(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Err("unused".to_string())
+        }
+        async fn unlink_actor(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Err("unused".to_string())
+        }
+        async fn monitor_actor(&self, _: &str, _: &str) -> Result<u64, String> {
+            Err("unused".to_string())
+        }
+        async fn demonitor_actor(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
+            Err("unused".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_is_always_sent_as_this_actor_not_the_named_original_sender() {
+        let log = Arc::new(SenderLog::default());
+        let host_functions = Arc::new(HostFunctions::with_message_sender(
+            log.clone() as Arc<dyn MessageSender>
+        ));
+        let actor_id = ActorId::new("fwd", "test-type", "test-ns", "test-node").unwrap();
+        let mut messaging = MessagingImpl::new(actor_id.clone(), host_functions);
+
+        messaging
+            .forward(
+                "target".to_string(),
+                "msg".to_string(),
+                vec![1],
+                "victim//other::tenant-b-ns@node-b".to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        messaging
+            .tell("target".to_string(), "msg".to_string(), vec![1])
+            .await
+            .unwrap();
+
+        let from = log.from.lock().unwrap();
+        assert_eq!(*from, vec![actor_id.to_string(), actor_id.to_string()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_after_ids_never_collide_and_are_cancellable() {
+        let actor_id = ActorId::new("t", "test-type", "test-ns", "test-node").unwrap();
+        let mut messaging = MessagingImpl::new(actor_id, Arc::new(HostFunctions::new()));
+
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let id = messaging.send_after(1_000, "tick".to_string(), vec![]).await.unwrap();
+            assert!(ids.insert(id), "timer id {id} was issued twice");
+        }
+        for id in ids {
+            assert!(messaging.cancel_timer(id).await.is_ok());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timer_that_already_fired_leaves_nothing_to_cancel() {
+        let actor_id = ActorId::new("t", "test-type", "test-ns", "test-node").unwrap();
+        let mut messaging = MessagingImpl::new(actor_id, Arc::new(HostFunctions::new()));
+
+        let id = messaging.send_after(0, "tick".to_string(), vec![]).await.unwrap();
+        // The current-thread runtime runs the fired timer's task to completion while this
+        // test yields; no wall clock is involved.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        let error = messaging.cancel_timer(id).await.unwrap_err();
+        assert!(error.contains("not found") || error.contains("not-found"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_after_refuses_an_excessive_delay_and_too_many_pending_timers() {
+        use plexspaces_wasm_runtime::host_functions::{
+            MAX_PENDING_TIMERS_PER_ACTOR, MAX_TIMER_DELAY_MS,
+        };
+        let actor_id = ActorId::new("t", "test-type", "test-ns", "test-node").unwrap();
+        let mut messaging = MessagingImpl::new(actor_id, Arc::new(HostFunctions::new()));
+
+        let error = messaging
+            .send_after(MAX_TIMER_DELAY_MS + 1, "tick".to_string(), vec![])
+            .await
+            .unwrap_err();
+        assert!(error.contains("invalid-input") && error.contains("exceeds the maximum"), "{error}");
+
+        for _ in 0..MAX_PENDING_TIMERS_PER_ACTOR {
+            messaging.send_after(MAX_TIMER_DELAY_MS, "tick".to_string(), vec![]).await.unwrap();
+        }
+        let error = messaging
+            .send_after(1, "tick".to_string(), vec![])
+            .await
+            .unwrap_err();
+        assert!(error.contains("resource-exhausted"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guest_sleep_is_clamped_to_the_maximum() {
+        use plexspaces_wasm_runtime::host_functions::MAX_GUEST_SLEEP_MS;
+        let actor_id = ActorId::new("t", "test-type", "test-ns", "test-node").unwrap();
+        let mut messaging = MessagingImpl::new(actor_id, Arc::new(HostFunctions::new()));
+
+        let start = tokio::time::Instant::now();
+        messaging.sleep(u64::MAX).await;
+
+        assert_eq!(start.elapsed(), std::time::Duration::from_millis(MAX_GUEST_SLEEP_MS));
     }
 }

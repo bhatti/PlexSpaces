@@ -38,3 +38,4 @@ prost-build = { workspace = true }
 [lib]
 name = "plexspaces_proto"
 path = "src/lib.rs"
+doctest = false

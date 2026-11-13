@@ -22,6 +22,11 @@ plexspaces-common = { workspace = true }
 plexspaces-service-traits = { workspace = true }
 ulid = { workspace = true }
 prost-types = { workspace = true }
+tempfile = { workspace = true }
+# `test-util` (paused time, `wait::run_in_virtual_time`) stays unconditional. This crate is a
+# dev-dependency only, so the feature never reaches a release build, and a `virtual-time`
+# feature would make every dependent that relies on it for paused-time tests opt in
+tokio = { workspace = true, features = ["net", "time", "test-util"] }
 
 [lib]
 name = "plexspaces_test_utils"

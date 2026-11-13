@@ -73,7 +73,7 @@ The runnable example is in `src/main.rs`: it builds a node, registers a GenServe
 ## Running the Comparison
 
 ```bash
-cd /Users/shahzadbhatti/workspace/myspaces/examples/rust/embedded/migrating_skypilot
+cd <repo>/examples/rust/embedded/migrating_skypilot
 cargo build
 cargo run
 ./scripts/test.sh
@@ -86,4 +86,4 @@ cargo run
 ## References
 
 - [SkyPilot Documentation](https://skypilot.readthedocs.io/)
-- [PlexSpaces Actor Coordination](../../../../crates/core/src/actor_context.rs)
+- [PlexSpaces Actor Coordination](../../../../crates/actor/src/actor_context.rs)

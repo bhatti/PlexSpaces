@@ -27,15 +27,13 @@
 
 use super::test_actor_helpers::actor_with_default_service_locator;
 use async_trait::async_trait;
-use plexspaces_actor::Actor;
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, ActorError, ActorId, BehaviorError, ExitAction, ExitReason,
+    ActorContext, ActorError, BehaviorError, ExitReason,
     Message,
 };
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
 use ulid::Ulid;
 
 /// Test actor for edge cases
@@ -109,12 +107,10 @@ async fn test_stop_idempotent_multiple_calls() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
-    sleep(Duration::from_millis(100)).await;
 
     // Call stop() multiple times
     let _ = actor.stop().await;
@@ -145,12 +141,10 @@ async fn test_stop_when_already_stopped() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
-    sleep(Duration::from_millis(100)).await;
 
     // Stop actor
     let _ = actor.stop().await;
@@ -181,8 +175,7 @@ async fn test_stop_when_not_started() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     // Stop without starting (should be safe)
@@ -209,12 +202,10 @@ async fn test_start_after_stop_fails() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
-    sleep(Duration::from_millis(100)).await;
 
     // Stop actor
     let _ = actor.stop().await;
@@ -259,8 +250,7 @@ async fn test_init_error_properly_handled() {
         Box::new(FailingInitActor),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     // Start should fail
@@ -270,8 +260,15 @@ async fn test_init_error_properly_handled() {
     // Actor should be in Failed state
     let state = actor.state().await;
     assert!(
-        matches!(state, plexspaces_actor::ActorState::Failed(_)),
+        state == plexspaces_actor::ActorState::ActorStateFailed,
         "Actor should be in Failed state after init() failure"
+    );
+    assert!(
+        actor
+            .error_message()
+            .await
+            .contains("init failed: database connection error"),
+        "Failed actor should expose the init error"
     );
 }
 
@@ -315,12 +312,10 @@ async fn test_terminate_error_doesnt_prevent_shutdown() {
         Box::new(FailingTerminateActor),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
-    sleep(Duration::from_millis(100)).await;
 
     // Stop should succeed even if terminate() fails
     let result = actor.stop().await;

@@ -7,7 +7,7 @@
 // by type, and looking them up by identity (Orleans grain directory pattern).
 
 #[cfg(feature = "native")]
-pub use plexspaces_actor::object_registry_helpers::{
+pub use plexspaces_actor::object_registrations::{
     build_actor_alias, discover_actors_by_type, lookup_actor_by_identity, register_actor,
     unregister_actor,
 };

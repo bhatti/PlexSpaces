@@ -2,7 +2,29 @@
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
 # Kubernetes StatefulSet for PlexSpaces Node
-# Provides stable network identities and persistent storage for stateful nodes
+# Provides stable network identities and persistent storage for stateful nodes.
+#
+# Authentication is ON. The container image defaults to authentication OFF for local
+# development, so this manifest sets PLEXSPACES_DISABLE_AUTH=0 and supplies the ES256 JWT key,
+# shared by every node, from the `plexspaces-jwt` Secret.
+#
+# ISOLATED CLUSTER ONLY: USE A SERVICE MESH OR SIDECAR FOR TRANSPORT SECURITY.
+# The nodes list each other as seed nodes and send a signed node token on those calls. A node
+# only accepts plaintext inbound connections (it has no inbound TLS yet), and a node with
+# authentication enabled and seed nodes refuses to start unless it either dials its peers over
+# TLS or sets allow_insecure_node_transport. Outbound-only TLS would make every peer call fail,
+# so the ConfigMap below sets allow_insecure_node_transport: true: the node token travels in
+# plaintext to the seed nodes. Run this only in a cluster whose pod network you trust, or put
+# a service mesh (mTLS between pods) or a TLS-terminating sidecar in front of port 9001.
+#
+# Create the Secrets before applying (scripts/deploy-k8s.sh checks them):
+#   kubectl create secret generic plexspaces-jwt --from-file=jwt-es256.pem=certs/jwt-es256.pem
+#   kubectl create secret generic plexspaces-db-credentials \
+#     --from-literal=postgres-host=... --from-literal=postgres-port=5432 \
+#     --from-literal=postgres-database=... --from-literal=postgres-user=... \
+#     --from-literal=postgres-password=...
+# The nodes refuse to start without the JWT key; the database credentials build the shared
+# database URL in the ConfigMap.
 
 apiVersion: apps/v1
 kind: StatefulSet
@@ -10,33 +32,42 @@ metadata:
   name: plexspaces-node
   labels:
     app: plexspaces
-    component: node
+    component: statefulset-node
 spec:
-  serviceName: plexspaces-headless
+  serviceName: plexspaces-statefulset-headless
   replicas: 3
   selector:
     matchLabels:
       app: plexspaces
-      component: node
+      component: statefulset-node
   template:
     metadata:
       labels:
         app: plexspaces
-        component: node
+        component: statefulset-node
     spec:
-      # Graceful shutdown period (matches drain timeout)
-      terminationGracePeriodSeconds: 30
-      
+      # Above the node's shutdown.global_timeout_seconds (30 by default), so the node ends its
+      # own shutdown before the kubelet kills the pod
+      terminationGracePeriodSeconds: 45
+
+      # Lets the non-root container user read the mounted Secret files and write the data volume.
+      securityContext:
+        fsGroup: 1000
+
       containers:
       - name: plexspaces
         image: plexspaces:latest
         imagePullPolicy: IfNotPresent
-        
+
+        # The image entrypoint starts the node with PLEXSPACES_NODE_ID, PLEXSPACES_LISTEN_ADDR
+        # and PLEXSPACES_RELEASE_CONFIG_PATH, so each pod gets its own id (the pod name) from the
+        # environment below. Do not add `args` with those flags: they would be given twice.
+
         ports:
         - name: grpc
           containerPort: 9001
           protocol: TCP
-        
+
         env:
         - name: PLEXSPACES_NODE_ID
           valueFrom:
@@ -46,10 +77,18 @@ spec:
           value: "0.0.0.0:9001"
         - name: RUST_LOG
           value: "info"
-        - name: PLEXSPACES_CLUSTER_SEED_NODES
-          value: "plexspaces-node-0.plexspaces-headless:9001,plexspaces-node-1.plexspaces-headless:9001,plexspaces-node-2.plexspaces-headless:9001"
-        
-        # Database credentials from secrets
+
+        # Authentication on. Both values override the image's local-development defaults.
+        - name: PLEXSPACES_DISABLE_AUTH
+          value: "0"
+        - name: PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND
+          value: "0"
+        # ES256 key shared by every node, from the plexspaces-jwt Secret mounted below.
+        - name: PLEXSPACES_JWT_PRIVATE_KEY_FILE
+          value: "/app/jwt/jwt-es256.pem"
+
+        # Database credentials from secrets; the release config in the ConfigMap below builds
+        # the shared database URL from them.
         - name: POSTGRES_HOST
           valueFrom:
             secretKeyRef:
@@ -75,25 +114,10 @@ spec:
             secretKeyRef:
               name: plexspaces-db-credentials
               key: postgres-password
-        
-        # Redis credentials from secrets
-        - name: REDIS_HOST
-          valueFrom:
-            secretKeyRef:
-              name: plexspaces-db-credentials
-              key: redis-host
-        - name: REDIS_PORT
-          valueFrom:
-            secretKeyRef:
-              name: plexspaces-db-credentials
-              key: redis-port
-        - name: REDIS_PASSWORD
-          valueFrom:
-            secretKeyRef:
-              name: plexspaces-db-credentials
-              key: redis-password
-        
-        # Health checks using gRPC health protocol
+
+        # Health checks using gRPC health protocol. The node answers the service names startup
+        # (startup complete), liveness (alive, not shutting down; ignores dependencies) and
+        # readiness (alive and critical dependencies healthy).
         startupProbe:
           exec:
             command:
@@ -104,7 +128,7 @@ spec:
           periodSeconds: 5
           timeoutSeconds: 3
           failureThreshold: 30  # 150 seconds total
-        
+
         livenessProbe:
           exec:
             command:
@@ -115,7 +139,7 @@ spec:
           periodSeconds: 10
           timeoutSeconds: 5
           failureThreshold: 3
-        
+
         readinessProbe:
           exec:
             command:
@@ -126,7 +150,7 @@ spec:
           periodSeconds: 5
           timeoutSeconds: 3
           failureThreshold: 3
-        
+
         resources:
           requests:
             cpu: 100m
@@ -134,33 +158,36 @@ spec:
           limits:
             cpu: 2000m
             memory: 2Gi
-        
+
         volumeMounts:
         - name: config
           mountPath: /app/config
           readOnly: true
+        - name: jwt
+          mountPath: /app/jwt
+          readOnly: true
         - name: data
           mountPath: /app/data
-        - name: tls-certs
-          mountPath: /app/tls
-          readOnly: true
-        
+
         # Security context (non-root user)
         securityContext:
           runAsNonRoot: true
           runAsUser: 1000
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: false  # May need write access for data
-      
+
       volumes:
       - name: config
         configMap:
-          name: plexspaces-config
-      - name: tls-certs
+          name: plexspaces-statefulset-config
+      - name: jwt
         secret:
-          secretName: plexspaces-tls
-      
-      # Pod disruption budget
+          secretName: plexspaces-jwt
+          # Group-readable (with fsGroup above) so uid 1000 can read it; the node accepts
+          # 0440 without a warning.
+          defaultMode: 0440
+
+      # Spread the nodes over hosts
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -173,7 +200,7 @@ spec:
                   values:
                   - plexspaces
               topologyKey: kubernetes.io/hostname
-  
+
   # Persistent volume claims for stateful data
   volumeClaimTemplates:
   - metadata:
@@ -186,3 +213,68 @@ spec:
       # For production, specify storageClassName
       # storageClassName: fast-ssd
 
+---
+# Gives each pod a stable DNS name (plexspaces-node-N.plexspaces-statefulset-headless). Not-ready
+# pods are published too: the nodes resolve each other as seed nodes while they start, before
+# any of them is ready, and would otherwise never find each other.
+apiVersion: v1
+kind: Service
+metadata:
+  name: plexspaces-statefulset-headless
+  labels:
+    app: plexspaces
+    component: statefulset-node
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+  - name: grpc
+    port: 9001
+    targetPort: 9001
+    protocol: TCP
+  selector:
+    app: plexspaces
+    component: statefulset-node
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: plexspaces-statefulset-config
+  labels:
+    app: plexspaces
+data:
+  # Mounted over /app/config, so this is the only file there. The node id and listen address
+  # come from the PLEXSPACES_NODE_ID and PLEXSPACES_LISTEN_ADDR variables (see env above); the database URL is built from the POSTGRES_*
+  # variables, so the credentials never appear in this file. URL-encode special characters in
+  # the password. Locks and the key-value store follow the shared database; tuple spaces are in
+  # memory.
+  release.yaml: |
+    name: plexspaces
+    version: 1.0.0
+    node:
+      id: plexspaces-node
+      listen_address: 0.0.0.0:9001
+      cluster_seed_nodes:
+        - plexspaces-node-0.plexspaces-statefulset-headless:9001
+        - plexspaces-node-1.plexspaces-statefulset-headless:9001
+        - plexspaces-node-2.plexspaces-statefulset-headless:9001
+    runtime:
+      grpc:
+        enabled: true
+        address: 0.0.0.0:9001
+        max_connections: 100
+      health:
+        heartbeat_interval_seconds: 5
+        heartbeat_timeout_seconds: 10
+      db:
+        connection_string: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DATABASE}"
+        pool_size: 10
+        auto_migrate: true
+      security:
+        disable_auth: false
+        # The node token goes to the seed nodes in plaintext; see the isolated-cluster note at
+        # the top of this file.
+        allow_insecure_node_transport: true
+        jwt:
+          enable_jwt: true

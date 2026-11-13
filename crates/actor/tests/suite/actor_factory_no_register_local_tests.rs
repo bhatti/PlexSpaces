@@ -26,11 +26,10 @@
 use async_trait::async_trait;
 use plexspaces_actor::Message;
 use plexspaces_actor::{
-    actor_factory_impl::ActorFactoryImpl, Actor, ActorBuilder, ActorFactory, ActorRef,
+    actor_factory_impl::ActorFactoryImpl, ActorFactory,
 };
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, ActorId, ActorRegistry, BehaviorError, BehaviorType,
-    RequestContext, RequestContextExt, ServiceLocator,
+    Actor as ActorTrait, ActorContext, ActorId, ActorRegistry, BehaviorError, BehaviorType, RequestContextExt, ServiceLocator,
 };
 use plexspaces_test_utils::messages::create_test_message;
 use std::collections::HashMap;
@@ -118,12 +117,12 @@ async fn test_spawn_built_actor_registers_message_sender_only() {
 
     // Verify actor is registered (via MessageSender, not mailbox)
     assert!(
-        registry.is_actor_activated(&actor_id).await,
+        registry.is_actor_activated(&ctx, &actor_id).await,
         "Actor should be activated"
     );
 
     // Verify we can lookup MessageSender
-    let found_sender = registry.lookup_actor(&actor_id).await;
+    let found_sender = registry.lookup_actor(&ctx, &actor_id).await;
     assert!(found_sender.is_some(), "MessageSender should be registered");
 
     // Verify we can send messages
@@ -150,7 +149,7 @@ async fn test_spawn_actor_registers_message_sender_only() {
     let message_sender = factory.spawn_actor(&ctx, &spec, vec![]).await.unwrap();
 
     // Verify actor is registered
-    assert!(registry.is_actor_activated(&actor_id).await);
+    assert!(registry.is_actor_activated(&ctx, &actor_id).await);
 
     // Verify MessageSender works
     let message = create_test_message(vec![1, 2, 3]);
@@ -177,7 +176,7 @@ async fn test_multiple_actors_spawned_via_factory() {
 
         // Verify each is registered
         assert!(
-            registry.is_actor_activated(&actor_id).await,
+            registry.is_actor_activated(&ctx, &actor_id).await,
             "Actor {} should be activated",
             i
         );

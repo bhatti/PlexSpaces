@@ -13,8 +13,8 @@ import "google/api/annotations.proto";
 import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/empty.proto";
-import "plexspaces/v1/common.proto";
 import "plexspaces/prv/circuitbreaker/circuitbreaker.proto";
+import "plexspaces/v1/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
 option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
@@ -89,7 +89,9 @@ message ServiceLinkConfig {
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {description: "Wire protocol; HTTP is supported for outbound client; GRPC/CHANNEL reserved."}
   ];
 
-  // Base URL e.g. https://api.example.com (no trailing slash required).
+  // Base URL e.g. https://api.example.com (no trailing slash required). Scheme must be http,
+  // https, grpc or grpcs; userinfo, query and fragment are refused (INVALID_ARGUMENT). The
+  // rule lives in plexspaces_common::service_link_url, the one parser every door uses.
   string base_url = 3 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
@@ -148,6 +150,25 @@ message ServiceLinkConfig {
     (google.api.field_behavior) = OPTIONAL,
     (buf.validate.field).string = {max_len: 128},
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {description: "Key in RuntimeConfig.outbound_policy_templates; merged with default_outbound_client_policy."}
+  ];
+
+  // Tenants whose applications may use this link. Empty means every tenant.
+  //
+  // Enforced when an application declares the link in required_service_links (deploy is
+  // rejected for other tenants) and again on every http-fetch call.
+  repeated string allowed_tenants = 10 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).repeated = {
+      max_items: 1024
+      items: {
+        string: {
+          min_len: 1
+          max_len: 128
+          pattern: "^[A-Za-z0-9._-]+$"
+        }
+      }
+    },
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {description: "Tenant ids allowed to use this link; empty allows all tenants."}
   ];
 }
 

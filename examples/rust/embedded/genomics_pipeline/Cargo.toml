@@ -18,8 +18,10 @@ description = "DNA sequencing pipeline demonstrating durable workflows with Plex
 # PlexSpaces crates
 plexspaces-actor = { path = "../../../../crates/actor" }
 plexspaces-proto = { path = "../../../../crates/proto" }
+# genomics-node applies the environment defaults to its release spec like the CLI does
+plexspaces-common = { path = "../../../../crates/common" }
 # plexspaces-supervisor merged into plexspaces-actor
-plexspaces-mailbox = { path = "../../../../crates/mailbox" }
+plexspaces-channel = { path = "../../../../crates/channel", features = ["mailbox"] }
 plexspaces-journaling = { path = "../../../../crates/journaling" }
 plexspaces-facet = { path = "../../../../crates/facet" }
 plexspaces-node = { path = "../../../../crates/node" }
@@ -42,7 +44,7 @@ anyhow = "1.0"
 
 # Utilities
 tracing = "0.1"
-tracing-subscriber = "0.3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = "0.4"
 toml = "0.8"
 clap = { version = "4.4", features = ["derive"] }
@@ -58,3 +60,4 @@ path = "src/main.rs"
 
 [dev-dependencies]
 tokio-test = "0.4"
+plexspaces-test-utils = { path = "../../../../crates/test-utils" }

@@ -43,5 +43,4 @@ Conductor uses a **JSON-based workflow DSL**. The same order flow is defined dec
 
 ## References
 
-- [PLAN.md – migrating_conductor](../../../../PLAN.md)
 - [Netflix Conductor](https://github.com/Netflix/conductor)

@@ -17,9 +17,9 @@ Real-world use cases:
 ## APIs Used
 
 - @actor: GenServer request-reply
-- host.lock_acquire(tenant_id, namespace, holder_id, lock_name, lease_duration_secs, timeout_ms): Acquire lock; returns JSON with version or "ERROR:..."
-- host.lock_release(lock_id, tenant_id, namespace, holder_id, lock_version): Release lock
-- host.lock_renew(lock_id, tenant_id, namespace, holder_id, lock_version, lease_duration_secs): Renew lease (heartbeat)
+- host.lock_acquire(holder_id, lock_name, lease_duration_secs, timeout_ms): Acquire lock; returns JSON with version or "ERROR:..."
+- host.lock_release(lock_id, holder_id, lock_version): Release lock
+- host.lock_renew(lock_id, holder_id, lock_version, lease_duration_secs): Renew lease (heartbeat)
 - state(): Track whether this instance is leader and lock version
 
 Leader election uses tenant_id="", namespace="leader-election", holder_id=candidate_id.
@@ -29,9 +29,6 @@ import json
 from plexspaces import actor, state, handler, init_handler, host
 
 LOCK_ID_LEADER = "leader"
-# Leader lock scope: all candidates contend in same namespace
-TENANT_ID_LEADER = ""
-NAMESPACE_LEADER = "leader-election"
 
 
 @actor
@@ -69,7 +66,7 @@ class LeaderElection:
             return {"leader": True, "candidate_id": display_id, "lock_version": self.lock_version, "message": "already leader"}
         # Use payload candidate_id as holder so same WASM can run as two logical actors (actor1 / actor2)
         holder_id = self._display_id(candidate_id)
-        out = host.lock_acquire(TENANT_ID_LEADER, NAMESPACE_LEADER, holder_id, LOCK_ID_LEADER, 30, 0)  # 0 = try-acquire
+        out = host.lock_acquire(holder_id, LOCK_ID_LEADER, 30, 0)  # 0 = try-acquire
         if out and not out.startswith("ERROR"):
             try:
                 data = json.loads(out)
@@ -93,7 +90,7 @@ class LeaderElection:
         if self.lock_version:
             return {"leader": True, "candidate_id": display_id}
         holder_id = self._display_id(candidate_id)
-        out = host.lock_acquire(TENANT_ID_LEADER, NAMESPACE_LEADER, holder_id, LOCK_ID_LEADER, 30, timeout_ms)
+        out = host.lock_acquire(holder_id, LOCK_ID_LEADER, 30, timeout_ms)
         if out and not out.startswith("ERROR"):
             try:
                 data = json.loads(out)
@@ -116,7 +113,7 @@ class LeaderElection:
         if not self.lock_version:
             return {"leader": False, "candidate_id": display_id, "lock_version": "", "message": "was not leader", "renewed": False}
         out = host.lock_renew(
-            LOCK_ID_LEADER, TENANT_ID_LEADER, NAMESPACE_LEADER, self.current_holder_id,
+            LOCK_ID_LEADER, self.current_holder_id,
             self.lock_version, lease_duration_secs
         )
         if out and out.startswith("ERROR"):
@@ -136,7 +133,7 @@ class LeaderElection:
         if not self.lock_version:
             return {"leader": False, "candidate_id": display_id, "message": "was not leader"}
         out = host.lock_release(
-            LOCK_ID_LEADER, TENANT_ID_LEADER, NAMESPACE_LEADER, self.current_holder_id, self.lock_version
+            LOCK_ID_LEADER, self.current_holder_id, self.lock_version
         )
         self.lock_version = ""
         self.current_holder_id = ""

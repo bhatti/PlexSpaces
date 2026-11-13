@@ -14,10 +14,28 @@
 //! - Metrics collection
 
 use plexspaces_grpc_middleware::chain::InterceptorChain;
+use plexspaces_grpc_middleware::jwt_keys::JwtKeyPair;
 use plexspaces_proto::grpc::v1::{
     AuthMethod, AuthMiddlewareConfig, InterceptorRequest, MiddlewareConfig, MiddlewareSpec,
     MiddlewareType,
 };
+
+/// A fresh ES256 key pair and its public key PEM, the value `jwt_key` expects.
+fn es256_key() -> (JwtKeyPair, String) {
+    let kp = JwtKeyPair::generate_es256().unwrap();
+    let public_pem = kp.public_key_pem().unwrap().to_string();
+    (kp, public_pem)
+}
+
+/// Signs `claims` as an ES256 JWT with `kp`.
+fn es256_sign<T: serde::Serialize>(kp: &JwtKeyPair, claims: &T) -> String {
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256),
+        claims,
+        kp.encoding_key(),
+    )
+    .unwrap()
+}
 
 #[tokio::test]
 async fn test_middleware_chain_from_empty_config() {
@@ -71,7 +89,7 @@ async fn test_middleware_chain_with_metrics_only() {
 async fn test_middleware_chain_with_auth_permissive() {
     let auth_config = AuthMiddlewareConfig {
         method: AuthMethod::AuthMethodJwt as i32,
-        jwt_key: "test-secret".to_string(),
+        jwt_key: es256_key().1,
         rbac: None,
         allow_unauthenticated: true, // Permissive mode
         mtls_ca_certificate: String::new(),
@@ -114,7 +132,7 @@ async fn test_middleware_chain_with_auth_permissive() {
 async fn test_middleware_chain_with_auth_strict() {
     let auth_config = AuthMiddlewareConfig {
         method: AuthMethod::AuthMethodJwt as i32,
-        jwt_key: "test-secret".to_string(),
+        jwt_key: es256_key().1,
         rbac: None,
         allow_unauthenticated: false, // Strict mode
         mtls_ca_certificate: String::new(),
@@ -216,7 +234,7 @@ async fn test_middleware_chain_disabled_middleware_skipped() {
             config: Some(plexspaces_proto::grpc::v1::middleware_spec::Config::Auth(
                 AuthMiddlewareConfig {
                     method: AuthMethod::AuthMethodJwt as i32,
-                    jwt_key: "test-secret".to_string(),
+                    jwt_key: es256_key().1,
                     rbac: None,
                     allow_unauthenticated: false, // Would deny if enabled
                     mtls_ca_certificate: String::new(),
@@ -246,7 +264,6 @@ async fn test_middleware_chain_disabled_middleware_skipped() {
 
 #[tokio::test]
 async fn test_auth_interceptor_with_valid_jwt() {
-    use jsonwebtoken::{encode, EncodingKey, Header};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -254,27 +271,25 @@ async fn test_auth_interceptor_with_valid_jwt() {
         sub: String,
         exp: i64,
         iat: i64,
+        tenant_id: String,
     }
 
     // Create a valid JWT
-    let secret = "test-secret-key";
+    let (kp, public_pem) = es256_key();
     let claims = Claims {
         sub: "user-123".to_string(),
         exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
         iat: chrono::Utc::now().timestamp(),
+        // Tokens without a tenant are rejected (tenant isolation).
+        tenant_id: "tenant-1".to_string(),
     };
 
-    let token = encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .unwrap();
+    let token = es256_sign(&kp, &claims);
 
     // Create auth interceptor
     let auth_config = AuthMiddlewareConfig {
         method: AuthMethod::AuthMethodJwt as i32,
-        jwt_key: secret.to_string(),
+        jwt_key: public_pem,
         rbac: None,
         allow_unauthenticated: false,
         mtls_ca_certificate: String::new(),
@@ -315,7 +330,6 @@ async fn test_auth_interceptor_with_valid_jwt() {
 
 #[tokio::test]
 async fn test_auth_interceptor_with_expired_jwt() {
-    use jsonwebtoken::{encode, EncodingKey, Header};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -323,27 +337,24 @@ async fn test_auth_interceptor_with_expired_jwt() {
         sub: String,
         exp: i64,
         iat: i64,
+        tenant_id: String,
     }
 
-    // Create an expired JWT
-    let secret = "test-secret-key";
+    // Create an expired JWT (with a tenant, so expiry is the only reason to reject it)
+    let (kp, public_pem) = es256_key();
     let claims = Claims {
         sub: "user-123".to_string(),
         exp: (chrono::Utc::now() - chrono::Duration::hours(1)).timestamp(), // Expired
         iat: (chrono::Utc::now() - chrono::Duration::hours(2)).timestamp(),
+        tenant_id: "tenant-1".to_string(),
     };
 
-    let token = encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .unwrap();
+    let token = es256_sign(&kp, &claims);
 
     // Create auth interceptor
     let auth_config = AuthMiddlewareConfig {
         method: AuthMethod::AuthMethodJwt as i32,
-        jwt_key: secret.to_string(),
+        jwt_key: public_pem,
         rbac: None,
         allow_unauthenticated: false,
         mtls_ca_certificate: String::new(),
@@ -384,7 +395,6 @@ async fn test_auth_interceptor_with_expired_jwt() {
 
 #[tokio::test]
 async fn test_auth_interceptor_with_invalid_signature() {
-    use jsonwebtoken::{encode, EncodingKey, Header};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Serialize, Deserialize)]
@@ -392,28 +402,25 @@ async fn test_auth_interceptor_with_invalid_signature() {
         sub: String,
         exp: i64,
         iat: i64,
+        tenant_id: String,
     }
 
-    // Create JWT with one secret
-    let wrong_secret = "wrong-secret";
+    // Create JWT signed with one key
+    let (signer, _) = es256_key();
     let claims = Claims {
         sub: "user-123".to_string(),
         exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
         iat: chrono::Utc::now().timestamp(),
+        tenant_id: "tenant-1".to_string(),
     };
 
-    let token = encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(wrong_secret.as_bytes()),
-    )
-    .unwrap();
+    let token = es256_sign(&signer, &claims);
 
-    // Create auth interceptor with different secret
-    let correct_secret = "correct-secret";
+    // Create auth interceptor trusting a different key
+    let (_, other_public_pem) = es256_key();
     let auth_config = AuthMiddlewareConfig {
         method: AuthMethod::AuthMethodJwt as i32,
-        jwt_key: correct_secret.to_string(),
+        jwt_key: other_public_pem,
         rbac: None,
         allow_unauthenticated: false,
         mtls_ca_certificate: String::new(),

@@ -32,7 +32,7 @@ interface durability {
     /// - `err`: Persistence failed
     ///
     /// # Example
-    /// ```rust
+    /// ```text
     /// // Persist state change event
     /// let event = serde_json::to_vec(&OrderCreated { id: "123" })?;
     /// let seq = durability::persist("order.created", event)?;
@@ -79,7 +79,7 @@ interface durability {
     /// Actors should skip side effects during replay.
     ///
     /// # Example
-    /// ```rust
+    /// ```text
     /// if !durability::is_replaying()? {
     ///     // Only send email during normal execution
     ///     send_notification_email()?;
@@ -101,7 +101,7 @@ interface durability {
     /// - During replay: Returns previously cached result
     ///
     /// # Example
-    /// ```rust
+    /// ```text
     /// // HTTP call is cached during replay
     /// let response = durability::cache_side_effect(
     ///     "http:orders:123",

@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
-# Run genomic-workflow-pipeline example
+# run.sh - build (release) and run the pipeline once, with a 60 s timeout.
+#
+# Usage:   ./scripts/run.sh [NUM_READS]        (default 1000)
+# Example: ./scripts/run.sh 5000
+# Prerequisites: a Rust toolchain. Uses in-memory workflow storage (no --storage flag).
 
 set -e
 

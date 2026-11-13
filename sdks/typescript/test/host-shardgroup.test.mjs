@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 PlexSpaces Contributors
+
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 

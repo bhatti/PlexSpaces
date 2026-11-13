@@ -86,6 +86,8 @@ pub mod system_service_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
+        /** Get system information
+*/
         pub async fn get_system_info(
             &mut self,
             request: impl tonic::IntoRequest<super::GetSystemInfoRequest>,
@@ -637,6 +639,10 @@ pub mod system_service_client {
             self.inner.unary(req, path, codec).await
         }
         /** Shutdown system
+
+ Starts the node's single-flight shutdown sequence in the background and answers at once
+ (`accepted`); it does not wait for the sequence. A second call while the sequence runs
+ is also accepted and starts nothing. SystemOnly.
 */
         pub async fn shutdown(
             &mut self,
@@ -714,6 +720,8 @@ pub mod system_service_server {
     /// Generated trait containing gRPC methods that should be implemented for use with SystemServiceServer.
     #[async_trait]
     pub trait SystemService: Send + Sync + 'static {
+        /** Get system information
+*/
         async fn get_system_info(
             &self,
             request: tonic::Request<super::GetSystemInfoRequest>,
@@ -918,6 +926,10 @@ pub mod system_service_server {
             tonic::Status,
         >;
         /** Shutdown system
+
+ Starts the node's single-flight shutdown sequence in the background and answers at once
+ (`accepted`); it does not wait for the sequence. A second call while the sequence runs
+ is also accepted and starts nothing. SystemOnly.
 */
         async fn shutdown(
             &self,

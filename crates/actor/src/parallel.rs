@@ -167,50 +167,24 @@ pub fn reduce_values(
         .unwrap_or(CollectiveReduction::CollectiveReductionUnspecified);
     match reduction {
         CollectiveReduction::CollectiveReductionSum => {
-            let mut sum = 0.0f64;
-            for value in values {
-                sum += value
-                    .as_f64()
-                    .ok_or("SUM reduction requires numeric values")?;
-            }
-            Ok(serde_json::Value::from(sum))
-        }
-        CollectiveReduction::CollectiveReductionMin => {
-            let mut current = values[0]
-                .as_f64()
-                .ok_or("MIN reduction requires numeric values")?;
-            for value in values.into_iter().skip(1) {
-                let next = value
-                    .as_f64()
-                    .ok_or("MIN reduction requires numeric values")?;
-                if next < current {
-                    current = next;
-                }
-            }
-            Ok(serde_json::Value::from(current))
-        }
-        CollectiveReduction::CollectiveReductionMax => {
-            let mut current = values[0]
-                .as_f64()
-                .ok_or("MAX reduction requires numeric values")?;
-            for value in values.into_iter().skip(1) {
-                let next = value
-                    .as_f64()
-                    .ok_or("MAX reduction requires numeric values")?;
-                if next > current {
-                    current = next;
-                }
-            }
-            Ok(serde_json::Value::from(current))
+            let numbers = as_numbers(values, "SUM")?;
+            Ok(serde_json::Value::from(numbers.iter().fold(0.0, |sum, n| sum + n)))
         }
         CollectiveReduction::CollectiveReductionProduct => {
-            let mut product = 1.0f64;
-            for value in values {
-                product *= value
-                    .as_f64()
-                    .ok_or("PRODUCT reduction requires numeric values")?;
-            }
-            Ok(serde_json::Value::from(product))
+            let numbers = as_numbers(values, "PRODUCT")?;
+            Ok(serde_json::Value::from(numbers.iter().fold(1.0, |product, n| product * n)))
+        }
+        CollectiveReduction::CollectiveReductionMin => {
+            let numbers = as_numbers(values, "MIN")?;
+            Ok(serde_json::Value::from(
+                numbers.iter().fold(numbers[0], |min, &n| if n < min { n } else { min }),
+            ))
+        }
+        CollectiveReduction::CollectiveReductionMax => {
+            let numbers = as_numbers(values, "MAX")?;
+            Ok(serde_json::Value::from(
+                numbers.iter().fold(numbers[0], |max, &n| if n > max { n } else { max }),
+            ))
         }
         CollectiveReduction::CollectiveReductionConcat => {
             let mut merged = Vec::new();
@@ -223,22 +197,12 @@ pub fn reduce_values(
             Ok(serde_json::Value::Array(merged))
         }
         CollectiveReduction::CollectiveReductionBoolAnd => {
-            let mut all_true = true;
-            for value in values {
-                all_true &= value
-                    .as_bool()
-                    .ok_or("BOOL_AND reduction requires boolean values")?;
-            }
-            Ok(serde_json::Value::from(all_true))
+            let flags = as_booleans(values, "BOOL_AND")?;
+            Ok(serde_json::Value::from(flags.iter().all(|&flag| flag)))
         }
         CollectiveReduction::CollectiveReductionBoolOr => {
-            let mut any_true = false;
-            for value in values {
-                any_true |= value
-                    .as_bool()
-                    .ok_or("BOOL_OR reduction requires boolean values")?;
-            }
-            Ok(serde_json::Value::from(any_true))
+            let flags = as_booleans(values, "BOOL_OR")?;
+            Ok(serde_json::Value::from(flags.iter().any(|&flag| flag)))
         }
         CollectiveReduction::CollectiveReductionUnspecified => {
             Err("Collective reduction must be specified".into())
@@ -246,11 +210,181 @@ pub fn reduce_values(
     }
 }
 
+/// Reads every value as a number, failing the whole reduction on the first one that is not.
+fn as_numbers(
+    values: Vec<serde_json::Value>,
+    reduction: &str,
+) -> Result<Vec<f64>, Box<dyn std::error::Error + Send + Sync>> {
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_f64()
+                .ok_or_else(|| format!("{reduction} reduction requires numeric values").into())
+        })
+        .collect()
+}
+
+/// Reads every value as a boolean, failing the whole reduction on the first one that is not.
+fn as_booleans(
+    values: Vec<serde_json::Value>,
+    reduction: &str,
+) -> Result<Vec<bool>, Box<dyn std::error::Error + Send + Sync>> {
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| format!("{reduction} reduction requires boolean values").into())
+        })
+        .collect()
+}
+
+/// Header that marks a message as a framework-handled collective operation.
+pub const COLLECTIVE_OP_HEADER: &str = "plexspaces-collective-op";
+
+/// [`COLLECTIVE_OP_HEADER`] value of a barrier message. The actor runtime acknowledges it itself,
+/// in mailbox order, so the ack proves every earlier message to that actor has been processed.
+pub const COLLECTIVE_OP_BARRIER: &str = "barrier";
+
+/// Build the message a barrier round sends to every shard.
+pub fn barrier_message(barrier_id: &str, round: u64) -> Message {
+    build_collective_message(
+        "call",
+        serde_json::to_vec(&serde_json::json!({ "barrier_id": barrier_id, "round": round }))
+            .expect("a JSON object with a string and a number always serializes"),
+        HashMap::from([(
+            COLLECTIVE_OP_HEADER.to_string(),
+            COLLECTIVE_OP_BARRIER.to_string(),
+        )]),
+    )
+}
+
+/// Whether `message` is a barrier round that the actor runtime must acknowledge.
+pub fn is_barrier_message(message: &Message) -> bool {
+    message
+        .headers
+        .get(COLLECTIVE_OP_HEADER)
+        .is_some_and(|op| op == COLLECTIVE_OP_BARRIER)
+}
+
+/// Whether `message` is a barrier round that someone waits on: it carries the barrier header, a
+/// correlation id to answer under and a sender to answer to. Any other barrier-tagged message is
+/// handled like a normal message.
+pub fn is_barrier_ask(message: &Message) -> bool {
+    is_barrier_message(message)
+        && !message.correlation_id.is_empty()
+        && !message.sender_id.is_empty()
+}
+
+/// Build the ack an actor sends for the barrier `request`; the payload echoes the request's
+/// barrier id and round.
+pub fn barrier_ack(actor_id: &str, request: &Message) -> Message {
+    Message {
+        id: format!("res-{}", Ulid::new()),
+        sender_id: actor_id.to_string(),
+        receiver_id: request.sender_id.clone(),
+        message_type: "barrier_reply".to_string(),
+        payload: request.payload.clone(),
+        correlation_id: request.correlation_id.clone(),
+        timestamp: Some(prost_types::Timestamp::from(SystemTime::now())),
+        ..Default::default()
+    }
+}
+
+/// Resolve the round a barrier request runs, given the last completed round of its barrier id
+/// (0 when none completed).
+///
+/// Rounds are sequential. The next round, or `0` meaning "the next round", starts a new round;
+/// repeating the last completed round is an idempotent retry. Anything else (a skipped round or
+/// a stale one) is rejected so that callers cannot silently desynchronise.
+pub fn resolve_barrier_round(last_completed: u64, requested: u64) -> Result<u64, String> {
+    let next = last_completed + 1;
+    if requested == 0 || requested == next || (requested == last_completed && requested > 0) {
+        Ok(if requested == 0 { next } else { requested })
+    } else {
+        Err(format!(
+            "barrier round {requested} is out of sequence: last completed round is {last_completed}, expected {next}"
+        ))
+    }
+}
+
+/// Acks a barrier needs: `min_acks`, or every shard when `min_acks` is 0.
+pub fn required_barrier_acks(min_acks: u32, shard_count: usize) -> u32 {
+    if min_acks == 0 {
+        shard_count as u32
+    } else {
+        min_acks
+    }
+}
+
+/// Actor IDs of the shards that did not acknowledge, from [`ParallelShardResult`]s.
+pub fn missing_shard_ids(results: &[ParallelShardResult]) -> Vec<String> {
+    results
+        .iter()
+        .filter(|(_, _, _, success, _, _)| !success)
+        .map(|(_, actor_id, ..)| actor_id.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use plexspaces_proto::actor::v1::CollectiveReduction;
     use serde_json::json;
+
+    // --- barrier ---
+
+    #[test]
+    fn barrier_message_is_recognised_and_acked() {
+        let mut request = barrier_message("phase", 3);
+        assert!(is_barrier_message(&request));
+        assert!(!is_barrier_message(&build_collective_message("call", vec![], HashMap::new())));
+        request.sender_id = "tmp-sender".to_string();
+        request.correlation_id = "corr-1".to_string();
+        let ack = barrier_ack("worker@node", &request);
+        assert_eq!(ack.receiver_id, "tmp-sender");
+        assert_eq!(ack.correlation_id, "corr-1");
+        assert_eq!(ack.payload, request.payload);
+    }
+
+    #[test]
+    fn a_barrier_is_acked_only_when_someone_waits_for_the_ack() {
+        let mut request = barrier_message("phase", 3);
+        request.sender_id = String::new();
+        assert!(!is_barrier_ask(&request), "a cast carrying the header");
+        request.correlation_id = "corr-1".to_string();
+        assert!(!is_barrier_ask(&request), "an ask that names no sender");
+        request.sender_id = "tmp-sender".to_string();
+        assert!(is_barrier_ask(&request));
+    }
+
+    #[test]
+    fn barrier_rounds_are_sequential_and_retries_are_idempotent() {
+        assert_eq!(resolve_barrier_round(0, 0), Ok(1));
+        assert_eq!(resolve_barrier_round(0, 1), Ok(1));
+        assert_eq!(resolve_barrier_round(4, 0), Ok(5));
+        assert_eq!(resolve_barrier_round(4, 5), Ok(5));
+        assert_eq!(resolve_barrier_round(4, 4), Ok(4), "retry of the last round");
+        assert!(resolve_barrier_round(4, 6).is_err(), "skipped round");
+        assert!(resolve_barrier_round(4, 2).is_err(), "stale round");
+        assert!(resolve_barrier_round(0, 2).is_err());
+    }
+
+    #[test]
+    fn barrier_requires_every_shard_unless_min_acks_is_set() {
+        assert_eq!(required_barrier_acks(0, 4), 4);
+        assert_eq!(required_barrier_acks(3, 4), 3);
+    }
+
+    #[test]
+    fn missing_shards_are_the_unsuccessful_ones() {
+        let results: Vec<ParallelShardResult> = vec![
+            (0, "a".into(), Duration::ZERO, true, String::new(), None),
+            (1, "b".into(), Duration::ZERO, false, "timeout".into(), None),
+        ];
+        assert_eq!(missing_shard_ids(&results), vec!["b".to_string()]);
+    }
 
     // --- reduce_values ---
 

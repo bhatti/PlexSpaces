@@ -234,14 +234,25 @@ message ProcessGroup {
 
   // Unique group name (within tenant + namespace)
   //
-  // Format: lowercase alphanumeric + hyphens + underscores
-  // Example: "config-updates", "user_events", "cluster-nodes"
+  // Format: 1 to 255 printable characters: no control character (Unicode Cc), no format
+  // character (Unicode Cf: bidirectional overrides, zero-width characters), no other
+  // invisible or blank-looking character (whitespace other than a plain space, variation
+  // selectors, Hangul filler, braille blank, combining grapheme joiner, ...), and no `:member`
+  // segment (the substring `:member:`, or the name ending in `:member`). The pattern below is
+  // only a coarse first filter. The registry (`validate_group_name`) is the authority: it
+  // enforces the full rule for every operation and answers INVALID_GROUP_NAME. The `:member`
+  // rule cannot be written as a pattern, and a second copy of the invisible-character list
+  // in proto would drift. Storage keys
+  // are `tenant:{tenant_id}:group:{group_name}[:member:{actor_id}]`, and a name with a
+  // `:member` segment would address the member key of another group. A `:` anywhere else is
+  // allowed and is the usual way to namespace a group ("channel:general").
+  // Example: "config-updates", "user_events", "channel:general"
   string group_name = 1 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
       min_len: 1
       max_len: 255
-      pattern: "^[a-z][a-z0-9_-]*$"
+      pattern: "^[^\\p{Cc}\\p{Cf}]+$"
     },
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "Group identifier"
@@ -367,17 +378,17 @@ message GroupMembership {
 // ============================================================================
 
 message CreateGroupRequest {
-  // Group name (required)
+  // Group name (required); the format is the one of `ProcessGroup.group_name`.
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   string group_name = 2 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
       min_len: 1
       max_len: 255
-      pattern: "^[a-z][a-z0-9_-]*$"
+      pattern: "^[^\\p{Cc}\\p{Cf}]+$"
     },
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Unique group name within tenant"
+      description: "Unique group name within tenant: 1 to 255 printable characters, no control or format characters and no ':member' segment"
       example: "\"config-updates\""
     }
   ];
@@ -618,6 +629,29 @@ message PublishToGroupResponse {
   map<string, uint32> recipients_per_node = 4;
 }
 
+// Error codes of process group operations. Each code has ONE fixed gRPC status and HTTP status
+// (HTTP follows the shared gateway table); the detail of internal failures is logged and never
+// returned (see docs/detailed-design.md "Error codes").
+enum ProcessGroupErrorCode {
+  PROCESS_GROUP_ERROR_UNSPECIFIED = 0;
+  // The group does not exist (gRPC NOT_FOUND, HTTP 404).
+  PROCESS_GROUP_ERROR_GROUP_NOT_FOUND = 1;
+  // The group already exists (gRPC ALREADY_EXISTS, HTTP 409).
+  PROCESS_GROUP_ERROR_GROUP_ALREADY_EXISTS = 2;
+  // The actor is not a member of the group (gRPC NOT_FOUND, HTTP 404).
+  PROCESS_GROUP_ERROR_ACTOR_NOT_IN_GROUP = 3;
+  // The group store failed (gRPC INTERNAL, HTTP 500).
+  PROCESS_GROUP_ERROR_STORAGE = 4;
+  // A stored group record could not be encoded or decoded (gRPC INTERNAL, HTTP 500).
+  PROCESS_GROUP_ERROR_SERIALIZATION = 5;
+  // The caller's namespace grant does not cover the namespace (gRPC PERMISSION_DENIED, HTTP 403).
+  PROCESS_GROUP_ERROR_PERMISSION_DENIED = 6;
+  // The group name breaks the rule documented on `group_name` (gRPC INVALID_ARGUMENT, HTTP 400).
+  PROCESS_GROUP_ERROR_INVALID_GROUP_NAME = 7;
+  // The node is shutting down and refuses new group work (gRPC UNAVAILABLE, HTTP 503).
+  PROCESS_GROUP_ERROR_SHUTTING_DOWN = 8;
+}
+
 // ============================================================================
 // PROCESS GROUP SERVICE
 // ============================================================================
@@ -670,6 +704,14 @@ service ProcessGroupService {
   // - Idempotent (deleting non-existent group succeeds)
   // - All memberships removed atomically
   // - Published messages pending delivery may still be delivered
+  //
+  // ## REST
+  // The group name is the last path segment, and a REST gateway reads the text after the LAST
+  // literal `:` of the last segment as a custom verb (`:publish`). A group name that contains
+  // `:` ("channel:general") must therefore be sent with the colon percent-encoded
+  // (`/api/v1/process-groups/channel%3Ageneral`); sent as `channel:general` it would be
+  // read as the group `channel` and the verb `general`. Routes where the name is not the last
+  // segment (`.../members`) accept a literal `:`.
   //
   // ## Example
   // ```
@@ -792,6 +834,13 @@ service ProcessGroupService {
   // ## Performance
   // - Messages batched per remote node for efficiency
   // - Local delivery bypasses gRPC layer
+  //
+  // ## REST
+  // `POST /api/v1/process-groups/{group_name}:publish`: the verb is the text after the LAST
+  // literal `:` of the last path segment, so a group name containing `:` is unambiguous here
+  // (`/api/v1/process-groups/channel:general:publish` publishes to `channel:general`; the
+  // percent-encoded form `channel%3Ageneral:publish` means the same). This is the one route
+  // where a literal `:` in the name is safe; `DeleteGroup` needs the percent-encoded form.
   //
   // ## Example
   // ```

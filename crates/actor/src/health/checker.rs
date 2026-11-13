@@ -9,6 +9,29 @@ pub use plexspaces_service_traits::health::{
     run_health_check, HealthCheckContext, HealthCheckError, HealthCheckResult, HealthChecker,
 };
 
+/// Runs `checker` and fails with [`HealthCheckError::Timeout`] once `ctx.timeout` has elapsed
+/// (no limit when the context sets none).
+///
+/// The one place a checker's timeout is enforced for callers that await a checker directly
+/// (the node's circuit breaker, which therefore records a hung dependency as a failure, and
+/// the startup probe). The reporter's evaluator adds its own backstop for checkers that are
+/// not wrapped, see the `evaluation` module.
+pub async fn check_within_timeout(
+    checker: &dyn HealthChecker,
+    ctx: &HealthCheckContext,
+) -> HealthCheckResult {
+    match ctx.timeout {
+        Some(limit) => tokio::time::timeout(limit, checker.check(ctx))
+            .await
+            .unwrap_or_else(|_| {
+                Err(HealthCheckError::Timeout(format!(
+                    "no answer within {limit:?}"
+                )))
+            }),
+        None => checker.check(ctx).await,
+    }
+}
+
 /// Ping check (always passes).
 pub struct PingChecker;
 
@@ -99,6 +122,51 @@ mod tests {
         let result = checker.check(&ctx).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("shutting down"));
+    }
+
+    /// Never answers, so only the timeout ends it.
+    struct HungChecker;
+
+    #[async_trait::async_trait]
+    impl HealthChecker for HungChecker {
+        fn name(&self) -> &str {
+            "hung"
+        }
+
+        fn is_critical(&self) -> bool {
+            true
+        }
+
+        async fn check(&self, _ctx: &HealthCheckContext) -> HealthCheckResult {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_checker_fails_with_a_timeout_error_at_the_limit() {
+        let started = tokio::time::Instant::now();
+        let ctx = HealthCheckContext {
+            timeout: Some(std::time::Duration::from_secs(3)),
+        };
+
+        let result = check_within_timeout(&HungChecker, &ctx).await;
+
+        assert!(matches!(result, Err(HealthCheckError::Timeout(_))), "{result:?}");
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn a_checker_that_answers_in_time_keeps_its_result() {
+        let ctx = HealthCheckContext::default();
+        assert!(check_within_timeout(&PingChecker, &ctx).await.is_ok());
+
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        let failing = check_within_timeout(&ShutdownChecker::new(rx), &ctx).await;
+        assert!(matches!(failing, Err(HealthCheckError::CheckFailed(_))), "{failing:?}");
+        drop(tx);
+
+        let unlimited = HealthCheckContext { timeout: None };
+        assert!(check_within_timeout(&PingChecker, &unlimited).await.is_ok());
     }
 
     #[tokio::test]

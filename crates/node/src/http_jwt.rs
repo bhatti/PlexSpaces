@@ -29,49 +29,18 @@
 //!
 //! ## Usage
 //! ```rust,ignore
-//! use plexspaces_node::http_jwt::{validate_bearer_token, JwtClaims};
+//! use plexspaces_node::http_jwt::{validate_bearer_token_with_keypair, JwtClaims};
 //!
-//! let claims = validate_bearer_token("secret", Some("Bearer eyJ..."))?;
+//! let claims = validate_bearer_token_with_keypair(&key_pair, Some("Bearer eyJ..."))?;
 //! let ctx = claims.to_request_context("namespace".to_string(), true);
 //! ```
 
 // Re-export everything from grpc-middleware JWT module
 pub use plexspaces_grpc_middleware::jwt::{
-    resolve_tenant_id, sign_jwt_with_keypair, validate_bearer_token,
-    validate_bearer_token_with_keypair, validate_jwt_token, validate_jwt_token_with_keypair,
+    sign_jwt_with_keypair, validate_bearer_token_with_keypair, validate_jwt_token_with_keypair,
     JwtClaims, AUTH_REQUIRED_HINT,
 };
 pub use plexspaces_grpc_middleware::jwt_keys::{JwtKeyError, JwtKeyPair};
-
-/// Extract tenant_id from HTTP request headers using JWT validation.
-/// Shared by all HTTP route handlers that need to forward tenant context to gRPC services.
-pub fn extract_tenant_id_from_headers(
-    headers: &axum::http::HeaderMap,
-    auth_disabled: bool,
-    jwt_key_pair: Option<&JwtKeyPair>,
-) -> Result<String, (axum::http::StatusCode, String)> {
-    if auth_disabled {
-        return Ok(String::new());
-    }
-    let kp = jwt_key_pair.ok_or_else(|| {
-        (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "Auth enabled but JWT key not configured".to_string(),
-        )
-    })?;
-    let auth_header = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    validate_bearer_token_with_keypair(kp, auth_header.as_deref())
-        .map(|claims| claims.tenant_id)
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::UNAUTHORIZED,
-                format!("Valid JWT required: {}", e),
-            )
-        })
-}
 
 // ============================================================================
 // TESTS
@@ -82,38 +51,33 @@ mod tests {
     use super::*;
     use plexspaces_actor::RequestContextExt;
 
-    fn make_token(secret: &str, tenant_id: &str, exp_offset_secs: i64) -> String {
-        #[derive(serde::Serialize)]
-        struct C {
-            sub: String,
-            exp: i64,
-            iat: i64,
-            tenant_id: String,
-            roles: Vec<String>,
-            groups: Vec<String>,
-            is_admin: bool,
-        }
+    fn make_token(kp: &JwtKeyPair, tenant_id: &str, exp_offset_secs: i64) -> String {
         let now = chrono::Utc::now().timestamp();
-        let claims = C {
+        let claims = JwtClaims {
             sub: "test-user".to_string(),
             exp: now + exp_offset_secs,
             iat: now,
+            iss: String::new(),
+            aud: vec![],
             tenant_id: tenant_id.to_string(),
             roles: vec!["admin".to_string()],
             groups: vec![],
             is_admin: false,
+            ..Default::default()
         };
-        let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
-        let key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes());
-        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+        sign_jwt_with_keypair(kp, &claims).unwrap()
+    }
+
+    fn key_pair() -> JwtKeyPair {
+        JwtKeyPair::generate_es256().unwrap()
     }
 
     #[test]
     fn test_validate_bearer_token_valid() {
-        let secret = "test-secret";
-        let token = make_token(secret, "tenant-1", 3600);
+        let kp = key_pair();
+        let token = make_token(&kp, "tenant-1", 3600);
         let auth = format!("Bearer {}", token);
-        let out = validate_bearer_token(secret, Some(&auth));
+        let out = validate_bearer_token_with_keypair(&kp, Some(&auth));
         assert!(out.is_ok(), "valid token should succeed: {:?}", out);
         let c = out.unwrap();
         assert_eq!(c.tenant_id, "tenant-1");
@@ -123,8 +87,7 @@ mod tests {
 
     #[test]
     fn test_validate_bearer_token_missing_header() {
-        let out = validate_bearer_token("secret", None);
-        assert!(out.is_err());
+        let out = validate_bearer_token_with_keypair(&key_pair(), None);
         let e = out.unwrap_err();
         assert!(e.contains("Missing or invalid Authorization"));
         assert!(e.contains("PLEXSPACES_DISABLE_AUTH"));
@@ -132,16 +95,15 @@ mod tests {
 
     #[test]
     fn test_validate_bearer_token_empty() {
-        let out = validate_bearer_token("secret", Some("Bearer "));
+        let out = validate_bearer_token_with_keypair(&key_pair(), Some("Bearer "));
         assert!(out.is_err());
     }
 
     #[test]
-    fn test_validate_bearer_token_wrong_secret() {
-        let token = make_token("right-secret", "t1", 3600);
+    fn test_validate_bearer_token_wrong_key() {
+        let token = make_token(&key_pair(), "t1", 3600);
         let auth = format!("Bearer {}", token);
-        let out = validate_bearer_token("wrong-secret", Some(&auth));
-        assert!(out.is_err());
+        let out = validate_bearer_token_with_keypair(&key_pair(), Some(&auth));
         let e = out.unwrap_err();
         assert!(e.contains("JWT validation failed"));
         assert!(e.contains("PLEXSPACES_DISABLE_AUTH"));
@@ -149,10 +111,10 @@ mod tests {
 
     #[test]
     fn test_validate_bearer_token_expired() {
-        let token = make_token("secret", "t1", -3600); // expired 1h ago
+        let kp = key_pair();
+        let token = make_token(&kp, "t1", -3600); // expired 1h ago
         let auth = format!("Bearer {}", token);
-        let out = validate_bearer_token("secret", Some(&auth));
-        assert!(out.is_err());
+        let out = validate_bearer_token_with_keypair(&kp, Some(&auth));
         let e = out.unwrap_err();
         assert!(e.contains("JWT validation failed") || e.contains("expired"));
         assert!(e.contains("PLEXSPACES_DISABLE_AUTH"));
@@ -160,26 +122,10 @@ mod tests {
 
     #[test]
     fn test_validate_bearer_token_missing_tenant_id() {
-        #[derive(serde::Serialize)]
-        struct C {
-            sub: String,
-            exp: i64,
-            iat: i64,
-            tenant_id: String,
-        }
-        let now = chrono::Utc::now().timestamp();
-        let claims = C {
-            sub: "u".to_string(),
-            exp: now + 3600,
-            iat: now,
-            tenant_id: String::new(),
-        };
-        let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
-        let key = jsonwebtoken::EncodingKey::from_secret(b"secret");
-        let token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+        let kp = key_pair();
+        let token = make_token(&kp, "", 3600);
         let auth = format!("Bearer {}", token);
-        let out = validate_bearer_token("secret", Some(&auth));
-        assert!(out.is_err());
+        let out = validate_bearer_token_with_keypair(&kp, Some(&auth));
         let e = out.unwrap_err();
         assert!(e.contains("tenant_id"));
         assert!(e.contains("PLEXSPACES_DISABLE_AUTH"));
@@ -187,8 +133,9 @@ mod tests {
 
     #[test]
     fn test_validate_bearer_token_not_bearer_prefix() {
-        let token = make_token("s", "t", 3600);
-        let out = validate_bearer_token("s", Some(&token)); // no "Bearer " prefix
+        let kp = key_pair();
+        let token = make_token(&kp, "t", 3600);
+        let out = validate_bearer_token_with_keypair(&kp, Some(&token)); // no "Bearer " prefix
         assert!(out.is_err());
     }
 
@@ -204,7 +151,7 @@ mod tests {
             roles: vec!["admin".to_string()],
             groups: vec![],
             is_admin: true,
-            jti: None,
+            ..Default::default()
         };
 
         let ctx = claims.to_request_context("my-namespace".to_string(), true);

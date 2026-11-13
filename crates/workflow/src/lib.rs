@@ -20,14 +20,26 @@
 //!
 //! ## Purpose
 //! Provides simple, durable workflow orchestration with Temporal/Step Functions-like patterns.
-//! Workflows are actors with journaling enabled - no separate persistence needed.
+//! Definitions, executions, step history and signals are persisted in SQL (SQLite/PostgreSQL)
+//! or DynamoDB storage, every call scoped to the tenant and namespace of a `RequestContext`.
 //!
 //! ## Architecture Context
 //! This crate implements workflow orchestration as part of PlexSpaces core capabilities:
-//! - **Workflows = Actors + DurabilityFacet**: Reuse existing actor infrastructure
-//! - **Hybrid Storage**: Journal for state (recovery), DB for queries (monitoring)
+//! - **Storage is the record of an execution**: the status, output, every step attempt and
+//!   every signal are written as the executor goes, so an execution can be queried and taken
+//!   over by another node after its owner stops heartbeating. A taken-over execution is
+//!   RESUMED: the walk is replayed from the first step and every step the history records as
+//!   COMPLETED is skipped, so only unfinished steps run. The step that was in flight runs again
+//!   (at-least-once), so its side effects must be idempotent
+//! - **The node-level runner**: [`WorkflowRunner`] owns the executions one node runs: it starts
+//!   them owned and detached, takes over the stale ones of dead nodes (supervisor), cancels, and
+//!   on shutdown aborts and joins its runs before it releases the node's ownership
+//! - **Workflow actors**: [`WorkflowActor`] hosts executions behind actor messages (start and
+//!   cancel go through the runner); a spawner
+//!   may give the actor a `DurabilityFacet` for the actor's own state, which this crate does
+//!   not require or inspect
 //! - **Step Functions Patterns**: Map/reduce, parallel execution, conditional logic, retries
-//! - **Saga Pattern**: Compensation with on_error handlers
+//!   (compensation with `on_error` handlers is not implemented)
 //!
 //! ### Component Diagram
 //! ```text
@@ -36,37 +48,44 @@
 //! ├─────────────────────────────────────────────────────────┤
 //! │                                                         │
 //! │  ┌──────────────────┐        ┌──────────────────┐      │
-//! │  │ Workflow Metadata│◄───────│  gRPC Service    │      │
-//! │  │   (Queryable)    │        │  (API Layer)     │      │
-//! │  └────────┬─────────┘        └──────────────────┘      │
-//! │           │                                             │
-//! │           │  ┌──────────────────────────────────┐      │
-//! │           ├─►│   Workflow Actor                 │      │
-//! │           │  │   + DurabilityFacet              │      │
-//! │           │  └────────────┬─────────────────────┘      │
-//! │           │               │                             │
-//! │           │               ▼                             │
-//! │  ┌────────┴─────┐  ┌──────────────┐                   │
-//! │  │ Workflow DB  │  │   Journal    │                   │
-//! │  │ - definitions│  │ - entries    │                   │
-//! │  │ - executions │  │ - snapshots  │                   │
-//! │  │ (metadata)   │  │ (state)      │                   │
-//! │  └──────────────┘  └──────────────┘                   │
-//! │      Query          Source of Truth                    │
+//! │  │ gRPC Service     │───────►│ WorkflowExecutor │      │
+//! │  │ (plexspaces-     │        │ / WorkflowActor  │      │
+//! │  │  services)       │        └────────┬─────────┘      │
+//! │  └──────────────────┘                 │                 │
+//! │                                       ▼                 │
+//! │                          ┌────────────────────────┐    │
+//! │                          │ dyn WorkflowStorage    │    │
+//! │                          │ - definitions          │    │
+//! │                          │ - executions           │    │
+//! │                          │ - step history         │    │
+//! │                          │ - signals              │    │
+//! │                          └───────────┬────────────┘    │
+//! │                        ┌─────────────┴────────────┐    │
+//! │                        ▼                          ▼    │
+//! │              SqlWorkflowStorage     DynamoDBWorkflowStorage │
+//! │              (SQLite/PostgreSQL)    (feature ddb-backend)   │
 //! └─────────────────────────────────────────────────────────┘
 //! ```
 //!
 //! ## Key Components
-//! - [`WorkflowBehavior`]: GenServer implementation for workflow execution
-//! - [`WorkflowService`]: gRPC service for workflow management
-//! - [`storage`]: SQL migrations and metadata storage layer
+//! - [`WorkflowExecutor`]: runs the steps of a definition and records their history
+//! - [`WorkflowActor`]: actor that hosts a workflow execution
+//! - [`WorkflowStorage`]: the single storage contract; consumers hold an
+//!   `Arc<dyn WorkflowStorage>`
+//! - [`storage`]: its two implementations, SQL (SQLite/PostgreSQL) and DynamoDB
+//!   (`ddb-backend`), plus the backend-neutral definition helpers. Which backend a node uses
+//!   will be chosen by configuration (a factory in this crate, a later step); until then SQL is
+//!   the only backend configuration selects
+//!
+//! The gRPC `WorkflowService` is in `plexspaces-services` (`workflow_service`); it extracts the
+//! caller's tenant and namespace and calls this crate with that `RequestContext`.
 //!
 //! ## Dependencies
 //! This crate depends on:
-//! - [`plexspaces_core`]: Common types (ActorId, ActorRef, ActorContext)
-//! - [`plexspaces_actor`]: Actor system and lifecycle
-//! - [`plexspaces_actor::behavior`]: GenServer trait for workflow behavior
-//! - [`plexspaces_persistence`]: Journal storage for state durability
+//! - [`plexspaces_actor`]: Actor system, `RequestContext` and the typed workflow reference
+//! - `plexspaces_facet`: facets a spawned workflow actor can be given
+//! - `plexspaces_db`: SQLite/PostgreSQL connection pools
+//! - `plexspaces_common`: the retry backoff (`compute_backoff`) shared by all crates
 //! - [`plexspaces_proto`]: Proto definitions (workflow.proto)
 //!
 //! ## Examples
@@ -88,36 +107,33 @@
 //! ```
 //!
 //! ### Start Workflow Execution
-//! ```ignore
-//! // This example shows the future API once WorkflowService is implemented
+//! Every storage call is scoped to the tenant and namespace of a `RequestContext`; an empty
+//! tenant or namespace is refused with `WorkflowError::PermissionDenied`.
+//! ```no_run
+//! use plexspaces_actor::{RequestContext, RequestContextExt};
 //! use plexspaces_workflow::*;
 //! use serde_json::json;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Create storage
-//! let storage = WorkflowStorage::new_in_memory().await?;
+//! let storage: std::sync::Arc<dyn WorkflowStorage> =
+//!     std::sync::Arc::new(SqlWorkflowStorage::new_in_memory().await?);
+//! let ctx = RequestContext::new_without_auth("acme".to_string(), "lending".to_string());
 //!
-//! // Create and save workflow definition
-//! let definition = WorkflowDefinition {
-//!     id: "credit-approval".to_string(),
-//!     name: "Credit Approval".to_string(),
-//!     version: "1.0".to_string(),
-//!     steps: vec![],
-//!     ..Default::default()
-//! };
-//! storage.save_definition(&definition).await?;
+//! let definition =
+//!     make_workflow_definition("credit-approval", "Credit Approval", "1.0", vec![]);
+//! storage.save_definition(&ctx, &definition).await?;
 //!
-//! // Start workflow execution
 //! let execution_id = WorkflowExecutor::start_execution(
 //!     &storage,
+//!     &ctx,
 //!     "credit-approval",
 //!     "1.0",
-//!     json!({"applicant_id": "APP-123", "loan_amount": 50000})
-//! ).await?;
+//!     json!({"applicant_id": "APP-123", "loan_amount": 50000}),
+//! )
+//! .await?;
 //!
-//! // Query workflow status
-//! let execution = storage.get_execution(&execution_id).await?;
-//! println!("Status: {:?}", execution.status);
+//! let execution = storage.get_execution(&ctx, &execution_id).await?;
+//! println!("Status: {:?}", execution.execution_status());
 //! # Ok(())
 //! # }
 //! ```
@@ -131,23 +147,51 @@
 //! - Step types: Task, Parallel, Map, Choice, Wait, Signal
 //! - RetryPolicy: Exponential backoff retry policy (canonical, from common.proto)
 //!
-//! ### Hybrid Storage Architecture
-//! - **Journal** (via DurabilityFacet): Source of truth for workflow state
-//!   - All state changes journaled for replay and recovery
-//!   - Deterministic execution on restart
-//!   - Exactly-once semantics
+//! ### Storage
+//! - Workflow definitions (versioned templates, keyed by tenant, namespace, id and version)
+//! - Workflow executions (status, owner node, heartbeat, input, output, version for
+//!   optimistic updates)
+//! - Step executions (one record per attempt, the history for debugging and for choosing the
+//!   successor of a choice step)
+//! - Signals (consumed once, oldest first)
+//! - Execution labels: both stores keep the labels given at creation and return them with the
+//!   execution
 //!
-//! - **Workflow DB** (SQL): Queryable metadata for monitoring
-//!   - Workflow definitions (versioned templates)
-//!   - Workflow executions (status, current step, timestamps)
-//!   - Step executions (history for debugging)
-//!   - Labels for filtering and search
+//! Execution never relies on state held only in memory: `WorkflowExecutor::execute_from_state`
+//! RESUMES an execution. It reads the step history once, replays the walk from the first step
+//! with the input the storage holds and skips every step that already has a COMPLETED row
+//! (feeding its recorded output to the next step), so only the unfinished steps run. A row a
+//! crashed attempt left RUNNING is closed as CANCELLED ("interrupted; superseded by attempt
+//! N") and the step runs again as attempt N, which counts against its `max_attempts`.
+//! Delivery is at-least-once for the step that was in flight, so its side effects must be
+//! idempotent. See `docs/detailed-design.md` ("Workflow Storage, Tenancy and Recovery").
+//!
+//! ### Write fencing (who may finish what)
+//! The storage fences the final writes with compare-and-set, on both backends: a step
+//! execution is completed only while it is still RUNNING, and an execution's status and
+//! output are written only while it is not final (COMPLETED, FAILED, CANCELLED, TIMED_OUT);
+//! otherwise the write is refused with `WorkflowError::ConcurrentUpdate`. A run that is
+//! refused (or whose heartbeat finds another owner) stops cleanly, drops its parallel/map
+//! branches and returns `ConcurrentUpdate` (a lost race, not a workflow failure).
+//! `execute_from_state` is single-caller and claim-only (it refuses a final execution and is
+//! not safe next to another resume of the same execution); `execute_from_state_with_heartbeat`
+//! beats once before the first step to prove ownership and is the multi-node-safe variant.
+//! The limits (the zombie window of one interval plus a database call, the interval being well
+//! below the stale threshold, unfenced side effects) are in [`heartbeat`].
+//! A definition in which two steps would share an id (steps, branches and map items share one
+//! namespace) is refused when it is saved and when an execution starts.
 //!
 //! ### Simplicity
-//! Workflows are just actors with DurabilityFacet - no separate workflow engine needed:
-//! - Reuse existing actor infrastructure (mailbox, supervision, journaling)
-//! - Fewer moving parts = Higher performance
-//! - Single source of truth for state (journal)
+//! The executor is a library over the storage - no separate workflow engine process:
+//! - Reuses the actor infrastructure when an execution is hosted by a `WorkflowActor`
+//! - Recovery is a storage operation: `list_stale_executions` nominates executions whose owner
+//!   stopped heartbeating and `claim_stale_execution` takes one over atomically; a node that
+//!   shuts down gracefully calls `release_ownership` so that its executions count as stale at
+//!   once instead of after the heartbeat threshold
+//! - Poison executions (a resume that never succeeds) are bounded by a counter stored with the
+//!   execution: each claim increments it and backs the execution off, a heartbeat after the
+//!   backoff or a graceful release resets it, and an execution claimed `max_resume_attempts`
+//!   times is failed with a reason (see [`ClaimDecision`] and the runner configuration)
 //!
 //! ## Features
 //!
@@ -160,14 +204,12 @@
 //! - **Signal**: Wait for external event (human-in-the-loop)
 //!
 //! ### Retry Policy
-//! - Exponential backoff with configurable rate
-//! - Error type matching (retry specific errors only)
-//! - Per-step or workflow-level retry config
+//! - Exponential backoff with configurable rate and jitter (`plexspaces_common::compute_backoff`)
+//! - Per-step retry config
 //!
 //! ### Compensation (Saga Pattern)
-//! - `on_error` field per step
-//! - Execute compensation step on failure
-//! - Enables distributed transactions with rollback
+//! Not implemented: a step stores an `on_error` field, but no compensation step runs when a
+//! step fails; the execution is marked failed.
 //!
 //! ### Signals and Queries
 //! - Send signals to running workflows (external events)
@@ -183,41 +225,55 @@
 //! cargo tarpaulin -p plexspaces-workflow
 //! ```
 //!
-//! ## Performance Characteristics
-//! - **Latency**: < 10ms for step transitions (local execution)
-//! - **Throughput**: 10K+ concurrent workflows per node
-//! - **Recovery**: < 1s for most workflows (with checkpoints)
-//! - **Storage**: ~100 bytes per step execution in metadata DB
-//!
 //! ## Known Limitations
-//! - Maximum workflow size: 10MB serialized state
-//! - Maximum step count: 10,000 steps per workflow
-//! - Signal timeout: 7 days maximum
-//! - Parallel step limit: 1000 concurrent steps
+//! - Task steps are run by a built-in simulator driven by the step's `action` config; invoking
+//!   actors from a task step is not implemented
+//! - A signal step without `timeout_ms` waits until the execution future is dropped
+//! - A parallel step starts all its branches at once and a map step `max_concurrency` items
+//!   (default [`DEFAULT_MAP_CONCURRENCY`]); a step may have at most [`MAX_STEP_WIDTH`] branches
+//!   or items (`InvalidDefinition` at save and at start). The branches run inside the run's own
+//!   future: dropping the execution future drops the ones still running, and a branch that
+//!   blocks or panics affects the whole run (its heartbeat runs on a task of its own)
+//! - JSON integers beyond +/-2^53 in inputs, outputs, signals and step configs are rejected
+//!   with `WorkflowError::Serialization` (a protobuf number is a 64-bit float)
+//! - Step and signal timestamps of the SQL stores have one-second resolution
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
-// TDD: Modules enabled as we implement them
-
 pub mod executor;
-pub mod service;
+pub mod heartbeat;
+mod resume;
+pub mod runner;
 pub mod storage;
 pub mod workflow_ref;
 
 #[cfg(feature = "ddb-backend")]
-pub use storage::ddb::{DynamoDBWorkflowStorage, WorkflowStorageTrait};
+pub use storage::ddb::DynamoDBWorkflowStorage;
 pub mod types;
 pub mod workflow_actor;
 
 // Re-exports for convenience
 pub use executor::WorkflowExecutor;
-pub use service::WorkflowServiceImpl;
-pub use storage::sql::{
-    execution_input_to_value, make_step, make_workflow_definition, step_config_value, step_next,
-    step_type,
+pub use heartbeat::{
+    ExecutionHeartbeat, DEFAULT_HEARTBEAT_INTERVAL, MAX_HEARTBEAT_INTERVAL, MIN_HEARTBEAT_INTERVAL,
 };
-pub use storage::WorkflowStorage;
+// The clock an `ExecutionHeartbeat` takes, so callers need no dependency of their own on it
+pub use plexspaces_common::{Clock, ManualClock, SystemClock};
+// The page every storage list returns, so callers need no dependency of their own on it
+pub use plexspaces_common::paging::Page;
+pub use runner::{
+    ClaimResult, RunOutcome, RunnerConfig, RunnerError, RunnerHealth, RunnerMetrics, RunnerStatus,
+    ScanResult, ScanSummary, StopReport, WorkflowRunner,
+};
+pub use storage::definition_codec::{
+    make_step, make_workflow_definition, step_config_value, step_next, step_type,
+    DEFAULT_MAP_CONCURRENCY, MAX_STEP_WIDTH,
+};
+pub use storage::factory::{
+    create_workflow_storage_from_runtime, open_backend, resolve_backend, WorkflowBackend,
+};
+pub use storage::{ClaimDecision, PageRequest, RecoveryScope, SqlWorkflowStorage, WorkflowStorage};
 pub use types::{
     ExecutionStatus, ExecutionStatusExt, RetryPolicy, Step, StepExecution, StepExecutionExt,
     StepStatus, StepStatusExt, StepType, WorkflowDefinition, WorkflowError, WorkflowErrorProto,

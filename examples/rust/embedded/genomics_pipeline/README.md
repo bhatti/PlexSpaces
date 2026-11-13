@@ -44,7 +44,7 @@ This example showcases the following PlexSpaces pillars and abstractions:
 - **Journaling**: Every workflow step recorded to SQLite
 - **Exactly-Once Semantics**: No duplicate work on replay
 - **Checkpoint Recovery**: Resume from last successful step
-- **Side Effect Caching**: External API calls cached for idempotency
+- **Side Effects via `ctx.run`**: External calls journaled per step and not repeated on replay
 - **Deterministic Replay**: Same inputs = same outputs
 
 ### Pillar 4: WASM Runtime (Future)
@@ -108,8 +108,8 @@ This example uses `CoordinationComputeTracker` to track:
 ```
 Node 1 (Coordinator):          Node 2 (QC + Alignment):
 ┌─────────────────────┐       ┌──────────────────────┐
-│ GenomicsCoordinator │──────>│ QCWorkerPool (3)     │
-│  + DurabilityFacet  │       │ AlignmentPool (4)    │
+│ GenomicsCoordinator │──────>│ QCWorkerPool (2)     │
+│  + DurabilityFacet  │       │ AlignmentPool (2)    │
 │  + SQLite Journal   │       └──────────────────────┘
 └───────────┬─────────┘
             │
@@ -184,11 +184,16 @@ SELECT * FROM genomics_journal WHERE sample_id = 'SAMPLE123';
 - **Recovery**: Resume from last checkpoint (skip completed work)
 - **Performance**: 90%+ faster recovery vs full replay
 
-### Exactly-Once Semantics
+### Delivery Semantics
 
 - **Idempotent Operations**: Safe to replay any step
-- **Deduplication**: Variant calls not duplicated on retry
-- **Side Effect Caching**: External API calls cached in journal
+- **Side Effects via `ctx.run`**: The `ChromosomeWorker` wraps its GATK call in
+  `ctx.run(name, effect_type, || ...)` (`ActorContext::run`). With the durability facet attached
+  the result is journaled when the call completes and returned from the journal, without calling
+  GATK again, when the message is replayed after a restart (effectively-once per completed step).
+- **In-flight work**: The message being handled at the crash is delivered again
+  (at-least-once), and a GATK call that had not finished journaling may run again. See
+  [Durability](../../../../docs/durability.md).
 
 ---
 
@@ -242,62 +247,61 @@ Progress: 65% (resuming from checkpoint)
 
 PlexSpaces uses the **Application/Release** pattern for deployment, similar to Erlang/OTP's application controller.
 
-### Configuration: `release.toml`
+### Two configuration files per node
+
+Each node reads two files, one for the node and one for the application (see
+[Configuration](../../../../docs/installation.md) for every release-config key):
+
+1. **Release YAML** (`config/nodeN.yaml`, passed as `--release-config`): the node's identity
+   (`node.id`), address (`node.listen_addr`), `cluster_seed_nodes`, security and shutdown limits.
+   It is strict: an unknown key is an error.
+2. **Application TOML** (`config/app-nodeN.toml`, named by the `APP_CONFIG_PATH` environment
+   variable): the sizes of this node's worker pools (`[worker_pools]`, top-level table) and
+   `target_granularity_ratio`. A missing or invalid file stops the node; it never falls back to
+   the default pool sizes (those would give every node the same pools).
 
 ```toml
-[release]
-name = "genomics-pipeline"
-version = "0.1.0"
+# config/app-node3.toml  (chromosome workers)
+target_granularity_ratio = 100.0
 
-[node]
-id = "genomics-coordinator-node"
-listen_address = "0.0.0.0:8000"
+[worker_pools]
+qc = 0
+alignment = 0
+chromosome = 24   # one per chromosome (chr1-22, X, Y)
+annotation = 0
+report = 0
+```
 
-# gRPC Middleware Stack
-[[runtime.grpc.middleware]]
-type = "metrics"      # Prometheus metrics
-enabled = true
-
-[[runtime.grpc.middleware]]
-type = "auth"         # JWT authentication
-enabled = true
-
-[[runtime.grpc.middleware]]
-type = "rate_limit"   # Request throttling
-enabled = true
-
-# Environment configuration
-[env]
-GENOMICS_QC_POOL_SIZE = "3"
-GENOMICS_ALIGNMENT_POOL_SIZE = "4"
-GENOMICS_CHROMOSOME_POOL_SIZE = "24"
-DURABILITY_BACKEND = "sqlite"
-SQLITE_PATH = "/tmp/genomics_pipeline.db"
+```yaml
+# config/node1.yaml  (excerpt)
+node:
+  id: genomics-node-1
+  listen_addr: 127.0.0.1:8000
+  cluster_seed_nodes: [127.0.0.1:8001, 127.0.0.1:8002, 127.0.0.1:8003]
+runtime:
+  security:
+    allow_insecure_node_transport: true   # local demo only; use mTLS in a real deployment
+    jwt: { enable_jwt: true }             # key from PLEXSPACES_JWT_PRIVATE_KEY_FILE
+    disable_auth: false
 ```
 
 ### What This Provides
 
-1. **Coordinated Startup**: All applications start in dependency order
-2. **Graceful Shutdown**: Drains connections before terminating
-3. **Health Checks**: Heartbeat monitoring and registry integration
-4. **Middleware Stack**: Metrics, auth, rate limiting, compression, tracing
-5. **Environment Config**: Centralized configuration management
+1. **Authenticated cluster**: JWT authentication is on; all four nodes must use the **same**
+   ES256 key (`PLEXSPACES_JWT_PRIVATE_KEY_FILE`), because a node with seed nodes refuses to start
+   without a persistent key and nodes validate each other's tokens with it.
+2. **Graceful shutdown**: SIGTERM/SIGINT runs the node's bounded shutdown (30 s globally).
+3. **Health**: `/ready` and `/health` are open; everything else needs a token.
+4. **Roles are pool sizes**: the application starts only worker pools on each node. It does not
+   spawn a coordinator actor yet, so node 1 runs no pool and acts as the cluster entry point
+   that dials the other nodes; the 24 chromosome workers run on node 3.
 
 ### Deployment Modes
 
-**Single-Node (Development)**:
-```bash
-plexspaces-cli release start --config release.toml
-```
+**Single process (development)**: `./scripts/run.sh` (see Quick Start).
 
-**Multi-Node (Production)**:
-```bash
-# Node 1-4: Each with its own release.toml
-plexspaces-cli release start --config node1.toml  # Coordinator
-plexspaces-cli release start --config node2.toml  # QC + Alignment
-plexspaces-cli release start --config node3.toml  # Chromosomes
-plexspaces-cli release start --config node4.toml  # Annotation + Reports
-```
+**Four local nodes**: `./scripts/multi_node_start.sh` and `./scripts/multi_node_stop.sh`
+(see Multi-Node Mode).
 
 ---
 
@@ -310,7 +314,7 @@ plexspaces-cli release start --config node4.toml  # Annotation + Reports
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 # Build PlexSpaces workspace
-cd /Users/shahzadbhatti/workspace/myspaces
+cd <repo>
 make build
 ```
 
@@ -333,12 +337,14 @@ cargo run -- --sample-id SAMPLE001 --fastq /data/sample001.fastq
 `cargo run` starts the standalone pipeline orchestrator by default. The node binary remains available explicitly with:
 
 ```bash
-cargo run --bin genomics-node -- --config config/node1.toml
+PLEXSPACES_JWT_PRIVATE_KEY_FILE=../../../../certs/jwt-es256.pem \
+APP_CONFIG_PATH=config/app-node2.toml \
+  cargo run --bin genomics-node -- --release-config config/node2.yaml
 ```
 
 Bundled sample inputs:
-- [sample001.fastq](/Users/shahzadbhatti/workspace/myspaces/examples/rust/embedded/genomics_pipeline/test_data/sample001.fastq)
-- [sample002.fastq](/Users/shahzadbhatti/workspace/myspaces/examples/rust/embedded/genomics_pipeline/test_data/sample002.fastq)
+- [sample001.fastq](test_data/sample001.fastq)
+- [sample002.fastq](test_data/sample002.fastq)
 
 ### How To Verify
 
@@ -352,79 +358,66 @@ The current standalone runner verifies the embedded node startup, coordinator sp
 Quick verification command:
 
 ```bash
-cd /Users/shahzadbhatti/workspace/myspaces/examples/rust/embedded/genomics_pipeline
+cd <repo>/examples/rust/embedded/genomics_pipeline
 ./scripts/run.sh
 ```
 
-### Multi-Node Mode (Production)
+### Multi-Node Mode (four local processes)
 
 ```bash
-# Terminal 1: Start Node 4 (dependencies first)
-cargo run --bin genomics-node -- --config config/node4.toml
+cd examples/rust/embedded/genomics_pipeline
 
-# Terminal 2: Start Node 3 (chromosome workers)
-cargo run --bin genomics-node -- --config config/node3.toml
+# Builds genomics-node (PROFILE=debug for a debug build) and starts the four nodes ONE AT A TIME:
+# node 4, 3, 2, then node 1 last, each only after the previous one answers /ready.
+# All nodes use the shared ES256 key certs/jwt-es256.pem (override with PLEXSPACES_JWT_PRIVATE_KEY_FILE).
+./scripts/multi_node_start.sh
 
-# Terminal 3: Start Node 2 (QC + alignment workers)
-cargo run --bin genomics-node -- --config config/node2.toml
+# Automated check: starts the cluster, verifies readiness, authentication, the cluster
+# membership and the metrics endpoint, then stops it and checks every node exited cleanly.
+./scripts/test.sh
 
-# Terminal 4: Start Node 1 (coordinator)
-cargo run --bin genomics-node -- --config config/node1.toml
-
-# Terminal 5: Submit sample for processing
-cargo run --bin genomics-cli -- submit --sample-id SAMPLE001 --fastq /data/sample001.fastq
+./scripts/multi_node_stop.sh      # SIGTERM node 1 first; waits for each node to exit
 ```
 
-### Docker Compose (Recommended)
+| Node | Port | Role (worker pools) | Release YAML | App TOML |
+|------|------|---------------------|--------------|----------|
+| 1 | 8000 | cluster entry point, dials nodes 2-4 (no pool) | `config/node1.yaml` | `config/app-node1.toml` |
+| 2 | 8001 | QC (2) + alignment (2) | `config/node2.yaml` | `config/app-node2.toml` |
+| 3 | 8002 | chromosome (24) | `config/node3.yaml` | `config/app-node3.toml` |
+| 4 | 8003 | annotation (1) + report (1) | `config/node4.yaml` | `config/app-node4.toml` |
 
-**Architecture**: 4 nodes in distributed cluster:
-- **Node 1** (coordinator): Workflow orchestration (512MB RAM, 0.5 CPU)
-- **Node 2** (qc-alignment): QC + Alignment workers (4GB RAM, 4 CPU)
-- **Node 3** (chromosomes): 24 chromosome workers (8GB RAM, 8 CPU)
-- **Node 4** (annotation): Annotation + Reporting (2GB RAM, 2 CPU)
+Logs and pid files are in `/tmp/genomics-pipeline` (`GENOMICS_RUN_DIR`). The scripts poll
+`/ready` instead of sleeping for a fixed time.
+
+### Docker Compose
+
+> **Development key only.** `certs/jwt-es256.pem` in this repository is a development key that
+> anyone can read. Generate your own ES256 key for anything real
+> (`openssl ecparam -genkey -name prime256v1 -noout -out jwt-es256.pem`, see
+> [Installation](../../../../docs/installation.md)) and point `GENOMICS_JWT_KEY_FILE` /
+> `PLEXSPACES_JWT_PRIVATE_KEY_FILE` at it.
+
+Four containers with the same configs, on the `genomics-network` network.
 
 ```bash
-# Start all 4 nodes
-docker-compose up -d
-
-# Check cluster health
-docker-compose ps
-
-# View coordinator logs
-docker-compose logs -f coordinator
-
-# View chromosome worker logs
-docker-compose logs -f chromosomes
-
-# Check resource usage
-docker stats
-
-# Submit sample (placeholder - replace with actual CLI)
-# docker-compose exec coordinator genomics-cli submit --sample-id SAMPLE001 --fastq /data/sample001.fastq
-
-# Stop cluster
-docker-compose down
-
-# Stop and remove volumes (WARNING: deletes SQLite data)
-docker-compose down -v
+# The image is built from source by a multi-stage Dockerfile (any host, first build is slow;
+# the build context is the repository root, filtered by Dockerfile.dockerignore).
+# The shared ES256 key is mounted as a secret (the same file on all four nodes). It must be
+# readable by uid 1000 in the container: on a Linux host whose user is not uid 1000, point
+# GENOMICS_JWT_KEY_FILE at a copy with mode 0644.
+export GENOMICS_JWT_KEY_FILE=$PWD/../../../../certs/jwt-es256.pem
+docker compose up -d --build --wait   # or: ./scripts/docker_up.sh
+docker compose ps                     # healthy = /ready answers
+docker compose logs -f coordinator
+docker compose down                   # or: ./scripts/docker_down.sh
 ```
 
-**Configuration Files**:
-- `config/node1.toml` - Coordinator configuration
-- `config/node2.toml` - QC + Alignment workers
-- `config/node3.toml` - Chromosome workers (24 workers, 95% CPU)
-- `config/node4.toml` - Annotation + Reporting workers
-- `docker-compose.yml` - Multi-node deployment
-
-**Shared Volumes**:
-- `genomics-data` - SQLite journal storage (persists across restarts)
-- `reference_data` - Reference genome, BWA indices (read-only)
-- `annotation_databases` - ClinVar, dbSNP, gnomAD (read-only)
-
-**Networking**:
-- Network: `genomics-network` (172.25.0.0/16)
-- Ports: 8000 (coordinator), 8001 (qc-alignment), 8002 (chromosomes), 8003 (annotation)
-- Health checks: gRPC health probe every 10s
+The container health check is `curl -f http://127.0.0.1:<port>/ready`; no gRPC health probe
+binary is needed. The compose files use `config/compose/nodeN.yaml`, which differ from the local
+ones in binding `0.0.0.0` and in the host names (`genomics-nodeN`) used as the advertised and seed
+addresses. Ports are published on `127.0.0.1` only because node-to-node traffic inside the compose
+network is plaintext (`allow_insecure_node_transport` on node 1). The compose path was checked by
+reading, not run against a Docker daemon.
 
 ---
 
@@ -456,25 +449,12 @@ cargo test coordinator::tests
 
 **Manual Test Execution**:
 ```bash
-# Coordinator crash recovery tests
+# Coordinator crash recovery tests (the only integration test file under tests/)
 cargo test --test coordinator_crash_recovery -- --ignored
-
-# Worker failure recovery tests
-cargo test --test worker_failure_recovery -- --ignored
-
-# Concurrent workflows tests
-cargo test --test concurrent_workflows -- --ignored
 ```
 
-### Chaos Testing
-
-```bash
-# Random actor crashes during processing
-cargo test --test chaos -- --nocapture
-
-# Multiple concurrent samples
-cargo test --test concurrent_samples -- --nocapture
-```
+There are no chaos or concurrent-sample test files. The four-node cluster is checked by
+`./scripts/test.sh` (see Multi-Node Mode).
 
 ---
 
@@ -506,7 +486,8 @@ cargo test --test concurrent_samples -- --nocapture
 examples/genomics-pipeline/
 ├── Cargo.toml
 ├── README.md                   # This file (consolidated documentation)
-├── release.toml                # Application configuration (ConfigBootstrap)
+├── .cargo/config.toml          # Shared workspace target directory
+├── release.toml                # Pool sizes of the single-process runner
 ├── src/
 │   ├── main.rs                 # Standalone runner (development/testing)
 │   ├── bin/
@@ -531,19 +512,17 @@ examples/genomics-pipeline/
 │   ├── cleanup.sh              # Cleanup script
 │   ├── docker_up.sh            # Docker Compose start
 │   ├── docker_down.sh          # Docker Compose stop
-│   ├── multi_node_start.sh     # Multi-node native start
-│   └── multi_node_stop.sh      # Multi-node native stop
+│   ├── multi_node_start.sh     # Four local nodes, started one at a time
+│   ├── multi_node_stop.sh      # SIGTERM, waits for each node to exit
+│   └── test.sh                 # End-to-end check of the four-node cluster
 ├── tests/
-│   ├── coordinator_crash_recovery.rs
-│   ├── worker_failure_recovery.rs
-│   ├── concurrent_workflows.rs
-│   └── durability_integration.rs
+│   └── coordinator_crash_recovery.rs
 ├── config/
-│   ├── node1.toml              # Coordinator config
-│   ├── node2.toml              # QC + Alignment workers
-│   ├── node3.toml              # Chromosome workers
-│   └── node4.toml              # Annotation + Reporting
-└── docker-compose.yml          # Multi-node deployment
+│   ├── node1..4.yaml           # Node release configs (identity, seeds, security)
+│   ├── app-node1..4.toml       # Per-node worker-pool sizes (APP_CONFIG_PATH)
+│   └── compose/node1..4.yaml   # The same node configs for docker compose
+├── Dockerfile
+└── docker-compose.yml          # Four-node deployment
 ```
 
 ---
@@ -556,14 +535,14 @@ The `scripts/` directory contains automated deployment and testing scripts:
 
 | Script | Purpose | Usage |
 |--------|---------|-------|
-| `docker_up.sh` | Start 4-node Docker cluster | `./scripts/docker_up.sh [--build]` |
+| `docker_up.sh` | Start 4-node Docker cluster | `./scripts/docker_up.sh` |
 | `docker_down.sh` | Stop Docker cluster | `./scripts/docker_down.sh` |
 
 **Features**:
-- Automatic health checks and status reporting
-- Resource usage monitoring
-- Volume persistence (SQLite data survives restarts)
-- Optional image rebuild with `--build` flag
+- `docker compose up --wait`: returns when every node's `/ready` health check passes
+- The shared ES256 key is mounted as a secret; no volumes (databases live in the containers)
+- The image is built from source (multi-stage Dockerfile), so the host OS does not matter
+- Not run in CI: the compose path was checked by reading, not against a Docker daemon
 
 ### Multi-Node Native Scripts
 
@@ -571,12 +550,14 @@ The `scripts/` directory contains automated deployment and testing scripts:
 |--------|---------|-------|
 | `multi_node_start.sh` | Start 4 native processes (no Docker) | `./scripts/multi_node_start.sh` |
 | `multi_node_stop.sh` | Stop multi-node cluster | `./scripts/multi_node_stop.sh` |
+| `test.sh` | Start, verify and stop the cluster | `./scripts/test.sh` |
 
 **Features**:
 - Background process management with PID files
-- Graceful shutdown with SIGTERM (10s timeout)
-- Logs written to `logs/node*.log`
-- Node dependency ordering (workers first, coordinator last)
+- Readiness is polled on `/ready` (no fixed waits); a node that dies or is not ready in 30 s fails the start
+- Graceful shutdown with SIGTERM; a node that does not exit within 50 s is reported, never SIGKILLed
+- Logs and per-node databases in `/tmp/genomics-pipeline` (`GENOMICS_RUN_DIR`)
+- Node dependency ordering (leaves first, the seed-dialling node 1 last)
 
 ### Testing Scripts
 
@@ -596,12 +577,12 @@ The `scripts/` directory contains automated deployment and testing scripts:
 
 | Script | Purpose | Usage |
 |--------|---------|-------|
-| `cleanup.sh` | Remove data/logs/PIDs | `./scripts/cleanup.sh [--docker] [--all]` |
+| `cleanup.sh` | Remove the local cluster run directory | `./scripts/cleanup.sh [--docker]` |
 
 **Cleanup Options**:
-- Default: Remove SQLite data, logs, PID files
-- `--docker`: Also remove Docker volumes
-- `--all`: Also remove build artifacts (`cargo clean`)
+- Default: Remove `/tmp/genomics-pipeline` (node databases, logs, PID files)
+- `--docker`: Also remove the Docker containers
+- There is no `--all`/`cargo clean`: the build goes to the shared workspace target directory
 
 ### Quick Start Examples
 
@@ -620,15 +601,16 @@ cd examples/genomics-pipeline
 
 # Multi-Node Native
 ./scripts/multi_node_start.sh
-tail -f logs/node1.log  # Monitor coordinator
+tail -f /tmp/genomics-pipeline/node1.log  # Monitor node 1
 ./scripts/multi_node_stop.sh
 
 # Run Tests
+./scripts/test.sh                      # four-node cluster end to end
 ./scripts/run_tests.sh
 ./scripts/run_integration_tests.sh --verbose
 
-# Clean Up Everything
-./scripts/cleanup.sh --docker --all
+# Clean Up
+./scripts/cleanup.sh --docker
 ```
 
 ---

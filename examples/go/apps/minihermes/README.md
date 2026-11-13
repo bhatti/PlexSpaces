@@ -192,6 +192,11 @@ brew install ollama
 ollama run llama3.2
 ```
 
+The app declares the `ollama` service link in `[[required_service_links]]` (`app-config.toml`);
+`ollama` must be defined under `runtime.service_links` in the node's release config
+(`release.yaml` / `release-auth.yaml`) or deploy is rejected. Other providers or tool links
+need their own `runtime.service_links` entry plus a `[[required_service_links]]` declaration.
+
 ---
 
 ## Build & Test

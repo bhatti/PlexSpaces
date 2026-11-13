@@ -104,7 +104,16 @@
             if (!el) return;
             const name = user.display_name || user.email || user.user_id || '';
             const label = user.is_admin ? name + ' (Admin)' : name;
-            el.innerHTML = `<span title="${escapeHtml(user.email || '')}">${escapeHtml(label)}</span> <a href="/api/v1/auth/logout" class="logout-link">Logout</a>`;
+            el.innerHTML = `<span title="${escapeHtml(user.email || '')}">${escapeHtml(label)}</span> <a href="/dashboard" class="logout-link">Logout</a>`;
+            // Logout changes state, so it is a POST (a link or image cannot trigger it).
+            el.querySelector('.logout-link').addEventListener('click', async (event) => {
+                event.preventDefault();
+                try {
+                    await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'include' });
+                } finally {
+                    window.location.assign('/dashboard');
+                }
+            });
         } catch (e) { /* ignore */ }
     }
 

@@ -408,31 +408,6 @@ class GetStatsResponse(betterproto.Message):
     stats: "StorageStats" = betterproto.message_field(2)
 
 
-@dataclass(eq=False, repr=False)
-class TupleSpaceConfig(betterproto.Message):
-    """
-    Configuration messages for TupleSpace
-
-     ## Purpose
-     Defines configuration for TupleSpace initialization.
-     Uses shared database from RuntimeConfig.db (no separate backend config).
-
-     ## Design Notes
-     - Backend selection handled by factory methods in Rust code (create_storage)
-     - Uses shared database connection from RuntimeConfig.db
-     - Default TTL for tuple leases
-    """
-
-    default_ttl_seconds: int = betterproto.uint64_field(1)
-    """
-    Default TTL in seconds for tuples with leases
-     0 = no default TTL (tuples must specify their own)
-    """
-
-    enable_indexing: bool = betterproto.bool_field(2)
-    """Enable pattern matching optimizations (indexing)"""
-
-
 class TupleSpaceServiceStub(betterproto.ServiceStub):
     async def write(
         self,

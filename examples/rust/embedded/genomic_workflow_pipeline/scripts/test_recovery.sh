@@ -2,7 +2,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
-# Test workflow recovery functionality
+# test_recovery.sh - run a 200-read workflow into workflow.db, resume it with
+# --resume <execution id>, and print the stored executions and step rows.
+#
+# Usage:   ./scripts/test_recovery.sh
+# Example: ./scripts/test_recovery.sh
+# Prerequisites: a Rust toolchain; sqlite3 optional (database dump). Deletes workflow.db*,
+# last_execution_id.txt and pipeline_results.json in the example directory first.
 
 set -e
 

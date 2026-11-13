@@ -83,10 +83,11 @@ message User {
   // Last update timestamp
   google.protobuf.Timestamp updated_at = 8;
 
-  // Roles from OIDC claims
+  // Roles of the user. Changed only with SetUserGrants.
   repeated string roles = 9;
 
-  // Groups from OIDC claims
+  // Groups of the user (the key of oidc.group_namespaces and the match of oidc.admin_groups,
+  // not the IdP's groups claim). Changed only with SetUserGrants.
   repeated string groups = 10;
 
   // Avatar URL from OIDC profile
@@ -97,6 +98,16 @@ message User {
 
   // OIDC subject identifier from provider
   string provider_sub = 13;
+
+  // Namespaces of the tenant this user may reach: namespace names or "*" (all). Empty = none.
+  // Caps every token minted for this user and, at OIDC login, is united with the namespaces
+  // mapped from the user's stored groups. Changed only with SetUserGrants.
+  // At most 64 entries, each "*" or a namespace name (1 to 128 characters of [A-Za-z0-9._-],
+  // not only dots; the dots-only rule is enforced by plexspaces_common::scope_names).
+  repeated string allowed_namespaces = 14 [(buf.validate.field).repeated = {
+    max_items: 64
+    items: {string: {max_len: 128, pattern: "^(\\*|[A-Za-z0-9._-]+)$"}}
+  }];
 }
 
 // Request/Response for OAuth user operations
@@ -132,11 +143,19 @@ message GetOrCreateByEmailRequest {
   // OIDC subject ID
   string provider_sub = 7;
 
-  // Roles from OIDC claims
+  // Roles of a newly created user (an existing user keeps its roles).
   repeated string roles = 8;
 
-  // Groups from OIDC claims
+  // Groups of a newly created user (an existing user keeps its groups).
   repeated string groups = 9;
+
+  // Namespaces granted to a newly created user (see User.allowed_namespaces). The RPC is
+  // closed to remote callers; only in-process provisioning sets this. Same entry rule and
+  // 64-entry bound as User.allowed_namespaces.
+  repeated string allowed_namespaces = 10 [(buf.validate.field).repeated = {
+    max_items: 64
+    items: {string: {max_len: 128, pattern: "^(\\*|[A-Za-z0-9._-]+)$"}}
+  }];
 }
 
 message GetOrCreateByEmailResponse {
@@ -152,7 +171,7 @@ message UpdateUserRequest {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
       title: "Update User Request"
-      description: "Update user admin status or profile fields."
+      description: "Update user admin status or profile fields. Roles, groups and namespaces are changed with SetUserGrants."
       required: ["user_id"]
     }
   };
@@ -164,14 +183,50 @@ message UpdateUserRequest {
   // Fields to update (only non-empty/set fields are applied)
   string display_name = 3;
   optional bool admin = 4;
-  repeated string roles = 5;
-  repeated string groups = 6;
-  string avatar_url = 7;
+  string avatar_url = 5;
 }
 
 message UpdateUserResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   User user = 2;
+}
+
+message SetUserGrantsRequest {
+  option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
+    json_schema: {
+      title: "Set User Grants Request"
+      description: "Replace the roles, groups and allowed namespaces of a user. Tenant admin only."
+      required: ["user_id"]
+    }
+  };
+
+  string request_id = 1 [(buf.validate.field).string.max_len = 40];
+
+  // User whose grants are replaced. Must belong to the caller's tenant (the system scope may
+  // name any user).
+  string user_id = 2 [(google.api.field_behavior) = REQUIRED];
+
+  // Each list REPLACES the stored one; an empty list clears it.
+  repeated string roles = 3;
+  repeated string groups = 4;
+
+  // Namespace names or "*". Every entry must be allowed by the caller, else the request is
+  // refused. Same entry rule and 64-entry bound as User.allowed_namespaces.
+  repeated string allowed_namespaces = 5 [(buf.validate.field).repeated = {
+    max_items: 64
+    items: {string: {max_len: 128, pattern: "^(\\*|[A-Za-z0-9._-]+)$"}}
+  }];
+}
+
+message SetUserGrantsResponse {
+  string request_id = 1 [(buf.validate.field).string.max_len = 40];
+
+  // The user with the stored (normalized) grants.
+  User user = 2;
+
+  // API tokens of the user revoked because their namespaces are no longer covered by the
+  // user's allowed namespaces.
+  int32 revoked_api_tokens = 3;
 }
 
 // First-class tenant entity. Created automatically on first OIDC login for a tenant slug.
@@ -191,7 +246,19 @@ message Tenant {
   string tenant_id = 1 [(google.api.field_behavior) = REQUIRED];
 
   // URL-safe slug, unique. Derived from OIDC org claim or config default_tenant_id.
-  string slug = 2 [(google.api.field_behavior) = REQUIRED];
+  // Rule (shared with every door that names a tenant): 1 to 128 characters of [A-Za-z0-9._-],
+  // not only dots, and not a name the platform keeps for itself (plexspaces-node, __other__,
+  // system, plexspaces; compared ignoring case; with authentication on, also the no-auth
+  // tenant). The reserved-name rule cannot be a pattern; plexspaces_common::scope_names is the
+  // authority and a violation is INVALID_ARGUMENT.
+  string slug = 2 [
+    (google.api.field_behavior) = REQUIRED,
+    (buf.validate.field).string = {
+      min_len: 1
+      max_len: 128
+      pattern: "^[A-Za-z0-9._-]+$"
+    }
+  ];
 
   // Human-readable display name
   string display_name = 3;
@@ -246,6 +313,14 @@ message ApiToken {
   // Snapshot of the owner's admin status at token creation time.
   // Stored so validation does not require a users table JOIN on every request.
   bool is_admin = 11;
+
+  // Namespaces the token reaches: namespace names or "*" (all). Empty = none. Capped at
+  // creation by the minter's and the owner's namespaces. Same entry rule and 64-entry bound as
+  // User.allowed_namespaces.
+  repeated string namespaces = 12 [(buf.validate.field).repeated = {
+    max_items: 64
+    items: {string: {max_len: 128, pattern: "^(\\*|[A-Za-z0-9._-]+)$"}}
+  }];
 }
 
 // Paginated user listing request. Admins can filter across all tenants.
@@ -293,6 +368,14 @@ message CreateApiTokenRequest {
 
   // TTL for the token. Defaults to 100× the session JWT TTL if unset.
   google.protobuf.Duration ttl = 4;
+
+  // Namespaces the token may reach: namespace names or "*" (all). Empty = none (fail closed).
+  // Every entry must be allowed by the caller, else the request is refused. Same entry rule
+  // and 64-entry bound as User.allowed_namespaces.
+  repeated string namespaces = 5 [(buf.validate.field).repeated = {
+    max_items: 64
+    items: {string: {max_len: 128, pattern: "^(\\*|[A-Za-z0-9._-]+)$"}}
+  }];
 }
 
 message CreateApiTokenResponse {
@@ -338,6 +421,16 @@ service UserService {
   rpc UpdateUser(UpdateUserRequest) returns (UpdateUserResponse) {
     option (google.api.http) = {
       patch: "/api/v1/auth/users/{user_id}"
+      body: "*"
+    };
+  }
+
+  // Replace a user's roles, groups and allowed namespaces. Tenant admin only; an admin cannot
+  // grant namespaces it does not hold. Reducing the namespaces revokes the user's API tokens
+  // that are no longer covered.
+  rpc SetUserGrants(SetUserGrantsRequest) returns (SetUserGrantsResponse) {
+    option (google.api.http) = {
+      put: "/api/v1/auth/users/{user_id}/grants"
       body: "*"
     };
   }

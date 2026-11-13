@@ -28,14 +28,6 @@
 //! - Rollback on deployment failure
 //! - All scenarios with production-grade observability
 
-use plexspaces_node::Node;
-use plexspaces_proto::application::v1::{ApplicationSpec, ApplicationType};
-use plexspaces_proto::node::v1::ReleaseSpec;
-use plexspaces_proto::supervision::v1::{
-    ChildSpec, RestartPolicy, SupervisionStrategy, SupervisorSpec,
-};
-use std::sync::Arc;
-use tokio::time::{sleep, Duration};
 
 /// Test: Application deployment creates and starts supervisor hierarchy
 #[tokio::test]

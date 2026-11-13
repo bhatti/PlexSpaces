@@ -37,16 +37,16 @@
 //! - All nodes run with auth disabled.
 
 use std::net::TcpListener as StdTcpListener;
+use plexspaces_test_utils::test_db::TestDb;
+use plexspaces_test_utils::wait::{wait_for, wait_until, HANG_GUARD};
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use plexspaces_actor::{NodeRegistryTrait, RequestContext, RequestContextExt, ServiceLocator};
+use plexspaces_actor::{RequestContext, RequestContextExt, ServiceLocator};
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::node::v1::{NodeRegistration, PingRequest, SendHeartbeatRequest};
 use plexspaces_proto::transport::ws::v1::{ws_frame, WsFrame};
 use prost::Message as ProstMessage;
-use tokio::time::Instant;
 use tokio_tungstenite::{connect_async, tungstenite::Message as TungsteniteMessage};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -63,10 +63,12 @@ fn reserve_free_port() -> u16 {
 
 /// Build a node on `port` with auth disabled, start it in background, and wait
 /// until the port is accepting TCP connections.
-async fn start_node_on_port(name: &str, port: u16) -> Arc<Node> {
+async fn start_node_on_port(name: &str, port: u16) -> (TestDb, Arc<Node>) {
+    let test_db = TestDb::new();
     let addr = format!("127.0.0.1:{}", port);
     let node = Arc::new(
         NodeBuilder::new(name)
+            .with_shared_db_connection_string(test_db.url())
             .with_listen_addr(&addr)
             .with_auth_disabled()
             .build()
@@ -78,19 +80,12 @@ async fn start_node_on_port(name: &str, port: u16) -> Arc<Node> {
         let _ = node_clone.start().await;
     });
 
-    // Wait until the TCP port is accepting connections.
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        if std::net::TcpStream::connect(&addr).is_ok() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            panic!("Node {} did not listen on {} within 8s", name, addr);
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert!(
+        plexspaces_test_utils::net::wait_until_listening(&addr, HANG_GUARD).await,
+        "Node {name} never listened on {addr}"
+    );
 
-    node
+    (test_db, node)
 }
 
 /// Encode a `WsFrame` to a binary tungstenite `Message`.
@@ -152,13 +147,15 @@ async fn connect_and_register(
     let assigned_node_id = match ack.payload {
         Some(ws_frame::Payload::NodeRegisterAck(a)) => {
             assert!(a.success, "NodeRegisterAck.success must be true");
-            if client_node_id.is_empty() {
-                assert!(
-                    !a.assigned_node_id.is_empty(),
-                    "Server must assign a node_id when client sends empty"
-                );
-            } else {
-                assert_eq!(a.assigned_node_id, client_node_id);
+            // Auth is off and the upgrade names no tenant, so the tenant part is empty.
+            let prefix = "thin::";
+            assert!(
+                a.assigned_node_id.starts_with(prefix),
+                "assigned id '{}' must start with '{prefix}'",
+                a.assigned_node_id
+            );
+            if !client_node_id.is_empty() {
+                assert_eq!(a.assigned_node_id, format!("{prefix}{client_node_id}"));
             }
             a.assigned_node_id
         }
@@ -176,7 +173,7 @@ async fn connect_and_register(
 #[tokio::test]
 async fn test_ws_upgrade_auth_disabled() {
     let port = reserve_free_port();
-    let _node = start_node_on_port("ws-auth-disabled", port).await;
+    let (_db, _node) = start_node_on_port("ws-auth-disabled", port).await;
 
     let url = format!("ws://127.0.0.1:{}/ws", port);
     let result = connect_async(&url).await;
@@ -191,28 +188,28 @@ async fn test_ws_upgrade_auth_disabled() {
 #[tokio::test]
 async fn test_ws_registration_handshake() {
     let port = reserve_free_port();
-    let _node = start_node_on_port("ws-reg-handshake", port).await;
+    let (_db, _node) = start_node_on_port("ws-reg-handshake", port).await;
 
     let (_write, _read, assigned_id) = connect_and_register(port, "thin-client-1").await;
-    assert_eq!(assigned_id, "thin-client-1");
+    assert_eq!(assigned_id, "thin::thin-client-1");
 }
 
 /// If the client sends an empty node_id, the server assigns a ULID and returns it.
 #[tokio::test]
 async fn test_ws_server_assigns_node_id_when_empty() {
     let port = reserve_free_port();
-    let _node = start_node_on_port("ws-auto-id", port).await;
+    let (_db, _node) = start_node_on_port("ws-auto-id", port).await;
 
     let (_write, _read, assigned_id) = connect_and_register(port, "").await;
     assert!(
         !assigned_id.is_empty(),
         "Server must assign a non-empty node_id"
     );
-    // A server-assigned ID should be a valid ULID (26 chars, uppercase)
+    // The suggested name is a server-generated ULID (26 chars) behind the thin-node prefix.
     assert_eq!(
         assigned_id.len(),
-        26,
-        "Server-assigned ID must be a 26-char ULID"
+        "thin::".len() + 26,
+        "Server-assigned ID must be the thin prefix plus a 26-char ULID"
     );
 }
 
@@ -220,7 +217,7 @@ async fn test_ws_server_assigns_node_id_when_empty() {
 #[tokio::test]
 async fn test_ws_registry_accessible_via_service_locator() {
     let port = reserve_free_port();
-    let node = start_node_on_port("ws-sl-registry", port).await;
+    let (_db, node) = start_node_on_port("ws-sl-registry", port).await;
 
     let (_write, _read, _) = connect_and_register(port, "thin-client-sl").await;
 
@@ -239,7 +236,7 @@ async fn test_ws_registry_accessible_via_service_locator() {
 #[tokio::test]
 async fn test_ws_registry_list_thin_nodes() {
     let port = reserve_free_port();
-    let node = start_node_on_port("ws-thin-list", port).await;
+    let (_db, node) = start_node_on_port("ws-thin-list", port).await;
 
     let (_write, _read, _) = connect_and_register(port, "thin-node-list-1").await;
 
@@ -251,8 +248,8 @@ async fn test_ws_registry_list_thin_nodes() {
 
     let thin = ws_reg.list_thin_nodes().await;
     assert!(
-        thin.contains(&"thin-node-list-1".to_string()),
-        "thin-node-list-1 must appear in list_thin_nodes(); got {:?}",
+        thin.contains(&"thin::thin-node-list-1".to_string()),
+        "thin::thin-node-list-1 must appear in list_thin_nodes(); got {:?}",
         thin
     );
 }
@@ -261,7 +258,7 @@ async fn test_ws_registry_list_thin_nodes() {
 #[tokio::test]
 async fn test_ws_session_removed_on_disconnect() {
     let port = reserve_free_port();
-    let node = start_node_on_port("ws-disconnect", port).await;
+    let (_db, node) = start_node_on_port("ws-disconnect", port).await;
 
     let (mut write, _read, _) = connect_and_register(port, "thin-disc-1").await;
 
@@ -273,25 +270,19 @@ async fn test_ws_session_removed_on_disconnect() {
         .expect("WsRegistry");
     assert_eq!(ws_reg.session_count().await, 1);
 
-    // Close the connection and poll until the server detects it (up to 2s).
+    // Close the connection and wait until the server detects it.
     let _ = write.close().await;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if ws_reg.session_count().await == 0 {
-            break;
-        }
-        if Instant::now() >= deadline {
-            panic!("Session was not removed within 2s after WS close");
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert!(
+        wait_until(HANG_GUARD, || async { ws_reg.session_count().await == 0 }).await,
+        "Session was not removed after WS close"
+    );
 }
 
 /// WsHeartbeat → WsHeartbeatAck.
 #[tokio::test]
 async fn test_ws_heartbeat_ack() {
     let port = reserve_free_port();
-    let _node = start_node_on_port("ws-hb", port).await;
+    let (_db, _node) = start_node_on_port("ws-hb", port).await;
 
     let (mut write, mut read, _) = connect_and_register(port, "thin-hb-1").await;
 
@@ -330,7 +321,7 @@ async fn test_ws_heartbeat_ack() {
 #[tokio::test]
 async fn test_ws_registry_is_connected() {
     let port = reserve_free_port();
-    let node = start_node_on_port("ws-is-connected", port).await;
+    let (_db, node) = start_node_on_port("ws-is-connected", port).await;
 
     let (_write, _read, _) = connect_and_register(port, "thin-conn-check").await;
 
@@ -340,7 +331,8 @@ async fn test_ws_registry_is_connected() {
         .await
         .expect("WsRegistry");
 
-    assert!(ws_reg.is_connected("thin-conn-check").await);
+    assert!(ws_reg.is_connected("thin::thin-conn-check").await);
+    assert!(!ws_reg.is_connected("thin-conn-check").await, "the client's own spelling is not an id");
     assert!(!ws_reg.is_connected("no-such-node").await);
 }
 
@@ -348,7 +340,7 @@ async fn test_ws_registry_is_connected() {
 #[tokio::test]
 async fn test_ws_multiple_sessions() {
     let port = reserve_free_port();
-    let node = start_node_on_port("ws-multi-sess", port).await;
+    let (_db, node) = start_node_on_port("ws-multi-sess", port).await;
 
     let (_w1, _r1, _) = connect_and_register(port, "thin-multi-1").await;
     let (_w2, _r2, _) = connect_and_register(port, "thin-multi-2").await;
@@ -365,7 +357,7 @@ async fn test_ws_multiple_sessions() {
 
     let mut all = ws_reg.list_all_nodes().await;
     all.sort();
-    assert_eq!(all, vec!["thin-multi-1", "thin-multi-2", "thin-multi-3"]);
+    assert_eq!(all, vec!["thin::thin-multi-1", "thin::thin-multi-2", "thin::thin-multi-3"]);
 }
 
 /// A second client attempting to register with the same node_id as an existing
@@ -374,7 +366,7 @@ async fn test_ws_multiple_sessions() {
 #[tokio::test]
 async fn test_ws_duplicate_node_id_rejected() {
     let port = reserve_free_port();
-    let _node = start_node_on_port("ws-dup-id", port).await;
+    let (_db, _node) = start_node_on_port("ws-dup-id", port).await;
 
     // First client registers successfully.
     let (_w1, _r1, _) = connect_and_register(port, "thin-dup-node").await;
@@ -428,7 +420,7 @@ async fn test_ws_duplicate_node_id_rejected() {
 #[tokio::test]
 async fn test_ws_connect_registers_in_node_registry() {
     let port = reserve_free_port();
-    let node = start_node_on_port("ws-nr-register", port).await;
+    let (_db, node) = start_node_on_port("ws-nr-register", port).await;
 
     let (_write, _read, node_id) = connect_and_register(port, "thin-nr-reg-1").await;
 
@@ -439,19 +431,13 @@ async fn test_ws_connect_registers_in_node_registry() {
         .expect("NodeRegistry must be available");
     let ctx = RequestContext::new_without_auth("default".into(), String::new());
 
-    // Poll briefly — registration is synchronous on the server side, so this
-    // should be immediate but we allow a couple of retries for scheduling.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut reg = None;
-    while Instant::now() < deadline {
-        reg = nr.lookup_node(&ctx, &node_id).await.ok().flatten();
-        if reg.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    let reg = reg.expect("thin node must appear in NodeRegistry after WS handshake");
+    // Registration is synchronous on the server side, so the first check normally holds; the
+    // wait covers scheduling only.
+    let reg = wait_for(HANG_GUARD, || async {
+        nr.lookup_node(&ctx, &node_id).await.ok().flatten()
+    })
+    .await
+    .expect("thin node must appear in NodeRegistry after WS handshake");
     assert_eq!(
         reg.node_role,
         plexspaces_proto::node::v1::NodeRole::NodeRoleThin as i32,
@@ -464,7 +450,7 @@ async fn test_ws_connect_registers_in_node_registry() {
 #[tokio::test]
 async fn test_ws_node_ping_returns_resource_hints() {
     let port = reserve_free_port();
-    let _node = start_node_on_port("ws-ping-res", port).await;
+    let (_db, _node) = start_node_on_port("ws-ping-res", port).await;
 
     let (mut write, mut read, _) = connect_and_register(port, "thin-ping-1").await;
 
@@ -515,7 +501,7 @@ async fn test_ws_node_ping_returns_resource_hints() {
 #[tokio::test]
 async fn test_ws_heartbeat_keeps_node_alive_in_registry() {
     let port = reserve_free_port();
-    let node = start_node_on_port("ws-hb-alive", port).await;
+    let (_db, node) = start_node_on_port("ws-hb-alive", port).await;
 
     let (mut write, mut read, node_id) = connect_and_register(port, "thin-hb-alive-1").await;
 
@@ -563,7 +549,7 @@ async fn test_ws_heartbeat_keeps_node_alive_in_registry() {
 #[tokio::test]
 async fn test_ws_disconnect_unregisters_from_node_registry() {
     let port = reserve_free_port();
-    let node = start_node_on_port("ws-nr-unreg", port).await;
+    let (_db, node) = start_node_on_port("ws-nr-unreg", port).await;
 
     let (mut write, _read, node_id) = connect_and_register(port, "thin-nr-unreg-1").await;
 
@@ -586,24 +572,257 @@ async fn test_ws_disconnect_unregisters_from_node_registry() {
     // Close the WS connection.
     let _ = write.close().await;
 
-    // Poll until NodeRegistry stops returning the thin node (up to 2s).
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let reg = nr
-            .lookup_node(&ctx, &node_id)
-            .await
-            .expect("lookup_node must not error");
-        if reg.is_none() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "Thin node '{}' was not unregistered from NodeRegistry within 3s after WS close",
-                node_id
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    // Wait until NodeRegistry stops returning the thin node.
+    assert!(
+        wait_until(HANG_GUARD, || async {
+            nr.lookup_node(&ctx, &node_id)
+                .await
+                .expect("lookup_node must not error")
+                .is_none()
+        })
+        .await,
+        "Thin node '{node_id}' was not unregistered from NodeRegistry after WS close"
+    );
+}
+
+/// Opens a WS connection and registers with `registration` as sent; returns the halves and the
+/// id the node assigned.
+async fn connect_with_registration(
+    port: u16,
+    registration: NodeRegistration,
+) -> (
+    impl SinkExt<TungsteniteMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+    impl StreamExt<Item = Result<TungsteniteMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    String,
+) {
+    let url = format!("ws://127.0.0.1:{}/ws", port);
+    let (ws_stream, _) = connect_async(&url).await.expect("WS connect");
+    let (mut write, mut read) = ws_stream.split();
+    let frame = WsFrame {
+        request_id: "handshake-raw".to_string(),
+        payload: Some(ws_frame::Payload::NodeRegister(registration)),
+    };
+    write.send(encode_ws_frame(&frame)).await.expect("send NodeRegister");
+    let ack = decode_ws_message(read.next().await.expect("ack").expect("ack recv"));
+    match ack.payload {
+        Some(ws_frame::Payload::NodeRegisterAck(a)) if a.success => (write, read, a.assigned_node_id),
+        other => panic!("Expected a successful NodeRegisterAck, got {:?}", other),
     }
+}
+
+/// A client-chosen address and cluster never reach the node table: the node dials nothing a
+/// client names, and the client's id is only a suggestion inside its own tenant's namespace.
+#[tokio::test]
+async fn test_ws_registration_cannot_choose_address_cluster_or_id() {
+    let port = reserve_free_port();
+    let (_db, node) = start_node_on_port("ws-no-redirect", port).await;
+    let nr = node.service_locator().get_node_registry().await.expect("NodeRegistry");
+    let system = RequestContext::system_admin();
+
+    let (_write, _read, assigned) = connect_with_registration(
+        port,
+        NodeRegistration {
+            node_id: "evil".to_string(),
+            node_address: "http://203.0.113.5:9000".to_string(),
+            capabilities: std::collections::HashMap::from([(
+                "cluster".to_string(),
+                "east".to_string(),
+            )]),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert_eq!(assigned, "thin::evil", "auth off, no tenant header: the empty tenant");
+    let reg = wait_for(HANG_GUARD, || async {
+        nr.lookup_node(&system, &assigned).await.ok().flatten()
+    })
+    .await
+    .expect("the thin node is registered under its assigned id");
+    assert_eq!(reg.node_address, "ws://thin::evil");
+    assert!(!reg.capabilities.contains_key("cluster"), "{:?}", reg.capabilities);
+    assert!(nr.lookup_node(&system, "evil").await.unwrap().is_none());
+    assert!(nr.lookup_node(&system, "http://203.0.113.5:9000").await.unwrap().is_none());
+}
+
+/// A client naming the id of a real node neither overwrites that node's row nor, when its
+/// session closes, unregisters it or marks its objects dead.
+#[tokio::test]
+async fn test_ws_session_cannot_take_over_or_unregister_a_full_node() {
+    let port = reserve_free_port();
+    let (_db, node) = start_node_on_port("ws-no-takeover", port).await;
+    let nr = node.service_locator().get_node_registry().await.expect("NodeRegistry");
+    let system = RequestContext::system_admin();
+    let own_id = node.id().as_str().to_string();
+    let own = wait_for(HANG_GUARD, || async {
+        nr.lookup_node(&system, &own_id).await.ok().flatten()
+    })
+    .await
+    .expect("the node registers itself");
+
+    let (mut write, _read, assigned) = connect_with_registration(
+        port,
+        NodeRegistration {
+            node_id: own_id.clone(),
+            node_address: own.node_address.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_ne!(assigned, own_id);
+    let _ = write.close().await;
+    assert!(
+        wait_until(HANG_GUARD, || async {
+            nr.lookup_node(&system, &assigned).await.expect("lookup").is_none()
+        })
+        .await,
+        "the thin session is unregistered on close"
+    );
+
+    let after = nr.lookup_node(&system, &own_id).await.unwrap().expect("the full node stays");
+    assert_eq!(after.node_address, own.node_address);
+    assert_eq!(after.node_role, own.node_role);
+}
+
+/// A client id outside the scope-name rule gets a failed ack and a closed socket, and leaves no
+/// session or node row behind.
+#[tokio::test]
+async fn test_ws_bad_client_id_gets_a_failed_ack_and_no_session() {
+    let port = reserve_free_port();
+    let (_db, node) = start_node_on_port("ws-bad-id", port).await;
+    let ws_reg = node.service_locator().get_ws_registry().await.expect("WsRegistry");
+
+    for bad in ["a:b", "a@b", "a\0b", "a\nb", "..", &"x".repeat(129)] {
+        let url = format!("ws://127.0.0.1:{port}/ws");
+        let (stream, _) = connect_async(&url).await.expect("WS connect");
+        let (mut write, mut read) = stream.split();
+        let frame = WsFrame {
+            request_id: "bad-id".to_string(),
+            payload: Some(ws_frame::Payload::NodeRegister(NodeRegistration {
+                node_id: bad.to_string(),
+                ..Default::default()
+            })),
+        };
+        write.send(encode_ws_frame(&frame)).await.expect("send NodeRegister");
+
+        let ack = decode_ws_message(read.next().await.expect("ack").expect("ack recv"));
+        assert_eq!(ack.request_id, "bad-id");
+        match ack.payload {
+            Some(ws_frame::Payload::NodeRegisterAck(a)) => {
+                assert!(!a.success, "{bad:?}");
+                assert!(a.assigned_node_id.is_empty());
+                assert!(a.error_message.contains("invalid node_id"), "{}", a.error_message);
+            }
+            other => panic!("Expected a failed NodeRegisterAck for {bad:?}, got {other:?}"),
+        }
+        assert!(
+            matches!(read.next().await, Some(Ok(TungsteniteMessage::Close(_))) | None | Some(Err(_))),
+            "the socket is closed after the refusal"
+        );
+    }
+    assert_eq!(ws_reg.session_count().await, 0);
+}
+
+/// With auth off, a tenant header that is not a valid tenant name refuses the upgrade (400).
+#[tokio::test]
+async fn test_ws_upgrade_refuses_an_invalid_tenant_header() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let port = reserve_free_port();
+    let (_db, _node) = start_node_on_port("ws-bad-tenant", port).await;
+
+    let mut request = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
+    request.headers_mut().insert("x-tenant-id", "a:b".parse().unwrap());
+
+    let refused = connect_async(request).await;
+    assert!(refused.is_err(), "an id-forging tenant must not open a session");
+}
+
+/// A session that ends leaves its id free, and the next session of the same id is registered and
+/// stays registered: the old session's unregistration neither overtakes the new registration nor
+/// marks the new session's objects dead.
+#[tokio::test]
+async fn test_ws_reconnect_after_close_keeps_the_new_session_and_its_objects() {
+    use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectRegistration, ObjectType};
+
+    let port = reserve_free_port();
+    let (_db, node) = start_node_on_port("ws-reconnect", port).await;
+    let ws_reg = node.service_locator().get_ws_registry().await.expect("WsRegistry");
+    let object_registry =
+        node.service_locator().get_object_registry().await.expect("ObjectRegistry");
+
+    let (mut first_write, _first_read, node_id) = connect_and_register(port, "reconnect-1").await;
+    let _ = first_write.close().await;
+    assert!(
+        wait_until(HANG_GUARD, || async { !ws_reg.is_connected(&node_id).await }).await,
+        "the first session ends"
+    );
+
+    let (_write, _read, again) = connect_and_register(port, "reconnect-1").await;
+    assert_eq!(again, node_id);
+    // tenant-source: the empty tenant of a session opened with auth off and no tenant header.
+    let ctx = RequestContext::new_without_auth(String::new(), "ns".to_string());
+    object_registry
+        .register(
+            &ctx,
+            ObjectRegistration {
+                object_id: "thin-actor".to_string(),
+                object_type: ObjectType::ObjectTypeActor as i32,
+                node_id: node_id.clone(),
+                namespace: "ns".to_string(),
+                grpc_address: "http://localhost:1".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("register an object on the new session's node");
+
+    // The registration of the new session is in place, which is after the old unregistration.
+    let nr = node.service_locator().get_node_registry().await.expect("NodeRegistry");
+    let system = RequestContext::system_admin();
+    assert!(
+        wait_until(HANG_GUARD, || async {
+            nr.lookup_node(&system, &node_id).await.ok().flatten().is_some()
+        })
+        .await,
+        "the new session is registered in the NodeRegistry"
+    );
+    assert!(ws_reg.is_connected(&node_id).await, "the new session stays");
+    let object = object_registry
+        .lookup_full(&ctx, ObjectType::ObjectTypeActor, "thin-actor")
+        .await
+        .unwrap()
+        .expect("the object");
+    assert_ne!(object.health_status, HealthStatus::HealthStatusDead as i32);
+}
+
+/// Two upgrades of the same id at once: exactly one gets an ack, the other the duplicate error.
+#[tokio::test]
+async fn test_ws_concurrent_upgrades_of_one_id_have_exactly_one_winner() {
+    let port = reserve_free_port();
+    let (_db, node) = start_node_on_port("ws-concurrent", port).await;
+    let ws_reg = node.service_locator().get_ws_registry().await.expect("WsRegistry");
+
+    let attempt = || async move {
+        let url = format!("ws://127.0.0.1:{port}/ws");
+        let (stream, _) = connect_async(&url).await.expect("WS connect");
+        let (mut write, mut read) = stream.split();
+        let frame = WsFrame {
+            request_id: "race".to_string(),
+            payload: Some(ws_frame::Payload::NodeRegister(NodeRegistration {
+                node_id: "contended".to_string(),
+                ..Default::default()
+            })),
+        };
+        write.send(encode_ws_frame(&frame)).await.expect("send NodeRegister");
+        let answer = decode_ws_message(read.next().await.expect("answer").expect("recv"));
+        (matches!(answer.payload, Some(ws_frame::Payload::NodeRegisterAck(ref a)) if a.success),
+         write, read)
+    };
+    let ((won_a, _wa, _ra), (won_b, _wb, _rb)) = tokio::join!(attempt(), attempt());
+
+    assert_ne!(won_a, won_b, "exactly one upgrade wins");
+    assert_eq!(ws_reg.session_count().await, 1);
 }
 
 /// Ask frames dispatched over WS are forwarded to `ActorServiceImpl::ask_reply`.
@@ -615,7 +834,7 @@ async fn test_ws_ask_reply_round_trip() {
     use plexspaces_proto::actor::v1::AskReplyRequest;
 
     let port = reserve_free_port();
-    let _node = start_node_on_port("ws-ask-rt", port).await;
+    let (_db, _node) = start_node_on_port("ws-ask-rt", port).await;
 
     let (mut write, mut read, _) = connect_and_register(port, "thin-ask-1").await;
 

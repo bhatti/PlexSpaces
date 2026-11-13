@@ -11,21 +11,27 @@ These files are checked into git to avoid:
 
 ## Files
 
-- `calculator_actor.wasm` - Pre-built calculator actor WASM component used by `wasm_component_integration.rs` tests
+- `calculator_actor.wasm` - Pre-built calculator actor WASM component (about 13 MB). Tests in the
+  wasm-runtime, node and dashboard crates load it through
+  `plexspaces_test_utils::fixtures::calculator_wasm_bytes()`; a missing file fails those tests.
+- `dispatch_test/dispatch_test_actor.wasm` - Minimal two-class Python actor used by the dispatch
+  tests in `crates/node/tests/suite/wasm_application_integration.rs`. Rebuild with
+  `dispatch_test/build.sh`.
 
 ## Updating Fixtures
 
 If the WASM files need to be updated:
 
-1. Build the WASM file in the example directory:
+1. Build the component from the Rust calculator example (needs `wasm-tools` and the
+   `wasm32-wasip1` target):
    ```bash
-   cd examples/simple/wasm_calculator
-   ./scripts/build_python_actors.sh
+   cd examples/rust/apps/calculator
+   ./build.sh
    ```
 
-2. Copy the updated file:
+2. Move the built file into the fixtures directory:
    ```bash
-   cp examples/simple/wasm_calculator/wasm-modules/calculator_actor.wasm \
+   mv examples/rust/apps/calculator/calculator_actor.wasm \
       crates/wasm-runtime/tests/fixtures/calculator_actor.wasm
    ```
 

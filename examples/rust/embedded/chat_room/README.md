@@ -56,12 +56,12 @@ cargo run
 ### Setup ProcessGroupRegistry
 
 ```rust
-use plexspaces_keyvalue::SqliteKVStore;
+use plexspaces_keyvalue::sql::SqlKVStore;
 use plexspaces_process_groups::ProcessGroupRegistry;
 use plexspaces_core::RequestContext;
 
 // Create backend (SQLite :memory: for demo, use Redis/PostgreSQL for production)
-let kv_store = Arc::new(SqliteKVStore::new(":memory:").await?);
+let kv_store = Arc::new(SqlKVStore::new_sqlite("sqlite::memory:").await?);
 let registry = ProcessGroupRegistry::new("chat-server", kv_store);
 
 // Create RequestContext for multi-tenancy (no internal())
@@ -239,7 +239,7 @@ For pub/sub workloads, coordination overhead is expected to be higher than compu
 
 - [Event Analytics Example](../event_analytics/) - Shard Groups (hash-based routing)
 - [Architecture Docs](../../../../docs/architecture.md)
-- [Process Groups Documentation](../../../../crates/process-groups/README.md)
+- [Process Groups implementation](../../../../crates/actor/src/process_groups.rs)
 
 ## Python WASM Version
 

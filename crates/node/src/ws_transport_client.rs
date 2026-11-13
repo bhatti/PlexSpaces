@@ -105,9 +105,18 @@ impl PendingAsks {
         rx
     }
 
-    /// Resolve a pending ask with the given response. No-op if not registered.
-    pub async fn resolve(&self, request_id: &str, response: AskReplyResponse) {
-        if let Some((node_id, tx)) = self.by_request.write().await.remove(request_id) {
+    /// Resolve a pending ask with the given response, only when it was asked of `node_id`, the
+    /// node whose session carried the answer. No-op (and the ask stays pending) if it is not
+    /// registered or belongs to another node.
+    pub async fn resolve(&self, node_id: &str, request_id: &str, response: AskReplyResponse) {
+        let mut by_request = self.by_request.write().await;
+        let owned = by_request.get(request_id).is_some_and(|(owner, _)| owner == node_id);
+        if !owned {
+            return;
+        }
+        let removed = by_request.remove(request_id);
+        drop(by_request);
+        if let Some((node_id, tx)) = removed {
             let _ = tx.send(response);
             // Remove from the node index; ignore if already absent (e.g., cancel_for_node ran first).
             if let Some(reqs) = self.by_node.write().await.get_mut(&node_id) {
@@ -184,20 +193,25 @@ pub struct WsActorTransportClient {
     pending_asks: Arc<PendingAsks>,
     grpc_fallback: Arc<dyn ActorTransportClient>,
     default_ask_timeout: Duration,
+    auth_disabled: bool,
 }
 
 impl WsActorTransportClient {
-    /// Create a new `WsActorTransportClient` with a WebSocket registry, pending-ask tracker, and gRPC fallback.
+    /// Create a new `WsActorTransportClient` with a WebSocket registry, pending-ask tracker, and
+    /// gRPC fallback. `auth_disabled` is the node's frozen authentication mode: with it set, all
+    /// callers are one trust domain and the tenant check of a delivery does not apply.
     pub fn new(
         ws_registry: Arc<WsRegistry>,
         pending_asks: Arc<PendingAsks>,
         grpc_fallback: Arc<dyn ActorTransportClient>,
+        auth_disabled: bool,
     ) -> Self {
         Self {
             ws_registry,
             pending_asks,
             grpc_fallback,
             default_ask_timeout: Duration::from_secs(30),
+            auth_disabled,
         }
     }
 
@@ -205,6 +219,43 @@ impl WsActorTransportClient {
     /// resolve in-flight asks when `AskReplyResponse` frames arrive.
     pub fn pending_asks(&self) -> Arc<PendingAsks> {
         self.pending_asks.clone()
+    }
+}
+
+/// Allows a delivery to the WS session of tenant `session_tenant` only for a caller of that
+/// tenant or for the node itself (an internal call, system scope). A delegated call of another
+/// tenant, one without a tenant and one without a call kind are refused: the session's id names
+/// its tenant, but the node id alone is not an authorization (docs/security.md, "Thin node
+/// registration"). With authentication off every caller is one trust domain (the session's tenant
+/// is an unchecked header), so nothing is refused.
+fn authorize_delivery(
+    auth_disabled: bool,
+    metadata: &tonic::metadata::MetadataMap,
+    session_tenant: &str,
+    node_id: &str,
+) -> Result<(), tonic::Status> {
+    if auth_disabled {
+        return Ok(());
+    }
+    let kind = metadata
+        .get(plexspaces_actor::NODE_CALL_KIND_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(plexspaces_actor::NodeCallKind::parse);
+    let caller_tenant = metadata
+        .get(plexspaces_common::TENANT_HEADER)
+        .and_then(|value| value.to_str().ok());
+    match (kind, caller_tenant) {
+        (Some(plexspaces_actor::NodeCallKind::Internal), _) => Ok(()),
+        (Some(plexspaces_actor::NodeCallKind::Delegated), Some(tenant))
+            if tenant == session_tenant =>
+        {
+            Ok(())
+        }
+        (Some(plexspaces_actor::NodeCallKind::Delegated), Some(_))
+        | (Some(plexspaces_actor::NodeCallKind::Delegated), None)
+        | (None, _) => Err(tonic::Status::permission_denied(format!(
+            "Caller may not deliver to node '{node_id}'"
+        ))),
     }
 }
 
@@ -223,7 +274,8 @@ impl ActorTransportClient for WsActorTransportClient {
             inner.request_id.clone()
         };
 
-        if let Some(sender) = self.ws_registry.get_sender(node_id).await {
+        if let Some((sender, session_tenant)) = self.ws_registry.get_route(node_id).await {
+            authorize_delivery(self.auth_disabled, &metadata, &session_tenant, node_id)?;
             let frame = WsFrame {
                 request_id: request_id.clone(),
                 payload: Some(ws_frame::Payload::Tell(inner)),
@@ -261,7 +313,8 @@ impl ActorTransportClient for WsActorTransportClient {
             inner.request_id.clone()
         };
 
-        if let Some(sender) = self.ws_registry.get_sender(node_id).await {
+        if let Some((sender, session_tenant)) = self.ws_registry.get_route(node_id).await {
+            authorize_delivery(self.auth_disabled, &metadata, &session_tenant, node_id)?;
             // Register before sending so the response can't arrive before we register.
             // node_id is stored with the entry so cancel_for_node() only cancels this session.
             let rx = self
@@ -325,6 +378,7 @@ impl ActorTransportClient for WsActorTransportClient {
 /// from SWIM indirect ping selection (Phase 7), so the WS path for node pings is
 /// never exercised. The `ws_registry` field is retained for future WS-native pings.
 pub struct WsNodeTransportClient {
+    // Why: node pings never take the WS path today (see the type docs); the registry is held for WS-native pings.
     #[allow(dead_code)]
     ws_registry: Arc<WsRegistry>,
     grpc_fallback: Arc<dyn NodeTransportClient>,
@@ -397,6 +451,7 @@ impl NodeTransportClient for WsNodeTransportClient {
 mod tests {
     use super::*;
     use plexspaces_proto::actor::v1::{AskReplyRequest, SendMessageRequest};
+    use plexspaces_actor::RequestContextExt;
     use plexspaces_proto::node::v1::NodeRole;
     use plexspaces_proto::transport::ws::v1::{ws_frame, WsFrame};
     use plexspaces_service_traits::ActorTransportClient;
@@ -443,7 +498,7 @@ mod tests {
         registry: Arc<WsRegistry>,
         pending: Arc<PendingAsks>,
     ) -> WsActorTransportClient {
-        WsActorTransportClient::new(registry, pending, Arc::new(MockGrpcActorFallback))
+        WsActorTransportClient::new(registry, pending, Arc::new(MockGrpcActorFallback), false)
     }
 
     #[tokio::test]
@@ -454,14 +509,17 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
         let session = crate::ws_registry::WsSession {
+            user_id: None,
+            lifecycle: Default::default(),
             node_id: "ws-node".to_string(),
+            session_id: "session-1".to_string(),
             sender: tx,
             role: NodeRole::NodeRoleThin,
             tenant_id: "tenant-1".to_string(),
             connected_at: std::time::Instant::now(),
             last_heartbeat: std::time::Instant::now(),
         };
-        registry.register(session).await;
+        assert!(registry.try_register(session).await);
 
         let req = SendMessageRequest {
             request_id: "req-001".to_string(),
@@ -469,7 +527,7 @@ mod tests {
             ..Default::default()
         };
         let resp = transport
-            .send_message("ws-node", tonic::Request::new(req))
+            .send_message("ws-node", delegated_request("tenant-1", req))
             .await
             .unwrap();
         assert!(resp.into_inner().success);
@@ -509,14 +567,17 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
         let session = crate::ws_registry::WsSession {
+            user_id: None,
+            lifecycle: Default::default(),
             node_id: "ws-ask-node".to_string(),
+            session_id: "session-1".to_string(),
             sender: tx,
             role: NodeRole::NodeRoleThin,
             tenant_id: "tenant-1".to_string(),
             connected_at: std::time::Instant::now(),
             last_heartbeat: std::time::Instant::now(),
         };
-        registry.register(session).await;
+        assert!(registry.try_register(session).await);
 
         // Spawn a task that acts as the WS receive loop — decode and resolve the ask
         let pending2 = pending.clone();
@@ -525,6 +586,7 @@ mod tests {
                 let frame = WsFrame::decode(bytes.as_slice()).expect("Decode ask frame");
                 pending2
                     .resolve(
+                        "ws-ask-node",
                         &frame.request_id,
                         AskReplyResponse {
                             request_id: frame.request_id.clone(),
@@ -543,12 +605,107 @@ mod tests {
             ..Default::default()
         };
         let resp = transport
-            .ask_reply("ws-ask-node", tonic::Request::new(req))
+            .ask_reply("ws-ask-node", delegated_request("tenant-1", req))
             .await
             .unwrap();
         let inner = resp.into_inner();
         assert!(inner.success);
         assert_eq!(inner.payload, b"ws-pong");
+    }
+
+    /// A request the node forwards for a caller of `tenant`, as `remote_send`/`remote_ask` build it.
+    fn delegated_request<T>(tenant: &str, message: T) -> tonic::Request<T> {
+        let ctx = plexspaces_actor::RequestContext::new_without_auth(
+            tenant.to_string(),
+            "ns".to_string(),
+        );
+        let mut request = tonic::Request::new(message);
+        plexspaces_actor::apply_request_context_to_grpc_metadata(&ctx, request.metadata_mut());
+        request
+    }
+
+    async fn register_thin_session(
+        registry: &WsRegistry,
+        node_id: &str,
+        tenant: &str,
+    ) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
+        let session = crate::ws_registry::WsSession {
+            user_id: None,
+            lifecycle: Default::default(),
+            node_id: node_id.to_string(),
+            session_id: "session-1".to_string(),
+            sender: tx,
+            role: NodeRole::NodeRoleThin,
+            tenant_id: tenant.to_string(),
+            connected_at: std::time::Instant::now(),
+            last_heartbeat: std::time::Instant::now(),
+        };
+        assert!(registry.try_register(session).await);
+        rx
+    }
+
+    #[tokio::test]
+    async fn another_tenants_tell_or_ask_to_a_thin_node_is_refused() {
+        let registry = Arc::new(WsRegistry::new());
+        let transport = make_ws_transport(registry.clone(), Arc::new(PendingAsks::new()));
+        let mut rx = register_thin_session(&registry, "thin:a:c1", "a").await;
+
+        let tell = transport
+            .send_message("thin:a:c1", delegated_request("b", SendMessageRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(tell.code(), tonic::Code::PermissionDenied);
+        let ask = transport
+            .ask_reply("thin:a:c1", delegated_request("b", AskReplyRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(ask.code(), tonic::Code::PermissionDenied);
+        // A request that names no caller is refused too, never treated as the session's tenant.
+        let anonymous = transport
+            .send_message("thin:a:c1", tonic::Request::new(SendMessageRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(anonymous.code(), tonic::Code::PermissionDenied);
+        assert!(rx.try_recv().is_err(), "nothing was queued for the session");
+    }
+
+    #[tokio::test]
+    async fn the_sessions_own_tenant_and_the_node_itself_may_deliver() {
+        let registry = Arc::new(WsRegistry::new());
+        let transport = make_ws_transport(registry.clone(), Arc::new(PendingAsks::new()));
+        let mut rx = register_thin_session(&registry, "thin:a:c1", "a").await;
+
+        transport
+            .send_message("thin:a:c1", delegated_request("a", SendMessageRequest::default()))
+            .await
+            .unwrap();
+        let system = plexspaces_actor::RequestContext::system_admin();
+        let mut internal = tonic::Request::new(SendMessageRequest::default());
+        plexspaces_actor::apply_request_context_to_grpc_metadata(&system, internal.metadata_mut());
+        transport.send_message("thin:a:c1", internal).await.unwrap();
+        assert!(rx.recv().await.is_some());
+        assert!(rx.recv().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn without_authentication_a_caller_of_any_tenant_reaches_a_thin_node() {
+        let registry = Arc::new(WsRegistry::new());
+        let transport = WsActorTransportClient::new(
+            registry.clone(),
+            Arc::new(PendingAsks::new()),
+            Arc::new(MockGrpcActorFallback),
+            true,
+        );
+        // Authentication off: the session's tenant is the unchecked header (here empty), the
+        // caller's the no-auth tenant.
+        let mut rx = register_thin_session(&registry, "thin::c1", "").await;
+
+        transport
+            .send_message("thin::c1", delegated_request("default", SendMessageRequest::default()))
+            .await
+            .expect("auth off is one trust domain");
+        assert!(rx.recv().await.is_some(), "the message was delivered to the session");
     }
 
     #[tokio::test]
@@ -612,7 +769,7 @@ mod tests {
         };
         let registry = Arc::new(WsRegistry::new());
         let pending = Arc::new(PendingAsks::new());
-        let transport = WsActorTransportClient::new(registry, pending, Arc::new(fallback));
+        let transport = WsActorTransportClient::new(registry, pending, Arc::new(fallback), false);
 
         let req = AskReplyRequest {
             request_id: "ask-meta".to_string(),
@@ -649,7 +806,7 @@ mod tests {
         };
         let registry = Arc::new(WsRegistry::new());
         let pending = Arc::new(PendingAsks::new());
-        let transport = WsActorTransportClient::new(registry, pending, Arc::new(fallback));
+        let transport = WsActorTransportClient::new(registry, pending, Arc::new(fallback), false);
 
         let req = SendMessageRequest {
             request_id: "send-meta".to_string(),
@@ -689,9 +846,20 @@ mod tests {
             .await;
         assert_eq!(pending.len().await, 3);
 
+        // Another node's session cannot answer node-a's ask: it stays pending.
+        pending
+            .resolve(
+                "node-b",
+                "id-a1",
+                AskReplyResponse { request_id: "id-a1".to_string(), ..Default::default() },
+            )
+            .await;
+        assert_eq!(pending.len().await, 3);
+
         // Resolve one ask from node-a normally
         pending
             .resolve(
+                "node-a",
                 "id-a1",
                 AskReplyResponse {
                     request_id: "id-a1".to_string(),

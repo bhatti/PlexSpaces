@@ -47,6 +47,23 @@ fn create_shard_group_request(
     }
 }
 
+/// Builds a barrier request. `round` 0 asks for the next round; `min_acks` 0 requires every shard.
+fn barrier_shard_group_request(
+    group_id: String,
+    barrier_id: String,
+    round: u64,
+    min_acks: u32,
+) -> BarrierShardGroupRequest {
+    BarrierShardGroupRequest {
+        request_id: ulid::Ulid::new().to_string(),
+        group_id,
+        barrier_id,
+        round,
+        timeout: default_timeout(),
+        min_acks,
+    }
+}
+
 fn make_call_message(payload: Vec<u8>) -> ProtoMessage {
     ProtoMessage {
         id: ulid::Ulid::new().to_string(),
@@ -79,9 +96,34 @@ fn default_timeout() -> Option<Duration> {
 
 #[cfg(test)]
 mod tests {
-    use super::create_shard_group_request;
+    use super::{barrier_shard_group_request, create_shard_group_request};
+    use plexspaces_proto::actor::v1::BarrierShardGroupResponse;
     use plexspaces_proto::actor::v1::{NodePlacement, NodePlacementStrategy, PartitionStrategy};
     use std::collections::HashMap;
+
+    #[test]
+    fn barrier_request_carries_round_and_quorum() {
+        let request = barrier_shard_group_request("g".into(), "phase".into(), 3, 2);
+        assert_eq!(
+            (request.group_id.as_str(), request.barrier_id.as_str(), request.round, request.min_acks),
+            ("g", "phase", 3, 2)
+        );
+        assert!(request.timeout.is_some());
+        assert!(!request.request_id.is_empty());
+    }
+
+    #[test]
+    fn barrier_response_exposes_round_and_arrival_fields() {
+        let response = BarrierShardGroupResponse {
+            round: 4,
+            arrived_shards: 1,
+            missing_shard_ids: vec!["slow@node-a".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(response.round, 4);
+        assert_eq!(response.arrived_shards, 1);
+        assert_eq!(response.missing_shard_ids, ["slow@node-a"]);
+    }
 
     #[test]
     fn create_shard_group_request_preserves_node_id_placement() {
@@ -251,7 +293,6 @@ pub trait ShardGroupClientTrait: Send + Sync {
 /// ShardGroup client for WASM/internal apps (uses ServiceLocator directly)
 pub struct ShardGroupClientLocal {
     actor_service: Arc<dyn plexspaces_actor::ActorService>,
-    service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
     operation_ctx: Option<plexspaces_actor::RequestContext>,
 }
 
@@ -264,7 +305,6 @@ impl ShardGroupClientLocal {
             .context("ActorService not available in ServiceLocator")?;
         Ok(Self {
             actor_service,
-            service_locator,
             operation_ctx: None,
         })
     }
@@ -549,14 +589,7 @@ impl ShardGroupClientTrait for ShardGroupClientLocal {
     ) -> Result<BarrierShardGroupResponse> {
         let ctx = self.get_operation_ctx();
 
-        let req = BarrierShardGroupRequest {
-            request_id: ulid::Ulid::new().to_string(),
-            group_id,
-            barrier_id,
-            round,
-            timeout: default_timeout(),
-            min_acks,
-        };
+        let req = barrier_shard_group_request(group_id, barrier_id, round, min_acks);
 
         let actor_service = self.actor_service.clone();
         actor_service
@@ -818,14 +851,7 @@ impl ShardGroupClientTrait for ShardGroupClientGrpc {
         round: u64,
         min_acks: u32,
     ) -> Result<BarrierShardGroupResponse> {
-        let req = BarrierShardGroupRequest {
-            request_id: ulid::Ulid::new().to_string(),
-            group_id,
-            barrier_id,
-            round,
-            timeout: default_timeout(),
-            min_acks,
-        };
+        let req = barrier_shard_group_request(group_id, barrier_id, round, min_acks);
 
         let resp = self
             .client

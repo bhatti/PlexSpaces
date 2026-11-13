@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+//
+// This file is part of PlexSpaces.
+//
+// PlexSpaces is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// PlexSpaces is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
+
+//! Building an actor from the builder's configuration, without spawning it.
+
+use std::sync::Arc;
+
+use plexspaces_channel::mailbox::Mailbox;
+
+use super::ActorBuilder;
+use crate::ActorId;
+use crate::ActorInstance as ActorStruct;
+
+impl ActorBuilder {
+    /// Build the actor with the configured options
+    ///
+    /// ## Returns
+    /// * `Result<Actor, std::io::Error>` - The configured actor instance, or an error if the
+    ///   actor id is invalid or a facet fails to attach
+    ///
+    /// ## Requirements
+    /// - Namespace: Defaults to `default`; set it via `with_namespace()`
+    ///
+    /// ## Defaults
+    /// - Actor ID: Generated ULID if not provided
+    /// - Mailbox: derived from `ActorSpawnSpec.config.max_mailbox_size` when present
+    ///
+    /// ## Example
+    /// ```rust,ignore
+    /// let actor = ActorBuilder::new(MyBehavior::new())
+    ///     .with_name("my-actor")
+    ///     .with_namespace("production")
+    ///     .build(service_locator, node_id)
+    ///     .await?;
+    /// ```
+    pub async fn build(
+        self,
+        service_locator: Arc<dyn crate::ServiceLocator>,
+        node_id: &str,
+    ) -> Result<ActorStruct, std::io::Error> {
+        let (actor, facets) = self.build_without_facets(service_locator, node_id).await?;
+        Self::attach_facets(&actor, facets).await?;
+        Ok(actor)
+    }
+
+    /// Attach `facets` to `actor`; a facet reads the actor id, tenant and namespace when it is
+    /// attached, so the actor must already carry its final ones.
+    pub(super) async fn attach_facets(
+        actor: &ActorStruct,
+        facets: Vec<Box<dyn plexspaces_facet::Facet>>,
+    ) -> Result<(), std::io::Error> {
+        for facet in facets {
+            actor
+                .attach_facet(facet)
+                .await
+                .map_err(|e| std::io::Error::other(format!("Failed to attach facet: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// [`build`](Self::build) without attaching the facets, which are returned for `spawn` to
+    /// attach once the actor's node-level services (facet manager) are in place.
+    pub(super) async fn build_without_facets(
+        self,
+        service_locator: Arc<dyn crate::ServiceLocator>,
+        node_id: &str,
+    ) -> Result<(ActorStruct, Vec<Box<dyn plexspaces_facet::Facet>>), std::io::Error> {
+        let behavior_type = self.behavior.behavior_type();
+        let mut spawn_spec = self.spawn_spec;
+        let identity = spawn_spec.identity.take().unwrap_or_default();
+        let actor_type = if identity.actor_type.is_empty() {
+            behavior_type.actor_type_slug().into_owned()
+        } else {
+            identity.actor_type
+        };
+        let actor_name = if identity.name.is_empty() {
+            ulid::Ulid::new().to_string()
+        } else {
+            identity.name
+        };
+        let namespace = if spawn_spec.namespace.is_empty() {
+            "default".to_string()
+        } else {
+            spawn_spec.namespace.clone()
+        };
+        let actor_id = ActorId::new(actor_name, actor_type, namespace.clone(), node_id)
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("failed to construct actor id: {e}"),
+                )
+            })?;
+        let tenant_id = spawn_spec.tenant_id.clone();
+
+        let mut mailbox_config = plexspaces_channel::mailbox::mailbox_config_default();
+        if let Some(config) = spawn_spec.config.as_ref().filter(|c| c.max_mailbox_size > 0) {
+            mailbox_config.capacity = config.max_mailbox_size;
+        }
+        let mailbox_id = format!("mailbox_{actor_id}");
+        let mailbox_pair = Mailbox::new(mailbox_config, mailbox_id, String::new(), String::new(), None, None)
+            .await
+            .map_err(|e| std::io::Error::other(format!("Failed to create mailbox: {e}")))?;
+
+        let context = crate::ActorContext::new(
+            node_id.to_string(),
+            tenant_id,
+            namespace,
+            service_locator,
+            spawn_spec.config,
+        );
+        let actor = ActorStruct::new(actor_id, self.behavior, mailbox_pair, context);
+
+        Ok((actor, self.facets))
+    }
+}

@@ -12,12 +12,16 @@
 #   PLEXSPACES_TEST_TENANT          - tenant_id claim (default: "test-tenant")
 #   PLEXSPACES_TEST_USER            - sub claim (default: "test-user")
 #   PLEXSPACES_TEST_ADMIN           - is_admin claim (default: "true")
+#   PLEXSPACES_TEST_NAMESPACES      - namespaces claim, comma-separated names or "*" for all
+#                                     (default: "*"); a token without namespaces reaches none
+#                                     unless it is an admin of its tenant
 
 set -euo pipefail
 
 TENANT="${PLEXSPACES_TEST_TENANT:-test-tenant}"
 USER="${PLEXSPACES_TEST_USER:-test-user}"
 ADMIN="${PLEXSPACES_TEST_ADMIN:-true}"
+NAMESPACES="${PLEXSPACES_TEST_NAMESPACES:-*}"
 
 PRIVATE_KEY_FILE="${PLEXSPACES_JWT_PRIVATE_KEY_FILE:-}"
 PRIVATE_KEY="${PLEXSPACES_JWT_PRIVATE_KEY:-}"
@@ -69,7 +73,7 @@ else
   exit 1
 fi
 
-TOKEN=$(KEY_FILE="$KEY_SOURCE" TENANT="$TENANT" USER="$USER" ADMIN="$ADMIN" python3 - <<'PY'
+TOKEN=$(KEY_FILE="$KEY_SOURCE" TENANT="$TENANT" USER="$USER" ADMIN="$ADMIN" NAMESPACES="$NAMESPACES" python3 - <<'PY'
 import base64, json, os, time
 
 def b64url(data):
@@ -90,6 +94,7 @@ key_file = os.environ["KEY_FILE"]
 tenant = os.environ["TENANT"]
 user = os.environ["USER"]
 admin = os.environ.get("ADMIN", "true").lower() == "true"
+namespaces = [n for n in os.environ.get("NAMESPACES", "*").split(",") if n]
 
 with open(key_file, "rb") as f:
     private_key = serialization.load_pem_private_key(f.read(), password=None, backend=default_backend())
@@ -102,6 +107,7 @@ payload = b64url(json.dumps({
     "is_admin": admin,
     "roles": ["admin", "developer"],
     "groups": [],
+    "namespaces": namespaces,
     "iat": now,
     "exp": now + 86400,
     "iss": "plexspaces",

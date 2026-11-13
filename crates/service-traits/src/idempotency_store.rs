@@ -16,25 +16,46 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Idempotency store trait for exactly-once message deduplication.
+//! Idempotency store trait for message deduplication with a claim lifecycle.
 //!
 //! # Purpose
-//! Provides a shared, node-wide store that deduplicates messages by their
-//! client-assigned idempotency key. A check-and-record operation is atomic:
-//! concurrent retries of the same key race for the first-write slot; all
-//! subsequent arrivals receive the cached response immediately.
+//! A shared, node-wide store that deduplicates messages by their client-assigned idempotency
+//! key. One atomic [`IdempotencyStore::claim`] decides who owns a key; the owner later
+//! [`complete`](IdempotencyStore::complete_record)s it after the work is done, or
+//! [`abort`](IdempotencyStore::abort_record)s it when the work never started.
 //!
 //! # Architecture Context
-//! Lives in `plexspaces-service-traits` so that `plexspaces-mailbox` can
-//! depend on it without pulling in heavier crates. The node creates one store
-//! at startup (via `ServiceLocator`) and injects it into every real `Mailbox`.
-//! Temporary-sender mailboxes (used for ask() internals) receive `None`.
+//! Lives in `plexspaces-service-traits` so that the mailbox module of `plexspaces-channel` can depend on it without
+//! pulling in heavier crates. The node creates one store at startup and injects it into every
+//! real `Mailbox`. Temporary-sender mailboxes (used for `ask()` internals) receive `None`.
+//!
+//! # Key lifecycle
+//! ```text
+//!            claim                      complete_record
+//!  (absent) -------> InFlight ------------------------------> Completed
+//!                      |                                         |
+//!                      | abort_record (work never ran)           | TTL expiry
+//!                      v                                         v
+//!                   (absent) <-----------------------------  (absent)
+//! ```
+//! - `claim` on an absent or expired key records it as in flight and returns
+//!   [`IdempotencyClaim::NewClaim`]; the caller now owns the key.
+//! - `claim` on a live key never changes it and reports its state.
+//! - `peek` reports a live key's state and never creates or changes an entry.
+//! - `abort_record` removes only an in-flight key, so a client retry is accepted as new. It never
+//!   un-completes a key.
+//! - Every entry carries a TTL; an expired entry is indistinguishable from an absent one.
 //!
 //! # Design
-//! - **Atomic check-and-record**: Single call guarantees correctness under
-//!   concurrent retries — no TOCTOU race possible with two separate methods.
-//! - **Scoped by (tenant, namespace)**: Each bucket has its own LRU capacity.
-//! - **Two backends**: in-memory (default) and persistent (SQLite / Postgres).
+//! - **One atomic claim**: a single call settles ownership, so concurrent retries cannot race
+//!   between a check and a write.
+//! - **Scoped by (tenant, namespace)**: one noisy tenant cannot evict another tenant's entries.
+//!   The store knows nothing about actors: a mailbox puts its own id into the key it passes
+//!   (`plexspaces_channel::mailbox::idempotency_store_key`), so one client key sent to two actors
+//!   is two independent entries.
+//! - **Bounded growth**: backends expire entries by TTL and bound each bucket (see the backend
+//!   docs).
+//! - **Two backends** in `plexspaces_channel::mailbox`: in-memory (default) and SQLite.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -58,57 +79,65 @@ pub enum IdempotencyError {
     Configuration(String),
 }
 
-/// Outcome returned by [`IdempotencyStore::check_and_record`].
+/// State of a key after [`IdempotencyStore::claim`].
 #[derive(Debug)]
-pub enum IdempotencyOutcome {
-    /// This key was seen for the first time.
-    /// The caller should process the message and then call
-    /// [`IdempotencyStore::complete_record`] with the response.
-    FirstSeen,
+pub enum IdempotencyClaim {
+    /// The key was absent (or expired) and is now recorded as in flight, owned by the caller.
+    /// The caller must eventually call `complete_record` or `abort_record`.
+    NewClaim,
 
-    /// This key was already processed and the response is cached.
-    /// Return the cached response to the caller without re-processing.
-    Duplicate(Option<Bytes>),
-
-    /// A concurrent request is already in-flight for this key.
-    /// The caller should wait or return a "processing" response.
+    /// Another claimant owns the key and has not completed it yet.
     InFlight,
+
+    /// The key was already completed; carries the response stored by `complete_record`.
+    Completed(Option<Bytes>),
+}
+
+/// Live state of a key as reported by [`IdempotencyStore::peek`].
+///
+/// Unlike [`IdempotencyClaim`] there is no "new" variant: looking never creates a record.
+#[derive(Debug)]
+pub enum IdempotencyStatus {
+    /// A claimant owns the key and has not completed it yet.
+    InFlight,
+
+    /// The key was completed; carries the response stored by `complete_record`.
+    Completed(Option<Bytes>),
 }
 
 /// Shared idempotency deduplication store.
 ///
 /// # Concurrency Contract
-/// `check_and_record` is the atomic entry point. Under concurrent retries with
-/// the same key, exactly one caller gets `FirstSeen`; all others get either
-/// `Duplicate` (if already complete) or `InFlight` (while the first is still
-/// processing).
-///
-/// After processing, the caller that got `FirstSeen` must call
-/// `complete_record` to store the response and unblock any `InFlight` waiters.
+/// Under concurrent `claim`s of one live-or-absent key, exactly one caller receives
+/// [`IdempotencyClaim::NewClaim`]; the others receive `InFlight` or `Completed`.
 ///
 /// # Scope
-/// All operations are scoped to `(tenant_id, namespace)` — one noisy tenant
-/// cannot evict another tenant's entries.
+/// All operations are scoped to `(tenant_id, namespace)`.
 #[async_trait]
 pub trait IdempotencyStore: Send + Sync {
-    /// Atomically check whether `key` was seen before and record it as in-flight
-    /// if it is new.
-    ///
-    /// - Returns `FirstSeen` → process the message, then call `complete_record`.
-    /// - Returns `Duplicate(response)` → return the cached response immediately.
-    /// - Returns `InFlight` → another request is processing this key right now.
-    async fn check_and_record(
+    /// Atomically claim `key`, recording it as in flight when it is absent or expired.
+    async fn claim(
         &self,
         tenant_id: &str,
         namespace: &str,
         key: &str,
-    ) -> IdempotencyResult<IdempotencyOutcome>;
+    ) -> IdempotencyResult<IdempotencyClaim>;
 
-    /// Finalize a previously recorded in-flight key with its response.
+    /// Read the live state of `key` without changing anything: `None` for an absent or expired
+    /// key.
     ///
-    /// Must be called after a `FirstSeen` response from `check_and_record`.
-    /// Transitions the entry from in-flight to complete and stores `response`
-    /// for future duplicate requests.
+    /// Use this to ask "did this finish?" (for example before re-running redelivered work);
+    /// [`claim`](IdempotencyStore::claim) would record an in-flight entry for an unknown key,
+    /// which then lingers until its TTL and makes a client retry look like a duplicate.
+    async fn peek(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        key: &str,
+    ) -> IdempotencyResult<Option<IdempotencyStatus>>;
+
+    /// Finalize a key the caller claimed: in flight becomes completed and `response` is stored
+    /// for later duplicates. The entry's TTL restarts. Completing an unknown key is a no-op.
     async fn complete_record(
         &self,
         tenant_id: &str,
@@ -117,9 +146,20 @@ pub trait IdempotencyStore: Send + Sync {
         response: Option<Bytes>,
     ) -> IdempotencyResult<()>;
 
-    /// Remove expired entries across all buckets.
+    /// Release a key the caller claimed but never acted on, so a retry is treated as new.
     ///
-    /// Called periodically by a background maintenance task. Returns the number
-    /// of entries evicted.
+    /// Removes the entry only while it is in flight; a completed or unknown key is left
+    /// untouched (a no-op).
+    async fn abort_record(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        key: &str,
+    ) -> IdempotencyResult<()>;
+
+    /// Remove expired entries across all buckets and return how many were removed.
+    ///
+    /// Backends that also expire entries on their own (lazily or amortized) make calling this
+    /// optional; it is available for operators and maintenance tasks.
     async fn cleanup_expired(&self) -> IdempotencyResult<usize>;
 }

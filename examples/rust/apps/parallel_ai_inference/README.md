@@ -17,11 +17,11 @@ Rust WASM port of the Python `parallel_ai_inference` example. It demonstrates th
 
 ## Layout
 
-- [src/lib.rs](/Users/shahzadbhatti/workspace/myspaces/examples/rust/apps/parallel_ai_inference/src/lib.rs)
+- [src/lib.rs](src/lib.rs)
   Shared WIT bridge, state model, metrics helpers, benchmark math, and support roles (`metrics_event`, `circuit_breaker`).
-- [src/worker.rs](/Users/shahzadbhatti/workspace/myspaces/examples/rust/apps/parallel_ai_inference/src/worker.rs)
+- [src/worker.rs](src/worker.rs)
   `inference_worker` behavior: simulated compute, per-request metrics, and numeric stats for reduction.
-- [src/leader.rs](/Users/shahzadbhatti/workspace/myspaces/examples/rust/apps/parallel_ai_inference/src/leader.rs)
+- [src/leader.rs](src/leader.rs)
   `benchmark` and `orchestrator` behaviors: shard sweep benchmarking, collectives, and workflow-style orchestration.
 
 ## Roles

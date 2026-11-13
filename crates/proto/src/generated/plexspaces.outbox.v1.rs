@@ -56,6 +56,19 @@ pub struct DispatchResponse {
     #[prost(string, tag="3")]
     pub dispatcher_id: ::prost::alloc::string::String,
 }
+/// Tenant scope of an outbox limiter or relay. The scope labels the component's metrics and
+/// keeps one tenant's flow-control state from being shared with another; it is not part of
+/// OutboxConfig because the same config is reused across tenants.
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OutboxScope {
+    /// Tenant the component acts for (required, non-empty).
+    #[prost(string, tag="1")]
+    pub tenant_id: ::prost::alloc::string::String,
+    /// Namespace within the tenant (may be empty for tenant-wide components).
+    #[prost(string, tag="2")]
+    pub namespace: ::prost::alloc::string::String,
+}
 /// Full configuration for an outbox relay.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

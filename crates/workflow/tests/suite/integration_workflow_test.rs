@@ -22,14 +22,16 @@
 //! Tests for complex workflows combining multiple step types.
 //! Tests cross-feature interactions.
 
+use super::paged::full_history;
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_workflow::*;
 use serde_json::json;
+use std::sync::Arc;
 
 /// Test workflow combining Choice and Parallel steps
 #[tokio::test]
 async fn test_choice_to_parallel_workflow() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -45,7 +47,7 @@ async fn test_choice_to_parallel_workflow() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "route",
                 "Route by Priority",
@@ -54,7 +56,7 @@ async fn test_choice_to_parallel_workflow() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "high-priority-tasks",
                 "High Priority Parallel Tasks",
@@ -63,7 +65,7 @@ async fn test_choice_to_parallel_workflow() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "low-priority-task",
                 "Low Priority Task",
@@ -72,7 +74,7 @@ async fn test_choice_to_parallel_workflow() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "normal-priority-task",
                 "Normal Priority Task",
@@ -81,7 +83,7 @@ async fn test_choice_to_parallel_workflow() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -96,7 +98,7 @@ async fn test_choice_to_parallel_workflow() -> Result<(), Box<dyn std::error::Er
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
 
     assert!(step_ids.contains(&"classify".to_string()));
@@ -116,7 +118,7 @@ async fn test_choice_to_parallel_workflow() -> Result<(), Box<dyn std::error::Er
 /// Test workflow combining Map and Choice steps
 #[tokio::test]
 async fn test_map_to_choice_workflow() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -132,7 +134,7 @@ async fn test_map_to_choice_workflow() -> Result<(), Box<dyn std::error::Error>>
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "count-results",
                 "Count Results",
@@ -141,7 +143,7 @@ async fn test_map_to_choice_workflow() -> Result<(), Box<dyn std::error::Error>>
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "check-count",
                 "Check Result Count",
@@ -150,7 +152,7 @@ async fn test_map_to_choice_workflow() -> Result<(), Box<dyn std::error::Error>>
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "many-results",
                 "Handle Many Results",
@@ -159,7 +161,7 @@ async fn test_map_to_choice_workflow() -> Result<(), Box<dyn std::error::Error>>
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "few-results",
                 "Handle Few Results",
@@ -168,7 +170,7 @@ async fn test_map_to_choice_workflow() -> Result<(), Box<dyn std::error::Error>>
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -182,7 +184,7 @@ async fn test_map_to_choice_workflow() -> Result<(), Box<dyn std::error::Error>>
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
 
     assert!(step_ids.contains(&"process-items".to_string()));
@@ -197,7 +199,7 @@ async fn test_map_to_choice_workflow() -> Result<(), Box<dyn std::error::Error>>
 /// Test complex workflow: Sequential → Choice → Parallel → Map
 #[tokio::test]
 async fn test_complex_multi_step_workflow() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -213,7 +215,7 @@ async fn test_complex_multi_step_workflow() -> Result<(), Box<dyn std::error::Er
                 Some("decide-mode".to_string()),
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "decide-mode",
                 "Decide Processing Mode",
@@ -222,7 +224,7 @@ async fn test_complex_multi_step_workflow() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "parallel-process",
                 "Parallel Processing",
@@ -231,7 +233,7 @@ async fn test_complex_multi_step_workflow() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "sequential-process",
                 "Sequential Processing",
@@ -240,7 +242,7 @@ async fn test_complex_multi_step_workflow() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -254,7 +256,7 @@ async fn test_complex_multi_step_workflow() -> Result<(), Box<dyn std::error::Er
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
 
     assert!(step_ids.contains(&"init".to_string()));

@@ -52,12 +52,13 @@ Check the node log for lines like `audit action=login actor_id=user-1 resource=/
 Deploy with `behavior_kind=GenEvent` so registry and process_message logs show `EventHandler`:
 
 ```bash
+zip -j /tmp/audit-log-test.zip audit_log_actor.wasm
 curl -s -X POST "http://localhost:8091/api/v1/applications/deploy" \
   -F "application_id=audit-log-test" \
   -F "name=audit-log-test" \
   -F "version=1.0.0" \
   -F "behavior_kind=GenEvent" \
-  -F "wasm_file=@audit_log_actor.wasm;type=application/wasm"
+  -F "app_file=@/tmp/audit-log-test.zip"
 ```
 
 ## API

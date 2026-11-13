@@ -16,127 +16,68 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Presigned URL generation for blob storage
+//! Presigned URL generation for the `s3` and `embedded` backends.
 
-use crate::{BlobConfig, BlobConfigExt, BlobError, BlobResult};
+use crate::s3_client::build_client;
+use crate::{BlobConfig, BlobError, BlobResult};
+use aws_sdk_s3::presigning::PresigningConfig;
 use chrono::Duration;
-use std::time::Duration as StdDuration;
 
-#[cfg(feature = "presigned-urls")]
-pub async fn generate_presigned_url(
+/// Longest validity S3 allows for a presigned URL.
+const MAX_EXPIRY_SECS: i64 = 7 * 24 * 3600;
+
+/// Presigned `GET` or `PUT` URL for object `key`, valid for `expires_after`.
+///
+/// `key` is the object-store key of the blob (see `helpers::get_storage_path`).
+pub(crate) async fn generate_presigned_url(
     config: &BlobConfig,
-    blob_path: &str,
+    key: &str,
     operation: &str,
     expires_after: Duration,
 ) -> BlobResult<String> {
-    use aws_sdk_s3::{
-        config::{Builder, Credentials, Region},
-        presigning::PresigningConfig,
-        Client,
-    };
-
-    // Validate operation
     let operation = operation.to_uppercase();
     if operation != "GET" && operation != "PUT" {
         return Err(BlobError::InvalidInput(format!(
-            "Invalid operation: {}. Must be 'GET' or 'PUT'",
-            operation
+            "Invalid operation: {operation}. Must be 'GET' or 'PUT'"
         )));
     }
-
-    // Get credentials
-    let access_key_id = config
-        .get_access_key_id()
-        .ok_or_else(|| BlobError::ConfigError("Access key ID is required".to_string()))?;
-    let secret_access_key = config
-        .get_secret_access_key()
-        .ok_or_else(|| BlobError::ConfigError("Secret access key is required".to_string()))?;
-
-    // Create credentials
-    let credentials = Credentials::new(&access_key_id, &secret_access_key, None, None, "static");
-
-    // Build S3 config
-    let mut builder = Builder::new()
-        .credentials_provider(credentials)
-        .force_path_style(true); // Required for path-style S3-compatible stores
-
-    // Set region (required by SDK, but embedded stores don't use it)
-    let region = if !config.region.is_empty() {
-        Region::new(config.region.clone())
-    } else {
-        Region::new("us-east-1") // Default region for S3-compatible backends
-    };
-    builder = builder.region(region);
-
-    // Set endpoint for embedded or custom S3-compatible storage
-    if !config.endpoint.is_empty() {
-        builder = builder.endpoint_url(&config.endpoint);
-    } else if config.backend == "embedded" {
+    if config.backend == "embedded" && config.endpoint.is_empty() {
         return Err(BlobError::ConfigError(
             "Endpoint is required for embedded backend presigned URLs".to_string(),
         ));
     }
-
-    // Build config and create client
-    let s3_config = builder.build();
-    let client = Client::from_conf(s3_config);
-
-    // Convert chrono::Duration to std::time::Duration
-    let expires_secs = expires_after.num_seconds();
-    if expires_secs <= 0 || expires_secs > 604800 {
-        // Max 7 days (AWS S3 limit)
+    let secs = expires_after.num_seconds();
+    if !(1..=MAX_EXPIRY_SECS).contains(&secs) {
         return Err(BlobError::InvalidInput(
             "Expiration must be between 1 second and 7 days".to_string(),
         ));
     }
-    let expires_in = StdDuration::from_secs(expires_secs as u64);
 
-    // Create presigning config
-    let presigning_config = PresigningConfig::builder()
-        .expires_in(expires_in)
-        .build()
+    let client = build_client(config)?;
+    let presigning = PresigningConfig::expires_in(std::time::Duration::from_secs(secs as u64))
         .map_err(|e| {
-            BlobError::InternalError(format!("Failed to create presigning config: {}", e))
+            BlobError::InternalError(format!("Failed to create presigning config: {e}"))
         })?;
-
-    // Generate presigned URL based on operation
-    let presigned_url = match operation.as_str() {
-        "GET" => client
-            .get_object()
-            .bucket(&config.bucket)
-            .key(blob_path)
-            .presigned(presigning_config)
-            .await
-            .map_err(|e| {
-                BlobError::InternalError(format!("Failed to generate presigned URL: {}", e))
-            })?
-            .uri()
-            .to_string(),
-        "PUT" => client
-            .put_object()
-            .bucket(&config.bucket)
-            .key(blob_path)
-            .presigned(presigning_config)
-            .await
-            .map_err(|e| {
-                BlobError::InternalError(format!("Failed to generate presigned URL: {}", e))
-            })?
-            .uri()
-            .to_string(),
-        _ => unreachable!(), // Already validated above
+    let failed = |e: &dyn std::fmt::Display| {
+        BlobError::InternalError(format!("Failed to generate presigned URL: {e}"))
     };
 
-    Ok(presigned_url)
-}
-
-#[cfg(not(feature = "presigned-urls"))]
-pub async fn generate_presigned_url(
-    _config: &BlobConfig,
-    _blob_path: &str,
-    _operation: &str,
-    _expires_after: Duration,
-) -> BlobResult<String> {
-    Err(BlobError::InternalError(
-        "Presigned URLs require the 'presigned-urls' feature to be enabled".to_string(),
-    ))
+    let request = if operation == "GET" {
+        client
+            .get_object()
+            .bucket(&config.bucket)
+            .key(key)
+            .presigned(presigning)
+            .await
+            .map_err(|e| failed(&e))?
+    } else {
+        client
+            .put_object()
+            .bucket(&config.bucket)
+            .key(key)
+            .presigned(presigning)
+            .await
+            .map_err(|e| failed(&e))?
+    };
+    Ok(request.uri().to_string())
 }

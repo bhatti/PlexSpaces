@@ -57,7 +57,7 @@ message PartitionedOutboxConfig {
 ### Rust construction
 
 ```rust
-use plexspaces_outbox::PartitionedOutboxRelay;
+use plexspaces_channel::outbox::PartitionedOutboxRelay;
 use plexspaces_proto::outbox::v1::{PartitionedOutboxConfig, OutboxConfig, ConcurrencyConfig};
 use plexspaces_common::retry::default_retry_policy;
 
@@ -78,7 +78,9 @@ let config = PartitionedOutboxConfig {
     hash_strategy: 0, // MODULO
 };
 
-let relay = PartitionedOutboxRelay::new("my-dispatcher", &config, delivery).await?;
+// The tenant scope labels the relay's metrics; an empty tenant is rejected.
+let ctx = RequestContext::new_without_auth("tenant".into(), "job-queue".into());
+let relay = PartitionedOutboxRelay::new(&ctx, "my-dispatcher", &config, delivery).await?;
 
 // Enqueue: routes to partition via hash(target_actor_id) % N
 relay.send("actor-123", msg).await?;
@@ -112,12 +114,12 @@ for (i, ps) in status.partition_statuses.iter().enumerate() {
 **For durable partitioned dispatch**, compose N `OutboxRelay` instances manually, each with a DB-backed channel, and use `HashRouter` for routing:
 
 ```rust
-use plexspaces_outbox::{HashRouter, OutboxRelay, ConcurrencyLimiter};
+use plexspaces_channel::outbox::{HashRouter, OutboxRelay, ConcurrencyLimiter};
 
 let router = HashRouter::new(4);
 let relays: Vec<Arc<OutboxRelay>> = (0..4).map(|i| {
     let channel = create_sqlite_channel(format!("partition-{}", i)).await;
-    Arc::new(OutboxRelay::new(&config, channel, limiter.clone(), delivery.clone()))
+    Arc::new(OutboxRelay::new(&ctx, &config, channel, limiter.clone(), delivery.clone())?)
 }).collect();
 
 // Route messages
@@ -130,7 +132,7 @@ relays[partition].channel.send(msg).await?;
 1. **`num_partitions` must be >= 1** — panics at construction if 0 (matches proto `gte: 1` validation)
 2. **`storage_channel` is ignored** — `PartitionedOutboxRelay` always creates `InMemoryChannel` per partition; the `OutboxConfig.storage_channel` field has no effect. For durable storage, compose `OutboxRelay` instances manually (see above).
 3. **Caller owns task lifecycle** — `run()` returns `Vec<JoinHandle<()>>`; caller MUST call `stop()` and await all handles before dropping. Failing to do so leaks N background tasks.
-4. **Metrics aggregate across partitions** — all N relays emit to the same `plexspaces_outbox_*` metric names (no per-partition labels). Use `status()` for per-partition visibility.
+4. **Metrics aggregate across partitions** — all N relays of a scope emit to the same `plexspaces_outbox_*` series, labelled `tenant_id` and `namespace` only (no per-partition labels). Use `status()` for per-partition visibility.
 5. **Changing partition count** — channels are transient; to resize: create a new relay with desired N, drain the old one, switch over. No data movement or rebalancing needed.
 6. **Hash routing is deterministic** — same `target_actor_id` always maps to the same partition (FNV-1a mod N). Per-recipient ordering is preserved within a partition.
 7. **Channel capacity** — each partition's channel capacity is `max(relay_batch_size, 100) * 10`. If you send faster than the relay drains, the channel will reject with a full error.
@@ -139,13 +141,13 @@ relays[partition].channel.send(msg).await?;
 
 ```bash
 # Unit tests (fast, during development):
-cargo test -p plexspaces-outbox --lib
+cargo test -p plexspaces-channel --features outbox --lib outbox::
 
 # Partitioned relay tests only:
-cargo test -p plexspaces-outbox --lib -- partitioned_relay
+cargo test -p plexspaces-channel --features outbox --lib outbox::partitioned_relay
 
 # Hash router tests only:
-cargo test -p plexspaces-outbox --lib -- hash_router
+cargo test -p plexspaces-channel --features outbox --lib outbox::hash_router
 
 # Full test suite (before commit):
 make test

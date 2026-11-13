@@ -283,21 +283,26 @@ class CompressionMiddlewareConfig(betterproto.Message):
     Compression middleware configuration
 
      ## Purpose
-     Compresses gRPC payloads using gzip or brotli.
+     Configuration of the `CompressionInterceptor` library placeholder.
 
      ## Design Notes
-     - Only compresses if payload size exceeds threshold
-     - Supports content negotiation (client can disable)
+     - Interceptors only see request metadata and cannot compress message bodies, so the
+       interceptor does not compress anything. Real gRPC compression is a transport setting:
+       see `GrpcCompressionConfig` (`runtime.grpc.compression` in release.yaml).
     """
 
     algorithm: "CompressionAlgorithm" = betterproto.enum_field(1)
-    """Compression algorithm"""
+    """Compression algorithm. Not supported by the transport; ignored."""
 
     min_size_bytes: int = betterproto.uint32_field(2)
-    """Minimum payload size to compress (bytes)"""
+    """
+    Minimum payload size to compress (bytes). Not supported by the transport; ignored.
+    """
 
     compression_level: int = betterproto.int32_field(3)
-    """Compression level (1=fastest, 9=best compression)"""
+    """
+    Compression level (1=fastest, 9=best compression). Not supported by the transport; ignored.
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -375,6 +380,12 @@ class JwtClaims(betterproto.Message):
     Admin flag (elevated privileges; bypass namespace filtering when empty namespace)
     """
 
+    namespaces: List[str] = betterproto.string_field(11)
+    """
+    Namespaces of the tenant the token may reach: names or "*" (all). Empty = none. At most 64
+     entries, each "*" or a namespace name (see User.allowed_namespaces).
+    """
+
 
 @dataclass(eq=False, repr=False)
 class AuthMiddlewareConfig(betterproto.Message):
@@ -393,7 +404,11 @@ class AuthMiddlewareConfig(betterproto.Message):
     """Authentication method"""
 
     jwt_key: str = betterproto.string_field(2)
-    """JWT secret or public key path (for JWT method)"""
+    """
+    ES256 (ECDSA P-256) public key used to verify tokens (for JWT method):
+     inline PEM (starts with "-----BEGIN") or the path of a PEM file.
+     Required for the JWT method; shared secrets are not supported.
+    """
 
     rbac: "RbacConfig" = betterproto.message_field(3)
     """RBAC policy configuration"""

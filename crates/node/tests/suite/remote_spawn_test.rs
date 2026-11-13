@@ -20,15 +20,15 @@
 //!
 //! Tests for Erlang-style spawn/4 equivalent remote actor spawning.
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
 
-use plexspaces_actor::{ActorId, RequestContextExt, ServiceLocator, ServiceLocatorBase};
+use plexspaces_test_utils::test_db::TestDb;
+
+use plexspaces_actor::{ActorId, RequestContextExt, ServiceLocator};
 use plexspaces_node::{default_node_config, Node, NodeId};
 use plexspaces_proto::{
     actor::v1::{
-        ActorConfig as ProtoActorConfig, ActorSpawnSpec, ActorVisibility, SpawnActorRequest,
+        ActorSpawnSpec, ActorVisibility, SpawnActorRequest,
     },
     common::v1::ActorIdentity,
     ActorService as ActorServiceTrait, ActorServiceServer,
@@ -64,22 +64,26 @@ fn grpc_request_with_ctx<T>(body: T, namespace: &str) -> Request<T> {
         .insert("x-tenant-id", "test-tenant".parse().unwrap());
     req.metadata_mut()
         .insert("x-namespace", namespace.parse().unwrap());
+    super::test_helpers::grant_all_namespaces(&mut req);
     req
 }
 
 /// Helper to create a test node
-fn create_test_node(id: &str, port: u16) -> Node {
+async fn create_test_node(id: &str, port: u16) -> (TestDb, Arc<Node>) {
+    let test_db = TestDb::new();
     let mut config = default_node_config();
     config.listen_addr = format!("127.0.0.1:{}", port);
     config.heartbeat_interval_ms = 100;
 
-    Node::new(NodeId::new(id), config)
+    let node = Node::new(NodeId::new(id), config);
+    node.set_release_spec(test_db.release_spec()).await;
+    (test_db, Arc::new(node))
 }
 
 #[tokio::test]
 async fn test_spawn_actor_basic() {
     // Create a node and initialize services (required for ActorFactory to be available)
-    let node = Arc::new(create_test_node("test-node", 9501));
+    let (_db, node) = create_test_node("test-node", 9501).await;
     node.initialize_services().await.unwrap();
 
     // Register a behavior so ActorFactory can create "test_actor" type actors
@@ -137,7 +141,7 @@ async fn test_spawn_actor_basic() {
 
 #[tokio::test]
 async fn test_spawn_remote_actor_missing_target_node() {
-    let node = Arc::new(create_test_node("test-node", 9502));
+    let (_db, node) = create_test_node("test-node", 9502).await;
     let service = plexspaces_services::actor_service::ActorServiceImpl::new(
         node.service_locator(),
         node.id().as_str().to_string(),
@@ -161,7 +165,7 @@ async fn test_spawn_remote_actor_missing_target_node() {
 
 #[tokio::test]
 async fn test_spawn_remote_actor_missing_actor_type() {
-    let node = Arc::new(create_test_node("test-node", 9503));
+    let (_db, node) = create_test_node("test-node", 9503).await;
     let service = plexspaces_services::actor_service::ActorServiceImpl::new(
         node.service_locator(),
         node.id().as_str().to_string(),
@@ -185,7 +189,7 @@ async fn test_spawn_remote_actor_missing_actor_type() {
 
 #[tokio::test]
 async fn test_spawn_remote_actor_wrong_node() {
-    let node = Arc::new(create_test_node("node1", 9504));
+    let (_db, node) = create_test_node("node1", 9504).await;
     node.initialize_services().await.unwrap();
 
     // Register behavior so ActorFactory can create "test_actor" type actors
@@ -228,7 +232,7 @@ async fn test_spawn_remote_actor_wrong_node() {
 
 #[tokio::test]
 async fn test_spawn_multiple_remote_actors() {
-    let node = Arc::new(create_test_node("test-node", 9505));
+    let (_db, node) = create_test_node("test-node", 9505).await;
     node.initialize_services().await.unwrap();
 
     // Register behavior so ActorFactory can create each actor type
@@ -287,7 +291,15 @@ async fn test_spawn_remote_actor_via_grpc() {
     use plexspaces_services::actor_service::ActorServiceImpl;
     use tonic::transport::Server;
 
-    let node = Arc::new(NodeBuilder::new("node1").with_auth_disabled().build().await);
+    let test_db = TestDb::new();
+
+    let node = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .with_auth_disabled()
+            .build()
+            .await,
+    );
 
     // Register a behavior so spawn can succeed
     let behavior_registry = BehaviorRegistry::new();
@@ -316,7 +328,6 @@ async fn test_spawn_remote_actor_via_grpc() {
             .ok();
     });
     tokio::task::yield_now().await;
-    sleep(Duration::from_millis(100)).await;
 
     // Spawn actor via gRPC using direct proto client with namespace headers
     use plexspaces_proto::ActorServiceClient;
@@ -345,9 +356,9 @@ async fn test_spawn_remote_actor_via_grpc() {
 
 use plexspaces_actor::ActorRef;
 use plexspaces_actor::{
-    Actor, ActorBuilder, ActorContext, BehaviorError, BehaviorType, Message, MessageSender,
+    Actor, ActorBuilder, ActorContext, BehaviorError, BehaviorType, Message,
 };
-use plexspaces_mailbox::{Mailbox, MailboxConfig, MailboxReceiver};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use plexspaces_services::actor_service::ActorServiceImpl;
 use tonic::transport::Server;
 
@@ -399,24 +410,24 @@ async fn start_test_server(node: Arc<Node>) -> String {
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     let bound_addr = listener.local_addr().unwrap();
 
+    // This server has no auth layer. The interceptor does what the receiving node's layer does
+    // for a delegated node call: stamps the wildcard grant of the (already authorized) tenant.
+    let granted = ActorServiceServer::with_interceptor(service, |mut req: Request<()>| {
+        super::test_helpers::grant_all_namespaces(&mut req);
+        Ok(req)
+    });
     tokio::spawn(async move {
         Server::builder()
-            .add_service(ActorServiceServer::new(service))
+            .add_service(granted)
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
             .await
             .expect("Server failed");
     });
 
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
-    loop {
-        if tokio::net::TcpStream::connect(bound_addr).await.is_ok() {
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("gRPC test server on {} not ready within 5s", bound_addr);
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-    }
+    assert!(
+        plexspaces_test_utils::net::wait_until_listening(bound_addr, super::test_helpers::HANG_GUARD).await,
+        "gRPC test server on {bound_addr} never listened"
+    );
 
     bound_addr.to_string()
 }
@@ -425,7 +436,14 @@ async fn start_test_server(node: Arc<Node>) -> String {
 async fn test_node_route_local_message() {
     use plexspaces_node::NodeBuilder;
 
-    let node = Arc::new(NodeBuilder::new("node1").build().await);
+    let test_db = TestDb::new();
+
+    let node = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let actor_id = test_runtime_actor_id("test-actor", "node1");
     let mut mailbox_config = MailboxConfig::default();
@@ -441,16 +459,16 @@ async fn test_node_route_local_message() {
         "".to_string(),
         "".to_string(),
         mailbox.clone(),
-        service_locator.clone(),
+        service_locator.actor_registry().await.expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
 
     let wrapper = Arc::new(ActorRef::local(
         actor_id.clone(),
         "".to_string(),
-        "".to_string(), // test namespace
+        "".to_string(),
         mailbox.clone(),
-        service_locator.clone(),
+        service_locator.actor_registry().await.expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let actor_registry: Arc<plexspaces_actor::ActorRegistry> = node
@@ -492,18 +510,29 @@ async fn test_node_route_remote_message() {
     use plexspaces_node::NodeBuilder;
     use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
 
+    let test_db = TestDb::new();
+
     let notify = Arc::new(tokio::sync::Notify::new());
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-    let node1 = Arc::new(NodeBuilder::new("route-msg-node1").build().await);
-    let node2 = Arc::new(NodeBuilder::new("route-msg-node2").build().await);
+    let node1 = Arc::new(
+        NodeBuilder::new("route-msg-node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
+    let node2 = Arc::new(
+        NodeBuilder::new("route-msg-node2")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     // Spawn CountingActor on node2 via actor factory
-    let actor_id = test_runtime_actor_id("remote-actor", "route-msg-node2");
     let behavior = Box::new(CountingActor::new(notify.clone(), count.clone()));
     let actor_instance = ActorBuilder::new(behavior)
         .with_name("remote-actor")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
     let actor_ref2 = spawn_actor_helper(&node2, actor_instance).await.unwrap();
@@ -513,7 +542,7 @@ async fn test_node_route_remote_message() {
 
     // Register node2's gRPC address in node1's object registry
     let object_registry = node1.service_locator().get_object_registry().await.unwrap();
-    let reg_ctx = plexspaces_actor::RequestContext::new_without_auth(String::new(), String::new());
+    let reg_ctx = plexspaces_actor::RequestContext::system_admin();
     let grpc_address = node2_address
         .strip_prefix("http://")
         .unwrap_or(&node2_address)
@@ -538,7 +567,7 @@ async fn test_node_route_remote_message() {
         "".to_string(),
         "default".to_string(),
         "route-msg-node2".to_string(),
-        node1.service_locator().clone(),
+        node1.service_locator().actor_registry().await.expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     let tell_ctx = plexspaces_actor::RequestContext::new_without_auth(
@@ -572,7 +601,14 @@ async fn test_node_route_remote_message() {
 async fn test_node_route_to_unregistered_remote() {
     use plexspaces_node::NodeBuilder;
 
-    let node = Arc::new(NodeBuilder::new("node1").build().await);
+    let test_db = TestDb::new();
+
+    let node = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let missing_actor_id = test_runtime_actor_id("actor", "node999");
 
     let message = create_routing_test_message(vec![7, 8, 9]);
@@ -599,17 +635,29 @@ async fn test_connection_pooling() {
     use plexspaces_node::NodeBuilder;
     use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
 
+    let test_db = TestDb::new();
+
     let notify = Arc::new(tokio::sync::Notify::new());
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-    let node1 = Arc::new(NodeBuilder::new("pool-node1").build().await);
-    let node2 = Arc::new(NodeBuilder::new("pool-node2").build().await);
+    let node1 = Arc::new(
+        NodeBuilder::new("pool-node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
+    let node2 = Arc::new(
+        NodeBuilder::new("pool-node2")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     // Spawn CountingActor on node2 via actor factory
     let behavior = Box::new(CountingActor::new(notify.clone(), count.clone()));
     let actor_instance = ActorBuilder::new(behavior)
         .with_name("pooled-actor")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
     let actor_ref2 = spawn_actor_helper(&node2, actor_instance).await.unwrap();
@@ -619,7 +667,7 @@ async fn test_connection_pooling() {
 
     // Register node2's gRPC address in node1's object registry
     let object_registry = node1.service_locator().get_object_registry().await.unwrap();
-    let reg_ctx = plexspaces_actor::RequestContext::new_without_auth(String::new(), String::new());
+    let reg_ctx = plexspaces_actor::RequestContext::system_admin();
     let grpc_address = node2_address
         .strip_prefix("http://")
         .unwrap_or(&node2_address)
@@ -644,7 +692,7 @@ async fn test_connection_pooling() {
         "".to_string(),
         "default".to_string(),
         "pool-node2".to_string(),
-        node1.service_locator().clone(),
+        node1.service_locator().actor_registry().await.expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     );
     let tell_ctx = plexspaces_actor::RequestContext::new_without_auth(
@@ -692,8 +740,20 @@ async fn test_connection_pooling() {
 async fn test_node_discovery() {
     use plexspaces_node::NodeBuilder;
 
-    let node1 = Arc::new(NodeBuilder::new("node1").build().await);
-    let node2 = Arc::new(NodeBuilder::new("node2").build().await);
+    let test_db = TestDb::new();
+
+    let node1 = Arc::new(
+        NodeBuilder::new("node1")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
+    let node2 = Arc::new(
+        NodeBuilder::new("node2")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let node2_address = start_test_server(node2.clone()).await;
 
@@ -713,7 +773,9 @@ async fn test_node_discovery() {
         node1.service_locator().object_registry().await.unwrap();
     object_registry.register(&ctx, registration).await.unwrap();
 
-    let lookup_result = object_registry.lookup(&ctx, "node2", None).await;
+    let lookup_result = object_registry
+        .lookup(&ctx, "node2", Some(ObjectType::ObjectTypeNode))
+        .await;
     assert!(
         lookup_result.is_ok() && lookup_result.unwrap().is_some(),
         "node2 should be registered in ObjectRegistry"

@@ -33,20 +33,27 @@ pub use plexspaces_proto::workflow::v1::{
     WorkflowExecution,
 };
 pub use plexspaces_proto::common::v1::RetryPolicy;
+use plexspaces_proto::json_value::{check_json, json_to_prost_value, prost_value_to_json};
 
 // Re-export proto-generated error enum
 pub use plexspaces_proto::workflow::v1::WorkflowError as WorkflowErrorProto;
 
-/// Extension trait for WorkflowExecution — ergonomic status access
+/// Extension trait for WorkflowExecution — ergonomic status and input access
 pub trait WorkflowExecutionExt {
     /// Get the execution status as the proto enum variant
     fn execution_status(&self) -> ExecutionStatus;
+    /// Get the input as serde_json Value; `None` if it was never set
+    fn input_value(&self) -> Option<serde_json::Value>;
 }
 
 impl WorkflowExecutionExt for WorkflowExecution {
     fn execution_status(&self) -> ExecutionStatus {
         ExecutionStatus::try_from(self.status)
             .unwrap_or(ExecutionStatus::ExecutionStatusUnspecified)
+    }
+
+    fn input_value(&self) -> Option<serde_json::Value> {
+        self.input.as_ref().map(prost_value_to_json)
     }
 }
 
@@ -66,11 +73,11 @@ impl StepExecutionExt for StepExecution {
     }
 
     fn output_value(&self) -> Option<serde_json::Value> {
-        self.output.as_ref().map(prost_struct_to_value)
+        self.output.as_ref().map(prost_value_to_json)
     }
 
     fn input_value(&self) -> Option<serde_json::Value> {
-        self.input.as_ref().map(prost_struct_to_value)
+        self.input.as_ref().map(prost_value_to_json)
     }
 }
 
@@ -82,85 +89,24 @@ pub trait WorkflowExecutionOutputExt {
 
 impl WorkflowExecutionOutputExt for WorkflowExecution {
     fn output_value(&self) -> Option<serde_json::Value> {
-        self.output.as_ref().map(prost_struct_to_value)
+        self.output.as_ref().map(prost_value_to_json)
     }
 }
 
-/// Convert a serde_json::Value to prost_types::Struct.
-/// Returns None if the value is not an object (or on any error).
-pub fn json_value_to_prost_struct(v: &serde_json::Value) -> Option<prost_types::Struct> {
-    match v {
-        serde_json::Value::Object(map) => {
-            let fields: prost::alloc::collections::BTreeMap<String, prost_types::Value> = map
-                .iter()
-                .map(|(k, v)| (k.clone(), json_value_to_prost_value(v)))
-                .collect();
-            Some(prost_types::Struct { fields })
-        }
-        // For non-object values, wrap in a sentinel struct so we can round-trip
-        _ => {
-            let mut fields: prost::alloc::collections::BTreeMap<String, prost_types::Value> =
-                prost::alloc::collections::BTreeMap::new();
-            fields.insert("__value__".to_string(), json_value_to_prost_value(v));
-            Some(prost_types::Struct { fields })
-        }
-    }
+/// Convert a serde_json::Value to a protobuf `Value`; see `plexspaces_proto::json_value`
+/// for the rules. Fails with `Serialization` if an integer cannot be stored exactly in a
+/// protobuf number.
+pub fn json_value_to_prost_value(
+    v: &serde_json::Value,
+) -> Result<prost_types::Value, WorkflowError> {
+    json_to_prost_value(v).map_err(|e| WorkflowError::Serialization(e.to_string()))
 }
 
-fn json_value_to_prost_value(v: &serde_json::Value) -> prost_types::Value {
-    let kind = match v {
-        serde_json::Value::Null => prost_types::value::Kind::NullValue(0),
-        serde_json::Value::Bool(b) => prost_types::value::Kind::BoolValue(*b),
-        serde_json::Value::Number(n) => {
-            prost_types::value::Kind::NumberValue(n.as_f64().unwrap_or(0.0))
-        }
-        serde_json::Value::String(s) => prost_types::value::Kind::StringValue(s.clone()),
-        serde_json::Value::Array(arr) => {
-            prost_types::value::Kind::ListValue(prost_types::ListValue {
-                values: arr.iter().map(json_value_to_prost_value).collect(),
-            })
-        }
-        serde_json::Value::Object(_) => {
-            if let Some(s) = json_value_to_prost_struct(v) {
-                prost_types::value::Kind::StructValue(s)
-            } else {
-                prost_types::value::Kind::NullValue(0)
-            }
-        }
-    };
-    prost_types::Value { kind: Some(kind) }
-}
-
-/// Convert a prost_types::Struct to serde_json::Value
-/// Detects the "__value__" sentinel wrapper used for non-object values.
-fn prost_struct_to_value(s: &prost_types::Struct) -> serde_json::Value {
-    // Detect sentinel wrapper for non-object values (arrays, scalars)
-    if s.fields.len() == 1 {
-        if let Some(inner) = s.fields.get("__value__") {
-            return prost_value_to_json(inner);
-        }
-    }
-    let mut map = serde_json::Map::new();
-    for (k, v) in &s.fields {
-        map.insert(k.clone(), prost_value_to_json(v));
-    }
-    serde_json::Value::Object(map)
-}
-
-fn prost_value_to_json(v: &prost_types::Value) -> serde_json::Value {
-    match &v.kind {
-        None => serde_json::Value::Null,
-        Some(prost_types::value::Kind::NullValue(_)) => serde_json::Value::Null,
-        Some(prost_types::value::Kind::BoolValue(b)) => serde_json::Value::Bool(*b),
-        Some(prost_types::value::Kind::NumberValue(n)) => serde_json::Number::from_f64(*n)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        Some(prost_types::value::Kind::StringValue(s)) => serde_json::Value::String(s.clone()),
-        Some(prost_types::value::Kind::ListValue(list)) => {
-            serde_json::Value::Array(list.values.iter().map(prost_value_to_json).collect())
-        }
-        Some(prost_types::value::Kind::StructValue(s)) => prost_struct_to_value(s),
-    }
+/// Fails with `Serialization` if `v` could not be converted by [`json_value_to_prost_value`].
+/// Every storage write of a JSON value calls this first, so nothing is stored that reads
+/// back as an error.
+pub fn check_json_value(v: &serde_json::Value) -> Result<(), WorkflowError> {
+    check_json(v).map_err(|e| WorkflowError::Serialization(e.to_string()))
 }
 
 /// Workflow error type (wraps proto enum for thiserror compatibility)
@@ -194,6 +140,11 @@ pub enum WorkflowError {
     /// Concurrent update detected (optimistic locking failure)
     #[error("Concurrent update: {0}")]
     ConcurrentUpdate(String),
+
+    /// The caller's tenant/namespace scope is missing, malformed or not allowed. Carries no
+    /// detail so that the message cannot leak what the scope was checked against.
+    #[error("Permission denied")]
+    PermissionDenied,
 }
 
 impl WorkflowError {
@@ -208,6 +159,7 @@ impl WorkflowError {
             }
             WorkflowError::Execution(_) => WorkflowErrorProto::WorkflowErrorExecution,
             WorkflowError::ConcurrentUpdate(_) => WorkflowErrorProto::WorkflowErrorConcurrentUpdate,
+            WorkflowError::PermissionDenied => WorkflowErrorProto::WorkflowErrorPermissionDenied,
         }
     }
 }
@@ -242,6 +194,7 @@ impl From<WorkflowErrorProto> for WorkflowError {
             WorkflowErrorProto::WorkflowErrorConcurrentUpdate => {
                 WorkflowError::ConcurrentUpdate("Concurrent update".to_string())
             }
+            WorkflowErrorProto::WorkflowErrorPermissionDenied => WorkflowError::PermissionDenied,
         }
     }
 }
@@ -395,5 +348,47 @@ mod tests {
         assert_eq!(StepStatus::StepStatusFailed.as_sql_str(), "FAILED");
         assert_eq!(StepStatus::StepStatusRetrying.as_sql_str(), "RETRYING");
         assert_eq!(StepStatus::StepStatusCancelled.as_sql_str(), "CANCELLED");
+    }
+
+    #[test]
+    fn json_conversion_rejects_inexact_integers_as_serialization_error() {
+        let err = json_value_to_prost_value(&serde_json::json!({"n": i64::MAX})).unwrap_err();
+        assert!(matches!(err, WorkflowError::Serialization(_)));
+        let err = check_json_value(&serde_json::json!({"n": i64::MAX})).unwrap_err();
+        assert!(matches!(err, WorkflowError::Serialization(_)));
+        assert!(check_json_value(&serde_json::json!({"n": 1i64 << 53})).is_ok());
+    }
+
+    #[test]
+    fn json_conversion_round_trips_through_ext_traits() {
+        let step = StepExecution {
+            input: Some(json_value_to_prost_value(&serde_json::json!([1, 2])).unwrap()),
+            output: Some(json_value_to_prost_value(&serde_json::json!({"n": 3})).unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(step.input_value(), Some(serde_json::json!([1, 2])));
+        assert_eq!(StepExecutionExt::output_value(&step), Some(serde_json::json!({"n": 3})));
+    }
+
+    #[test]
+    fn unset_and_null_values_stay_distinguishable() {
+        let unset = WorkflowExecution::default();
+        assert_eq!(unset.input_value(), None);
+        let null = WorkflowExecution {
+            input: Some(json_value_to_prost_value(&serde_json::Value::Null).unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(null.input_value(), Some(serde_json::Value::Null));
+    }
+
+    #[test]
+    fn permission_denied_has_a_fixed_message_and_round_trips_its_code() {
+        let err = WorkflowError::PermissionDenied;
+        assert_eq!(err.to_string(), "Permission denied");
+        assert_eq!(err.code(), WorkflowErrorProto::WorkflowErrorPermissionDenied);
+        assert!(matches!(
+            WorkflowError::from(WorkflowErrorProto::WorkflowErrorPermissionDenied),
+            WorkflowError::PermissionDenied
+        ));
     }
 }

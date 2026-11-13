@@ -18,117 +18,89 @@
 
 //! Repository trait and implementations for blob metadata storage
 
-use crate::BlobResult;
+use crate::{BlobError, BlobResult};
 use async_trait::async_trait;
-use plexspaces_actor::RequestContext;
+use plexspaces_common::RequestContext;
 use plexspaces_proto::storage::v1::BlobMetadata;
 
 /// Repository trait for blob metadata storage
 ///
-/// All methods require RequestContext for tenant isolation.
-/// All queries automatically filter by tenant_id from the context.
+/// Every operation is scoped to exactly the `(tenant_id, namespace)` of the [`RequestContext`].
+/// An empty namespace is an ordinary scope of its own, never a tenant-wide wildcard, and no
+/// context (admin or internal included) can read or change another scope's rows.
 #[async_trait]
 pub trait BlobRepository: Send + Sync {
-    /// Get blob metadata by ID
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `blob_id` - Blob identifier
-    ///
-    /// ## Returns
-    /// Blob metadata if found, None otherwise.
-    /// Only returns blobs belonging to the tenant in the context.
+    /// Get blob metadata by ID within the context's tenant and namespace.
     async fn get(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<Option<BlobMetadata>>;
 
-    /// Get blob metadata by SHA256
+    /// Save blob metadata, replacing every other blob with the same name in the scope.
     ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `sha256` - SHA256 hash of blob content
-    ///
-    /// ## Returns
-    /// Blob metadata if found, None otherwise.
-    /// Only searches within the tenant's namespace from the context.
-    async fn get_by_sha256(
+    /// A blob name is unique within `(tenant_id, namespace)`. The metadata's `tenant_id` and
+    /// `namespace` must match the context. Returns the metadata of the blobs this call
+    /// replaced, whose stored objects the caller must remove; a blob replaced by a concurrent
+    /// save is reported by that save, never twice. A backend that cannot enforce the unique name
+    /// atomically (DynamoDB) keeps the newest blob of the name, so it reports the saved blob
+    /// itself when a newer one already exists.
+    async fn save(
         &self,
         ctx: &RequestContext,
-        sha256: &str,
-    ) -> BlobResult<Option<BlobMetadata>>;
+        metadata: &BlobMetadata,
+    ) -> BlobResult<Vec<BlobMetadata>>;
 
-    /// Save blob metadata
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `metadata` - Blob metadata to save
-    ///
-    /// ## Notes
-    /// The metadata's tenant_id and namespace must match the context.
-    async fn save(&self, ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult<()>;
-
-    /// Update blob metadata
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `metadata` - Blob metadata to update
-    ///
-    /// ## Notes
-    /// Only updates blobs belonging to the tenant in the context.
-    async fn update(&self, ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult<()>;
-
-    /// Delete blob metadata
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `blob_id` - Blob identifier
-    ///
-    /// ## Notes
-    /// Only deletes blobs belonging to the tenant in the context.
+    /// Delete blob metadata by ID within the context's tenant and namespace.
     async fn delete(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<()>;
 
-    /// List blobs with filtering
+    /// List blobs matching `filters`, newest first (`created_at` descending, then `blob_id`
+    /// descending), within the context's tenant and namespace.
     ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `filters` - Filter criteria
-    /// * `page_size` - Number of results per page
-    /// * `offset` - Offset for pagination
-    ///
-    /// ## Returns
-    /// Tuple of (results, total_count).
-    /// Only returns blobs belonging to the tenant in the context.
+    /// `page_size` must be positive and `offset` non-negative. Returns the requested window
+    /// and the total number of matching blobs.
     async fn list(
         &self,
         ctx: &RequestContext,
         filters: &ListFilters,
         page_size: i64,
         offset: i64,
-    ) -> BlobResult<(Vec<BlobMetadata>, i64)>; // (results, total_count)
-
-    /// Find expired blobs
-    ///
-    /// ## Arguments
-    /// * `ctx` - Request context (required for tenant isolation)
-    /// * `limit` - Maximum number of results
-    ///
-    /// ## Returns
-    /// List of expired blobs.
-    /// Only returns blobs belonging to the tenant in the context.
-    async fn find_expired(&self, ctx: &RequestContext, limit: i64)
-        -> BlobResult<Vec<BlobMetadata>>;
+    ) -> BlobResult<(Vec<BlobMetadata>, i64)>;
 }
 
-/// Filters for listing blobs
+/// Filters for listing blobs; all set filters must match.
 #[derive(Debug, Clone, Default)]
 pub struct ListFilters {
+    /// Case-sensitive exact blob name
+    pub name: Option<String>,
+    /// Case-sensitive name prefix
     pub name_prefix: Option<String>,
+    /// Exact blob group
     pub blob_group: Option<String>,
+    /// Exact blob kind
     pub kind: Option<String>,
+    /// Exact content hash (lowercase hex SHA-256)
     pub sha256: Option<String>,
+}
+
+/// Rejects a page window that cannot be served: `page_size` must be positive, `offset` non-negative.
+pub fn validate_page(page_size: i64, offset: i64) -> BlobResult<()> {
+    if page_size < 1 {
+        return Err(BlobError::InvalidInput(format!(
+            "page_size must be positive, got {page_size}"
+        )));
+    }
+    if offset < 0 {
+        return Err(BlobError::InvalidInput(format!(
+            "offset must be non-negative, got {offset}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "sql-backend")]
 #[path = "repository/sql.rs"]
 pub mod sql;
+
+#[cfg(feature = "ddb-backend")]
+#[path = "repository/ddb_schema.rs"]
+mod ddb_schema;
 
 #[cfg(feature = "ddb-backend")]
 #[path = "repository/ddb.rs"]

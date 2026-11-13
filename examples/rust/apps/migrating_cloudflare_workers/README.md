@@ -7,7 +7,7 @@ multiplayer game lobbies — anywhere you need per-entity stateful coordination
 at the edge. Inspired by [Discord's guild process architecture](https://discord.com/blog/how-discord-scaled-elixir-to-5-000-000-concurrent-users)
 and the [Cloudflare workers-chat-demo](https://github.com/cloudflare/workers-chat-demo).
 
-See also: [Go version](../../go/apps/migrating_cloudflare_workers/) | [Python version](../../python/apps/migrating_cloudflare_workers/)
+See also: [Go version](../../../go/apps/migrating_cloudflare_workers/) | [Python version](../../../python/apps/migrating_cloudflare_workers/)
 
 ## Architecture
 
@@ -134,8 +134,8 @@ for WASM actors that need a global per-instance state cell.
 
 ## Related Examples
 
-- [Go version](../../go/apps/migrating_cloudflare_workers/README.md) — Go WASM implementation
-- [Python version](../../python/apps/migrating_cloudflare_workers/README.md) — Python SDK decorators
+- [Go version](../../../go/apps/migrating_cloudflare_workers/README.md) — Go WASM implementation
+- [Python version](../../../python/apps/migrating_cloudflare_workers/README.md) — Python SDK decorators
 - [Rust Chat Room](../chat_room/README.md) — Full guild/channel/FSM chat example
 - [Getting Started](../../../../docs/getting-started.md)
 - [Architecture](../../../../docs/architecture.md)

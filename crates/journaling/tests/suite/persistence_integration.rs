@@ -7,6 +7,7 @@
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
     use plexspaces_facet::Facet;
+    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -59,14 +60,14 @@ mod sqlite_tests {
         };
 
         // Write entry
-        let sequence = storage.append_entry(&entry).await.unwrap();
+        let sequence = storage.append_entry(&test_ctx(), &entry).await.unwrap();
         assert_eq!(sequence, 1);
 
         // Flush to ensure write is visible
         storage.flush().await.unwrap();
 
         // Read back immediately
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 1, "Should have 1 entry");
         assert_eq!(entries[0].sequence, 1);
         assert_eq!(entries[0].actor_id, actor_id);
@@ -99,7 +100,7 @@ mod sqlite_tests {
                 ),
             };
 
-            let sequence = storage.append_entry(&entry).await.unwrap();
+            let sequence = storage.append_entry(&test_ctx(), &entry).await.unwrap();
             assert_eq!(sequence, i);
         }
 
@@ -107,7 +108,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Read back all entries
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 5, "Should have 5 entries");
 
         // Verify sequences are correct
@@ -147,7 +148,7 @@ mod sqlite_tests {
         }
 
         // Write batch
-        let (first_seq, last_seq, count) = storage.append_batch(&batch).await.unwrap();
+        let (first_seq, last_seq, count) = storage.append_batch(&test_ctx(), &batch).await.unwrap();
         assert_eq!(first_seq, 1);
         assert_eq!(last_seq, 3);
         assert_eq!(count, 3);
@@ -156,7 +157,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Read back
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 3, "Should have 3 entries");
     }
 
@@ -187,14 +188,14 @@ mod sqlite_tests {
             ),
         };
 
-        storage1.append_entry(&entry).await.unwrap();
+        storage1.append_entry(&test_ctx(), &entry).await.unwrap();
         storage1.flush().await.unwrap();
 
         // Clone storage (should share same pool)
         let storage2 = storage1.clone();
 
         // Read using second storage instance
-        let entries = storage2.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage2.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries.len(),
             1,
@@ -228,7 +229,7 @@ mod sqlite_tests {
             ),
         };
 
-        let sequence = storage.append_entry(&entry).await.unwrap();
+        let sequence = storage.append_entry(&test_ctx(), &entry).await.unwrap();
         assert_eq!(sequence, 1, "First entry should get sequence 1");
 
         storage.flush().await.unwrap();
@@ -253,13 +254,13 @@ mod sqlite_tests {
             ),
         };
 
-        let sequence2 = storage.append_entry(&entry2).await.unwrap();
+        let sequence2 = storage.append_entry(&test_ctx(), &entry2).await.unwrap();
         assert_eq!(sequence2, 2, "Second entry should get sequence 2");
 
         storage.flush().await.unwrap();
 
         // Verify both entries
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 2, "Should have 2 entries");
         assert_eq!(entries[0].sequence, 1);
         assert_eq!(entries[1].sequence, 2);
@@ -276,6 +277,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
@@ -283,7 +285,7 @@ mod sqlite_tests {
 
         // Attach facet
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -304,7 +306,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Read back entries
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries.len(),
             2,
@@ -328,6 +330,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet1 = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
@@ -335,7 +338,7 @@ mod sqlite_tests {
 
         // First attach and write entries
         facet1
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -358,7 +361,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify entries were written
-        let entries_before = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_before = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries_before.len(),
             4,
@@ -373,12 +376,12 @@ mod sqlite_tests {
 
         // Attach should trigger replay
         facet2
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify entries still exist after replay
-        let entries_after = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries_after.len(),
             4,
@@ -392,7 +395,7 @@ mod sqlite_tests {
             .await
             .unwrap();
         storage.flush().await.unwrap();
-        let entries_after_new = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_new = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries_after_new.len(),
             5,
@@ -421,11 +424,11 @@ mod sqlite_tests {
             state_schema_version: 1,
         };
 
-        storage.save_checkpoint(&checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
         storage.flush().await.unwrap();
 
         // Read back checkpoint
-        let retrieved = storage.get_latest_checkpoint(actor_id).await.unwrap();
+        let retrieved = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
         assert_eq!(retrieved.sequence, 10);
         assert_eq!(retrieved.actor_id, actor_id);
         assert_eq!(retrieved.state_data, b"state data");
@@ -457,24 +460,24 @@ mod sqlite_tests {
                     ),
                 ),
             };
-            storage.append_entry(&entry).await.unwrap();
+            storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
 
         storage.flush().await.unwrap();
 
         // Test replay_from(0) - should get all entries
-        let all_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let all_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(all_entries.len(), 5);
 
         // Test replay_from(3) - should get entries 3, 4, 5
-        let entries_from_3 = storage.replay_from(actor_id, 3).await.unwrap();
+        let entries_from_3 = storage.replay_from(&test_ctx(), actor_id, 3).await.unwrap();
         assert_eq!(entries_from_3.len(), 3);
         assert_eq!(entries_from_3[0].sequence, 3);
         assert_eq!(entries_from_3[1].sequence, 4);
         assert_eq!(entries_from_3[2].sequence, 5);
 
         // Test replay_from(6) - should get no entries
-        let entries_from_6 = storage.replay_from(actor_id, 6).await.unwrap();
+        let entries_from_6 = storage.replay_from(&test_ctx(), actor_id, 6).await.unwrap();
         assert_eq!(entries_from_6.len(), 0);
     }
 
@@ -505,7 +508,7 @@ mod sqlite_tests {
                     ),
                 ),
             };
-            storage.append_entry(&entry).await.unwrap();
+            storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
 
         // Write entries for actor 2
@@ -528,16 +531,16 @@ mod sqlite_tests {
                     ),
                 ),
             };
-            storage.append_entry(&entry).await.unwrap();
+            storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
 
         storage.flush().await.unwrap();
 
         // Verify isolation
-        let actor1_entries = storage.replay_from(actor1_id, 0).await.unwrap();
+        let actor1_entries = storage.replay_from(&test_ctx(), actor1_id, 0).await.unwrap();
         assert_eq!(actor1_entries.len(), 3, "Actor 1 should have 3 entries");
 
-        let actor2_entries = storage.replay_from(actor2_id, 0).await.unwrap();
+        let actor2_entries = storage.replay_from(&test_ctx(), actor2_id, 0).await.unwrap();
         assert_eq!(actor2_entries.len(), 2, "Actor 2 should have 2 entries");
     }
 }

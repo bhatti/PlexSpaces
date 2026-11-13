@@ -16,400 +16,259 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! NATS backend for lightweight distributed channels
+
+//! NATS backend for lightweight distributed fan-out channels
 //!
 //! ## Purpose
-//! Provides lightweight, high-performance distributed channel implementation
-//! using NATS for pub/sub and request/reply messaging patterns.
+//! Core NATS pub/sub for low-latency, at-most-once messaging between nodes.
 //!
 //! ## Architecture Context
-//! NATS backend enables:
-//! - **High Performance**: < 1ms latency, > 1M msgs/sec throughput
-//! - **Pub/Sub**: Broadcast messages to all subscribers
-//! - **Queue Groups**: Load-balanced consumption across workers
-//! - **Request/Reply**: Built-in RPC pattern support
-//! - **JetStream**: Optional persistence for at-least-once delivery
-//!
-//! ## Design Decisions
-//! - **async-nats**: Official async NATS client library
-//! - **Subjects**: One subject per channel (default: channel name)
-//! - **Queue Groups**: For load-balanced consumption (optional)
-//! - **JetStream**: For persistence and at-least-once delivery (optional)
-//!
-//! ## Performance
-//! - Latency: < 1ms for send/receive (local NATS)
-//! - Throughput: > 1M messages/second
-//! - Persistence: JetStream (optional, requires NATS server with JetStream enabled)
+//! - Subject: `tenant.namespace.name` ([`ChannelScope::subject`]), so scopes never share a subject.
+//! - Live fan-out: a message reaches only subscriptions that exist when it is published
+//!   (`capabilities().queued == false`). The channel opens one long-lived subscription when it is
+//!   created, so `receive` sees every message published after construction.
+//! - No acknowledgement: core NATS has no per-message ack, redelivery or dead-lettering, so `ack`
+//!   and `nack` return [`ChannelError::NotSupported`]. JetStream is not implemented;
+//!   `jetstream_enabled` is rejected at construction.
+//! - Queue groups (`NatsConfig.queue_group`, or the `consumer_group` of `subscribe`) load-balance
+//!   a subject across the members of the group.
 
+use crate::observability::{ChannelOperation, ChannelTelemetry};
+use crate::scope::ChannelScope;
 use crate::{Channel, ChannelError, ChannelResult};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use futures::StreamExt;
-use plexspaces_proto::channel::v1::{
-    channel_config, ChannelConfig, ChannelProvider, ChannelStats, NatsConfig,
-};
+use futures::{FutureExt, StreamExt};
+use plexspaces_proto::channel::v1::{channel_config, ChannelConfig, ChannelStats, NatsConfig};
 use plexspaces_proto::common::v1::Message;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use prost::Message as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
-/// NATS channel implementation using async-nats
-///
-/// ## Purpose
-/// Lightweight distributed channel backend using NATS for high-performance
-/// pub/sub and queue-based messaging.
+/// How long `receive` waits for the first message before returning an empty batch.
+const RECEIVE_WAIT: Duration = Duration::from_secs(5);
+
+/// Connection timeout used when `NatsConfig.connect_timeout` is unset.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// NATS channel using core NATS subjects.
 ///
 /// ## Invariants
-/// - Subject format: channel name (or custom from config)
-/// - Queue group: Optional for load-balanced consumption
-/// - JetStream: Optional for persistence
-/// - Messages are delivered at-most-once by default (JetStream provides at-least-once)
-#[derive(Clone)]
+/// - The subject is derived from the creating scope; the bare channel name is never used.
+/// - Messages are delivered at most once and only to subscriptions live at publish time.
 pub struct NatsChannel {
     config: ChannelConfig,
-    #[allow(dead_code)]
-    nats_config: NatsConfig,
-    client: Arc<async_nats::Client>,
+    client: async_nats::Client,
     subject: String,
     queue_group: Option<String>,
-    stats: Arc<ChannelStatsData>,
-    closed: Arc<AtomicBool>,
+    subscription: Mutex<async_nats::Subscriber>,
+    telemetry: Arc<ChannelTelemetry>,
+    closed: AtomicBool,
 }
 
-struct ChannelStatsData {
-    messages_sent: AtomicU64,
-    messages_received: AtomicU64,
-    messages_acked: AtomicU64,
-    messages_failed: AtomicU64,
-    errors: AtomicU64,
+/// Extracts and validates the NATS settings of `config`.
+fn nats_settings(config: &ChannelConfig) -> ChannelResult<NatsConfig> {
+    let Some(channel_config::BackendConfig::Nats(settings)) = &config.backend_config else {
+        return Err(ChannelError::InvalidConfiguration(
+            "Missing NATS configuration".to_string(),
+        ));
+    };
+    if settings.jetstream_enabled {
+        return Err(ChannelError::InvalidConfiguration(
+            "JetStream is not implemented".to_string(),
+        ));
+    }
+    Ok(settings.clone())
+}
+
+fn proto_duration(d: &prost_types::Duration) -> Duration {
+    Duration::from_secs(d.seconds.max(0) as u64) + Duration::from_nanos(d.nanos.max(0) as u64)
+}
+
+fn encode(message: &Message) -> Vec<u8> {
+    message.encode_to_vec()
+}
+
+fn decode(data: &[u8]) -> ChannelResult<Message> {
+    Message::decode(data)
+        .map_err(|e| ChannelError::SerializationError(format!("Failed to decode message: {e}")))
 }
 
 impl NatsChannel {
-    /// Create a new NATS channel
-    ///
-    /// ## Arguments
-    /// * `config` - Channel configuration with NATS backend config
-    ///
-    /// ## Returns
-    /// New NatsChannel instance connected to NATS
+    /// Create a new NATS channel in `scope` and open its subscription.
     ///
     /// ## Errors
-    /// - [`ChannelError::InvalidConfiguration`]: Missing NATS config
-    /// - [`ChannelError::BackendError`]: Failed to connect to NATS
-    pub async fn new(config: ChannelConfig) -> ChannelResult<Self> {
-        // Extract NATS config
-        let nats_config = match &config.backend_config {
-            Some(channel_config::BackendConfig::Nats(cfg)) => cfg.clone(),
-            _ => {
-                return Err(ChannelError::InvalidConfiguration(
-                    "Missing NATS configuration".to_string(),
-                ))
-            }
+    /// - [`ChannelError::InvalidConfiguration`]: missing NATS config or `jetstream_enabled`
+    /// - [`ChannelError::BackendError`]: connection or subscription failure
+    pub async fn new(scope: &ChannelScope, config: ChannelConfig) -> ChannelResult<Self> {
+        let settings = nats_settings(&config)?;
+        let servers = if settings.servers.is_empty() {
+            "nats://localhost:4222"
+        } else {
+            settings.servers.as_str()
         };
-
-        // Parse server URLs
-        let servers = if nats_config.servers.is_empty() {
-            "nats://localhost:4222".to_string()
-        } else {
-            nats_config.servers.clone()
-        };
-
-        // Build connection options
-        let mut opts = async_nats::ConnectOptions::new();
-
-        // Set connection timeout
-        if let Some(ref timeout) = nats_config.connect_timeout {
-            let timeout_secs = timeout.seconds as u64;
-            let timeout_nanos = timeout.nanos as u64;
-            opts = opts.connection_timeout(
-                Duration::from_secs(timeout_secs) + Duration::from_nanos(timeout_nanos),
-            );
-        } else {
-            opts = opts.connection_timeout(Duration::from_secs(5));
-        }
-
-        // Set reconnect attempts
-        if nats_config.reconnect_attempts >= 0 {
-            opts = opts.max_reconnects(nats_config.reconnect_attempts as usize);
-        } else {
-            opts = opts.max_reconnects(usize::MAX);
-        }
-
-        // Connect to NATS
-        let client = opts
-            .connect(&servers)
+        let connect_timeout = settings
+            .connect_timeout
+            .as_ref()
+            .map_or(DEFAULT_CONNECT_TIMEOUT, proto_duration);
+        let max_reconnects = usize::try_from(settings.reconnect_attempts).unwrap_or(usize::MAX);
+        let client = async_nats::ConnectOptions::new()
+            .connection_timeout(connect_timeout)
+            .max_reconnects(max_reconnects)
+            .connect(servers)
             .await
-            .map_err(|e| ChannelError::BackendError(format!("Failed to connect to NATS: {}", e)))?;
+            .map_err(|e| ChannelError::BackendError(format!("Failed to connect to NATS: {e}")))?;
 
-        let subject = if nats_config.subject.is_empty() {
-            config.name.clone()
-        } else {
-            nats_config.subject.clone()
-        };
+        let base = if settings.subject.is_empty() { &config.name } else { &settings.subject };
+        let subject = scope.subject(base);
+        let queue_group = (!settings.queue_group.is_empty()).then(|| settings.queue_group.clone());
+        let subscription = subscribe_to(&client, &subject, queue_group.clone()).await?;
 
-        let queue_group = if nats_config.queue_group.is_empty() {
-            None
-        } else {
-            Some(nats_config.queue_group.clone())
-        };
-
-        Ok(NatsChannel {
+        Ok(Self {
+            telemetry: Arc::new(ChannelTelemetry::new(config.provider(), scope, &config.name)),
             config,
-            nats_config,
-            client: Arc::new(client),
+            client,
             subject,
             queue_group,
-            stats: Arc::new(ChannelStatsData {
-                messages_sent: AtomicU64::new(0),
-                messages_received: AtomicU64::new(0),
-                messages_acked: AtomicU64::new(0),
-                messages_failed: AtomicU64::new(0),
-                errors: AtomicU64::new(0),
-            }),
-            closed: Arc::new(AtomicBool::new(false)),
+            subscription: Mutex::new(subscription),
+            closed: AtomicBool::new(false),
         })
     }
 
-    /// Serialize message to protobuf bytes for NATS payload
-    fn serialize_message(msg: &Message) -> ChannelResult<Vec<u8>> {
-        use prost::Message;
-        let mut buf = Vec::new();
-        msg.encode(&mut buf).map_err(|e| {
-            ChannelError::SerializationError(format!("Failed to encode message: {}", e))
-        })?;
-        Ok(buf)
+    fn ensure_open(&self) -> ChannelResult<()> {
+        if self.is_closed() {
+            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
+        }
+        Ok(())
     }
 
-    /// Deserialize message from NATS payload (protobuf bytes)
-    fn deserialize_message(data: &[u8]) -> ChannelResult<Message> {
-        use prost::Message;
-        Message::decode(data).map_err(|e| {
-            ChannelError::SerializationError(format!("Failed to decode message: {}", e))
-        })
+    /// Decodes a delivered NATS message, counting and skipping undecodable payloads.
+    fn admit(&self, delivered: &async_nats::Message, out: &mut Vec<Message>) {
+        match decode(&delivered.payload) {
+            Ok(message) => out.push(message),
+            Err(e) => {
+                tracing::warn!(channel = %self.config.name, error = %e, "dropping undecodable NATS message");
+                self.telemetry.failed(ChannelOperation::Receive);
+            }
+        }
     }
+
+    /// Takes up to `max` messages from the subscription, waiting up to `first_wait` for the first.
+    async fn drain(&self, max: u32, first_wait: Option<Duration>) -> ChannelResult<Vec<Message>> {
+        self.ensure_open()?;
+        let mut out = Vec::new();
+        let mut sub = self.subscription.lock().await;
+        if let Some(wait) = first_wait {
+            match tokio::time::timeout(wait, sub.next()).await {
+                Ok(Some(delivered)) => self.admit(&delivered, &mut out),
+                Ok(None) | Err(_) => return Ok(out),
+            }
+        }
+        while out.len() < max as usize {
+            match sub.next().now_or_never() {
+                Some(Some(delivered)) => self.admit(&delivered, &mut out),
+                _ => break,
+            }
+        }
+        out.truncate(max as usize);
+        self.telemetry.received(out.len());
+        Ok(out)
+    }
+}
+
+async fn subscribe_to(
+    client: &async_nats::Client,
+    subject: &str,
+    queue_group: Option<String>,
+) -> ChannelResult<async_nats::Subscriber> {
+    let subscriber = match queue_group {
+        Some(group) => client.queue_subscribe(subject.to_string(), group).await,
+        None => client.subscribe(subject.to_string()).await,
+    };
+    subscriber.map_err(|e| ChannelError::BackendError(format!("Failed to subscribe: {e}")))
 }
 
 #[async_trait]
 impl Channel for NatsChannel {
     async fn send(&self, message: Message) -> ChannelResult<String> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
+        self.ensure_open()?;
+        let start = Instant::now();
+        let published = async {
+            self.client
+                .publish(self.subject.clone(), encode(&message).into())
+                .await
+                .map_err(|e| e.to_string())?;
+            self.client.flush().await.map_err(|e| e.to_string())
+        };
+        if let Err(e) = published.await {
+            self.telemetry.failed(ChannelOperation::Send);
+            return Err(ChannelError::BackendError(format!("Failed to publish message: {e}")));
         }
-
-        let payload = Self::serialize_message(&message)?;
-        let subject = self.subject.clone();
-
-        self.client
-            .publish(subject, payload.into())
-            .await
-            .map_err(|e| ChannelError::BackendError(format!("Failed to publish message: {}", e)))?;
-
-        self.stats.messages_sent.fetch_add(1, Ordering::Relaxed);
-
-        Ok(message.id.clone())
+        self.telemetry.sent(ChannelOperation::Send, start);
+        Ok(message.id)
     }
 
+    /// Waits up to five seconds for the first message; an empty batch means none arrived.
     async fn receive(&self, max_messages: u32) -> ChannelResult<Vec<Message>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
-        }
-
-        // For NATS, we need to subscribe and wait for messages
-        // This is a simplified implementation - in practice, you'd use subscribe() for streaming
-        let subject = self.subject.clone();
-        let mut subscriber = if let Some(ref queue_group) = self.queue_group {
-            let qg = queue_group.clone();
-            self.client.queue_subscribe(subject, qg).await
-        } else {
-            self.client.subscribe(subject).await
-        }
-        .map_err(|e| ChannelError::BackendError(format!("Failed to subscribe: {}", e)))?;
-
-        let mut messages = Vec::new();
-        let mut count = 0;
-
-        while count < max_messages {
-            match tokio::time::timeout(Duration::from_secs(5), subscriber.next()).await {
-                Ok(Some(msg)) => match Self::deserialize_message(&msg.payload) {
-                    Ok(channel_msg) => {
-                        messages.push(channel_msg);
-                        count += 1;
-                        self.stats.messages_received.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(e) => {
-                        self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!("Failed to deserialize NATS message: {}", e);
-                    }
-                },
-                Ok(None) => break, // Stream ended
-                Err(_) => break,   // Timeout
-            }
-        }
-
-        Ok(messages)
+        self.drain(max_messages, Some(RECEIVE_WAIT)).await
     }
 
     async fn try_receive(&self, max_messages: u32) -> ChannelResult<Vec<Message>> {
-        // NATS doesn't have a non-blocking receive, so we use a short timeout
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
-        }
-
-        let subject = self.subject.clone();
-        let mut subscriber = if let Some(ref queue_group) = self.queue_group {
-            let qg = queue_group.clone();
-            self.client.queue_subscribe(subject, qg).await
-        } else {
-            self.client.subscribe(subject).await
-        }
-        .map_err(|e| ChannelError::BackendError(format!("Failed to subscribe: {}", e)))?;
-
-        let mut messages = Vec::new();
-        let mut count = 0;
-
-        while count < max_messages {
-            match tokio::time::timeout(Duration::from_millis(100), subscriber.next()).await {
-                Ok(Some(msg)) => match Self::deserialize_message(&msg.payload) {
-                    Ok(channel_msg) => {
-                        messages.push(channel_msg);
-                        count += 1;
-                        self.stats.messages_received.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(e) => {
-                        self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!("Failed to deserialize NATS message: {}", e);
-                    }
-                },
-                Ok(None) => break, // Stream ended
-                Err(_) => break,   // Timeout (non-blocking)
-            }
-        }
-
-        Ok(messages)
+        self.drain(max_messages, None).await
     }
 
     async fn subscribe(
         &self,
         consumer_group: Option<String>,
     ) -> ChannelResult<BoxStream<'static, Message>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
-        }
-
-        // Use consumer_group as queue_group if provided, otherwise use configured queue_group
-        let queue_group = consumer_group.or_else(|| self.queue_group.clone());
-
-        let subject = self.subject.clone();
-        let subscriber = if let Some(ref qg) = queue_group {
-            let qg_clone = qg.clone();
-            self.client.queue_subscribe(subject, qg_clone).await
-        } else {
-            self.client.subscribe(subject).await
-        }
-        .map_err(|e| ChannelError::BackendError(format!("Failed to subscribe: {}", e)))?;
-
-        let stats_clone = self.stats.clone();
+        self.ensure_open()?;
+        let group = consumer_group.or_else(|| self.queue_group.clone());
+        let mut subscriber = subscribe_to(&self.client, &self.subject, group).await?;
+        let telemetry = self.telemetry.clone();
         let stream = async_stream::stream! {
-            let mut sub = subscriber;
-            while let Some(msg) = sub.next().await {
-                match Self::deserialize_message(&msg.payload) {
-                    Ok(channel_msg) => {
-                        stats_clone.messages_received.fetch_add(1, Ordering::Relaxed);
-                        yield channel_msg;
+            while let Some(delivered) = subscriber.next().await {
+                match decode(&delivered.payload) {
+                    Ok(message) => {
+                        telemetry.received(1);
+                        yield message;
                     }
                     Err(e) => {
-                        stats_clone.errors.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!("Failed to deserialize NATS message: {}", e);
+                        tracing::warn!(error = %e, "dropping undecodable NATS message");
+                        telemetry.failed(ChannelOperation::Receive);
                     }
                 }
             }
         };
-
         Ok(Box::pin(stream))
     }
 
+    /// Publishes to every live subscription. Core NATS does not report how many received the
+    /// message, so the count is always zero.
     async fn publish(&self, message: Message) -> ChannelResult<u32> {
-        // NATS publish is broadcast to all subscribers
-        // We can't know the exact count without JetStream, so return 1 as a placeholder
         self.send(message).await?;
-        Ok(1) // NATS doesn't provide subscriber count without JetStream
+        Ok(0)
     }
 
-    async fn ack(&self, message_id: &str) -> ChannelResult<()> {
-        use crate::observability::{backend_name, record_channel_ack};
-
-        // NATS: Basic pub/sub doesn't require explicit ACK (messages delivered immediately)
-        // JetStream would require ACK, but that's not implemented in this basic version
-        // This is a no-op for compatibility with the Channel trait
-
-        self.stats.messages_acked.fetch_add(1, Ordering::Relaxed);
-
-        let backend = backend_name(self.config.provider);
-        record_channel_ack(&self.config.name, message_id, backend);
-
-        Ok(())
+    async fn ack(&self, _message_id: &str) -> ChannelResult<()> {
+        Err(ChannelError::NotSupported(
+            "core NATS has no message acknowledgement".to_string(),
+        ))
     }
 
-    async fn nack(&self, message_id: &str, requeue: bool, _delay: Option<std::time::Duration>) -> ChannelResult<()> {
-        use crate::observability::{backend_name, record_channel_dlq, record_channel_nack};
-
-        // Get retry/DLQ config from channel config
-        let _max_retries = crate::channel::max_retries_from_config(&self.config);
-        let dlq_enabled = self.config.dlq_enabled;
-        let backend = backend_name(self.config.provider);
-
-        if requeue {
-            // NATS doesn't support requeue without JetStream
-            // In a full implementation, we'd use JetStream's NAK with redelivery
-            // For now, this is a no-op (message already delivered)
-            record_channel_nack(&self.config.name, message_id, true, 0, backend);
-        } else {
-            // Send to DLQ if enabled
-            if dlq_enabled && !self.config.dead_letter_queue.is_empty() {
-                // Create DLQ subject
-                let _dlq_subject = format!("{}.dlq", self.config.dead_letter_queue);
-
-                // Note: To send to DLQ, we need the original message
-                // In a full implementation with JetStream, we'd:
-                // 1. Maintain a cache of unacked messages
-                // 2. Read the message from the original subject
-                // 3. Publish to DLQ subject with additional metadata
-                //
-                // For now, we log and rely on the mailbox to handle retry tracking
-                // Basic NATS pub/sub doesn't support DLQ without JetStream
-                record_channel_dlq(
-                    &self.config.name,
-                    message_id,
-                    0, // delivery_count not tracked without JetStream
-                    "max_retries_exceeded",
-                    backend,
-                );
-            } else {
-                record_channel_nack(&self.config.name, message_id, false, 0, backend);
-            }
-        }
-
-        self.stats.messages_failed.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+    async fn nack(&self, _message_id: &str, _requeue: bool, _delay: Option<Duration>) -> ChannelResult<()> {
+        Err(ChannelError::NotSupported(
+            "core NATS has no redelivery or dead-lettering".to_string(),
+        ))
     }
 
     async fn get_stats(&self) -> ChannelResult<ChannelStats> {
-        Ok(ChannelStats {
-            name: self.config.name.clone(),
-            provider: ChannelProvider::ChannelProviderNats as i32,
-            messages_sent: self.stats.messages_sent.load(Ordering::Relaxed),
-            messages_received: self.stats.messages_received.load(Ordering::Relaxed),
-            messages_pending: 0, // NATS doesn't track pending messages without JetStream
-            messages_failed: self.stats.errors.load(Ordering::Relaxed),
-            avg_latency_us: 0, // TODO: Track latency
-            throughput: 0.0,   // TODO: Calculate throughput
-            backend_stats: std::collections::HashMap::new(),
-        })
+        Ok(self.telemetry.snapshot(0))
     }
 
     async fn close(&self) -> ChannelResult<()> {
         self.closed.store(true, Ordering::Relaxed);
-        // NATS client will close on drop
         Ok(())
     }
 
@@ -425,84 +284,90 @@ impl Channel for NatsChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plexspaces_proto::channel::v1::{DeliveryGuarantee, OrderingGuarantee};
+    use crate::conformance::{self, Fixture, Options};
+    use plexspaces_proto::channel::v1::{ChannelProvider, DeliveryGuarantee};
 
-    // Unit tests - these don't require a NATS server
+    fn config(settings: NatsConfig) -> ChannelConfig {
+        ChannelConfig {
+            name: "orders".to_string(),
+            provider: ChannelProvider::ChannelProviderNats as i32,
+            delivery: DeliveryGuarantee::DeliveryGuaranteeAtMostOnce as i32,
+            backend_config: Some(channel_config::BackendConfig::Nats(settings)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn jetstream_is_rejected() {
+        let err = nats_settings(&config(NatsConfig { jetstream_enabled: true, ..Default::default() }))
+            .unwrap_err();
+        assert!(matches!(err, ChannelError::InvalidConfiguration(m) if m.contains("JetStream")));
+    }
+
+    #[test]
+    fn missing_nats_config_is_rejected() {
+        let mut cfg = config(NatsConfig::default());
+        cfg.backend_config = None;
+        assert!(matches!(nats_settings(&cfg), Err(ChannelError::InvalidConfiguration(_))));
+    }
+
+    #[test]
+    fn message_round_trips_every_field() {
+        let message = Message {
+            id: "id".into(),
+            payload: b"body".to_vec(),
+            idempotency_key: "k".into(),
+            delivery_count: 2,
+            headers: [("h".to_string(), "v".to_string())].into(),
+            ..Default::default()
+        };
+        assert_eq!(decode(&encode(&message)).unwrap(), message);
+        assert!(matches!(decode(&[0xff, 0xff]), Err(ChannelError::SerializationError(_))));
+    }
+
+    #[test]
+    fn subjects_are_scoped_and_never_use_the_bare_name() {
+        let a = ChannelScope::new("tenant-a", "ns").subject("orders");
+        let b = ChannelScope::new("tenant-b", "ns").subject("orders");
+        assert_ne!(a, b);
+        assert_eq!(a, "tenant-a.ns.orders");
+    }
+
+    struct NatsFixture;
+
+    #[async_trait]
+    impl Fixture for NatsFixture {
+        fn provider(&self) -> ChannelProvider {
+            ChannelProvider::ChannelProviderNats
+        }
+
+        async fn open(&self, scope: &ChannelScope, name: &str, _options: &Options) -> Arc<dyn Channel> {
+            let servers = std::env::var("PLEXSPACES_TEST_NATS_URL")
+                .unwrap_or_else(|_| "nats://127.0.0.1:54223".to_string());
+            let mut cfg = config(NatsConfig { servers, ..Default::default() });
+            cfg.name = name.to_string();
+            Arc::new(NatsChannel::new(scope, cfg).await.expect("connect to NATS"))
+        }
+
+        async fn dead_lettered(&self, _: &ChannelScope, _: &str, _: &dyn Channel) -> usize {
+            unreachable!("core NATS cannot dead-letter")
+        }
+    }
 
     #[tokio::test]
-    async fn test_nats_channel_missing_config() {
-        let config = ChannelConfig {
-            name: "test-nats".to_string(),
-            provider: ChannelProvider::ChannelProviderNats as i32,
-            ..Default::default()
-        };
-
-        let result = NatsChannel::new(config).await;
-        assert!(matches!(result, Err(ChannelError::InvalidConfiguration(_))));
+    #[ignore = "needs a NATS server (PLEXSPACES_TEST_NATS_URL, default nats://127.0.0.1:54223)"]
+    async fn nats_conforms_to_the_channel_contract() {
+        conformance::run_all(&NatsFixture).await;
     }
 
     #[tokio::test]
-    async fn test_nats_channel_invalid_backend_config() {
-        // Test with wrong backend config type
-        let config = ChannelConfig {
-            name: "test-nats".to_string(),
-            provider: ChannelProvider::ChannelProviderNats as i32,
-            backend_config: Some(channel_config::BackendConfig::Redis(
-                plexspaces_proto::channel::v1::RedisConfig::default(),
-            )),
-            ..Default::default()
-        };
-
-        let result = NatsChannel::new(config).await;
-        assert!(matches!(result, Err(ChannelError::InvalidConfiguration(_))));
-    }
-
-    #[test]
-    fn test_serialize_message() {
-        let msg = Message {
-            id: "test-id".to_string(),
-            channel: "test-channel".to_string(),
-            payload: b"test payload".to_vec(),
-            ..Default::default()
-        };
-
-        let serialized = NatsChannel::serialize_message(&msg);
-        assert!(serialized.is_ok());
-        let data = serialized.unwrap();
-        assert!(!data.is_empty());
-    }
-
-    #[test]
-    fn test_deserialize_message() {
-        let msg = Message {
-            id: "test-id".to_string(),
-            channel: "test-channel".to_string(),
-            payload: b"test payload".to_vec(),
-            ..Default::default()
-        };
-
-        let serialized = NatsChannel::serialize_message(&msg).unwrap();
-        let deserialized = NatsChannel::deserialize_message(&serialized);
-        assert!(deserialized.is_ok());
-        let deserialized_msg = deserialized.unwrap();
-        assert_eq!(deserialized_msg.id, msg.id);
-        assert_eq!(deserialized_msg.channel, msg.channel);
-        assert_eq!(deserialized_msg.payload, msg.payload);
-    }
-
-    #[test]
-    fn test_deserialize_invalid_message() {
-        let invalid_data = b"not valid protobuf";
-        let result = NatsChannel::deserialize_message(invalid_data);
-        assert!(matches!(result, Err(ChannelError::SerializationError(_))));
-    }
-
-    #[test]
-    fn test_nats_config_defaults() {
-        let config = NatsConfig::default();
-        assert!(config.servers.is_empty());
-        assert!(config.subject.is_empty());
-        assert!(config.queue_group.is_empty());
-        assert!(!config.jetstream_enabled);
+    #[ignore = "needs a NATS server (PLEXSPACES_TEST_NATS_URL, default nats://127.0.0.1:54223)"]
+    async fn receive_sees_messages_published_after_construction() {
+        let scope = ChannelScope::new("t", "ns");
+        let channel = NatsFixture.open(&scope, "buffered", &Options::default()).await;
+        let sender = NatsFixture.open(&scope, "buffered", &Options::default()).await;
+        sender.send(Message { id: "1".into(), payload: b"x".to_vec(), ..Default::default() }).await.unwrap();
+        let got = channel.receive(5).await.unwrap();
+        assert_eq!(got.len(), 1);
     }
 }

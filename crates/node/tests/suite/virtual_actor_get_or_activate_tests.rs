@@ -7,10 +7,11 @@ use super::test_helpers::{
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::Message;
-use plexspaces_actor::{Actor, ActorBuilder};
+use plexspaces_actor::ActorBuilder;
+use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType,
-    InitializableServiceLocator, RequestContextExt, ServiceLocator,
+    InitializableServiceLocator, RequestContextExt,
 };
 use plexspaces_journaling::VirtualActorFacet;
 use plexspaces_node::NodeBuilder;
@@ -38,15 +39,11 @@ enum TestMessage {
     Pong(String),
 }
 
-struct TestActor {
-    received: Arc<tokio::sync::Mutex<Vec<Message>>>,
-}
+struct TestActor;
 
 impl TestActor {
     fn new() -> Self {
-        Self {
-            received: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        }
+        Self
     }
 }
 
@@ -113,15 +110,21 @@ impl GenServer for TestActor {
 
 #[tokio::test]
 async fn test_get_or_activate_with_virtual_facet_eager() {
+    let test_db = TestDb::new();
     // Test: get_or_activate_actor with VirtualActorFacet (eager activation) should work with ask()
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let actor_id = test_runtime_actor_id("test-actor", "test-node");
 
     // Build and spawn actor with VirtualActorFacet (eager)
     let behavior = Box::new(TestActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -130,19 +133,13 @@ async fn test_get_or_activate_with_virtual_facet_eager() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
 
-    // Wait for actor to be registered
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
     // Get ActorRef
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
-
-    // Wait for actor to be ready
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     // Test ask() - this should work
     let msg =
@@ -165,8 +162,14 @@ async fn test_get_or_activate_with_virtual_facet_eager() {
 
 #[tokio::test]
 async fn test_get_or_activate_with_virtual_facet_lazy() {
+    let test_db = TestDb::new();
     // Test: get_or_activate_actor with VirtualActorFacet (lazy activation) should activate on first message
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     // Register BehaviorRegistry so that activate_virtual_actor can rebuild the actor
     // from its stored actor_type ("GenServer") when the lazy actor receives its first message.
@@ -187,9 +190,9 @@ async fn test_get_or_activate_with_virtual_facet_lazy() {
 
     // Build and spawn actor with VirtualActorFacet (lazy)
     let behavior = Box::new(TestActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -198,13 +201,10 @@ async fn test_get_or_activate_with_virtual_facet_lazy() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
-
-    // Wait for actor to be registered
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     // Lazy actor is not in the live registry yet; route through registry so it activates on first message
     let msg =

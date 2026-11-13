@@ -348,13 +348,14 @@ message RecordChannelMetricsRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   string channel_name = 2 [(buf.validate.field).string.max_len = 512];
   string namespace = 3 [(buf.validate.field).string.max_len = 512];
-  // e.g. "ack", "nack", "dlq", "send", "receive"
+  // One of "send", "receive", "publish", "subscribe", "ack", "nack", "expire"; anything else
+  // is counted under "other" so the label set stays closed.
   string operation = 4 [(buf.validate.field).string.max_len = 64];
+  // Channel provider label (e.g. "in_memory", "redis", "sqlite"); anything else is counted
+  // under "other".
   string backend = 5 [(buf.validate.field).string.max_len = 64];
   bool success = 6;
   google.protobuf.Duration duration = 7;
-  uint32 delivery_count = 8;
-  string reason = 9 [(buf.validate.field).string.max_len = 512];
 }
 
 // Request to get actor metrics

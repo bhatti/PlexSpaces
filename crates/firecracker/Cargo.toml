@@ -8,15 +8,15 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "Firecracker microVM integration"
+# `tests/fake_firecracker/main.rs` is a binary (below), not an integration test.
+autotests = false
 
 [dependencies]
 plexspaces-proto = { workspace = true }
-plexspaces-wasm-runtime = { path = "../wasm-runtime" }
-plexspaces-object-registry = { path = "../object-registry" }
 plexspaces-actor = { path = "../actor" }
 
 # Core dependencies
-tokio = { workspace = true, features = ["process", "io-util"] }
+tokio = { workspace = true, features = ["process", "io-util", "net", "macros"] }
 async-trait = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
@@ -29,11 +29,8 @@ reqwest = { version = "0.11", features = ["json"] }
 hyper = { version = "0.14", features = ["client", "http1", "http2", "tcp", "stream"] }
 hyperlocal = "0.8"  # Unix socket support for Firecracker API
 
-# Networking (TAP devices)
-nix = { version = "0.27", features = ["net"] }
-
-# Process management
-tempfile = "3.8"
+# Effective uid of the runtime-directory owner check, and the SIGKILL fallback of `VmRegistry::stop_vm`
+nix = { version = "0.27", features = ["user", "signal"] }
 
 # ID generation (ULID - CLAUDE.md Core Principle 0)
 ulid = { workspace = true }
@@ -41,9 +38,22 @@ ulid = { workspace = true }
 [dev-dependencies]
 tokio-test = { version = "0.4" }
 pretty_assertions = { version = "1.4" }
-plexspaces-keyvalue = { path = "../keyvalue" }
 plexspaces-common = { path = "../common", features = ["test-helpers"] }
+tempfile = "3.8"
 
 [lib]
 name = "plexspaces_firecracker"
 path = "src/lib.rs"
+
+[[test]]
+name = "all_tests"
+path = "tests/all_tests.rs"
+
+# A stand-in for the `firecracker` binary that serves the REST API on a unix socket, records
+# the requests and injects failures, so the VM lifecycle is tested without KVM. Used only by
+# the integration tests (`CARGO_BIN_EXE_fake-firecracker`).
+[[bin]]
+name = "fake-firecracker"
+path = "tests/fake_firecracker/main.rs"
+test = false
+doc = false

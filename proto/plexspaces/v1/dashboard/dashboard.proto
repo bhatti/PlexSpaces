@@ -478,8 +478,14 @@ message GetWorkflowsRequest {
   // Filter by status (optional)
   plexspaces.workflow.v1.ExecutionStatus status = 5;
 
-  // Pagination
-  plexspaces.common.v1.PageRequest page = 6;
+  // Keyset paging as for workflow.v1.ListExecutionsRequest: `page_size` 0 = default, clamped to
+  // the server maximum; `page_token` is empty for the first page. `definition_id` is a filter
+  // of the storage query, so every page but the last is full and a token never accompanies an
+  // empty page that the filter caused, except when the storage's per-call read cap is hit
+  // (DynamoDB: the page is then short but carries a cursor). A `node_id` filter (field 2) lists
+  // the executions that node currently owns in a non-final status only.
+  int32 page_size = 6 [(buf.validate.field).int32 = {gte: 0}];
+  string page_token = 7 [(buf.validate.field).string.max_len = 9193];
 }
 
 // Workflow info with view definition
@@ -502,7 +508,8 @@ message WorkflowInfo {
 message GetWorkflowsResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   repeated WorkflowInfo workflows = 2;
-  plexspaces.common.v1.PageResponse page = 3;
+  // Empty on the last page; there is no total count (a keyset page does not know it)
+  string next_page_token = 3 [(buf.validate.field).string.max_len = 9193];
 }
 
 // Get dependency health request
@@ -680,20 +687,17 @@ message GetBlobsRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   string node_id = 2 [(buf.validate.field).string.max_len = 255];
 
-  // Filter by tenant ID (optional, from auth context if not provided)
-  string tenant_id = 3 [(buf.validate.field).string.max_len = 255];
-
-  // Filter by namespace (optional)
-  string namespace = 4 [(buf.validate.field).string.max_len = 255];
+  // Blobs are listed from the verified tenant and its current namespace (the `x-namespace`
+  // request metadata); the request carries neither.
 
   // Filter by blob kind (optional)
-  string kind = 5 [(buf.validate.field).string.max_len = 255];
+  string kind = 3 [(buf.validate.field).string.max_len = 255];
 
   // Filter by blob name prefix (optional)
-  string prefix = 6 [(buf.validate.field).string.max_len = 512];
+  string prefix = 4 [(buf.validate.field).string.max_len = 512];
 
   // Pagination
-  plexspaces.common.v1.PageRequest page = 7;
+  plexspaces.common.v1.PageRequest page = 5;
 }
 
 message GetBlobsResponse {
@@ -717,11 +721,8 @@ message GetBlobPresignedUrlRequest {
   // Node ID where the blob lives (optional, empty = local node)
   string node_id = 3 [(buf.validate.field).string.max_len = 255];
 
-  // Tenant ID for authorization (optional, from auth context if not provided)
-  string tenant_id = 4 [(buf.validate.field).string.max_len = 255];
-
-  // Namespace for authorization (optional)
-  string namespace = 5 [(buf.validate.field).string.max_len = 255];
+  // The blob is resolved in the verified tenant and its current namespace (the `x-namespace`
+  // request metadata); the request carries neither.
 }
 
 message GetBlobPresignedUrlResponse {

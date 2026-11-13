@@ -311,7 +311,7 @@ The [PlexSpaces Python SDK](../../docs/sdk.md) provides decorator-based actor de
 | `apps/task-queue/` | Distributed task queue | LockFacet, heartbeats | Pending |
 | `apps/nbody/` | Physics simulation | Multi-actor coordination | Pending |
 
-**Durability facet (WASM):** Use `@actor(facets=["durability"])` in Python; enable checkpoint persistence via `durability_enabled: true` in release.yaml or app-config. See [Durability: Durability Facet Parameter](docs/durability.md#durability-facet-parameter-python-sdk).
+**Durability facet (WASM):** Use `@actor(facets=["durability"])` in Python; enable checkpoint persistence via `durability_enabled: true` in release.yaml or app-config. See [Durability: Durability Facet Parameter](../../docs/durability.md#durability-facet-parameter-polyglot-sdks).
 
 **Quick Start:**
 ```bash

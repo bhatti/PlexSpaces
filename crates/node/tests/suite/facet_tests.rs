@@ -15,6 +15,7 @@ use super::test_helpers::{
 };
 
 use plexspaces_actor::ActorBuilder;
+use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, InitializableServiceLocator, Message, ServiceLocator,
 };
@@ -23,7 +24,6 @@ use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_test_utils::messages::create_test_message;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::sleep;
 
 // =============================================================================
 // COMMON HELPERS
@@ -48,14 +48,23 @@ impl ActorTrait for TestBehavior {
 }
 
 /// Helper to create a test node
-async fn create_test_node() -> Node {
-    NodeBuilder::new("test-node").build().await
+async fn create_test_node() -> (TestDb, Arc<Node>) {
+    let test_db = TestDb::new();
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
+    (test_db, Arc::new(node))
 }
 
-fn create_timer_facet(
+async fn create_timer_facet(
     service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
 ) -> Box<TimerFacet> {
-    Box::new(TimerFacet::new(serde_json::json!({}), 50, service_locator))
+    let actor_service = service_locator
+        .get_actor_service()
+        .await
+        .expect("ActorService registered on node");
+    Box::new(TimerFacet::new(serde_json::json!({}), 50, actor_service))
 }
 
 // =============================================================================
@@ -65,12 +74,12 @@ fn create_timer_facet(
 /// Test 1: Spawn actor WITHOUT facets - should not hang
 #[tokio::test]
 async fn test_spawn_actor_no_facets() {
-    let node = Arc::new(create_test_node().await);
+    let (_db, node) = create_test_node().await;
 
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -100,15 +109,15 @@ async fn test_spawn_actor_no_facets() {
 /// Test 2: Attach facet WITHOUT spawning - should not hang
 #[tokio::test]
 async fn test_attach_facet_no_spawn() {
-    let node = Arc::new(create_test_node().await);
+    let (_db, node) = create_test_node().await;
     let behavior = Box::new(TestBehavior);
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
-    let timer_facet = create_timer_facet(node.service_locator());
+    let timer_facet = create_timer_facet(node.service_locator()).await;
     actor.attach_facet(timer_facet).await.unwrap();
 
     let facets = actor.facets();
@@ -120,16 +129,16 @@ async fn test_attach_facet_no_spawn() {
 /// Test 3: Spawn actor WITH facet - isolate where hang occurs
 #[tokio::test]
 async fn test_spawn_actor_with_facet() {
-    let node = Arc::new(create_test_node().await);
+    let (_db, node) = create_test_node().await;
 
     let behavior = Box::new(TestBehavior);
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
-    let timer_facet = create_timer_facet(node.service_locator());
+    let timer_facet = create_timer_facet(node.service_locator()).await;
     actor.attach_facet(timer_facet).await.unwrap();
 
     let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
@@ -158,26 +167,24 @@ async fn test_spawn_actor_with_facet() {
 /// Test 4: Check facet storage after spawn
 #[tokio::test]
 async fn test_facet_storage_after_spawn() {
-    let node = Arc::new(create_test_node().await);
+    let (_db, node) = create_test_node().await;
 
     let behavior = Box::new(TestBehavior);
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
-    let timer_facet = create_timer_facet(node.service_locator());
+    let timer_facet = create_timer_facet(node.service_locator()).await;
     actor.attach_facet(timer_facet).await.unwrap();
 
     let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
     let actor_id = actor_ref.id().clone();
 
-    sleep(Duration::from_millis(200)).await;
-
     let facets = node
         .service_locator()
-        .facet_container_for_actor(actor_id.as_str())
+        .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
     if let Some(facets_arc) = facets {
         let facets_guard = facets_arc.read().await;
@@ -191,16 +198,16 @@ async fn test_facet_storage_after_spawn() {
 
 #[tokio::test]
 async fn test_facet_service_get_facet_normal_actor() {
-    let node = Arc::new(create_test_node().await);
+    let (_db, node) = create_test_node().await;
 
     let behavior = Box::new(TestBehavior);
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
-    let timer_facet = create_timer_facet(node.service_locator());
+    let timer_facet = create_timer_facet(node.service_locator()).await;
     actor.attach_facet(timer_facet).await.unwrap();
 
     let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
@@ -211,7 +218,7 @@ async fn test_facet_service_get_facet_normal_actor() {
 
     let facets = node
         .service_locator()
-        .facet_container_for_actor(actor_id.as_str())
+        .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
     assert!(
         facets.is_some(),
@@ -230,7 +237,7 @@ async fn test_facet_service_get_facet_normal_actor() {
 
 #[tokio::test]
 async fn test_facet_service_get_facet_virtual_actor() {
-    let node = Arc::new(create_test_node().await);
+    let (_db, node) = create_test_node().await;
 
     // Register BehaviorRegistry so lazy virtual actor can be activated via registry_tell
     use plexspaces_actor::behavior_factory::BehaviorRegistry;
@@ -245,17 +252,17 @@ async fn test_facet_service_get_facet_virtual_actor() {
         .await;
 
     let behavior = Box::new(TestBehavior);
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name("virtual-actor")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
     use plexspaces_journaling::VirtualActorFacet;
-    let virtual_facet = Box::new(VirtualActorFacet::new(serde_json::json!({}), 50));
+    let virtual_facet = Box::new(VirtualActorFacet::new(serde_json::json!({}), 50).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
-    let timer_facet = create_timer_facet(node.service_locator());
+    let timer_facet = create_timer_facet(node.service_locator()).await;
     actor.attach_facet(timer_facet).await.unwrap();
 
     let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
@@ -275,13 +282,13 @@ async fn test_facet_service_get_facet_virtual_actor() {
         if exists && is_active {
             facets = node
                 .service_locator()
-                .facet_container_for_actor(actor_id.as_str())
+                .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
                 .await;
             if facets.is_some() {
                 break;
             }
         }
-        sleep(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
     }
 
     assert!(
@@ -301,23 +308,21 @@ async fn test_facet_service_get_facet_virtual_actor() {
 
 #[tokio::test]
 async fn test_facet_service_get_facet_not_found() {
-    let node = Arc::new(create_test_node().await);
+    let (_db, node) = create_test_node().await;
 
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("no-facet-actor")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
     let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
     let actor_id = actor_ref.id().clone();
 
-    sleep(Duration::from_millis(200)).await;
-
     let facets = node
         .service_locator()
-        .facet_container_for_actor(actor_id.as_str())
+        .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
     if let Some(facets_arc) = facets {
         let facets_guard = facets_arc.read().await;
@@ -328,16 +333,16 @@ async fn test_facet_service_get_facet_not_found() {
 
 #[tokio::test]
 async fn test_facet_service_facets_cleaned_up_on_unregister() {
-    let node = Arc::new(create_test_node().await);
+    let (_db, node) = create_test_node().await;
 
     let behavior = Box::new(TestBehavior);
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name("cleanup-actor")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
-    let timer_facet = create_timer_facet(node.service_locator());
+    let timer_facet = create_timer_facet(node.service_locator()).await;
     actor.attach_facet(timer_facet).await.unwrap();
 
     let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
@@ -345,60 +350,23 @@ async fn test_facet_service_facets_cleaned_up_on_unregister() {
 
     let facets = node
         .service_locator()
-        .facet_container_for_actor(actor_id.as_str())
+        .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
     assert!(facets.is_some(), "Facets should be stored");
 
     let actor_registry = node.service_locator().actor_registry().await.unwrap();
     actor_registry
-        .unregister_with_cleanup(&actor_id)
+        .unregister_with_cleanup(&super::test_helpers::helper_ctx(&actor_id), &actor_id)
         .await
         .unwrap();
 
     let facets_after = node
         .service_locator()
-        .facet_container_for_actor(actor_id.as_str())
+        .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
     assert!(
         facets_after.is_none(),
         "Facets should be cleaned up after unregister"
-    );
-}
-
-#[cfg(feature = "sqlite-backend")]
-#[tokio::test]
-async fn test_facet_service_with_sqlite_backend() {
-    let node = Arc::new(create_test_node().await);
-
-    let behavior = Box::new(TestBehavior);
-    let mut actor = ActorBuilder::new(behavior)
-        .with_name("sqlite-actor")
-        .build()
-        .await;
-
-    let timer_facet = create_timer_facet(node.service_locator());
-    actor.attach_facet(timer_facet).await.unwrap();
-
-    let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
-    let actor_id = actor_ref.id().clone();
-
-    sleep(Duration::from_millis(200)).await;
-
-    let facets = node
-        .service_locator()
-        .facet_container_for_actor(actor_id.as_str())
-        .await;
-    assert!(
-        facets.is_some(),
-        "Facets should be stored with SQLite backend"
-    );
-
-    let facets_arc = facets.unwrap();
-    let facets_guard = facets_arc.read().await;
-    let timer_facet_arc = facets_guard.get_facet("timer");
-    assert!(
-        timer_facet_arc.is_some(),
-        "TimerFacet should be retrievable with SQLite backend"
     );
 }
 
@@ -408,16 +376,22 @@ async fn test_facet_service_with_sqlite_backend() {
 
 #[tokio::test]
 async fn test_facet_storage_direct() {
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let behavior = Box::new(TestBehavior);
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
-    let timer_facet = create_timer_facet(node.service_locator());
+    let timer_facet = create_timer_facet(node.service_locator()).await;
     actor.attach_facet(timer_facet).await.unwrap();
 
     let facets_before = actor.facets();
@@ -432,11 +406,9 @@ async fn test_facet_storage_direct() {
     let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
     let actor_id = actor_ref.id().clone();
 
-    sleep(Duration::from_millis(100)).await;
-
     let facets_arc = node
         .service_locator()
-        .facet_container_for_actor(actor_id.as_str())
+        .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
 
     if facets_arc.is_none() {

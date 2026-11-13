@@ -24,24 +24,25 @@
 //! - GenStateMachine: Finite state machines
 //! - Workflow: Restate-inspired durable workflows
 
-// Main behavior implementations
-mod behaviors;
-pub use behaviors::*;
+mod genevent;
+mod genfsm;
+mod genserver;
+mod message_type;
+mod mock;
+mod workflow;
 
-// Workflow execution context
-pub mod workflow;
+pub use genevent::{EventHandler, GenEventBehavior};
+pub use genfsm::{GenStateMachineBehavior, StateHandler};
+pub use genserver::GenServer;
+pub use message_type::{MessageType, MessageTypeExt};
+pub use mock::MockBehavior;
+pub use workflow::Workflow;
 
-// Simplified behavior (experimental)
-pub mod simplified;
-
-// Comprehensive tests for GenServer behavior
-#[cfg(test)]
-mod genserver_tests;
-
-// Comprehensive tests for GenEvent behavior
 #[cfg(test)]
 mod genevent_tests;
-
-// Comprehensive tests for GenStateMachine (FSM) behavior
 #[cfg(test)]
 mod genfsm_tests;
+#[cfg(test)]
+mod genserver_tests;
+#[cfg(test)]
+mod tests;

@@ -10,8 +10,7 @@ pub struct Lock {
     /// Node/process ID holding the lock (only this identity can renew/release)
     #[prost(string, tag="2")]
     pub holder_id: ::prost::alloc::string::String,
-    /// Lock version (for optimistic locking)
-    /// Format: ULID or UUID (monotonically increasing for ordering)
+    /// Lock version, a ULID issued on every acquire and renew (required to release)
     #[prost(string, tag="3")]
     pub version: ::prost::alloc::string::String,
     /// Lock expiration timestamp
@@ -65,7 +64,7 @@ pub struct RenewLockOptions {
     /// Holder ID (must match current holder to renew)
     #[prost(string, tag="2")]
     pub holder_id: ::prost::alloc::string::String,
-    /// Current version (must match for optimistic locking)
+    /// Version last seen by the holder; not checked on renew (the holder identity is the fence)
     #[prost(string, tag="3")]
     pub version: ::prost::alloc::string::String,
     /// Lease duration (seconds) - extends expiration
@@ -85,7 +84,7 @@ pub struct ReleaseLockOptions {
     /// Holder ID (must match current holder to release)
     #[prost(string, tag="2")]
     pub holder_id: ::prost::alloc::string::String,
-    /// Current version (must match for optimistic locking)
+    /// Version last seen by the holder; not checked on renew (the holder identity is the fence)
     #[prost(string, tag="3")]
     pub version: ::prost::alloc::string::String,
     /// Delete lock entry after release

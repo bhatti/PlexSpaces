@@ -36,17 +36,10 @@
 //!
 //! ## Usage
 //! ```rust,ignore
-//! use plexspaces_common::config_manager::{get_env, get_env_or, EnvConfig};
+//! use plexspaces_common::config_manager::{get_env, initialize, ENV_NODE_ID};
 //!
-//! // Simple env access
 //! let node_id = get_env(ENV_NODE_ID);
-//! let listen_addr = get_env_or(ENV_LISTEN_ADDR, "0.0.0.0:8000");
-//!
-//! // Typed config access
-//! let config = EnvConfig::from_env();
-//! if config.is_auth_disabled() {
-//!     println!("Auth is disabled for testing");
-//! }
+//! initialize(&mut release_spec); // applies env overrides and defaults
 //! ```
 
 use std::env;
@@ -84,21 +77,25 @@ pub const ENV_STATIC_DIRS: &str = "PLEXSPACES_STATIC_DIRS";
 /// Base directory for PlexSpaces data (default: $HOME/plexspaces)
 pub const ENV_BASE_DIR: &str = "PLEXSPACES_BASE_DIR";
 
-/// Path to release config file (YAML/TOML)
+/// Path to release config file (YAML)
 pub const ENV_RELEASE_CONFIG_PATH: &str = "PLEXSPACES_RELEASE_CONFIG_PATH";
 
 // ============================================================================
 // Security Environment Variables
 // ============================================================================
 
-/// JWT secret for token signing/validation (REQUIRED when JWT auth enabled)
-pub const ENV_JWT_SECRET: &str = "PLEXSPACES_JWT_SECRET";
+/// ES256 JWT private key as inline PEM
+pub const ENV_JWT_PRIVATE_KEY: &str = "PLEXSPACES_JWT_PRIVATE_KEY";
+
+/// Path to the ES256 JWT private key file (generated on first start if missing)
+pub const ENV_JWT_PRIVATE_KEY_FILE: &str = "PLEXSPACES_JWT_PRIVATE_KEY_FILE";
 
 /// Disable authentication (for testing only) - "1", "true", or "yes"
 pub const ENV_DISABLE_AUTH: &str = "PLEXSPACES_DISABLE_AUTH";
 
-/// Enable test mode (relaxed security checks)
-pub const ENV_TEST_MODE: &str = "PLEXSPACES_TEST_MODE";
+/// Allow disabled authentication on a non-loopback bind (isolated development networks and
+/// containers only) - "1", "true", or "yes"
+pub const ENV_ALLOW_UNAUTHENTICATED_PUBLIC_BIND: &str = "PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND";
 
 /// mTLS CA certificate path
 pub const ENV_MTLS_CA_CERT: &str = "PLEXSPACES_MTLS_CA_CERT";
@@ -288,8 +285,36 @@ pub fn get_env(key: &str) -> Option<String> {
 /// use plexspaces_common::config_manager::{get_env_or, ENV_LISTEN_ADDR};
 /// let addr = get_env_or(ENV_LISTEN_ADDR, "0.0.0.0:8000");
 /// ```
-pub fn get_env_or(key: &str, default: &str) -> String {
+pub(crate) fn get_env_or(key: &str, default: &str) -> String {
     get_env(key).unwrap_or_else(|| default.to_string())
+}
+
+/// Resolves a setting that may come from the release config or the environment.
+///
+/// Design decision: a non-blank config value wins and the environment is only the fallback.
+/// This is the rule of the JWT key (`resolve_jwt_key_source`) applied to the mTLS paths, so
+/// every security input behaves the same way and a stale variable in the shell or image can
+/// never silently replace what the release file names. Rejected alternative: environment
+/// first, which suits per-deployment overrides but let a leftover variable win over a
+/// reviewed file.
+///
+/// Returns the trimmed value, or an empty string when neither is set.
+pub fn config_then_env(config_value: &str, env_var: &str) -> String {
+    first_non_blank(config_value, get_env(env_var).as_deref())
+}
+
+/// The one implementation of "config first, environment as fallback": the trimmed
+/// `config_value` if it has content, else the trimmed `env_value`, else empty. Shared by
+/// [`config_then_env`] (reads the variable itself) and [`fill_blank`] (works on values already
+/// read), so the two cannot disagree on what counts as blank.
+fn first_non_blank(config_value: &str, env_value: Option<&str>) -> String {
+    [Some(config_value), env_value]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Get environment variable as bool (accepts "1", "true", "yes")
@@ -299,24 +324,10 @@ pub fn get_env_or(key: &str, default: &str) -> String {
 ///
 /// ## Returns
 /// `true` if set to "1", "true", or "yes" (case-insensitive), `false` otherwise
-pub fn get_env_bool(key: &str) -> bool {
+pub(crate) fn get_env_bool(key: &str) -> bool {
     get_env(key)
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
         .unwrap_or(false)
-}
-
-/// Get environment variable as u32
-///
-/// ## Arguments
-/// * `key` - Environment variable name
-/// * `default` - Default value if not set or not parseable
-///
-/// ## Returns
-/// Parsed u32 value, or default if not set/parseable
-pub fn get_env_u32(key: &str, default: u32) -> u32 {
-    get_env(key)
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(default)
 }
 
 /// Get environment variable as u64
@@ -327,7 +338,7 @@ pub fn get_env_u32(key: &str, default: u32) -> u32 {
 ///
 /// ## Returns
 /// Parsed u64 value, or default if not set/parseable
-pub fn get_env_u64(key: &str, default: u64) -> u64 {
+pub(crate) fn get_env_u64(key: &str, default: u64) -> u64 {
     get_env(key)
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(default)
@@ -335,7 +346,7 @@ pub fn get_env_u64(key: &str, default: u64) -> u64 {
 
 /// Parse PLEXSPACES_STATIC_DIRS env value into (mount_path, fs_path) pairs.
 /// Format: "<mount>:<path>[:<mount2>:<path2>...]"
-pub fn parse_static_dirs_env(value: Option<&str>) -> Vec<(String, String)> {
+pub(crate) fn parse_static_dirs_env(value: Option<&str>) -> Vec<(String, String)> {
     let Some(s) = value else { return vec![] };
     let parts: Vec<&str> = s.split(':').collect();
     let mut result = Vec::new();
@@ -358,19 +369,10 @@ pub fn parse_static_dirs_env(value: Option<&str>) -> Vec<(String, String)> {
 /// Typed configuration from environment variables
 ///
 /// ## Purpose
-/// Provides strongly-typed accessors for common configuration values.
-/// Use this instead of scattered `std::env::var` calls.
-///
-/// ## Example
-/// ```rust,ignore
-/// use plexspaces_common::config_manager::EnvConfig;
-/// let config = EnvConfig::from_env();
-/// if config.is_auth_disabled() {
-///     println!("Running in test mode with auth disabled");
-/// }
-/// ```
+/// Snapshot of the `PLEXSPACES_*` environment consumed by [`initialize`], so env precedence
+/// is resolved in one place rather than through scattered `std::env::var` calls.
 #[derive(Debug, Clone)]
-pub struct EnvConfig {
+pub(crate) struct EnvConfig {
     /// Node ID (from PLEXSPACES_NODE_ID)
     pub node_id: Option<String>,
     /// Listen address (from PLEXSPACES_LISTEN_ADDR)
@@ -385,14 +387,10 @@ pub struct EnvConfig {
     pub save_wasm_apps: bool,
     /// Base directory (from PLEXSPACES_BASE_DIR)
     pub base_dir: Option<String>,
-    /// Release config path (from PLEXSPACES_RELEASE_CONFIG_PATH)
-    pub release_config_path: Option<String>,
-    /// JWT secret (from PLEXSPACES_JWT_SECRET)
-    pub jwt_secret: Option<String>,
     /// Auth disabled flag (from PLEXSPACES_DISABLE_AUTH)
     pub auth_disabled: bool,
-    /// Test mode flag (from PLEXSPACES_TEST_MODE)
-    pub test_mode: bool,
+    /// Opt-in to disabled auth on a public bind (from PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND)
+    pub allow_unauthenticated_public_bind: bool,
     /// Database URL (from PLEXSPACES_DATABASE_URL)
     pub database_url: Option<String>,
     /// Redis URL (from PLEXSPACES_REDIS_URL)
@@ -422,10 +420,8 @@ impl EnvConfig {
             wasm_apps_dir: get_env(ENV_WASM_APPS_DIR),
             save_wasm_apps: get_env_bool(ENV_SAVE_WASM_APPS),
             base_dir: get_env(ENV_BASE_DIR),
-            release_config_path: get_env(ENV_RELEASE_CONFIG_PATH),
-            jwt_secret: get_env(ENV_JWT_SECRET),
             auth_disabled: get_env_bool(ENV_DISABLE_AUTH),
-            test_mode: get_env_bool(ENV_TEST_MODE),
+            allow_unauthenticated_public_bind: get_env_bool(ENV_ALLOW_UNAUTHENTICATED_PUBLIC_BIND),
             database_url: get_env(ENV_DATABASE_URL),
             redis_url: get_env(ENV_REDIS_URL),
             mtls_cert_dir: get_env(ENV_MTLS_CERT_DIR),
@@ -437,49 +433,6 @@ impl EnvConfig {
         }
     }
 
-    /// Check if authentication is disabled
-    pub fn is_auth_disabled(&self) -> bool {
-        self.auth_disabled
-    }
-
-    /// Check if running in test mode
-    pub fn is_test_mode(&self) -> bool {
-        self.test_mode
-    }
-
-    /// Check if JWT is configured (secret present)
-    pub fn has_jwt_secret(&self) -> bool {
-        self.jwt_secret.is_some()
-    }
-
-    /// Check if mTLS certificates are configured
-    pub fn has_mtls_certs(&self) -> bool {
-        self.mtls_ca_cert.is_some()
-            && self.mtls_server_cert.is_some()
-            && self.mtls_server_key.is_some()
-    }
-
-    /// Get database URL with fallback to default SQLite path
-    pub fn database_url_or_default(&self, node_id: &str, component: &str) -> String {
-        let base_dir = self
-            .base_dir
-            .clone()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(get_default_base_dir);
-        self.database_url.clone().unwrap_or_else(|| {
-            format!(
-                "sqlite://{}/db/plexspaces-{}-{}.db?mode=rwc",
-                base_dir, component, node_id
-            )
-        })
-    }
-
-    /// Get mTLS cert directory with default
-    pub fn mtls_cert_dir_or_default(&self) -> String {
-        self.mtls_cert_dir
-            .clone()
-            .unwrap_or_else(|| "/app/certs".to_string())
-    }
 }
 
 impl Default for EnvConfig {
@@ -511,8 +464,8 @@ pub fn default_shared_db_url(base_dir: &str) -> String {
     format!("sqlite://{}/db/plexspaces.db?mode=rwc", base_dir)
 }
 
-/// Mask sensitive parts of a database URL for logging
-fn mask_db_url(url: &str) -> String {
+/// Mask sensitive parts of a database URL for logging and error messages
+pub fn mask_db_url(url: &str) -> String {
     // Mask password in URLs like postgres://user:password@host/db
     if let Some(at_pos) = url.find('@') {
         if let Some(colon_pos) = url[..at_pos].rfind(':') {
@@ -553,116 +506,144 @@ fn mask_db_url(url: &str) -> String {
 /// - `PLEXSPACES_BASE_DIR` → `spec.runtime.base_dir`
 /// - `PLEXSPACES_WASM_APPS_DIR` → `spec.runtime.wasm_apps_directory`
 /// - `PLEXSPACES_DATABASE_URL` → `spec.runtime.db.connection_string`
-/// - `PLEXSPACES_JWT_SECRET` → `spec.runtime.security.jwt.secret`
 /// - `PLEXSPACES_DISABLE_AUTH` → `spec.runtime.security.disable_auth`
-/// - `PLEXSPACES_MTLS_*` → mTLS certificate paths
+/// - `PLEXSPACES_MTLS_*` → mTLS certificate paths, only where the release config leaves them
+///   blank (config first, like the JWT key)
 /// - `PLEXSPACES_STATIC_DIRS` → `spec.runtime.static_dirs` (format: `<mount>:<path>[:<mount2>:<path2>...]`)
 ///
 /// ## Arguments
 /// * `spec` - ReleaseSpec to initialize in-place
 pub fn initialize(spec: &mut plexspaces_proto::node::v1::ReleaseSpec) {
-    use plexspaces_proto::channel::v1::ChannelProvider;
-    use plexspaces_proto::storage::v1::SharedDbConfig;
+    initialize_with(spec, EnvConfig::from_env());
+}
 
-    let config = EnvConfig::from_env();
+/// Like [`initialize`], but `node_id` (an explicit caller choice such as the CLI `--node-id`
+/// flag) takes precedence over `PLEXSPACES_NODE_ID`.
+///
+/// Design decision: the caller's identity travels as an argument instead of being written back
+/// into the process environment, so concurrent or repeated initializations cannot see each
+/// other's ids and the environment stays an operator input only.
+pub fn initialize_with_node_id(spec: &mut plexspaces_proto::node::v1::ReleaseSpec, node_id: &str) {
+    let mut config = EnvConfig::from_env();
+    config.node_id = Some(node_id.to_string());
+    initialize_with(spec, config);
+}
 
-    // Ensure runtime config exists
-    if spec.runtime.is_none() {
-        spec.runtime = Some(plexspaces_proto::node::v1::RuntimeConfig::default());
+fn initialize_with(spec: &mut plexspaces_proto::node::v1::ReleaseSpec, config: EnvConfig) {
+    let has_seed_nodes = spec
+        .node
+        .as_ref()
+        .is_some_and(|node| !node.cluster_seed_nodes.is_empty());
+    let runtime = spec
+        .runtime
+        .get_or_insert_with(plexspaces_proto::node::v1::RuntimeConfig::default);
+    let paths = apply_storage_paths(runtime, &config);
+    create_directories(&paths);
+    apply_runtime_overrides(runtime, &config);
+    apply_provider_defaults(runtime, &config, &paths.db_url);
+    warn_on_node_local_stores(runtime, has_seed_nodes);
+
+    if let Some(node) = spec.node.as_mut() {
+        apply_node_overrides(node, &config);
     }
-    let runtime = spec.runtime.as_mut().unwrap();
 
-    // ===========================================
-    // 1. Set base_dir (foundation for other paths)
-    // ===========================================
-    let base_dir = config
-        .base_dir
-        .clone()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            if !runtime.base_dir.is_empty() {
-                Some(runtime.base_dir.clone())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(get_default_base_dir);
+    if let Some(security) = runtime.security.as_mut() {
+        apply_security_overrides(security, &config);
+    }
+
+    log_resolved(runtime, &paths);
+}
+
+/// Directories and database URL every other setting is derived from.
+struct StoragePaths {
+    base_dir: String,
+    wasm_apps_dir: String,
+    db_url: String,
+}
+
+impl StoragePaths {
+    fn db_dir(&self) -> String {
+        format!("{}/db", self.base_dir)
+    }
+}
+
+/// Precedence shared by path and URL settings: non-empty env value, then non-empty spec value,
+/// then the computed default.
+fn env_then_spec(
+    env_value: Option<&str>,
+    spec_value: &str,
+    default: impl FnOnce() -> String,
+) -> String {
+    env_value
+        .filter(|v| !v.is_empty())
+        .or(Some(spec_value).filter(|v| !v.is_empty()))
+        .map(str::to_string)
+        .unwrap_or_else(default)
+}
+
+/// Resolves base_dir, wasm_apps_directory and the shared database config, writing them back to
+/// `runtime`.
+fn apply_storage_paths(
+    runtime: &mut plexspaces_proto::node::v1::RuntimeConfig,
+    config: &EnvConfig,
+) -> StoragePaths {
+    let base_dir = env_then_spec(
+        config.base_dir.as_deref(),
+        &runtime.base_dir,
+        get_default_base_dir,
+    );
     runtime.base_dir = base_dir.clone();
 
-    // ===========================================
-    // 2. Set wasm_apps_directory
-    // ===========================================
-    let wasm_apps_dir = config
-        .wasm_apps_dir
-        .clone()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            if !runtime.wasm_apps_directory.is_empty() {
-                Some(runtime.wasm_apps_directory.clone())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| format!("{}/apps", base_dir));
+    let wasm_apps_dir = env_then_spec(
+        config.wasm_apps_dir.as_deref(),
+        &runtime.wasm_apps_directory,
+        || format!("{}/apps", base_dir),
+    );
     runtime.wasm_apps_directory = wasm_apps_dir.clone();
 
-    // ===========================================
-    // 3. Set shared database config
-    // ===========================================
-    let db_dir = format!("{}/db", base_dir);
-    let db_url = config
-        .database_url
-        .clone()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            runtime
-                .db
-                .as_ref()
-                .map(|db| db.connection_string.clone())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| default_shared_db_url(&base_dir));
-
-    if runtime.db.is_none() {
-        runtime.db = Some(SharedDbConfig::default());
-    }
-    let db = runtime.db.as_mut().unwrap();
+    let spec_db_url = runtime
+        .db
+        .as_ref()
+        .map_or("", |db| db.connection_string.as_str());
+    let db_url = env_then_spec(config.database_url.as_deref(), spec_db_url, || {
+        default_shared_db_url(&base_dir)
+    });
+    let db = runtime.db.get_or_insert_with(Default::default);
     db.connection_string = db_url.clone();
     if db.pool_size == 0 {
-        db.pool_size = 10; // Default pool size
+        db.pool_size = 10;
     }
 
-    // ===========================================
-    // 3a. Create required directories
-    // ===========================================
-    // Create base_dir if it doesn't exist
-    if let Err(e) = std::fs::create_dir_all(&base_dir) {
-        tracing::warn!(base_dir = %base_dir, error = %e, "Failed to create base directory");
+    StoragePaths {
+        base_dir,
+        wasm_apps_dir,
+        db_url,
     }
-    // Create db directory if it doesn't exist
+}
+
+fn create_directories(paths: &StoragePaths) {
+    if let Err(e) = std::fs::create_dir_all(&paths.base_dir) {
+        tracing::warn!(base_dir = %paths.base_dir, error = %e, "Failed to create base directory");
+    }
+    let db_dir = paths.db_dir();
     if let Err(e) = std::fs::create_dir_all(&db_dir) {
         tracing::warn!(db_dir = %db_dir, error = %e, "Failed to create database directory");
     }
-    // Create wasm_apps_directory if it doesn't exist
-    if let Err(e) = std::fs::create_dir_all(&wasm_apps_dir) {
-        tracing::warn!(wasm_apps_dir = %wasm_apps_dir, error = %e, "Failed to create WASM apps directory");
+    if let Err(e) = std::fs::create_dir_all(&paths.wasm_apps_dir) {
+        tracing::warn!(wasm_apps_dir = %paths.wasm_apps_dir, error = %e, "Failed to create WASM apps directory");
     }
+}
 
-    // ===========================================
-    // 2a. Set save_wasm_apps flag
-    // ===========================================
-    // Default: false (only enable for testing)
-    // Can be overridden via environment variable or config file
+/// Env overrides for runtime settings. An env value replaces the file value entirely.
+fn apply_runtime_overrides(
+    runtime: &mut plexspaces_proto::node::v1::RuntimeConfig,
+    config: &EnvConfig,
+) {
+    // Saving deployed apps to disk is for testing only, so env can enable it but never clear it.
     if config.save_wasm_apps {
         runtime.save_wasm_apps = true;
     }
-    // Note: If config.save_wasm_apps is false, we keep the existing value from proto (defaults to false)
 
-    // ===========================================
-    // 2b. Apply static_dirs env override
-    // ===========================================
-    // Env var takes precedence over config file: if PLEXSPACES_STATIC_DIRS is set, it replaces
-    // whatever was in the config file entirely (same precedence as other env overrides).
     if !config.static_dirs.is_empty() {
         runtime.static_dirs = config
             .static_dirs
@@ -674,148 +655,180 @@ pub fn initialize(spec: &mut plexspaces_proto::node::v1::ReleaseSpec) {
             .collect();
     }
 
-    // ===========================================
-    // 4. Set locks_provider default
-    // ===========================================
-    // As per design: "redis (if available), else use shared db"
-    // Only set if not already explicitly configured
-    if runtime.locks_provider.is_none() {
-        use plexspaces_proto::storage::v1::{
-            RedisBackendConfig, StorageProvider, StorageProviderConfig,
-        };
+    if let (Some(grpc_addr), Some(grpc)) = (config.grpc_address.as_ref(), runtime.grpc.as_mut()) {
+        grpc.address = grpc_addr.clone();
+    }
+}
 
-        if let Some(ref redis_url) = config.redis_url {
-            // Redis is configured - use Redis for locks
+/// Storage families that keep their data in a node-local SQLite file.
+///
+/// Design decision: locks, key-value and tuplespace storage are configured separately from the
+/// shared database (`*_provider` blocks), so a deployment that points `db` at a server database
+/// can still leave them on SQLite files. On more than one node those files are not shared:
+/// locks stop excluding across nodes and key-value and tuplespace data diverge. The node cannot
+/// tell a deliberate single-node setup from a forgotten block, so a node with seed nodes (a
+/// cluster) gets a warning at startup instead of a refusal, and a node without them only an
+/// info note. Rejected alternative: failing the start, which would break the supported
+/// "shared Postgres, one node" layout.
+///
+/// Empty when the shared database is itself a SQLite file (everything is node-local anyway).
+fn node_local_store_families(runtime: &plexspaces_proto::node::v1::RuntimeConfig) -> Vec<&'static str> {
+    use plexspaces_proto::storage::v1::storage_provider_config::Config;
+
+    let shared_is_server_db = runtime
+        .db
+        .as_ref()
+        .is_some_and(|db| !db.connection_string.is_empty() && !db.connection_string.starts_with("sqlite"));
+    if !shared_is_server_db {
+        return Vec::new();
+    }
+    let is_file = |location: &str| !location.is_empty() && !location.contains(":memory:");
+    // The shipped config/release.yaml writes SQLite locations under the `postgres:` key (the
+    // connection-string form, whose scheme picks the engine), so both shapes count.
+    let sqlite_file = |provider: &Option<plexspaces_proto::storage::v1::StorageProviderConfig>| {
+        match provider.as_ref().and_then(|p| p.config.as_ref()) {
+            Some(Config::Sqlite(sqlite)) => is_file(&sqlite.database_path),
+            Some(Config::Postgres(db)) => {
+                db.connection_string.starts_with("sqlite") && is_file(&db.connection_string)
+            }
+            _ => false,
+        }
+    };
+    [
+        ("locks", &runtime.locks_provider),
+        ("keyvalue", &runtime.keyvalue_provider),
+        ("tuplespace", &runtime.tuplespace_provider),
+    ]
+    .into_iter()
+    .filter(|(_, provider)| sqlite_file(provider))
+    .map(|(family, _)| family)
+    .collect()
+}
+
+/// Warns when this node belongs to a cluster (it has seed nodes) and a storage family is
+/// node-local. A node without seed nodes is a single node, where node-local files are the
+/// supported layout, so it only gets a neutral note (an operator who adds nodes later learns
+/// what to change).
+fn warn_on_node_local_stores(
+    runtime: &plexspaces_proto::node::v1::RuntimeConfig,
+    has_seed_nodes: bool,
+) {
+    let families = node_local_store_families(runtime);
+    if families.is_empty() {
+        return;
+    }
+    let families = families.join(",");
+    if has_seed_nodes {
+        tracing::warn!(
+            families = %families,
+            "Shared database is a server database but these storage families use node-local SQLite files; they are not shared with the other nodes of the cluster"
+        );
+    } else {
+        tracing::info!(
+            families = %families,
+            "These storage families use node-local SQLite files next to a server shared database; they will not be shared if more nodes join"
+        );
+    }
+}
+
+/// Defaults for locks and channel providers: Redis when `PLEXSPACES_REDIS_URL` is set, otherwise
+/// the shared database (locks) or in-memory (channels). Explicit settings are kept.
+fn apply_provider_defaults(
+    runtime: &mut plexspaces_proto::node::v1::RuntimeConfig,
+    config: &EnvConfig,
+    db_url: &str,
+) {
+    use plexspaces_proto::channel::v1::ChannelProvider;
+    use plexspaces_proto::storage::v1::{
+        storage_provider_config::Config, RedisBackendConfig, StorageProvider,
+        StorageProviderConfig,
+    };
+
+    if runtime.locks_provider.is_none() {
+        runtime.locks_provider = Some(if let Some(redis_url) = config.redis_url.as_ref() {
             tracing::info!(
                 locks_provider = "Redis",
                 "Locks provider set to Redis (from PLEXSPACES_REDIS_URL)"
             );
-            runtime.locks_provider = Some(StorageProviderConfig {
+            StorageProviderConfig {
                 provider: StorageProvider::StorageProviderRedis as i32,
-                config: Some(
-                    plexspaces_proto::storage::v1::storage_provider_config::Config::Redis(
-                        RedisBackendConfig {
-                            url: redis_url.clone(),
-                            ..Default::default()
-                        },
-                    ),
-                ),
-            });
+                config: Some(Config::Redis(RedisBackendConfig {
+                    url: redis_url.clone(),
+                    ..Default::default()
+                })),
+            }
         } else {
-            // No Redis - use shared database for locks
-            // Determine provider type from db_url
             let provider = if db_url.starts_with("postgres") {
                 StorageProvider::StorageProviderPostgres
             } else {
                 StorageProvider::StorageProviderSqlite
             };
             tracing::info!(locks_provider = ?provider, "Locks provider set to shared database");
-            runtime.locks_provider = Some(StorageProviderConfig {
+            StorageProviderConfig {
                 provider: provider as i32,
-                config: None, // Uses shared db config
-            });
-        }
+                config: None,
+            }
+        });
     }
 
-    // ===========================================
-    // 5. Set channel_provider default
-    // ===========================================
-    // ChannelProvider enum: 0 = IN_MEMORY (default)
-    // If not explicitly set, default to IN_MEMORY
-    if runtime.channel_provider == ChannelProvider::ChannelProviderInMemory as i32 {
-        // Check if Redis URL is available - prefer Redis if configured
-        if config.redis_url.is_some() {
-            runtime.channel_provider = ChannelProvider::ChannelProviderRedis as i32;
-        }
-        // Otherwise keep IN_MEMORY default
+    if runtime.channel_provider == ChannelProvider::ChannelProviderInMemory as i32
+        && config.redis_url.is_some()
+    {
+        runtime.channel_provider = ChannelProvider::ChannelProviderRedis as i32;
+    }
+}
+
+fn apply_node_overrides(node: &mut plexspaces_proto::node::v1::NodeConfig, config: &EnvConfig) {
+    if let Some(node_id) = config.node_id.as_ref() {
+        node.id = node_id.clone();
+    }
+    if let Some(listen_addr) = config.listen_addr.as_ref() {
+        node.listen_addr = listen_addr.clone();
+    }
+    if let Some(grpc_addr) = config.grpc_address.as_ref() {
+        node.grpc_address = grpc_addr.clone();
+    }
+    if let Some(name) = config.cluster_name.as_ref().filter(|n| !n.is_empty()) {
+        node.cluster_name = name.clone();
+    }
+    if node.cluster_name.is_empty() {
+        node.cluster_name = DEFAULT_CLUSTER_NAME.to_string();
+    }
+    // Precedence: explicit env value, then a non-zero file value, then the default.
+    if config.heartbeat_interval_ms != DEFAULT_HEARTBEAT_INTERVAL_MS {
+        node.heartbeat_interval_ms = config.heartbeat_interval_ms;
+    } else if node.heartbeat_interval_ms == 0 {
+        node.heartbeat_interval_ms = DEFAULT_HEARTBEAT_INTERVAL_MS;
+    }
+}
+
+fn apply_security_overrides(
+    security: &mut plexspaces_proto::node::v1::SecurityConfig,
+    config: &EnvConfig,
+) {
+    if config.auth_disabled {
+        security.disable_auth = true;
+    }
+    if config.allow_unauthenticated_public_bind {
+        security.allow_unauthenticated_public_bind = true;
     }
 
-    // ===========================================
-    // 6. Set mailbox_provider default
-    // ===========================================
-    // Default to IN_MEMORY (same as channel_provider)
-    if runtime.mailbox_provider == ChannelProvider::ChannelProviderInMemory as i32 {
-        // Keep IN_MEMORY default for mailbox
+    // Config first, environment only fills blanks (see `config_then_env`).
+    if let Some(mtls) = security.mtls.as_mut() {
+        fill_blank(&mut mtls.ca_certificate_path, &config.mtls_ca_cert);
+        fill_blank(&mut mtls.server_certificate_path, &config.mtls_server_cert);
+        fill_blank(&mut mtls.server_key_path, &config.mtls_server_key);
+        fill_blank(&mut mtls.cert_dir, &config.mtls_cert_dir);
     }
+}
 
-    // ===========================================
-    // 7. Apply Node config overrides
-    // ===========================================
-    if let Some(ref mut node) = spec.node {
-        if let Some(ref node_id) = config.node_id {
-            node.id = node_id.clone();
-        }
-        if let Some(ref listen_addr) = config.listen_addr {
-            node.listen_addr = listen_addr.clone();
-        }
-        if let Some(ref grpc_addr) = config.grpc_address {
-            node.grpc_address = grpc_addr.clone();
-        }
-        if let Some(ref name) = config.cluster_name {
-            if !name.is_empty() {
-                node.cluster_name = name.clone();
-            }
-        }
-        if node.cluster_name.is_empty() {
-            node.cluster_name = DEFAULT_CLUSTER_NAME.to_string();
-        }
-        // Apply heartbeat_interval_ms override (env > proto file > default)
-        if config.heartbeat_interval_ms != DEFAULT_HEARTBEAT_INTERVAL_MS {
-            // Explicit env var set — always wins
-            node.heartbeat_interval_ms = config.heartbeat_interval_ms;
-        } else if node.heartbeat_interval_ms == 0 {
-            // Proto field unset (zero) — apply default
-            node.heartbeat_interval_ms = DEFAULT_HEARTBEAT_INTERVAL_MS;
-        }
-        // else: proto file had a non-zero, non-default value — keep it
-    }
+fn fill_blank(target: &mut String, env_value: &Option<String>) {
+    *target = first_non_blank(target, env_value.as_deref());
+}
 
-    // ===========================================
-    // 8. Apply gRPC config overrides
-    // ===========================================
-    if let Some(ref grpc_addr) = config.grpc_address {
-        if let Some(ref mut grpc) = runtime.grpc {
-            grpc.address = grpc_addr.clone();
-        }
-    }
-
-    // ===========================================
-    // 9. Apply Security config overrides
-    // ===========================================
-    if let Some(ref mut security) = runtime.security {
-        // Auth disabled
-        if config.auth_disabled {
-            security.disable_auth = true;
-        }
-
-        // JWT secret
-        if let Some(ref jwt_secret) = config.jwt_secret {
-            if let Some(ref mut jwt) = security.jwt {
-                jwt.secret = jwt_secret.clone();
-            }
-        }
-
-        // mTLS paths
-        if let Some(ref mut mtls) = security.mtls {
-            if let Some(ref ca_cert) = config.mtls_ca_cert {
-                mtls.ca_certificate_path = ca_cert.clone();
-            }
-            if let Some(ref server_cert) = config.mtls_server_cert {
-                mtls.server_certificate_path = server_cert.clone();
-            }
-            if let Some(ref server_key) = config.mtls_server_key {
-                mtls.server_key_path = server_key.clone();
-            }
-            if let Some(ref cert_dir) = config.mtls_cert_dir {
-                mtls.cert_dir = cert_dir.clone();
-            }
-        }
-    }
-
-    // ===========================================
-    // 9. Log resolved configuration
-    // ===========================================
-    let channel_provider_name = match ChannelProvider::try_from(runtime.channel_provider) {
+fn channel_provider_name(provider: i32) -> &'static str {
+    use plexspaces_proto::channel::v1::ChannelProvider;
+    match ChannelProvider::try_from(provider) {
         Ok(ChannelProvider::ChannelProviderInMemory) => "IN_MEMORY",
         Ok(ChannelProvider::ChannelProviderRedis) => "REDIS",
         Ok(ChannelProvider::ChannelProviderKafka) => "KAFKA",
@@ -827,34 +840,34 @@ pub fn initialize(spec: &mut plexspaces_proto::node::v1::ReleaseSpec) {
         Ok(ChannelProvider::ChannelProviderUdp) => "UDP",
         Ok(ChannelProvider::ChannelProviderCustom) => "CUSTOM",
         Err(_) => "UNKNOWN",
-    };
+    }
+}
 
-    let mailbox_provider_name = match ChannelProvider::try_from(runtime.mailbox_provider) {
+fn mailbox_provider_name(provider: i32) -> &'static str {
+    use plexspaces_proto::channel::v1::ChannelProvider;
+    match ChannelProvider::try_from(provider) {
         Ok(ChannelProvider::ChannelProviderInMemory) => "IN_MEMORY",
         Ok(ChannelProvider::ChannelProviderRedis) => "REDIS",
         Ok(ChannelProvider::ChannelProviderSqlite) => "SQLITE",
         Ok(ChannelProvider::ChannelProviderPostgres) => "POSTGRES",
         Ok(_) => "OTHER",
         Err(_) => "UNKNOWN",
-    };
+    }
+}
 
-    let auth_status = if runtime
-        .security
-        .as_ref()
-        .map(|s| s.disable_auth)
-        .unwrap_or(false)
-    {
+fn log_resolved(runtime: &plexspaces_proto::node::v1::RuntimeConfig, paths: &StoragePaths) {
+    let auth_status = if runtime.security.as_ref().is_some_and(|s| s.disable_auth) {
         "disabled"
     } else {
         "enabled"
     };
 
     tracing::info!(
-        base_dir = %base_dir,
-        wasm_apps_directory = %wasm_apps_dir,
-        db_url = %mask_db_url(&db_url),
-        channel_provider = %channel_provider_name,
-        mailbox_provider = %mailbox_provider_name,
+        base_dir = %paths.base_dir,
+        wasm_apps_directory = %paths.wasm_apps_dir,
+        db_url = %mask_db_url(&paths.db_url),
+        channel_provider = %channel_provider_name(runtime.channel_provider),
+        mailbox_provider = %mailbox_provider_name(runtime.mailbox_provider),
         auth = %auth_status,
         "Configuration initialized"
     );
@@ -869,6 +882,92 @@ mod tests {
     use super::*;
     use serial_test::serial;
     use std::env;
+
+    #[test]
+    fn env_then_spec_prefers_env_then_spec_then_default() {
+        let default = || "default".to_string();
+        assert_eq!(env_then_spec(Some("env"), "spec", default), "env");
+        assert_eq!(env_then_spec(Some(""), "spec", default), "spec");
+        assert_eq!(env_then_spec(None, "spec", default), "spec");
+        assert_eq!(env_then_spec(None, "", default), "default");
+        assert_eq!(env_then_spec(Some(""), "", default), "default");
+    }
+
+    fn env_config(heartbeat_ms: u64) -> EnvConfig {
+        EnvConfig {
+            node_id: None,
+            listen_addr: None,
+            grpc_address: None,
+            cluster_name: None,
+            wasm_apps_dir: None,
+            save_wasm_apps: false,
+            base_dir: None,
+            auth_disabled: false,
+            allow_unauthenticated_public_bind: false,
+            database_url: None,
+            redis_url: None,
+            mtls_cert_dir: None,
+            mtls_ca_cert: None,
+            mtls_server_cert: None,
+            mtls_server_key: None,
+            static_dirs: vec![],
+            heartbeat_interval_ms: heartbeat_ms,
+        }
+    }
+
+    #[test]
+    fn node_heartbeat_env_wins_then_file_then_default() {
+        use plexspaces_proto::node::v1::NodeConfig;
+        let node = |ms| NodeConfig {
+            heartbeat_interval_ms: ms,
+            ..Default::default()
+        };
+
+        let mut n = node(7_000);
+        apply_node_overrides(&mut n, &env_config(2_000));
+        assert_eq!(n.heartbeat_interval_ms, 2_000, "explicit env wins");
+
+        let mut n = node(7_000);
+        apply_node_overrides(&mut n, &env_config(DEFAULT_HEARTBEAT_INTERVAL_MS));
+        assert_eq!(n.heartbeat_interval_ms, 7_000, "file value kept when env is default");
+
+        let mut n = node(0);
+        apply_node_overrides(&mut n, &env_config(DEFAULT_HEARTBEAT_INTERVAL_MS));
+        assert_eq!(n.heartbeat_interval_ms, DEFAULT_HEARTBEAT_INTERVAL_MS, "zero gets default");
+    }
+
+    #[test]
+    fn node_overrides_apply_env_identity_and_default_cluster_name() {
+        use plexspaces_proto::node::v1::NodeConfig;
+        let mut n = NodeConfig::default();
+        let config = EnvConfig {
+            node_id: Some("env-node".into()),
+            listen_addr: Some("0.0.0.0:9".into()),
+            grpc_address: Some("grpc:9".into()),
+            ..env_config(DEFAULT_HEARTBEAT_INTERVAL_MS)
+        };
+        apply_node_overrides(&mut n, &config);
+        assert_eq!(
+            (n.id.as_str(), n.listen_addr.as_str(), n.grpc_address.as_str()),
+            ("env-node", "0.0.0.0:9", "grpc:9")
+        );
+        assert_eq!(n.cluster_name, DEFAULT_CLUSTER_NAME);
+
+        let named = EnvConfig {
+            cluster_name: Some("prod".into()),
+            ..env_config(DEFAULT_HEARTBEAT_INTERVAL_MS)
+        };
+        apply_node_overrides(&mut n, &named);
+        assert_eq!(n.cluster_name, "prod");
+    }
+
+    #[test]
+    fn mailbox_provider_name_reports_other_for_unlisted_providers() {
+        use plexspaces_proto::channel::v1::ChannelProvider;
+        assert_eq!(mailbox_provider_name(ChannelProvider::ChannelProviderKafka as i32), "OTHER");
+        assert_eq!(mailbox_provider_name(ChannelProvider::ChannelProviderRedis as i32), "REDIS");
+        assert_eq!(mailbox_provider_name(9_999), "UNKNOWN");
+    }
 
     #[test]
     fn test_get_env_missing() {
@@ -926,19 +1025,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_env_u32() {
-        env::set_var("TEST_U32_VALID", "42");
-        env::set_var("TEST_U32_INVALID", "not-a-number");
-
-        assert_eq!(get_env_u32("TEST_U32_VALID", 0), 42);
-        assert_eq!(get_env_u32("TEST_U32_INVALID", 100), 100);
-        assert_eq!(get_env_u32("TEST_U32_MISSING", 200), 200);
-
-        env::remove_var("TEST_U32_VALID");
-        env::remove_var("TEST_U32_INVALID");
-    }
-
-    #[test]
     #[serial]
     fn test_env_config_from_env() {
         env::set_var("PLEXSPACES_NODE_ID", "test-node");
@@ -946,7 +1032,7 @@ mod tests {
 
         let config = EnvConfig::from_env();
         assert_eq!(config.node_id, Some("test-node".to_string()));
-        assert!(config.is_auth_disabled());
+        assert!(config.auth_disabled);
 
         env::remove_var("PLEXSPACES_NODE_ID");
         env::remove_var("PLEXSPACES_DISABLE_AUTH");
@@ -954,19 +1040,164 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_env_config_database_url_default() {
-        env::remove_var("PLEXSPACES_DATABASE_URL");
-        env::remove_var("PLEXSPACES_BASE_DIR");
-        let config = EnvConfig::from_env();
-        let url = config.database_url_or_default("node-1", "journal");
-        let expected_base_dir = get_default_base_dir();
+    fn the_public_bind_opt_in_comes_from_the_environment() {
+        env::set_var("PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND", "true");
+        let from_env = EnvConfig::from_env();
+        env::remove_var("PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND");
+        assert!(from_env.allow_unauthenticated_public_bind);
+
+        let mut security = plexspaces_proto::node::v1::SecurityConfig::default();
+        apply_security_overrides(&mut security, &from_env);
+        assert!(security.allow_unauthenticated_public_bind);
+
+        let mut untouched = plexspaces_proto::node::v1::SecurityConfig::default();
+        apply_security_overrides(&mut untouched, &env_config(0));
+        assert!(!untouched.allow_unauthenticated_public_bind);
+    }
+
+    fn sqlite_provider(path: &str) -> plexspaces_proto::storage::v1::StorageProviderConfig {
+        use plexspaces_proto::storage::v1::{
+            storage_provider_config::Config, SqliteBackendConfig, StorageProvider,
+            StorageProviderConfig,
+        };
+        StorageProviderConfig {
+            provider: StorageProvider::StorageProviderSqlite as i32,
+            config: Some(Config::Sqlite(SqliteBackendConfig {
+                database_path: path.to_string(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn runtime_with_db(url: &str) -> plexspaces_proto::node::v1::RuntimeConfig {
+        plexspaces_proto::node::v1::RuntimeConfig {
+            db: Some(plexspaces_proto::storage::v1::SharedDbConfig {
+                connection_string: url.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_server_shared_db_names_each_family_left_on_a_sqlite_file() {
+        let mut runtime = runtime_with_db("postgres://db/plex");
+        runtime.locks_provider = Some(sqlite_provider("/app/data/locks.db"));
+        runtime.keyvalue_provider = Some(sqlite_provider("/app/data/keyvalue.db"));
+        runtime.tuplespace_provider = Some(sqlite_provider("/app/data/tuplespace.db"));
         assert_eq!(
-            url,
-            format!(
-                "sqlite://{}/db/plexspaces-journal-node-1.db?mode=rwc",
-                expected_base_dir
-            )
+            node_local_store_families(&runtime),
+            vec!["locks", "keyvalue", "tuplespace"]
         );
+
+        runtime.keyvalue_provider = None;
+        runtime.tuplespace_provider = Some(sqlite_provider(":memory:"));
+        assert_eq!(node_local_store_families(&runtime), vec!["locks"]);
+    }
+
+    /// The shipped config/release.yaml spells its SQLite files as connection strings under
+    /// `postgres:`; they are node-local all the same.
+    #[test]
+    fn a_sqlite_connection_string_under_the_postgres_key_counts_as_a_file() {
+        use plexspaces_proto::storage::v1::{
+            storage_provider_config::Config, SharedDbConfig, StorageProvider,
+            StorageProviderConfig,
+        };
+        let by_url = |url: &str| StorageProviderConfig {
+            provider: StorageProvider::StorageProviderSqlite as i32,
+            config: Some(Config::Postgres(SharedDbConfig {
+                connection_string: url.to_string(),
+                ..Default::default()
+            })),
+        };
+        let mut runtime = runtime_with_db("postgres://db/plex");
+        runtime.locks_provider = Some(by_url("sqlite:///app/data/locks.db"));
+        runtime.keyvalue_provider = Some(by_url("postgres://db/kv"));
+        runtime.tuplespace_provider = Some(by_url("sqlite::memory:"));
+
+        assert_eq!(node_local_store_families(&runtime), vec!["locks"]);
+    }
+
+    #[test]
+    fn no_warning_when_the_shared_db_is_sqlite_or_no_family_uses_a_file() {
+        let mut sqlite_shared = runtime_with_db("sqlite:///app/data/plexspaces.db");
+        sqlite_shared.locks_provider = Some(sqlite_provider("/app/data/locks.db"));
+        assert!(node_local_store_families(&sqlite_shared).is_empty());
+
+        assert!(node_local_store_families(&runtime_with_db("postgres://db/plex")).is_empty());
+        assert!(node_local_store_families(&Default::default()).is_empty());
+    }
+
+    #[test]
+    fn mtls_paths_from_the_environment_only_fill_blank_config_values() {
+        use plexspaces_proto::node::v1::SecurityConfig;
+        use plexspaces_proto::security::v1::MtlsConfig;
+        let env = EnvConfig {
+            mtls_ca_cert: Some("/env/ca.crt".into()),
+            mtls_server_cert: Some("/env/server.crt".into()),
+            mtls_server_key: Some("/env/server.key".into()),
+            mtls_cert_dir: Some("/env/certs".into()),
+            ..env_config(0)
+        };
+        let mut security = SecurityConfig {
+            mtls: Some(MtlsConfig {
+                ca_certificate_path: "/config/ca.crt".into(),
+                server_certificate_path: "  ".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        apply_security_overrides(&mut security, &env);
+
+        let mtls = security.mtls.unwrap();
+        assert_eq!(mtls.ca_certificate_path, "/config/ca.crt");
+        assert_eq!(mtls.server_certificate_path, "/env/server.crt");
+        assert_eq!(mtls.server_key_path, "/env/server.key");
+        assert_eq!(mtls.cert_dir, "/env/certs");
+    }
+
+    #[test]
+    #[serial]
+    fn config_then_env_prefers_a_non_blank_config_value() {
+        env::set_var("TEST_CONFIG_THEN_ENV", "from-env");
+        let configured = config_then_env("from-config", "TEST_CONFIG_THEN_ENV");
+        let blank = config_then_env("  ", "TEST_CONFIG_THEN_ENV");
+        env::remove_var("TEST_CONFIG_THEN_ENV");
+
+        assert_eq!(configured, "from-config");
+        assert_eq!(blank, "from-env");
+        assert_eq!(config_then_env("", "TEST_CONFIG_THEN_ENV"), "");
+    }
+
+    #[test]
+    #[serial]
+    fn config_then_env_returns_trimmed_values_from_either_source() {
+        env::set_var("TEST_CONFIG_THEN_ENV_TRIM", "  /from/env  ");
+        let from_config = config_then_env("  /from/config\n", "TEST_CONFIG_THEN_ENV_TRIM");
+        let from_env = config_then_env("", "TEST_CONFIG_THEN_ENV_TRIM");
+        env::set_var("TEST_CONFIG_THEN_ENV_TRIM", "   ");
+        let blank_env = config_then_env("", "TEST_CONFIG_THEN_ENV_TRIM");
+        env::remove_var("TEST_CONFIG_THEN_ENV_TRIM");
+
+        assert_eq!(from_config, "/from/config");
+        assert_eq!(from_env, "/from/env");
+        assert_eq!(blank_env, "", "a whitespace-only variable is not a value");
+    }
+
+    #[test]
+    fn fill_blank_uses_the_same_rule_as_config_then_env() {
+        let env_value = Some("  /from/env ".to_string());
+        let mut blank = " ".to_string();
+        fill_blank(&mut blank, &env_value);
+        let mut configured = " /from/config ".to_string();
+        fill_blank(&mut configured, &env_value);
+        let mut unset = String::new();
+        fill_blank(&mut unset, &None);
+
+        assert_eq!(blank, "/from/env");
+        assert_eq!(configured, "/from/config");
+        assert_eq!(unset, "");
     }
 
     #[test]
@@ -1088,46 +1319,6 @@ mod tests {
     }
 
     #[test]
-    fn test_env_config_priority_order() {
-        // Test the EnvConfig structure directly
-        // EnvConfig.from_env() reads env vars, but we test the priority logic here
-
-        // Priority should be: Env var > Config file > Default
-        // This test verifies the logic without actually modifying process env
-
-        let config = EnvConfig {
-            node_id: Some("env-node".to_string()),
-            listen_addr: None, // Not set in "env"
-            grpc_address: None,
-            cluster_name: None,
-            wasm_apps_dir: Some("/env/apps".to_string()),
-            save_wasm_apps: false,
-            base_dir: Some("/env/base".to_string()),
-            database_url: Some("sqlite::memory:".to_string()),
-            jwt_secret: None,
-            auth_disabled: true,
-            test_mode: false,
-            mtls_ca_cert: None,
-            mtls_server_cert: None,
-            mtls_server_key: None,
-            mtls_cert_dir: None,
-            redis_url: None,
-            release_config_path: None,
-            static_dirs: vec![],
-            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
-        };
-
-        // Verify EnvConfig fields
-        assert_eq!(config.node_id, Some("env-node".to_string()));
-        assert_eq!(config.base_dir, Some("/env/base".to_string()));
-        assert_eq!(config.database_url, Some("sqlite::memory:".to_string()));
-        assert!(config.auth_disabled);
-
-        // Verify is_auth_disabled helper
-        assert!(config.is_auth_disabled());
-    }
-
-    #[test]
     #[serial]
     fn test_initialize_creates_directories() {
         use plexspaces_proto::node::v1::ReleaseSpec;
@@ -1157,7 +1348,6 @@ mod tests {
         use plexspaces_proto::security::v1::JwtConfig;
 
         env::set_var("PLEXSPACES_DISABLE_AUTH", "1");
-        env::set_var("PLEXSPACES_JWT_SECRET", "test-secret-123");
 
         let mut spec = ReleaseSpec {
             runtime: Some(RuntimeConfig {
@@ -1166,7 +1356,6 @@ mod tests {
                     oidc: None,
                     jwt: Some(JwtConfig {
                         enable_jwt: true,
-                        secret: String::new(),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -1183,38 +1372,8 @@ mod tests {
         // Auth should be disabled via env var
         assert!(security.disable_auth);
 
-        // JWT secret should be set via env var
-        assert_eq!(security.jwt.as_ref().unwrap().secret, "test-secret-123");
-
         // Cleanup
         env::remove_var("PLEXSPACES_DISABLE_AUTH");
-        env::remove_var("PLEXSPACES_JWT_SECRET");
-    }
-
-    #[test]
-    fn test_initialize_locks_provider_logic() {
-        use plexspaces_proto::storage::v1::StorageProvider;
-
-        // Test the locks_provider logic directly via EnvConfig
-        // This avoids env var pollution from parallel tests
-
-        // Case 1: No Redis URL -> should use SQLite
-        let config_no_redis = EnvConfig {
-            redis_url: None,
-            ..Default::default()
-        };
-        assert!(config_no_redis.redis_url.is_none());
-
-        // Case 2: Redis URL set -> should use Redis
-        let config_with_redis = EnvConfig {
-            redis_url: Some("redis://localhost:6379".to_string()),
-            ..Default::default()
-        };
-        assert!(config_with_redis.redis_url.is_some());
-
-        // Verify StorageProvider enum values match expectations
-        assert_eq!(StorageProvider::StorageProviderSqlite as i32, 2);
-        assert_eq!(StorageProvider::StorageProviderRedis as i32, 3);
     }
 
     #[test]

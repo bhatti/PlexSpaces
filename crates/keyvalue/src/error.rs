@@ -16,92 +16,116 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Error types for KeyValue operations.
+//! Error construction shared by the key-value backends.
+//!
+//! Backends return [`KeyValueStoreError`]; these helpers keep the mapping from backend errors
+//! in one place so each call site only names the operation that failed.
 
-use thiserror::Error;
+use plexspaces_common::KeyValueStoreError;
+#[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend", feature = "blob-backend"))]
+use plexspaces_common::{RequestContext, RequestContextExt};
+#[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend", feature = "blob-backend"))]
+use std::fmt::Display;
 
-/// Result type for KeyValue operations.
-pub type KVResult<T> = Result<T, KVError>;
-
-/// Errors that can occur during KeyValue operations.
-#[derive(Error, Debug)]
-pub enum KVError {
-    /// Key not found
-    #[error("Key not found: {0}")]
-    KeyNotFound(String),
-
-    /// Invalid key format
-    #[error("Invalid key format: {0}")]
-    InvalidKey(String),
-
-    /// Invalid value format
-    #[error("Invalid value format: {0}")]
-    InvalidValue(String),
-
-    /// Backend error (database, network, etc.)
-    #[error("Backend error: {0}")]
-    BackendError(String),
-
-    /// Serialization error
-    #[error("Serialization error: {0}")]
-    SerializationError(String),
-
-    /// Deserialization error
-    #[error("Deserialization error: {0}")]
-    DeserializationError(String),
-
-    /// TTL error
-    #[error("TTL error: {0}")]
-    TTLError(String),
-
-    /// Watch error
-    #[error("Watch error: {0}")]
-    WatchError(String),
-
-    /// CAS failure (value didn't match)
-    #[error("CAS operation failed: expected value didn't match")]
-    CASFailed,
-
-    /// Configuration error
-    #[error("Configuration error: {0}")]
-    ConfigError(String),
-
-    /// IO error
-    #[error("IO error: {0}")]
-    IOError(#[from] std::io::Error),
-
-    /// Storage error (for blob backend)
-    #[error("Storage error: {0}")]
-    StorageError(String),
-
-    /// Operation not supported
-    #[error("Operation not supported: {0}")]
-    NotSupported(String),
+#[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend", feature = "blob-backend"))]
+/// Maps a backend error to [`KeyValueStoreError::StorageError`], prefixed with `context`.
+pub(crate) fn storage_error<E: Display>(context: &'static str) -> impl Fn(E) -> KeyValueStoreError {
+    move |e| KeyValueStoreError::StorageError(format!("{context}: {e}"))
 }
 
-#[cfg(feature = "blob-backend")]
-impl From<object_store::Error> for KVError {
-    fn from(err: object_store::Error) -> Self {
-        KVError::StorageError(err.to_string())
+/// Every key belongs to a tenant, so an operation without one is refused before it reaches the
+/// backend, where an empty tenant would share one key space with every caller that forgot to
+/// set it.
+///
+/// # Errors
+/// [`KeyValueStoreError::StorageError`] when the context carries no tenant.
+#[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend", feature = "blob-backend"))]
+pub(crate) fn require_tenant(ctx: &RequestContext) -> Result<(), KeyValueStoreError> {
+    if ctx.tenant_id().is_empty() {
+        return Err(KeyValueStoreError::StorageError(
+            "key-value access requires a non-empty tenant_id".to_string(),
+        ));
     }
+    Ok(())
 }
 
-impl From<serde_json::Error> for KVError {
-    fn from(err: serde_json::Error) -> Self {
-        KVError::SerializationError(err.to_string())
-    }
+/// A configuration problem (missing section, backend not compiled in).
+pub(crate) fn config_error(message: impl Into<String>) -> KeyValueStoreError {
+    KeyValueStoreError::StorageError(format!("configuration: {}", message.into()))
 }
 
-#[cfg(feature = "sql-backend")]
-impl From<sqlx::Error> for KVError {
-    fn from(err: sqlx::Error) -> Self {
-        KVError::BackendError(format!("SQL error: {}", err))
-    }
+#[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend", feature = "blob-backend"))]
+/// Decodes a stored counter (8-byte big-endian `i64`).
+pub(crate) fn decode_counter(bytes: &[u8]) -> Result<i64, KeyValueStoreError> {
+    let array: [u8; 8] = bytes.try_into().map_err(|_| {
+        KeyValueStoreError::SerializationError(format!(
+            "expected an 8-byte counter, found {} bytes",
+            bytes.len()
+        ))
+    })?;
+    Ok(i64::from_be_bytes(array))
 }
+
+#[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend", feature = "blob-backend"))]
+/// The error for a counter that would leave the `i64` range. It is a [`KeyValueStoreError::SerializationError`]
+/// (the stored value cannot take the update) so callers see a precondition failure, not a storage fault.
+pub(crate) fn counter_overflow() -> KeyValueStoreError {
+    KeyValueStoreError::SerializationError(COUNTER_OVERFLOW.to_string())
+}
+
+#[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend", feature = "blob-backend"))]
+/// Message of [`counter_overflow`]; the Redis script uses the same text for its error reply.
+pub(crate) const COUNTER_OVERFLOW: &str = "counter overflow";
 
 #[cfg(feature = "redis-backend")]
-impl From<redis::RedisError> for KVError {
-    fn from(err: redis::RedisError) -> Self {
-        KVError::BackendError(format!("Redis error: {}", err))
+/// Seconds a TTL lasts, rounded up so sub-second TTLs are not already expired; zero stays zero.
+pub(crate) fn ttl_secs(ttl: std::time::Duration) -> u64 {
+    ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0)
+}
+
+#[cfg(any(feature = "sql-backend", feature = "ddb-backend", feature = "blob-backend"))]
+/// Epoch second at which a TTL starting now ends, rounded up so the key lives at least `ttl`
+/// (clocks tick in whole seconds, so truncating "now" would shorten it by up to a second). A
+/// zero TTL ends now, i.e. is already expired.
+pub(crate) fn expiry_epoch_secs(ttl: std::time::Duration) -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let end = if ttl.is_zero() { now.as_secs() } else { (now + ttl).as_secs() + u64::from((now + ttl).subsec_nanos() > 0) };
+    i64::try_from(end).unwrap_or(i64::MAX)
+}
+
+#[cfg(all(test, any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend", feature = "blob-backend")))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend", feature = "blob-backend"))]
+    #[test]
+    fn counters_round_trip_and_reject_other_lengths() {
+        assert_eq!(decode_counter(&(-7i64).to_be_bytes()).unwrap(), -7);
+        assert!(decode_counter(b"abc").is_err());
+    }
+
+    #[test]
+    fn counter_overflow_is_not_a_storage_fault() {
+        assert!(matches!(counter_overflow(), KeyValueStoreError::SerializationError(m) if m == COUNTER_OVERFLOW));
+    }
+
+    #[cfg(any(feature = "sql-backend", feature = "ddb-backend", feature = "blob-backend"))]
+    #[test]
+    fn expiry_is_at_least_the_ttl_away_and_zero_is_now() {
+        let now = chrono::Utc::now().timestamp();
+        assert!(expiry_epoch_secs(Duration::from_secs(1)) >= now + 1);
+        assert!(expiry_epoch_secs(Duration::ZERO) <= chrono::Utc::now().timestamp());
+    }
+
+    #[cfg(feature = "redis-backend")]
+    #[test]
+    fn ttl_rounds_up_to_whole_seconds() {
+        assert_eq!(ttl_secs(Duration::ZERO), 0);
+        assert_eq!(ttl_secs(Duration::from_millis(1)), 1);
+        assert_eq!(ttl_secs(Duration::from_millis(1500)), 2);
+        assert_eq!(ttl_secs(Duration::from_secs(3)), 3);
     }
 }

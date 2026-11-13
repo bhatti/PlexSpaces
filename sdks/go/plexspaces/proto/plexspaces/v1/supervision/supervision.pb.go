@@ -135,6 +135,7 @@ package supervisionv1
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
 	v1 "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1"
+	mailbox "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/mailbox"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -674,8 +675,12 @@ type ChildSpec struct {
 	Metadata map[string]string `protobuf:"bytes,10,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Exponential backoff config (when restart = RESTART_POLICY_EXPONENTIAL_BACKOFF)
 	ExponentialBackoff *v1.RetryPolicy `protobuf:"bytes,11,opt,name=exponential_backoff,json=exponentialBackoff,proto3,oneof" json:"exponential_backoff,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Per-actor mailbox configuration. When unset, inherits the node default (IN_MEMORY).
+	// Set channel_provider = SQLITE or POSTGRES to use the shared node DB pool for
+	// a durable, DB-backed mailbox (no per-actor pool; uses node-wide shared connection).
+	MailboxConfig *mailbox.MailboxConfig `protobuf:"bytes,12,opt,name=mailbox_config,json=mailboxConfig,proto3,oneof" json:"mailbox_config,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ChildSpec) Reset() {
@@ -778,6 +783,13 @@ func (x *ChildSpec) GetExponentialBackoff() *v1.RetryPolicy {
 	return nil
 }
 
+func (x *ChildSpec) GetMailboxConfig() *mailbox.MailboxConfig {
+	if x != nil {
+		return x.MailboxConfig
+	}
+	return nil
+}
+
 // Supervisor specification (canonical definition)
 //
 // Used everywhere supervision trees are configured: application deployment,
@@ -788,7 +800,7 @@ type SupervisorSpec struct {
 	Strategy SupervisionStrategy `protobuf:"varint,1,opt,name=strategy,proto3,enum=plexspaces.supervision.v1.SupervisionStrategy" json:"strategy,omitempty"`
 	// Maximum restart intensity (max restarts in period)
 	MaxRestarts uint32 `protobuf:"varint,2,opt,name=max_restarts,json=maxRestarts,proto3" json:"max_restarts,omitempty"` // 1 to 1000 restarts
-	// Time window for restart counting
+	// Time window for restart counting (default when unset: 60 seconds)
 	MaxRestartWindow *durationpb.Duration `protobuf:"bytes,3,opt,name=max_restart_window,json=maxRestartWindow,proto3" json:"max_restart_window,omitempty"` // 1 second to 1 hour
 	// Child specifications
 	Children []*ChildSpec `protobuf:"bytes,4,rep,name=children,proto3" json:"children,omitempty"` // Max 1000 children
@@ -1145,9 +1157,11 @@ func (x *RestartEvent) GetStrategy() SupervisionStrategy {
 // - High adaptation count indicates unstable failure patterns
 //
 // ### Failure Patterns
-// - **failure_patterns**: Map of error reasons → occurrence count
-// - Enables root cause analysis: "80% of failures are 'database timeout'"
-// - Helps prioritize fixes for most common failures
+//   - **failure_patterns**: Map of exit-reason kind (`ExitReason` enum name, for example
+//     "EXIT_REASON_ERROR") → occurrence count
+//   - The key set is closed, so a crash message cannot grow the map; the full reason text is
+//     carried by the CHILD_FAILED supervisor event and the logs
+//   - Shows whether failures are errors, kills or linked exits
 //
 // ## Usage Examples
 //
@@ -1165,9 +1179,9 @@ func (x *RestartEvent) GetStrategy() SupervisionStrategy {
 // ```rust
 // let stats = supervisor.stats().await;
 //
-//	for (reason, count) in stats.failure_patterns {
+//	for (kind, count) in stats.failure_patterns {
 //	    if count > 10 {
-//	        println!("Common failure: {} ({} times)", reason, count);
+//	        println!("Common failure kind: {} ({} times)", kind, count);
 //	    }
 //	}
 //
@@ -1215,15 +1229,11 @@ type SupervisorStats struct {
 	// from failure patterns and switched strategies. Only increments
 	// for Adaptive strategy; always 0 for static strategies.
 	StrategyAdaptations uint32 `protobuf:"varint,4,opt,name=strategy_adaptations,json=strategyAdaptations,proto3" json:"strategy_adaptations,omitempty"` // Max 10K adaptations
-	// Failure pattern histogram: error reason → count
+	// Failure pattern histogram: exit-reason kind → count
 	//
-	// Maps failure reasons (error messages) to their occurrence count.
-	// Enables root cause analysis:
-	// - "database_timeout": 50 → Database connection issues
-	// - "out_of_memory": 10 → Resource exhaustion
-	// - "panic": 5 → Code bugs
-	//
-	// Use this to prioritize fixes for most common failure modes.
+	// Keys are `ExitReason` enum names (for example "EXIT_REASON_ERROR",
+	// "EXIT_REASON_KILLED"), a closed set; the free-form reason text is never a key.
+	// The text is carried by the CHILD_FAILED supervisor event and the logs.
 	FailurePatterns map[string]uint32 `protobuf:"bytes,5,rep,name=failure_patterns,json=failurePatterns,proto3" json:"failure_patterns,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
@@ -1578,9 +1588,9 @@ var File_plexspaces_v1_supervision_supervision_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_supervision_supervision_proto_rawDesc = "" +
 	"\n" +
-	"+plexspaces/v1/supervision/supervision.proto\x12\x19plexspaces.supervision.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1aplexspaces/v1/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"5\n" +
+	"+plexspaces/v1/supervision/supervision.proto\x12\x19plexspaces.supervision.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1aplexspaces/v1/common.proto\x1a#plexspaces/v1/mailbox/mailbox.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"5\n" +
 	"\x0eAdaptiveConfig\x12#\n" +
-	"\rlearning_rate\x18\x01 \x01(\x01R\flearningRate\"\xd7\x06\n" +
+	"\rlearning_rate\x18\x01 \x01(\x01R\flearningRate\"\xbc\a\n" +
 	"\tChildSpec\x12J\n" +
 	"\x0eactor_identity\x18\x01 \x01(\v2#.plexspaces.common.v1.ActorIdentityR\ractorIdentity\x12\x1c\n" +
 	"\x04role\x18\x02 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x01R\x04role\x12B\n" +
@@ -1594,7 +1604,8 @@ const file_plexspaces_v1_supervision_supervision_proto_rawDesc = "" +
 	"\rbehavior_kind\x18\b \x01(\tH\x01R\fbehaviorKind\x88\x01\x01\x12N\n" +
 	"\bmetadata\x18\n" +
 	" \x03(\v22.plexspaces.supervision.v1.ChildSpec.MetadataEntryR\bmetadata\x12W\n" +
-	"\x13exponential_backoff\x18\v \x01(\v2!.plexspaces.common.v1.RetryPolicyH\x02R\x12exponentialBackoff\x88\x01\x01\x1a7\n" +
+	"\x13exponential_backoff\x18\v \x01(\v2!.plexspaces.common.v1.RetryPolicyH\x02R\x12exponentialBackoff\x88\x01\x01\x12P\n" +
+	"\x0emailbox_config\x18\f \x01(\v2$.plexspaces.mailbox.v1.MailboxConfigH\x03R\rmailboxConfig\x88\x01\x01\x1a7\n" +
 	"\tArgsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a;\n" +
@@ -1603,7 +1614,8 @@ const file_plexspaces_v1_supervision_supervision_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\r\n" +
 	"\v_supervisorB\x10\n" +
 	"\x0e_behavior_kindB\x16\n" +
-	"\x14_exponential_backoff\"\x9d\x04\n" +
+	"\x14_exponential_backoffB\x11\n" +
+	"\x0f_mailbox_config\"\x9d\x04\n" +
 	"\x0eSupervisorSpec\x12J\n" +
 	"\bstrategy\x18\x01 \x01(\x0e2..plexspaces.supervision.v1.SupervisionStrategyR\bstrategy\x12-\n" +
 	"\fmax_restarts\x18\x02 \x01(\rB\n" +
@@ -1771,7 +1783,8 @@ var file_plexspaces_v1_supervision_supervision_proto_goTypes = []any{
 	(*durationpb.Duration)(nil),   // 23: google.protobuf.Duration
 	(*v1.Facet)(nil),              // 24: plexspaces.common.v1.Facet
 	(*v1.RetryPolicy)(nil),        // 25: plexspaces.common.v1.RetryPolicy
-	(*timestamppb.Timestamp)(nil), // 26: google.protobuf.Timestamp
+	(*mailbox.MailboxConfig)(nil), // 26: plexspaces.mailbox.v1.MailboxConfig
+	(*timestamppb.Timestamp)(nil), // 27: google.protobuf.Timestamp
 }
 var file_plexspaces_v1_supervision_supervision_proto_depIdxs = []int32{
 	22, // 0: plexspaces.supervision.v1.ChildSpec.actor_identity:type_name -> plexspaces.common.v1.ActorIdentity
@@ -1782,32 +1795,33 @@ var file_plexspaces_v1_supervision_supervision_proto_depIdxs = []int32{
 	24, // 5: plexspaces.supervision.v1.ChildSpec.facets:type_name -> plexspaces.common.v1.Facet
 	18, // 6: plexspaces.supervision.v1.ChildSpec.metadata:type_name -> plexspaces.supervision.v1.ChildSpec.MetadataEntry
 	25, // 7: plexspaces.supervision.v1.ChildSpec.exponential_backoff:type_name -> plexspaces.common.v1.RetryPolicy
-	0,  // 8: plexspaces.supervision.v1.SupervisorSpec.strategy:type_name -> plexspaces.supervision.v1.SupervisionStrategy
-	23, // 9: plexspaces.supervision.v1.SupervisorSpec.max_restart_window:type_name -> google.protobuf.Duration
-	7,  // 10: plexspaces.supervision.v1.SupervisorSpec.children:type_name -> plexspaces.supervision.v1.ChildSpec
-	19, // 11: plexspaces.supervision.v1.SupervisorSpec.metadata:type_name -> plexspaces.supervision.v1.SupervisorSpec.MetadataEntry
-	6,  // 12: plexspaces.supervision.v1.SupervisorSpec.adaptive:type_name -> plexspaces.supervision.v1.AdaptiveConfig
-	8,  // 13: plexspaces.supervision.v1.SupervisorState.spec:type_name -> plexspaces.supervision.v1.SupervisorSpec
-	10, // 14: plexspaces.supervision.v1.SupervisorState.children:type_name -> plexspaces.supervision.v1.ChildState
-	11, // 15: plexspaces.supervision.v1.SupervisorState.restart_history:type_name -> plexspaces.supervision.v1.RestartEvent
-	7,  // 16: plexspaces.supervision.v1.ChildState.spec:type_name -> plexspaces.supervision.v1.ChildSpec
-	2,  // 17: plexspaces.supervision.v1.ChildState.status:type_name -> plexspaces.supervision.v1.ChildStatus
-	26, // 18: plexspaces.supervision.v1.ChildState.started_at:type_name -> google.protobuf.Timestamp
-	26, // 19: plexspaces.supervision.v1.ChildState.last_restart:type_name -> google.protobuf.Timestamp
-	26, // 20: plexspaces.supervision.v1.RestartEvent.timestamp:type_name -> google.protobuf.Timestamp
-	0,  // 21: plexspaces.supervision.v1.RestartEvent.strategy:type_name -> plexspaces.supervision.v1.SupervisionStrategy
-	20, // 22: plexspaces.supervision.v1.SupervisorStats.failure_patterns:type_name -> plexspaces.supervision.v1.SupervisorStats.FailurePatternsEntry
-	4,  // 23: plexspaces.supervision.v1.SupervisorEvent.event_type:type_name -> plexspaces.supervision.v1.SupervisorEventType
-	0,  // 24: plexspaces.supervision.v1.SupervisorEvent.new_strategy:type_name -> plexspaces.supervision.v1.SupervisionStrategy
-	2,  // 25: plexspaces.supervision.v1.ChildInfo.status:type_name -> plexspaces.supervision.v1.ChildStatus
-	5,  // 26: plexspaces.supervision.v1.SupervisionError.code:type_name -> plexspaces.supervision.v1.SupervisionErrorCode
-	21, // 27: plexspaces.supervision.v1.SupervisionError.context:type_name -> plexspaces.supervision.v1.SupervisionError.ContextEntry
-	26, // 28: plexspaces.supervision.v1.SupervisionError.timestamp:type_name -> google.protobuf.Timestamp
-	29, // [29:29] is the sub-list for method output_type
-	29, // [29:29] is the sub-list for method input_type
-	29, // [29:29] is the sub-list for extension type_name
-	29, // [29:29] is the sub-list for extension extendee
-	0,  // [0:29] is the sub-list for field type_name
+	26, // 8: plexspaces.supervision.v1.ChildSpec.mailbox_config:type_name -> plexspaces.mailbox.v1.MailboxConfig
+	0,  // 9: plexspaces.supervision.v1.SupervisorSpec.strategy:type_name -> plexspaces.supervision.v1.SupervisionStrategy
+	23, // 10: plexspaces.supervision.v1.SupervisorSpec.max_restart_window:type_name -> google.protobuf.Duration
+	7,  // 11: plexspaces.supervision.v1.SupervisorSpec.children:type_name -> plexspaces.supervision.v1.ChildSpec
+	19, // 12: plexspaces.supervision.v1.SupervisorSpec.metadata:type_name -> plexspaces.supervision.v1.SupervisorSpec.MetadataEntry
+	6,  // 13: plexspaces.supervision.v1.SupervisorSpec.adaptive:type_name -> plexspaces.supervision.v1.AdaptiveConfig
+	8,  // 14: plexspaces.supervision.v1.SupervisorState.spec:type_name -> plexspaces.supervision.v1.SupervisorSpec
+	10, // 15: plexspaces.supervision.v1.SupervisorState.children:type_name -> plexspaces.supervision.v1.ChildState
+	11, // 16: plexspaces.supervision.v1.SupervisorState.restart_history:type_name -> plexspaces.supervision.v1.RestartEvent
+	7,  // 17: plexspaces.supervision.v1.ChildState.spec:type_name -> plexspaces.supervision.v1.ChildSpec
+	2,  // 18: plexspaces.supervision.v1.ChildState.status:type_name -> plexspaces.supervision.v1.ChildStatus
+	27, // 19: plexspaces.supervision.v1.ChildState.started_at:type_name -> google.protobuf.Timestamp
+	27, // 20: plexspaces.supervision.v1.ChildState.last_restart:type_name -> google.protobuf.Timestamp
+	27, // 21: plexspaces.supervision.v1.RestartEvent.timestamp:type_name -> google.protobuf.Timestamp
+	0,  // 22: plexspaces.supervision.v1.RestartEvent.strategy:type_name -> plexspaces.supervision.v1.SupervisionStrategy
+	20, // 23: plexspaces.supervision.v1.SupervisorStats.failure_patterns:type_name -> plexspaces.supervision.v1.SupervisorStats.FailurePatternsEntry
+	4,  // 24: plexspaces.supervision.v1.SupervisorEvent.event_type:type_name -> plexspaces.supervision.v1.SupervisorEventType
+	0,  // 25: plexspaces.supervision.v1.SupervisorEvent.new_strategy:type_name -> plexspaces.supervision.v1.SupervisionStrategy
+	2,  // 26: plexspaces.supervision.v1.ChildInfo.status:type_name -> plexspaces.supervision.v1.ChildStatus
+	5,  // 27: plexspaces.supervision.v1.SupervisionError.code:type_name -> plexspaces.supervision.v1.SupervisionErrorCode
+	21, // 28: plexspaces.supervision.v1.SupervisionError.context:type_name -> plexspaces.supervision.v1.SupervisionError.ContextEntry
+	27, // 29: plexspaces.supervision.v1.SupervisionError.timestamp:type_name -> google.protobuf.Timestamp
+	30, // [30:30] is the sub-list for method output_type
+	30, // [30:30] is the sub-list for method input_type
+	30, // [30:30] is the sub-list for extension type_name
+	30, // [30:30] is the sub-list for extension extendee
+	0,  // [0:30] is the sub-list for field type_name
 }
 
 func init() { file_plexspaces_v1_supervision_supervision_proto_init() }

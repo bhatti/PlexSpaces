@@ -30,33 +30,29 @@
 //!   - Slower, requires WASM runtime
 
 use async_trait::async_trait;
+use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::Message;
-use plexspaces_actor::{Actor, ActorBuilder};
+use plexspaces_actor::ActorBuilder;
 use plexspaces_actor::{Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType};
-use plexspaces_actor::{ActorRegistry, RequestContext, ServiceLocator};
 use plexspaces_journaling::VirtualActorFacet;
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::application::v1::{
-    application_service_server::ApplicationService, ApplicationSpec, ApplicationType,
-    ShutdownStrategy,
+    ApplicationSpec, ApplicationType,
 };
-use plexspaces_proto::common::v1::ActorIdentity;
 use plexspaces_proto::supervision::v1::{
     ChildSpec, RestartPolicy, SupervisionStrategy, SupervisorSpec,
 };
 use plexspaces_proto::v1::common::Facet;
-use plexspaces_services::application_service::ApplicationServiceImpl;
 use prost_types::Duration as ProstDuration;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::task::yield_now;
 use tokio::time::{timeout, Duration};
-use tonic::Request;
 
 use super::test_helpers::{
-    app_request_with_tenant, lookup_actor_ref, spawn_actor_helper, test_runtime_actor_id,
+    lookup_actor_ref, spawn_actor_helper, test_runtime_actor_id, wait_until_registered,
 };
 use plexspaces_test_utils::messages::create_test_message;
 
@@ -139,8 +135,14 @@ impl GenServer for TestActor {
 /// Create a test node WITHOUT server (for unit tests)
 /// - Services initialized but no gRPC server
 /// - Fast, no network dependencies
-async fn create_test_node() -> Arc<Node> {
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+async fn create_test_node() -> (TestDb, Arc<Node>) {
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let node_clone = node.clone();
     node_clone
         .initialize_services()
@@ -150,84 +152,16 @@ async fn create_test_node() -> Arc<Node> {
     for _ in 0..5 {
         yield_now().await;
     }
-    node
+    (test_db, node)
 }
 
-/// Helper to wait for actors to be registered (yield-based polling, no sleep)
-async fn wait_for_actors_registered(
-    node: &Node,
-    expected_actor_ids: &[ActorId],
-    timeout_duration: Duration,
-) -> bool {
-    let registry = node
-        .service_locator()
-        .actor_registry()
-        .await
-        .expect("ActorRegistry not found");
-
-    let start = std::time::Instant::now();
-    let mut attempts = 0;
-
-    while start.elapsed() < timeout_duration {
-        let registered_ids = registry.registered_actor_ids().await;
-        let expected_set: std::collections::HashSet<ActorId> =
-            expected_actor_ids.iter().cloned().collect();
-        let registered_set: std::collections::HashSet<ActorId> =
-            registered_ids.iter().cloned().collect();
-
-        if expected_set.is_subset(&registered_set) {
-            return true;
-        }
-        drop(registered_ids);
-
-        attempts += 1;
-        if attempts > 1000 {
-            break; // Prevent infinite loops
-        }
-
-        yield_now().await;
-    }
-
-    false
-}
-
-/// Helper to wait for eager actors to be active
-async fn wait_for_eager_actors_active(
-    node: &Node,
-    expected_actor_ids: &[ActorId],
-    timeout_duration: Duration,
-) -> bool {
-    let registry = node
-        .service_locator()
-        .actor_registry()
-        .await
-        .expect("ActorRegistry not found");
-
-    let start = std::time::Instant::now();
-    let mut attempts = 0;
-
-    while start.elapsed() < timeout_duration {
-        let mut all_active = true;
-        for actor_id in expected_actor_ids {
-            if !registry.is_actor_activated(actor_id).await {
-                all_active = false;
-                break;
-            }
-        }
-
-        if all_active {
-            return true;
-        }
-
-        attempts += 1;
-        if attempts > 1000 {
-            break;
-        }
-
-        yield_now().await;
-    }
-
-    false
+/// Waits until all of `expected_actor_ids` are registered, woken by the registry's lifecycle
+/// events (see [`wait_until_registered`] for the hang guard).
+async fn wait_for_actors_registered(node: &Node, expected_actor_ids: &[ActorId]) -> bool {
+    wait_until_registered(node, |registered| {
+        expected_actor_ids.iter().all(|expected| registered.contains(expected))
+    })
+    .await
 }
 
 /// Create a minimal WASM module for testing
@@ -257,8 +191,8 @@ fn create_virtual_actor_facet(activation_strategy: &str) -> Facet {
 /// UNIT TEST: Eager virtual actors should activate immediately
 #[tokio::test]
 async fn test_eager_virtual_actors_activation() {
-    timeout(Duration::from_secs(2), async {
-        let node = create_test_node().await;
+    timeout(Duration::from_secs(30), async {
+        let (_db, node) = create_test_node().await;
         let node_id = node.id().as_str();
 
         // Register eager virtual actor directly
@@ -266,7 +200,10 @@ async fn test_eager_virtual_actors_activation() {
         let behavior = Box::new(TestActor);
         let actor = ActorBuilder::new(behavior)
             .with_name(actor_id_1.name().to_string())
-            .build()
+            .build(
+                std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                "unassigned",
+            )
             .await
             .unwrap();
 
@@ -274,14 +211,14 @@ async fn test_eager_virtual_actors_activation() {
             "idle_timeout": "5m",
             "activation_strategy": "eager"
         });
-        let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config, 100));
+        let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config, 100).unwrap());
         actor.attach_facet(virtual_facet).await.unwrap();
 
         let _actor_ref_1 = spawn_actor_helper(&node, actor).await.unwrap();
 
         // Wait for actor to be registered and active
         let registered =
-            wait_for_actors_registered(&node, &[actor_id_1.clone()], Duration::from_secs(1)).await;
+            wait_for_actors_registered(&node, &[actor_id_1.clone()]).await;
         assert!(registered, "Eager virtual actor should be registered");
 
         // Check if eager actor is active (should activate immediately)
@@ -291,7 +228,8 @@ async fn test_eager_virtual_actors_activation() {
             .await
             .expect("ActorRegistry not found");
 
-        let active = registry.is_actor_activated(&actor_id_1).await;
+        let active = registry
+            .is_actor_activated(&super::test_helpers::helper_ctx(&actor_id_1), &actor_id_1).await;
         assert!(active, "Eager virtual actor should be active");
 
         // Verify actor is accessible
@@ -308,8 +246,8 @@ async fn test_eager_virtual_actors_activation() {
 /// UNIT TEST: Lazy virtual actors should be registered but not active until first message
 #[tokio::test]
 async fn test_lazy_virtual_actors_registration() {
-    timeout(Duration::from_secs(2), async {
-        let node = create_test_node().await;
+    timeout(Duration::from_secs(30), async {
+        let (_db, node) = create_test_node().await;
         let node_id = node.id().as_str();
 
         // Register lazy virtual actor directly
@@ -317,7 +255,10 @@ async fn test_lazy_virtual_actors_registration() {
         let behavior = Box::new(TestActor);
         let actor = ActorBuilder::new(behavior)
             .with_name(actor_id.name().to_string())
-            .build()
+            .build(
+                std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                "unassigned",
+            )
             .await
             .unwrap();
 
@@ -325,14 +266,14 @@ async fn test_lazy_virtual_actors_registration() {
             "idle_timeout": "5m",
             "activation_strategy": "lazy"
         });
-        let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config, 100));
+        let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config, 100).unwrap());
         actor.attach_facet(virtual_facet).await.unwrap();
 
         let _actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
 
         // Wait for actor to be registered
         let registered =
-            wait_for_actors_registered(&node, &[actor_id.clone()], Duration::from_secs(1)).await;
+            wait_for_actors_registered(&node, &[actor_id.clone()]).await;
         assert!(registered, "Lazy virtual actor should be registered");
 
         // Lazy actor should be routable (registered) even if not active
@@ -369,8 +310,8 @@ async fn test_lazy_virtual_actors_registration() {
 /// UNIT TEST: Mixed eager and lazy virtual actors
 #[tokio::test]
 async fn test_mixed_eager_lazy_virtual_actors() {
-    timeout(Duration::from_secs(2), async {
-        let node = create_test_node().await;
+    timeout(Duration::from_secs(30), async {
+        let (_db, node) = create_test_node().await;
         let node_id = node.id().as_str();
 
         // Register eager virtual actor
@@ -378,7 +319,10 @@ async fn test_mixed_eager_lazy_virtual_actors() {
         let behavior = Box::new(TestActor);
         let actor = ActorBuilder::new(behavior)
             .with_name(eager_id.name().to_string())
-            .build()
+            .build(
+                std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                "unassigned",
+            )
             .await
             .unwrap();
 
@@ -386,7 +330,7 @@ async fn test_mixed_eager_lazy_virtual_actors() {
             "idle_timeout": "5m",
             "activation_strategy": "eager"
         });
-        let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config, 100));
+        let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config, 100).unwrap());
         actor.attach_facet(virtual_facet).await.unwrap();
 
         let _eager_ref = spawn_actor_helper(&node, actor).await.unwrap();
@@ -396,7 +340,10 @@ async fn test_mixed_eager_lazy_virtual_actors() {
         let behavior = Box::new(TestActor);
         let actor = ActorBuilder::new(behavior)
             .with_name(lazy_id.name().to_string())
-            .build()
+            .build(
+                std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                "unassigned",
+            )
             .await
             .unwrap();
 
@@ -404,7 +351,7 @@ async fn test_mixed_eager_lazy_virtual_actors() {
             "idle_timeout": "5m",
             "activation_strategy": "lazy"
         });
-        let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config, 100));
+        let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config, 100).unwrap());
         actor.attach_facet(virtual_facet).await.unwrap();
 
         let _lazy_ref = spawn_actor_helper(&node, actor).await.unwrap();
@@ -412,7 +359,7 @@ async fn test_mixed_eager_lazy_virtual_actors() {
         // Wait for both actors to be registered
         let expected_actors = vec![eager_id.clone(), lazy_id.clone()];
         let registered =
-            wait_for_actors_registered(&node, &expected_actors, Duration::from_secs(1)).await;
+            wait_for_actors_registered(&node, &expected_actors).await;
         assert!(registered, "Mixed virtual actors should be registered");
 
         // Check if eager actor is active (should activate immediately)
@@ -422,7 +369,8 @@ async fn test_mixed_eager_lazy_virtual_actors() {
             .await
             .expect("ActorRegistry not found");
 
-        let eager_active = registry.is_actor_activated(&eager_id).await;
+        let eager_active = registry
+            .is_actor_activated(&super::test_helpers::helper_ctx(&eager_id), &eager_id).await;
         assert!(eager_active, "Eager virtual actor should be active");
 
         // Lazy actor should be registered but not active
@@ -496,11 +444,11 @@ async fn test_application_deployment_with_eager_virtual_actors() {
             seconds: 60,
             nanos: 0,
         }),
-        shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
         seed_nodes: vec![],
         required_service_links: vec![],
         metadata: None,
         static_mount: String::new(),
+        start_timeout: None,
     };
 
     // Verify spec structure

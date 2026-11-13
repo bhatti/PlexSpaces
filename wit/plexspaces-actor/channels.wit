@@ -13,9 +13,9 @@
 // knowing which provider is active.
 //
 // ## Context parameter
-// `ctx` is a JSON-encoded string carrying optional tenant/namespace override and auth
-// headers (e.g. `{"tenant_id":"t1","namespace":"app","headers":{}}`).  An empty string
-// is valid — the host infers tenant context from the calling actor's identity.
+// `ctx` is accepted for ABI compatibility and may be empty. The host ignores it: channels
+// are always scoped to the tenant and namespace of the calling actor, which the host
+// injects at deploy time. A guest can never address another tenant's channels.
 // Using a plain `string` (not the `context` record) ensures canonical ABI
 // compatibility with all polyglot SDKs (Go/TinyGo, Python, TypeScript).
 
@@ -45,13 +45,16 @@ interface channels {
     /// Send a message to a channel (queue semantics — one consumer receives it).
     ///
     /// # Arguments
-    /// - `ctx`:          JSON context string (tenant / namespace override; empty = actor default)
+    /// - `ctx`:          ignored by the host (the actor's own tenant / namespace always apply)
     /// - `channel-name`: Target channel name
     /// - `msg-type`:     Message type for routing / filtering
     /// - `payload`:      Message body
     ///
     /// # Returns
-    /// `ok(message-id)` on success; the ID can be used with `channel-ack` / `channel-nack`.
+    /// `ok(message-id)` on success.
+    ///
+    /// The host rejects messages above its size limit and a channel above the actor's
+    /// per-namespace channel quota (`actor-error`).
     channel-send: func(
         ctx: string,
         channel-name: string,
@@ -77,14 +80,16 @@ interface channels {
 
     /// Receive one message from a channel (blocking until available or timeout).
     ///
-    /// The returned message is "leased" — it will be redelivered if not acked within
-    /// the visibility timeout. Call `channel-ack` after successful processing.
+    /// The returned message is consumed: delivery through this interface is at-most-once.
+    /// The host settles the message when it hands it over, so it is never redelivered and
+    /// `channel-ack` / `channel-nack` are not supported (see below).
     ///
     /// # Arguments
     /// - `timeout-ms`: Maximum wait time (0 = non-blocking poll, return immediately)
     ///
     /// # Returns
-    /// `ok(some(message))` on receipt; `ok(none)` on timeout / empty channel.
+    /// `ok(some(message))` on receipt; `ok(none)` on timeout / empty channel. A call that is
+    /// still waiting when the node shuts down returns an `actor-error`.
     channel-receive: func(
         ctx: string,
         channel-name: string,
@@ -108,6 +113,10 @@ interface channels {
 
     /// Subscribe to a channel (pub/sub — each subscriber gets every published message).
     ///
+    /// NOT SUPPORTED by the current host: this interface has no way to push messages to the
+    /// guest, so the host returns a `not-supported` `actor-error`. Poll a queue with
+    /// `channel-receive` instead.
+    ///
     /// # Arguments
     /// - `filter`: Message-type filter pattern (e.g. "order.*"); empty string = all messages
     ///
@@ -119,24 +128,27 @@ interface channels {
         filter: string
     ) -> result<string, actor-error>;
 
-    /// Unsubscribe from a channel.
+    /// Unsubscribe from a channel. NOT SUPPORTED (see `channel-subscribe`): returns a
+    /// `not-supported` `actor-error`.
     channel-unsubscribe: func(subscription-id: string) -> result<_, actor-error>;
 
     // -------------------------------------------------------------------------
-    // Acknowledgement (for at-least-once delivery)
+    // Acknowledgement (NOT SUPPORTED: delivery is at-most-once)
     // -------------------------------------------------------------------------
+    // `channel-receive` consumes the message, so there is nothing left to settle. The host
+    // returns a `not-supported` `actor-error` for both calls instead of reporting success for
+    // a no-op (a `channel-nack` with `requeue = true` would otherwise silently lose the
+    // message). At-least-once delivery for guests needs a receipt returned by
+    // `channel-receive`; that API does not exist yet.
 
-    /// Acknowledge successful message processing.
-    ///
-    /// Permanently removes the message from the channel (no redelivery).
-    /// Must be called after `channel-receive` when processing succeeds.
+    /// Acknowledge successful message processing. Returns a `not-supported` `actor-error`.
     channel-ack: func(
         ctx: string,
         channel-name: string,
         message-id: message-id
     ) -> result<_, actor-error>;
 
-    /// Negative-acknowledge (reject) a message.
+    /// Negative-acknowledge (reject) a message. Returns a `not-supported` `actor-error`.
     ///
     /// # Arguments
     /// - `requeue`: `true` = return to channel for retry; `false` = send to dead-letter channel
@@ -166,6 +178,6 @@ interface channels {
     /// Delete a channel and all its pending messages.
     channel-delete: func(ctx: string, channel-name: string) -> result<_, actor-error>;
 
-    /// Return the number of pending (unacked) messages in a channel.
+    /// Return the number of pending messages in a channel (the current host returns 0).
     channel-depth: func(ctx: string, channel-name: string) -> result<u64, actor-error>;
 }

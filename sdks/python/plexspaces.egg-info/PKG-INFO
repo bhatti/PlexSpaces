@@ -234,6 +234,20 @@ class DurableAccount:
 
 **Note**: WASM durability uses checkpoint-based persistence (get_state/set_state), not the Rust `DurabilityFacet`. Enable via `durability_enabled: true` in release.yaml or WasmConfig.
 
+#### Object Registry
+
+```python
+host.registry.register(ctx, actor_id, "actor", "", object_category="worker")
+reg = host.registry.lookup(ctx, "actor", actor_id)            # dict or None
+regs = host.registry.discover(ctx, object_category="worker")  # object_type omitted = no filter
+host.registry.heartbeat(ctx, "actor", actor_id)
+```
+
+Requests are protobuf (`plexspaces.object_registry.v1`, encoded by `plexspaces/proto_wire.py`).
+`object_type` must be one of `actor`, `tuplespace`, `service`, `vm`, `application`, `workflow`, `node`,
+`process_group`; `register`, `unregister`, `lookup` and `heartbeat` raise `ValueError` before calling the
+host when it is empty or unknown. `discover` accepts `None` for no type filter.
+
 ### Host Functions (Capabilities)
 
 PlexSpaces provides comprehensive host functions for WASM actors, following wasmCloud-style capability-based design.
@@ -309,9 +323,12 @@ PlexSpaces provides comprehensive host functions for WASM actors, following wasm
 | `host.bulk_update_shard_group(request)` | Bulk update shard members | `host.bulk_update_shard_group({"group_id": "g1", "updates": {"k1": {"op": "init"}}})` |
 | `host.map_shard_group(request)` | Map a query across shards | `resp = host.map_shard_group({"group_id": "g1", "query": {"op": "stats"}})` |
 | `host.scatter_gather(request)` | Scatter/gather across shards | `resp = host.scatter_gather({"group_id": "g1", "query": {"op": "compute"}, "aggregation": "concat"})` |
+| `host.barrier_shard_group(request)` | Drain shard mailboxes; returns `round`, `arrived_shards`, `missing_shard_ids`, `shard_responses`, `stats` | `resp = host.barrier_shard_group(BarrierShardGroupRequest(group_id="g1", barrier_id="phase", min_acks=2))` |
 | `host.application_metrics_add(application_id, metrics)` | Merge node-local application metrics delta | `host.application_metrics_add("heat-app", {"counter_metrics": {"worker_messages": 1}})` |
 | `host.application_get_status(application_id, node_id)` | Get per-node application status and metrics | `status = host.application_get_status("heat-app", "test-node-8093")` |
 
+Barrier rounds are sequential per `barrier_id` (`round=0` means the next round; see
+[SDK guide](../../docs/sdk.md#barrier)); the call returns once `min_acks` shards have acked.
 These methods use the same actor-world WIT host surface as Rust WASM apps. The SDK wrapper is
 thin: it serializes request/response JSON using the framework field names and delegates to the
 underlying framework `ActorService` and application manager.
@@ -333,9 +350,9 @@ Low-level string API (when you need raw JSON): `host.ts_write(tuple_json)`, `hos
 
 | Function | Description | Example |
 |----------|-------------|---------|
-| `host.lock_acquire(tenant_id, namespace, holder_id, lock_name, lease_duration_secs, timeout_ms)` | Acquire lock (returns JSON with version) | `lock = json.loads(host.lock_acquire("tenant", "ns", "actor-1", "resource", 30, 5000))` |
-| `host.lock_renew(lock_id, tenant_id, namespace, holder_id, lock_version, lease_duration_secs)` | Renew lease on held lock | `new_version = host.lock_renew("resource", "tenant", "ns", "actor-1", version, 30)` |
-| `host.lock_release(lock_id, tenant_id, namespace, holder_id, lock_version)` | Release lock | `host.lock_release("resource", "tenant", "ns", "actor-1", version)` |
+| `host.lock_acquire(holder_id, lock_name, lease_duration_secs, timeout_ms)` | Acquire lock (returns JSON with version); scoped to the actor's deploy-time tenant | `lock = json.loads(host.lock_acquire("actor-1", "resource", 30, 5000))` |
+| `host.lock_renew(lock_id, holder_id, lock_version, lease_duration_secs)` | Renew lease on held lock | `new_version = host.lock_renew("resource", "actor-1", version, 30)` |
+| `host.lock_release(lock_id, holder_id, lock_version)` | Release lock | `host.lock_release("resource", "actor-1", version)` |
 
 #### Process Groups (Pub/Sub)
 

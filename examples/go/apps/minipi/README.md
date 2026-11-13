@@ -3,8 +3,6 @@
 Go WASM example showing PlexSpaces as an agent harness runtime: OODA loop, durable execution,
 eval pipeline, human-in-the-loop, and the two-tier Advisor strategy.
 
-Read the companion blog post: [The Other Half of Your AI Agent](../../../../docs/blog-agent-harness.md)
-
 WASM binary: 1.5M (reference implementation — 32x smaller than Python port).
 
 ---
@@ -96,7 +94,7 @@ Step 15: DashboardActor
 - [wasm-tools](https://github.com/bytecodealliance/wasm-tools) (`cargo install wasm-tools`)
 - [jco](https://github.com/bytecodealliance/jco) (`npm install -g @bytecodealliance/jco`)
 - PlexSpaces node running on `localhost:8091`
-- [Ollama](https://ollama.ai) with `llama3.2` for real LLM calls (optional — mock fallback included)
+- [Ollama](https://ollama.ai) with `llama3.2` for real LLM calls (optional — mock fallback included). The app declares the `ollama` service link in `[[required_service_links]]`; the node's release config (`release.yaml` / `release-auth.yaml`) must define `ollama` under `runtime.service_links` or deploy is rejected
 
 ---
 

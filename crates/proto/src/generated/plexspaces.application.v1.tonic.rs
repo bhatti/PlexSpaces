@@ -188,6 +188,11 @@ pub mod application_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /** List deployed applications
+
+ ## Purpose
+ Get list of all applications deployed on this node.
+*/
         pub async fn list_applications(
             &mut self,
             request: impl tonic::IntoRequest<super::ListApplicationsRequest>,
@@ -301,6 +306,11 @@ pub mod application_service_server {
             tonic::Response<super::UndeployApplicationResponse>,
             tonic::Status,
         >;
+        /** List deployed applications
+
+ ## Purpose
+ Get list of all applications deployed on this node.
+*/
         async fn list_applications(
             &self,
             request: tonic::Request<super::ListApplicationsRequest>,

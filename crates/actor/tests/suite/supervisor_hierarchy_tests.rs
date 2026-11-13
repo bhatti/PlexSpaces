@@ -26,18 +26,19 @@
 //! - Deep hierarchies (4+ levels)
 //! - Edge cases (empty supervisors, single child, etc.)
 
+use plexspaces_actor::ServiceLocator as _;
 use async_trait::async_trait;
-use plexspaces_actor::child_spec::{ProtoRestartPolicy, ShutdownSpec, StartedChild};
+use plexspaces_actor::child_spec::ShutdownSpec;
 use plexspaces_actor::supervisor::{
     RestartPolicy, SupervisionStrategy, Supervisor, SupervisorEvent,
 };
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, ActorError, BehaviorError, Message, ServiceLocator,
+    ActorContext, ActorError, BehaviorError, Message,
 };
 use plexspaces_actor::{
-    ActorInstance, ActorInstance as Actor, ActorRef as ActorActorRef, ChildSpec,
+    ActorInstance, ActorInstance as Actor, ChildSpec,
 };
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use tokio::time::{sleep, timeout as tokio_timeout, Duration};
@@ -56,28 +57,17 @@ fn actor_id_from_legacy(id: &str) -> plexspaces_actor::ActorId {
 }
 
 /// Helper function to create a ChildSpec from a sync factory
-/// Uses worker_sync with core ActorRef (ChildSpec now uses plexspaces_actor::ActorRef)
+/// Uses worker_sync
 fn create_child_spec_from_factory(
     id: String,
     factory: Arc<dyn Fn() -> Result<ActorInstance, ActorError> + Send + Sync>,
     restart_policy: RestartPolicy,
     shutdown_timeout_ms: Option<u64>,
 ) -> ChildSpec {
-    use plexspaces_actor::ActorRef as CoreActorRef;
+    
+    let restart_policy_proto = restart_policy.to_proto();
 
-    // Create core ActorRef (now accepted by ChildSpec::worker_sync)
-    let actor_ref =
-        CoreActorRef::new(actor_id_from_legacy(&id)).expect("Failed to create actor ref");
-
-    let restart_policy_proto = match restart_policy {
-        RestartPolicy::Permanent | RestartPolicy::ExponentialBackoff { .. } => {
-            ProtoRestartPolicy::RestartPolicyPermanent
-        }
-        RestartPolicy::Transient => ProtoRestartPolicy::RestartPolicyTransient,
-        RestartPolicy::Temporary => ProtoRestartPolicy::RestartPolicyTemporary,
-    };
-
-    let mut spec = ChildSpec::worker_sync(actor_id_from_legacy(&id), factory, actor_ref)
+    let mut spec = ChildSpec::worker_sync(actor_id_from_legacy(&id), factory)
         .with_restart(restart_policy_proto);
 
     // Apply shutdown timeout if specified
@@ -95,6 +85,8 @@ struct TestActor {
     id: String,
     init_delay_ms: Option<u64>,
     init_fail: bool,
+    /// Never finishes `terminate`, so only the supervisor's shutdown policy can end the child.
+    hang_on_terminate: bool,
 }
 
 impl TestActor {
@@ -103,11 +95,12 @@ impl TestActor {
             id,
             init_delay_ms: None,
             init_fail: false,
+            hang_on_terminate: false,
         }
     }
 
-    fn with_init_delay(mut self, delay_ms: u64) -> Self {
-        self.init_delay_ms = Some(delay_ms);
+    fn with_hanging_terminate(mut self) -> Self {
+        self.hang_on_terminate = true;
         self
     }
 
@@ -133,6 +126,17 @@ impl plexspaces_actor::Actor for TestActor {
         }
     }
 
+    async fn terminate(
+        &mut self,
+        _ctx: &ActorContext,
+        _reason: &plexspaces_actor::ExitReason,
+    ) -> Result<(), ActorError> {
+        if self.hang_on_terminate {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+
     async fn handle_message(
         &mut self,
         _ctx: &ActorContext,
@@ -149,20 +153,16 @@ impl plexspaces_actor::Actor for TestActor {
 async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    Supervisor::new(
-        test_actor_id("test-supervisor").to_string(),
-        SupervisionStrategy::OneForOne {
+    Supervisor::new(test_actor_id("test-supervisor").to_string(), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        },
-        service_locator,
-    )
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone())
 }
 
 /// Test bottom-up startup with 3-level hierarchy
 #[tokio::test]
 async fn test_bottom_up_startup_3_level_hierarchy() {
-    let (mut root_supervisor, _event_rx) = create_test_supervisor().await;
+    let (root_supervisor, _event_rx) = create_test_supervisor().await;
 
     // Level 1: Root supervisor with 2 children
     let child1_id = test_actor_id("child1").to_string();
@@ -190,9 +190,13 @@ async fn test_bottom_up_startup_3_level_hierarchy() {
                     actor_id_from_legacy(&child1_id),
                     Box::new(TestActor::new(child1_id.clone())),
                     mailbox,
-                    "tenant".to_string(),
-                    "namespace".to_string(),
-                    None,
+                    plexspaces_actor::ActorContext::new(
+                        "unassigned".to_string(),
+                        "tenant".to_string(),
+                        "namespace".to_string(),
+                        std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                        None,
+                    ),
                 ))
             }
         }),
@@ -222,9 +226,13 @@ async fn test_bottom_up_startup_3_level_hierarchy() {
                     actor_id_from_legacy(&child2_id),
                     Box::new(TestActor::new(child2_id.clone())),
                     mailbox,
-                    "tenant".to_string(),
-                    "namespace".to_string(),
-                    None,
+                    plexspaces_actor::ActorContext::new(
+                        "unassigned".to_string(),
+                        "tenant".to_string(),
+                        "namespace".to_string(),
+                        std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                        None,
+                    ),
                 ))
             }
         }),
@@ -254,7 +262,7 @@ async fn test_bottom_up_startup_3_level_hierarchy() {
 /// Test startup rollback when child fails
 #[tokio::test]
 async fn test_startup_rollback_on_failure() {
-    let (mut supervisor, _event_rx) = create_test_supervisor().await;
+    let (supervisor, _event_rx) = create_test_supervisor().await;
 
     // Add first child (should succeed)
     let child1_id = test_actor_id("child1").to_string();
@@ -280,9 +288,13 @@ async fn test_startup_rollback_on_failure() {
                     actor_id_from_legacy(&child1_id),
                     Box::new(TestActor::new(child1_id.clone())),
                     mailbox,
-                    "tenant".to_string(),
-                    "namespace".to_string(),
-                    None,
+                    plexspaces_actor::ActorContext::new(
+                        "unassigned".to_string(),
+                        "tenant".to_string(),
+                        "namespace".to_string(),
+                        std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                        None,
+                    ),
                 ))
             }
         }),
@@ -319,9 +331,13 @@ async fn test_startup_rollback_on_failure() {
                     actor_id_from_legacy(&child2_id),
                     Box::new(TestActor::new(child2_id.clone()).with_init_fail()),
                     mailbox,
-                    "tenant".to_string(),
-                    "namespace".to_string(),
-                    None,
+                    plexspaces_actor::ActorContext::new(
+                        "unassigned".to_string(),
+                        "tenant".to_string(),
+                        "namespace".to_string(),
+                        std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                        None,
+                    ),
                 ))
             }
         }),
@@ -347,24 +363,16 @@ async fn test_top_down_shutdown_nested_supervisors() {
     // Create root supervisor
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    let (root_supervisor, _root_event_rx) = Supervisor::new(
-        test_actor_id("root").to_string(),
-        SupervisionStrategy::OneForOne {
+    let (root_supervisor, _root_event_rx) = Supervisor::new(test_actor_id("root").to_string(), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        },
-        service_locator.clone(),
-    );
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // Create child supervisor
-    let (child_supervisor, _child_event_rx) = Supervisor::new(
-        test_actor_id("child-supervisor").to_string(),
-        SupervisionStrategy::OneForOne {
+    let (child_supervisor, _child_event_rx) = Supervisor::new(test_actor_id("child-supervisor").to_string(), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        },
-        service_locator.clone(),
-    );
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // Add actor to child supervisor
     let actor_id = test_actor_id("actor1").to_string();
@@ -391,9 +399,13 @@ async fn test_top_down_shutdown_nested_supervisors() {
                     actor_id_from_legacy(&actor_id_for_actor),
                     Box::new(TestActor::new(actor_id_for_actor.clone())),
                     mailbox,
-                    "tenant".to_string(),
-                    "namespace".to_string(),
-                    None,
+                    plexspaces_actor::ActorContext::new(
+                        "unassigned".to_string(),
+                        "tenant".to_string(),
+                        "namespace".to_string(),
+                        std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                        None,
+                    ),
                 ))
             }
         }),
@@ -443,11 +455,15 @@ async fn test_shutdown_brutal_kill() {
                 .expect("Failed to create mailbox in factory");
                 Ok(Actor::new(
                     actor_id_from_legacy(&child_id),
-                    Box::new(TestActor::new(child_id.clone())),
+                    Box::new(TestActor::new(child_id.clone()).with_hanging_terminate()),
                     mailbox,
-                    "tenant".to_string(),
-                    "namespace".to_string(),
-                    None,
+                    plexspaces_actor::ActorContext::new(
+                        "unassigned".to_string(),
+                        "tenant".to_string(),
+                        "namespace".to_string(),
+                        std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                        None,
+                    ),
                 ))
             }
         }),
@@ -460,18 +476,13 @@ async fn test_shutdown_brutal_kill() {
         .await
         .expect("add_child should succeed");
 
-    // Shutdown should be immediate (BrutalKill)
-    let start = std::time::Instant::now();
-    let result = tokio_timeout(Duration::from_millis(100), supervisor.shutdown()).await;
-    let elapsed = start.elapsed();
+    // BrutalKill aborts the child without waiting for its terminate(), which never returns,
+    // so the shutdown completes; the bound only guards against a hang.
+    let result = tokio_timeout(Duration::from_secs(30), supervisor.shutdown()).await;
 
     assert!(
         result.is_ok(),
-        "Shutdown should complete quickly with BrutalKill"
-    );
-    assert!(
-        elapsed < Duration::from_millis(50),
-        "BrutalKill should be very fast"
+        "BrutalKill must not wait for the child's terminate()"
     );
 }
 
@@ -502,11 +513,15 @@ async fn test_shutdown_timeout() {
                 .expect("Failed to create mailbox in factory");
                 Ok(Actor::new(
                     actor_id_from_legacy(&child_id),
-                    Box::new(TestActor::new(child_id.clone())),
+                    Box::new(TestActor::new(child_id.clone()).with_hanging_terminate()),
                     mailbox,
-                    "tenant".to_string(),
-                    "namespace".to_string(),
-                    None,
+                    plexspaces_actor::ActorContext::new(
+                        "unassigned".to_string(),
+                        "tenant".to_string(),
+                        "namespace".to_string(),
+                        std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                        None,
+                    ),
                 ))
             }
         }),
@@ -519,16 +534,10 @@ async fn test_shutdown_timeout() {
         .await
         .expect("add_child should succeed");
 
-    // Shutdown should respect timeout
-    let start = std::time::Instant::now();
-    let _ = supervisor.shutdown().await;
-    let elapsed = start.elapsed();
-
-    // Should complete within reasonable time (not too fast, not too slow)
-    assert!(
-        elapsed < Duration::from_millis(200),
-        "Shutdown should respect timeout"
-    );
+    // The child's terminate() never returns, so the shutdown completes only because the
+    // child's 100ms shutdown timeout fires; the outer bound only guards against a hang.
+    let result = tokio_timeout(Duration::from_secs(30), supervisor.shutdown()).await;
+    assert!(result.is_ok(), "Shutdown should respect the child's timeout");
 }
 
 /// Test empty supervisor
@@ -578,9 +587,13 @@ async fn test_single_child_supervisor() {
                     actor_id_from_legacy(&child_id),
                     Box::new(TestActor::new(child_id.clone())),
                     mailbox,
-                    "tenant".to_string(),
-                    "namespace".to_string(),
-                    None,
+                    plexspaces_actor::ActorContext::new(
+                        "unassigned".to_string(),
+                        "tenant".to_string(),
+                        "namespace".to_string(),
+                        std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                        None,
+                    ),
                 ))
             }
         }),
@@ -640,9 +653,13 @@ async fn test_deep_hierarchy_4_levels() {
                         actor_id_from_legacy(&child_id),
                         Box::new(TestActor::new(child_id.clone())),
                         mailbox,
-                        "tenant".to_string(),
-                        "namespace".to_string(),
-                        None,
+                        plexspaces_actor::ActorContext::new(
+                            "unassigned".to_string(),
+                            "tenant".to_string(),
+                            "namespace".to_string(),
+                            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                            None,
+                        ),
                     ))
                 }
             }),

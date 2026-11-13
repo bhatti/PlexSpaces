@@ -22,12 +22,29 @@
 
 // Allow clippy warnings that fire on generated code
 #![allow(clippy::doc_lazy_continuation)]
+// Why: generated doc comments carry the .proto indentation.
 #![allow(clippy::doc_overindented_list_items)]
+// Why: prost generates oneof enums whose variant sizes we do not control.
 #![allow(clippy::large_enum_variant)]
+// Why: prost emits empty doc attributes for undocumented proto elements.
 #![allow(clippy::empty_docs)]
 
 // Re-export prost_types for test usage
 pub use prost_types;
+
+/// The serialized `google.protobuf.FileDescriptorSet` of every proto file (no source info).
+///
+/// # Purpose
+/// Lets code and tests read the proto schema at run time: guard tests walk the request messages
+/// of the gRPC methods to check which carry a namespace, tenant or actor-id field.
+///
+/// # Architecture Context
+/// Written by `buf build` in the `proto-buf` Makefile target next to the generated Rust, so it
+/// always describes the protos the Rust types were generated from. Decode with
+/// `prost_types::FileDescriptorSet::decode`.
+pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!("generated/descriptor.bin");
+
+pub mod json_value;
 
 // Include generated modules - these match the buf generated file names
 pub mod common {

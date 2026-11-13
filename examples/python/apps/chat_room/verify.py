@@ -185,7 +185,7 @@ def main() -> None:
     assert mock_host._group_messages[-1]["group"] == "channel:guild-acme__general"
     assert mock_host._sent_messages[-1]["to"] == "AuditEventActor:singleton"
     # Verify registry discover works for registered singleton services
-    fanout_found = host.registry.discover({}, object_category="fanout", limit=1)
+    fanout_found = host.registry.discover({}, object_category="fanout", page_size=1).registrations
     assert len(fanout_found) >= 1, "registry.discover must find fanout actor by category"
 
     print("OK Python chat room example verified.")

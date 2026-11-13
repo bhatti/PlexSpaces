@@ -286,7 +286,7 @@ func (x DeployWasmModuleRequest_PreWarmStrategy) Number() protoreflect.EnumNumbe
 
 // Deprecated: Use DeployWasmModuleRequest_PreWarmStrategy.Descriptor instead.
 func (DeployWasmModuleRequest_PreWarmStrategy) EnumDescriptor() ([]byte, []int) {
-	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{6, 0}
+	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{5, 0}
 }
 
 // Outbound HTTP request sent by actor-world host.http-fetch.
@@ -722,225 +722,51 @@ func (x *ResourceLimits) GetMaxPooledInstances() uint32 {
 	return 0
 }
 
-// WASI capabilities for WASM actors
-//
-// ## Purpose
-// Defines what host resources a WASM actor can access. Based on WASI Preview 2
-// capability-based security model.
-//
-// ## Why This Exists
-// - **Principle of Least Privilege**: Actors only get capabilities they need
-// - **Facets Pattern Revival**: JavaNow-inspired capability composition
-// - **Security**: Sandboxed actors cannot access unauthorized resources
-// - **Auditing**: Capabilities are explicit and logged
-//
-// ## Design Notes
-// - Capabilities are granted at instantiation time (immutable per instance)
-// - WASI capabilities (filesystem, network, clocks) use WASI standard
-// - PlexSpaces capabilities (tuplespace, actors) are custom host functions
-// - Denied by default (opt-in model)
-type WasmCapabilities struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Allow filesystem access (WASI filesystem interface)
-	//
-	// If true, actor can use WASI file operations (open, read, write).
-	// Paths are virtualized (actor cannot access arbitrary host paths).
-	AllowFilesystem bool `protobuf:"varint,1,opt,name=allow_filesystem,json=allowFilesystem,proto3" json:"allow_filesystem,omitempty"`
-	// Filesystem root path (if filesystem access allowed)
-	//
-	// Actor's root is mapped to this host path (chroot-style).
-	// Example: "/actors/{actor_id}/data"
-	FilesystemRoot string `protobuf:"bytes,2,opt,name=filesystem_root,json=filesystemRoot,proto3" json:"filesystem_root,omitempty"`
-	// Allow network access (WASI sockets interface)
-	//
-	// If true, actor can make outbound network connections.
-	// Inbound connections not supported (actors receive messages via mailbox).
-	AllowNetwork bool `protobuf:"varint,3,opt,name=allow_network,json=allowNetwork,proto3" json:"allow_network,omitempty"`
-	// Allow environment variables (WASI environment interface)
-	//
-	// If true, actor can read environment variables.
-	// Useful for configuration (but TupleSpace config preferred).
-	AllowEnv bool `protobuf:"varint,4,opt,name=allow_env,json=allowEnv,proto3" json:"allow_env,omitempty"`
-	// Allow random number generation (WASI random interface)
-	//
-	// If true, actor can use cryptographically secure random.
-	// Generally safe to allow.
-	AllowRandom bool `protobuf:"varint,5,opt,name=allow_random,json=allowRandom,proto3" json:"allow_random,omitempty"`
-	// Allow clock access (WASI clocks interface)
-	//
-	// If true, actor can read monotonic and wall-clock time.
-	// Required for timeouts, timestamps.
-	AllowClocks bool `protobuf:"varint,6,opt,name=allow_clocks,json=allowClocks,proto3" json:"allow_clocks,omitempty"`
-	// Allow TupleSpace operations (PlexSpaces-specific)
-	//
-	// If true, actor can call host functions: tuplespace_write, tuplespace_read, etc.
-	// Most actors need this for coordination.
-	AllowTuplespace bool `protobuf:"varint,7,opt,name=allow_tuplespace,json=allowTuplespace,proto3" json:"allow_tuplespace,omitempty"`
-	// Allow actor spawning (PlexSpaces-specific)
-	//
-	// If true, actor can spawn new actors via spawn_actor host function.
-	// Useful for supervisor actors, not needed for leaf actors.
-	AllowSpawnActors bool `protobuf:"varint,8,opt,name=allow_spawn_actors,json=allowSpawnActors,proto3" json:"allow_spawn_actors,omitempty"`
-	// Allow message sending (PlexSpaces-specific)
-	//
-	// If true, actor can send messages to other actors via send_message host function.
-	// Almost all actors need this (inter-actor communication).
-	AllowSendMessages bool `protobuf:"varint,9,opt,name=allow_send_messages,json=allowSendMessages,proto3" json:"allow_send_messages,omitempty"`
-	// Allow logging (PlexSpaces-specific)
-	//
-	// If true, actor can emit logs via log host function.
-	// Useful for debugging, not required for production actors.
-	AllowLogging  bool `protobuf:"varint,10,opt,name=allow_logging,json=allowLogging,proto3" json:"allow_logging,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *WasmCapabilities) Reset() {
-	*x = WasmCapabilities{}
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[4]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *WasmCapabilities) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*WasmCapabilities) ProtoMessage() {}
-
-func (x *WasmCapabilities) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[4]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use WasmCapabilities.ProtoReflect.Descriptor instead.
-func (*WasmCapabilities) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{4}
-}
-
-func (x *WasmCapabilities) GetAllowFilesystem() bool {
-	if x != nil {
-		return x.AllowFilesystem
-	}
-	return false
-}
-
-func (x *WasmCapabilities) GetFilesystemRoot() string {
-	if x != nil {
-		return x.FilesystemRoot
-	}
-	return ""
-}
-
-func (x *WasmCapabilities) GetAllowNetwork() bool {
-	if x != nil {
-		return x.AllowNetwork
-	}
-	return false
-}
-
-func (x *WasmCapabilities) GetAllowEnv() bool {
-	if x != nil {
-		return x.AllowEnv
-	}
-	return false
-}
-
-func (x *WasmCapabilities) GetAllowRandom() bool {
-	if x != nil {
-		return x.AllowRandom
-	}
-	return false
-}
-
-func (x *WasmCapabilities) GetAllowClocks() bool {
-	if x != nil {
-		return x.AllowClocks
-	}
-	return false
-}
-
-func (x *WasmCapabilities) GetAllowTuplespace() bool {
-	if x != nil {
-		return x.AllowTuplespace
-	}
-	return false
-}
-
-func (x *WasmCapabilities) GetAllowSpawnActors() bool {
-	if x != nil {
-		return x.AllowSpawnActors
-	}
-	return false
-}
-
-func (x *WasmCapabilities) GetAllowSendMessages() bool {
-	if x != nil {
-		return x.AllowSendMessages
-	}
-	return false
-}
-
-func (x *WasmCapabilities) GetAllowLogging() bool {
-	if x != nil {
-		return x.AllowLogging
-	}
-	return false
-}
-
 // WASM actor configuration
 //
 // ## Purpose
-// Combines resource limits and capabilities into a complete configuration
+// Combines resource limits and runtime switches into a complete configuration
 // for instantiating a WASM actor. Can be templated per actor type.
 //
 // ## Why This Exists
 // - **Reusable Profiles**: Define once, apply to many actors
-// - **Security Policies**: Enforce organizational security requirements
 // - **Resource Management**: Prevent resource exhaustion
 //
 // ## Design Notes
-// - Can create profiles: "untrusted" (minimal caps), "trusted" (full caps)
-// - Immutable after instantiation (cannot escalate privileges)
+//   - Immutable after instantiation
+//   - There is no capability allow-list: what a guest can call is the set of host
+//     interfaces the host links, and HTTP links are limited to the ones the
+//     application declares in required_service_links
 type WasmConfig struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Resource limits for this actor
 	Limits *ResourceLimits `protobuf:"bytes,1,opt,name=limits,proto3" json:"limits,omitempty"`
-	// Capabilities granted to this actor
-	Capabilities *WasmCapabilities `protobuf:"bytes,2,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
 	// Configuration name (e.g., "default", "untrusted", "compute-intensive")
 	//
 	// Allows reusing configurations across actors.
-	ProfileName string `protobuf:"bytes,3,opt,name=profile_name,json=profileName,proto3" json:"profile_name,omitempty"`
+	ProfileName string `protobuf:"bytes,2,opt,name=profile_name,json=profileName,proto3" json:"profile_name,omitempty"`
 	// Enable instance pooling for warm starts
 	//
 	// If true, pre-instantiate instances for faster spawning.
 	// Trade-off: Memory usage vs latency.
-	EnablePooling bool `protobuf:"varint,4,opt,name=enable_pooling,json=enablePooling,proto3" json:"enable_pooling,omitempty"`
+	EnablePooling bool `protobuf:"varint,3,opt,name=enable_pooling,json=enablePooling,proto3" json:"enable_pooling,omitempty"`
 	// Enable ahead-of-time (AOT) compilation
 	//
 	// If true, compile module to native code on deployment.
 	// Trade-off: Deployment time vs execution speed.
-	EnableAot bool `protobuf:"varint,5,opt,name=enable_aot,json=enableAot,proto3" json:"enable_aot,omitempty"`
+	EnableAot bool `protobuf:"varint,4,opt,name=enable_aot,json=enableAot,proto3" json:"enable_aot,omitempty"`
 	// Enable checkpoint/restore durability (load on init, save on terminate).
 	//
 	// Off by default for performance. When true, actor state is loaded from
 	// journal on init and saved on terminate (Cloudflare Durable Objects pattern).
-	DurabilityEnabled bool `protobuf:"varint,6,opt,name=durability_enabled,json=durabilityEnabled,proto3" json:"durability_enabled,omitempty"`
+	DurabilityEnabled bool `protobuf:"varint,5,opt,name=durability_enabled,json=durabilityEnabled,proto3" json:"durability_enabled,omitempty"`
 	// Use pre-instantiated instance pool (InstancePool) when spawning actors.
 	//
 	// On by default. When true, runtime may checkout from a per-module pool instead
 	// of instantiating each time (faster spawn when pool has capacity). Requires
 	// deploy-path integration; until then, only engine-level pooling (enable_pooling)
 	// is active for HTTP/deploy.
-	UseInstancePool bool `protobuf:"varint,7,opt,name=use_instance_pool,json=useInstancePool,proto3" json:"use_instance_pool,omitempty"`
+	UseInstancePool bool `protobuf:"varint,6,opt,name=use_instance_pool,json=useInstancePool,proto3" json:"use_instance_pool,omitempty"`
 	// Maximum concurrent instantiations (initial + re-instantiation) when pooling is enabled.
 	//
 	// Limits total concurrent Wasmtime instantiations to avoid hitting Wasmtime's memory-stripe
@@ -949,14 +775,14 @@ type WasmConfig struct {
 	// with headroom). Only used when enable_pooling is true.
 	//
 	// When 0 or not set, uses code default of 8.
-	MaxConcurrentInstantiations uint32 `protobuf:"varint,8,opt,name=max_concurrent_instantiations,json=maxConcurrentInstantiations,proto3" json:"max_concurrent_instantiations,omitempty"`
+	MaxConcurrentInstantiations uint32 `protobuf:"varint,7,opt,name=max_concurrent_instantiations,json=maxConcurrentInstantiations,proto3" json:"max_concurrent_instantiations,omitempty"`
 	unknownFields               protoimpl.UnknownFields
 	sizeCache                   protoimpl.SizeCache
 }
 
 func (x *WasmConfig) Reset() {
 	*x = WasmConfig{}
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[5]
+	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -968,7 +794,7 @@ func (x *WasmConfig) String() string {
 func (*WasmConfig) ProtoMessage() {}
 
 func (x *WasmConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[5]
+	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -981,19 +807,12 @@ func (x *WasmConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WasmConfig.ProtoReflect.Descriptor instead.
 func (*WasmConfig) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{5}
+	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *WasmConfig) GetLimits() *ResourceLimits {
 	if x != nil {
 		return x.Limits
-	}
-	return nil
-}
-
-func (x *WasmConfig) GetCapabilities() *WasmCapabilities {
-	if x != nil {
-		return x.Capabilities
 	}
 	return nil
 }
@@ -1070,7 +889,7 @@ type DeployWasmModuleRequest struct {
 
 func (x *DeployWasmModuleRequest) Reset() {
 	*x = DeployWasmModuleRequest{}
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[6]
+	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1082,7 +901,7 @@ func (x *DeployWasmModuleRequest) String() string {
 func (*DeployWasmModuleRequest) ProtoMessage() {}
 
 func (x *DeployWasmModuleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[6]
+	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1095,7 +914,7 @@ func (x *DeployWasmModuleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeployWasmModuleRequest.ProtoReflect.Descriptor instead.
 func (*DeployWasmModuleRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{6}
+	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *DeployWasmModuleRequest) GetRequestId() string {
@@ -1147,7 +966,7 @@ type DeployWasmModuleResponse struct {
 
 func (x *DeployWasmModuleResponse) Reset() {
 	*x = DeployWasmModuleResponse{}
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[7]
+	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1159,7 +978,7 @@ func (x *DeployWasmModuleResponse) String() string {
 func (*DeployWasmModuleResponse) ProtoMessage() {}
 
 func (x *DeployWasmModuleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[7]
+	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1172,7 +991,7 @@ func (x *DeployWasmModuleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeployWasmModuleResponse.ProtoReflect.Descriptor instead.
 func (*DeployWasmModuleResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{7}
+	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *DeployWasmModuleResponse) GetRequestId() string {
@@ -1204,397 +1023,6 @@ func (x *DeployWasmModuleResponse) GetNodesPreWarmed() uint32 {
 }
 
 func (x *DeployWasmModuleResponse) GetError() *WasmError {
-	if x != nil {
-		return x.Error
-	}
-	return nil
-}
-
-// Instantiate WASM actor request
-//
-// ## Purpose
-// Creates a new actor instance from a deployed WASM module. The instance
-// is initialized with provided state and configuration.
-//
-// ## Why This Exists
-// - **Dynamic Actor Creation**: Spawn actors at runtime (like erlang:spawn)
-// - **State Initialization**: Restore actor from snapshot or start fresh
-// - **Configuration Flexibility**: Each actor can have custom config
-//
-// ## Design Notes
-// - Module must be deployed first (or node will fetch on-demand)
-// - Initial state is opaque bytes (actor interprets based on module logic)
-// - Config can override module defaults (e.g., more memory for specific actor)
-type InstantiateActorRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Module name or hash to instantiate
-	//
-	// Supports both:
-	// - Name: "counter-actor@1.2.3" (fetches from registry)
-	// - Hash: "a1b2c3d4..." (direct cache lookup)
-	RequestId string `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	ModuleRef string `protobuf:"bytes,2,opt,name=module_ref,json=moduleRef,proto3" json:"module_ref,omitempty"`
-	// Actor ID to assign to this instance
-	//
-	// Format: ULID for sortability (see CLAUDE.md Core Principle 0)
-	ActorId string `protobuf:"bytes,3,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
-	// Initial state bytes (opaque to runtime)
-	//
-	// Passed to WASM module's init() function.
-	// Can be:
-	// - Empty (new actor with default state)
-	// - Snapshot (restoring actor from checkpoint)
-	// - Migration state (actor moving to new node)
-	InitialState []byte `protobuf:"bytes,4,opt,name=initial_state,json=initialState,proto3" json:"initial_state,omitempty"`
-	// Configuration overrides (optional)
-	//
-	// If not provided, uses module's default config or system defaults.
-	Config *WasmConfig `protobuf:"bytes,5,opt,name=config,proto3" json:"config,omitempty"`
-	// Node ID to instantiate on (optional)
-	//
-	// If not provided, scheduler chooses node based on load balancing.
-	TargetNodeId  string `protobuf:"bytes,6,opt,name=target_node_id,json=targetNodeId,proto3" json:"target_node_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *InstantiateActorRequest) Reset() {
-	*x = InstantiateActorRequest{}
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[8]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *InstantiateActorRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*InstantiateActorRequest) ProtoMessage() {}
-
-func (x *InstantiateActorRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[8]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use InstantiateActorRequest.ProtoReflect.Descriptor instead.
-func (*InstantiateActorRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{8}
-}
-
-func (x *InstantiateActorRequest) GetRequestId() string {
-	if x != nil {
-		return x.RequestId
-	}
-	return ""
-}
-
-func (x *InstantiateActorRequest) GetModuleRef() string {
-	if x != nil {
-		return x.ModuleRef
-	}
-	return ""
-}
-
-func (x *InstantiateActorRequest) GetActorId() string {
-	if x != nil {
-		return x.ActorId
-	}
-	return ""
-}
-
-func (x *InstantiateActorRequest) GetInitialState() []byte {
-	if x != nil {
-		return x.InitialState
-	}
-	return nil
-}
-
-func (x *InstantiateActorRequest) GetConfig() *WasmConfig {
-	if x != nil {
-		return x.Config
-	}
-	return nil
-}
-
-func (x *InstantiateActorRequest) GetTargetNodeId() string {
-	if x != nil {
-		return x.TargetNodeId
-	}
-	return ""
-}
-
-// Instantiate WASM actor response
-type InstantiateActorResponse struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Was instantiation successful?
-	RequestId string `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	Success   bool   `protobuf:"varint,2,opt,name=success,proto3" json:"success,omitempty"`
-	// Actor ID of instantiated actor
-	ActorId string `protobuf:"bytes,3,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
-	// Node ID where actor is running
-	NodeId string `protobuf:"bytes,4,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	// Instance creation time
-	CreatedAt *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	// Error details if instantiation failed (replaces error_message)
-	//
-	// If instantiation succeeded, this field is not set (code = OK).
-	// If instantiation failed, code indicates failure reason.
-	Error         *WasmError `protobuf:"bytes,6,opt,name=error,proto3" json:"error,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *InstantiateActorResponse) Reset() {
-	*x = InstantiateActorResponse{}
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[9]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *InstantiateActorResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*InstantiateActorResponse) ProtoMessage() {}
-
-func (x *InstantiateActorResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[9]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use InstantiateActorResponse.ProtoReflect.Descriptor instead.
-func (*InstantiateActorResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{9}
-}
-
-func (x *InstantiateActorResponse) GetRequestId() string {
-	if x != nil {
-		return x.RequestId
-	}
-	return ""
-}
-
-func (x *InstantiateActorResponse) GetSuccess() bool {
-	if x != nil {
-		return x.Success
-	}
-	return false
-}
-
-func (x *InstantiateActorResponse) GetActorId() string {
-	if x != nil {
-		return x.ActorId
-	}
-	return ""
-}
-
-func (x *InstantiateActorResponse) GetNodeId() string {
-	if x != nil {
-		return x.NodeId
-	}
-	return ""
-}
-
-func (x *InstantiateActorResponse) GetCreatedAt() *timestamppb.Timestamp {
-	if x != nil {
-		return x.CreatedAt
-	}
-	return nil
-}
-
-func (x *InstantiateActorResponse) GetError() *WasmError {
-	if x != nil {
-		return x.Error
-	}
-	return nil
-}
-
-// Migrate WASM actor request
-//
-// ## Purpose
-// Moves a running actor from one node to another. Only state migrates,
-// code (WASM module) is already cached on destination node.
-//
-// ## Why This Exists
-// - **Load Balancing**: Move actors to less loaded nodes
-// - **Node Shutdown**: Drain actors before maintenance
-// - **Locality Optimization**: Move actor closer to data
-//
-// ## Design Notes
-// - Explicit migration (user-initiated) - simplest approach (User Decision A8)
-// - Code cached everywhere - only state migrates (10ms vs 500ms)
-// - Atomic migration: Source actor paused until destination ready
-type MigrateActorRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Actor ID to migrate
-	RequestId string `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	ActorId   string `protobuf:"bytes,2,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
-	// Source node ID (current location)
-	SourceNodeId string `protobuf:"bytes,3,opt,name=source_node_id,json=sourceNodeId,proto3" json:"source_node_id,omitempty"`
-	// Destination node ID (target location)
-	TargetNodeId string `protobuf:"bytes,4,opt,name=target_node_id,json=targetNodeId,proto3" json:"target_node_id,omitempty"`
-	// Include journal entries (for durable actors)
-	//
-	// If true, migrate journal for replay on destination.
-	IncludeJournal bool `protobuf:"varint,5,opt,name=include_journal,json=includeJournal,proto3" json:"include_journal,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
-}
-
-func (x *MigrateActorRequest) Reset() {
-	*x = MigrateActorRequest{}
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[10]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *MigrateActorRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*MigrateActorRequest) ProtoMessage() {}
-
-func (x *MigrateActorRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[10]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use MigrateActorRequest.ProtoReflect.Descriptor instead.
-func (*MigrateActorRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{10}
-}
-
-func (x *MigrateActorRequest) GetRequestId() string {
-	if x != nil {
-		return x.RequestId
-	}
-	return ""
-}
-
-func (x *MigrateActorRequest) GetActorId() string {
-	if x != nil {
-		return x.ActorId
-	}
-	return ""
-}
-
-func (x *MigrateActorRequest) GetSourceNodeId() string {
-	if x != nil {
-		return x.SourceNodeId
-	}
-	return ""
-}
-
-func (x *MigrateActorRequest) GetTargetNodeId() string {
-	if x != nil {
-		return x.TargetNodeId
-	}
-	return ""
-}
-
-func (x *MigrateActorRequest) GetIncludeJournal() bool {
-	if x != nil {
-		return x.IncludeJournal
-	}
-	return false
-}
-
-// Migrate WASM actor response
-type MigrateActorResponse struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Was migration successful?
-	RequestId string `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	Success   bool   `protobuf:"varint,2,opt,name=success,proto3" json:"success,omitempty"`
-	// Migration duration (should be < 10ms for state-only)
-	MigrationTime *durationpb.Duration `protobuf:"bytes,3,opt,name=migration_time,json=migrationTime,proto3" json:"migration_time,omitempty"`
-	// Size of state transferred (bytes)
-	StateSizeBytes uint64 `protobuf:"varint,4,opt,name=state_size_bytes,json=stateSizeBytes,proto3" json:"state_size_bytes,omitempty"`
-	// Error details if migration failed
-	Error         *WasmError `protobuf:"bytes,5,opt,name=error,proto3" json:"error,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *MigrateActorResponse) Reset() {
-	*x = MigrateActorResponse{}
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[11]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *MigrateActorResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*MigrateActorResponse) ProtoMessage() {}
-
-func (x *MigrateActorResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[11]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use MigrateActorResponse.ProtoReflect.Descriptor instead.
-func (*MigrateActorResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{11}
-}
-
-func (x *MigrateActorResponse) GetRequestId() string {
-	if x != nil {
-		return x.RequestId
-	}
-	return ""
-}
-
-func (x *MigrateActorResponse) GetSuccess() bool {
-	if x != nil {
-		return x.Success
-	}
-	return false
-}
-
-func (x *MigrateActorResponse) GetMigrationTime() *durationpb.Duration {
-	if x != nil {
-		return x.MigrationTime
-	}
-	return nil
-}
-
-func (x *MigrateActorResponse) GetStateSizeBytes() uint64 {
-	if x != nil {
-		return x.StateSizeBytes
-	}
-	return 0
-}
-
-func (x *MigrateActorResponse) GetError() *WasmError {
 	if x != nil {
 		return x.Error
 	}
@@ -1663,7 +1091,7 @@ type WasmError struct {
 
 func (x *WasmError) Reset() {
 	*x = WasmError{}
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[12]
+	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1675,7 +1103,7 @@ func (x *WasmError) String() string {
 func (*WasmError) ProtoMessage() {}
 
 func (x *WasmError) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[12]
+	mi := &file_plexspaces_v1_wasm_wasm_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1688,7 +1116,7 @@ func (x *WasmError) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WasmError.ProtoReflect.Descriptor instead.
 func (*WasmError) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{12}
+	return file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *WasmError) GetCode() WasmErrorCode {
@@ -1772,30 +1200,17 @@ const file_plexspaces_v1_wasm_wasm_proto_rawDesc = "" +
 	"\bmax_fuel\x18\x03 \x01(\x04R\amaxFuel\x12G\n" +
 	"\x12max_execution_time\x18\x04 \x01(\v2\x19.google.protobuf.DurationR\x10maxExecutionTime\x12,\n" +
 	"\x12max_table_elements\x18\x05 \x01(\rR\x10maxTableElements\x120\n" +
-	"\x14max_pooled_instances\x18\x06 \x01(\rR\x12maxPooledInstances\"\x9c\x03\n" +
-	"\x10WasmCapabilities\x12)\n" +
-	"\x10allow_filesystem\x18\x01 \x01(\bR\x0fallowFilesystem\x12'\n" +
-	"\x0ffilesystem_root\x18\x02 \x01(\tR\x0efilesystemRoot\x12#\n" +
-	"\rallow_network\x18\x03 \x01(\bR\fallowNetwork\x12\x1b\n" +
-	"\tallow_env\x18\x04 \x01(\bR\ballowEnv\x12!\n" +
-	"\fallow_random\x18\x05 \x01(\bR\vallowRandom\x12!\n" +
-	"\fallow_clocks\x18\x06 \x01(\bR\vallowClocks\x12)\n" +
-	"\x10allow_tuplespace\x18\a \x01(\bR\x0fallowTuplespace\x12,\n" +
-	"\x12allow_spawn_actors\x18\b \x01(\bR\x10allowSpawnActors\x12.\n" +
-	"\x13allow_send_messages\x18\t \x01(\bR\x11allowSendMessages\x12#\n" +
-	"\rallow_logging\x18\n" +
-	" \x01(\bR\fallowLogging\"\x9a\x03\n" +
+	"\x14max_pooled_instances\x18\x06 \x01(\rR\x12maxPooledInstances\"\xd0\x02\n" +
 	"\n" +
 	"WasmConfig\x12:\n" +
-	"\x06limits\x18\x01 \x01(\v2\".plexspaces.wasm.v1.ResourceLimitsR\x06limits\x12H\n" +
-	"\fcapabilities\x18\x02 \x01(\v2$.plexspaces.wasm.v1.WasmCapabilitiesR\fcapabilities\x12!\n" +
-	"\fprofile_name\x18\x03 \x01(\tR\vprofileName\x12%\n" +
-	"\x0eenable_pooling\x18\x04 \x01(\bR\renablePooling\x12\x1d\n" +
+	"\x06limits\x18\x01 \x01(\v2\".plexspaces.wasm.v1.ResourceLimitsR\x06limits\x12!\n" +
+	"\fprofile_name\x18\x02 \x01(\tR\vprofileName\x12%\n" +
+	"\x0eenable_pooling\x18\x03 \x01(\bR\renablePooling\x12\x1d\n" +
 	"\n" +
-	"enable_aot\x18\x05 \x01(\bR\tenableAot\x12-\n" +
-	"\x12durability_enabled\x18\x06 \x01(\bR\x11durabilityEnabled\x12*\n" +
-	"\x11use_instance_pool\x18\a \x01(\bR\x0fuseInstancePool\x12B\n" +
-	"\x1dmax_concurrent_instantiations\x18\b \x01(\rR\x1bmaxConcurrentInstantiations\"\xfe\x02\n" +
+	"enable_aot\x18\x04 \x01(\bR\tenableAot\x12-\n" +
+	"\x12durability_enabled\x18\x05 \x01(\bR\x11durabilityEnabled\x12*\n" +
+	"\x11use_instance_pool\x18\x06 \x01(\bR\x0fuseInstancePool\x12B\n" +
+	"\x1dmax_concurrent_instantiations\x18\a \x01(\rR\x1bmaxConcurrentInstantiations\"\xfe\x02\n" +
 	"\x17DeployWasmModuleRequest\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12;\n" +
@@ -1815,38 +1230,6 @@ const file_plexspaces_v1_wasm_wasm_proto_rawDesc = "" +
 	"\vmodule_hash\x18\x03 \x01(\tR\n" +
 	"moduleHash\x12(\n" +
 	"\x10nodes_pre_warmed\x18\x04 \x01(\rR\x0enodesPreWarmed\x123\n" +
-	"\x05error\x18\x05 \x01(\v2\x1d.plexspaces.wasm.v1.WasmErrorR\x05error\"\xa6\x02\n" +
-	"\x17InstantiateActorRequest\x12&\n" +
-	"\n" +
-	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12,\n" +
-	"\n" +
-	"module_ref\x18\x02 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\tmoduleRef\x12(\n" +
-	"\bactor_id\x18\x03 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\aactorId\x12#\n" +
-	"\rinitial_state\x18\x04 \x01(\fR\finitialState\x126\n" +
-	"\x06config\x18\x05 \x01(\v2\x1e.plexspaces.wasm.v1.WasmConfigR\x06config\x12.\n" +
-	"\x0etarget_node_id\x18\x06 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\ftargetNodeId\"\x80\x02\n" +
-	"\x18InstantiateActorResponse\x12&\n" +
-	"\n" +
-	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12\x18\n" +
-	"\asuccess\x18\x02 \x01(\bR\asuccess\x12\x19\n" +
-	"\bactor_id\x18\x03 \x01(\tR\aactorId\x12\x17\n" +
-	"\anode_id\x18\x04 \x01(\tR\x06nodeId\x129\n" +
-	"\n" +
-	"created_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x123\n" +
-	"\x05error\x18\x06 \x01(\v2\x1d.plexspaces.wasm.v1.WasmErrorR\x05error\"\xfa\x01\n" +
-	"\x13MigrateActorRequest\x12&\n" +
-	"\n" +
-	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12(\n" +
-	"\bactor_id\x18\x02 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\aactorId\x123\n" +
-	"\x0esource_node_id\x18\x03 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\fsourceNodeId\x123\n" +
-	"\x0etarget_node_id\x18\x04 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\ftargetNodeId\x12'\n" +
-	"\x0finclude_journal\x18\x05 \x01(\bR\x0eincludeJournal\"\xf9\x01\n" +
-	"\x14MigrateActorResponse\x12&\n" +
-	"\n" +
-	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12\x18\n" +
-	"\asuccess\x18\x02 \x01(\bR\asuccess\x12@\n" +
-	"\x0emigration_time\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\rmigrationTime\x12(\n" +
-	"\x10state_size_bytes\x18\x04 \x01(\x04R\x0estateSizeBytes\x123\n" +
 	"\x05error\x18\x05 \x01(\v2\x1d.plexspaces.wasm.v1.WasmErrorR\x05error\"\xa4\x02\n" +
 	"\tWasmError\x125\n" +
 	"\x04code\x18\x01 \x01(\x0e2!.plexspaces.wasm.v1.WasmErrorCodeR\x04code\x12\x18\n" +
@@ -1871,14 +1254,10 @@ const file_plexspaces_v1_wasm_wasm_proto_rawDesc = "" +
 	" WASM_ERROR_CODE_MODULE_NOT_FOUND\x10\t\x12'\n" +
 	"#WASM_ERROR_CODE_SERIALIZATION_ERROR\x10\n" +
 	"\x12\"\n" +
-	"\x1eWASM_ERROR_CODE_WASMTIME_ERROR\x10\v2\xb9\x06\n" +
+	"\x1eWASM_ERROR_CODE_WASMTIME_ERROR\x10\v2\x9c\x02\n" +
 	"\x12WasmRuntimeService\x12\x85\x02\n" +
 	"\fDeployModule\x12+.plexspaces.wasm.v1.DeployWasmModuleRequest\x1a,.plexspaces.wasm.v1.DeployWasmModuleResponse\"\x99\x01\x92Aw\n" +
-	"\x12WasmRuntimeService\x12\x1bDeploy a WebAssembly module\x1aDRegisters a WebAssembly module and optionally pre-warms node caches.\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/wasm/modules\x12\x88\x02\n" +
-	"\x10InstantiateActor\x12+.plexspaces.wasm.v1.InstantiateActorRequest\x1a,.plexspaces.wasm.v1.InstantiateActorResponse\"\x98\x01\x92Aw\n" +
-	"\x12WasmRuntimeService\x12\x1fInstantiate a WebAssembly actor\x1a@Creates a new actor instance from a deployed WebAssembly module.\x82\xd3\xe4\x93\x02\x18:\x01*\"\x13/api/v1/wasm/actors\x12\x8f\x02\n" +
-	"\fMigrateActor\x12'.plexspaces.wasm.v1.MigrateActorRequest\x1a(.plexspaces.wasm.v1.MigrateActorResponse\"\xab\x01\x92Aw\n" +
-	"\x12WasmRuntimeService\x12\x1bMigrate a WebAssembly actor\x1aDMoves an actor to another node using the runtime migration workflow.\x82\xd3\xe4\x93\x02+:\x01*\"&/api/v1/wasm/actors/{actor_id}:migrateB\xb1\x03\x92A\xcf\x01\x12h\n" +
+	"\x12WasmRuntimeService\x12\x1bDeploy a WebAssembly module\x1aDRegisters a WebAssembly module and optionally pre-warms node caches.\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/wasm/modulesB\xb1\x03\x92A\xcf\x01\x12h\n" +
 	"\x1bPlexSpaces WASM Runtime API\x12EDeployment and lifecycle APIs for the PlexSpaces WebAssembly runtime.2\x02v1jc\n" +
 	"\x12WasmRuntimeService\x12MModule deployment, actor instantiation, and migration for WebAssembly actors.\n" +
 	"\x16com.plexspaces.wasm.v1B\tWasmProtoP\x01ZOgithub.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/wasm;wasmv1\xa2\x02\x03PWX\xaa\x02\x12Plexspaces.Wasm.V1\xca\x02\x12Plexspaces\\Wasm\\V1\xe2\x02\x1ePlexspaces\\Wasm\\V1\\GPBMetadata\xea\x02\x14Plexspaces::Wasm::V1b\x06proto3"
@@ -1896,7 +1275,7 @@ func file_plexspaces_v1_wasm_wasm_proto_rawDescGZIP() []byte {
 }
 
 var file_plexspaces_v1_wasm_wasm_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_plexspaces_v1_wasm_wasm_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_plexspaces_v1_wasm_wasm_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_plexspaces_v1_wasm_wasm_proto_goTypes = []any{
 	(WasmErrorCode)(0),                           // 0: plexspaces.wasm.v1.WasmErrorCode
 	(DeployWasmModuleRequest_PreWarmStrategy)(0), // 1: plexspaces.wasm.v1.DeployWasmModuleRequest.PreWarmStrategy
@@ -1904,51 +1283,36 @@ var file_plexspaces_v1_wasm_wasm_proto_goTypes = []any{
 	(*HttpFetchResponse)(nil),                    // 3: plexspaces.wasm.v1.HttpFetchResponse
 	(*WasmModule)(nil),                           // 4: plexspaces.wasm.v1.WasmModule
 	(*ResourceLimits)(nil),                       // 5: plexspaces.wasm.v1.ResourceLimits
-	(*WasmCapabilities)(nil),                     // 6: plexspaces.wasm.v1.WasmCapabilities
-	(*WasmConfig)(nil),                           // 7: plexspaces.wasm.v1.WasmConfig
-	(*DeployWasmModuleRequest)(nil),              // 8: plexspaces.wasm.v1.DeployWasmModuleRequest
-	(*DeployWasmModuleResponse)(nil),             // 9: plexspaces.wasm.v1.DeployWasmModuleResponse
-	(*InstantiateActorRequest)(nil),              // 10: plexspaces.wasm.v1.InstantiateActorRequest
-	(*InstantiateActorResponse)(nil),             // 11: plexspaces.wasm.v1.InstantiateActorResponse
-	(*MigrateActorRequest)(nil),                  // 12: plexspaces.wasm.v1.MigrateActorRequest
-	(*MigrateActorResponse)(nil),                 // 13: plexspaces.wasm.v1.MigrateActorResponse
-	(*WasmError)(nil),                            // 14: plexspaces.wasm.v1.WasmError
-	nil,                                          // 15: plexspaces.wasm.v1.HttpFetchRequest.HeadersEntry
-	nil,                                          // 16: plexspaces.wasm.v1.HttpFetchResponse.HeadersEntry
-	nil,                                          // 17: plexspaces.wasm.v1.WasmError.DetailsEntry
-	(*v1.Metadata)(nil),                          // 18: plexspaces.common.v1.Metadata
-	(*timestamppb.Timestamp)(nil),                // 19: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),                  // 20: google.protobuf.Duration
+	(*WasmConfig)(nil),                           // 6: plexspaces.wasm.v1.WasmConfig
+	(*DeployWasmModuleRequest)(nil),              // 7: plexspaces.wasm.v1.DeployWasmModuleRequest
+	(*DeployWasmModuleResponse)(nil),             // 8: plexspaces.wasm.v1.DeployWasmModuleResponse
+	(*WasmError)(nil),                            // 9: plexspaces.wasm.v1.WasmError
+	nil,                                          // 10: plexspaces.wasm.v1.HttpFetchRequest.HeadersEntry
+	nil,                                          // 11: plexspaces.wasm.v1.HttpFetchResponse.HeadersEntry
+	nil,                                          // 12: plexspaces.wasm.v1.WasmError.DetailsEntry
+	(*v1.Metadata)(nil),                          // 13: plexspaces.common.v1.Metadata
+	(*timestamppb.Timestamp)(nil),                // 14: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),                  // 15: google.protobuf.Duration
 }
 var file_plexspaces_v1_wasm_wasm_proto_depIdxs = []int32{
-	15, // 0: plexspaces.wasm.v1.HttpFetchRequest.headers:type_name -> plexspaces.wasm.v1.HttpFetchRequest.HeadersEntry
-	16, // 1: plexspaces.wasm.v1.HttpFetchResponse.headers:type_name -> plexspaces.wasm.v1.HttpFetchResponse.HeadersEntry
-	18, // 2: plexspaces.wasm.v1.WasmModule.metadata:type_name -> plexspaces.common.v1.Metadata
-	19, // 3: plexspaces.wasm.v1.WasmModule.created_at:type_name -> google.protobuf.Timestamp
-	20, // 4: plexspaces.wasm.v1.ResourceLimits.max_execution_time:type_name -> google.protobuf.Duration
+	10, // 0: plexspaces.wasm.v1.HttpFetchRequest.headers:type_name -> plexspaces.wasm.v1.HttpFetchRequest.HeadersEntry
+	11, // 1: plexspaces.wasm.v1.HttpFetchResponse.headers:type_name -> plexspaces.wasm.v1.HttpFetchResponse.HeadersEntry
+	13, // 2: plexspaces.wasm.v1.WasmModule.metadata:type_name -> plexspaces.common.v1.Metadata
+	14, // 3: plexspaces.wasm.v1.WasmModule.created_at:type_name -> google.protobuf.Timestamp
+	15, // 4: plexspaces.wasm.v1.ResourceLimits.max_execution_time:type_name -> google.protobuf.Duration
 	5,  // 5: plexspaces.wasm.v1.WasmConfig.limits:type_name -> plexspaces.wasm.v1.ResourceLimits
-	6,  // 6: plexspaces.wasm.v1.WasmConfig.capabilities:type_name -> plexspaces.wasm.v1.WasmCapabilities
-	4,  // 7: plexspaces.wasm.v1.DeployWasmModuleRequest.module:type_name -> plexspaces.wasm.v1.WasmModule
-	1,  // 8: plexspaces.wasm.v1.DeployWasmModuleRequest.pre_warm:type_name -> plexspaces.wasm.v1.DeployWasmModuleRequest.PreWarmStrategy
-	14, // 9: plexspaces.wasm.v1.DeployWasmModuleResponse.error:type_name -> plexspaces.wasm.v1.WasmError
-	7,  // 10: plexspaces.wasm.v1.InstantiateActorRequest.config:type_name -> plexspaces.wasm.v1.WasmConfig
-	19, // 11: plexspaces.wasm.v1.InstantiateActorResponse.created_at:type_name -> google.protobuf.Timestamp
-	14, // 12: plexspaces.wasm.v1.InstantiateActorResponse.error:type_name -> plexspaces.wasm.v1.WasmError
-	20, // 13: plexspaces.wasm.v1.MigrateActorResponse.migration_time:type_name -> google.protobuf.Duration
-	14, // 14: plexspaces.wasm.v1.MigrateActorResponse.error:type_name -> plexspaces.wasm.v1.WasmError
-	0,  // 15: plexspaces.wasm.v1.WasmError.code:type_name -> plexspaces.wasm.v1.WasmErrorCode
-	17, // 16: plexspaces.wasm.v1.WasmError.details:type_name -> plexspaces.wasm.v1.WasmError.DetailsEntry
-	8,  // 17: plexspaces.wasm.v1.WasmRuntimeService.DeployModule:input_type -> plexspaces.wasm.v1.DeployWasmModuleRequest
-	10, // 18: plexspaces.wasm.v1.WasmRuntimeService.InstantiateActor:input_type -> plexspaces.wasm.v1.InstantiateActorRequest
-	12, // 19: plexspaces.wasm.v1.WasmRuntimeService.MigrateActor:input_type -> plexspaces.wasm.v1.MigrateActorRequest
-	9,  // 20: plexspaces.wasm.v1.WasmRuntimeService.DeployModule:output_type -> plexspaces.wasm.v1.DeployWasmModuleResponse
-	11, // 21: plexspaces.wasm.v1.WasmRuntimeService.InstantiateActor:output_type -> plexspaces.wasm.v1.InstantiateActorResponse
-	13, // 22: plexspaces.wasm.v1.WasmRuntimeService.MigrateActor:output_type -> plexspaces.wasm.v1.MigrateActorResponse
-	20, // [20:23] is the sub-list for method output_type
-	17, // [17:20] is the sub-list for method input_type
-	17, // [17:17] is the sub-list for extension type_name
-	17, // [17:17] is the sub-list for extension extendee
-	0,  // [0:17] is the sub-list for field type_name
+	4,  // 6: plexspaces.wasm.v1.DeployWasmModuleRequest.module:type_name -> plexspaces.wasm.v1.WasmModule
+	1,  // 7: plexspaces.wasm.v1.DeployWasmModuleRequest.pre_warm:type_name -> plexspaces.wasm.v1.DeployWasmModuleRequest.PreWarmStrategy
+	9,  // 8: plexspaces.wasm.v1.DeployWasmModuleResponse.error:type_name -> plexspaces.wasm.v1.WasmError
+	0,  // 9: plexspaces.wasm.v1.WasmError.code:type_name -> plexspaces.wasm.v1.WasmErrorCode
+	12, // 10: plexspaces.wasm.v1.WasmError.details:type_name -> plexspaces.wasm.v1.WasmError.DetailsEntry
+	7,  // 11: plexspaces.wasm.v1.WasmRuntimeService.DeployModule:input_type -> plexspaces.wasm.v1.DeployWasmModuleRequest
+	8,  // 12: plexspaces.wasm.v1.WasmRuntimeService.DeployModule:output_type -> plexspaces.wasm.v1.DeployWasmModuleResponse
+	12, // [12:13] is the sub-list for method output_type
+	11, // [11:12] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_plexspaces_v1_wasm_wasm_proto_init() }
@@ -1962,7 +1326,7 @@ func file_plexspaces_v1_wasm_wasm_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plexspaces_v1_wasm_wasm_proto_rawDesc), len(file_plexspaces_v1_wasm_wasm_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   16,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

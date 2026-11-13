@@ -56,28 +56,20 @@
 //! cargo run -- --sample-id SAMPLE001 --fastq test_data/sample001.fastq
 //! ```
 //!
-//! ### Multi-Node Mode (Production)
+//! ### Multi-Node Mode (four local nodes)
 //! ```bash
-//! # Terminal 1: Start Node 4 (dependencies first)
-//! cargo run --bin genomics-node -- --config config/node4.toml
-//!
-//! # Terminal 2: Start Node 3 (chromosome workers)
-//! cargo run --bin genomics-node -- --config config/node3.toml
-//!
-//! # Terminal 3: Start Node 2 (QC + alignment)
-//! cargo run --bin genomics-node -- --config config/node2.toml
-//!
-//! # Terminal 4: Start Node 1 (coordinator)
-//! cargo run --bin genomics-node -- --config config/node1.toml
-//!
-//! # Terminal 5: Submit sample
-//! cargo run --bin genomics-cli -- submit --sample-id SAMPLE001 --fastq /data/sample.fastq
+//! # Starts node 4, 3, 2 and then node 1 one at a time, each after the previous answers /ready.
+//! # Every node reads its release YAML (--release-config) and its worker pools from the TOML in
+//! # APP_CONFIG_PATH; all use the same ES256 key (PLEXSPACES_JWT_PRIVATE_KEY_FILE).
+//! ./scripts/multi_node_start.sh
+//! ./scripts/test.sh              # end-to-end check
+//! ./scripts/multi_node_stop.sh
 //! ```
 //!
 //! ### Docker Compose
 //! ```bash
-//! docker-compose up -d
-//! docker-compose exec coordinator genomics-cli submit --sample-id SAMPLE001
+//! ./scripts/docker_up.sh
+//! ./scripts/docker_down.sh
 //! ```
 //!
 //! ## Testing

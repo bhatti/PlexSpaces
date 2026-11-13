@@ -43,28 +43,20 @@
 //! - **Leases**: TTL-based automatic expiry with renewal (from proto)
 //! - **Transactions**: Optional transaction support for consistency
 //!
+//! ## Scoping
+//! A storage is shared by many spaces. [`TupleSpaceStorage::scoped`] returns a view limited to
+//! one tenant and namespace; every operation on it touches only that scope. Spaces are built
+//! from a root storage by [`crate::TupleSpaceFactory`], never by handing out the root.
+//!
 //! ## Usage
-//! ```rust
-//! use plexspaces_tuplespace::storage::*;
-//! use plexspaces_tuplespace::TupleSpaceError;
+//! ```rust,ignore
+//! use plexspaces_tuplespace::storage::TupleSpaceStorage;
+//! use plexspaces_tuplespace::{Pattern, PatternField, Tuple};
 //!
-//! # async fn example() -> Result<(), TupleSpaceError> {
-//! // Create in-memory storage with config
-//! let config = MemoryStorageConfig {
-//!     initial_capacity: 1000,
-//!     cleanup_interval_ms: 60000,
-//! };
-//! let storage = MemoryStorage::new(config);
-//!
-//! // Write tuple
-//! use plexspaces_tuplespace::Tuple;
-//! let tuple = Tuple::new(vec![]);
-//! storage.write(tuple).await?;
-//!
-//! // Read tuple
-//! use plexspaces_tuplespace::Pattern;
-//! let pattern = Pattern::new(vec![]);
-//! let _tuples = storage.read(pattern, None).await?;
+//! # async fn example(root: std::sync::Arc<dyn TupleSpaceStorage>) -> Result<(), plexspaces_tuplespace::TupleSpaceError> {
+//! let storage = root.scoped("tenant", "namespace");
+//! storage.write(Tuple::new(vec![])).await?;
+//! let _tuples = storage.read(Pattern::new(vec![PatternField::Wildcard]), None).await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -75,6 +67,9 @@ pub mod redis;
 #[cfg(feature = "sql-backend")]
 pub mod sql;
 
+#[cfg(all(test, any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend")))]
+mod conformance;
+
 #[cfg(feature = "ddb-backend")]
 pub mod ddb;
 
@@ -84,17 +79,40 @@ pub use ddb::DynamoDBStorage;
 use async_trait::async_trait;
 use plexspaces_proto::tuplespace::v1::StorageStats;
 
-/// Memory storage configuration (used for SQLite :memory: backend)
-#[derive(Debug, Clone)]
-pub struct MemoryStorageConfig {
-    /// Initial capacity for hash maps (affects pre-allocation)
-    pub initial_capacity: usize,
-    /// Interval for TTL cleanup in milliseconds
-    pub cleanup_interval_ms: u64,
+use crate::{Pattern, Tuple, TupleSpaceError};
+#[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend"))]
+use std::future::Future;
+use std::time::Duration;
+
+/// Initial and maximum delay between polls of a blocking read or take.
+#[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend"))]
+const POLL_START: Duration = Duration::from_millis(10);
+#[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend"))]
+const POLL_MAX: Duration = Duration::from_millis(500);
+
+#[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend"))]
+/// Calls `attempt` until it returns tuples or `timeout` passes, backing off between calls.
+pub(crate) async fn poll_for_tuples<F, Fut>(timeout: Duration, mut attempt: F) -> Result<Vec<Tuple>, TupleSpaceError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Vec<Tuple>, TupleSpaceError>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut interval = POLL_START;
+    loop {
+        let found = attempt().await?;
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(Vec::new());
+        }
+        tokio::time::sleep(interval.min(deadline - now)).await;
+        interval = (interval * 2).min(POLL_MAX);
+    }
 }
 
-use crate::{Pattern, Tuple, TupleSpaceError};
-use std::time::Duration;
 
 /// Watch event message for distributed notifications
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -126,10 +144,16 @@ pub struct WatchEventMessage {
 /// proto/plexspaces/v1/tuplespace.proto service methods.
 #[async_trait]
 pub trait TupleSpaceStorage: Send + Sync {
+    /// A view of this storage restricted to one tenant and namespace.
+    ///
+    /// All operations on the returned storage read and write only that scope, so tenants that
+    /// share a backend never see each other's tuples. The view shares the backend's connections.
+    fn scoped(&self, tenant: &str, namespace: &str) -> std::sync::Arc<dyn TupleSpaceStorage>;
+
     /// Write tuple to storage
     ///
     /// ## Returns
-    /// Tuple ID (UUID) assigned by storage
+    /// Tuple ID (ULID) assigned by storage
     ///
     /// ## Errors
     /// - StorageError if write fails
@@ -166,21 +190,23 @@ pub trait TupleSpaceStorage: Send + Sync {
         timeout: Option<Duration>,
     ) -> Result<Vec<Tuple>, TupleSpaceError>;
 
-    /// Take tuples matching pattern (destructive read)
+    /// Take up to `limit` tuples matching pattern (destructive read)
     ///
     /// ## Arguments
     /// - `pattern`: PatternField-based matching
+    /// - `limit`: Maximum number of tuples to remove (`usize::MAX` for all)
     /// - `timeout`: Optional blocking timeout
     ///
     /// ## Returns
-    /// Vector of matching tuples (removed from storage)
+    /// The tuples removed from storage, oldest first. Each returned tuple was claimed by this
+    /// call alone; concurrent takers never receive the same tuple.
     ///
     /// ## Notes
-    /// - This is atomic: read + remove in single operation
     /// - Blocks same as read() if timeout specified
     async fn take(
         &self,
         pattern: Pattern,
+        limit: usize,
         timeout: Option<Duration>,
     ) -> Result<Vec<Tuple>, TupleSpaceError>;
 
@@ -214,7 +240,7 @@ pub trait TupleSpaceStorage: Send + Sync {
         new_ttl: Option<Duration>,
     ) -> Result<chrono::DateTime<chrono::Utc>, TupleSpaceError>;
 
-    /// Clear all tuples from storage
+    /// Clear all tuples in this storage's tenant and namespace
     async fn clear(&self) -> Result<(), TupleSpaceError>;
 
     /// Get storage statistics (from proto StorageStats)
@@ -251,12 +277,12 @@ pub trait TupleSpaceStorage: Send + Sync {
     ///
     /// ## Purpose
     /// Allows storage backends to publish watch events for cross-node watch support.
-    /// If not implemented, watch events are local-only.
+    /// If not implemented, watch events are local-only. Events reach only subscribers of the
+    /// same tenant and namespace.
     ///
     /// ## Arguments
     /// * `event_type` - Type of event ("Added" or "Removed")
     /// * `tuple` - The tuple that triggered the event
-    /// * `namespace` - Namespace for channel scoping
     ///
     /// ## Returns
     /// Success or error (NotSupported if backend doesn't support pub/sub)
@@ -264,7 +290,6 @@ pub trait TupleSpaceStorage: Send + Sync {
         &self,
         _event_type: &str,
         _tuple: &Tuple,
-        _namespace: &str,
     ) -> Result<(), TupleSpaceError> {
         // Default: no-op (local watchers only)
         Ok(())
@@ -273,206 +298,16 @@ pub trait TupleSpaceStorage: Send + Sync {
     /// Subscribe to watch events for distributed watch notifications (optional)
     ///
     /// ## Purpose
-    /// Allows storage backends to subscribe to watch events from other nodes.
-    /// Returns a receiver that yields watch events.
-    ///
-    /// ## Arguments
-    /// * `namespace` - Namespace for channel scoping
+    /// Allows storage backends to subscribe to watch events from other nodes for this
+    /// storage's tenant and namespace. Returns a receiver that yields watch events.
     ///
     /// ## Returns
     /// Receiver for watch events, or NotSupported if backend doesn't support pub/sub
     async fn subscribe_watch_events(
         &self,
-        _namespace: &str,
     ) -> Result<tokio::sync::mpsc::Receiver<WatchEventMessage>, TupleSpaceError> {
         Err(TupleSpaceError::NotSupported(
             "Watch event subscription not supported by this storage backend".to_string(),
         ))
-    }
-}
-
-/// Create storage backend from shared database URL
-///
-/// ## Purpose
-/// Factory function that creates appropriate storage backend based on
-/// the shared database connection string from RuntimeConfig.db.
-///
-/// ## Arguments
-/// - `db_url`: Database connection string (e.g., "sqlite:///path/to/db", "postgres://...")
-///
-/// ## Returns
-/// Boxed storage backend implementing TupleSpaceStorage trait
-///
-/// ## Errors
-/// - InvalidConfiguration if db_url is malformed
-/// - ConnectionError if backend can't connect
-///
-/// ## Example
-/// ```rust
-/// use plexspaces_tuplespace::storage::*;
-/// use plexspaces_tuplespace::TupleSpaceError;
-///
-/// # async fn example() -> Result<(), TupleSpaceError> {
-/// let db_url = "sqlite:///tmp/tuplespace.db";
-/// let storage = create_storage(&db_url).await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn create_storage(db_url: &str) -> Result<Box<dyn TupleSpaceStorage>, TupleSpaceError> {
-    // Determine backend type from connection string
-    if db_url.contains(":memory:")
-        || db_url.starts_with("sqlite:")
-        || db_url.starts_with("sqlite://")
-    {
-        #[cfg(feature = "sql-backend")]
-        {
-            // Extract path from SQLite connection string
-            let path = if db_url == ":memory:" || db_url.contains(":memory:") {
-                ":memory:".to_string()
-            } else if db_url.starts_with("sqlite:///") {
-                // Format: "sqlite:///absolute/path" - preserve leading /
-                let extracted = db_url
-                    .strip_prefix("sqlite:///")
-                    .and_then(|s| s.split('?').next())
-                    .unwrap_or(db_url);
-                format!("/{}", extracted) // Restore leading /
-            } else if db_url.starts_with("sqlite://") {
-                db_url
-                    .strip_prefix("sqlite://")
-                    .and_then(|s| s.split('?').next())
-                    .unwrap_or(db_url)
-                    .to_string()
-            } else if db_url.starts_with("sqlite:") {
-                db_url
-                    .strip_prefix("sqlite:")
-                    .and_then(|s| s.split('?').next())
-                    .unwrap_or(db_url)
-                    .to_string()
-            } else {
-                return Err(TupleSpaceError::InvalidConfiguration(
-                    "Invalid SQLite connection string format".to_string(),
-                ));
-            };
-
-            // Ensure directory exists for file-based SQLite databases
-            if path != ":memory:" && !path.is_empty() {
-                if let Some(parent) = std::path::Path::new(&path).parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        TupleSpaceError::InvalidConfiguration(format!(
-                            "Failed to create database directory '{}': {}",
-                            parent.display(),
-                            e
-                        ))
-                    })?;
-                }
-            }
-
-            use sql::{SqlStorage, SqliteConfig};
-            // Create SQLite storage config
-            let sqlite_config = SqliteConfig {
-                database_path: path,
-                enable_wal: true,
-                cache_size_kb: 2000,
-            };
-            let storage = SqlStorage::new_sqlite(sqlite_config).await?;
-            Ok(Box::new(storage))
-        }
-        #[cfg(not(feature = "sql-backend"))]
-        {
-            Err(TupleSpaceError::NotSupported(
-                "SQLite backend requires 'sql-backend' feature".to_string(),
-            ))
-        }
-    } else if db_url.starts_with("postgres://") || db_url.starts_with("postgresql://") {
-        #[cfg(feature = "sql-backend")]
-        {
-            use sql::{PostgresConfig, SqlStorage};
-            // Create PostgreSQL storage config
-            let postgres_config = PostgresConfig {
-                connection_string: db_url.to_string(),
-                pool_size: 10, // Default pool size
-                table_name: "tuples".to_string(),
-            };
-            let storage = SqlStorage::new_postgres(postgres_config).await?;
-            Ok(Box::new(storage))
-        }
-        #[cfg(not(feature = "sql-backend"))]
-        {
-            Err(TupleSpaceError::NotSupported(
-                "PostgreSQL backend requires 'sql-backend' feature".to_string(),
-            ))
-        }
-    } else {
-        // Fallback to in-memory SQLite for unsupported databases
-        tracing::warn!(
-            db_url = %db_url,
-            "Unsupported database type for tuplespace, using in-memory SQLite fallback"
-        );
-        #[cfg(feature = "sql-backend")]
-        {
-            use sql::{SqlStorage, SqliteConfig};
-            let sqlite_config = SqliteConfig {
-                database_path: ":memory:".to_string(),
-                enable_wal: false,
-                cache_size_kb: 2000,
-            };
-            let storage = SqlStorage::new_sqlite(sqlite_config).await?;
-            Ok(Box::new(storage))
-        }
-        #[cfg(not(feature = "sql-backend"))]
-        {
-            Err(TupleSpaceError::NotSupported(format!(
-                "Unsupported database URL: {} (and sql-backend not enabled)",
-                db_url
-            )))
-        }
-    }
-}
-
-/// Create default in-memory storage using SQLite :memory:
-///
-/// Convenience function for tests and simple use cases
-#[cfg(feature = "sql-backend")]
-pub async fn create_memory_storage() -> Result<Box<dyn TupleSpaceStorage>, TupleSpaceError> {
-    create_storage(":memory:").await
-}
-
-/// Create default in-memory storage - requires sql-backend feature
-#[cfg(not(feature = "sql-backend"))]
-pub async fn create_memory_storage() -> Result<Box<dyn TupleSpaceStorage>, TupleSpaceError> {
-    Err(TupleSpaceError::NotSupported(
-        "Memory storage requires 'sql-backend' feature (uses SQLite :memory:)".to_string(),
-    ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(feature = "sql-backend")]
-    #[tokio::test]
-    async fn test_create_storage_memory() {
-        let result = create_storage(":memory:").await;
-        assert!(
-            result.is_ok(),
-            "Memory storage (via SQLite :memory:) should work"
-        );
-    }
-
-    #[cfg(feature = "sql-backend")]
-    #[tokio::test]
-    async fn test_create_storage_memory_default() {
-        // Test default memory storage using helper
-        let storage = create_memory_storage().await.unwrap();
-        // Verify storage is working by counting with empty pattern
-        let pattern = crate::Pattern::new(vec![]);
-        assert!(storage.count(pattern).await.is_ok());
-    }
-
-    #[cfg(feature = "sql-backend")]
-    #[tokio::test]
-    async fn test_create_storage_sqlite() {
-        let result = create_storage("sqlite::memory:").await;
-        assert!(result.is_ok(), "SQLite storage should be created");
     }
 }

@@ -25,15 +25,13 @@
 //! - Application lifecycle (start/stop/health)
 //! - Error handling (invalid modules, missing runtime, etc.)
 
-use super::test_helpers::app_request_with_tenant;
-use async_trait::async_trait;
-use plexspaces_actor::JournalStorage as _;
+use super::test_helpers::{app_request_with_tenant, app_tenant_ctx};
 use plexspaces_actor::{
-    ActorId, ActorStateHandle, ApplicationManager, Message, MessageSender, RequestContextExt,
+    ActorId, ApplicationManager, RequestContext, RequestContextExt,
     ServiceLocator,
 };
 use plexspaces_journaling::{virtual_actor_facet_to_lifecycle_facet, VirtualActorFacet};
-use plexspaces_node::{Node, NodeId};
+use plexspaces_node::Node;
 use plexspaces_proto::actor::v1::ActorSpawnSpec;
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService as ActorServiceTrait, AskReplyRequest,
@@ -41,7 +39,6 @@ use plexspaces_proto::actor::v1::{
 use plexspaces_proto::application::v1::{
     application_service_server::ApplicationService, ApplicationSpec, ApplicationType,
     DeployApplicationRequest, GetApplicationStatusRequest, ListApplicationsRequest,
-    ShutdownStrategy,
 };
 use plexspaces_proto::common::v1::{ActorIdentity, Facet, Metadata};
 use plexspaces_proto::supervision::v1::{
@@ -53,11 +50,9 @@ use plexspaces_services::actor_service::ActorServiceImpl;
 use plexspaces_services::application_service::ApplicationServiceImpl;
 use prost_types::Duration as ProstDuration;
 use std::collections::HashMap;
-use std::fs;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
+use tokio::time::Duration;
 use tonic::metadata::MetadataValue;
 use tonic::Request;
 
@@ -120,109 +115,12 @@ fn app_request_in_scope<T: Send>(body: T, tenant_id: &str, namespace: &str) -> R
     request
         .metadata_mut()
         .insert("x-namespace", MetadataValue::try_from(namespace).unwrap());
+    // An API request is one the auth layer processed; the nodes of these tests run without
+    // authentication, which is what this marker says (the node's own switch can only tighten it).
     request
-}
-
-struct TestActorStateHandle {
-    stopped: AtomicBool,
-}
-
-impl TestActorStateHandle {
-    fn new() -> Self {
-        Self {
-            stopped: AtomicBool::new(false),
-        }
-    }
-
-    fn was_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
-    }
-}
-
-#[async_trait]
-impl ActorStateHandle for TestActorStateHandle {
-    async fn actor_state(&self) -> plexspaces_proto::v1::actor::ActorState {
-        if self.was_stopped() {
-            plexspaces_proto::v1::actor::ActorState::ActorStateTerminated
-        } else {
-            plexspaces_proto::v1::actor::ActorState::ActorStateActive
-        }
-    }
-
-    async fn stop_actor(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.stopped.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-struct TestMessageSender {
-    actor_id: ActorId,
-    tenant_id: String,
-    namespace: String,
-    actor_type: std::sync::RwLock<Option<String>>,
-    local_state_handle: std::sync::RwLock<Option<Arc<dyn ActorStateHandle>>>,
-}
-
-impl TestMessageSender {
-    fn new(actor_id: ActorId, tenant_id: String, namespace: String) -> Self {
-        Self {
-            actor_id,
-            tenant_id,
-            namespace,
-            actor_type: std::sync::RwLock::new(None),
-            local_state_handle: std::sync::RwLock::new(None),
-        }
-    }
-}
-
-#[async_trait]
-impl MessageSender for TestMessageSender {
-    async fn tell(
-        &self,
-        _ctx: &plexspaces_actor::RequestContext,
-        _message: Message,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Ok(())
-    }
-
-    fn actor_id(&self) -> Option<String> {
-        Some(self.actor_id.to_string())
-    }
-
-    fn tenant_id(&self) -> Option<&str> {
-        Some(&self.tenant_id)
-    }
-
-    fn namespace(&self) -> Option<&str> {
-        Some(&self.namespace)
-    }
-
-    fn actor_type(&self) -> Option<String> {
-        self.actor_type.read().ok().and_then(|guard| guard.clone())
-    }
-
-    async fn set_actor_type(&self, actor_type: Option<String>) {
-        if let Ok(mut guard) = self.actor_type.write() {
-            *guard = actor_type;
-        }
-    }
-
-    fn local_state_handle(&self) -> Option<Arc<dyn ActorStateHandle>> {
-        self.local_state_handle
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone())
-    }
-
-    async fn set_local_state_handle(&self, handle: Option<Arc<dyn ActorStateHandle>>) {
-        if let Ok(mut guard) = self.local_state_handle.write() {
-            *guard = handle;
-        }
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
+        .extensions_mut()
+        .insert(plexspaces_actor::AuthLayerApplied::new(false));
+    request
 }
 
 /// Create a WASM module with supervisor tree in ApplicationSpec
@@ -283,11 +181,11 @@ fn create_wasm_module_with_supervisor_spec() -> (WasmModule, ApplicationSpec) {
             seconds: 60,
             nanos: 0,
         }),
-        shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
         seed_nodes: vec![],
         required_service_links: vec![],
         metadata: None,
         static_mount: String::new(),
+        start_timeout: None,
     };
 
     let wasm_module = WasmModule {
@@ -497,7 +395,7 @@ async fn test_get_wasm_application_status() {
     };
 
     let response = status_service
-        .get_application_status(Request::new(status_request))
+        .get_application_status(app_request_with_tenant(status_request))
         .await
         .expect("Get status should succeed");
 
@@ -509,6 +407,24 @@ async fn test_get_wasm_application_status() {
     );
     let app = status_response.application.unwrap();
     assert_eq!(app.application_id, "test-app-003");
+
+    // Another tenant does not see the application: applications are named per tenant.
+    let other_tenant = {
+        let mut request = Request::new(GetApplicationStatusRequest {
+            request_id: ulid::Ulid::new().to_string(),
+            application_id: "test-app-003".to_string(),
+        });
+        request
+            .metadata_mut()
+            .insert("x-tenant-id", MetadataValue::try_from("other-tenant").unwrap());
+        request
+    };
+    let other = status_service
+        .get_application_status(other_tenant)
+        .await
+        .expect("status of an unknown application is a response, not an error")
+        .into_inner();
+    assert!(other.application.is_none(), "another tenant must not see the application");
 }
 
 #[tokio::test]
@@ -516,7 +432,6 @@ async fn test_list_wasm_applications() {
     let (node, _) = create_test_node_with_service().await;
 
     // Create ApplicationService
-    let application_manager = node.application_manager();
     let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
 
     // Deploy multiple applications
@@ -550,16 +465,13 @@ async fn test_list_wasm_applications() {
             .expect("Deploy should succeed");
     }
 
-    // Wait for applications to start
-    sleep(Duration::from_millis(300)).await;
-
     // List applications
     let list_request = ListApplicationsRequest {
         request_id: ulid::Ulid::new().to_string(),
         status_filter: None,
     };
     let response = service
-        .list_applications(Request::new(list_request))
+        .list_applications(app_request_with_tenant(list_request))
         .await
         .expect("List applications should succeed");
 
@@ -606,7 +518,6 @@ async fn test_deploy_wasm_application_with_supervisor_tree() {
     // Test deploying WASM application with supervisor tree from ApplicationSpec
     let (node, _) = create_test_node_with_service().await;
 
-    let application_manager = node.application_manager();
     let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
 
     // Create WASM module with supervisor spec
@@ -636,12 +547,11 @@ async fn test_deploy_wasm_application_with_supervisor_tree() {
     assert!(res.success);
     assert_eq!(res.application_id, "supervisor-app-001");
 
-    // Wait for application to start and actors to spawn
-    sleep(Duration::from_millis(500)).await;
-
     // Verify application is running (ApplicationManager stores by application_id)
     let app_manager = node.application_manager();
-    let app_state = app_manager.get_state("supervisor-app-001").await;
+    let app_state = app_manager
+        .get_state(&app_tenant_ctx(), "supervisor-app-001")
+        .await;
     assert!(app_state.is_some());
     assert_eq!(
         app_state.unwrap(),
@@ -654,7 +564,6 @@ async fn test_undeploy_wasm_application_with_supervisor_tree() {
     // Test undeploying WASM application with supervisor tree (graceful shutdown)
     let (node, _) = create_test_node_with_service().await;
 
-    let application_manager = node.application_manager();
     let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
 
     // Deploy application with supervisor tree
@@ -674,9 +583,6 @@ async fn test_undeploy_wasm_application_with_supervisor_tree() {
         .await
         .expect("Deploy should succeed");
 
-    // Wait for application to start
-    sleep(Duration::from_millis(500)).await;
-
     // Undeploy application (ApplicationManager stores by application_id)
     let undeploy_request = plexspaces_proto::application::v1::UndeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
@@ -695,13 +601,10 @@ async fn test_undeploy_wasm_application_with_supervisor_tree() {
     let res = response.unwrap().into_inner();
     assert!(res.success);
 
-    // Wait for shutdown to complete
-    sleep(Duration::from_millis(500)).await;
-
     // Verify application is unregistered (undeploy stops then unregisters)
     let app_manager = node.application_manager();
     let app_state: Option<plexspaces_proto::v1::application::ApplicationState> =
-        app_manager.get_state("shutdown-app-001").await;
+        app_manager.get_state(&app_tenant_ctx(), "shutdown-app-001").await;
     assert!(
         app_state.is_none(),
         "Application should be unregistered after undeploy"
@@ -749,8 +652,6 @@ async fn test_wasm_undeploy_cleanup_instances_and_module() {
         .await
         .expect("Deploy should succeed");
 
-    sleep(Duration::from_millis(500)).await;
-
     // Compute module hash (same as deployment service) to verify eviction later
     let module_hash =
         plexspaces_wasm_runtime::deployment_service::WasmDeploymentService::compute_hash(
@@ -786,16 +687,14 @@ async fn test_wasm_undeploy_cleanup_instances_and_module() {
     );
     assert!(response.unwrap().into_inner().success);
 
-    sleep(Duration::from_millis(500)).await;
-
     // 1. Application must be unregistered (not in list, get_state None)
     let app_manager = node.application_manager();
-    let app_state = app_manager.get_state(&app_id).await;
+    let app_state = app_manager.get_state(&app_tenant_ctx(), &app_id).await;
     assert!(
         app_state.is_none(),
         "Application should be unregistered after undeploy"
     );
-    let list = app_manager.list_applications().await;
+    let list = app_manager.list_applications(&app_tenant_ctx()).await;
     assert!(
         !list.contains(&app_id),
         "Application should not be in list after undeploy"
@@ -948,6 +847,8 @@ async fn test_undeploy_missing_application_still_cleans_namespace_state() {
     let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
     let service_locator = node.service_locator();
     let namespace = "abstractions-rust";
+    // Tenant carried by app_request_with_tenant(..); undeploy purges (this tenant, namespace=application_id).
+    let tenant_id = "test-tenant";
     let actor_type = "abstractions";
     let actor_id = ActorId::new("cart-1", actor_type, namespace, "test-node")
         .expect("test actor id should be valid");
@@ -957,26 +858,19 @@ async fn test_undeploy_missing_application_still_cleans_namespace_state() {
         .await
         .expect("VirtualActorManager should be registered");
     virtual_actor_manager
-        .register_virtual_actor_type(
-            actor_type.to_string(),
-            None,
-            namespace.to_string(),
-            serde_json::json!({
-                "virtual_actor": {
-                    "idle_timeout": "10m",
-                    "activation_strategy": "lazy"
-                },
-                "durability": {
-                    "checkpoint_interval": 5
-                }
-            }),
-            None,
-            None,
+        .register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &actor_type.to_string(),
+                &namespace.to_string(),
+                &"test-tenant".to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "10m"), ("activation_strategy", "lazy")]), plexspaces_test_utils::actors::proto_facet("durability", &[("checkpoint_interval", "5")])],
+            ),
         )
         .await
         .expect("type registration should succeed");
     virtual_actor_manager
         .register(
+            &RequestContext::new_without_auth(tenant_id.to_string(), namespace.to_string()),
             actor_id.clone(),
             Arc::new(tokio::sync::RwLock::new(
                 virtual_actor_facet_to_lifecycle_facet(VirtualActorFacet::new(
@@ -985,14 +879,14 @@ async fn test_undeploy_missing_application_still_cleans_namespace_state() {
                         "activation_strategy": "lazy"
                     }),
                     100,
-                )),
+                ).unwrap()),
             )),
             ActorSpawnSpec {
                 identity: Some(ActorIdentity {
                     name: actor_id.name().to_string(),
                     actor_type: actor_type.to_string(),
                 }),
-                tenant_id: String::new(),
+                tenant_id: tenant_id.to_string(),
                 namespace: namespace.to_string(),
                 ..Default::default()
             },
@@ -1004,21 +898,29 @@ async fn test_undeploy_missing_application_still_cleans_namespace_state() {
         .get_journal_storage()
         .await
         .expect("JournalStorage should be registered");
-    journal_storage
-        .save_checkpoint(&Checkpoint {
-            actor_id: actor_id.to_string(),
-            sequence: 2,
-            timestamp: Some(prost_types::Timestamp {
-                seconds: 1,
-                nanos: 0,
-            }),
-            state_data: br#"{"count":2}"#.to_vec(),
-            compression: 0,
-            metadata: HashMap::new(),
-            state_schema_version: 1,
-        })
-        .await
-        .expect("checkpoint should be saved");
+    let checkpoint = Checkpoint {
+        actor_id: actor_id.to_string(),
+        sequence: 2,
+        timestamp: Some(prost_types::Timestamp {
+            seconds: 1,
+            nanos: 0,
+        }),
+        state_data: br#"{"count":2}"#.to_vec(),
+        compression: 0,
+        metadata: HashMap::new(),
+        state_schema_version: 1,
+    };
+    let app_scope = RequestContext::new_without_auth(tenant_id.to_string(), namespace.to_string());
+    let other_tenant_scope =
+        RequestContext::new_without_auth("other-tenant".to_string(), namespace.to_string());
+    let other_namespace_scope =
+        RequestContext::new_without_auth(tenant_id.to_string(), "other-namespace".to_string());
+    for scope in [&app_scope, &other_tenant_scope, &other_namespace_scope] {
+        journal_storage
+            .save_checkpoint(scope, &checkpoint)
+            .await
+            .expect("checkpoint should be saved");
+    }
 
     let undeploy_request = plexspaces_proto::application::v1::UndeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
@@ -1033,25 +935,33 @@ async fn test_undeploy_missing_application_still_cleans_namespace_state() {
 
     assert!(
         virtual_actor_manager
-            .get_virtual_actor_type(actor_type)
+            .get_virtual_actor_type(&app_scope, namespace, actor_type)
             .await
             .is_none(),
         "virtual actor type should be removed by stateless undeploy cleanup"
     );
     assert!(
         virtual_actor_manager
-            .get_metadata(&actor_id)
+            .get_metadata(&app_scope, &actor_id)
             .await
             .is_none(),
         "virtual actor instance metadata should be removed by stateless undeploy cleanup"
     );
     assert!(
         journal_storage
-            .get_latest_checkpoint(&actor_id.to_string())
+            .get_latest_checkpoint(&app_scope, &actor_id.to_string())
             .await
             .is_err(),
         "checkpoint should be purged by stateless undeploy cleanup"
     );
+    // Same actor id seeded under another tenant / another namespace must survive the purge.
+    for scope in [&other_tenant_scope, &other_namespace_scope] {
+        let surviving = journal_storage
+            .get_latest_checkpoint(scope, &actor_id.to_string())
+            .await
+            .expect("checkpoint outside the undeployed tenant/namespace must survive");
+        assert_eq!(surviving.sequence, 2);
+    }
 }
 
 #[tokio::test]
@@ -1129,11 +1039,11 @@ async fn test_go_wasm_role_dispatch_virtual_actor_reactivation() {
             seconds: 60,
             nanos: 0,
         }),
-        shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
         seed_nodes: vec![],
         required_service_links: vec![],
         metadata: None,
         static_mount: String::new(),
+        start_timeout: None,
     };
 
     let deploy_request = DeployApplicationRequest {
@@ -1298,11 +1208,11 @@ async fn test_go_wasm_web_crawl_reactivation() {
             seconds: 60,
             nanos: 0,
         }),
-        shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
         seed_nodes: vec![],
         required_service_links: vec![],
         metadata: None,
         static_mount: String::new(),
+        start_timeout: None,
     };
 
     let deploy_request = DeployApplicationRequest {
@@ -1503,11 +1413,11 @@ async fn test_go_wasm_nondurable_virtual_actor_reactivation() {
             seconds: 60,
             nanos: 0,
         }),
-        shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
         seed_nodes: vec![],
         required_service_links: vec![],
         metadata: None,
         static_mount: String::new(),
+        start_timeout: None,
     };
 
     let deploy_request = DeployApplicationRequest {
@@ -1562,7 +1472,7 @@ async fn test_go_wasm_nondurable_virtual_actor_reactivation() {
     let session_actor_id = plexspaces_actor::ActorId::from_canonical(&session_id_str)
         .expect("self_id must be a valid canonical actor ID");
     let stop_ctx =
-        plexspaces_actor::RequestContext::new_without_auth(String::new(), app_id.to_string());
+        plexspaces_actor::RequestContext::new_without_auth(tenant_id.to_string(), app_id.to_string());
     node.service_locator()
         .get_actor_factory()
         .await
@@ -1589,7 +1499,7 @@ async fn test_go_wasm_nondurable_virtual_actor_reactivation() {
             "reactivation bug: expected count=5 after stop, got count={}",
             reactivated["count"]
         );
-        sleep(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
     }
 }
 
@@ -1666,11 +1576,11 @@ async fn test_python_wasm_nondurable_virtual_actor_reactivation() {
             seconds: 60,
             nanos: 0,
         }),
-        shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
         seed_nodes: vec![],
         required_service_links: vec![],
         metadata: None,
         static_mount: String::new(),
+        start_timeout: None,
     };
 
     let deploy_request = DeployApplicationRequest {
@@ -1725,7 +1635,7 @@ async fn test_python_wasm_nondurable_virtual_actor_reactivation() {
     let session_actor_id = plexspaces_actor::ActorId::from_canonical(&session_id_str)
         .expect("self_id must be a valid canonical actor ID");
     let stop_ctx =
-        plexspaces_actor::RequestContext::new_without_auth(String::new(), app_id.to_string());
+        plexspaces_actor::RequestContext::new_without_auth(tenant_id.to_string(), app_id.to_string());
     node.service_locator()
         .get_actor_factory()
         .await
@@ -1752,7 +1662,7 @@ async fn test_python_wasm_nondurable_virtual_actor_reactivation() {
             "reactivation bug: expected count=5 after stop, got count={}",
             reactivated["count"]
         );
-        sleep(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
     }
 }
 
@@ -1853,11 +1763,11 @@ async fn test_multi_actor_dispatch_by_actor_type() {
             seconds: 60,
             nanos: 0,
         }),
-        shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
         seed_nodes: vec![],
         required_service_links: vec![],
         metadata: None,
         static_mount: String::new(),
+        start_timeout: None,
     };
 
     service

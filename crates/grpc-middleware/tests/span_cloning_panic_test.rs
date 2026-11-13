@@ -51,11 +51,13 @@ async fn test_span_cloning_panic_reproduction() {
     // Create multiple concurrent requests to trigger span cloning issues
     // The issue occurs when spans are created, ended, and then contexts are cloned in async code
     let barrier = Arc::new(Barrier::new(10));
+    let before_done = Arc::new(Barrier::new(10));
     let mut handles = vec![];
 
     for i in 0..10 {
         let chain_clone = chain.clone();
         let barrier_clone = barrier.clone();
+        let before_done_clone = before_done.clone();
 
         let handle = tokio::spawn(async move {
             // Wait for all tasks to be ready
@@ -75,8 +77,9 @@ async fn test_span_cloning_panic_reproduction() {
             let result = chain_clone.before_request(&context).await;
             assert!(result.is_ok(), "before_request should not panic");
 
-            // Simulate async work that might clone contexts
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            // Every request must finish before_request before any starts after_response, so
+            // spans are closed while other tasks still hold cloned contexts.
+            before_done_clone.wait().await;
 
             // Call after_response - this should NOT panic even if spans were closed
             let response_context = InterceptorResponse {

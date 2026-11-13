@@ -16,226 +16,204 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! MPI-style Collective Operations
+//! MPI-style data movement over the node's scoped TupleSpace
+//!
+//! Scatter, broadcast and gather exchange data through tuples. Synchronisation is not done
+//! here: the framework shard-group barrier guarantees that every worker has processed its
+//! compute message before the gather reads the results.
 
-use plexspaces_tuplespace::{TupleSpace, Tuple, TupleField, Pattern, PatternField};
-use std::sync::Arc;
-use tokio::time::{Duration, timeout};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
+use plexspaces_tuplespace::{Pattern, PatternField, Tuple, TupleField, TupleSpaceProvider};
+use std::time::Duration;
 
-/// MPI_Scatter: Distribute matrix rows to workers
-///
-/// Pattern: ("scatter", "matrix_rows", worker_id, row_data)
+/// Rows owned by `worker_id` when `total_rows` are split across `num_workers`; the last worker
+/// takes the remainder.
+pub fn row_range(total_rows: usize, num_workers: usize, worker_id: usize) -> std::ops::Range<usize> {
+    let rows_per_worker = total_rows / num_workers;
+    let start = worker_id * rows_per_worker;
+    let end = if worker_id == num_workers - 1 {
+        total_rows
+    } else {
+        start + rows_per_worker
+    };
+    start..end
+}
+
+fn text(value: &str) -> TupleField {
+    TupleField::String(value.to_string())
+}
+
+/// Pattern for the tuple `(kind, name, worker_id, <trailing_fields wildcards>)`; tuple arity
+/// must match, so `trailing_fields` is the number of fields after the worker id.
+fn worker_pattern(kind: &str, name: &str, worker_id: usize, trailing_fields: usize) -> Pattern {
+    let mut fields = vec![
+        PatternField::Exact(text(kind)),
+        PatternField::Exact(text(name)),
+        PatternField::Exact(TupleField::Integer(worker_id as i64)),
+    ];
+    fields.extend(std::iter::repeat_with(|| PatternField::Wildcard).take(trailing_fields));
+    Pattern::new(fields)
+}
+
+fn json_field(tuple: &Tuple, index: usize) -> Result<&str> {
+    match tuple.fields().get(index) {
+        Some(TupleField::String(json)) => Ok(json),
+        _ => Err(anyhow!("tuple field {index} is not a string")),
+    }
+}
+
+/// MPI_Scatter: write each worker's rows as `("scatter", "matrix_rows", worker_id, rows_json)`.
 pub async fn scatter_rows(
-    space: &TupleSpace,
+    space: &dyn TupleSpaceProvider,
     matrix: &[Vec<f64>],
     num_workers: usize,
 ) -> Result<()> {
-    let rows_per_worker = matrix.len() / num_workers;
-
     for worker_id in 0..num_workers {
-        let start_row = worker_id * rows_per_worker;
-        let end_row = if worker_id == num_workers - 1 {
-            matrix.len() // Last worker gets remainder
-        } else {
-            start_row + rows_per_worker
-        };
-
-        let worker_rows: Vec<Vec<f64>> = matrix[start_row..end_row].to_vec();
-        let rows_json = serde_json::to_string(&worker_rows)?;
-
-        space.write(Tuple::new(vec![
-            TupleField::String("scatter".to_string()),
-            TupleField::String("matrix_rows".to_string()),
-            TupleField::Integer(worker_id as i64),
-            TupleField::String(rows_json),
-        ])).await?;
-
-        println!("  Worker {} receives rows {}-{} ({} rows)",
-            worker_id, start_row, end_row - 1, worker_rows.len());
+        let range = row_range(matrix.len(), num_workers, worker_id);
+        let rows_json = serde_json::to_string(&matrix[range])?;
+        space
+            .write(Tuple::new(vec![
+                text("scatter"),
+                text("matrix_rows"),
+                TupleField::Integer(worker_id as i64),
+                TupleField::String(rows_json),
+            ]))
+            .await?;
     }
-
     Ok(())
 }
 
-/// MPI_Bcast: Broadcast vector to all workers
-///
-/// Pattern: ("broadcast", "vector", vector_data)
-pub async fn broadcast_vector(
-    space: &TupleSpace,
-    vector: &[f64],
-) -> Result<()> {
-    let vector_json = serde_json::to_string(vector)?;
-
-    space.write(Tuple::new(vec![
-        TupleField::String("broadcast".to_string()),
-        TupleField::String("vector".to_string()),
-        TupleField::String(vector_json),
-    ])).await?;
-
-    println!("  Master broadcasts vector to all workers");
-
+/// MPI_Bcast: write the vector once as `("broadcast", "vector", vector_json)`.
+pub async fn broadcast_vector(space: &dyn TupleSpaceProvider, vector: &[f64]) -> Result<()> {
+    space
+        .write(Tuple::new(vec![
+            text("broadcast"),
+            text("vector"),
+            TupleField::String(serde_json::to_string(vector)?),
+        ]))
+        .await?;
     Ok(())
 }
 
-/// Worker computation: Read assigned rows, multiply with vector
-pub async fn worker_compute(
-    space: Arc<TupleSpace>,
+/// Read the rows scattered to `worker_id`.
+pub async fn read_assigned_rows(
+    space: &dyn TupleSpaceProvider,
     worker_id: usize,
-    _num_cols: usize,
-) -> Result<()> {
-    // Read assigned rows
-    let pattern_rows = Pattern::new(vec![
-        PatternField::Exact(TupleField::String("scatter".to_string())),
-        PatternField::Exact(TupleField::String("matrix_rows".to_string())),
-        PatternField::Exact(TupleField::Integer(worker_id as i64)),
-        PatternField::Wildcard,
-    ]);
-
-    let rows_tuple = space.read(pattern_rows).await?
-        .ok_or_else(|| anyhow::anyhow!("Worker rows not found"))?;
-
-    let rows_json = match &rows_tuple.fields()[3] {
-        TupleField::String(s) => s,
-        _ => return Err(anyhow::anyhow!("Invalid rows data")),
-    };
-    let worker_rows: Vec<Vec<f64>> = serde_json::from_str(rows_json)?;
-
-    // Read broadcast vector
-    let pattern_vector = Pattern::new(vec![
-        PatternField::Exact(TupleField::String("broadcast".to_string())),
-        PatternField::Exact(TupleField::String("vector".to_string())),
-        PatternField::Wildcard,
-    ]);
-
-    let vector_tuple = space.read(pattern_vector).await?
-        .ok_or_else(|| anyhow::anyhow!("Vector not found"))?;
-
-    let vector_json = match &vector_tuple.fields()[2] {
-        TupleField::String(s) => s,
-        _ => return Err(anyhow::anyhow!("Invalid vector data")),
-    };
-    let vector: Vec<f64> = serde_json::from_str(vector_json)?;
-
-    // Compute local matrix-vector product
-    let mut local_result = Vec::new();
-    for row in &worker_rows {
-        let dot_product: f64 = row.iter().zip(&vector)
-            .map(|(a, b)| a * b)
-            .sum();
-        local_result.push(dot_product);
-    }
-
-    println!("  Worker {} computed {} results", worker_id, local_result.len());
-
-    // Write result for gather
-    let result_json = serde_json::to_string(&local_result)?;
-
-    space.write(Tuple::new(vec![
-        TupleField::String("gather".to_string()),
-        TupleField::String("partial_result".to_string()),
-        TupleField::Integer(worker_id as i64),
-        TupleField::String(result_json),
-    ])).await?;
-
-    // Write barrier arrival
-    space.write(Tuple::new(vec![
-        TupleField::String("barrier".to_string()),
-        TupleField::String("compute_done".to_string()),
-        TupleField::Integer(worker_id as i64),
-    ])).await?;
-
-    Ok(())
+) -> Result<Vec<Vec<f64>>> {
+    let tuples = space.read(&worker_pattern("scatter", "matrix_rows", worker_id, 1)).await?;
+    let tuple = tuples
+        .first()
+        .ok_or_else(|| anyhow!("rows for worker {worker_id} not found"))?;
+    Ok(serde_json::from_str(json_field(tuple, 3)?)?)
 }
 
-/// MPI_Barrier: Wait for all workers to complete
-///
-/// **NOTE**: This uses TupleSpace primitives for barrier synchronization.
-/// The gRPC Barrier RPC was intentionally removed - this primitive-based approach
-/// is now the recommended pattern.
-///
-/// **See**: `docs/BARRIER_RPC_REMOVAL.md` for architecture rationale and migration guide.
-pub async fn barrier_sync(
-    space: &TupleSpace,
-    num_workers: usize,
-) -> Result<()> {
-    println!("  Master registering barrier for {} workers", num_workers);
-
+/// Read the broadcast vector.
+pub async fn read_vector(space: &dyn TupleSpaceProvider) -> Result<Vec<f64>> {
     let pattern = Pattern::new(vec![
-        PatternField::Exact(TupleField::String("barrier".to_string())),
-        PatternField::Exact(TupleField::String("compute_done".to_string())),
+        PatternField::Exact(text("broadcast")),
+        PatternField::Exact(text("vector")),
         PatternField::Wildcard,
     ]);
+    let tuples = space.read(&pattern).await?;
+    let tuple = tuples.first().ok_or_else(|| anyhow!("broadcast vector not found"))?;
+    Ok(serde_json::from_str(json_field(tuple, 2)?)?)
+}
 
-    // Check how many tuples already exist
-    let existing_count = {
-        let mut count = 0;
-        for worker_id in 0..num_workers {
-            let check_pattern = Pattern::new(vec![
-                PatternField::Exact(TupleField::String("barrier".to_string())),
-                PatternField::Exact(TupleField::String("compute_done".to_string())),
-                PatternField::Exact(TupleField::Integer(worker_id as i64)),
-            ]);
-            if space.read(check_pattern).await?.is_some() {
-                count += 1;
-            }
-        }
-        count
-    };
-
-    println!("  Found {} existing barrier tuples (need {})", existing_count, num_workers);
-
-    if existing_count >= num_workers {
-        // All workers already arrived - barrier already satisfied
-        println!("  All {} workers synchronized at barrier (already complete)", num_workers);
-        return Ok(());
-    }
-
-    // Register barrier and wait for remaining workers
-    let mut barrier_rx = space.barrier(
-        "compute_done".to_string(),
-        pattern.clone(),
-        num_workers, // Wait for all workers
-    ).await;
-
-    // Wait for barrier
-    timeout(Duration::from_secs(5), barrier_rx.recv()).await?
-        .ok_or_else(|| anyhow::anyhow!("Barrier timeout - not all workers arrived"))?;
-
-    println!("  All {} workers synchronized at barrier", num_workers);
-
+/// Write a worker's partial result and how long it computed, as
+/// `("gather", "partial_result", worker_id, result_json, compute_micros)`.
+pub async fn write_partial_result(
+    space: &dyn TupleSpaceProvider,
+    worker_id: usize,
+    partial: &[f64],
+    compute_time: Duration,
+) -> Result<()> {
+    space
+        .write(Tuple::new(vec![
+            text("gather"),
+            text("partial_result"),
+            TupleField::Integer(worker_id as i64),
+            TupleField::String(serde_json::to_string(partial)?),
+            TupleField::Integer(compute_time.as_micros() as i64),
+        ]))
+        .await?;
     Ok(())
 }
 
-/// MPI_Gather: Collect partial results from all workers
-pub async fn gather_results(
-    space: &TupleSpace,
-    num_workers: usize,
-    _total_rows: usize,
-) -> Result<Vec<f64>> {
-    let mut final_result = Vec::new();
+/// Result of [`gather_results`].
+#[derive(Debug)]
+pub struct Gathered {
+    /// Partial results concatenated in worker order.
+    pub values: Vec<f64>,
+    /// Longest per-worker compute time, which is the critical path of the parallel phase.
+    pub max_compute_time: Duration,
+}
 
+/// MPI_Gather: collect every worker's partial result in worker order.
+pub async fn gather_results(space: &dyn TupleSpaceProvider, num_workers: usize) -> Result<Gathered> {
+    let mut values = Vec::new();
+    let mut max_compute_time = Duration::ZERO;
     for worker_id in 0..num_workers {
-        let pattern = Pattern::new(vec![
-            PatternField::Exact(TupleField::String("gather".to_string())),
-            PatternField::Exact(TupleField::String("partial_result".to_string())),
-            PatternField::Exact(TupleField::Integer(worker_id as i64)),
-            PatternField::Wildcard,
-        ]);
+        let tuples = space.read(&worker_pattern("gather", "partial_result", worker_id, 2)).await?;
+        let tuple = tuples
+            .first()
+            .ok_or_else(|| anyhow!("result of worker {worker_id} not found"))?;
+        values.extend(serde_json::from_str::<Vec<f64>>(json_field(tuple, 3)?)?);
+        match tuple.fields().get(4) {
+            Some(TupleField::Integer(micros)) => {
+                max_compute_time = max_compute_time.max(Duration::from_micros(*micros as u64));
+            }
+            _ => return Err(anyhow!("result of worker {worker_id} has no compute time")),
+        }
+    }
+    Ok(Gathered { values, max_compute_time })
+}
 
-        let result_tuple = space.read(pattern).await?
-            .ok_or_else(|| anyhow::anyhow!("Worker {} result not found", worker_id))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plexspaces_tuplespace::TupleSpaceFactory;
 
-        let result_json = match &result_tuple.fields()[3] {
-            TupleField::String(s) => s,
-            _ => return Err(anyhow::anyhow!("Invalid result data")),
-        };
-
-        let partial_result: Vec<f64> = serde_json::from_str(result_json)?;
-        println!("  Gathered {} values from worker {}", partial_result.len(), worker_id);
-
-        final_result.extend(partial_result);
+    #[test]
+    fn row_range_covers_all_rows_with_remainder_on_last_worker() {
+        assert_eq!(row_range(10, 3, 0), 0..3);
+        assert_eq!(row_range(10, 3, 1), 3..6);
+        assert_eq!(row_range(10, 3, 2), 6..10);
+        assert_eq!(row_range(8, 2, 1), 4..8);
     }
 
-    Ok(final_result)
+    #[tokio::test]
+    async fn scatter_broadcast_gather_roundtrip() {
+        let space = TupleSpaceFactory::in_memory().space("tenant", "ns");
+        let matrix = vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]];
+
+        scatter_rows(space.as_ref(), &matrix, 2).await.unwrap();
+        broadcast_vector(space.as_ref(), &[7.0, 8.0]).await.unwrap();
+
+        assert_eq!(read_assigned_rows(space.as_ref(), 0).await.unwrap(), vec![vec![1.0, 2.0]]);
+        assert_eq!(
+            read_assigned_rows(space.as_ref(), 1).await.unwrap(),
+            vec![vec![3.0, 4.0], vec![5.0, 6.0]]
+        );
+        assert_eq!(read_vector(space.as_ref()).await.unwrap(), vec![7.0, 8.0]);
+
+        write_partial_result(space.as_ref(), 0, &[1.0], Duration::from_micros(30)).await.unwrap();
+        write_partial_result(space.as_ref(), 1, &[2.0, 3.0], Duration::from_micros(50)).await.unwrap();
+        let gathered = gather_results(space.as_ref(), 2).await.unwrap();
+        assert_eq!(gathered.values, vec![1.0, 2.0, 3.0]);
+        assert_eq!(gathered.max_compute_time, Duration::from_micros(50));
+    }
+
+    #[tokio::test]
+    async fn gather_fails_when_a_worker_has_not_written() {
+        let space = TupleSpaceFactory::in_memory().space("tenant", "ns");
+        write_partial_result(space.as_ref(), 0, &[1.0], Duration::ZERO).await.unwrap();
+        assert!(gather_results(space.as_ref(), 2).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_inputs_are_errors() {
+        let space = TupleSpaceFactory::in_memory().space("tenant", "ns");
+        assert!(read_assigned_rows(space.as_ref(), 0).await.is_err());
+        assert!(read_vector(space.as_ref()).await.is_err());
+    }
 }

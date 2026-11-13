@@ -192,7 +192,7 @@
             <h2>Blobs</h2>
             <div class="search-filters">
                 <input id="blob-kind-filter" type="text" placeholder="Kind (e.g. LOGS)">
-                <input id="blob-namespace-filter" type="text" placeholder="Namespace">
+                <input id="blob-namespace-filter" type="text" placeholder="Namespace (empty = default)">
                 <input id="blob-prefix-filter" type="text" placeholder="Name prefix">
             </div>
             <div class="table-container">
@@ -303,18 +303,27 @@
             return response.json();
         }
 
-        function renderPagination(containerId, page, onPageChange) {
+        // `itemCount` is the number of rows on the page; it is needed when the listing does not
+        // count its rows (`page.total_size_known` is false), which then reads "N+ shown".
+        function renderPagination(containerId, page, onPageChange, itemCount) {
             const container = document.getElementById(containerId);
             if (!container || !page) {
                 return;
             }
             const offset = Number(page.offset || 0);
             const limit = Number(page.limit || 0);
-            const totalSize = Number(page.total_size || 0);
-            const shownFrom = totalSize === 0 ? 0 : offset + 1;
-            const shownTo = Math.min(offset + limit, totalSize);
+            let summary;
+            if (page.total_size_known === false) {
+                const shown = offset + Number(itemCount === undefined ? limit : itemCount);
+                summary = `${shown}${page.has_next ? '+' : ''} shown`;
+            } else {
+                const totalSize = Number(page.total_size || 0);
+                const shownFrom = totalSize === 0 ? 0 : offset + 1;
+                const shownTo = Math.min(offset + limit, totalSize);
+                summary = `Showing ${shownFrom}-${shownTo} of ${totalSize}`;
+            }
             container.innerHTML = `
-                <span class="table-pagination-summary">Showing ${shownFrom}-${shownTo} of ${totalSize}</span>
+                <span class="table-pagination-summary">${summary}</span>
                 <button type="button" data-direction="prev" ${offset <= 0 ? 'disabled' : ''}>Previous</button>
                 <button type="button" data-direction="next" ${page.has_next ? '' : 'disabled'}>Next</button>
             `;
@@ -573,12 +582,17 @@
             return new Date((Number(timestamp.seconds) * 1000) + Math.floor(Number(timestamp.nanos || 0) / 1_000_000)).toLocaleString();
         }
 
+        // Blobs are scoped to the verified tenant and the namespace sent in x-namespace.
+        function blobScopeHeaders() {
+            return { 'x-namespace': document.getElementById('blob-namespace-filter').value || '' };
+        }
+
         async function downloadBlob(blobId) {
             try {
                 const params = new URLSearchParams({ node_id: nodeId });
                 const data = await fetchJson(
                     `/api/v1/dashboard/blob/${encodeURIComponent(blobId)}/presigned-url?${params}`,
-                    { method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: '{}' }
+                    { method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', ...blobScopeHeaders() }, body: '{}' }
                 );
                 if (data.url) {
                     window.open(data.url, '_blank');
@@ -633,7 +647,7 @@
                     ? tableState.objects.offset + tableState.objects.limit
                     : Math.max(0, tableState.objects.offset - tableState.objects.limit);
                 loadObjects();
-            });
+            }, (data.objects || []).length);
         }
 
         async function loadKeyValues() {
@@ -668,19 +682,20 @@
             const params = new URLSearchParams({
                 node_id: nodeId,
                 kind: document.getElementById('blob-kind-filter').value || '',
-                namespace: document.getElementById('blob-namespace-filter').value || '',
                 prefix: document.getElementById('blob-prefix-filter').value || '',
                 offset: String(tableState.blobs.offset),
                 limit: String(tableState.blobs.limit),
             });
-            const data = await fetchJson(`/api/v1/dashboard/blobs?${params.toString()}`);
+            const data = await fetchJson(`/api/v1/dashboard/blobs?${params.toString()}`, {
+                headers: { 'Accept': 'application/json', ...blobScopeHeaders() },
+            });
             renderBlobs(data.blobs || []);
             renderPagination('blobs-pagination', data.page, direction => {
                 tableState.blobs.offset = direction === 'next'
                     ? tableState.blobs.offset + tableState.blobs.limit
                     : Math.max(0, tableState.blobs.offset - tableState.blobs.limit);
                 loadBlobs();
-            });
+            }, (data.blobs || []).length);
         }
 
         async function loadServiceLinks() {

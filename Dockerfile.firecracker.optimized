@@ -32,36 +32,28 @@ RUN apt-get update && apt-get install -y \
 # Copy dependency files first (for better caching - cached unless Cargo.toml/Cargo.lock changes)
 COPY Cargo.toml Cargo.lock ./
 
-# Copy SDKs (workspace members required for cargo build)
-COPY sdks/ ./sdks/
-
-# Stage 1: Build dependencies only (cached unless Cargo.toml/Cargo.lock changes)
-# This creates a dummy main.rs to build dependencies without building the actual code
-RUN mkdir -p crates/cli/src && \
-    echo "fn main() {}" > crates/cli/src/main.rs && \
-    echo 'fn main() {}' > src/main.rs 2>/dev/null || true
-
-# Copy all crates (but we'll use the dummy main.rs for dependency build)
+# Workspace members and sources (the same set the main Dockerfile copies). A dummy-main
+# "dependencies first" stage cannot work here: the workspace has many members, and a later
+# COPY of the real sources replaces the dummies anyway.
+COPY build.rs ./
+COPY src/ ./src/
+COPY db/ ./db/
 COPY crates/ ./crates/
+COPY sdks/ ./sdks/
+COPY wit/ ./wit/
 
-# Build dependencies only (this layer will be cached unless Cargo.toml/Cargo.lock changes)
-# Use BuildKit cache mount for Cargo registry and git cache
+# Default release configuration, copied into the runtime image below.
+COPY config/release.yaml ./config/release.yaml
+
+# Build the CLI with the Firecracker feature. The BuildKit cache mounts keep the Cargo
+# registry, git checkouts and target directory between builds, which is what makes rebuilds
+# incremental. A cache mount is not part of the image, so the binary is copied out of it in
+# the same RUN.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/app/target \
-    cargo build --release --features firecracker -p plexspaces-cli || true
-
-# Stage 2: Build actual application code
-# Copy real source code (this invalidates only the final build layer)
-COPY crates/cli/src/main.rs crates/cli/src/main.rs
-COPY src/main.rs src/main.rs 2>/dev/null || true
-
-# Build the actual application (uses cached dependencies from previous stage)
-# Use BuildKit cache mount for incremental compilation
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/app/target \
-    cargo build --release --features firecracker -p plexspaces-cli
+    cargo build --release --features firecracker -p plexspaces-cli --bin plexspaces && \
+    cp /app/target/release/plexspaces /tmp/plexspaces
 
 # Runtime stage - must be linux/amd64 for Firecracker
 FROM --platform=linux/amd64 debian:bookworm-slim
@@ -82,34 +74,30 @@ RUN curl -sSL "https://github.com/grpc-ecosystem/grpc-health-probe/releases/down
     -o "/usr/local/bin/grpc_health_probe" && \
     chmod +x /usr/local/bin/grpc_health_probe
 
-# Install Firecracker binary (v1.0.4.0)
+# Install Firecracker binary (v1.4.0, the version the other Firecracker images use)
 RUN mkdir -p /usr/bin /var/lib/firecracker && \
-    wget -q https://github.com/firecracker-microvm/firecracker/releases/download/v1.0.4.0/firecracker-v1.0.4.0-x86_64.tgz && \
-    tar -xzf firecracker-v1.0.4.0-x86_64.tgz && \
-    mv release-v1.0.4.0-x86_64/firecracker-v1.0.4.0-x86_64 /usr/bin/firecracker && \
+    wget -q --timeout=30 --tries=3 https://github.com/firecracker-microvm/firecracker/releases/download/v1.4.0/firecracker-v1.4.0-x86_64.tgz -O /tmp/firecracker.tgz && \
+    cd /tmp && tar -xzf firecracker.tgz && \
+    mv release-v1.4.0-x86_64/firecracker-v1.4.0-x86_64 /usr/bin/firecracker && \
     chmod +x /usr/bin/firecracker && \
-    rm -rf firecracker-v1.0.4.0-x86_64.tgz release-v1.0.4.0-x86_64 && \
+    rm -rf /tmp/firecracker.tgz /tmp/release-v1.4.0-x86_64 && \
     firecracker --version
 
 # Create app user (non-root)
 RUN useradd -m -u 1000 plexspaces
 
-# Copy CLI binary from builder
-COPY --from=builder /app/target/release/plexspaces /usr/local/bin/plexspaces
+# Copy CLI binary from builder (copied to /tmp because the cache mount is not part of the image)
+COPY --from=builder /tmp/plexspaces /usr/local/bin/plexspaces
 
 # Create config and data directories
 RUN mkdir -p /app/config /app/data /app/data/db /app/data/blob /app/certs && \
     chown -R plexspaces:plexspaces /app && \
     chmod -R 755 /app/data
 
-# Copy default release configuration (if exists)
-RUN if [ -f config/release.yaml ]; then \
-        cp config/release.yaml /app/config/release.yaml && \
-        chown plexspaces:plexspaces /app/config/release.yaml; \
-    else \
-        echo "# Default release config" > /app/config/release.yaml && \
-        chown plexspaces:plexspaces /app/config/release.yaml; \
-    fi
+# Default release configuration from the builder stage (a missing file fails the build
+# instead of shipping an empty config that cannot load)
+COPY --from=builder /app/config/release.yaml /app/config/release.yaml
+RUN chown plexspaces:plexspaces /app/config/release.yaml
 
 # Switch to non-root user
 USER plexspaces
@@ -118,7 +106,7 @@ USER plexspaces
 EXPOSE 8000
 
 # Default environment variables
-ENV PLEXSPACES_RELEASE_CONFIG=/app/config/release.yaml
+ENV PLEXSPACES_RELEASE_CONFIG_PATH=/app/config/release.yaml
 ENV PLEXSPACES_NODE_ID=node1
 ENV PLEXSPACES_LISTEN_ADDR=0.0.0.0:8000
 ENV PLEXSPACES_BASE_DIR=/app/data
@@ -127,6 +115,17 @@ ENV PLEXSPACES_BASE_DIR=/app/data
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD grpc_health_probe -addr=:8000 -service=readiness || nc -z localhost 8000 || exit 1
 
-# Run the PlexSpaces node using CLI start command
-ENTRYPOINT ["plexspaces", "start"]
-CMD ["--node-id", "${PLEXSPACES_NODE_ID}", "--listen-addr", "${PLEXSPACES_LISTEN_ADDR}", "--release-config", "${PLEXSPACES_RELEASE_CONFIG}"]
+# Run the PlexSpaces node using CLI start command. The shell expands the variables at start
+# (an exec-form CMD never does, so the node would have been called "${PLEXSPACES_NODE_ID}"),
+# and `exec` keeps the node as PID 1 for signal handling. Change the node id, address or
+# config path with the PLEXSPACES_NODE_ID, PLEXSPACES_LISTEN_ADDR and
+# PLEXSPACES_RELEASE_CONFIG_PATH variables; arguments after the image name are appended, so
+# passing --node-id, --listen-addr or --release-config again duplicates the entrypoint's own
+# flag: set the variables instead.
+#
+# Authentication: unlike the main Dockerfile, this image does NOT turn authentication off, so a
+# node started from it refuses to run without a key. Mount an ES256 key and set
+# PLEXSPACES_JWT_PRIVATE_KEY_FILE (or PLEXSPACES_JWT_PRIVATE_KEY), or, for local development
+# only, set PLEXSPACES_DISABLE_AUTH=1 together with PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1
+# (see docker-compose.firecracker-test.yml and docs/installation.md).
+ENTRYPOINT ["/bin/sh", "-c", "exec plexspaces start --node-id \"${PLEXSPACES_NODE_ID}\" --listen-addr \"${PLEXSPACES_LISTEN_ADDR}\" --release-config \"${PLEXSPACES_RELEASE_CONFIG_PATH}\" \"$@\"", "plexspaces"]

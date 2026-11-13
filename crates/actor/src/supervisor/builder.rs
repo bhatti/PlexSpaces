@@ -21,7 +21,7 @@
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-use crate::core::ActorId;
+use crate::ActorId;
 
 use super::{SupervisionStrategy, Supervisor, SupervisorEvent};
 
@@ -77,17 +77,6 @@ pub enum SupervisorError {
     #[error("Restart failed: {0}")]
     RestartFailed(String),
 
-    /// Invalid supervision strategy
-    ///
-    /// ## When This Occurs
-    /// - Unknown strategy type is provided
-    /// - Strategy configuration is invalid
-    ///
-    /// ## Context
-    /// The error message includes the invalid strategy identifier or description.
-    #[error("Invalid strategy: {0}")]
-    InvalidStrategy(String),
-
     /// Configuration error
     ///
     /// ## When This Occurs
@@ -116,7 +105,6 @@ impl SupervisorError {
             SupervisorError::RestartFailed(_) => {
                 SupervisorErrorCode::SupervisorErrorChildStartFailed
             }
-            SupervisorError::InvalidStrategy(_) => SupervisorErrorCode::SupervisorErrorConfigError,
             SupervisorError::ConfigError(_) => SupervisorErrorCode::SupervisorErrorConfigError,
         }
     }
@@ -131,9 +119,8 @@ impl SupervisorError {
 ///     .add_child(ChildSpec::worker_sync(
 ///         child_actor_id,
 ///         Arc::new(|| Ok(actor)),
-///         actor_ref,
 ///     ))
-///     .build(service_locator)
+///     .build(actor_registry, facet_registry)
 ///     .await?;
 /// ```
 pub struct SupervisorBuilder {
@@ -145,6 +132,11 @@ pub struct SupervisorBuilder {
     children: Vec<crate::ChildSpec>,
     /// Parent supervisor (for hierarchical trees)
     parent: Option<Arc<Supervisor>>,
+    /// Tenant scope of the supervisor; the no-auth tenant when unset.
+    scope: Option<crate::RequestContext>,
+    /// Stop budget of children without their own shutdown timeout; the longest graceful actor
+    /// stop when unset.
+    default_shutdown_timeout: Option<std::time::Duration>,
 }
 
 impl SupervisorBuilder {
@@ -160,6 +152,8 @@ impl SupervisorBuilder {
             },
             children: Vec::new(),
             parent: None,
+            scope: None,
+            default_shutdown_timeout: None,
         }
     }
 
@@ -177,11 +171,23 @@ impl SupervisorBuilder {
     /// builder.add_child(ChildSpec::worker_sync(
     ///     child_actor_id,
     ///     Arc::new(|| Ok(actor)),
-    ///     actor_ref,
     /// ))
     /// ```
     pub fn add_child(mut self, spec: crate::ChildSpec) -> Self {
         self.children.push(spec);
+        self
+    }
+
+    /// Sets the tenant scope of the supervisor (see [`Supervisor::with_scope`]).
+    pub fn with_scope(mut self, scope: crate::RequestContext) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
+    /// Sets the stop budget of children without their own shutdown timeout (see
+    /// [`Supervisor::with_default_shutdown_timeout`]).
+    pub fn with_default_shutdown_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.default_shutdown_timeout = Some(timeout);
         self
     }
 
@@ -191,18 +197,25 @@ impl SupervisorBuilder {
         self
     }
 
-    /// Build the supervisor with the given ServiceLocator.
-    ///
-    /// The ServiceLocator is required so that actors started by this supervisor can
-    /// register in the ActorRegistry and access FacetRegistry during restarts.
+    /// Build the supervisor on the node's registries: started children register in
+    /// `actor_registry`, and `facet_registry` creates the facets declared on child specs when
+    /// they start and restart.
     pub async fn build(
         self,
-        service_locator: Arc<dyn crate::core::ServiceLocator>,
+        actor_registry: Arc<crate::ActorRegistry>,
+        facet_registry: Arc<plexspaces_facet::FacetRegistry>,
     ) -> Result<(Supervisor, mpsc::Receiver<SupervisorEvent>), SupervisorError> {
-        let (mut supervisor, event_rx) = Supervisor::new(self.id, self.strategy, service_locator);
+        let (mut supervisor, event_rx) =
+            Supervisor::new(self.id, self.strategy, actor_registry, facet_registry);
 
         if let Some(parent) = self.parent {
             supervisor = supervisor.with_parent(parent);
+        }
+        if let Some(scope) = self.scope {
+            supervisor = supervisor.with_scope(scope);
+        }
+        if let Some(timeout) = self.default_shutdown_timeout {
+            supervisor = supervisor.with_default_shutdown_timeout(timeout);
         }
 
         // Add all children

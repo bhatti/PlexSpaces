@@ -7,7 +7,7 @@
 
 use plexspaces_actor::ActorInstance as Actor;
 use plexspaces_actor::{ActorContext, ActorId, BehaviorType, ServiceLocator};
-use plexspaces_mailbox::{Mailbox, MailboxReceiver};
+use plexspaces_channel::mailbox::{Mailbox, MailboxReceiver};
 use std::sync::Arc;
 
 pub(crate) enum TestActorIdentity {
@@ -94,10 +94,6 @@ pub async fn actor_with_default_service_locator(
             normalized_test_actor_id(name, behavior_type, namespace.clone(), node_id)
         }
     };
-    // Set self_ref so ctx.actor_id() works during init()
-    let self_ref = plexspaces_service_traits::ActorRef::new(actor_id.clone())
-        .expect("test actor self_ref should be valid");
-    let context_inner = Arc::unwrap_or_clone(context).with_self_ref(self_ref);
-    Actor::new(actor_id, behavior, mailbox, tenant_id, namespace, None)
-        .set_context(Arc::new(context_inner))
+    // `Actor::new` points the context's self_ref at the actor, so ctx.actor_id() works in init().
+    Actor::new(actor_id, behavior, mailbox, Arc::unwrap_or_clone(context))
 }

@@ -27,20 +27,20 @@
 //! - get_childspec() - get child specification
 //! - Parent-child registration integration
 
+use plexspaces_actor::ServiceLocator as _;
 use super::test_actor_helpers::actor_with_default_service_locator;
 use async_trait::async_trait;
-use plexspaces_actor::child_spec::{ProtoRestartPolicy, ShutdownSpec, StartedChild};
+use plexspaces_actor::child_spec::StartedChild;
 use plexspaces_actor::supervisor::{
     RestartPolicy, SupervisionStrategy, Supervisor, SupervisorEvent,
 };
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, ActorError, ActorRef as CoreActorRef, BehaviorError, Message,
+    ActorContext, ActorError, BehaviorError, Message,
 };
-use plexspaces_actor::{ActorInstance, ActorRef as ActorActorRef, ChildSpec};
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_actor::{ActorInstance, ChildSpec};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
-use tokio::time::{sleep, Duration};
 
 fn test_actor_id(name: &str) -> plexspaces_actor::ActorId {
     plexspaces_actor::ActorId::new(name, "gen_server", "namespace", "test-node")
@@ -64,18 +64,9 @@ fn create_child_spec_from_factory(
 ) -> ChildSpec {
     use plexspaces_actor::child_spec::ShutdownSpec;
 
-    let actor_ref =
-        CoreActorRef::new(actor_id_from_legacy(&id)).expect("Failed to create actor ref");
+    let restart_policy_proto = restart_policy.to_proto();
 
-    let restart_policy_proto = match restart_policy {
-        RestartPolicy::Permanent | RestartPolicy::ExponentialBackoff { .. } => {
-            ProtoRestartPolicy::RestartPolicyPermanent
-        }
-        RestartPolicy::Transient => ProtoRestartPolicy::RestartPolicyTransient,
-        RestartPolicy::Temporary => ProtoRestartPolicy::RestartPolicyTemporary,
-    };
-
-    let mut spec = ChildSpec::worker_sync(actor_id_from_legacy(&id), factory, actor_ref)
+    let mut spec = ChildSpec::worker_sync(actor_id_from_legacy(&id), factory)
         .with_restart(restart_policy_proto);
 
     // Apply shutdown timeout if specified
@@ -89,15 +80,7 @@ fn create_child_spec_from_factory(
 }
 
 /// Test actor for supervisor tests
-struct TestActor {
-    id: String,
-}
-
-impl TestActor {
-    fn new(id: String) -> Self {
-        Self { id }
-    }
-}
+struct TestActor;
 
 #[async_trait]
 impl plexspaces_actor::Actor for TestActor {
@@ -121,14 +104,10 @@ impl plexspaces_actor::Actor for TestActor {
 async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    Supervisor::new(
-        test_actor_id("test-supervisor").to_string(),
-        SupervisionStrategy::OneForOne {
+    Supervisor::new(test_actor_id("test-supervisor").to_string(), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        },
-        service_locator,
-    )
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone())
 }
 
 #[tokio::test]
@@ -151,15 +130,12 @@ async fn test_start_child() {
                 .unwrap();
                 let actor = actor_with_default_service_locator(
                     actor_id.clone(),
-                    Box::new(TestActor::new(actor_id.clone())),
+                    Box::new(TestActor),
                     mailbox_pair,
                     "tenant".to_string(),
-                    "namespace".to_string(),
-                )
+                    "namespace".to_string())
                 .await;
-                let actor_ref = CoreActorRef::new(actor_id_from_legacy(&actor_id))
-                    .map_err(|e| ActorError::InvalidState(e.to_string()))?;
-                Ok(StartedChild::Worker { actor, actor_ref })
+                Ok(StartedChild::Worker { actor: Box::new(actor) })
             })
         }),
     );
@@ -195,15 +171,12 @@ async fn test_delete_child() {
                 .unwrap();
                 let actor = actor_with_default_service_locator(
                     actor_id.clone(),
-                    Box::new(TestActor::new(actor_id.clone())),
+                    Box::new(TestActor),
                     mailbox_pair,
                     "tenant".to_string(),
-                    "namespace".to_string(),
-                )
+                    "namespace".to_string())
                 .await;
-                let actor_ref = CoreActorRef::new(actor_id_from_legacy(&actor_id))
-                    .map_err(|e| ActorError::InvalidState(e.to_string()))?;
-                Ok(StartedChild::Worker { actor, actor_ref })
+                Ok(StartedChild::Worker { actor: Box::new(actor) })
             })
         }),
     );
@@ -244,15 +217,12 @@ async fn test_which_children() {
                     .unwrap();
                     let actor = actor_with_default_service_locator(
                         actor_id.clone(),
-                        Box::new(TestActor::new(actor_id.clone())),
+                        Box::new(TestActor),
                         mailbox_pair,
                         "tenant".to_string(),
-                        "namespace".to_string(),
-                    )
+                        "namespace".to_string())
                     .await;
-                    let actor_ref = CoreActorRef::new(actor_id_from_legacy(&actor_id))
-                        .map_err(|e| ActorError::InvalidState(e.to_string()))?;
-                    Ok(StartedChild::Worker { actor, actor_ref })
+                    Ok(StartedChild::Worker { actor: Box::new(actor) })
                 })
             }),
         );
@@ -301,15 +271,12 @@ async fn test_count_children() {
                     .unwrap();
                     let actor = actor_with_default_service_locator(
                         actor_id.clone(),
-                        Box::new(TestActor::new(actor_id.clone())),
+                        Box::new(TestActor),
                         mailbox_pair,
                         "tenant".to_string(),
-                        "namespace".to_string(),
-                    )
+                        "namespace".to_string())
                     .await;
-                    let actor_ref = CoreActorRef::new(actor_id_from_legacy(&actor_id))
-                        .map_err(|e| ActorError::InvalidState(e.to_string()))?;
-                    Ok(StartedChild::Worker { actor, actor_ref })
+                    Ok(StartedChild::Worker { actor: Box::new(actor) })
                 })
             }),
         );
@@ -346,15 +313,12 @@ async fn test_get_childspec() {
                 .unwrap();
                 let actor = actor_with_default_service_locator(
                     actor_id.clone(),
-                    Box::new(TestActor::new(actor_id.clone())),
+                    Box::new(TestActor),
                     mailbox_pair,
                     "tenant".to_string(),
-                    "namespace".to_string(),
-                )
+                    "namespace".to_string())
                 .await;
-                let actor_ref = CoreActorRef::new(actor_id_from_legacy(&actor_id))
-                    .map_err(|e| ActorError::InvalidState(e.to_string()))?;
-                Ok(StartedChild::Worker { actor, actor_ref })
+                Ok(StartedChild::Worker { actor: Box::new(actor) })
             })
         }),
     );
@@ -399,11 +363,10 @@ async fn test_restart_child() {
                         .expect("Failed to create mailbox in factory");
                     rt.block_on(actor_with_default_service_locator(
                         actor_id_for_thread.clone(),
-                        Box::new(TestActor::new(actor_id_for_thread.clone())),
+                        Box::new(TestActor),
                         mailbox_pair,
                         "tenant".to_string(),
-                        "namespace".to_string(),
-                    ))
+                        "namespace".to_string()))
                 })
                 .join()
                 .expect("Thread panicked");

@@ -1,84 +1,43 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+#
+# Starts the four-node genomics-pipeline cluster with Docker Compose. The image is built from
+# source by the multi-stage Dockerfile (any host; the first build is slow). `docker compose up
+# --wait` returns once every service's /ready health check passes (node 1 starts after the
+# others). The shared ES256 key defaults to <repo>/certs/jwt-es256.pem (override with
+# GENOMICS_JWT_KEY_FILE) and must be readable by uid 1000 inside the container: on a Linux host
+# whose user is not uid 1000, use a copy with mode 0644.
+#
+# Usage:  scripts/docker_up.sh
 
-set -e
-
-# Colors for output
-GREEN='\033[0;32m'
-BLUE='\033[0;34m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m' # No Color
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+REPO_ROOT="$(cd "$PROJECT_DIR/../../../.." && pwd)"
 
-echo -e "${BLUE}=== Starting Genomics Pipeline Docker Cluster ===${NC}"
-echo ""
-
-# Check if docker-compose is installed
-if ! command -v docker-compose &> /dev/null; then
-    echo -e "${RED}Error: docker-compose not found${NC}"
-    echo "Install with: brew install docker-compose (macOS) or apt-get install docker-compose (Linux)"
-    exit 1
+if ! docker compose version >/dev/null 2>&1; then
+  echo "ERROR: the 'docker compose' plugin was not found" >&2
+  exit 1
+fi
+if ! docker info >/dev/null 2>&1; then
+  echo "ERROR: the Docker daemon is not running" >&2
+  exit 1
 fi
 
-# Check if Docker is running
-if ! docker info &> /dev/null; then
-    echo -e "${RED}Error: Docker daemon is not running${NC}"
-    echo "Start Docker Desktop or run: sudo systemctl start docker"
-    exit 1
-fi
+KEY="${GENOMICS_JWT_KEY_FILE:-$REPO_ROOT/certs/jwt-es256.pem}"
+[ -f "$KEY" ] || { echo "ERROR: $KEY does not exist" >&2; exit 1; }
+export GENOMICS_JWT_KEY_FILE="$(cd "$(dirname "$KEY")" && pwd)/$(basename "$KEY")"
 
 cd "$PROJECT_DIR"
+docker compose up -d --build --wait
+docker compose ps
 
-# Create necessary directories for volumes
-echo -e "${BLUE}Creating volume directories...${NC}"
-mkdir -p data/genomics
-mkdir -p reference_data
-mkdir -p annotation_databases
-mkdir -p report_templates
-
-# Build Docker image (if needed)
-if [ "$1" == "--build" ]; then
-    echo -e "${BLUE}Building Docker image...${NC}"
-    docker build -t plexspaces/genomics-pipeline:latest .
-fi
-
-# Start cluster
-echo -e "${BLUE}Starting 4-node cluster...${NC}"
-docker-compose up -d
-
-# Wait for health checks
-echo -e "${BLUE}Waiting for cluster to be healthy...${NC}"
-sleep 5
-
-# Check service status
-echo ""
-echo -e "${GREEN}=== Cluster Status ===${NC}"
-docker-compose ps
-
-# Show resource usage
-echo ""
-echo -e "${GREEN}=== Resource Usage ===${NC}"
-docker stats --no-stream
-
-# Show connection info
-echo ""
-echo -e "${GREEN}=== Node Endpoints ===${NC}"
-echo "  Coordinator:   http://localhost:8000 (gRPC)"
-echo "  QC/Alignment:  http://localhost:8001 (gRPC)"
-echo "  Chromosomes:   http://localhost:8002 (gRPC)"
-echo "  Annotation:    http://localhost:8003 (gRPC)"
-
-echo ""
-echo -e "${GREEN}=== Useful Commands ===${NC}"
-echo "  View logs:           docker-compose logs -f coordinator"
-echo "  View all logs:       docker-compose logs -f"
-echo "  Check health:        docker-compose ps"
-echo "  Resource usage:      docker stats"
-echo "  Stop cluster:        ./scripts/docker_down.sh"
-echo ""
-echo -e "${YELLOW}Note: Actual CLI commands pending PlexSpaces node implementation${NC}"
-echo -e "${GREEN}✅ Cluster is running!${NC}"
+echo
+echo "Node endpoints (HTTP + gRPC on one port, published on localhost; authentication is on):"
+echo "  coordinator   http://localhost:8000"
+echo "  qc-alignment  http://localhost:8001"
+echo "  chromosomes   http://localhost:8002"
+echo "  annotation    http://localhost:8003"
+echo "Logs: docker compose logs -f coordinator     Stop: scripts/docker_down.sh"

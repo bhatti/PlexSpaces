@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+#
+# This file is part of PlexSpaces.
+
+# Docker Compose variant of ../node4.yaml (annotation + report); see node1.yaml in this directory.
+
+name: genomics-pipeline
+version: 0.1.0
+description: "Genomics pipeline, node 4 (annotation and report), docker compose"
+
+node:
+  id: genomics-node-4
+  listen_addr: 0.0.0.0:8003
+  cluster_seed_nodes: []
+
+runtime:
+  grpc:
+    enabled: true
+    # Advertised to peers (the bind address is node.listen_addr); see node1.yaml.
+    address: genomics-node4:8003
+    max_connections: 100
+    keepalive_interval_seconds: 30
+    middleware: []
+
+  health:
+    heartbeat_interval_seconds: 5
+    heartbeat_timeout_seconds: 30
+    registry_url: ""
+
+  security:
+    jwt:
+      enable_jwt: true
+      private_key_pem: ""
+      private_key_file: ""   # reads PLEXSPACES_JWT_PRIVATE_KEY_FILE
+    mtls:
+      enable_mtls: false
+    disable_auth: false
+
+system_applications: []
+
+applications: []
+
+env: {}
+
+shutdown:
+  global_timeout_seconds: 30
+  grace_period_seconds: 25
+  grpc_drain_timeout_seconds: 10

@@ -16,527 +16,310 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Configuration support for KeyValue store backends.
+//! Chooses and builds a key-value backend from proto configuration.
 //!
 //! ## Purpose
-//! Provides proto-first configuration helpers for selecting and configuring
-//! different KeyValue store backends from `plexspaces.storage.v1` config types.
-//!
-//! Runtime env var binding happens in `plexspaces_common::config_manager`; this module
-//! only consumes resolved `SharedDbConfig` / `StorageProviderConfig` values.
+//! The node configures storage with `RuntimeConfig.db` (a [`SharedDbConfig`]) and an optional
+//! `RuntimeConfig.keyvalue_provider` ([`StorageProviderConfig`]). This module turns either into an
+//! `Arc<dyn KeyValueStore>`. Environment-variable substitution happens earlier, in
+//! `plexspaces_common::config_manager`; only resolved values arrive here.
 //!
 //! ## Examples
-//!
-//! ### Shared SQLite
-//! ```bash
+//! ```yaml
 //! runtime:
 //!   db:
-//!     connection_string: sqlite:///tmp/plexspaces.db
+//!     connection_string: sqlite:///tmp/plexspaces.db      # or postgres://user:pass@host/db
 //! ```
-//!
-//! ### PostgreSQL
-//! ```bash
+//! ```yaml
 //! runtime:
-//!   db:
-//!     connection_string: postgres://user:pass@localhost/plexspaces
-//! ```
-//!
-//! ### Redis
-//! ```bash
-//! provider: REDIS
-//! redis:
-//!   url: redis://localhost:6379
-//!   key_prefix: myapp:
+//!   keyvalue_provider:
+//!     provider_type: redis
+//!     redis:
+//!       url: redis://localhost:6379
+//!       key_prefix: myapp:
 //! ```
 
-use crate::{KVError, KVResult, KeyValueStore};
-use plexspaces_common::{resolve_shared_db_backend, SharedDbBackend};
+use crate::error::config_error;
+use plexspaces_common::{
+    resolve_shared_db_backend, KeyValueStore, KeyValueStoreResult, SharedDbBackend,
+};
+use plexspaces_proto::node::v1::RuntimeConfig;
 use plexspaces_proto::storage::v1::{
     storage_provider_config, SharedDbConfig, StorageProvider, StorageProviderConfig,
 };
 use std::sync::Arc;
 
-/// Backend type configuration.
+/// Which backend to build and how to reach it.
 #[derive(Clone)]
 pub enum BackendType {
-    /// In-memory storage using SQLite :memory: (always available via sql-backend)
+    /// Private in-memory SQLite database (needs `sql-backend`)
     InMemory,
-    /// SQLite backend (requires sql-backend feature)
+    /// SQLite database file, or `":memory:"` (needs `sql-backend`)
     Sqlite {
-        /// Path to SQLite database file (use ":memory:" for in-memory)
+        /// Database file path
         path: String,
     },
-    /// PostgreSQL backend (requires sql-backend feature)
+    /// PostgreSQL (needs `sql-backend`)
     PostgreSQL {
-        /// PostgreSQL connection string
+        /// Connection string
         connection_string: String,
         /// Connection pool size
         pool_size: u32,
     },
-    /// Redis backend (requires redis-backend feature)
+    /// Redis (needs `redis-backend`)
     Redis {
-        /// Redis server URL
+        /// Server URL
         url: String,
-        /// Redis key namespace prefix
+        /// Key prefix
         namespace: String,
     },
-    /// DynamoDB backend (requires ddb-backend feature)
-    #[cfg(feature = "ddb-backend")]
+    /// DynamoDB (needs `ddb-backend`)
     DynamoDB {
         /// AWS region
         region: String,
-        /// Table name prefix
+        /// Table name prefix; the table is `{prefix}keyvalue`
         table_prefix: String,
-        /// Endpoint URL (for local testing)
+        /// Endpoint override (local testing)
         endpoint_url: Option<String>,
     },
-    /// Blob backend from environment variables (requires blob-backend feature)
-    /// Created asynchronously in create_keyvalue_from_config
-    /// Uses object_store directly - no SQL database or blob service needed
+    /// Object storage (needs `blob-backend`)
     #[cfg(feature = "blob-backend")]
-    BlobFromEnv {
-        /// Blob keyvalue configuration
-        config: crate::blob::BlobKVConfig,
+    Blob {
+        /// Object-store settings; see [`crate::blob::blob_config_from_env`]
+        config: plexspaces_proto::storage::v1::BlobConfig,
     },
 }
 
-#[allow(clippy::derivable_impls)]
-impl Default for BackendType {
-    fn default() -> Self {
-        Self::InMemory
-    }
-}
-
-/// KeyValue store configuration.
-#[derive(Clone)]
-pub struct KVConfig {
-    /// Backend type
-    pub backend: BackendType,
-}
-
-impl Default for KVConfig {
-    fn default() -> Self {
-        Self {
-            backend: BackendType::InMemory,
+fn backend_from_shared_db(config: &SharedDbConfig) -> KeyValueStoreResult<BackendType> {
+    match resolve_shared_db_backend(config).map_err(config_error)? {
+        SharedDbBackend::Sqlite { database_path, .. } => {
+            Ok(BackendType::Sqlite { path: database_path })
         }
+        SharedDbBackend::Postgres { connection_string } => Ok(BackendType::PostgreSQL {
+            connection_string,
+            pool_size: if config.pool_size == 0 { 10 } else { config.pool_size },
+        }),
     }
 }
 
-impl KVConfig {
-    /// Create configuration with explicit backend.
-    ///
-    /// ## Examples
-    /// ```rust
-    /// use plexspaces_keyvalue::{KVConfig, BackendType};
-    ///
-    /// let config = KVConfig::new(BackendType::Sqlite {
-    ///     path: "/tmp/test.db".to_string()
-    /// });
-    /// ```
-    pub fn new(backend: BackendType) -> Self {
-        Self { backend }
-    }
-}
-
-fn kv_config_from_shared_db(config: &SharedDbConfig) -> KVResult<KVConfig> {
-    match resolve_shared_db_backend(config).map_err(KVError::ConfigError)? {
-        SharedDbBackend::Sqlite { database_path, .. } => Ok(KVConfig::new(BackendType::Sqlite {
-            path: database_path,
-        })),
-        SharedDbBackend::Postgres { connection_string } => {
-            let pool_size = if config.pool_size == 0 {
-                10
-            } else {
-                config.pool_size
-            };
-            Ok(KVConfig::new(BackendType::PostgreSQL {
-                connection_string,
-                pool_size,
-            }))
-        }
-    }
-}
-
-fn kv_config_from_storage_provider(
-    provider_config: &StorageProviderConfig,
+fn backend_from_storage_provider(
+    provider: &StorageProviderConfig,
     shared_db: Option<&SharedDbConfig>,
-) -> KVResult<KVConfig> {
-    match StorageProvider::try_from(provider_config.provider)
-        .unwrap_or(StorageProvider::StorageProviderUnspecified)
-    {
-        StorageProvider::StorageProviderSqlite => {
-            let sqlite = match provider_config.config.as_ref() {
-                Some(storage_provider_config::Config::Sqlite(sqlite)) => sqlite,
-                Some(storage_provider_config::Config::Postgres(postgres)) => {
-                    return kv_config_from_shared_db(postgres);
-                }
-                _ => {
-                    return Err(KVError::ConfigError(
-                        "sqlite keyvalue provider requires sqlite config".to_string(),
-                    ))
-                }
-            };
-            Ok(KVConfig::new(BackendType::Sqlite {
+) -> KeyValueStoreResult<BackendType> {
+    use storage_provider_config::Config;
+
+    let missing = |kind: &str| config_error(format!("{kind} keyvalue provider requires {kind} config"));
+    match plexspaces_common::effective_storage_provider(provider) {
+        StorageProvider::StorageProviderSqlite => match provider.config.as_ref() {
+            Some(Config::Sqlite(sqlite)) => Ok(BackendType::Sqlite {
                 path: sqlite.database_path.clone(),
-            }))
-        }
-        StorageProvider::StorageProviderPostgres => {
-            let postgres = match provider_config.config.as_ref() {
-                Some(storage_provider_config::Config::Postgres(postgres)) => postgres,
-                _ => {
-                    return Err(KVError::ConfigError(
-                        "postgres keyvalue provider requires postgres config".to_string(),
-                    ))
-                }
-            };
-            kv_config_from_shared_db(postgres)
-        }
-        StorageProvider::StorageProviderRedis => {
-            let redis = match provider_config.config.as_ref() {
-                Some(storage_provider_config::Config::Redis(redis)) => redis,
-                _ => {
-                    return Err(KVError::ConfigError(
-                        "redis keyvalue provider requires redis config".to_string(),
-                    ))
-                }
-            };
-            Ok(KVConfig::new(BackendType::Redis {
+            }),
+            Some(Config::Postgres(db)) => backend_from_shared_db(db),
+            _ => Err(missing("sqlite")),
+        },
+        StorageProvider::StorageProviderPostgres => match provider.config.as_ref() {
+            Some(Config::Postgres(db)) => backend_from_shared_db(db),
+            _ => Err(missing("postgres")),
+        },
+        StorageProvider::StorageProviderRedis => match provider.config.as_ref() {
+            Some(Config::Redis(redis)) => Ok(BackendType::Redis {
                 url: redis.url.clone(),
                 namespace: if redis.key_prefix.is_empty() {
                     "plexspaces:".to_string()
                 } else {
                     redis.key_prefix.clone()
                 },
-            }))
-        }
-        #[cfg(feature = "ddb-backend")]
-        StorageProvider::StorageProviderDynamodb => {
-            let dynamodb = match provider_config.config.as_ref() {
-                Some(storage_provider_config::Config::Dynamodb(config)) => config,
-                _ => {
-                    return Err(KVError::ConfigError(
-                        "dynamodb keyvalue provider requires dynamodb config".to_string(),
-                    ))
-                }
-            };
-            Ok(KVConfig::new(BackendType::DynamoDB {
-                region: dynamodb.region.clone(),
-                table_prefix: dynamodb.table_prefix.clone(),
-                endpoint_url: (!dynamodb.endpoint_url.is_empty())
-                    .then(|| dynamodb.endpoint_url.clone()),
-            }))
-        }
+            }),
+            _ => Err(missing("redis")),
+        },
+        StorageProvider::StorageProviderDynamodb => match provider.config.as_ref() {
+            Some(Config::Dynamodb(ddb)) => Ok(BackendType::DynamoDB {
+                region: ddb.region.clone(),
+                table_prefix: ddb.table_prefix.clone(),
+                endpoint_url: (!ddb.endpoint_url.is_empty()).then(|| ddb.endpoint_url.clone()),
+            }),
+            _ => Err(missing("dynamodb")),
+        },
         StorageProvider::StorageProviderUnspecified => shared_db
             .ok_or_else(|| {
-                KVError::ConfigError(
-                    "keyvalue storage requires shared db when provider is unspecified".to_string(),
-                )
+                config_error("keyvalue storage requires the shared db when no provider is set")
             })
-            .and_then(kv_config_from_shared_db),
-        #[cfg(not(feature = "ddb-backend"))]
-        StorageProvider::StorageProviderDynamodb => Err(KVError::ConfigError(
-            "dynamodb keyvalue provider requires 'ddb-backend' feature".to_string(),
+            .and_then(backend_from_shared_db),
+    }
+}
+
+/// Builds the store `RuntimeConfig` selects: `keyvalue_provider` when set (SQL providers fall
+/// back to `db`), otherwise the shared database `db`.
+///
+/// # Errors
+/// Fails when neither is configured, or the chosen backend cannot be reached or was not compiled
+/// in.
+pub async fn create_keyvalue_store_from_runtime(
+    runtime: &RuntimeConfig,
+) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
+    match (runtime.keyvalue_provider.as_ref(), runtime.db.as_ref()) {
+        (Some(provider), db) => create_keyvalue_store_from_storage_config(provider, db).await,
+        (None, Some(db)) => create_keyvalue_store(backend_from_shared_db(db)?).await,
+        (None, None) => Err(config_error(
+            "keyvalue storage requires runtime.db or runtime.keyvalue_provider",
         )),
     }
 }
 
-/// Create both rich and common KeyValue store trait objects from shared relational DB config.
-pub async fn create_keyvalue_stores_from_shared_db(
-    config: &SharedDbConfig,
-) -> KVResult<(
-    Arc<dyn KeyValueStore>,
-    Arc<dyn plexspaces_common::KeyValueStore>,
-)> {
-    create_keyvalue_stores_from_config(kv_config_from_shared_db(config)?).await
-}
-
-/// Create both rich and common KeyValue store trait objects from proto storage config.
-pub async fn create_keyvalue_stores_from_storage_config(
-    provider_config: &StorageProviderConfig,
+/// Builds the store a [`StorageProviderConfig`] selects, using `shared_db` when it names none.
+pub async fn create_keyvalue_store_from_storage_config(
+    provider: &StorageProviderConfig,
     shared_db: Option<&SharedDbConfig>,
-) -> KVResult<(
-    Arc<dyn KeyValueStore>,
-    Arc<dyn plexspaces_common::KeyValueStore>,
-)> {
-    create_keyvalue_stores_from_config(kv_config_from_storage_provider(provider_config, shared_db)?)
-        .await
+) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
+    create_keyvalue_store(backend_from_storage_provider(provider, shared_db)?).await
 }
 
-/// Create both rich and common KeyValue store trait objects from explicit configuration.
+/// Builds the store for `backend`.
 ///
-/// Returns a tuple of:
-/// - `Arc<dyn KeyValueStore>` (rich trait for ProcessGroupRegistry and internal services)
-/// - `Arc<dyn plexspaces_common::KeyValueStore>` (common trait for WASM actors via ServiceLocator)
-pub async fn create_keyvalue_stores_from_config(
-    config: KVConfig,
-) -> KVResult<(
-    Arc<dyn KeyValueStore>,
-    Arc<dyn plexspaces_common::KeyValueStore>,
-)> {
-    match config.backend {
-        BackendType::InMemory => {
-            #[cfg(feature = "sql-backend")]
-            {
-                use crate::sql::SqliteKVStore;
-                let store = Arc::new(SqliteKVStore::new(":memory:").await?);
-                let rich: Arc<dyn KeyValueStore> = store.clone();
-                let common: Arc<dyn plexspaces_common::KeyValueStore> = store;
-                Ok((rich, common))
-            }
-            #[cfg(not(feature = "sql-backend"))]
-            {
-                Err(KVError::ConfigError(
-                    "InMemory backend requires 'sql-backend' feature (uses SQLite :memory:)"
-                        .to_string(),
-                ))
-            }
-        }
-
-        #[cfg(feature = "sql-backend")]
+/// # Errors
+/// Fails when the backend cannot be reached or was not compiled in (its feature is off).
+pub async fn create_keyvalue_store(
+    backend: BackendType,
+) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
+    match backend {
+        BackendType::InMemory => sql_store("sqlite::memory:").await,
         BackendType::Sqlite { path } => {
-            use crate::sql::SqliteKVStore;
-            let store = Arc::new(SqliteKVStore::new(&path).await?);
-            let rich: Arc<dyn KeyValueStore> = store.clone();
-            let common: Arc<dyn plexspaces_common::KeyValueStore> = store;
-            Ok((rich, common))
+            let url = if path == ":memory:" {
+                "sqlite::memory:".to_string()
+            } else {
+                format!("sqlite:{path}")
+            };
+            sql_store(&url).await
         }
-
-        #[cfg(not(feature = "sql-backend"))]
-        BackendType::Sqlite { .. } => Err(KVError::ConfigError(
-            "SQLite backend requires 'sql-backend' feature".to_string(),
-        )),
-
-        #[cfg(feature = "sql-backend")]
         BackendType::PostgreSQL {
             connection_string,
             pool_size,
-        } => {
-            use crate::sql::PostgreSQLKVStore;
-            let store = Arc::new(PostgreSQLKVStore::new(&connection_string, pool_size).await?);
-            let rich: Arc<dyn KeyValueStore> = store.clone();
-            let common: Arc<dyn plexspaces_common::KeyValueStore> = store;
-            Ok((rich, common))
-        }
-
-        #[cfg(not(feature = "sql-backend"))]
-        BackendType::PostgreSQL { .. } => Err(KVError::ConfigError(
-            "PostgreSQL backend requires 'sql-backend' feature".to_string(),
-        )),
-
-        #[cfg(feature = "redis-backend")]
-        BackendType::Redis { url, namespace } => {
-            use crate::redis::RedisKVStore;
-            let store = Arc::new(RedisKVStore::new(&url, &namespace).await?);
-            let rich: Arc<dyn KeyValueStore> = store.clone();
-            let common: Arc<dyn plexspaces_common::KeyValueStore> = store;
-            Ok((rich, common))
-        }
-
-        #[cfg(not(feature = "redis-backend"))]
-        BackendType::Redis { .. } => Err(KVError::ConfigError(
-            "Redis backend requires 'redis-backend' feature".to_string(),
-        )),
-
-        #[cfg(feature = "ddb-backend")]
+        } => postgres_store(&connection_string, pool_size).await,
+        BackendType::Redis { url, namespace } => redis_store(&url, &namespace).await,
         BackendType::DynamoDB {
             region,
             table_prefix,
             endpoint_url,
-        } => {
-            use crate::ddb::DynamoDBKVStore;
-            let table_name = format!("{}{}", table_prefix, "keyvalue");
-            let store = Arc::new(
-                DynamoDBKVStore::new(region, table_name, endpoint_url)
-                    .await
-                    .map_err(|e| {
-                        KVError::ConfigError(format!(
-                            "Failed to create DynamoDB keyvalue store: {}",
-                            e
-                        ))
-                    })?,
-            );
-            let rich: Arc<dyn KeyValueStore> = store.clone();
-            let common: Arc<dyn plexspaces_common::KeyValueStore> = store;
-            Ok((rich, common))
-        }
-
+        } => dynamodb_store(region, format!("{table_prefix}keyvalue"), endpoint_url).await,
         #[cfg(feature = "blob-backend")]
-        BackendType::BlobFromEnv { config } => {
-            use crate::blob::BlobKVStore;
-            let store = Arc::new(BlobKVStore::new(config).await.map_err(|e| {
-                KVError::ConfigError(format!("Failed to create blob keyvalue store: {}", e))
-            })?);
-            let rich: Arc<dyn KeyValueStore> = store.clone();
-            let common: Arc<dyn plexspaces_common::KeyValueStore> = store;
-            Ok((rich, common))
-        }
+        BackendType::Blob { config } => Ok(Arc::new(crate::blob::BlobKVStore::new(&config).await?)),
     }
 }
 
-/// Create a KeyValue store from explicit configuration.
-///
-/// ## Examples
-/// ```rust
-/// use plexspaces_keyvalue::{create_keyvalue_from_config, KVConfig, BackendType};
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let config = KVConfig::new(BackendType::InMemory);
-/// let kv = create_keyvalue_from_config(config).await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn create_keyvalue_from_config(config: KVConfig) -> KVResult<Arc<dyn KeyValueStore>> {
-    match config.backend {
-        // InMemory maps to SQLite :memory:
-        BackendType::InMemory => {
-            #[cfg(feature = "sql-backend")]
-            {
-                use crate::sql::SqliteKVStore;
-                let store = SqliteKVStore::new(":memory:").await?;
-                Ok(Arc::new(store))
-            }
-            #[cfg(not(feature = "sql-backend"))]
-            {
-                Err(KVError::ConfigError(
-                    "InMemory backend requires 'sql-backend' feature (uses SQLite :memory:)"
-                        .to_string(),
-                ))
-            }
-        }
+#[cfg(feature = "sql-backend")]
+async fn sql_store(url: &str) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
+    Ok(Arc::new(crate::sql::SqlKVStore::new_sqlite(url).await?))
+}
 
-        #[cfg(feature = "sql-backend")]
-        BackendType::Sqlite { path } => {
-            use crate::sql::SqliteKVStore;
-            let store = SqliteKVStore::new(&path).await?;
-            Ok(Arc::new(store))
-        }
+#[cfg(feature = "sql-backend")]
+async fn postgres_store(url: &str, pool_size: u32) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
+    Ok(Arc::new(crate::sql::SqlKVStore::new_postgres(url, pool_size).await?))
+}
 
-        #[cfg(not(feature = "sql-backend"))]
-        BackendType::Sqlite { .. } => Err(KVError::ConfigError(
-            "SQLite backend requires 'sql-backend' feature".to_string(),
-        )),
+#[cfg(not(feature = "sql-backend"))]
+async fn sql_store(_url: &str) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
+    Err(config_error("the SQLite backend requires the 'sql-backend' feature"))
+}
 
-        #[cfg(feature = "sql-backend")]
-        BackendType::PostgreSQL {
-            connection_string,
-            pool_size,
-        } => {
-            use crate::sql::PostgreSQLKVStore;
-            let store = PostgreSQLKVStore::new(&connection_string, pool_size).await?;
-            Ok(Arc::new(store))
-        }
+#[cfg(not(feature = "sql-backend"))]
+async fn postgres_store(_url: &str, _pool_size: u32) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
+    Err(config_error("the PostgreSQL backend requires the 'sql-backend' feature"))
+}
 
-        #[cfg(not(feature = "sql-backend"))]
-        BackendType::PostgreSQL { .. } => Err(KVError::ConfigError(
-            "PostgreSQL backend requires 'sql-backend' feature".to_string(),
-        )),
+#[cfg(feature = "redis-backend")]
+async fn redis_store(url: &str, prefix: &str) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
+    Ok(Arc::new(crate::redis::RedisKVStore::new(url, prefix).await?))
+}
 
-        #[cfg(feature = "redis-backend")]
-        BackendType::Redis { url, namespace } => {
-            use crate::redis::RedisKVStore;
-            let store = RedisKVStore::new(&url, &namespace).await?;
-            Ok(Arc::new(store))
-        }
+#[cfg(not(feature = "redis-backend"))]
+async fn redis_store(_url: &str, _prefix: &str) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
+    Err(config_error("the Redis backend requires the 'redis-backend' feature"))
+}
 
-        #[cfg(not(feature = "redis-backend"))]
-        BackendType::Redis { .. } => Err(KVError::ConfigError(
-            "Redis backend requires 'redis-backend' feature".to_string(),
-        )),
+#[cfg(feature = "ddb-backend")]
+async fn dynamodb_store(
+    region: String,
+    table: String,
+    endpoint: Option<String>,
+) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
+    Ok(Arc::new(crate::ddb::DynamoDBKVStore::new(region, table, endpoint).await?))
+}
 
-        #[cfg(feature = "ddb-backend")]
-        BackendType::DynamoDB {
-            region,
-            table_prefix,
-            endpoint_url,
-        } => {
-            use crate::ddb::DynamoDBKVStore;
-            // Construct full table name using prefix
-            let table_name = format!("{}{}", table_prefix, "keyvalue");
-            let store = DynamoDBKVStore::new(region, table_name, endpoint_url)
-                .await
-                .map_err(|e| {
-                    KVError::ConfigError(format!("Failed to create DynamoDB keyvalue store: {}", e))
-                })?;
-            Ok(Arc::new(store))
-        }
-
-        #[cfg(feature = "blob-backend")]
-        BackendType::BlobFromEnv { config } => {
-            use crate::blob::BlobKVStore;
-            // Create blob keyvalue store directly from config
-            // Uses object_store directly - no SQL database needed
-            // Simple, reliable design: uses S3-compatible object store directly
-            let kv = BlobKVStore::new(config).await.map_err(|e| {
-                KVError::ConfigError(format!("Failed to create blob keyvalue store: {}", e))
-            })?;
-            Ok(Arc::new(kv))
-        }
-    }
+#[cfg(not(feature = "ddb-backend"))]
+async fn dynamodb_store(
+    _region: String,
+    _table: String,
+    _endpoint: Option<String>,
+) -> KeyValueStoreResult<Arc<dyn KeyValueStore>> {
+    Err(config_error("the DynamoDB backend requires the 'ddb-backend' feature"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plexspaces_common::RequestContextExt;
-    use plexspaces_proto::storage::v1::SharedDbConfig;
+    use plexspaces_proto::storage::v1::RedisBackendConfig;
 
-    #[test]
-    fn test_default_config() {
-        let config = KVConfig::default();
-        // BackendType doesn't implement PartialEq, so we can't use assert_eq!
-        // Just verify it's created successfully
-        match config.backend {
-            BackendType::InMemory => {}
-            _ => panic!("Default should be InMemory"),
+    fn shared(connection_string: &str) -> SharedDbConfig {
+        SharedDbConfig {
+            connection_string: connection_string.to_string(),
+            ..Default::default()
         }
     }
 
     #[test]
-    fn test_config_new_explicit() {
-        let config = KVConfig::new(BackendType::Sqlite {
-            path: ":memory:".to_string(),
-        });
-        // BackendType doesn't implement PartialEq, verify with pattern matching
-        match config.backend {
-            BackendType::Sqlite { path } => {
-                assert_eq!(path, ":memory:".to_string());
-            }
-            _ => panic!("Expected Sqlite backend"),
-        }
+    fn shared_db_selects_sqlite_or_postgres() {
+        assert!(matches!(
+            backend_from_shared_db(&shared("sqlite:///tmp/x.db")).unwrap(),
+            BackendType::Sqlite { path } if path == "/tmp/x.db"
+        ));
+        let postgres = backend_from_shared_db(&shared("postgres://u@h/db")).unwrap();
+        assert!(matches!(postgres, BackendType::PostgreSQL { pool_size: 10, .. }));
+        assert!(backend_from_shared_db(&shared("mysql://nope")).is_err());
+    }
+
+    #[test]
+    fn providers_need_their_config_block() {
+        let redis = StorageProviderConfig {
+            provider: StorageProvider::StorageProviderRedis as i32,
+            config: None,
+        };
+        assert!(backend_from_storage_provider(&redis, None).is_err());
+
+        let inferred = StorageProviderConfig {
+            provider: StorageProvider::StorageProviderUnspecified as i32,
+            config: Some(storage_provider_config::Config::Redis(RedisBackendConfig {
+                url: "redis://h".to_string(),
+                ..Default::default()
+            })),
+        };
+        assert!(matches!(
+            backend_from_storage_provider(&inferred, None).unwrap(),
+            BackendType::Redis { namespace, .. } if namespace == "plexspaces:"
+        ));
+
+        let nothing = StorageProviderConfig::default();
+        assert!(backend_from_storage_provider(&nothing, None).is_err());
+        assert!(backend_from_storage_provider(&nothing, Some(&shared("sqlite::memory:"))).is_ok());
     }
 
     #[cfg(feature = "sql-backend")]
     #[tokio::test]
-    async fn test_create_keyvalue_in_memory() {
-        let config = KVConfig::new(BackendType::InMemory);
-        let kv = create_keyvalue_from_config(config).await.unwrap();
-
-        let ctx = plexspaces_common::RequestContext::new_without_auth(
-            "test-tenant".to_string(),
-            "default".to_string(),
-        );
-        kv.put(&ctx, "test", b"value".to_vec()).await.unwrap();
-        let value = kv.get(&ctx, "test").await.unwrap();
-        assert_eq!(value, Some(b"value".to_vec()));
-    }
-
-    #[cfg(feature = "sql-backend")]
-    #[tokio::test]
-    async fn test_create_keyvalue_from_shared_db_sqlite() {
-        let shared_db = SharedDbConfig {
-            connection_string: "sqlite::memory:".to_string(),
+    async fn runtime_db_builds_a_working_store() {
+        use plexspaces_common::{RequestContext, RequestContextExt};
+        let runtime = RuntimeConfig {
+            db: Some(shared("sqlite::memory:")),
             ..Default::default()
         };
+        let store = create_keyvalue_store_from_runtime(&runtime).await.unwrap();
+        let ctx = RequestContext::new_without_auth("t".to_string(), "ns".to_string());
+        store.put(&ctx, "k", b"v".to_vec()).await.unwrap();
+        assert_eq!(store.get(&ctx, "k").await.unwrap(), Some(b"v".to_vec()));
+    }
 
-        let (kv, _) = create_keyvalue_stores_from_shared_db(&shared_db)
-            .await
-            .unwrap();
-        let ctx = plexspaces_common::RequestContext::new_without_auth(
-            "test-tenant".to_string(),
-            "default".to_string(),
-        );
-        kv.put(&ctx, "test", b"value".to_vec()).await.unwrap();
-        let value = kv.get(&ctx, "test").await.unwrap();
-        assert_eq!(value, Some(b"value".to_vec()));
+    #[cfg(not(feature = "sql-backend"))]
+    #[tokio::test]
+    async fn sql_without_the_feature_is_a_config_error() {
+        let result = create_keyvalue_store(BackendType::InMemory).await;
+        assert!(result.err().unwrap().to_string().contains("sql-backend"));
     }
 }

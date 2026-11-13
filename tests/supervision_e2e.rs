@@ -32,6 +32,7 @@
 //! - Restart limits and backoff
 //! - Hierarchical supervision trees
 
+use plexspaces_actor::ServiceLocator as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::time::{sleep, Duration};
@@ -43,8 +44,7 @@ use plexspaces_actor::actor_types::Actor as ActorTrait;
 use plexspaces_actor::ActorInstance as ActorStruct;
 use plexspaces_actor::Message;
 use plexspaces_actor::{RequestContext, RequestContextExt};
-use plexspaces_mailbox::Mailbox;
-use plexspaces_persistence::MemoryJournal;
+use plexspaces_channel::mailbox::Mailbox;
 use ulid::Ulid;
 
 /// Helper to create a test message
@@ -56,14 +56,12 @@ fn create_test_message(payload: Vec<u8>) -> Message {
     }
 }
 use plexspaces_actor::supervisor::{
-    SupervisionStrategy, Supervisor, SupervisorEvent, SupervisorEventType,
+    SupervisionStrategy, Supervisor, SupervisorEventType,
 };
-use plexspaces_actor::ActorRef as CoreActorRef;
 use plexspaces_actor::{
-    child_spec::{ShutdownSpec, StartedChild},
+    child_spec::ShutdownSpec,
     ChildSpec,
 };
-use plexspaces_mailbox::MailboxConfig;
 use plexspaces_proto::supervision::v1::RestartPolicy as RestartStrategy;
 
 fn test_actor_id(name: &str) -> ActorId {
@@ -90,21 +88,7 @@ async fn create_child_spec(
     shutdown_timeout_ms: Option<u64>,
 ) -> ChildSpec {
     let actor_id = test_actor_id(&id);
-    let (mailbox_inner, _mailbox_rx) = Mailbox::new(MailboxConfig::default(), actor_id.to_string(), String::new(), String::new(), None, None)
-        .await
-        .expect("Failed to create mailbox");
-    let service_locator: std::sync::Arc<dyn plexspaces_actor::core::ServiceLocator> =
-        std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new());
-    let actor_ref = CoreActorRef::local(
-        actor_id.clone(),
-        "test-tenant".to_string(),
-        "test".to_string(),
-        std::sync::Arc::new(mailbox_inner),
-        service_locator,
-        plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
-    );
-
-    ChildSpec::worker_sync(actor_id, factory, actor_ref)
+    ChildSpec::worker_sync(actor_id, factory)
         .with_restart(restart)
         .with_shutdown(match shutdown_timeout_ms {
             Some(ms) => ShutdownSpec::Timeout(std::time::Duration::from_millis(ms)),
@@ -130,9 +114,6 @@ impl FaultyWorker {
         }
     }
 
-    fn message_count(&self) -> u32 {
-        self.message_count.load(Ordering::SeqCst)
-    }
 }
 
 #[async_trait]
@@ -175,9 +156,6 @@ impl CounterWorker {
         }
     }
 
-    fn count(&self) -> u32 {
-        self.count.load(Ordering::SeqCst)
-    }
 }
 
 #[async_trait]
@@ -204,14 +182,10 @@ impl ActorTrait for CounterWorker {
 async fn test_one_for_one_restart() {
     // Create supervisor with ONE_FOR_ONE strategy
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (mut supervisor, mut event_rx) = Supervisor::new(
-        test_actor_id_string("one-for-one-supervisor"),
-        SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("one-for-one-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        },
-        service_locator,
-    );
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // Add two workers: one faulty, one stable
     let faulty_spec = create_child_spec(
@@ -232,11 +206,15 @@ async fn test_one_for_one_restart() {
             .expect("Failed to create mailbox in factory");
             Ok(ActorStruct::new(
                 actor_id,
-                Box::new(FaultyWorker::new(2)), // Crash after 2 messages
+                Box::new(FaultyWorker::new(2)),
                 mailbox_pair,
-                "test-tenant".to_string(),
-                "test".to_string(),
-                None, // node_id
+                plexspaces_actor::ActorContext::new(
+                    "unassigned".to_string(),
+                    "test-tenant".to_string(),
+                    "test".to_string(),
+                    std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                    None,
+                ),
             ))
         }),
         RestartStrategy::RestartPolicyPermanent,
@@ -264,9 +242,13 @@ async fn test_one_for_one_restart() {
                 actor_id,
                 Box::new(CounterWorker::new()),
                 mailbox_pair,
-                "test-tenant".to_string(),
-                "test".to_string(),
-                None, // node_id
+                plexspaces_actor::ActorContext::new(
+                    "unassigned".to_string(),
+                    "test-tenant".to_string(),
+                    "test".to_string(),
+                    std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                    None,
+                ),
             ))
         }),
         RestartStrategy::RestartPolicyPermanent,
@@ -278,7 +260,7 @@ async fn test_one_for_one_restart() {
         .add_child(faulty_spec)
         .await
         .expect("Failed to add faulty worker");
-    let stable_ref = supervisor
+    supervisor
         .add_child(stable_spec)
         .await
         .expect("Failed to add stable worker");
@@ -299,25 +281,13 @@ async fn test_one_for_one_restart() {
     // Wait for restart event (ONE_FOR_ONE should restart only faulty worker)
     sleep(Duration::from_millis(100)).await;
 
-    // Verify events: should see ChildFailed and ChildRestarted for faulty worker only
-    let mut failed_event_seen = false;
-    let mut restarted_event_seen = false;
+    // Verify the stable worker never fails
 
     while let Ok(event) = tokio::time::timeout(Duration::from_millis(100), event_rx.recv()).await {
         if let Some(event) = event {
             let event_type = SupervisorEventType::try_from(event.event_type)
                 .unwrap_or(SupervisorEventType::SupervisorEventUnspecified);
             match event_type {
-                SupervisorEventType::SupervisorEventChildFailed
-                    if event.actor_id == "faulty-worker" =>
-                {
-                    failed_event_seen = true;
-                }
-                SupervisorEventType::SupervisorEventChildRestarted
-                    if event.actor_id == "faulty-worker" =>
-                {
-                    restarted_event_seen = true;
-                }
                 SupervisorEventType::SupervisorEventChildFailed
                     if event.actor_id == "stable-worker" =>
                 {
@@ -328,9 +298,7 @@ async fn test_one_for_one_restart() {
         }
     }
 
-    // ONE_FOR_ONE should restart only the failed actor
-    // Note: Actual restart behavior depends on supervisor implementation
-    // This test documents expected behavior even if not fully implemented yet
+    // The only assertion is that the stable worker is never reported as failed.
 }
 
 // ============================================================================
@@ -341,14 +309,10 @@ async fn test_one_for_one_restart() {
 async fn test_one_for_all_restart() {
     // Create supervisor with ONE_FOR_ALL strategy
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (mut supervisor, mut event_rx) = Supervisor::new(
-        test_actor_id_string("one-for-all-supervisor"),
-        SupervisionStrategy::OneForAll {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("one-for-all-supervisor"), SupervisionStrategy::OneForAll {
             max_restarts: 3,
             within_seconds: 60,
-        },
-        service_locator,
-    );
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // Add two workers
     let worker1_spec = create_child_spec(
@@ -368,11 +332,15 @@ async fn test_one_for_all_restart() {
             .expect("Failed to create mailbox in factory");
             Ok(ActorStruct::new(
                 actor_id,
-                Box::new(FaultyWorker::new(1)), // Crash after 1 message
+                Box::new(FaultyWorker::new(1)),
                 mailbox_pair,
-                "test-tenant".to_string(),
-                "test".to_string(),
-                None, // node_id
+                plexspaces_actor::ActorContext::new(
+                    "unassigned".to_string(),
+                    "test-tenant".to_string(),
+                    "test".to_string(),
+                    std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                    None,
+                ),
             ))
         }),
         RestartStrategy::RestartPolicyPermanent,
@@ -399,9 +367,13 @@ async fn test_one_for_all_restart() {
                 actor_id,
                 Box::new(CounterWorker::new()),
                 mailbox_pair,
-                "test-tenant".to_string(),
-                "test".to_string(),
-                None, // node_id
+                plexspaces_actor::ActorContext::new(
+                    "unassigned".to_string(),
+                    "test-tenant".to_string(),
+                    "test".to_string(),
+                    std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                    None,
+                ),
             ))
         }),
         RestartStrategy::RestartPolicyPermanent,
@@ -445,14 +417,10 @@ async fn test_one_for_all_restart() {
 async fn test_rest_for_one_restart() {
     // Create supervisor with REST_FOR_ONE strategy
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (mut supervisor, mut event_rx) = Supervisor::new(
-        test_actor_id_string("rest-for-one-supervisor"),
-        SupervisionStrategy::RestForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("rest-for-one-supervisor"), SupervisionStrategy::RestForOne {
             max_restarts: 3,
             within_seconds: 60,
-        },
-        service_locator,
-    );
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // Add three workers in order
     for i in 1..=3 {
@@ -481,9 +449,13 @@ async fn test_rest_for_one_restart() {
                     actor_id,
                     behavior,
                     mailbox_pair,
-                    "test-tenant".to_string(),
-                    "test".to_string(),
-                    None, // node_id - will be set when spawned
+                    plexspaces_actor::ActorContext::new(
+                        "unassigned".to_string(),
+                        "test-tenant".to_string(),
+                        "test".to_string(),
+                        std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                        None,
+                    ),
                 ))
             }),
             RestartStrategy::RestartPolicyPermanent,
@@ -511,14 +483,10 @@ async fn test_rest_for_one_restart() {
 async fn test_restart_limits() {
     // Create supervisor with low restart limit
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (mut supervisor, mut event_rx) = Supervisor::new(
-        test_actor_id_string("limited-supervisor"),
-        SupervisionStrategy::OneForOne {
-            max_restarts: 2, // Only 2 restarts allowed
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("limited-supervisor"), SupervisionStrategy::OneForOne {
+            max_restarts: 2, 
             within_seconds: 10,
-        },
-        service_locator,
-    );
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // Add worker that always crashes
     let spec = create_child_spec(
@@ -538,11 +506,15 @@ async fn test_restart_limits() {
             .expect("Failed to create mailbox in factory");
             Ok(ActorStruct::new(
                 actor_id,
-                Box::new(FaultyWorker::new(0)), // Crash immediately
+                Box::new(FaultyWorker::new(0)),
                 mailbox_pair,
-                "test-tenant".to_string(),
-                "test".to_string(),
-                None, // node_id
+                plexspaces_actor::ActorContext::new(
+                    "unassigned".to_string(),
+                    "test-tenant".to_string(),
+                    "test".to_string(),
+                    std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                    None,
+                ),
             ))
         }),
         RestartStrategy::RestartPolicyPermanent,
@@ -577,26 +549,18 @@ async fn test_restart_limits() {
 
 #[tokio::test]
 async fn test_hierarchical_supervision() {
-    // Create root supervisor
+    // Create root supervisor (held for the duration of the test)
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (mut root_supervisor, _root_events) = Supervisor::new(
-        test_actor_id_string("root-supervisor"),
-        SupervisionStrategy::OneForOne {
+    let (_root_supervisor, _root_events) = Supervisor::new(test_actor_id_string("root-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        },
-        service_locator.clone(),
-    );
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // Create child supervisor
-    let (mut child_supervisor, mut child_events) = Supervisor::new(
-        test_actor_id_string("child-supervisor"),
-        SupervisionStrategy::OneForOne {
+    let (child_supervisor, mut child_events) = Supervisor::new(test_actor_id_string("child-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        },
-        service_locator,
-    );
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // Add worker to child supervisor
     let worker_spec = create_child_spec(
@@ -618,9 +582,13 @@ async fn test_hierarchical_supervision() {
                 actor_id,
                 Box::new(CounterWorker::new()),
                 mailbox_pair,
-                "test-tenant".to_string(),
-                "test".to_string(),
-                None, // node_id
+                plexspaces_actor::ActorContext::new(
+                    "unassigned".to_string(),
+                    "test-tenant".to_string(),
+                    "test".to_string(),
+                    std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                    None,
+                ),
             ))
         }),
         RestartStrategy::RestartPolicyPermanent,
@@ -645,14 +613,10 @@ async fn test_hierarchical_supervision() {
 #[tokio::test]
 async fn test_permanent_restart_policy() {
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (mut supervisor, mut event_rx) = Supervisor::new(
-        test_actor_id_string("policy-supervisor"),
-        SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("policy-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,
-        },
-        service_locator,
-    );
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // PERMANENT: Always restart
     let permanent_spec = create_child_spec(
@@ -674,9 +638,13 @@ async fn test_permanent_restart_policy() {
                 actor_id,
                 Box::new(FaultyWorker::new(1)),
                 mailbox_pair,
-                "test-tenant".to_string(),
-                "test".to_string(),
-                None, // node_id
+                plexspaces_actor::ActorContext::new(
+                    "unassigned".to_string(),
+                    "test-tenant".to_string(),
+                    "test".to_string(),
+                    std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                    None,
+                ),
             ))
         }),
         RestartStrategy::RestartPolicyPermanent,
@@ -696,14 +664,10 @@ async fn test_permanent_restart_policy() {
 #[tokio::test]
 async fn test_temporary_restart_policy() {
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (mut supervisor, mut event_rx) = Supervisor::new(
-        test_actor_id_string("temp-supervisor"),
-        SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("temp-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,
-        },
-        service_locator,
-    );
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // TEMPORARY: Never restart
     let temp_spec = create_child_spec(
@@ -725,9 +689,13 @@ async fn test_temporary_restart_policy() {
                 actor_id,
                 Box::new(FaultyWorker::new(1)),
                 mailbox_pair,
-                "test-tenant".to_string(),
-                "test".to_string(),
-                None, // node_id
+                plexspaces_actor::ActorContext::new(
+                    "unassigned".to_string(),
+                    "test-tenant".to_string(),
+                    "test".to_string(),
+                    std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                    None,
+                ),
             ))
         }),
         RestartStrategy::RestartPolicyTemporary,
@@ -747,14 +715,10 @@ async fn test_temporary_restart_policy() {
 #[tokio::test]
 async fn test_transient_restart_policy() {
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (mut supervisor, mut event_rx) = Supervisor::new(
-        test_actor_id_string("transient-supervisor"),
-        SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("transient-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,
-        },
-        service_locator,
-    );
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // TRANSIENT: Restart only on abnormal exit
     let transient_spec = create_child_spec(
@@ -776,9 +740,13 @@ async fn test_transient_restart_policy() {
                 actor_id,
                 Box::new(FaultyWorker::new(1)),
                 mailbox_pair,
-                "test-tenant".to_string(),
-                "test".to_string(),
-                None, // node_id
+                plexspaces_actor::ActorContext::new(
+                    "unassigned".to_string(),
+                    "test-tenant".to_string(),
+                    "test".to_string(),
+                    std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                    None,
+                ),
             ))
         }),
         RestartStrategy::RestartPolicyTransient,

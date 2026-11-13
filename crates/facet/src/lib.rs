@@ -18,18 +18,37 @@
 
 //! Facet system for dynamic behavior composition
 //!
-//! Facets allow runtime attachment of cross-cutting concerns to actors.
+//! ## Purpose
+//! Facets let actors gain cross-cutting capabilities (durability, timers, key-value access,
+//! locks, ...) at runtime without inheritance or recompilation.
+//!
+//! ## Architecture Context
+//! This crate sits below `plexspaces-actor` and `plexspaces-journaling`. It defines the
+//! [`Facet`] trait, the per-actor [`FacetContainer`], the [`FacetRegistry`] of factories and a
+//! few built-in facets ([`LoggingFacet`], [`MetricsFacet`]); capability
+//! facets live in [`capabilities`]. Facets that need node services receive them as trait
+//! objects built by the actor crate, which keeps this crate free of cyclic dependencies.
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
-// Main facet module - contains core facet traits and FacetContainer
+mod exit_reason;
+mod facet;
+mod facet_container;
+mod facet_registry;
+mod logging_facet;
+mod metrics_facet;
 
-mod r#mod;
-pub use r#mod::*;
+pub use exit_reason::ExitReason;
+pub use facet::{
+    BeforeInterceptOutcome, ErrorHandling, Facet, FacetError, FacetMetadata, InterceptResult,
+};
+pub use facet_container::FacetContainer;
+pub use facet_registry::{FacetFactory, FacetRegistry};
+pub use logging_facet::{LoggingFacet, LOGGING_FACET_DEFAULT_PRIORITY};
+pub use metrics_facet::{MetricsFacet, METRICS_FACET_DEFAULT_PRIORITY};
 
-// Facet Manager - centralized facet management
-// Always available (no feature gate) - uses String for IDs to avoid circular dependency
+// Facet Manager - centralized facet management (keys actors by string ID)
 pub mod facet_manager;
 pub use facet_manager::FacetManager;
 
@@ -40,7 +59,7 @@ pub mod capabilities;
 pub mod event_emitter;
 pub use event_emitter::{EventEmitterFacet, EVENT_EMITTER_FACET_DEFAULT_PRIORITY};
 
-// Virtual actor lifecycle facet trait (moved from core to break journaling→core dep)
+// Virtual actor lifecycle facet trait
 pub mod virtual_actor_lifecycle_facet;
 pub use virtual_actor_lifecycle_facet::{VirtualActorLifecycleFacet, VirtualActorLifecycleState};
 
@@ -49,5 +68,5 @@ pub mod facet_helpers;
 pub use facet_helpers::{
     create_facet_from_json, create_facets_from_config, extract_all_facet_configs,
     extract_facet_config, extract_facet_config_for_registration, has_facet_attached,
-    has_facet_type,
+    has_facet_type, priority_from_config,
 };

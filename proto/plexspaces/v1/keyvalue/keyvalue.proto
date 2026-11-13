@@ -28,7 +28,8 @@
 //
 // ## Design Decisions
 // - **Tenant Isolation**: All operations require tenant_id (from RequestContext)
-// - **Namespace Support**: Optional namespace for logical grouping within tenant
+// - **Namespace Support**: The namespace comes only from the authenticated context
+//   (`x-namespace`); request bodies cannot select another namespace
 // - **Proto-First**: All operations defined in proto for type safety
 // - **RequestContext**: All operations use RequestContext for tenant/namespace/user_id
 
@@ -46,29 +47,37 @@ option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/keyvalue/
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.keyvalue.v1";
 
-// KeyValue service for key-value storage operations
+// KeyValue service for key-value storage operations.
+//
+// REST mapping: Get, Put and Delete address the key as the path remainder
+// (`/api/v1/keyvalue/{key=**}`, so keys may contain `/`; a `:` in a key must be percent-encoded
+// as `%3A`). Every other key-taking operation is a `:verb` on the collection with the key in the
+// query string (GET) or the body (POST), so no key can collide with a verb.
+//
+// Limits (enforced by the service): keys 1..=1024 bytes, MultiGet/MultiPut 1..=1000 entries,
+// PutWithTtl ttl 1s..=30 days.
 service KeyValueService {
   // Get value by key
   rpc Get(GetRequest) returns (GetResponse) {
-    option (google.api.http) = {get: "/api/v1/keyvalue/{key}"};
+    option (google.api.http) = {get: "/api/v1/keyvalue/{key=**}"};
   }
 
   // Put key-value pair
   rpc Put(PutRequest) returns (PutResponse) {
     option (google.api.http) = {
-      put: "/api/v1/keyvalue/{key}"
+      put: "/api/v1/keyvalue/{key=**}"
       body: "*"
     };
   }
 
   // Delete key
   rpc Delete(DeleteRequest) returns (DeleteResponse) {
-    option (google.api.http) = {delete: "/api/v1/keyvalue/{key}"};
+    option (google.api.http) = {delete: "/api/v1/keyvalue/{key=**}"};
   }
 
   // Check if key exists
   rpc Exists(ExistsRequest) returns (ExistsResponse) {
-    option (google.api.http) = {get: "/api/v1/keyvalue/{key}:exists"};
+    option (google.api.http) = {get: "/api/v1/keyvalue:exists"};
   }
 
   // List all keys with prefix
@@ -95,28 +104,20 @@ service KeyValueService {
   // Put with time-to-live
   rpc PutWithTtl(PutWithTtlRequest) returns (PutWithTtlResponse) {
     option (google.api.http) = {
-      post: "/api/v1/keyvalue/{key}:putWithTtl"
-      body: "*"
-    };
-  }
-
-  // Refresh TTL for existing key
-  rpc RefreshTtl(RefreshTtlRequest) returns (RefreshTtlResponse) {
-    option (google.api.http) = {
-      post: "/api/v1/keyvalue/{key}:refreshTtl"
+      post: "/api/v1/keyvalue:putWithTtl"
       body: "*"
     };
   }
 
   // Get TTL remaining for key
   rpc GetTtl(GetTtlRequest) returns (GetTtlResponse) {
-    option (google.api.http) = {get: "/api/v1/keyvalue/{key}/ttl"};
+    option (google.api.http) = {get: "/api/v1/keyvalue:ttl"};
   }
 
   // Compare-and-swap
   rpc Cas(CasRequest) returns (CasResponse) {
     option (google.api.http) = {
-      post: "/api/v1/keyvalue/{key}:cas"
+      post: "/api/v1/keyvalue:cas"
       body: "*"
     };
   }
@@ -124,7 +125,7 @@ service KeyValueService {
   // Atomic increment
   rpc Increment(IncrementRequest) returns (IncrementResponse) {
     option (google.api.http) = {
-      post: "/api/v1/keyvalue/{key}:increment"
+      post: "/api/v1/keyvalue:increment"
       body: "*"
     };
   }
@@ -132,24 +133,9 @@ service KeyValueService {
   // Atomic decrement
   rpc Decrement(DecrementRequest) returns (DecrementResponse) {
     option (google.api.http) = {
-      post: "/api/v1/keyvalue/{key}:decrement"
+      post: "/api/v1/keyvalue:decrement"
       body: "*"
     };
-  }
-
-  // Clear all keys with prefix
-  rpc ClearPrefix(ClearPrefixRequest) returns (ClearPrefixResponse) {
-    option (google.api.http) = {delete: "/api/v1/keyvalue:clearPrefix"};
-  }
-
-  // Count keys with prefix
-  rpc CountPrefix(CountPrefixRequest) returns (CountPrefixResponse) {
-    option (google.api.http) = {get: "/api/v1/keyvalue:countPrefix"};
-  }
-
-  // Get storage statistics
-  rpc GetStats(GetStatsRequest) returns (GetStatsResponse) {
-    option (google.api.http) = {get: "/api/v1/keyvalue/stats"};
   }
 }
 
@@ -160,14 +146,13 @@ message GetRequest {
   string key = 2 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
-      min_len: 1
-      max_len: 1024
+      min_bytes: 1
+      max_bytes: 1024
     }
   ];
 
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 3;
+  // Tenant and namespace come from the authenticated request context (`x-tenant-id`,
+  // `x-namespace`), never from the body.
 }
 
 // Get response
@@ -187,17 +172,16 @@ message PutRequest {
   string key = 2 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
-      min_len: 1
-      max_len: 1024
+      min_bytes: 1
+      max_bytes: 1024
     }
   ];
 
   // Value to store
   bytes value = 3 [(google.api.field_behavior) = REQUIRED];
 
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 4;
+  // Tenant and namespace come from the authenticated request context (`x-tenant-id`,
+  // `x-namespace`), never from the body.
 }
 
 // Put response
@@ -214,21 +198,20 @@ message DeleteRequest {
   string key = 2 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
-      min_len: 1
-      max_len: 1024
+      min_bytes: 1
+      max_bytes: 1024
     }
   ];
 
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 3;
+  // Tenant and namespace come from the authenticated request context (`x-tenant-id`,
+  // `x-namespace`), never from the body.
 }
 
-// Delete response
+// Delete response. Deleting is idempotent and the store does not report whether a key was
+// present, so success is the only signal.
 message DeleteResponse {
-  // Whether key was deleted (false if key didn't exist)
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  bool deleted = 2;
+
 }
 
 // Exists request
@@ -238,14 +221,13 @@ message ExistsRequest {
   string key = 2 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
-      min_len: 1
-      max_len: 1024
+      min_bytes: 1
+      max_bytes: 1024
     }
   ];
 
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 3;
+  // Tenant and namespace come from the authenticated request context (`x-tenant-id`,
+  // `x-namespace`), never from the body.
 }
 
 // Exists response
@@ -261,12 +243,11 @@ message ListRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   string prefix = 2 [
     (google.api.field_behavior) = REQUIRED,
-    (buf.validate.field).string.max_len = 1024
+    (buf.validate.field).string.max_bytes = 1024
   ];
 
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 3;
+  // Tenant and namespace come from the authenticated request context (`x-tenant-id`,
+  // `x-namespace`), never from the body.
 }
 
 // List response
@@ -287,16 +268,15 @@ message MultiGetRequest {
       max_items: 1000
       items: {
         string: {
-          min_len: 1
-          max_len: 1024
+          min_bytes: 1
+          max_bytes: 1024
         }
       }
     }
   ];
 
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 3;
+  // Tenant and namespace come from the authenticated request context (`x-tenant-id`,
+  // `x-namespace`), never from the body.
 }
 
 // MultiGet response
@@ -330,9 +310,8 @@ message MultiPutRequest {
     }
   ];
 
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 3;
+  // Tenant and namespace come from the authenticated request context (`x-tenant-id`,
+  // `x-namespace`), never from the body.
 }
 
 // Key-value pair
@@ -341,8 +320,8 @@ message KeyValuePair {
   string key = 1 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
-      min_len: 1
-      max_len: 1024
+      min_bytes: 1
+      max_bytes: 1024
     }
   ];
 
@@ -364,8 +343,8 @@ message PutWithTtlRequest {
   string key = 2 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
-      min_len: 1
-      max_len: 1024
+      min_bytes: 1
+      max_bytes: 1024
     }
   ];
 
@@ -381,46 +360,12 @@ message PutWithTtlRequest {
     } /* 1s to 30 days */
   ];
 
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 5;
+  // Tenant and namespace come from the authenticated request context (`x-tenant-id`,
+  // `x-namespace`), never from the body.
 }
 
 // PutWithTtl response
 message PutWithTtlResponse {
-  // Success flag
-  string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  bool success = 2;
-}
-
-// RefreshTtl request
-message RefreshTtlRequest {
-  // Key to refresh
-  string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  string key = 2 [
-    (google.api.field_behavior) = REQUIRED,
-    (buf.validate.field).string = {
-      min_len: 1
-      max_len: 1024
-    }
-  ];
-
-  // New TTL
-  google.protobuf.Duration ttl = 3 [
-    (google.api.field_behavior) = REQUIRED,
-    (buf.validate.field).duration = {
-      gte: {seconds: 1}
-      lte: {seconds: 2592000}
-    } /* 1s to 30 days */
-  ];
-
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 4;
-}
-
-// RefreshTtl response
-message RefreshTtlResponse {
   // Success flag
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   bool success = 2;
@@ -433,24 +378,22 @@ message GetTtlRequest {
   string key = 2 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
-      min_len: 1
-      max_len: 1024
+      min_bytes: 1
+      max_bytes: 1024
     }
   ];
 
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 3;
+  // Tenant and namespace come from the authenticated request context (`x-tenant-id`,
+  // `x-namespace`), never from the body.
 }
 
 // GetTtl response
 message GetTtlResponse {
-  // TTL remaining if key exists with TTL
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
+
+  // TTL remaining. Unset when the key is missing or has no TTL; use Exists to tell those apart.
   google.protobuf.Duration ttl = 2;
 
-  // Whether key exists
-  bool exists = 3;
 }
 
 // Cas request
@@ -460,8 +403,8 @@ message CasRequest {
   string key = 2 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
-      min_len: 1
-      max_len: 1024
+      min_bytes: 1
+      max_bytes: 1024
     }
   ];
 
@@ -471,9 +414,8 @@ message CasRequest {
   // New value
   bytes new_value = 4 [(google.api.field_behavior) = REQUIRED];
 
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 5;
+  // Tenant and namespace come from the authenticated request context (`x-tenant-id`,
+  // `x-namespace`), never from the body.
 }
 
 // Cas response
@@ -490,17 +432,16 @@ message IncrementRequest {
   string key = 2 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
-      min_len: 1
-      max_len: 1024
+      min_bytes: 1
+      max_bytes: 1024
     }
   ];
 
   // Delta to add
   int64 delta = 3;
 
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 4;
+  // Tenant and namespace come from the authenticated request context (`x-tenant-id`,
+  // `x-namespace`), never from the body.
 }
 
 // Increment response
@@ -517,17 +458,16 @@ message DecrementRequest {
   string key = 2 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
-      min_len: 1
-      max_len: 1024
+      min_bytes: 1
+      max_bytes: 1024
     }
   ];
 
   // Delta to subtract
   int64 delta = 3;
 
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 4;
+  // Tenant and namespace come from the authenticated request context (`x-tenant-id`,
+  // `x-namespace`), never from the body.
 }
 
 // Decrement response
@@ -535,69 +475,6 @@ message DecrementResponse {
   // New value after decrement
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   int64 value = 2;
-}
-
-// ClearPrefix request
-message ClearPrefixRequest {
-  // Prefix to clear
-  string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  string prefix = 2 [
-    (google.api.field_behavior) = REQUIRED,
-    (buf.validate.field).string.max_len = 1024
-  ];
-
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 3;
-}
-
-// ClearPrefix response
-message ClearPrefixResponse {
-  // Number of keys deleted
-  string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  uint64 deleted_count = 2;
-}
-
-// CountPrefix request
-message CountPrefixRequest {
-  // Prefix to count
-  string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  string prefix = 2 [
-    (google.api.field_behavior) = REQUIRED,
-    (buf.validate.field).string.max_len = 1024
-  ];
-
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string namespace = 3;
-}
-
-// CountPrefix response
-message CountPrefixResponse {
-  // Number of keys with prefix
-  string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  uint64 count = 2;
-}
-
-// GetStats request
-message GetStatsRequest {
-  // Namespace for tenant isolation (optional; empty string = default).
-  // Tenant-id comes from auth (JWT/mTLS), not from this request.
-  string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  string namespace = 2;
-}
-
-// GetStats response
-message GetStatsResponse {
-  // Total number of keys
-  string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  uint64 total_keys = 2;
-
-  // Total size in bytes (approximate)
-  uint64 total_size_bytes = 3;
-
-  // Backend type (e.g., "InMemory", "SQLite", "Redis", "PostgreSQL")
-  string backend_type = 4;
 }
 
 // Error codes for key-value store operations.

@@ -197,13 +197,19 @@ class RecordChannelMetricsRequest(betterproto.Message):
     channel_name: str = betterproto.string_field(2)
     namespace: str = betterproto.string_field(3)
     operation: str = betterproto.string_field(4)
-    """e.g. "ack", "nack", "dlq", "send", "receive"""
+    """
+    One of "send", "receive", "publish", "subscribe", "ack", "nack", "expire"; anything else
+     is counted under "other" so the label set stays closed.
+    """
 
     backend: str = betterproto.string_field(5)
+    """
+    Channel provider label (e.g. "in_memory", "redis", "sqlite"); anything else is counted
+     under "other".
+    """
+
     success: bool = betterproto.bool_field(6)
     duration: timedelta = betterproto.message_field(7)
-    delivery_count: int = betterproto.uint32_field(8)
-    reason: str = betterproto.string_field(9)
 
 
 @dataclass(eq=False, repr=False)

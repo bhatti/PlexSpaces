@@ -47,5 +47,4 @@ Kueue uses Kubernetes ClusterQueue/LocalQueue and Job priority/quota. See **`nat
 
 ## References
 
-- [PLAN.md – migrating_kueue](../../../../PLAN.md)
 - [Kueue](https://k8s.io/docs/concepts/scheduling/kueue/)

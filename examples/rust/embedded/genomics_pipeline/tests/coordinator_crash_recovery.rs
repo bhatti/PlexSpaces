@@ -12,6 +12,7 @@
 //! 3. Restart coordinator
 //! 4. Verify: Processing resumes from variant calling (no re-execution of QC/Alignment)
 
+use plexspaces_test_utils::test_db::TestDb;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -151,6 +152,8 @@ async fn test_multiple_crashes_same_sample() {
 
 /// Test environment with SQLite journal and worker actors
 struct TestEnvironment {
+    /// Owns the journal file; removed with the environment.
+    _db: TestDb,
     journal_path: String,
     // TODO: Add actual PlexSpaces node and actor infrastructure
 }
@@ -246,8 +249,9 @@ impl SampleStatus {
 }
 
 async fn setup_test_environment() -> TestEnvironment {
-    // TODO: Create temporary SQLite database for testing
+    let db = TestDb::new();
     TestEnvironment {
-        journal_path: "/tmp/genomics_test_journal.db".to_string(),
+        journal_path: db.path().display().to_string(),
+        _db: db,
     }
 }

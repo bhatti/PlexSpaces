@@ -95,6 +95,9 @@ class WorkflowError(betterproto.Enum):
     CONCURRENT_UPDATE = 6
     """Concurrent update conflict (optimistic locking failure)"""
 
+    PERMISSION_DENIED = 7
+    """Caller's tenant/namespace scope is missing, malformed or not allowed"""
+
 
 @dataclass(eq=False, repr=False)
 class WorkflowDefinition(betterproto.Message):
@@ -163,8 +166,8 @@ class Step(betterproto.Message):
     on_error: str = betterproto.string_field(7)
     """Step ID to run on error (compensation/saga)"""
 
-    config: "betterproto_lib_google_protobuf.Struct" = betterproto.message_field(8)
-    """Type-specific configuration (JSON)"""
+    config: "betterproto_lib_google_protobuf.Value" = betterproto.message_field(8)
+    """Type-specific configuration (any JSON value)"""
 
 
 @dataclass(eq=False, repr=False)
@@ -190,11 +193,11 @@ class WorkflowExecution(betterproto.Message):
     current_step_id: str = betterproto.string_field(5)
     """Currently executing step ID"""
 
-    input: "betterproto_lib_google_protobuf.Struct" = betterproto.message_field(6)
-    """Initial workflow input"""
+    input: "betterproto_lib_google_protobuf.Value" = betterproto.message_field(6)
+    """Initial workflow input (any JSON value; unset = no input)"""
 
-    output: "betterproto_lib_google_protobuf.Struct" = betterproto.message_field(7)
-    """Final workflow output (if completed)"""
+    output: "betterproto_lib_google_protobuf.Value" = betterproto.message_field(7)
+    """Final workflow output (any JSON value, if completed)"""
 
     error: str = betterproto.string_field(8)
     """Error message (if failed)"""
@@ -224,6 +227,20 @@ class WorkflowExecution(betterproto.Message):
     Last heartbeat timestamp (set by update_heartbeat, tracks node liveness)
     """
 
+    resume_attempts: int = betterproto.uint32_field(16)
+    """
+    Times a node took this execution over from a dead or silent owner without the run living
+     past its backoff since (the claim increments it; a heartbeat that arrives after
+     `not_before`, or a graceful release, resets it). A runner fails the execution once the
+     count reaches its `max_resume_attempts` (the reason is in `error`).
+    """
+
+    not_before: Optional[datetime] = betterproto.message_field(17, optional=True)
+    """
+    Earliest time the execution may be claimed again (set by a claim: now + the retry delay).
+     Unset when the execution is not backed off. Compared with the storage's own clock.
+    """
+
 
 @dataclass(eq=False, repr=False)
 class StepExecution(betterproto.Message):
@@ -245,11 +262,11 @@ class StepExecution(betterproto.Message):
     status: "StepStatus" = betterproto.enum_field(4)
     """Step status"""
 
-    input: "betterproto_lib_google_protobuf.Struct" = betterproto.message_field(5)
-    """Step input"""
+    input: "betterproto_lib_google_protobuf.Value" = betterproto.message_field(5)
+    """Step input (any JSON value)"""
 
-    output: "betterproto_lib_google_protobuf.Struct" = betterproto.message_field(6)
-    """Step output"""
+    output: "betterproto_lib_google_protobuf.Value" = betterproto.message_field(6)
+    """Step output (any JSON value)"""
 
     error: str = betterproto.string_field(7)
     """Error message (if failed)"""
@@ -291,19 +308,34 @@ class GetDefinitionResponse(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class ListDefinitionsRequest(betterproto.Message):
+    """
+    Keyset paging (owner decision 2026-11-04, same convention as object_registry.proto):
+     `page_size` 0 = server default, values above the server maximum are clamped, a negative
+     value is rejected; `page_token` is empty for the first page and otherwise the
+     `next_page_token` of the previous response. A response with an empty `next_page_token` is the
+     last page; a page can hold fewer items than `page_size` while `next_page_token` is set (a
+     backend may stop a read early), so a client follows the token, never the page length. A token
+     is bound to the caller's tenant and namespace ONLY (not to the list it came from): it is
+     validated for each query and a token that does not fit it, or names another scope, is
+     INVALID_ARGUMENT. The `max_len` of every token is the workflow storage
+     bound (`MAX_PAGE_TOKEN_LEN` in crates/workflow/src/storage/paging.rs). There is no total
+     count: a keyset page cannot know it without a second query.
+    """
+
     request_id: str = betterproto.string_field(1)
-    page: "__common_v1__.PageRequest" = betterproto.message_field(2)
     label_filter: Dict[str, str] = betterproto.map_field(
-        3, betterproto.TYPE_STRING, betterproto.TYPE_STRING
+        2, betterproto.TYPE_STRING, betterproto.TYPE_STRING
     )
-    name_prefix: str = betterproto.string_field(4)
+    name_prefix: str = betterproto.string_field(3)
+    page_size: int = betterproto.int32_field(4)
+    page_token: str = betterproto.string_field(5)
 
 
 @dataclass(eq=False, repr=False)
 class ListDefinitionsResponse(betterproto.Message):
     request_id: str = betterproto.string_field(1)
     definitions: List["WorkflowDefinition"] = betterproto.message_field(2)
-    page: "__common_v1__.PageResponse" = betterproto.message_field(3)
+    next_page_token: str = betterproto.string_field(3)
 
 
 @dataclass(eq=False, repr=False)
@@ -330,7 +362,7 @@ class StartExecutionRequest(betterproto.Message):
     request_id: str = betterproto.string_field(1)
     definition_id: str = betterproto.string_field(2)
     definition_version: str = betterproto.string_field(3)
-    input: "betterproto_lib_google_protobuf.Struct" = betterproto.message_field(4)
+    input: "betterproto_lib_google_protobuf.Value" = betterproto.message_field(4)
     execution_id: str = betterproto.string_field(5)
     labels: Dict[str, str] = betterproto.map_field(
         6, betterproto.TYPE_STRING, betterproto.TYPE_STRING
@@ -357,22 +389,31 @@ class GetExecutionResponse(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class ListExecutionsRequest(betterproto.Message):
+    """
+    Paging as for ListDefinitionsRequest. `definition_id` is a filter of the storage query (not
+     applied to a page after it is read), so every page but the last is full and a token never
+     accompanies an empty page that the filter caused, except when the storage's per-call read
+     cap is hit (DynamoDB: the page is then short but carries a cursor). `definition_id` must
+     not contain a byte below '#' (control characters, space, '!', '"') or '#': INVALID_ARGUMENT.
+    """
+
     request_id: str = betterproto.string_field(1)
-    page: "__common_v1__.PageRequest" = betterproto.message_field(2)
-    definition_id: str = betterproto.string_field(3)
-    status: "ExecutionStatus" = betterproto.enum_field(4)
+    definition_id: str = betterproto.string_field(2)
+    status: "ExecutionStatus" = betterproto.enum_field(3)
     label_filter: Dict[str, str] = betterproto.map_field(
-        5, betterproto.TYPE_STRING, betterproto.TYPE_STRING
+        4, betterproto.TYPE_STRING, betterproto.TYPE_STRING
     )
-    started_after: datetime = betterproto.message_field(6)
-    started_before: datetime = betterproto.message_field(7)
+    started_after: datetime = betterproto.message_field(5)
+    started_before: datetime = betterproto.message_field(6)
+    page_size: int = betterproto.int32_field(7)
+    page_token: str = betterproto.string_field(8)
 
 
 @dataclass(eq=False, repr=False)
 class ListExecutionsResponse(betterproto.Message):
     request_id: str = betterproto.string_field(1)
     executions: List["WorkflowExecution"] = betterproto.message_field(2)
-    page: "__common_v1__.PageResponse" = betterproto.message_field(3)
+    next_page_token: str = betterproto.string_field(3)
 
 
 @dataclass(eq=False, repr=False)
@@ -407,14 +448,17 @@ class QueryExecutionResponse(betterproto.Message):
 class GetStepExecutionsRequest(betterproto.Message):
     request_id: str = betterproto.string_field(1)
     execution_id: str = betterproto.string_field(2)
-    page: "__common_v1__.PageRequest" = betterproto.message_field(3)
+    page_size: int = betterproto.int32_field(3)
+    page_token: str = betterproto.string_field(4)
 
 
 @dataclass(eq=False, repr=False)
 class GetStepExecutionsResponse(betterproto.Message):
+    """Paging as for ListDefinitionsRequest; steps come oldest first."""
+
     request_id: str = betterproto.string_field(1)
     step_executions: List["StepExecution"] = betterproto.message_field(2)
-    page: "__common_v1__.PageResponse" = betterproto.message_field(3)
+    next_page_token: str = betterproto.string_field(3)
 
 
 class WorkflowServiceStub(betterproto.ServiceStub):

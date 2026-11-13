@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+#
+# This file is part of PlexSpaces.
+
+# Application settings of node 2 (QC + alignment), read from the path in APP_CONFIG_PATH. The
+# node's own release config is node2.yaml.
+
+target_granularity_ratio = 100.0
+
+[worker_pools]
+qc = 2
+alignment = 2
+chromosome = 0
+annotation = 0
+report = 0

@@ -19,7 +19,7 @@ echo -e "${BLUE}Running E2E tests with detailed metrics...${NC}"
 echo ""
 
 # Run E2E tests with output
-cargo test --test e2e_test -- --nocapture
+cargo test --test matrix_vector_e2e -- --nocapture
 
 echo ""
 echo -e "${GREEN}=========================================="

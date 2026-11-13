@@ -90,7 +90,7 @@ pub struct SupervisorSpec {
     /// 1 to 1000 restarts
     #[prost(uint32, tag="2")]
     pub max_restarts: u32,
-    /// Time window for restart counting
+    /// Time window for restart counting (default when unset: 60 seconds)
     ///
     /// 1 second to 1 hour
     #[prost(message, optional, tag="3")]
@@ -208,9 +208,11 @@ pub struct RestartEvent {
 /// - High adaptation count indicates unstable failure patterns
 ///
 /// ### Failure Patterns
-/// - **failure_patterns**: Map of error reasons → occurrence count
-/// - Enables root cause analysis: "80% of failures are 'database timeout'"
-/// - Helps prioritize fixes for most common failures
+/// - **failure_patterns**: Map of exit-reason kind (`ExitReason` enum name, for example
+///    "EXIT_REASON_ERROR") → occurrence count
+/// - The key set is closed, so a crash message cannot grow the map; the full reason text is
+///    carried by the CHILD_FAILED supervisor event and the logs
+/// - Shows whether failures are errors, kills or linked exits
 ///
 /// ## Usage Examples
 ///
@@ -225,9 +227,9 @@ pub struct RestartEvent {
 /// ### Debugging Failure Patterns
 /// ```rust
 /// let stats = supervisor.stats().await;
-/// for (reason, count) in stats.failure_patterns {
+/// for (kind, count) in stats.failure_patterns {
 ///      if count > 10 {
-///          println!("Common failure: {} ({} times)", reason, count);
+///          println!("Common failure kind: {} ({} times)", kind, count);
 ///      }
 /// }
 /// ```
@@ -279,15 +281,11 @@ pub struct SupervisorStats {
     /// Max 10K adaptations
     #[prost(uint32, tag="4")]
     pub strategy_adaptations: u32,
-    /// Failure pattern histogram: error reason → count
+    /// Failure pattern histogram: exit-reason kind → count
     ///
-    /// Maps failure reasons (error messages) to their occurrence count.
-    /// Enables root cause analysis:
-    /// - "database_timeout": 50 → Database connection issues
-    /// - "out_of_memory": 10 → Resource exhaustion
-    /// - "panic": 5 → Code bugs
-    ///
-    /// Use this to prioritize fixes for most common failure modes.
+    /// Keys are `ExitReason` enum names (for example "EXIT_REASON_ERROR",
+    /// "EXIT_REASON_KILLED"), a closed set; the free-form reason text is never a key.
+    /// The text is carried by the CHILD_FAILED supervisor event and the logs.
     #[prost(map="string, uint32", tag="5")]
     pub failure_patterns: ::std::collections::HashMap<::prost::alloc::string::String, u32>,
 }

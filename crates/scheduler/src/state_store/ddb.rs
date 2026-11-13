@@ -369,7 +369,7 @@ impl DynamoDBSchedulingStateStore {
     }
 
     /// Create composite partition key from tenant_id, namespace, and request_id.
-    /// Format: "{tenant_id}#{namespace}#{request_id}" (empty tenant_id/namespace allowed, no hardcoded defaults).
+    /// Format: "{tenant_id}#{namespace}#{request_id}" (the namespace may be empty; scheduling requests of the background scheduler carry no tenant).
     fn composite_key(tenant_id: &str, namespace: &str, request_id: &str) -> String {
         format!("{}#{}#{}", tenant_id, namespace, request_id)
     }
@@ -480,7 +480,7 @@ impl DynamoDBSchedulingStateStore {
     }
 
     /// Convert SchedulingRequest to DynamoDB item.
-    /// Uses request tenant_id/namespace as-is (empty allowed, no hardcoded defaults).
+    /// Uses request tenant_id/namespace as-is; the background scheduler's requests carry no tenant.
     fn request_to_item(
         &self,
         request: &SchedulingRequest,
@@ -650,7 +650,7 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
                         "error_type" => "concurrent_creation"
                     )
                     .increment(1);
-                    Err(format!("Request {} already exists", request.request_id).into())
+                    Err(super::RequestAlreadyExists(request.request_id.clone()).into())
                 } else {
                     error!(
                         error = %e,
@@ -911,8 +911,7 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
                 metrics::counter!(
                     "plexspaces_scheduler_ddb_query_pending_total",
                     "backend" => "dynamodb",
-                    "result" => "success",
-                    "count" => requests.len().to_string()
+                    "result" => "success"
                 )
                 .increment(1);
 

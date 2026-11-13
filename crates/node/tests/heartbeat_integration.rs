@@ -25,12 +25,12 @@
 //! 3. A node registered in a cluster namespace is visible in that namespace
 //! 4. A node only sees registrations from its own namespace (cluster isolation)
 
-use plexspaces_actor::{ServiceLocator, ServiceLocatorBase};
+use plexspaces_actor::{ServiceLocator};
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
+use plexspaces_test_utils::wait::{wait_for, wait_until, HANG_GUARD};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::sleep; // used by cluster/isolation tests
 
 /// Helper: spawn start() in background then poll until the node appears in NodeRegistry.
 ///
@@ -47,13 +47,12 @@ async fn wait_for_node_registration(node: &Arc<Node>) {
             Some(c)
         }
     };
-    // Yield up to 2000 times to give the spawned start() task and its
-    // spawn_blocking (SQLite init) rounds to complete and write to NodeRegistry.
-    // 2000 is generous; start() writes NodeRegistry after ~10-20 await points.
-    for _ in 0..2000 {
-        tokio::task::yield_now().await;
+    // start() runs on the spawned task and its spawn_blocking (SQLite init) threads, so the
+    // registration takes an unpredictable number of scheduler rounds; the deadline only
+    // guards against a node that never registers.
+    let registered = wait_until(HANG_GUARD, || async {
         let Some(node_reg) = node.service_locator().get_node_registry().await else {
-            continue;
+            return false;
         };
         let ctx = if let Some(ref cluster) = cluster_name {
             node.service_locator()
@@ -64,24 +63,20 @@ async fn wait_for_node_registration(node: &Arc<Node>) {
                 .request_context_for_system_operations()
                 .await
         };
-        if let Ok((nodes, _)) = node_reg.list_nodes(&ctx, None, 100, "").await {
-            if nodes.iter().any(|n| n.node_id == node_id) {
-                return;
-            }
+        match node_reg.list_nodes(&ctx, None, 100, "").await {
+            Ok((nodes, _)) => nodes.iter().any(|n| n.node_id == node_id),
+            Err(_) => false,
         }
-    }
-    panic!(
-        "Node {} did not register in NodeRegistry within 2000 yield rounds",
-        node_id
-    );
+    })
+    .await;
+    assert!(registered, "Node {node_id} never registered in NodeRegistry");
 }
 
 
 /// Poll ObjectRegistry until the node appears (heartbeat has fired at least once).
 ///
-/// The heartbeat loop runs on real tokio time (sleep(heartbeat_interval_ms)).
-/// We poll with yield_now() in a tight loop; real time progresses between scheduler
-/// rounds, so the heartbeat eventually fires without any explicit sleep.
+/// The heartbeat loop runs on real tokio time (sleep(heartbeat_interval_ms)) and announces
+/// nothing a test could await, so this polls the registry between yields until the deadline.
 ///
 /// Returns the first ObjectRegistration seen.
 async fn wait_for_first_heartbeat(
@@ -95,24 +90,17 @@ async fn wait_for_first_heartbeat(
         .await
         .expect("ObjectRegistry should be available");
 
-    // The heartbeat interval is 100 ms.  We spin with yield_now() for up to 1M
-    // rounds; each round takes 1-10 µs under load so this covers 1-10 s of real
-    // time — far more than the 100 ms heartbeat interval.
-    for _ in 0u64..1_000_000 {
-        tokio::task::yield_now().await;
-        if let Ok(Some(reg)) = object_registry
+    wait_for(HANG_GUARD, || async {
+        match object_registry
             .lookup_full(ctx, ObjectType::ObjectTypeNode, node_id)
             .await
         {
-            if reg.last_heartbeat.is_some() {
-                return reg;
-            }
+            Ok(Some(reg)) if reg.last_heartbeat.is_some() => Some(reg),
+            _ => None,
         }
-    }
-    panic!(
-        "Node {} did not appear in ObjectRegistry with a heartbeat within 1M yield rounds",
-        node_id
-    );
+    })
+    .await
+    .unwrap_or_else(|| panic!("Node {node_id} never appeared in ObjectRegistry with a heartbeat"))
 }
 
 /// Test that a node registers itself and its heartbeat timestamp advances.
@@ -131,6 +119,7 @@ async fn test_node_registration_and_heartbeat() {
     let node = Arc::new(
         NodeBuilder::new("test-node-1")
             .with_in_memory_backends()
+            .with_auth_disabled()
             .with_listen_addr("127.0.0.1:0")
             .with_heartbeat_interval_ms(100)
             .build()
@@ -178,26 +167,22 @@ async fn test_node_registration_and_heartbeat() {
         .await
         .expect("ObjectRegistry should be available");
 
-    let mut advanced = false;
-    for _ in 0u64..1_000_000 {
-        tokio::task::yield_now().await;
-        if let Ok(Some(updated)) = object_registry
+    let advanced = wait_until(HANG_GUARD, || async {
+        let Ok(Some(updated)) = object_registry
             .lookup_full(&ctx, ObjectType::ObjectTypeNode, "test-node-1")
             .await
-        {
-            let newer = match (&initial_heartbeat, &updated.last_heartbeat) {
-                (Some(init), Some(after)) => {
-                    after.seconds > init.seconds
-                        || (after.seconds == init.seconds && after.nanos > init.nanos)
-                }
-                _ => false,
-            };
-            if newer {
-                advanced = true;
-                break;
+        else {
+            return false;
+        };
+        match (&initial_heartbeat, &updated.last_heartbeat) {
+            (Some(init), Some(after)) => {
+                after.seconds > init.seconds
+                    || (after.seconds == init.seconds && after.nanos > init.nanos)
             }
+            _ => false,
         }
-    }
+    })
+    .await;
     assert!(
         advanced,
         "heartbeat timestamp should advance beyond initial={:?}",
@@ -221,6 +206,7 @@ async fn test_node_registers_in_cluster_namespace() {
     let node1: Arc<Node> = Arc::new(
         NodeBuilder::new("node-1")
             .with_in_memory_backends()
+            .with_auth_disabled()
             .with_listen_addr("127.0.0.1:0")
             .with_cluster_name(cluster_name.to_string())
             .with_heartbeat_interval_ms(100)
@@ -231,6 +217,7 @@ async fn test_node_registers_in_cluster_namespace() {
     let node2: Arc<Node> = Arc::new(
         NodeBuilder::new("node-2")
             .with_in_memory_backends()
+            .with_auth_disabled()
             .with_listen_addr("127.0.0.1:0")
             .with_cluster_name(cluster_name.to_string())
             .with_heartbeat_interval_ms(100)
@@ -247,7 +234,8 @@ async fn test_node_registers_in_cluster_namespace() {
     tokio::spawn(async move {
         let _ = n2.start().await;
     });
-    sleep(Duration::from_millis(400)).await;
+    wait_for_node_registration(&node1).await;
+    wait_for_node_registration(&node2).await;
 
     // Each node should see itself registered under the cluster namespace
     for (node, node_id) in [(&node1, "node-1"), (&node2, "node-2")] {
@@ -255,6 +243,8 @@ async fn test_node_registers_in_cluster_namespace() {
             .service_locator()
             .request_context_for_system_operations_with_namespace(cluster_name.to_string())
             .await;
+
+        wait_for_first_heartbeat(node, &ctx, node_id).await;
 
         let registry = node
             .service_locator()
@@ -293,6 +283,7 @@ async fn test_cluster_isolation() {
     let node1: Arc<Node> = Arc::new(
         NodeBuilder::new("node-cluster1")
             .with_in_memory_backends()
+            .with_auth_disabled()
             .with_listen_addr("127.0.0.1:0")
             .with_cluster_name(cluster1.to_string())
             .with_heartbeat_interval_ms(100)
@@ -303,6 +294,7 @@ async fn test_cluster_isolation() {
     let node2: Arc<Node> = Arc::new(
         NodeBuilder::new("node-cluster2")
             .with_in_memory_backends()
+            .with_auth_disabled()
             .with_listen_addr("127.0.0.1:0")
             .with_cluster_name(cluster2.to_string())
             .with_heartbeat_interval_ms(100)
@@ -318,7 +310,8 @@ async fn test_cluster_isolation() {
     tokio::spawn(async move {
         let _ = n2.start().await;
     });
-    sleep(Duration::from_millis(400)).await;
+    wait_for_node_registration(&node1).await;
+    wait_for_node_registration(&node2).await;
 
     // node1's own registry, scoped to cluster1
     let registry1 = node1
@@ -331,6 +324,14 @@ async fn test_cluster_isolation() {
         .service_locator()
         .request_context_for_system_operations_with_namespace(cluster1.to_string())
         .await;
+
+    // Both nodes must be registered before absence is meaningful.
+    wait_for_first_heartbeat(&node1, &ctx1, "node-cluster1").await;
+    let ctx2 = node2
+        .service_locator()
+        .request_context_for_system_operations_with_namespace(cluster2.to_string())
+        .await;
+    wait_for_first_heartbeat(&node2, &ctx2, "node-cluster2").await;
 
     // node-cluster2 must NOT appear in node1's cluster1-scoped registry
     let cross_lookup: Option<ObjectRegistration> = registry1

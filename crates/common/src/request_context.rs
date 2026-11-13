@@ -50,6 +50,11 @@ pub enum RequestContextError {
     /// Missing required tenant_id (when auth is enabled).
     #[error("Missing required tenant_id in RequestContext.{AUTH_REQUIRED_HINT}")]
     MissingTenantId,
+    /// The caller's token does not reach the requested namespace. Decided from the grant and the
+    /// name alone, so the message is the same for an existing and a missing resource and never
+    /// lists what the caller may reach. Maps to gRPC `PermissionDenied` / HTTP 403.
+    #[error("namespace is not allowed for this caller")]
+    NamespaceNotAllowed,
 }
 
 impl RequestContextError {
@@ -59,6 +64,9 @@ impl RequestContextError {
         match self {
             RequestContextError::MissingTenantId => {
                 RequestContextErrorCode::RequestContextErrorMissingTenantId
+            }
+            RequestContextError::NamespaceNotAllowed => {
+                RequestContextErrorCode::RequestContextErrorNamespaceNotAllowed
             }
         }
     }

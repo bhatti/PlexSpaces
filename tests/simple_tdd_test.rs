@@ -1,3 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+//
+// This file is part of PlexSpaces.
+//
+// PlexSpaces is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// PlexSpaces is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
+
 //! Simple TDD tests that actually run
 //!
 //! This is a standalone test file that demonstrates the simplified
@@ -6,7 +24,7 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::RwLock;
 
 // ============================================================================
 // Core Types (simplified for TDD)
@@ -315,13 +333,13 @@ async fn test_end_to_end_simple() {
     actor2.attach_facet(Box::new(MetricsFacet::new())).await;
 
     // Send messages to actor1
-    for i in 1..=2 {
+    for _ in 1..=2 {
         let msg = Message::new("main", "actor1", "increment");
         actor1.process_message(msg).await.unwrap();
     }
 
     // Send messages to actor2
-    for i in 1..=3 {
+    for _ in 1..=3 {
         let msg = Message::new("main", "actor2", "increment");
         actor2.process_message(msg).await.unwrap();
     }

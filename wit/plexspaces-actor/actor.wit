@@ -45,7 +45,7 @@ interface native-actor {
     /// - "info": System message (timer, monitor notification)
     ///
     /// # Example (Rust)
-    /// ```rust
+    /// ```text
     /// fn handle_message(from: String, msg_type: String, payload: Vec<u8>) -> ActorResult {
     ///     match msg_type.as_str() {
     ///         "call" => handle_call(from, payload),

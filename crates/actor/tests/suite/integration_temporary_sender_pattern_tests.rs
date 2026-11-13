@@ -6,14 +6,13 @@
 
 use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::{
-    Actor, ActorContext, ActorId, ActorRegistrationParams, ActorRegistry, ActorService,
-    BehaviorError, BehaviorType, Message, MessageSender, RequestContextExt,
+    Actor, ActorContext, ActorId, ActorRegistrationParams, ActorRegistry,
+    BehaviorError, BehaviorType, Message, RequestContextExt,
 };
 use plexspaces_actor::{ActorBuilder, ActorRef};
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use plexspaces_node::NodeBuilder;
-use plexspaces_proto::actor::v1::{actor_service_server::ActorServiceServer, ActorVisibility};
-use plexspaces_services::actor_service::ActorServiceImpl;
+use plexspaces_proto::actor::v1::ActorVisibility;
 use plexspaces_test_utils::messages::create_test_message;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -152,213 +151,6 @@ impl GenServer for CounterActor {
 // ========================================================================
 // Helper Functions for Multi-Node Testing
 // ========================================================================
-
-/// Helper to create a test ActorRegistry with a node registration
-async fn create_test_registry_with_node(
-    local_node_id: &str,
-    node_id: &str,
-    node_address: &str,
-) -> Arc<ActorRegistry> {
-    use async_trait::async_trait;
-    use plexspaces_actor::actor_context::ObjectRegistry as ObjectRegistryTrait;
-    use plexspaces_object_registry::ObjectRegistry;
-    use plexspaces_object_registry::SqliteObjectRegistryRepository;
-    use plexspaces_proto::object_registry::v1::{
-        ObjectRegistration as ProtoObjectRegistration, ObjectRegistration, ObjectType,
-    };
-
-    // Simple wrapper to adapt ObjectRegistry to ObjectRegistryTrait
-    struct ObjectRegistryAdapter {
-        inner: Arc<ObjectRegistry>,
-    }
-
-    #[async_trait]
-    impl ObjectRegistryTrait for ObjectRegistryAdapter {
-        async fn lookup(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            object_id: &str,
-            object_type: Option<ObjectType>,
-        ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-            let obj_type = object_type.unwrap_or(ObjectType::ObjectTypeUnspecified);
-            self.inner
-                .lookup(ctx, obj_type, object_id)
-                .await
-                .map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })
-        }
-
-        async fn lookup_full(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            object_type: ObjectType,
-            object_id: &str,
-        ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-            self.inner
-                .lookup_full(ctx, object_type, object_id)
-                .await
-                .map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })
-        }
-
-        async fn register(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            registration: ObjectRegistration,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.inner.register(ctx, registration).await.map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-        }
-
-        async fn discover(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            opts: plexspaces_actor::DiscoverOptions,
-        ) -> Result<Vec<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-            self.inner.discover(ctx, opts).await.map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                )) as Box<dyn std::error::Error + Send + Sync>
-            })
-        }
-
-        async fn unregister(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            object_type: ObjectType,
-            object_id: &str,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.inner
-                .unregister(ctx, object_type, object_id)
-                .await
-                .map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })
-        }
-
-        async fn heartbeat(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            object_type: ObjectType,
-            object_id: &str,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.inner
-                .heartbeat(ctx, object_type, object_id)
-                .await
-                .map_err(|e| {
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        e.to_string(),
-                    )) as Box<dyn std::error::Error + Send + Sync>
-                })
-        }
-    }
-
-    let object_repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
-            .await
-            .unwrap(),
-    );
-    let object_registry_impl = Arc::new(ObjectRegistry::new(object_repo));
-
-    // Register node as a service object (nodes are registered as services)
-    let ctx = plexspaces_actor::RequestContext::new_without_auth(
-        "default".to_string(),
-        "default".to_string(),
-    );
-    // Nodes are registered with object_id = node_id (no "_node@" prefix)
-    let node_object_id = node_id.to_string();
-    let registration = ProtoObjectRegistration {
-        object_id: node_object_id.clone(),
-        object_type: ObjectType::ObjectTypeNode as i32,
-        object_category: "node".to_string(),
-        grpc_address: node_address.to_string(),
-        ..Default::default()
-    };
-
-    object_registry_impl
-        .register(&ctx, registration)
-        .await
-        .unwrap();
-
-    Arc::new(ActorRegistry::new(local_node_id.to_string()))
-}
-
-/// Helper to create ActorServiceImpl with proper ServiceLocator setup
-async fn create_test_actor_service(
-    _actor_registry: Arc<ActorRegistry>,
-    node_id: String,
-) -> ActorServiceImpl {
-    use plexspaces_node::create_default_service_locator;
-    // create_default_service_locator initializes all services including:
-    // - ActorRegistry, VirtualActorManager, ReplyWaiterRegistry
-    let service_locator = create_default_service_locator(Some(node_id.clone()), None).await;
-    ActorServiceImpl::new(service_locator, node_id)
-}
-
-/// Helper to register an actor with ActorRegistry
-async fn register_test_actor(
-    actor_registry: Arc<ActorRegistry>,
-    actor_id: ActorId,
-    mailbox: Arc<Mailbox>,
-    service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
-) {
-    let sender: Arc<dyn MessageSender> = Arc::new(ActorRef::local(
-        actor_id.clone(),
-        "test".to_string(),   // tenant_id
-        "system".to_string(), // namespace
-        mailbox,
-        service_locator,
-        ActorVisibility::ActorVisibilityPublic,
-    ));
-    let ctx = plexspaces_actor::RequestContext::new_without_auth(
-        "internal".to_string(),
-        "system".to_string(),
-    );
-    actor_registry
-        .register_actor(
-            &ctx,
-            ActorRegistrationParams {
-                actor_id,
-                sender,
-                actor_type: "test_actor".to_string(),
-                config: None,
-                instance: None,
-                behavior_kind: None,
-            },
-        )
-        .await;
-}
-
-/// Helper to start a test gRPC server
-async fn start_test_server(
-    service: ActorServiceImpl,
-    port: u16,
-) -> tokio::task::JoinHandle<Result<(), tonic::transport::Error>> {
-    tokio::spawn(async move {
-        let addr = format!("127.0.0.1:{}", port).parse().unwrap();
-        tonic::transport::Server::builder()
-            .add_service(ActorServiceServer::new(service))
-            .serve(addr)
-            .await
-    })
-}
 
 /// Actor that forwards ask() calls to another actor (for chained ask tests)
 struct ForwarderActor {
@@ -576,10 +368,10 @@ async fn test_local_actor_calling_ask_of_remote_actor() {
     let mailbox_counter = Arc::new(mailbox_counter_inner);
     let sender_counter: Arc<dyn MessageSender> = Arc::new(ActorRef::local(
         counter_id.clone(),
-        "test".to_string(),    // tenant_id
-        "default".to_string(), // namespace
+        "default".to_string(),
+        "default".to_string(),
         Arc::clone(&mailbox_counter),
-        node1_service_locator.clone(),
+        node1_service_locator.actor_registry().await.expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let ctx = plexspaces_actor::RequestContext::new_without_auth(
@@ -618,7 +410,7 @@ async fn test_local_actor_calling_ask_of_remote_actor() {
                 };
                 // Send reply using ActorRegistry to get temporary sender's ActorRef and call tell()
                 // This routes correctly to ReplyWaiter for ask() pattern
-                // Note: msg is plexspaces_mailbox::Message from dequeue(), use sender_id() method
+                // Note: msg is plexspaces_channel::mailbox::Message from dequeue(), use sender_id() method
                 if !msg.sender_id.is_empty() {
                     let sender = &msg.sender_id;
                     if !sender.is_empty() {
@@ -726,10 +518,10 @@ async fn test_chained_asks_multi_node() {
     let mailbox_counter = Arc::new(mailbox_counter_inner);
     let sender_counter: Arc<dyn MessageSender> = Arc::new(ActorRef::local(
         counter_id.clone(),
-        "test".to_string(),    // tenant_id
-        "default".to_string(), // namespace
+        "default".to_string(),
+        "default".to_string(),
         Arc::clone(&mailbox_counter),
-        node1_service_locator.clone(),
+        node1_service_locator.actor_registry().await.expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let ctx = plexspaces_actor::RequestContext::new_without_auth(
@@ -768,7 +560,7 @@ async fn test_chained_asks_multi_node() {
                 };
                 // Send reply using ActorRegistry to get temporary sender's ActorRef and call tell()
                 // This routes correctly to ReplyWaiter for ask() pattern
-                // Note: msg is plexspaces_mailbox::Message from dequeue(), use sender_id() method
+                // Note: msg is plexspaces_channel::mailbox::Message from dequeue(), use sender_id() method
                 if !msg.sender_id.is_empty() {
                     let sender = &msg.sender_id;
                     if !sender.is_empty() {
@@ -874,10 +666,10 @@ async fn test_concurrent_asks_multi_node() {
     let mailbox_counter = Arc::new(mailbox_counter_inner);
     let sender_counter: Arc<dyn MessageSender> = Arc::new(ActorRef::local(
         counter_id.clone(),
-        "test".to_string(),    // tenant_id
-        "default".to_string(), // namespace
+        "default".to_string(),
+        "default".to_string(),
         Arc::clone(&mailbox_counter),
-        node1_service_locator.clone(),
+        node1_service_locator.actor_registry().await.expect("actor registry"),
         ActorVisibility::ActorVisibilityPublic,
     ));
     let ctx = plexspaces_actor::RequestContext::new_without_auth(
@@ -916,7 +708,7 @@ async fn test_concurrent_asks_multi_node() {
                 };
                 // Send reply using ActorRegistry to get temporary sender's ActorRef and call tell()
                 // This routes correctly to ReplyWaiter for ask() pattern
-                // Note: msg is plexspaces_mailbox::Message from dequeue(), use sender_id() method
+                // Note: msg is plexspaces_channel::mailbox::Message from dequeue(), use sender_id() method
                 if !msg.sender_id.is_empty() {
                     let sender = &msg.sender_id;
                     if !sender.is_empty() {
@@ -947,7 +739,7 @@ async fn test_concurrent_asks_multi_node() {
         let registry_clone = actor_registry1.clone();
         let counter_id_clone = counter_id.clone();
         let ask_ctx = plexspaces_actor::RequestContext::new_without_auth(
-            "test".to_string(),
+            "default".to_string(),
             "default".to_string(),
         );
         let handle = tokio::spawn(async move {

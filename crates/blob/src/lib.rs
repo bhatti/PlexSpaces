@@ -23,38 +23,26 @@
 //! Supports multiple backends: embedded S3-compatible store (default, auto-started), AWS S3, GCP Cloud Storage, Azure Blob Storage.
 //!
 //! ## Architecture
-//! - **Blob Storage**: Actual binary data stored in S3-compatible backend
-//! - **Metadata Storage**: BlobMetadata stored in SQL (SQLite/PostgreSQL) for querying
-//! - **Multi-tenancy**: Isolation via tenant_id and namespace
-//! - **Path Structure**: /plexspaces/{tenant_id}/{namespace}/{blob_id}
+//! - **Blob Storage**: Actual binary data stored in an S3-compatible backend
+//! - **Metadata Storage**: `BlobMetadata` stored in SQL (SQLite/PostgreSQL) or DynamoDB for querying
+//! - **Multi-tenancy**: Every operation is scoped to exactly one `(tenant_id, namespace)`; an empty
+//!   namespace is an ordinary scope of its own, never a wildcard
+//! - **Path Structure**: `{prefix}/{tenant}/{namespace}/{blob_id}` with tenant, namespace and
+//!   blob id encoded as storage-key segments (see [`helpers::get_storage_path`])
+//! - **Presigned URLs**: only the `s3` and `embedded` backends, with the `s3-backend` feature
 
+#[cfg(feature = "s3-backend")]
+mod bucket;
 pub mod config_ext;
 pub mod embedded_object_store;
 pub mod error;
 pub mod helpers;
+#[cfg(feature = "s3-backend")]
+mod presigned;
 pub mod repository;
+#[cfg(feature = "s3-backend")]
+mod s3_client;
 pub mod service;
-
-#[cfg(feature = "sql-backend")]
-pub mod node_startup;
-
-#[cfg(feature = "presigned-urls")]
-pub mod presigned;
-#[cfg(not(feature = "presigned-urls"))]
-pub mod presigned {
-    // Stub module when presigned-urls feature is disabled
-    use chrono::Duration;
-    pub async fn generate_presigned_url(
-        _config: &crate::BlobConfig,
-        _storage_path: &str,
-        _operation: &str,
-        _expires_after: Duration,
-    ) -> Result<String, crate::BlobError> {
-        Err(crate::BlobError::InvalidInput(
-            "Presigned URLs require presigned-urls feature".to_string(),
-        ))
-    }
-}
 
 #[cfg(feature = "server")]
 pub mod server;
@@ -64,15 +52,15 @@ pub use plexspaces_proto::storage::v1::{BlobConfig, BlobMetadata};
 
 pub use config_ext::BlobConfigExt;
 pub use error::{BlobError, BlobResult};
-pub use helpers::{get_storage_path, is_expired, validate_metadata};
+pub use helpers::get_storage_path;
+pub use plexspaces_keyvalue::blob::blob_config_from_env;
 pub use repository::BlobRepository;
 #[cfg(feature = "ddb-backend")]
-pub use repository::{DynamoDBBlobRepository, ListFilters};
+pub use repository::DynamoDBBlobRepository;
+pub use repository::ListFilters;
 pub use service::{BlobService, UploadBlobParams};
 
 #[cfg(feature = "server")]
 pub use server::grpc::BlobServiceImpl;
-#[cfg(feature = "server")]
-pub use server::http::BlobHttpHandler;
 #[cfg(feature = "server")]
 pub use server::http_axum::create_blob_router;

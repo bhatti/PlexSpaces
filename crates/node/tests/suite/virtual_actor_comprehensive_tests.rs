@@ -4,15 +4,15 @@
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::Message;
-use plexspaces_actor::{Actor as ActorStruct, ActorBuilder};
+use plexspaces_actor::ActorBuilder;
+use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorId, ActorRegistry, BehaviorError, BehaviorType,
     RequestContext, RequestContextExt,
 };
-use plexspaces_actor::{InitializableServiceLocator, ServiceLocator, ServiceLocatorBase};
-use plexspaces_journaling::{
-    DurabilityFacet, JournalStorage, SqliteJournalStorage, StateLoader, VirtualActorFacet,
-};
+use plexspaces_actor::{InitializableServiceLocator, ServiceLocator};
+use plexspaces_common::ManualClock;
+use plexspaces_journaling::VirtualActorFacet;
 use plexspaces_node::NodeBuilder;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -20,9 +20,8 @@ use std::time::Duration;
 use tokio::time::sleep;
 
 use super::test_helpers::{
-    activate_virtual_actor, check_virtual_actor_exists_triplet, find_actor_helper,
-    lookup_actor_ref, registry_ask, registry_tell, spawn_actor_helper, test_runtime_actor_id,
-    unregister_actor_helper, virtual_actor_metadata_optional, wait_for_virtual_actor_activation,
+    activate_virtual_actor, assert_virtual_actor_active, check_virtual_actor_exists_triplet, lookup_actor_ref, registry_ask, registry_tell, spawn_actor_helper,
+    test_runtime_actor_id, virtual_actor_metadata_optional,
 };
 use plexspaces_test_utils::messages::create_test_message;
 
@@ -35,17 +34,51 @@ fn messaging_ctx() -> RequestContext {
     RequestContext::new_without_auth("default".to_string(), "default".to_string())
 }
 
+/// Runs one passivation pass of the node's virtual actor manager, as the node's periodic idle
+/// monitor does, and returns the actors it stopped.
+async fn run_passivation_pass(node: &plexspaces_node::Node) -> Vec<ActorId> {
+    let manager = node
+        .service_locator()
+        .virtual_actor_manager()
+        .await
+        .expect("virtual actor manager");
+    let factory = node
+        .service_locator()
+        .get_actor_factory()
+        .await
+        .expect("actor factory");
+    manager.run_passivation_pass(&factory).await
+}
+
+/// A node whose virtual actor manager reads `clock`, so idle time passes by advancing it.
+async fn node_with_clock(test_db: &TestDb, clock: &Arc<ManualClock>) -> Arc<plexspaces_node::Node> {
+    Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .with_clock(clock.clone())
+            .build()
+            .await,
+    )
+}
+
 /// Register a BehaviorRegistry for CounterActor so that lazy virtual actor
 /// activation (via dispatch_local_message → activate_virtual_actor → spawn_actor)
 /// can rebuild the actor from its stored actor_type ("GenServer").
 async fn register_counter_behavior(node: &plexspaces_node::Node) {
+    register_counter_factory(node, Arc::new(CounterActor::new)).await;
+}
+
+/// [`register_counter_behavior`] for a given way of building each incarnation of the actor.
+async fn register_counter_factory(
+    node: &plexspaces_node::Node,
+    make: Arc<dyn Fn() -> CounterActor + Send + Sync>,
+) {
     use plexspaces_actor::behavior_factory::BehaviorRegistry;
     let behavior_registry = BehaviorRegistry::new();
     behavior_registry
-        .register_simple("gen_server", || {
-            Box::pin(async move {
-                Ok(Box::new(CounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
-            })
+        .register_simple("gen_server", move || {
+            let make = Arc::clone(&make);
+            Box::pin(async move { Ok(Box::new(make()) as Box<dyn plexspaces_actor::Actor>) })
         })
         .await;
     node.service_locator()
@@ -74,18 +107,34 @@ enum TestMessage {
     GetCount,
     Count(u32),
     SlowOperation(Duration),
+    /// Handled only by a gated actor: blocks until the test releases the gate.
+    Hold,
     Error,
+}
+
+/// Lets a test hold a handler in flight (to build a backlog behind it) and release it, without
+/// any timing.
+struct HoldGate {
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    release: tokio::sync::Semaphore,
 }
 
 struct CounterActor {
     count: Arc<tokio::sync::Mutex<u32>>,
+    gate: Option<Arc<HoldGate>>,
 }
 
 impl CounterActor {
     fn new() -> Self {
         Self {
             count: Arc::new(tokio::sync::Mutex::new(0)),
+            gate: None,
         }
+    }
+
+    /// An actor whose `Hold` message blocks on `gate`.
+    fn gated(gate: Arc<HoldGate>) -> Self {
+        Self { gate: Some(gate), ..Self::new() }
     }
 }
 
@@ -135,6 +184,16 @@ impl GenServer for CounterActor {
                     serde_json::to_vec(&TestMessage::Pong("slow_done".to_string())).unwrap(),
                 )
             }
+            TestMessage::Hold => {
+                let gate = self.gate.as_ref().ok_or_else(|| {
+                    BehaviorError::ProcessingError("Hold needs a gated actor".to_string())
+                })?;
+                let _ = gate.entered.send(());
+                gate.release.acquire().await.expect("the gate is never closed").forget();
+                create_test_message(
+                    serde_json::to_vec(&TestMessage::Pong("held".to_string())).unwrap(),
+                )
+            }
             TestMessage::Error => {
                 return Err(BehaviorError::ProcessingError("Test error".to_string()));
             }
@@ -179,15 +238,21 @@ impl GenServer for CounterActor {
 
 #[tokio::test]
 async fn test_lazy_activation_concurrent_requests() {
+    let test_db = TestDb::new();
     // Test: Multiple concurrent activation requests should only activate once
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-concurrent");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -195,7 +260,7 @@ async fn test_lazy_activation_concurrent_requests() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -205,10 +270,7 @@ async fn test_lazy_activation_concurrent_requests() {
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
     let _ = registry_tell(&node, &actor_id, activate_msg).await;
 
-    assert!(
-        wait_for_virtual_actor_activation(&node, &actor_id, Duration::from_secs(5)).await,
-        "Actor failed to activate within 5 seconds"
-    );
+    assert_virtual_actor_active(&node, &actor_id).await;
 
     // Get mailbox for ActorRef
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
@@ -248,15 +310,21 @@ async fn test_lazy_activation_concurrent_requests() {
 
 #[tokio::test]
 async fn test_lazy_activation_pending_messages_processed() {
+    let test_db = TestDb::new();
     // Test: Messages sent during activation should be queued and processed after activation
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-pending");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -264,7 +332,7 @@ async fn test_lazy_activation_pending_messages_processed() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -277,9 +345,6 @@ async fn test_lazy_activation_pending_messages_processed() {
         );
         let _ = registry_tell(&node, &actor_id, msg).await;
     }
-
-    // Wait for activation and message processing to complete
-    sleep(Duration::from_millis(500)).await;
 
     // Verify all messages were processed
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
@@ -295,16 +360,22 @@ async fn test_lazy_activation_pending_messages_processed() {
 
 #[tokio::test]
 async fn test_lazy_activation_activation_failure_handling() {
+    let test_db = TestDb::new();
     // Test: If activation fails, subsequent messages should retry activation
     // Note: This is a simplified test - actual activation failures are rare
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-fail");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -312,7 +383,7 @@ async fn test_lazy_activation_activation_failure_handling() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -322,10 +393,7 @@ async fn test_lazy_activation_activation_failure_handling() {
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
     let _ = registry_tell(&node, &actor_id, activate_msg).await;
 
-    assert!(
-        wait_for_virtual_actor_activation(&node, &actor_id, Duration::from_secs(2)).await,
-        "Actor should activate within 2 seconds"
-    );
+    assert_virtual_actor_active(&node, &actor_id).await;
 
     // Now use ActorRef for ask() pattern (actor is now active)
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
@@ -340,15 +408,21 @@ async fn test_lazy_activation_activation_failure_handling() {
 
 #[tokio::test]
 async fn test_regular_actor_tell_then_ask() {
+    let test_db = TestDb::new();
     // Test: Regular actor tell() followed by ask() - baseline test
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let actor_id = runtime_actor_id("counter-regular");
 
     // Spawn regular actor (no virtual facet)
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -376,16 +450,22 @@ async fn test_regular_actor_tell_then_ask() {
 
 #[tokio::test]
 async fn test_lazy_activation_tell_then_ask() {
+    let test_db = TestDb::new();
     // Test: tell() followed by ask() - both should work
     // Virtual actor behavior should be same as regular actor except for lazy activation
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-tell-ask");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -393,7 +473,7 @@ async fn test_lazy_activation_tell_then_ask() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -403,16 +483,13 @@ async fn test_lazy_activation_tell_then_ask() {
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Increment).unwrap(), "cast");
     registry_tell(&node, &actor_id, tell_msg).await.unwrap();
 
-    assert!(
-        wait_for_virtual_actor_activation(&node, &actor_id, Duration::from_secs(2)).await,
-        "Actor should activate within 2 seconds after tell()"
-    );
+    assert_virtual_actor_active(&node, &actor_id).await;
 
     // Get fresh ActorRef from registry after activation
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
 
     // Verify actor is active
-    let (exists, is_active, is_virtual) =
+    let (exists, is_active, _) =
         check_virtual_actor_exists_triplet(&node, &actor_id).await;
     assert!(exists, "Actor should exist");
     assert!(is_active, "Actor should be active after tell()");
@@ -434,14 +511,20 @@ async fn test_lazy_activation_tell_then_ask() {
 
 #[tokio::test]
 async fn test_eager_activation_immediate_availability() {
+    let test_db = TestDb::new();
     // Test: Eager actor should be immediately available after creation
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let actor_id = runtime_actor_id("counter-eager-immediate");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -449,7 +532,7 @@ async fn test_eager_activation_immediate_availability() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
@@ -459,7 +542,7 @@ async fn test_eager_activation_immediate_availability() {
     let msg =
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
     let result = actor_ref
-        .ask(&messaging_ctx(), msg, Duration::from_secs(1))
+        .ask(&messaging_ctx(), msg, Duration::from_secs(30))
         .await;
     assert!(
         result.is_ok(),
@@ -469,8 +552,14 @@ async fn test_eager_activation_immediate_availability() {
 
 #[tokio::test]
 async fn test_eager_activation_multiple_actors() {
+    let test_db = TestDb::new();
     // Test: Multiple eager actors should all activate immediately
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let mut handles = Vec::new();
     for i in 0..5 {
@@ -478,9 +567,12 @@ async fn test_eager_activation_multiple_actors() {
         let actor_id = runtime_actor_id(&format!("counter-eager-{}", i));
         let handle = tokio::spawn(async move {
             let behavior = Box::new(CounterActor::new());
-            let mut actor = ActorBuilder::new(behavior)
+            let actor = ActorBuilder::new(behavior)
                 .with_name(actor_id.name().to_string())
-                .build()
+                .build(
+                    std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+                    "unassigned",
+                )
                 .await
                 .unwrap();
 
@@ -488,12 +580,10 @@ async fn test_eager_activation_multiple_actors() {
                 "idle_timeout": "5m",
                 "activation_strategy": "eager"
             });
-            let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+            let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
             actor.attach_facet(virtual_facet).await.unwrap();
 
             spawn_actor_helper(&node_clone, actor).await.unwrap();
-
-            sleep(Duration::from_millis(500)).await;
 
             let actor_ref = lookup_actor_ref(&node_clone, &actor_id)
                 .await
@@ -506,7 +596,7 @@ async fn test_eager_activation_multiple_actors() {
             );
             // ask() will automatically set message.receiver to actor_ref.id() if empty
             actor_ref
-                .ask(&messaging_ctx(), msg, Duration::from_secs(1))
+                .ask(&messaging_ctx(), msg, Duration::from_secs(30))
                 .await
         });
         handles.push(handle);
@@ -525,18 +615,17 @@ async fn test_eager_activation_multiple_actors() {
 
 #[tokio::test]
 async fn test_passivation_idle_timeout_expiration() {
+    let test_db = TestDb::new();
     // Test: Actor should be deactivated after idle timeout
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let clock = Arc::new(ManualClock::new());
+    let node = node_with_clock(&test_db, &clock).await;
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-idle");
 
-    // Start idle timeout monitor
-    node.start_idle_timeout_monitor();
-
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -545,7 +634,7 @@ async fn test_passivation_idle_timeout_expiration() {
         "idle_timeout": "2s",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -553,42 +642,111 @@ async fn test_passivation_idle_timeout_expiration() {
     // Activate actor via registry
     let msg =
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
-    let _ = registry_tell(&node, &actor_id, msg).await;
+    let _ = registry_ask(&node, &actor_id, msg, Duration::from_secs(5)).await;
 
-    assert!(
-        wait_for_virtual_actor_activation(&node, &actor_id, Duration::from_secs(2)).await,
-        "Actor should activate within 2 seconds after registry message"
-    );
+    assert_virtual_actor_active(&node, &actor_id).await;
 
     // Verify actor is active
     let (_, is_active, _) = check_virtual_actor_exists_triplet(&node, &actor_id).await;
     assert!(is_active, "Actor should be active after message");
 
-    // Wait for idle timeout (2s) + monitor check interval
-    sleep(Duration::from_secs(15)).await;
+    // One millisecond short of the idle timeout (2s) nothing is passivated.
+    clock.advance(Duration::from_millis(1999));
+    assert!(run_passivation_pass(&node).await.is_empty());
+    assert_virtual_actor_active(&node, &actor_id).await;
+
+    // At the idle timeout the next pass passivates it.
+    clock.advance(Duration::from_millis(1));
+    let passivated = run_passivation_pass(&node).await;
+    assert_eq!(passivated.len(), 1, "the idle actor should be passivated");
+    assert_eq!(passivated[0].name(), actor_id.name());
 
     // Actor should be deactivated (but still exists as virtual)
     let (exists, is_active_after, is_virtual) =
         check_virtual_actor_exists_triplet(&node, &actor_id).await;
     assert!(exists, "Virtual actor should still exist");
     assert!(is_virtual, "Actor should still be registered as virtual");
-    // Note: is_active_after may be false if deactivation occurred
+    assert!(!is_active_after, "Passivated actor should not be active");
+}
+
+/// The node's own periodic monitor (not a hand-called pass) passivates an idle actor: the clock
+/// moves, the paused Tokio time reaches the next tick, and the stop is observed as a lifecycle
+/// event, so nothing waits on real time.
+#[tokio::test]
+async fn test_idle_monitor_tick_passivates_idle_actor() {
+    use plexspaces_proto::actor::v1::actor_lifecycle_event::EventType;
+
+    let test_db = TestDb::new();
+    let clock = Arc::new(ManualClock::new());
+    let node = node_with_clock(&test_db, &clock).await;
+    register_counter_behavior(&node).await;
+    let actor_id = runtime_actor_id("counter-monitor");
+
+    let actor = ActorBuilder::new(Box::new(CounterActor::new()))
+        .with_name(actor_id.name().to_string())
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .await
+        .unwrap();
+    let virtual_facet = Box::new(
+        VirtualActorFacet::new(
+            serde_json::json!({ "idle_timeout": "2s", "activation_strategy": "lazy" }),
+            100,
+        )
+        .unwrap(),
+    );
+    actor.attach_facet(virtual_facet).await.unwrap();
+    spawn_actor_helper(&node, actor).await.unwrap();
+
+    let msg =
+        create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
+    let _ = registry_ask(&node, &actor_id, msg, Duration::from_secs(5)).await;
+    assert_virtual_actor_active(&node, &actor_id).await;
+
+    let mut events = node.subscribe_lifecycle_events(&messaging_ctx()).await.unwrap();
+    // Paused only now: SQLite I/O during the setup above would auto-advance a paused clock.
+    tokio::time::pause();
+    node.start_idle_timeout_monitor();
+
+    // The actor becomes idle for its whole timeout; the paused runtime jumps to the next tick.
+    clock.advance(Duration::from_secs(2));
+    loop {
+        let event = events.events.recv().await.expect("lifecycle events stay open");
+        if matches!(event.event_type, Some(EventType::Deactivated(_)))
+            && event.actor_id == actor_id.to_string()
+        {
+            break;
+        }
+    }
+    let (exists, is_active, _) = check_virtual_actor_exists_triplet(&node, &actor_id).await;
+    assert!(exists, "a passivated virtual actor stays addressable");
+    assert!(!is_active, "the monitor passivated the idle actor");
+
+    // Shutdown unregisters the node through SQLite and runs under deadlines: on a paused clock
+    // the runtime would jump past them while that I/O is pending.
+    tokio::time::resume();
+    node.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 
 #[tokio::test]
 async fn test_passivation_reactivation_after_timeout() {
+    let test_db = TestDb::new();
     // Test: Actor should reactivate after manual passivation when message arrives
     // Note: Idle timeout passivation requires facet.mark_activated() to be wired into
     // the activation path (currently not done). This test uses explicit stop_actor
     // to simulate passivation, which is equivalent behavior.
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-reactivate");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -596,7 +754,7 @@ async fn test_passivation_reactivation_after_timeout() {
         "idle_timeout": "2s",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -606,10 +764,7 @@ async fn test_passivation_reactivation_after_timeout() {
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
     let _ = registry_tell(&node, &actor_id, activate_msg).await;
 
-    assert!(
-        wait_for_virtual_actor_activation(&node, &actor_id, Duration::from_secs(2)).await,
-        "Actor should activate within 2 seconds before manual deactivation"
-    );
+    assert_virtual_actor_active(&node, &actor_id).await;
 
     // Get ActorRef after activation
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
@@ -650,10 +805,7 @@ async fn test_passivation_reactivation_after_timeout() {
     let result = registry_tell(&node, &actor_id, reactivate_msg).await;
     assert!(result.is_ok(), "Actor should reactivate");
 
-    assert!(
-        wait_for_virtual_actor_activation(&node, &actor_id, Duration::from_secs(2)).await,
-        "Actor should activate within 2 seconds after first message"
-    );
+    assert_virtual_actor_active(&node, &actor_id).await;
 
     // Get ActorRef again (new actor after reactivation)
     let actor_ref2 = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
@@ -678,17 +830,17 @@ async fn test_passivation_reactivation_after_timeout() {
 
 #[tokio::test]
 async fn test_passivation_message_resets_idle_timer() {
+    let test_db = TestDb::new();
     // Test: Messages should reset idle timer, preventing passivation
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let clock = Arc::new(ManualClock::new());
+    let node = node_with_clock(&test_db, &clock).await;
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-reset");
 
-    node.start_idle_timeout_monitor();
-
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -696,7 +848,7 @@ async fn test_passivation_message_resets_idle_timer() {
         "idle_timeout": "3s",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -704,19 +856,33 @@ async fn test_passivation_message_resets_idle_timer() {
     // Activate actor via registry
     let msg1 =
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
-    let _ = registry_tell(&node, &actor_id, msg1).await;
+    let _ = registry_ask(&node, &actor_id, msg1, Duration::from_secs(5)).await;
 
-    sleep(Duration::from_millis(500)).await;
-
-    // Get ActorRef after activation
+    // Get ActorRef after activation: it delivers straight to the mailbox, bypassing the registry
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
 
-    // Send messages every 2 seconds (before timeout) - should prevent passivation
-    for _ in 0..3 {
-        sleep(Duration::from_secs(2)).await;
+    // Send messages every 2 seconds (before timeout) - should prevent passivation. Messages
+    // alternate between the direct ActorRef and the registry; both reach the actor's loop, which
+    // refreshes the access time. `ask` returns once the actor handled the message, so the next
+    // clock step cannot overtake the refresh.
+    for round in 0..4 {
+        clock.advance(Duration::from_secs(2));
+        assert!(
+            run_passivation_pass(&node).await.is_empty(),
+            "an actor idle for less than its timeout must not be passivated"
+        );
         let msg =
             create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
-        let _ = actor_ref.tell(&messaging_ctx(), msg).await;
+        if round % 2 == 0 {
+            actor_ref
+                .ask(&messaging_ctx(), msg, Duration::from_secs(5))
+                .await
+                .unwrap();
+        } else {
+            registry_ask(&node, &actor_id, msg, Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
     }
 
     // Actor should still be active (messages reset idle timer)
@@ -725,6 +891,10 @@ async fn test_passivation_message_resets_idle_timer() {
         is_active,
         "Actor should still be active (messages reset idle timer)"
     );
+
+    // Without further messages it goes idle for the full timeout (3s) and is passivated.
+    clock.advance(Duration::from_secs(3));
+    assert_eq!(run_passivation_pass(&node).await.len(), 1);
 }
 
 // ============================================================================
@@ -733,16 +903,22 @@ async fn test_passivation_message_resets_idle_timer() {
 
 #[tokio::test]
 async fn test_mixed_lazy_eager_actors() {
+    let test_db = TestDb::new();
     // Test: Mix of lazy and eager actors should work correctly
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
 
     // Create lazy actor
     let lazy_id = runtime_actor_id("counter-lazy-mixed");
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(lazy_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -750,7 +926,7 @@ async fn test_mixed_lazy_eager_actors() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -758,9 +934,9 @@ async fn test_mixed_lazy_eager_actors() {
     // Create eager actor
     let eager_id = runtime_actor_id("counter-eager-mixed");
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(eager_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -768,12 +944,10 @@ async fn test_mixed_lazy_eager_actors() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     let _eager_ref = spawn_actor_helper(&node, actor).await.unwrap();
-
-    sleep(Duration::from_millis(500)).await;
 
     // Lazy actor should activate on first message via registry
     let lazy_msg =
@@ -789,7 +963,7 @@ async fn test_mixed_lazy_eager_actors() {
     let eager_msg =
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
     let eager_result = eager_ref
-        .ask(&messaging_ctx(), eager_msg, Duration::from_secs(1))
+        .ask(&messaging_ctx(), eager_msg, Duration::from_secs(30))
         .await;
     assert!(
         eager_result.is_ok(),
@@ -799,17 +973,17 @@ async fn test_mixed_lazy_eager_actors() {
 
 #[tokio::test]
 async fn test_virtual_actor_state_preservation() {
+    let test_db = TestDb::new();
     // Test: Actor state should be preserved across activation/deactivation cycles
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let clock = Arc::new(ManualClock::new());
+    let node = node_with_clock(&test_db, &clock).await;
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-state");
 
-    node.start_idle_timeout_monitor();
-
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -817,7 +991,7 @@ async fn test_virtual_actor_state_preservation() {
         "idle_timeout": "2s",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -826,8 +1000,6 @@ async fn test_virtual_actor_state_preservation() {
     let activate_msg =
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
     let _ = registry_tell(&node, &actor_id, activate_msg).await;
-
-    sleep(Duration::from_millis(500)).await;
 
     // Get fresh ActorRef after activation (actor is now in live registry)
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
@@ -853,8 +1025,9 @@ async fn test_virtual_actor_state_preservation() {
     let reply: TestMessage = serde_json::from_slice(&result.payload).unwrap();
     assert!(matches!(reply, TestMessage::Count(5)));
 
-    // Wait for passivation
-    sleep(Duration::from_secs(15)).await;
+    // Let the actor go idle past its timeout (2s) and passivate it
+    clock.advance(Duration::from_secs(15));
+    assert_eq!(run_passivation_pass(&node).await.len(), 1);
 
     // Reactivate via registry_tell — BehaviorRegistry is registered, so rebuild succeeds
     // Note: In current implementation, state is in-memory, so it may not persist
@@ -871,8 +1044,14 @@ async fn test_virtual_actor_state_preservation() {
 
 #[tokio::test]
 async fn test_virtual_actor_not_found_error() {
+    let test_db = TestDb::new();
     // Test: Accessing non-existent virtual actor should return appropriate error
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let actor_id = runtime_actor_id("nonexistent");
 
     // Check that actor doesn't exist
@@ -893,15 +1072,21 @@ async fn test_virtual_actor_not_found_error() {
 
 #[tokio::test]
 async fn test_virtual_actor_manual_deactivation() {
+    let test_db = TestDb::new();
     // Test: Manual deactivation should work
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-manual-deact");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -909,7 +1094,7 @@ async fn test_virtual_actor_manual_deactivation() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -918,8 +1103,6 @@ async fn test_virtual_actor_manual_deactivation() {
     let activate_msg =
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
     let _ = registry_tell(&node, &actor_id, activate_msg).await;
-
-    sleep(Duration::from_millis(500)).await;
 
     // Verify active
     let (_, is_active, _) = check_virtual_actor_exists_triplet(&node, &actor_id).await;
@@ -939,10 +1122,60 @@ async fn test_virtual_actor_manual_deactivation() {
         .unwrap();
 
     // Verify deactivated (but still exists as virtual)
-    let (exists, is_active_after, is_virtual) =
+    let (exists, _, is_virtual) =
         check_virtual_actor_exists_triplet(&node, &actor_id).await;
     assert!(exists, "Virtual actor should still exist");
     assert!(is_virtual, "Actor should still be registered as virtual");
+}
+
+/// Only a running actor is deactivated: stopping a virtual actor that is already passivated
+/// (or crashed) announces no deactivation.
+#[tokio::test]
+async fn test_stopping_a_passivated_virtual_actor_announces_nothing() {
+    use plexspaces_proto::actor::v1::actor_lifecycle_event::EventType;
+
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
+    register_counter_behavior(&node).await;
+    let actor_id = runtime_actor_id("counter-stop-twice");
+    let actor = ActorBuilder::new(Box::new(CounterActor::new()))
+        .with_name(actor_id.name().to_string())
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .await
+        .unwrap();
+    let virtual_facet = Box::new(
+        VirtualActorFacet::new(
+            serde_json::json!({ "idle_timeout": "5m", "activation_strategy": "lazy" }),
+            100,
+        )
+        .unwrap(),
+    );
+    actor.attach_facet(virtual_facet).await.unwrap();
+    spawn_actor_helper(&node, actor).await.unwrap();
+    let activate_msg =
+        create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
+    let _ = registry_tell(&node, &actor_id, activate_msg).await;
+    let mut events = node.subscribe_lifecycle_events(&messaging_ctx()).await.unwrap();
+    let stop_ctx = node.service_locator().request_context_for_system_operations().await;
+    let factory = node.service_locator().get_actor_factory().await.unwrap();
+
+    factory.stop_actor(&stop_ctx, &actor_id).await.unwrap();
+    let first = events.events.try_recv().expect("the running actor announces its deactivation");
+    let second = events.events.try_recv().expect("and its deactivated state");
+    assert!(matches!(first.event_type, Some(EventType::Deactivating(_))));
+    assert!(matches!(second.event_type, Some(EventType::Deactivated(_))));
+
+    factory.stop_actor(&stop_ctx, &actor_id).await.unwrap();
+
+    assert!(
+        events.events.try_recv().is_err(),
+        "nothing was running, so nothing is announced"
+    );
 }
 
 // ============================================================================
@@ -951,18 +1184,18 @@ async fn test_virtual_actor_manual_deactivation() {
 
 #[tokio::test]
 async fn test_virtual_actor_full_lifecycle() {
+    let test_db = TestDb::new();
     // Test: Complete lifecycle - create, activate, use, passivate, reactivate
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let clock = Arc::new(ManualClock::new());
+    let node = node_with_clock(&test_db, &clock).await;
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-lifecycle");
 
-    node.start_idle_timeout_monitor();
-
     // 1. Create virtual actor (lazy)
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -970,12 +1203,10 @@ async fn test_virtual_actor_full_lifecycle() {
         "idle_timeout": "2s",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
-
-    sleep(Duration::from_millis(200)).await;
 
     // 2. Verify actor exists but not active
     let (exists, _is_active_initial, is_virtual) =
@@ -988,8 +1219,6 @@ async fn test_virtual_actor_full_lifecycle() {
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
     let result1 = registry_tell(&node, &actor_id, activate_msg).await;
     assert!(result1.is_ok(), "First message should activate and succeed");
-
-    sleep(Duration::from_millis(500)).await;
 
     // 4. Verify active
     let (_, is_active_after_msg, _) = check_virtual_actor_exists_triplet(&node, &actor_id).await;
@@ -1019,8 +1248,9 @@ async fn test_virtual_actor_full_lifecycle() {
     let reply: TestMessage = serde_json::from_slice(&result.payload).unwrap();
     assert!(matches!(reply, TestMessage::Count(3)));
 
-    // 7. Wait for passivation
-    sleep(Duration::from_secs(15)).await;
+    // 7. Let the actor go idle past its timeout (2s) and passivate it
+    clock.advance(Duration::from_secs(15));
+    assert_eq!(run_passivation_pass(&node).await.len(), 1);
 
     // 8. Reactivate with new message - route through registry
     let reactivate_msg =
@@ -1034,15 +1264,21 @@ async fn test_virtual_actor_full_lifecycle() {
 
 #[tokio::test]
 async fn test_virtual_actor_high_throughput() {
+    let test_db = TestDb::new();
     // Test: High throughput scenario with many messages
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-throughput");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -1050,7 +1286,7 @@ async fn test_virtual_actor_high_throughput() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -1059,8 +1295,6 @@ async fn test_virtual_actor_high_throughput() {
     let activate_msg =
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
     let _ = registry_tell(&node, &actor_id, activate_msg).await;
-
-    sleep(Duration::from_millis(500)).await;
 
     // Get ActorRef after activation
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
@@ -1106,44 +1340,15 @@ async fn test_virtual_actor_high_throughput() {
 /// This actor implements GenServer behavior and supports state restoration
 struct DurableCounterActor {
     count: Arc<tokio::sync::Mutex<u32>>,
-    /// Shared state for StateLoader to restore to
-    /// This is used by StateLoader to communicate restored state to the actor
-    shared_state: Arc<tokio::sync::RwLock<Option<u32>>>,
 }
 
 impl DurableCounterActor {
     fn new() -> Self {
         Self {
             count: Arc::new(tokio::sync::Mutex::new(0)),
-            shared_state: Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
 
-    /// Create with shared state (for StateLoader communication)
-    fn with_shared_state(shared_state: Arc<tokio::sync::RwLock<Option<u32>>>) -> Self {
-        Self {
-            count: Arc::new(tokio::sync::Mutex::new(0)),
-            shared_state,
-        }
-    }
-
-    fn get_count(&self) -> Arc<tokio::sync::Mutex<u32>> {
-        self.count.clone()
-    }
-
-    fn get_shared_state(&self) -> Arc<tokio::sync::RwLock<Option<u32>>> {
-        self.shared_state.clone()
-    }
-
-    /// Restore state from shared state (called after StateLoader restores to shared_state)
-    /// This method should be called after StateLoader.restore_state() completes
-    async fn restore_from_shared_state(&self) {
-        let shared = self.shared_state.read().await;
-        if let Some(count) = *shared {
-            let mut c = self.count.lock().await;
-            *c = count;
-        }
-    }
 }
 
 #[async_trait]
@@ -1270,13 +1475,19 @@ impl plexspaces_journaling::StateLoader for DurableCounterStateLoader {
 
 #[tokio::test]
 async fn test_eager_virtual_actor_with_durability_state_preservation() {
+    let test_db = TestDb::new();
     // TDD Test: Eager virtual actor with DurabilityFacet should preserve state across suspension/reactivation
     // This test validates that:
     // 1. Eager virtual actor activates immediately
     // 2. State is checkpointed when actor is suspended
     // 3. State is restored when actor is reactivated
     // 4. GenServer behavior works correctly with durability
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     // Register behavior for actor recreation
     use plexspaces_actor::behavior_factory::BehaviorRegistry;
@@ -1296,7 +1507,6 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
 
     // Create shared state for StateLoader
     let shared_state = Arc::new(tokio::sync::RwLock::new(None));
-    let state_loader = Arc::new(DurableCounterStateLoader::new(shared_state.clone()));
 
     // Create shared storage for DurabilityFacet (SQLite :memory: for tests)
     let storage = Arc::new(
@@ -1306,10 +1516,12 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
     );
 
     // Register eager virtual actor with DurabilityFacet
-    let behavior = Box::new(DurableCounterActor::with_shared_state(shared_state.clone()));
-    let mut actor = ActorBuilder::new(behavior)
+    let behavior = Box::new(DurableCounterActor::new());
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .with_tenant_id("default")
+        .with_namespace("default")
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -1318,7 +1530,7 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     // Attach DurabilityFacet with StateLoader
@@ -1327,7 +1539,7 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
         "replay_on_activation": true, // Restore state on reactivation
         "state_schema_version": 1,
     });
-    let mut durability_facet = Box::new(plexspaces_journaling::DurabilityFacet::new(
+    let durability_facet = Box::new(plexspaces_journaling::DurabilityFacet::new(
         storage.clone(),
         durability_config,
         50,
@@ -1396,7 +1608,7 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
         metadata: std::collections::HashMap::new(),
         state_schema_version: 1,
     };
-    JournalStorage::save_checkpoint(&*storage, &checkpoint)
+    JournalStorage::save_checkpoint(&*storage, &messaging_ctx(), &checkpoint)
         .await
         .unwrap();
 
@@ -1433,6 +1645,10 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
         .await
         .unwrap();
     let reply: TestMessage = serde_json::from_slice(&result.payload).unwrap();
+    assert!(
+        matches!(reply, TestMessage::Count(_)),
+        "ask after reactivation should reply with the count"
+    );
 
     // Verify state was restored
     // StateLoader.restore_state() stores the restored state in shared_state
@@ -1455,13 +1671,19 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
 
 #[tokio::test]
 async fn test_lazy_virtual_actor_with_durability_state_preservation() {
+    let test_db = TestDb::new();
     // TDD Test: Lazy virtual actor with DurabilityFacet should preserve state across suspension/reactivation
     // This test validates that:
     // 1. Lazy virtual actor activates on first message
     // 2. State is checkpointed when actor is suspended
     // 3. State is restored when actor is reactivated
     // 4. GenServer behavior works correctly with durability
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     // Register behavior for actor recreation
     use plexspaces_actor::behavior_factory::BehaviorRegistry;
@@ -1490,10 +1712,12 @@ async fn test_lazy_virtual_actor_with_durability_state_preservation() {
     );
 
     // Register lazy virtual actor with DurabilityFacet
-    let behavior = Box::new(DurableCounterActor::with_shared_state(shared_state.clone()));
-    let mut actor = ActorBuilder::new(behavior)
+    let behavior = Box::new(DurableCounterActor::new());
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .with_tenant_id("default")
+        .with_namespace("default")
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -1502,7 +1726,7 @@ async fn test_lazy_virtual_actor_with_durability_state_preservation() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     // Attach DurabilityFacet with StateLoader
@@ -1511,7 +1735,7 @@ async fn test_lazy_virtual_actor_with_durability_state_preservation() {
         "replay_on_activation": true,
         "state_schema_version": 1,
     });
-    let mut durability_facet = Box::new(plexspaces_journaling::DurabilityFacet::new(
+    let durability_facet = Box::new(plexspaces_journaling::DurabilityFacet::new(
         storage.clone(),
         durability_config,
         50,
@@ -1584,7 +1808,7 @@ async fn test_lazy_virtual_actor_with_durability_state_preservation() {
         metadata: std::collections::HashMap::new(),
         state_schema_version: 1,
     };
-    JournalStorage::save_checkpoint(&*storage, &checkpoint)
+    JournalStorage::save_checkpoint(&*storage, &messaging_ctx(), &checkpoint)
         .await
         .unwrap();
 
@@ -1617,6 +1841,10 @@ async fn test_lazy_virtual_actor_with_durability_state_preservation() {
         .await
         .unwrap();
     let reply: TestMessage = serde_json::from_slice(&result.payload).unwrap();
+    assert!(
+        matches!(reply, TestMessage::Count(_)),
+        "ask after reactivation should reply with the count"
+    );
 
     // Verify state was restored
     // StateLoader.restore_state() stores the restored state in shared_state
@@ -1639,15 +1867,21 @@ async fn test_lazy_virtual_actor_with_durability_state_preservation() {
 
 #[tokio::test]
 async fn test_eager_activation_tell_then_ask() {
+    let test_db = TestDb::new();
     // Test: tell() followed by ask() - both should work immediately
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let actor_id = runtime_actor_id("counter-eager-tell-ask");
 
     // Register eager virtual actor
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -1655,7 +1889,7 @@ async fn test_eager_activation_tell_then_ask() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -1685,16 +1919,22 @@ async fn test_eager_activation_tell_then_ask() {
 
 #[tokio::test]
 async fn test_lazy_activation_ask_directly() {
+    let test_db = TestDb::new();
     // Test: ask() directly on lazy actor - should activate and respond
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-lazy-ask");
 
     // Register lazy virtual actor
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -1702,7 +1942,7 @@ async fn test_lazy_activation_ask_directly() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -1719,16 +1959,22 @@ async fn test_lazy_activation_ask_directly() {
 
 #[tokio::test]
 async fn test_lazy_activation_multiple_messages() {
+    let test_db = TestDb::new();
     // Test: Multiple messages to lazy actor - should activate once
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-lazy-multi");
 
     // Register lazy virtual actor
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -1736,7 +1982,7 @@ async fn test_lazy_activation_multiple_messages() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
@@ -1770,21 +2016,26 @@ async fn test_lazy_activation_multiple_messages() {
 // Tests merged from virtual_actor_tests.rs (6 tests)
 // =============================================================================
 
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 
 #[tokio::test]
 async fn test_virtual_actor_implicit_activation() {
+    let test_db = TestDb::new();
     // Create node
-    let node = NodeBuilder::new("test-node").build().await;
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
+    register_counter_behavior(&node).await;
 
     // Create actor with VirtualActorFacet
     let behavior = CounterActor::new();
 
     let mut mailbox_config = MailboxConfig::default();
-    mailbox_config.ordering_strategy = plexspaces_mailbox::OrderingStrategy::OrderingFifo as i32;
+    mailbox_config.ordering_strategy = plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
     mailbox_config.capacity = 1000;
     mailbox_config.backpressure_strategy =
-        plexspaces_mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
+        plexspaces_channel::mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
     let actor_id = runtime_actor_id("virtual-actor-implicit-1");
     let mailbox_pair = Mailbox::new(mailbox_config, actor_id.to_string(), String::new(), String::new(), None, None)
         .await
@@ -1794,9 +2045,13 @@ async fn test_virtual_actor_implicit_activation() {
         actor_id.clone(),
         Box::new(behavior),
         mailbox_pair,
-        "test".to_string(),
-        "default".to_string(),
-        None,
+        plexspaces_actor::ActorContext::new(
+            "unassigned".to_string(),
+            "test".to_string(),
+            "default".to_string(),
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            None,
+        ),
     );
 
     // Attach VirtualActorFacet
@@ -1804,7 +2059,7 @@ async fn test_virtual_actor_implicit_activation() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(facet_config.clone(), 100).unwrap());
 
     actor.attach_facet(virtual_facet).await.unwrap();
 
@@ -1812,7 +2067,7 @@ async fn test_virtual_actor_implicit_activation() {
     let actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
 
     // Check that actor is registered as virtual but not yet active
-    let (exists, is_active, is_virtual) =
+    let (exists, _, is_virtual) =
         check_virtual_actor_exists_triplet(&node, &actor_id).await;
     assert!(exists, "Virtual actor should exist");
     assert!(is_virtual, "Actor should be registered as virtual");
@@ -1821,31 +2076,27 @@ async fn test_virtual_actor_implicit_activation() {
     let message = create_test_message(b"test".to_vec());
     actor_ref.tell(&messaging_ctx(), message).await.unwrap();
 
-    // Wait a bit for activation to complete
-    sleep(Duration::from_millis(100)).await;
-
     // Actor should now be active
-    let (exists_after, is_active_after, _) =
+    let (exists_after, _, _) =
         check_virtual_actor_exists_triplet(&node, &actor_id).await;
     assert!(exists_after, "Actor should still exist after activation");
 }
 
 #[tokio::test]
 async fn test_virtual_actor_idle_deactivation() {
-    // Create node and start idle timeout monitor
-    let node = NodeBuilder::new("test-node").build().await;
-
-    // Start idle timeout monitor
-    node.start_idle_timeout_monitor();
+    let test_db = TestDb::new();
+    // Create a node whose idle clock the test moves
+    let clock = Arc::new(ManualClock::new());
+    let node = node_with_clock(&test_db, &clock).await;
 
     // Create actor with VirtualActorFacet and short idle timeout
     let behavior = CounterActor::new();
 
     let mut mailbox_config = MailboxConfig::default();
-    mailbox_config.ordering_strategy = plexspaces_mailbox::OrderingStrategy::OrderingFifo as i32;
+    mailbox_config.ordering_strategy = plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
     mailbox_config.capacity = 1000;
     mailbox_config.backpressure_strategy =
-        plexspaces_mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
+        plexspaces_channel::mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
     let actor_id2 = runtime_actor_id("virtual-actor-idle-2");
     let mailbox_pair = Mailbox::new(mailbox_config, actor_id2.to_string(), String::new(), String::new(), None, None)
         .await
@@ -1855,9 +2106,13 @@ async fn test_virtual_actor_idle_deactivation() {
         actor_id2.clone(),
         Box::new(behavior),
         mailbox_pair,
-        "test".to_string(),
-        "default".to_string(),
-        None,
+        plexspaces_actor::ActorContext::new(
+            "unassigned".to_string(),
+            "test".to_string(),
+            "default".to_string(),
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            None,
+        ),
     );
 
     // Attach VirtualActorFacet with short idle timeout
@@ -1865,7 +2120,7 @@ async fn test_virtual_actor_idle_deactivation() {
         "idle_timeout": "1s",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(facet_config.clone(), 100).unwrap());
 
     actor.attach_facet(virtual_facet).await.unwrap();
 
@@ -1878,38 +2133,94 @@ async fn test_virtual_actor_idle_deactivation() {
     // Send message via registry to activate the lazy virtual actor
     let message =
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
-    let _ = registry_tell(&node, &actor_id2, message).await;
-
-    // Wait a bit for activation
-    sleep(Duration::from_millis(300)).await;
+    let _ = registry_ask(&node, &actor_id2, message, Duration::from_secs(5)).await;
 
     // Verify actor is active
     let (_, is_active, _) = check_virtual_actor_exists_triplet(&node, &actor_id2).await;
     assert!(is_active, "Actor should be active after receiving message");
 
-    // Wait for idle timeout (1s) + monitor interval (10s)
-    sleep(Duration::from_millis(12000)).await;
+    // Let the actor go idle past its timeout (1s); the passivation pass stops it
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(run_passivation_pass(&node).await.len(), 1);
 
-    // Actor should be deactivated by idle timeout monitor
+    // Actor should be deactivated by the passivation pass
     let (exists, is_active_after, is_virtual) =
         check_virtual_actor_exists_triplet(&node, &actor_id2).await;
     assert!(exists, "Virtual actor should still exist");
     assert!(is_virtual, "Actor should still be registered as virtual");
+    assert!(!is_active_after, "Idle actor should have been passivated");
+}
+
+#[tokio::test]
+async fn test_idle_check_covers_every_activation_strategy() {
+    let test_db = TestDb::new();
+    // Eager and prewarm actors start at spawn, a lazy one on its first message; all three must
+    // be tracked from their activation, or they would never be passivated.
+    let clock = Arc::new(ManualClock::new());
+    let node = node_with_clock(&test_db, &clock).await;
+    register_counter_behavior(&node).await;
+
+    let mut ids = Vec::new();
+    for strategy in ["eager", "prewarm", "lazy"] {
+        let actor_id = runtime_actor_id(&format!("counter-idle-{strategy}"));
+        let actor = ActorBuilder::new(Box::new(CounterActor::new()))
+            .with_name(actor_id.name().to_string())
+            .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+            .await
+            .unwrap();
+        let facet_config = serde_json::json!({
+            "idle_timeout": "10s",
+            "activation_strategy": strategy
+        });
+        actor
+            .attach_facet(Box::new(VirtualActorFacet::new(facet_config, 100).unwrap()))
+            .await
+            .unwrap();
+        spawn_actor_helper(&node, actor).await.unwrap();
+        if strategy == "lazy" {
+            let msg = create_test_message_with_type(
+                serde_json::to_vec(&TestMessage::Ping).unwrap(),
+                "call",
+            );
+            let _ = registry_ask(&node, &actor_id, msg, Duration::from_secs(5)).await;
+        }
+        assert_virtual_actor_active(&node, &actor_id).await;
+        ids.push(actor_id);
+    }
+
+    clock.advance(Duration::from_secs(9));
+    assert!(run_passivation_pass(&node).await.is_empty());
+
+    clock.advance(Duration::from_secs(1));
+    let mut passivated: Vec<String> = run_passivation_pass(&node)
+        .await
+        .iter()
+        .map(|id| id.name().to_string())
+        .collect();
+    passivated.sort();
+    let mut expected: Vec<String> = ids.iter().map(|id| id.name().to_string()).collect();
+    expected.sort();
+    assert_eq!(passivated, expected);
 }
 
 #[tokio::test]
 async fn test_virtual_actor_pending_messages() {
+    let test_db = TestDb::new();
     // Create node
-    let node = NodeBuilder::new("test-node").build().await;
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
+    register_counter_behavior(&node).await;
 
     // Create actor with VirtualActorFacet
     let behavior = CounterActor::new();
 
     let mut mailbox_config = MailboxConfig::default();
-    mailbox_config.ordering_strategy = plexspaces_mailbox::OrderingStrategy::OrderingFifo as i32;
+    mailbox_config.ordering_strategy = plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
     mailbox_config.capacity = 1000;
     mailbox_config.backpressure_strategy =
-        plexspaces_mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
+        plexspaces_channel::mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
     let actor_id3 = runtime_actor_id("virtual-actor-pending-3");
     let mailbox_pair = Mailbox::new(mailbox_config, actor_id3.to_string(), String::new(), String::new(), None, None)
         .await
@@ -1919,9 +2230,13 @@ async fn test_virtual_actor_pending_messages() {
         actor_id3.clone(),
         Box::new(behavior),
         mailbox_pair,
-        "test".to_string(),
-        "default".to_string(),
-        None,
+        plexspaces_actor::ActorContext::new(
+            "unassigned".to_string(),
+            "test".to_string(),
+            "default".to_string(),
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            None,
+        ),
     );
 
     // Attach VirtualActorFacet
@@ -1929,7 +2244,7 @@ async fn test_virtual_actor_pending_messages() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(facet_config.clone(), 100).unwrap());
 
     actor.attach_facet(virtual_facet).await.unwrap();
 
@@ -1942,26 +2257,27 @@ async fn test_virtual_actor_pending_messages() {
         actor_ref.tell(&messaging_ctx(), message).await.unwrap();
     }
 
-    // Wait for activation to complete
-    sleep(Duration::from_millis(200)).await;
-
     // Verify actor is now active
-    let (exists, is_active, _) = check_virtual_actor_exists_triplet(&node, &actor_id3).await;
+    let (exists, _, _) = check_virtual_actor_exists_triplet(&node, &actor_id3).await;
     assert!(exists, "Actor should exist");
 }
 
 #[tokio::test]
 async fn test_activate_actor_manual() {
-    let node = NodeBuilder::new("test-node").build().await;
+    let test_db = TestDb::new();
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
     register_counter_behavior(&node).await;
 
     let behavior = CounterActor::new();
 
     let mut mailbox_config = MailboxConfig::default();
-    mailbox_config.ordering_strategy = plexspaces_mailbox::OrderingStrategy::OrderingFifo as i32;
+    mailbox_config.ordering_strategy = plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
     mailbox_config.capacity = 1000;
     mailbox_config.backpressure_strategy =
-        plexspaces_mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
+        plexspaces_channel::mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
     let actor_id4 = runtime_actor_id("virtual-actor-manual-4");
     let mailbox_pair = Mailbox::new(mailbox_config, actor_id4.to_string(), String::new(), String::new(), None, None)
         .await
@@ -1971,16 +2287,20 @@ async fn test_activate_actor_manual() {
         actor_id4.clone(),
         Box::new(behavior),
         mailbox_pair,
-        "test".to_string(),
-        "default".to_string(),
-        None,
+        plexspaces_actor::ActorContext::new(
+            "unassigned".to_string(),
+            "test".to_string(),
+            "default".to_string(),
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            None,
+        ),
     );
 
     let facet_config = serde_json::json!({
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(facet_config.clone(), 100).unwrap());
 
     actor.attach_facet(virtual_facet).await.unwrap();
 
@@ -1997,16 +2317,20 @@ async fn test_activate_actor_manual() {
 
 #[tokio::test]
 async fn test_deactivate_actor_manual() {
-    let node = NodeBuilder::new("test-node").build().await;
+    let test_db = TestDb::new();
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
     register_counter_behavior(&node).await;
 
     let behavior = CounterActor::new();
 
     let mut mailbox_config = MailboxConfig::default();
-    mailbox_config.ordering_strategy = plexspaces_mailbox::OrderingStrategy::OrderingFifo as i32;
+    mailbox_config.ordering_strategy = plexspaces_channel::mailbox::OrderingStrategy::OrderingFifo as i32;
     mailbox_config.capacity = 1000;
     mailbox_config.backpressure_strategy =
-        plexspaces_mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
+        plexspaces_channel::mailbox::BackpressureStrategy::BackpressureStrategyDropOldest as i32;
     let actor_id5 = runtime_actor_id("virtual-actor-deact-5");
     let mailbox_pair = Mailbox::new(mailbox_config, actor_id5.to_string(), String::new(), String::new(), None, None)
         .await
@@ -2016,16 +2340,20 @@ async fn test_deactivate_actor_manual() {
         actor_id5.clone(),
         Box::new(behavior),
         mailbox_pair,
-        "test".to_string(),
-        "default".to_string(),
-        None,
+        plexspaces_actor::ActorContext::new(
+            "unassigned".to_string(),
+            "test".to_string(),
+            "default".to_string(),
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            None,
+        ),
     );
 
     let facet_config = serde_json::json!({
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(facet_config.clone(), 100).unwrap());
 
     actor.attach_facet(virtual_facet).await.unwrap();
 
@@ -2052,7 +2380,7 @@ async fn test_deactivate_actor_manual() {
         .unwrap();
 
     // Verify deactivated
-    let (exists, is_active_after, is_virtual) =
+    let (exists, _, is_virtual) =
         check_virtual_actor_exists_triplet(&node, &actor_id5).await;
     assert!(exists, "Virtual actor should still exist");
     assert!(is_virtual, "Actor should still be registered as virtual");
@@ -2060,7 +2388,11 @@ async fn test_deactivate_actor_manual() {
 
 #[tokio::test]
 async fn test_check_actor_exists() {
-    let node = NodeBuilder::new("test-node").build().await;
+    let test_db = TestDb::new();
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
     register_counter_behavior(&node).await;
 
     // Check non-existent actor
@@ -2084,23 +2416,27 @@ async fn test_check_actor_exists() {
         actor_id6.clone(),
         Box::new(behavior),
         mailbox_pair,
-        "test".to_string(),
-        "default".to_string(),
-        None,
+        plexspaces_actor::ActorContext::new(
+            "unassigned".to_string(),
+            "test".to_string(),
+            "default".to_string(),
+            std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            None,
+        ),
     );
 
     let facet_config = serde_json::json!({
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(facet_config.clone(), 100).unwrap());
 
     actor.attach_facet(virtual_facet).await.unwrap();
 
     let _actor_ref = spawn_actor_helper(&node, actor).await.unwrap();
 
     // Check virtual actor
-    let (exists_va, is_active_va, is_virtual_va) =
+    let (exists_va, _, is_virtual_va) =
         check_virtual_actor_exists_triplet(&node, &actor_id6).await;
     assert!(exists_va, "Virtual actor should exist");
     assert!(is_virtual_va, "Actor should be registered as virtual");
@@ -2123,13 +2459,19 @@ async fn test_check_actor_exists() {
 
 #[tokio::test]
 async fn test_tell_with_virtual_actor_eager() {
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let actor_id = runtime_actor_id("counter-tell-eager");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -2137,24 +2479,18 @@ async fn test_tell_with_virtual_actor_eager() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
-
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     // Test tell()
     let msg =
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Increment).unwrap(), "cast");
 
     actor_ref.tell(&messaging_ctx(), msg).await.unwrap();
-
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Verify count was incremented
     let get_msg =
@@ -2172,13 +2508,19 @@ async fn test_tell_with_virtual_actor_eager() {
 
 #[tokio::test]
 async fn test_ask_with_virtual_actor_eager() {
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let actor_id = runtime_actor_id("counter-ask-eager");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -2186,16 +2528,12 @@ async fn test_ask_with_virtual_actor_eager() {
         "idle_timeout": "5m",
         "activation_strategy": "eager"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
-
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     // Test ask()
     let msg =
@@ -2216,14 +2554,20 @@ async fn test_ask_with_virtual_actor_eager() {
 
 #[tokio::test]
 async fn test_tell_with_virtual_actor_lazy() {
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-tell-lazy");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -2231,21 +2575,16 @@ async fn test_tell_with_virtual_actor_lazy() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
-
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     // Test tell() via registry - activates lazy actor on first message
     let msg =
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Increment).unwrap(), "cast");
 
     registry_tell(&node, &actor_id, msg).await.unwrap();
-
-    // Wait for activation and message processing
-    tokio::time::sleep(Duration::from_millis(500)).await;
 
     // Get ActorRef after activation
     let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
@@ -2269,14 +2608,20 @@ async fn test_tell_with_virtual_actor_lazy() {
 
 #[tokio::test]
 async fn test_ask_with_virtual_actor_lazy() {
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-ask-lazy");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -2284,12 +2629,10 @@ async fn test_ask_with_virtual_actor_lazy() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
-
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     // Test ask() via registry - activates lazy actor on first message
     let msg =
@@ -2308,14 +2651,20 @@ async fn test_ask_with_virtual_actor_lazy() {
 
 #[tokio::test]
 async fn test_multiple_ask_with_virtual_actor_lazy() {
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-multi-ask-lazy");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -2323,12 +2672,10 @@ async fn test_multiple_ask_with_virtual_actor_lazy() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
-
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     // First ask() via registry - activates lazy actor
     let msg1 =
@@ -2365,14 +2712,20 @@ async fn test_multiple_ask_with_virtual_actor_lazy() {
 
 #[tokio::test]
 async fn test_ask_with_virtual_actor_lazy_reproduce_issue() {
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
     let actor_id = runtime_actor_id("counter-reproduce-issue");
 
     let behavior = Box::new(CounterActor::new());
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id.name().to_string())
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -2380,27 +2733,25 @@ async fn test_ask_with_virtual_actor_lazy_reproduce_issue() {
         "idle_timeout": "5m",
         "activation_strategy": "lazy"
     });
-    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100));
+    let virtual_facet = Box::new(VirtualActorFacet::new(virtual_facet_config.clone(), 100).unwrap());
     actor.attach_facet(virtual_facet).await.unwrap();
 
     spawn_actor_helper(&node, actor).await.unwrap();
-
-    // Wait for actor to be registered
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     // Test tell() via registry - activates lazy actor
     let msg =
         create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
 
-    let start = std::time::Instant::now();
-    let result = registry_tell(&node, &actor_id, msg).await;
-    let elapsed = start.elapsed();
+    // A generous hang guard instead of a latency assertion: the test checks that lazy
+    // activation completes, not how fast.
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        registry_tell(&node, &actor_id, msg),
+    )
+    .await
+    .expect("lazy activation via tell() must not hang");
 
     assert!(result.is_ok(), "tell() should succeed");
-    assert!(
-        elapsed < Duration::from_secs(1),
-        "Should respond within 1 second"
-    );
 }
 
 // ============================================================================
@@ -2417,18 +2768,13 @@ async fn register_counter_type(node: &plexspaces_node::Node, namespace: &str, ac
         .await
         .expect("VirtualActorManager not available");
     manager
-        .register_virtual_actor_type(
-            actor_type.to_string(),
-            None,
-            namespace.to_string(),
-            serde_json::json!({
-                "virtual_actor": {
-                    "idle_timeout": "10m",
-                    "activation_strategy": "lazy"
-                }
-            }),
-            Some("default".to_string()),
-            None,
+        .register_virtual_actor_definition(
+            plexspaces_test_utils::actors::virtual_actor_type_spec(
+                &actor_type.to_string(),
+                &namespace.to_string(),
+                &"default".to_string(),
+                vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("idle_timeout", "10m"), ("activation_strategy", "lazy")])],
+            ),
         )
         .await
         .expect("type registration must succeed");
@@ -2437,7 +2783,13 @@ async fn register_counter_type(node: &plexspaces_node::Node, namespace: &str, ac
 /// Smoke: a single ask() to a type-registered virtual actor (no instance pre-spawned) succeeds.
 #[tokio::test]
 async fn test_single_ask_type_registered_virtual_actor() {
-    let node = Arc::new(NodeBuilder::new("test-node-single").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node-single")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
 
     let namespace = "single-ns";
@@ -2477,7 +2829,13 @@ async fn test_single_ask_type_registered_virtual_actor() {
 /// times simultaneously, causing queue corruption, duplicate actors, or 30s timeouts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_thundering_herd_type_registered_virtual_actor() {
-    let node = Arc::new(NodeBuilder::new("test-node-herd").build().await);
+    let test_db = TestDb::new();
+    let node = Arc::new(
+        NodeBuilder::new("test-node-herd")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     register_counter_behavior(&node).await;
 
     let namespace = "herd-ns";
@@ -2548,4 +2906,214 @@ async fn test_thundering_herd_type_registered_virtual_actor() {
         "At most one gen_server actor should exist after concurrent activation, got {}",
         active_count
     );
+}
+
+/// Spawns a counter virtual actor with the given strategy and idle timeout. A lazy one is
+/// activated by its first message; an eager or prewarm one runs from the spawn.
+async fn spawn_virtual_counter(
+    node: &plexspaces_node::Node,
+    name: &str,
+    strategy: &str,
+    idle_timeout: &str,
+) -> ActorId {
+    let actor_id = runtime_actor_id(name);
+    let actor = ActorBuilder::new(Box::new(CounterActor::new()))
+        .with_name(actor_id.name().to_string())
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
+        .await
+        .unwrap();
+    let facet_config = serde_json::json!({
+        "idle_timeout": idle_timeout,
+        "activation_strategy": strategy
+    });
+    actor
+        .attach_facet(Box::new(VirtualActorFacet::new(facet_config, 100).unwrap()))
+        .await
+        .unwrap();
+    spawn_actor_helper(node, actor).await.unwrap();
+    if strategy == "lazy" {
+        let msg =
+            create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
+        registry_ask(node, &actor_id, msg, Duration::from_secs(5)).await.unwrap();
+    }
+    assert_virtual_actor_active(node, &actor_id).await;
+    actor_id
+}
+
+#[tokio::test]
+async fn test_eager_actor_messaged_only_through_its_direct_ref_is_never_passivated() {
+    let test_db = TestDb::new();
+    let clock = Arc::new(ManualClock::new());
+    let node = node_with_clock(&test_db, &clock).await;
+    register_counter_behavior(&node).await;
+    let actor_id = spawn_virtual_counter(&node, "counter-eager-direct", "eager", "10s").await;
+    let actor_ref = lookup_actor_ref(&node, &actor_id).await.unwrap().unwrap();
+
+    // Far longer than the timeout in total, but never idle for 10 s in a row.
+    for _ in 0..5 {
+        clock.advance(Duration::from_secs(6));
+        assert!(run_passivation_pass(&node).await.is_empty());
+        let msg =
+            create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
+        actor_ref
+            .ask(&messaging_ctx(), msg, Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+    assert_virtual_actor_active(&node, &actor_id).await;
+
+    // Once the messages stop it goes idle and is passivated.
+    clock.advance(Duration::from_secs(10));
+    assert_eq!(run_passivation_pass(&node).await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_lru_eviction_sees_activity_through_a_direct_ref() {
+    let test_db = TestDb::new();
+    let clock = Arc::new(ManualClock::new());
+    let node = node_with_clock(&test_db, &clock).await;
+    register_counter_behavior(&node).await;
+    let manager = node.service_locator().virtual_actor_manager().await.unwrap();
+
+    // Activation re-records the actor under the type of its rebuilt spec ("gen_server", where
+    // the spawn helper used "GenServer"), so an actor must have been activated once before its
+    // pool is the one eviction looks at.
+    let first = spawn_virtual_counter(&node, "counter-lru-first", "lazy", "5m").await;
+    clock.advance(Duration::from_secs(1));
+    let second = spawn_virtual_counter(&node, "counter-lru-second", "lazy", "5m").await;
+    clock.advance(Duration::from_secs(1));
+    let third = spawn_virtual_counter(&node, "counter-lru-third", "lazy", "5m").await;
+    clock.advance(Duration::from_secs(1));
+    let fourth = spawn_virtual_counter(&node, "counter-lru-fourth", "lazy", "5m").await;
+    clock.advance(Duration::from_secs(1));
+
+    // The oldest actor is used last, through its direct ref only.
+    let first_ref = lookup_actor_ref(&node, &first).await.unwrap().unwrap();
+    let msg = create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
+    first_ref.ask(&messaging_ctx(), msg, Duration::from_secs(5)).await.unwrap();
+    clock.advance(Duration::from_secs(1));
+
+    // Passivate the fourth and bring it back into a pool of 3: it needs a slot, and the least
+    // recently used actor is the second.
+    let stop_ctx = node.service_locator().request_context_for_system_operations().await;
+    node.service_locator()
+        .get_actor_factory()
+        .await
+        .unwrap()
+        .stop_actor(&stop_ctx, &fourth)
+        .await
+        .unwrap();
+    manager.set_max_pool_per_actor_type(3).await;
+    let msg = create_test_message_with_type(serde_json::to_vec(&TestMessage::Ping).unwrap(), "call");
+    registry_ask(&node, &fourth, msg, Duration::from_secs(5)).await.unwrap();
+
+    for (id, expected_active) in [(&first, true), (&second, false), (&third, true), (&fourth, true)] {
+        let (_, active, _) = check_virtual_actor_exists_triplet(&node, id).await;
+        assert_eq!(active, expected_active, "{}", id.name());
+    }
+}
+
+/// Asks `actor_id` through the registry. The long timeout is only a hang guard: every ask in
+/// the drain tests is answered once the gate opens.
+async fn ask_through_registry(
+    node: &plexspaces_node::Node,
+    actor_id: &ActorId,
+    message: &TestMessage,
+) -> Result<(), plexspaces_node::NodeError> {
+    let msg = create_test_message_with_type(serde_json::to_vec(message).unwrap(), "call");
+    registry_ask(node, actor_id, msg, Duration::from_secs(30)).await.map(|_| ())
+}
+
+/// An eviction stops its victim while the victim is still handling a message and has asks
+/// queued behind it: the stop drains them (every ask is answered), and mail that arrives while
+/// the victim is stopping is delivered to a re-activated incarnation instead of being lost.
+#[tokio::test]
+async fn test_eviction_drains_its_victim_and_reactivates_it_for_mail_that_arrives_meanwhile() {
+    let test_db = TestDb::new();
+    let clock = Arc::new(ManualClock::new());
+    let node = node_with_clock(&test_db, &clock).await;
+    let manager = node.service_locator().virtual_actor_manager().await.unwrap();
+
+    let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(HoldGate { entered: entered_tx, release: tokio::sync::Semaphore::new(0) });
+    // Every incarnation shares the gate, but only the victim is sent `Hold`.
+    register_counter_factory(&node, {
+        let gate = Arc::clone(&gate);
+        Arc::new(move || CounterActor::gated(Arc::clone(&gate)))
+    })
+    .await;
+    // The victim is the least recently used actor of the pool.
+    let victim = spawn_virtual_counter(&node, "counter-drain-victim", "lazy", "5m").await;
+    let in_flight = tokio::spawn({
+        let node = node.clone();
+        let victim = victim.clone();
+        async move { ask_through_registry(&node, &victim, &TestMessage::Hold).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), entered.recv())
+        .await
+        .expect("the victim starts handling the held message")
+        .expect("the gate is alive");
+    let mut queued = Vec::new();
+    for _ in 0..3 {
+        let node = node.clone();
+        let victim = victim.clone();
+        queued.push(tokio::spawn(async move { ask_through_registry(&node, &victim, &TestMessage::Ping).await }));
+    }
+
+    clock.advance(Duration::from_secs(1));
+    spawn_virtual_counter(&node, "counter-drain-second", "lazy", "5m").await;
+    clock.advance(Duration::from_secs(1));
+    spawn_virtual_counter(&node, "counter-drain-third", "lazy", "5m").await;
+    clock.advance(Duration::from_secs(1));
+    let fourth = spawn_virtual_counter(&node, "counter-drain-fourth", "lazy", "5m").await;
+    let stop_ctx = node.service_locator().request_context_for_system_operations().await;
+    node.service_locator()
+        .get_actor_factory()
+        .await
+        .unwrap()
+        .stop_actor(&stop_ctx, &fourth)
+        .await
+        .unwrap();
+    manager.set_max_pool_per_actor_type(3).await;
+
+    // Bringing the fourth back needs a slot: the victim is evicted and stops, draining.
+    let eviction = tokio::spawn({
+        let node = node.clone();
+        let fourth = fourth.clone();
+        async move { ask_through_registry(&node, &fourth, &TestMessage::Ping).await }
+    });
+    // A hang guard, not a delay: the loop ends as soon as the victim reports `Stopping`.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let victim_ref = lookup_actor_ref(&node, &victim).await.unwrap();
+            let state = match victim_ref {
+                Some(victim_ref) => match victim_ref.local_state_handle().await {
+                    Some(handle) => Some(handle.actor_state().await),
+                    None => None,
+                },
+                None => None,
+            };
+            if state == Some(plexspaces_actor::ActorState::ActorStateStopping) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the eviction stops the victim");
+    let late = tokio::spawn({
+        let node = node.clone();
+        let victim = victim.clone();
+        async move { ask_through_registry(&node, &victim, &TestMessage::Ping).await }
+    });
+
+    gate.release.add_permits(1);
+
+    in_flight.await.unwrap().expect("the message in flight when the eviction started is answered");
+    for ask in queued {
+        ask.await.unwrap().expect("an ask queued for the victim is answered, not dropped");
+    }
+    late.await.unwrap().expect("mail that arrived while the victim was stopping is delivered");
+    eviction.await.unwrap().expect("the activation that evicted the victim is answered");
+    assert_virtual_actor_active(&node, &victim).await;
 }

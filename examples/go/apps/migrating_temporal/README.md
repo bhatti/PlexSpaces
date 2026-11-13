@@ -37,5 +37,4 @@ cd examples/go/apps/migrating_temporal
 
 ## References
 
-- [PLAN.md – Workflow behavior](../../../../PLAN.md)
 - [Temporal TypeScript SDK](https://docs.temporal.io/dev-guide/typescript)

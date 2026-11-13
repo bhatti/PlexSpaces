@@ -40,9 +40,8 @@
 // - Related: node.proto (Node infrastructure)
 //
 // ## Design Decisions
-// - Why ApplicationConfig in proto: Can be parsed from TOML and validated
+// - Why ApplicationSpec in proto: Can be parsed from TOML and validated
 // - Why HealthStatus enum: Standard states for Kubernetes probes
-// - Why ShutdownStrategy: Support both graceful and immediate shutdown patterns
 // - Why ApplicationSpec: Defines supervision tree structure (Erlang/OTP style)
 
 syntax = "proto3";
@@ -61,11 +60,6 @@ import "protoc-gen-openapiv2/options/annotations.proto";
 
 option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/application/application;plexspaces_application_v1";
 
-// NOTE: ApplicationConfig has been merged into ApplicationSpec.
-// All configuration fields are now in ApplicationSpec (fields 8-12: enabled, auto_start,
-// shutdown_timeout, shutdown_strategy, metadata).
-// Use ApplicationSpec for all application configuration.
-
 // Application specification (Erlang/OTP .app file equivalent)
 //
 // ## Purpose
@@ -78,21 +72,24 @@ option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/applicati
 // - Dependency management (start in correct order)
 // - Declarative supervision tree
 // - Supports both library and active applications
-// - Unified configuration (ApplicationConfig has been merged into this message)
 //
-// ## TOML Mapping Example
+// ## Configuration keys
+// The release YAML (`applications:` entries) reads name, version, description, enabled,
+// auto_start, dependencies, start_timeout_seconds, shutdown_timeout_seconds and
+// required_service_links. A WASM application's `app-config.toml` reads these top-level keys
+// and rejects any other key (docs/wasm-deployment.md lists every key of every table):
 // ```toml
-// [[applications]]
-// name = "my-app"
 // version = "1.0.0"
-// description = "My application"
-// type = "active"
-// dependencies = ["plexspaces-core"]
-// enabled = true
-// auto_start = true
-// shutdown_timeout_seconds = 60
-// shutdown_strategy = "graceful"
+// description = "Chat rooms"
+// seed_nodes = ["host:8000"]
+// dependencies = ["database"]   # registered applications of the same tenant, not libraries
+// start_timeout_seconds = 120   # limit for one start; unset or 0 means the default
+// shutdown_timeout_seconds = 30 # own limit for stopping at node shutdown
+// env = { LOG = "debug" }
 // ```
+// plus the `[supervisor]`, `[static]` and `[[required_service_links]]` tables. A `tenant_id`
+// key is only valid in an apps-directory file (the directory loader's tenant check); API
+// deploys take the tenant from the token and reject the key.
 message ApplicationSpec {
   // Application name (unique identifier within node).
   // Serves as the namespace for all actors spawned by this application.
@@ -100,7 +97,8 @@ message ApplicationSpec {
   string name = 1;
 
   // Tenant ID for multi-tenancy isolation.
-  // Extracted from JWT token during deployment; fallback from app-config.toml.
+  // API deploys (gRPC, HTTP, CLI) take it from the JWT token and send it empty; only the
+  // apps-directory loader reads it from the file, as a check against its tenant directory.
   string tenant_id = 2;
 
   // Application version (semantic versioning)
@@ -113,7 +111,13 @@ message ApplicationSpec {
   // Application type (library or active)
   ApplicationType type = 5;
 
-  // Dependencies (other applications that must start first)
+  // Dependencies (other applications that must start first).
+  // Names of applications of the same tenant, honoured by the node's ApplicationManager:
+  // starting an application first starts its dependencies that are not running (dependencies
+  // first), stopping one first stops the running applications that depend on it (dependents
+  // first), and node shutdown stops in that order too. A dependency cycle or a name that is not
+  // registered for the tenant fails the start before anything is started; a failed or timed-out
+  // start rolls back the applications that start had started.
   repeated string dependencies = 6;
 
   // Application-level environment variables
@@ -128,20 +132,25 @@ message ApplicationSpec {
   // Whether to start application automatically on node boot. Default: true
   bool auto_start = 10;
 
-  // Shutdown timeout (force kill if exceeded). Default: 60 seconds
+  // Own limit for stopping this application during node shutdown. Unset or 0 means no own
+  // limit: the application gets whatever is left of the node's ShutdownConfig.grace_period_seconds.
+  // A value can only shorten that share, never extend it. An application that exceeds its limit
+  // is abandoned and marked failed.
+  //
+  // Design decision: every application stop drains its actors' mailboxes (5 s per actor) and
+  // then stops the supervision tree. There is no per-application shutdown strategy: it was
+  // accepted but never read, and a "brutal kill" mode would contradict the drain-on-every-stop
+  // guarantee actors rely on.
   google.protobuf.Duration shutdown_timeout = 11;
 
-  // Shutdown strategy (graceful or immediate). Default: GRACEFUL
-  ShutdownStrategy shutdown_strategy = 12;
-
   // Application metadata (tags, labels, annotations)
-  plexspaces.common.v1.Metadata metadata = 13;
+  plexspaces.common.v1.Metadata metadata = 12;
 
   // Seed nodes (gRPC addresses) to connect to when this application is deployed.
-  repeated string seed_nodes = 14;
+  repeated string seed_nodes = 13;
 
   // External service links this application expects at deploy time.
-  repeated ApplicationServiceLinkRequirement required_service_links = 15 [
+  repeated ApplicationServiceLinkRequirement required_service_links = 14 [
     (google.api.field_behavior) = OPTIONAL,
     (buf.validate.field).repeated = {max_items: 128},
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {description: "Links that must exist in RuntimeConfig.service_links (or equivalent) when the app deploys."}
@@ -153,10 +162,17 @@ message ApplicationSpec {
   // Example: "apps/chat" → files accessible at http://<node>/apps/chat/
   // Defaults to "apps/<application_id>" when static files are present but mount is empty.
   // Set in app-config.toml under [static] mount = "apps/chat"
-  string static_mount = 16 [
+  string static_mount = 15 [
     (google.api.field_behavior) = OPTIONAL,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {description: "URL prefix for serving bundled static files (e.g. 'apps/chat')."}
   ];
+
+  // Limit for ONE start of this application (its `start()` returning). Unset or 0 means the
+  // manager's default (60 s). Positive values up to 3600 s are accepted; a negative or larger
+  // value is rejected when the application is registered. When it is exceeded the start is
+  // abandoned, the application is stopped best-effort and marked failed. Applies to every
+  // start: a plain start, a dependency started for another application, and a restart.
+  google.protobuf.Duration start_timeout = 16;
 }
 
 // Reference to a runtime service link by logical name (see RuntimeConfig.service_links).
@@ -200,41 +216,6 @@ enum ApplicationType {
   // Active application (has supervision tree and processes)
   // e.g., byzantine-generals, heat-diffusion
   APPLICATION_TYPE_ACTIVE = 2;
-}
-
-// Shutdown strategy for application.
-//
-// ## Purpose
-// Determines how application shutdown is handled.
-//
-// ## Strategies
-// - GRACEFUL: Wait for in-flight work to complete (up to timeout)
-// - IMMEDIATE: Stop immediately without draining work
-//
-// ## Design Notes
-// - Default is GRACEFUL for production safety
-// - IMMEDIATE useful for dev/test or when work is not critical
-enum ShutdownStrategy {
-  // Unspecified (defaults to GRACEFUL)
-  SHUTDOWN_STRATEGY_UNSPECIFIED = 0;
-
-  // Wait for in-flight work to complete (up to shutdown_timeout)
-  //
-  // Shutdown sequence:
-  // 1. Stop accepting new work
-  // 2. Drain in-flight messages/tasks
-  // 3. Save durable state (if applicable)
-  // 4. Stop supervision tree and actors
-  // 5. Disconnect from external services
-  SHUTDOWN_STRATEGY_GRACEFUL = 1;
-
-  // Stop immediately without draining work
-  //
-  // Shutdown sequence:
-  // 1. Stop supervision tree immediately
-  // 2. Terminate actors (may lose in-flight work)
-  // 3. Exit
-  SHUTDOWN_STRATEGY_IMMEDIATE = 2;
 }
 
 // Health status for application.
@@ -355,7 +336,7 @@ enum ApplicationStatus {
 // - started_at: When application started
 // - statistics: Runtime metrics (messages processed, actors spawned, etc.)
 message Application {
-  // Application specification (merged from ApplicationConfig)
+  // Application specification
   ApplicationSpec spec = 1;
 
   // Current lifecycle state
@@ -547,6 +528,12 @@ message UndeployApplicationResponse {
 
   // Error details (if success=false)
   optional string error = 3;
+
+  // Applications the undeploy stopped, in the order they were stopped: the running applications
+  // that depend on the undeployed one (dependents first), then the application itself. Only the
+  // application itself is unregistered; the dependents stay registered and stopped. Empty when
+  // nothing was running.
+  repeated string stopped_applications = 4;
 }
 
 // List applications request
@@ -568,7 +555,9 @@ message ApplicationInfo {
   // Application ID
   string application_id = 1;
 
-  // Application name (also serves as the namespace for actors in this application)
+  // Application name, unique within a tenant. It is not the authorization scope: that is
+  // `namespace` (field 8), which the application service registers equal to the name but which
+  // a reader must take from that field.
   string name = 2;
 
   // Tenant ID for visibility and isolation.
@@ -585,6 +574,12 @@ message ApplicationInfo {
 
   // Application metrics (optional)
   optional ApplicationMetrics metrics = 7;
+
+  // Namespace the application is registered and authorized under. The dashboard lists
+  // applications by this value (a caller sees an application only when its grant covers it),
+  // never by `name`, because the registered namespace need not equal the application name.
+  // The application service reports the application name here (its authorization scope).
+  string namespace = 8;
 }
 
 // Application metrics

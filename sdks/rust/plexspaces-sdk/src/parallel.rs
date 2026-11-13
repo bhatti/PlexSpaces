@@ -28,7 +28,7 @@ impl ParallelClient {
     }
 
     /// Create parallel client from ServiceLocator (in-process / embedded).
-    pub async fn from_service_locator(service_locator: Arc<dyn plexspaces_core::ServiceLocator>) -> Result<Self> {
+    pub async fn from_service_locator(service_locator: Arc<dyn plexspaces_actor::ServiceLocator>) -> Result<Self> {
         let shard_client = UnifiedShardGroupClient::from_service_locator(service_locator).await?;
         Ok(Self { shard_client })
     }

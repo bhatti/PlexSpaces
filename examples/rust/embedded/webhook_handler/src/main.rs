@@ -180,7 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::env::set_var("PLEXSPACES_DISABLE_AUTH", "1");
 
     let node_arc = NodeBuilder::new("webhook-handler-node")
-        .with_listen_addr(format!("0.0.0.0:{}", GRPC_PORT))
+        .with_listen_addr(format!("127.0.0.1:{}", GRPC_PORT))
         .with_in_memory_backends()
         .with_auth_disabled()
         .build_started()
@@ -317,29 +317,4 @@ async fn wait_for_port(port: u16) -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Err("HTTP gateway did not become ready".into())
-}
-
-fn make_jwt(tenant_id: &str, secret: &str) -> Result<String, Box<dyn std::error::Error>> {
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct Claims {
-        sub: String,
-        exp: i64,
-        iat: i64,
-        tenant_id: String,
-        roles: Vec<String>,
-    }
-    let claims = Claims {
-        sub: "webhook-handler-example".to_string(),
-        exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
-        iat: chrono::Utc::now().timestamp(),
-        tenant_id: tenant_id.to_string(),
-        roles: vec!["user".to_string()],
-    };
-    let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
-    let token = jsonwebtoken::encode(
-        &header,
-        &claims,
-        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
-    )?;
-    Ok(token)
 }

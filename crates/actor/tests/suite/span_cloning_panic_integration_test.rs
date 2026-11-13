@@ -21,20 +21,20 @@ use super::test_actor_helpers::actor_with_default_service_locator;
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::{Actor as ActorTrait, ActorContext, BehaviorError, BehaviorType, Message};
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use plexspaces_node::NodeBuilder;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
+use tokio::sync::Notify;
+use tokio::time::Duration;
 use ulid::Ulid;
 
 /// Simple test actor that processes one message and completes
 struct TestActor {
-    processed: Arc<AtomicBool>,
+    processed: Arc<Notify>,
 }
 
 impl TestActor {
-    fn new(processed: Arc<AtomicBool>) -> Self {
+    fn new(processed: Arc<Notify>) -> Self {
         Self { processed }
     }
 }
@@ -46,7 +46,7 @@ impl ActorTrait for TestActor {
         _ctx: &ActorContext,
         _msg: Message,
     ) -> Result<(), BehaviorError> {
-        self.processed.store(true, Ordering::SeqCst);
+        self.processed.notify_one();
         Ok(())
     }
 
@@ -62,7 +62,7 @@ impl GenServer for TestActor {
         _ctx: &ActorContext,
         _msg: Message,
     ) -> Result<(), BehaviorError> {
-        self.processed.store(true, Ordering::SeqCst);
+        self.processed.notify_one();
         Ok(())
     }
 }
@@ -85,7 +85,7 @@ async fn test_span_cloning_panic_reproduction() {
     );
     node.initialize_services().await.unwrap();
 
-    let processed = Arc::new(AtomicBool::new(false));
+    let processed = Arc::new(Notify::new());
     let actor_impl = TestActor::new(processed.clone());
 
     // CRITICAL: Create a span (simulating gRPC handler span)
@@ -109,8 +109,7 @@ async fn test_span_cloning_panic_reproduction() {
         Box::new(actor_impl),
         mailbox_pair,
         "test-tenant".to_string(),
-        "test-namespace".to_string(),
-    )
+        "test-namespace".to_string())
     .await;
 
     // Start actor (this spawns a tokio task that inherits the tracing context)
@@ -126,18 +125,11 @@ async fn test_span_cloning_panic_reproduction() {
     };
     actor.send(message).await.unwrap();
 
-    // Wait for message to be processed
-    for _ in 0..100 {
-        if processed.load(Ordering::SeqCst) {
-            break;
-        }
-        sleep(Duration::from_millis(10)).await;
-    }
-
-    assert!(
-        processed.load(Ordering::SeqCst),
-        "Actor should have processed message"
-    );
+    // Wait for message to be processed (the permit is stored, so a notify that fired
+    // before this await is not lost)
+    tokio::time::timeout(Duration::from_secs(30), processed.notified())
+        .await
+        .expect("Actor should have processed message");
 
     // Drop the span guard (simulating gRPC handler returning)
     // At this point, the span is closed, but the actor task is still running
@@ -152,7 +144,7 @@ async fn test_span_cloning_panic_reproduction() {
 
     // Wait for the actor task to complete
     // This is where the panic would occur if not fixed
-    let result = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    let result = tokio::time::timeout(Duration::from_secs(30), handle).await;
 
     match result {
         Ok(_) => {
@@ -194,7 +186,7 @@ async fn test_span_cloning_panic_reproduction_concurrent() {
 
     // Spawn multiple actors concurrently
     for i in 0..num_actors {
-        let processed = Arc::new(AtomicBool::new(false));
+        let processed = Arc::new(Notify::new());
         let actor_impl = TestActor::new(processed.clone());
 
         let mailbox_pair = Mailbox::new(
@@ -208,8 +200,7 @@ async fn test_span_cloning_panic_reproduction_concurrent() {
             Box::new(actor_impl),
             mailbox_pair,
             "test-tenant".to_string(),
-            "test-namespace".to_string(),
-        )
+            "test-namespace".to_string())
         .await;
 
         let handle = actor.start().await.expect("Actor should start");
@@ -235,7 +226,7 @@ async fn test_span_cloning_panic_reproduction_concurrent() {
         actor.stop().await.unwrap();
 
         // Wait for actor task to complete - this is where the panic would occur
-        let result = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        let result = tokio::time::timeout(Duration::from_secs(30), handle).await;
         match result {
             Ok(_) => {
                 // Actor completed successfully

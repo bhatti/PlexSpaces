@@ -1,4 +1,5 @@
-version: '3.8'
+# Local development stack. Authentication is OFF here, explicitly: anyone who can reach port
+# 8000 is an administrator of every tenant. Use docker-compose.yml for anything shared.
 
 services:
   postgres:
@@ -11,30 +12,23 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./scripts/init.sql:/docker-entrypoint-initdb.d/init.sql
-
-  mongodb:
-    image: mongo:7-jammy
-    ports:
-      - "27017:27017"
-    volumes:
-      - mongodb_data:/data/db
 
   plexspaces-server:
     build: .
     ports:
-      - "50051:50051"
-      - "8080:8080"
+      - "8000:8000"  # gRPC + HTTP share this one port
     depends_on:
       - postgres
-      - mongodb
     environment:
       - DATABASE_URL=postgresql://plexspaces:password@postgres:5432/plexspaces
-      - MONGODB_URL=mongodb://mongodb:27017
       - LOCKS_BACKEND=postgres
-      - LOCKS_POSTGRES_URL=postgresql://plexspaces:password@postgres:5432/plexspaces
-      - CHANNEL_BACKEND=sqlite
-      - CHANNEL_SQLITE_PATH=:memory:
+      - LOCKS_DATABASE_URL=postgresql://plexspaces:password@postgres:5432/plexspaces
+      - CHANNEL_BACKEND=in_memory
+      # Local development only. These are the image defaults, repeated so this file does not
+      # depend on them: authentication off, and the opt-in the node requires for that on the
+      # container's 0.0.0.0 bind.
+      - PLEXSPACES_DISABLE_AUTH=1
+      - PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1
       - RUST_LOG=debug
     volumes:
       - ./config:/app/config
@@ -42,4 +36,3 @@ services:
 
 volumes:
   postgres_data:
-  mongodb_data:

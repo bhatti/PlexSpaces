@@ -270,6 +270,28 @@ func TestWasmReduceRequestEncoding(t *testing.T) {
 	}
 }
 
+// TestWasmParseBarrierResponseReadsRoundAndArrivalFields verifies the barrier-only fields
+// round=4, arrived_shards=5 and missing_shard_ids=6 next to the shared stats field.
+func TestWasmParseBarrierResponseReadsRoundAndArrivalFields(t *testing.T) {
+	// BarrierShardGroupResponse puts stats at field 3 (scatter-gather uses 4).
+	resp := appendLengthDelimited(nil, 3, buildStatsProto(3, 2, 1))
+	resp = testAppendUInt32Field(resp, 4, 7)
+	resp = testAppendUInt32Field(resp, 5, 2)
+	resp = testAppendStringField(resp, 6, "slow-shard@node-a")
+
+	out, err := wasmParseBroadcastOrBarrierResponse(resp)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	checkFloat(t, out, "round", 7)
+	checkFloat(t, out, "arrived_shards", 2)
+	checkFloat(t, out, "_stat_shards_queried", 3)
+	missing, _ := out["missing_shard_ids"].([]string)
+	if len(missing) != 1 || missing[0] != "slow-shard@node-a" {
+		t.Errorf("missing_shard_ids: got %v", out["missing_shard_ids"])
+	}
+}
+
 // TestWasmBarrierRequestEncoding verifies proto field layout.
 func TestWasmBarrierRequestEncoding(t *testing.T) {
 	req := BarrierShardGroupRequest{

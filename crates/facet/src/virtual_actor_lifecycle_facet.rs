@@ -21,11 +21,11 @@
 //! ## Purpose
 //! Defines the interface for virtual actor lifecycle management without creating
 //! circular dependencies. This trait is implemented by `VirtualActorFacet` in
-//! the `journaling` crate, allowing `core` to work with virtual actor facets
+//! the `journaling` crate, allowing the actor crate to work with virtual actor facets
 //! without depending on `journaling`.
 //!
 //! ## Architecture Context
-//! - Defined in `core` crate (no dependencies on `journaling`)
+//! - Defined in the `facet` crate (no dependencies on `journaling`)
 //! - Implemented by `VirtualActorFacet` in `journaling` crate
 //! - Used by `VirtualActorManager` to store and manage virtual actor lifecycle
 //!
@@ -43,12 +43,8 @@ use std::time::{Duration, SystemTime};
 pub struct VirtualActorLifecycleState {
     /// Last activation time
     pub last_activated: Option<SystemTime>,
-    /// Last access time
-    pub last_accessed: Option<SystemTime>,
     /// Activation count
     pub activation_count: u32,
-    /// Is currently activating (prevents duplicate activations)
-    pub is_activating: bool,
     /// Idle timeout before deactivation
     pub idle_timeout: Duration,
 }
@@ -73,18 +69,9 @@ pub trait VirtualActorLifecycleFacet: Send + Sync + std::fmt::Debug {
     /// Check if actor should be activated
     async fn should_activate(&self) -> bool;
 
-    /// Check if actor should be deactivated (idle timeout exceeded)
-    async fn should_deactivate(&self) -> bool;
-
-    /// Start activation process (returns false if already activating)
-    async fn start_activation(&self) -> bool;
-
     /// Mark actor as activated
     async fn mark_activated(&self);
 
     /// Mark actor as deactivated
     async fn mark_deactivated(&self);
-
-    /// Update last access time
-    async fn update_access_time(&self);
 }

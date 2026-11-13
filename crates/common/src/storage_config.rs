@@ -16,12 +16,26 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Shared helpers for runtime storage configuration.
-//!
-//! These helpers keep connection-string parsing and backend classification in one place so
-//! storage crates can expose proto-first factories without duplicating URL/path handling.
+//! Runtime storage configuration helpers: provider classification and connection-string
+//! parsing, so storage crates build proto-first factories without duplicating URL/path handling.
 
-use plexspaces_proto::storage::v1::SharedDbConfig;
+use plexspaces_proto::storage::v1::{SharedDbConfig, StorageProvider, StorageProviderConfig};
+
+/// The provider a [`StorageProviderConfig`] selects: the declared one, or the one its config
+/// block implies when none was declared, so `redis: {…}` without a `provider_type` still means Redis.
+pub fn effective_storage_provider(config: &StorageProviderConfig) -> StorageProvider {
+    use plexspaces_proto::storage::v1::storage_provider_config::Config;
+    match StorageProvider::try_from(config.provider).unwrap_or_default() {
+        StorageProvider::StorageProviderUnspecified => match config.config {
+            Some(Config::Redis(_)) => StorageProvider::StorageProviderRedis,
+            Some(Config::Dynamodb(_)) => StorageProvider::StorageProviderDynamodb,
+            Some(Config::Postgres(_)) => StorageProvider::StorageProviderPostgres,
+            Some(Config::Sqlite(_)) => StorageProvider::StorageProviderSqlite,
+            _ => StorageProvider::StorageProviderUnspecified,
+        },
+        declared => declared,
+    }
+}
 
 /// Parsed relational backend from [`SharedDbConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +76,8 @@ pub fn resolve_shared_db_backend(config: &SharedDbConfig) -> Result<SharedDbBack
     })
 }
 
-/// Extract a SQLite database path from a SQLite connection string.
+/// Extract a SQLite database path from a SQLite connection string (`sqlite:///abs`,
+/// `sqlite://rel`, `sqlite:rel`, or `:memory:`).
 pub fn sqlite_database_path(connection_string: &str) -> Result<String, String> {
     let trimmed = connection_string.trim();
     if trimmed.is_empty() {
@@ -93,6 +108,38 @@ pub fn sqlite_database_path(connection_string: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::effective_storage_provider;
+    use plexspaces_proto::storage::v1::{
+        storage_provider_config::Config, RedisBackendConfig, StorageProvider, StorageProviderConfig,
+    };
+
+    #[test]
+    fn provider_is_inferred_from_the_config_block_when_undeclared() {
+        let redis_block = StorageProviderConfig {
+            provider: StorageProvider::StorageProviderUnspecified as i32,
+            config: Some(Config::Redis(RedisBackendConfig::default())),
+        };
+        assert_eq!(
+            effective_storage_provider(&redis_block),
+            StorageProvider::StorageProviderRedis
+        );
+
+        let declared = StorageProviderConfig {
+            provider: StorageProvider::StorageProviderSqlite as i32,
+            config: Some(Config::Redis(RedisBackendConfig::default())),
+        };
+        assert_eq!(
+            effective_storage_provider(&declared),
+            StorageProvider::StorageProviderSqlite,
+            "an explicit provider wins"
+        );
+
+        assert_eq!(
+            effective_storage_provider(&StorageProviderConfig::default()),
+            StorageProvider::StorageProviderUnspecified
+        );
+    }
+
     use super::{resolve_shared_db_backend, sqlite_database_path, SharedDbBackend};
     use plexspaces_proto::storage::v1::SharedDbConfig;
 

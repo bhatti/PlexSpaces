@@ -18,28 +18,20 @@
 
 //! Integration tests for DynamoDB JournalStorage backend.
 //!
-//! ## TDD Approach
-//! These tests are written FIRST before implementation (RED phase).
+//! ## Running
+//! Every test is `#[ignore]`d because it needs DynamoDB Local on the endpoint from
+//! `plexspaces_common::test_helpers::get_dynamodb_endpoint()`:
+//! `docker run -p 8000:8000 amazon/dynamodb-local`, then
+//! `cargo test -p plexspaces-journaling --features ddb-backend --test integration_tests ddb -- --ignored`.
 
 #[cfg(feature = "ddb-backend")]
 mod ddb_tests {
+    use crate::suite::test_ctx;
     use plexspaces_journaling::*;
     use plexspaces_proto::journaling::v1::{
         journal_entry::Entry, Checkpoint, JournalEntry, MessageReceived,
     };
     use prost_types;
-
-    use plexspaces_common::test_helpers::dynamodb_local_available;
-
-    /// Helper to check if DynamoDB simulator is available and skip test with warning if not
-    async fn check_ddb_available() -> bool {
-        if !dynamodb_local_available().await {
-            eprintln!("⚠️  WARNING: DynamoDB Local simulator is not running. Skipping DDB test.");
-            eprintln!("   To run DDB tests, start DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local");
-            return false;
-        }
-        true
-    }
 
     /// Helper to create DynamoDB storage for testing
     async fn create_ddb_storage() -> DynamoDBJournalStorage {
@@ -66,10 +58,8 @@ mod ddb_tests {
     // =========================================================================
 
     #[tokio::test]
+    #[ignore = "requires DynamoDB Local (docker run -p 8000:8000 amazon/dynamodb-local); run with --ignored"]
     async fn test_ddb_append_entry() {
-        if !check_ddb_available().await {
-            return;
-        }
         let storage = create_ddb_storage().await;
 
         let entry = JournalEntry {
@@ -89,15 +79,13 @@ mod ddb_tests {
             correlation_id: String::new(),
         };
 
-        let seq = storage.append_entry(&entry).await.unwrap();
+        let seq = storage.append_entry(&test_ctx(), &entry).await.unwrap();
         assert_eq!(seq, 1);
     }
 
     #[tokio::test]
+    #[ignore = "requires DynamoDB Local (docker run -p 8000:8000 amazon/dynamodb-local); run with --ignored"]
     async fn test_ddb_append_batch() {
-        if !check_ddb_available().await {
-            return;
-        }
         let storage = create_ddb_storage().await;
 
         let entries = vec![
@@ -135,17 +123,15 @@ mod ddb_tests {
             },
         ];
 
-        let (first, last, count) = storage.append_batch(&entries).await.unwrap();
+        let (first, last, count) = storage.append_batch(&test_ctx(), &entries).await.unwrap();
         assert_eq!(first, 1);
         assert_eq!(last, 2);
         assert_eq!(count, 2);
     }
 
     #[tokio::test]
+    #[ignore = "requires DynamoDB Local (docker run -p 8000:8000 amazon/dynamodb-local); run with --ignored"]
     async fn test_ddb_replay_from() {
-        if !check_ddb_available().await {
-            return;
-        }
         let storage = create_ddb_storage().await;
         let actor_id = unique_actor_id("actor");
 
@@ -184,17 +170,17 @@ mod ddb_tests {
             correlation_id: String::new(),
         };
 
-        storage.append_entry(&entry1).await.unwrap();
-        storage.append_entry(&entry2).await.unwrap();
+        storage.append_entry(&test_ctx(), &entry1).await.unwrap();
+        storage.append_entry(&test_ctx(), &entry2).await.unwrap();
 
         // Replay from sequence 1
-        let replayed = storage.replay_from(&actor_id, 1).await.unwrap();
+        let replayed = storage.replay_from(&test_ctx(), &actor_id, 1).await.unwrap();
         assert_eq!(replayed.len(), 2);
         assert_eq!(replayed[0].sequence, 1);
         assert_eq!(replayed[1].sequence, 2);
 
         // Replay from sequence 2
-        let replayed = storage.replay_from(&actor_id, 2).await.unwrap();
+        let replayed = storage.replay_from(&test_ctx(), &actor_id, 2).await.unwrap();
         assert_eq!(replayed.len(), 1);
         assert_eq!(replayed[0].sequence, 2);
     }
@@ -204,10 +190,8 @@ mod ddb_tests {
     // =========================================================================
 
     #[tokio::test]
+    #[ignore = "requires DynamoDB Local (docker run -p 8000:8000 amazon/dynamodb-local); run with --ignored"]
     async fn test_ddb_save_and_get_checkpoint() {
-        if !check_ddb_available().await {
-            return;
-        }
         let storage = create_ddb_storage().await;
 
         let checkpoint = Checkpoint {
@@ -224,29 +208,25 @@ mod ddb_tests {
         };
 
         let actor_id = checkpoint.actor_id.clone();
-        storage.save_checkpoint(&checkpoint).await.unwrap();
-        let retrieved = storage.get_latest_checkpoint(&actor_id).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
+        let retrieved = storage.get_latest_checkpoint(&test_ctx(), &actor_id).await.unwrap();
         assert_eq!(retrieved.actor_id, actor_id);
         assert_eq!(retrieved.sequence, 100);
         assert_eq!(retrieved.state_data, b"state");
     }
 
     #[tokio::test]
+    #[ignore = "requires DynamoDB Local (docker run -p 8000:8000 amazon/dynamodb-local); run with --ignored"]
     async fn test_ddb_get_checkpoint_not_found() {
-        if !check_ddb_available().await {
-            return;
-        }
         let storage = create_ddb_storage().await;
 
-        let result = storage.get_latest_checkpoint("nonexistent").await;
+        let result = storage.get_latest_checkpoint(&test_ctx(), "nonexistent").await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
+    #[ignore = "requires DynamoDB Local (docker run -p 8000:8000 amazon/dynamodb-local); run with --ignored"]
     async fn test_ddb_truncate_to() {
-        if !check_ddb_available().await {
-            return;
-        }
         let storage = create_ddb_storage().await;
 
         // Append entries
@@ -267,7 +247,7 @@ mod ddb_tests {
                 }),
                 correlation_id: String::new(),
             };
-            storage.append_entry(&entry).await.unwrap();
+            storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
 
         // Truncate to sequence 5
@@ -289,13 +269,13 @@ mod ddb_tests {
                 }),
                 correlation_id: String::new(),
             };
-            storage.append_entry(&entry).await.unwrap();
+            storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
-        let deleted = storage.truncate_to(&actor_id, 5).await.unwrap();
+        let deleted = storage.truncate_to(&test_ctx(), &actor_id, 5).await.unwrap();
         assert_eq!(deleted, 5);
 
         // Replay should only return entries after sequence 5
-        let replayed = storage.replay_from(&actor_id, 1).await.unwrap();
+        let replayed = storage.replay_from(&test_ctx(), &actor_id, 1).await.unwrap();
         assert_eq!(replayed.len(), 5);
         assert_eq!(replayed[0].sequence, 6);
     }
@@ -305,10 +285,8 @@ mod ddb_tests {
     // =========================================================================
 
     #[tokio::test]
+    #[ignore = "requires DynamoDB Local (docker run -p 8000:8000 amazon/dynamodb-local); run with --ignored"]
     async fn test_ddb_append_event() {
-        if !check_ddb_available().await {
-            return;
-        }
         let storage = create_ddb_storage().await;
 
         use plexspaces_proto::journaling::v1::StateChanged;
@@ -328,15 +306,13 @@ mod ddb_tests {
             correlation_id: String::new(),
         };
 
-        let seq = storage.append_entry(&entry).await.unwrap();
+        let seq = storage.append_entry(&test_ctx(), &entry).await.unwrap();
         assert_eq!(seq, 1);
     }
 
     #[tokio::test]
+    #[ignore = "requires DynamoDB Local (docker run -p 8000:8000 amazon/dynamodb-local); run with --ignored"]
     async fn test_ddb_replay_events_from() {
-        if !check_ddb_available().await {
-            return;
-        }
         let storage = create_ddb_storage().await;
         let actor_id = unique_actor_id("actor");
 
@@ -358,11 +334,11 @@ mod ddb_tests {
                 }),
                 correlation_id: String::new(),
             };
-            storage.append_entry(&entry).await.unwrap();
+            storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
 
         // Replay from sequence 3
-        let entries = storage.replay_from(&actor_id, 3).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), &actor_id, 3).await.unwrap();
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].sequence, 3);
     }
@@ -372,10 +348,8 @@ mod ddb_tests {
     // =========================================================================
 
     #[tokio::test]
+    #[ignore = "requires DynamoDB Local (docker run -p 8000:8000 amazon/dynamodb-local); run with --ignored"]
     async fn test_ddb_get_stats() {
-        if !check_ddb_available().await {
-            return;
-        }
         let storage = create_ddb_storage().await;
         let actor_id = unique_actor_id("actor");
 
@@ -397,17 +371,15 @@ mod ddb_tests {
                 }),
                 correlation_id: String::new(),
             };
-            storage.append_entry(&entry).await.unwrap();
+            storage.append_entry(&test_ctx(), &entry).await.unwrap();
         }
-        let stats = storage.get_stats(Some(&actor_id)).await.unwrap();
+        let stats = storage.get_stats(&test_ctx(), Some(&actor_id)).await.unwrap();
         assert!(stats.total_entries >= 5);
     }
 
     #[tokio::test]
+    #[ignore = "requires DynamoDB Local (docker run -p 8000:8000 amazon/dynamodb-local); run with --ignored"]
     async fn test_ddb_flush() {
-        if !check_ddb_available().await {
-            return;
-        }
         let storage = create_ddb_storage().await;
 
         // Flush should succeed (may be no-op for some backends)

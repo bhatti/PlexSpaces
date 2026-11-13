@@ -250,17 +250,16 @@ fn extract_context_from_request<T>(request: &Request<T>) -> Result<RequestContex
 }
 ```
 
-### Converting to/from Proto
+### Using with gRPC
+
+`RequestContext` is the proto message (`plexspaces.common.v1.RequestContext`), so it goes into
+gRPC requests as-is; no conversion step exists.
 
 ```rust
-use plexspaces_actor::RequestContext;
-use plexspaces_proto::v1::common::RequestContext as ProtoRequestContext;
+use plexspaces_common::RequestContext;
 
-// Convert to proto (for gRPC)
-let proto_ctx = ctx.to_proto();
-
-// Convert from proto
-let ctx = RequestContext::from_proto(&proto_ctx)?;
+let ctx = RequestContext::new_without_auth("tenant".into(), "namespace".into());
+let request = tonic::Request::new(SomeRequest { context: Some(ctx), ..Default::default() });
 ```
 
 ## Repository and Service Patterns
@@ -363,52 +362,44 @@ use plexspaces_node::config_loader::ConfigLoader;
 
 // Load from YAML file with environment variable substitution
 let loader = ConfigLoader::new();
-let spec = loader.load_release_spec_with_env_precedence("config/release.yaml").await?;
+let spec = loader.load_release_spec("config/release.yaml").await?;
 ```
+
+The loader rejects unknown keys (the error names the key) and fails on `${VAR}` references to unset variables; see [Release YAML validation](installation.md#release-yaml-validation).
 
 ### Environment Variable Precedence
 
-Environment variables override file configuration:
+The `PLEXSPACES_*` overrides are applied afterwards by `plexspaces_common::config_manager::initialize(&mut spec)` (the CLI `start` command calls it), and win over file values:
 
 ```bash
 # Set environment variables
 export PLEXSPACES_NODE_ID=node1
 export PLEXSPACES_GRPC_ADDRESS=0.0.0.0:8000
 export PLEXSPACES_CLUSTER_NAME=my-cluster
-export PLEXSPACES_JWT_SECRET=my-secret-key
-
-# Load config (env vars override file values)
-let spec = loader.load_release_spec_with_env_precedence("config/release.yaml").await?;
+export PLEXSPACES_JWT_PRIVATE_KEY_FILE=./certs/jwt-es256.pem
 ```
+
+The JWT key variables are consulted only when neither `private_key_pem` nor `private_key_file` is set in the file ([Key Management](security.md#key-management)).
 
 ### Environment Variable Substitution
 
-Use `${VAR_NAME}` or `${VAR_NAME:-default}` in YAML:
+Use `${VAR_NAME}` or `${VAR_NAME:-default}` in YAML (the default must be non-empty and substitutions cannot be nested):
 
 ```yaml
 node:
   id: "${PLEXSPACES_NODE_ID:-node1}"
   listen_address: "${PLEXSPACES_LISTEN_ADDR:-0.0.0.0:8000}"
-  cluster_name: "${PLEXSPACES_CLUSTER_NAME:-}"
 
 runtime:
   security:
     jwt:
-      secret: "${JWT_SECRET}"  # Required - no default
-      issuer: "${JWT_ISSUER:-https://auth.example.com}"
+      private_key_file: "${JWT_KEY_FILE}"  # Required - no default
+      issuer: "${JWT_ISSUER:-https://auth.example.com}"  # Not enforced on validation
 ```
 
 ### Security Validation
 
-The config loader validates that secrets are not hardcoded:
-
-```rust
-// ❌ This will fail validation:
-// secret: "hardcoded-secret-key"
-
-// ✅ This passes validation:
-// secret: "${JWT_SECRET}"
-```
+HS256 secrets are not supported: there is no `jwt.secret` key (a leftover one fails the config load), and with authentication enabled the node refuses to start if `PLEXSPACES_JWT_SECRET` is set, whether or not `enable_jwt` is true (an empty value counts as unset). With authentication on, the node also requires the ES256 key whatever `enable_jwt` says, because node-to-node tokens use it. Provide the key as a file (`private_key_file` / `PLEXSPACES_JWT_PRIVATE_KEY_FILE`) or inline PEM (`PLEXSPACES_JWT_PRIVATE_KEY`); keep the PEM out of version control. A key set in the release file wins over the environment variables ([Key Management](security.md#key-management)).
 
 ## Best Practices
 
@@ -465,7 +456,7 @@ sqlx::query("SELECT * FROM table WHERE id = $1")
 runtime:
   security:
     jwt:
-      secret: "${JWT_SECRET}"  # From environment
+      private_key_file: "${JWT_KEY_FILE}"  # From environment
 ```
 
 **❌ Bad:**
@@ -473,7 +464,7 @@ runtime:
 runtime:
   security:
     jwt:
-      secret: "hardcoded-secret"  # Will fail validation
+      private_key_pem: "-----BEGIN PRIVATE KEY-----..."  # Never inline key material in config
 ```
 
 ### 5. Propagate RequestContext Through Call Chain

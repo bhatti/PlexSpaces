@@ -67,64 +67,66 @@ pub struct MtlsConfig {
 ///
 /// ## Purpose
 /// Configuration for JWT authentication for user-facing APIs.
-/// Supports both symmetric (HS256) and asymmetric (RS256) algorithms.
+/// Tokens are signed and verified with an ES256 (ECDSA P-256) key; HS256 shared
+/// secrets are not supported.
 ///
 /// ## Security Best Practices
-/// - Secret should be from environment variable, never in config file
-/// - Use JWKS for distributed authentication (RS256)
+/// - Prefer a key file (`private_key_file`) or the PLEXSPACES_JWT_PRIVATE_KEY(_FILE) environment
+///    variables. An inline PEM (`private_key_pem`) is a supported field; keep a config that
+///    contains one out of version control.
 /// - Extract tenant_id from JWT claims for multi-tenant isolation
-/// - Token TTL should be short (15 minutes default)
+/// - This message has no TTL fields: token lifetimes are chosen by whoever issues the token.
+///
+/// ## Wire contract
+/// The message carries no `reserved` entries (pre-release rule: no backward compatibility in
+/// protos), so serialized `JwtConfig` data and the SDK wire codecs follow this file.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct JwtConfig {
-    /// Enable JWT authentication (default: true)
+    /// Enable JWT authentication (default: true). Only selects whether startup validation
+    /// demands a key: with authentication on, node startup requires a persistent ES256 key
+    /// whatever this says, because node-to-node tokens are signed with it as well.
     #[prost(bool, tag="1")]
     pub enable_jwt: bool,
-    /// JWT secret (for HS256) - should be from env var, not config file
-    /// Security: Leave empty in config, set via PLEXSPACES_JWT_SECRET env var
+    /// JWT issuer (e.g., "<https://auth.example.com">). Accepted but not enforced: tokens are
+    /// not checked against it.
     #[prost(string, tag="2")]
-    pub secret: ::prost::alloc::string::String,
-    /// JWT issuer (e.g., "<https://auth.example.com">)
-    #[prost(string, tag="3")]
     pub issuer: ::prost::alloc::string::String,
-    /// JWKS endpoint for key validation (for RS256)
-    /// If provided, uses RS256 with JWKS validation instead of HS256
-    #[prost(string, tag="4")]
+    /// JWKS endpoint for external key validation. Accepted but not enforced: external JWKS
+    /// validation is not implemented.
+    #[prost(string, tag="3")]
     pub jwks_url: ::prost::alloc::string::String,
-    /// Allowed JWT audiences
-    #[prost(string, repeated, tag="5")]
+    /// Allowed JWT audiences. Accepted but not enforced: the `aud` claim is not checked.
+    #[prost(string, repeated, tag="4")]
     pub allowed_audiences: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Token TTL (default: 15 minutes)
-    #[prost(message, optional, tag="6")]
-    pub token_ttl: ::core::option::Option<::prost_types::Duration>,
-    /// Refresh token TTL (default: 7 days)
-    #[prost(message, optional, tag="7")]
-    pub refresh_token_ttl: ::core::option::Option<::prost_types::Duration>,
-    /// JWT claim name for tenant_id extraction (default: "tenant_id")
-    #[prost(string, tag="8")]
-    pub tenant_id_claim: ::prost::alloc::string::String,
-    /// JWT claim name for user_id extraction (default: "sub")
-    #[prost(string, tag="9")]
-    pub user_id_claim: ::prost::alloc::string::String,
-    // ─── ES256 Asymmetric JWT (preferred over HS256 secret) ─────────────
-    // When configured, ES256 is used for both signing and verification.
-    // If only `secret` is set, falls back to HS256 (legacy mode).
+    // Token lifetimes are chosen by whoever issues the token, and the tenant and user claims
+    // are always "tenant_id" and "sub"; there are no config fields for them.
 
-    /// Algorithm: "ES256" (default, auto-selected when private_key_pem is set) or "HS256"
-    #[prost(string, tag="10")]
-    pub algorithm: ::prost::alloc::string::String,
-    /// EC P-256 private key in PEM format (for signing).
-    /// Security: Never store in config — set via PLEXSPACES_JWT_PRIVATE_KEY env var
-    /// or point to a file via PLEXSPACES_JWT_PRIVATE_KEY_FILE.
-    #[prost(string, tag="11")]
+    // ─── ES256 asymmetric JWT (the only supported scheme) ───────────────
+    // ES256 is used for both signing and verification. With authentication enabled the node
+    // needs a persistent key from one of the two fields below (or the matching environment
+    // variables); an ephemeral key is never used, because it would differ per node and per
+    // restart. If either field is set here the environment variables are ignored; otherwise
+    // PLEXSPACES_JWT_PRIVATE_KEY and PLEXSPACES_JWT_PRIVATE_KEY_FILE are read. If both end up
+    // set, the PEM wins and a warning is logged.
+
+    /// EC P-256 private key in PEM format (for signing). Supported here, but a key in a config
+    /// file is only as safe as the file: in production take it from a secret store or the
+    /// PLEXSPACES_JWT_PRIVATE_KEY environment variable.
+    #[prost(string, tag="5")]
     pub private_key_pem: ::prost::alloc::string::String,
-    /// Path to EC P-256 private key file. Auto-generates key if file doesn't exist.
-    /// Set via PLEXSPACES_JWT_PRIVATE_KEY_FILE env var or config.
-    #[prost(string, tag="12")]
+    /// Path to the EC P-256 private key file (PLEXSPACES_JWT_PRIVATE_KEY_FILE when empty). A
+    /// missing file is generated and saved with mode 0600 on first start only by a node without
+    /// seed nodes (nodes starting at once on a shared path converge on one key). With
+    /// authentication on and seed nodes configured, a missing file stops startup naming the
+    /// path. Every node of a cluster must use the same key, so mount one shared file (a
+    /// Kubernetes Secret) rather than letting each node generate its own.
+    #[prost(string, tag="6")]
     pub private_key_file: ::prost::alloc::string::String,
-    /// Whether to auto-generate an ES256 key pair on startup when no key is configured.
-    /// Default: true (dev-friendly). Set to false in production to enforce explicit keys.
-    #[prost(bool, tag="13")]
+    /// Whether to generate an ephemeral in-memory ES256 key pair when no key is configured.
+    /// Default: false. Honoured only when authentication is disabled (local development);
+    /// it is never honoured with authentication enabled, where a missing key stops startup.
+    #[prost(bool, tag="7")]
     pub auto_generate_key: bool,
 }
 /// OIDC provider configuration for dashboard OAuth login.
@@ -159,31 +161,32 @@ pub struct OidcConfig {
     /// Default tenant_id for users without a tenant claim
     #[prost(string, tag="9")]
     pub default_tenant_id: ::prost::alloc::string::String,
+    /// User group -> namespaces its members may reach (names or "*"). Groups are the ones stored
+    /// on the user record (set with SetUserGrants), not the IdP's groups claim. At each login the
+    /// token's namespaces are the user's allowed_namespaces united with the entries of every
+    /// stored group of the user; the union is not stored. Entries are validated and normalized
+    /// at config load.
+    #[prost(map="string, message", tag="10")]
+    pub group_namespaces: ::std::collections::HashMap<::prost::alloc::string::String, NamespaceList>,
 }
-/// API key for service authentication
+/// A list of namespace names or "*" (proto3 map values cannot be repeated fields).
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ApiKey {
-    #[prost(string, tag="1")]
-    pub id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub name: ::prost::alloc::string::String,
-    #[prost(string, tag="3")]
-    pub description: ::prost::alloc::string::String,
-    /// Hash of the actual key
-    #[prost(string, tag="4")]
-    pub key_hash: ::prost::alloc::string::String,
-    #[prost(string, repeated, tag="5")]
-    pub scopes: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    #[prost(message, optional, tag="6")]
-    pub expires_at: ::core::option::Option<::prost_types::Timestamp>,
-    #[prost(message, optional, tag="7")]
-    pub last_used: ::core::option::Option<::prost_types::Timestamp>,
-    /// Note: user_id field removed - API keys are service-scoped, not user-scoped
-    #[prost(message, optional, tag="8")]
-    pub metadata: ::core::option::Option<super::super::common::v1::Metadata>,
+pub struct NamespaceList {
+    /// At most 64 entries, each "*" or a namespace name (see User.allowed_namespaces).
+    #[prost(string, repeated, tag="1")]
+    pub namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
-/// Audit log entry
+/// Audit log entry.
+///
+/// PLANNED, NOT SERVED (decision 2026-11-02): no RPC serves this message and nothing writes it.
+/// AuditLogEntry, GetAuditLogsRequest and GetAuditLogsResponse are the draft contract for a
+/// future audit log, kept because the feature is wanted but not yet designed. The real design
+/// (PROJECT_TRACKER.md TODO "Design a real audit log") must be append-only, per-tenant,
+/// record who / what / when / outcome, have a retention policy and a tenant-scoped query API;
+/// the fields below (service_id, ip_address, user_agent, ...) may change when it is designed.
+/// The earlier AuthenticateService* / AuthenticateApi* drafts were deleted: tokens are signed
+/// JWTs validated by the tower layer, so no authentication RPC exists or is planned.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AuditLogEntry {
@@ -212,118 +215,7 @@ pub struct AuditLogEntry {
     #[prost(map="string, message", tag="11")]
     pub details: ::std::collections::HashMap<::prost::alloc::string::String, ::prost_types::Value>,
 }
-// Requests and responses
-
-/// Service-to-service authentication (mTLS)
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct AuthenticateServiceRequest {
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub service_id: ::prost::alloc::string::String,
-    /// Client certificate
-    #[prost(bytes="vec", tag="3")]
-    pub certificate: ::prost::alloc::vec::Vec<u8>,
-    /// Signature of challenge
-    #[prost(bytes="vec", tag="4")]
-    pub signature: ::prost::alloc::vec::Vec<u8>,
-}
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct AuthenticateServiceResponse {
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(message, optional, tag="2")]
-    pub identity: ::core::option::Option<ServiceIdentity>,
-    /// Short-lived token for subsequent requests
-    #[prost(string, tag="3")]
-    pub token: ::prost::alloc::string::String,
-    #[prost(message, optional, tag="4")]
-    pub expires_at: ::core::option::Option<::prost_types::Timestamp>,
-}
-/// API authentication (JWT)
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct AuthenticateApiRequest {
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub jwt_token: ::prost::alloc::string::String,
-}
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct AuthenticateApiResponse {
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    /// Service ID from JWT claims
-    #[prost(string, tag="2")]
-    pub service_id: ::prost::alloc::string::String,
-    /// Scopes from JWT claims
-    #[prost(string, repeated, tag="3")]
-    pub scopes: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    #[prost(message, optional, tag="4")]
-    pub expires_at: ::core::option::Option<::prost_types::Timestamp>,
-}
-/// API key management
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CreateApiKeyRequest {
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub name: ::prost::alloc::string::String,
-    #[prost(string, tag="3")]
-    pub description: ::prost::alloc::string::String,
-    #[prost(string, repeated, tag="4")]
-    pub scopes: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    #[prost(message, optional, tag="5")]
-    pub expires_in: ::core::option::Option<::prost_types::Duration>,
-}
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CreateApiKeyResponse {
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(message, optional, tag="2")]
-    pub api_key: ::core::option::Option<ApiKey>,
-    /// Only returned on creation
-    #[prost(string, tag="3")]
-    pub key: ::prost::alloc::string::String,
-}
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct RevokeApiKeyRequest {
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(string, tag="2")]
-    pub key_id: ::prost::alloc::string::String,
-}
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct RevokeApiKeyResponse {
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-}
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ListApiKeysRequest {
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(message, optional, tag="2")]
-    pub page_request: ::core::option::Option<super::super::common::v1::PageRequest>,
-}
-#[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ListApiKeysResponse {
-    #[prost(string, tag="1")]
-    pub request_id: ::prost::alloc::string::String,
-    #[prost(message, repeated, tag="2")]
-    pub api_keys: ::prost::alloc::vec::Vec<ApiKey>,
-    #[prost(message, optional, tag="3")]
-    pub page_response: ::core::option::Option<super::super::common::v1::PageResponse>,
-}
-/// Audit logs
+/// Audit log query. PLANNED, NOT SERVED: see AuditLogEntry.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetAuditLogsRequest {
@@ -343,6 +235,7 @@ pub struct GetAuditLogsRequest {
     #[prost(message, optional, tag="7")]
     pub page_request: ::core::option::Option<super::super::common::v1::PageRequest>,
 }
+/// Audit log query result. PLANNED, NOT SERVED: see AuditLogEntry.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetAuditLogsResponse {
@@ -381,10 +274,11 @@ pub struct User {
     /// Last update timestamp
     #[prost(message, optional, tag="8")]
     pub updated_at: ::core::option::Option<::prost_types::Timestamp>,
-    /// Roles from OIDC claims
+    /// Roles of the user. Changed only with SetUserGrants.
     #[prost(string, repeated, tag="9")]
     pub roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Groups from OIDC claims
+    /// Groups of the user (the key of oidc.group_namespaces and the match of oidc.admin_groups,
+    /// not the IdP's groups claim). Changed only with SetUserGrants.
     #[prost(string, repeated, tag="10")]
     pub groups: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Avatar URL from OIDC profile
@@ -396,6 +290,13 @@ pub struct User {
     /// OIDC subject identifier from provider
     #[prost(string, tag="13")]
     pub provider_sub: ::prost::alloc::string::String,
+    /// Namespaces of the tenant this user may reach: namespace names or "*" (all). Empty = none.
+    /// Caps every token minted for this user and, at OIDC login, is united with the namespaces
+    /// mapped from the user's stored groups. Changed only with SetUserGrants.
+    /// At most 64 entries, each "*" or a namespace name (1 to 128 characters of \[A-Za-z0-9._-\],
+    /// not only dots; the dots-only rule is enforced by plexspaces_common::scope_names).
+    #[prost(string, repeated, tag="14")]
+    pub allowed_namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 // Request/Response for OAuth user operations
 
@@ -422,12 +323,17 @@ pub struct GetOrCreateByEmailRequest {
     /// OIDC subject ID
     #[prost(string, tag="7")]
     pub provider_sub: ::prost::alloc::string::String,
-    /// Roles from OIDC claims
+    /// Roles of a newly created user (an existing user keeps its roles).
     #[prost(string, repeated, tag="8")]
     pub roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Groups from OIDC claims
+    /// Groups of a newly created user (an existing user keeps its groups).
     #[prost(string, repeated, tag="9")]
     pub groups: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Namespaces granted to a newly created user (see User.allowed_namespaces). The RPC is
+    /// closed to remote callers; only in-process provisioning sets this. Same entry rule and
+    /// 64-entry bound as User.allowed_namespaces.
+    #[prost(string, repeated, tag="10")]
+    pub allowed_namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -454,11 +360,7 @@ pub struct UpdateUserRequest {
     pub display_name: ::prost::alloc::string::String,
     #[prost(bool, optional, tag="4")]
     pub admin: ::core::option::Option<bool>,
-    #[prost(string, repeated, tag="5")]
-    pub roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    #[prost(string, repeated, tag="6")]
-    pub groups: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    #[prost(string, tag="7")]
+    #[prost(string, tag="5")]
     pub avatar_url: ::prost::alloc::string::String,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -469,6 +371,38 @@ pub struct UpdateUserResponse {
     #[prost(message, optional, tag="2")]
     pub user: ::core::option::Option<User>,
 }
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetUserGrantsRequest {
+    #[prost(string, tag="1")]
+    pub request_id: ::prost::alloc::string::String,
+    /// User whose grants are replaced. Must belong to the caller's tenant (the system scope may
+    /// name any user).
+    #[prost(string, tag="2")]
+    pub user_id: ::prost::alloc::string::String,
+    /// Each list REPLACES the stored one; an empty list clears it.
+    #[prost(string, repeated, tag="3")]
+    pub roles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag="4")]
+    pub groups: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Namespace names or "*". Every entry must be allowed by the caller, else the request is
+    /// refused. Same entry rule and 64-entry bound as User.allowed_namespaces.
+    #[prost(string, repeated, tag="5")]
+    pub allowed_namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetUserGrantsResponse {
+    #[prost(string, tag="1")]
+    pub request_id: ::prost::alloc::string::String,
+    /// The user with the stored (normalized) grants.
+    #[prost(message, optional, tag="2")]
+    pub user: ::core::option::Option<User>,
+    /// API tokens of the user revoked because their namespaces are no longer covered by the
+    /// user's allowed namespaces.
+    #[prost(int32, tag="3")]
+    pub revoked_api_tokens: i32,
+}
 /// First-class tenant entity. Created automatically on first OIDC login for a tenant slug.
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -477,6 +411,11 @@ pub struct Tenant {
     #[prost(string, tag="1")]
     pub tenant_id: ::prost::alloc::string::String,
     /// URL-safe slug, unique. Derived from OIDC org claim or config default_tenant_id.
+    /// Rule (shared with every door that names a tenant): 1 to 128 characters of \[A-Za-z0-9._-\],
+    /// not only dots, and not a name the platform keeps for itself (plexspaces-node, __other__,
+    /// system, plexspaces; compared ignoring case; with authentication on, also the no-auth
+    /// tenant). The reserved-name rule cannot be a pattern; plexspaces_common::scope_names is the
+    /// authority and a violation is INVALID_ARGUMENT.
     #[prost(string, tag="2")]
     pub slug: ::prost::alloc::string::String,
     /// Human-readable display name
@@ -524,6 +463,11 @@ pub struct ApiToken {
     /// Stored so validation does not require a users table JOIN on every request.
     #[prost(bool, tag="11")]
     pub is_admin: bool,
+    /// Namespaces the token reaches: namespace names or "*" (all). Empty = none. Capped at
+    /// creation by the minter's and the owner's namespaces. Same entry rule and 64-entry bound as
+    /// User.allowed_namespaces.
+    #[prost(string, repeated, tag="12")]
+    pub namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// Paginated user listing request. Admins can filter across all tenants.
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -580,6 +524,11 @@ pub struct CreateApiTokenRequest {
     /// TTL for the token. Defaults to 100× the session JWT TTL if unset.
     #[prost(message, optional, tag="4")]
     pub ttl: ::core::option::Option<::prost_types::Duration>,
+    /// Namespaces the token may reach: namespace names or "*" (all). Empty = none (fail closed).
+    /// Every entry must be allowed by the caller, else the request is refused. Same entry rule
+    /// and 64-entry bound as User.allowed_namespaces.
+    #[prost(string, repeated, tag="5")]
+    pub namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -625,35 +574,6 @@ pub struct ListApiTokensResponse {
     #[prost(message, optional, tag="3")]
     pub page: ::core::option::Option<super::super::common::v1::PageResponse>,
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.security.v1.tonic.rs");
 // @@protoc_insertion_point(module)

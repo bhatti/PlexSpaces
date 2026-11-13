@@ -205,5 +205,5 @@ Key files:
 ## References
 
 - [Ray Entity Recognition Example](https://docs.ray.io/en/latest/ray-overview/examples/entity-recognition-with-llms/README.html)
-- [ConfigBootstrap Documentation](../../../crates/node/src/config_bootstrap.rs)
-- [CoordinationComputeTracker](../../../crates/node/src/coordination_compute_tracker.rs)
+- [ConfigBootstrap Documentation](../../../../crates/node/src/config/bootstrap.rs)
+- [CoordinationComputeTracker](../../../../crates/node/src/metrics_helper.rs)

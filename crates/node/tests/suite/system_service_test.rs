@@ -19,6 +19,7 @@
 //! Unit tests for SystemService implementation
 
 use plexspaces_node::{Node, NodeBuilder};
+use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_proto::system::v1::system_service_server::SystemService;
 use plexspaces_proto::system::v1::{
     CreateBackupRequest, GetConfigRequest, GetDetailedHealthRequest, GetHealthRequest,
@@ -26,34 +27,63 @@ use plexspaces_proto::system::v1::{
     GetSystemInfoRequest, ListBackupsRequest, LivenessProbeRequest, ReadinessProbeRequest,
     StartupProbeRequest,
 };
+use plexspaces_proto::system::v1::system_service_client::SystemServiceClient;
+use plexspaces_proto::system::v1::ShutdownRequest;
+use plexspaces_service_traits::NodeShutdown;
+use plexspaces_services::host_metrics::HostMetricsSampler;
 use plexspaces_services::system_service::SystemServiceImpl;
 use std::sync::Arc;
 use tonic::Request;
 
+use super::grpc_auth_startup_tests::reserve_free_port;
+use super::test_helpers::{start_node_until_listening, HANG_GUARD};
+
 /// Helper to create a test node
-async fn create_test_node() -> Arc<Node> {
-    Arc::new(NodeBuilder::new("test-node").build().await)
+async fn create_test_node() -> (TestDb, Arc<Node>) {
+    let test_db = TestDb::new();
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
+    (test_db, Arc::new(node))
 }
 
 /// Helper to create a SystemService with node
-async fn create_system_service_with_node() -> (SystemServiceImpl, Arc<Node>) {
-    let node = create_test_node().await;
+async fn create_system_service_with_node() -> (TestDb, SystemServiceImpl, Arc<Node>) {
+    let (test_db, node) = create_test_node().await;
     let (health_reporter, _) = plexspaces_actor::PlexSpacesHealthReporter::new();
     let health_reporter = Arc::new(health_reporter);
-    let service = SystemServiceImpl::new(health_reporter);
-    (service, node)
+    let service = SystemServiceImpl::new(
+        health_reporter,
+        Arc::new(HostMetricsSampler::new()),
+        node.clone(),
+    );
+    (test_db, service, node)
+}
+
+/// A shutdown trigger for tests that never call `Shutdown`.
+struct UnusedShutdown;
+
+impl NodeShutdown for UnusedShutdown {
+    fn shutdown_in_background(&self) -> bool {
+        unreachable!("these tests do not call Shutdown")
+    }
 }
 
 /// Helper to create a SystemService without node
 fn create_system_service_without_node() -> SystemServiceImpl {
     let (health_reporter, _) = plexspaces_actor::PlexSpacesHealthReporter::new();
     let health_reporter = Arc::new(health_reporter);
-    SystemServiceImpl::new(health_reporter)
+    SystemServiceImpl::new(
+        health_reporter,
+        Arc::new(HostMetricsSampler::new()),
+        Arc::new(UnusedShutdown),
+    )
 }
 
 #[tokio::test]
 async fn test_get_system_info() {
-    let (service, _node) = create_system_service_with_node().await;
+    let (_db, service, _node) = create_system_service_with_node().await;
 
     let request = Request::new(GetSystemInfoRequest {
         request_id: ulid::Ulid::new().to_string(),
@@ -88,7 +118,7 @@ async fn test_get_system_info_without_node() {
 
 #[tokio::test]
 async fn test_get_metrics() {
-    let (service, _node) = create_system_service_with_node().await;
+    let (_db, service, _node) = create_system_service_with_node().await;
 
     let request = Request::new(GetMetricsRequest {
         request_id: ulid::Ulid::new().to_string(),
@@ -97,17 +127,23 @@ async fn test_get_metrics() {
         interval: None,
     });
 
-    let response = service.get_metrics(request).await;
-    assert!(response.is_ok());
+    let inner = service.get_metrics(request).await.expect("get_metrics").into_inner();
 
-    let response = response.unwrap();
-    let inner = response.into_inner();
-    assert!(!inner.metrics.is_empty());
+    ulid::Ulid::from_string(&inner.request_id).expect("request_id is a ULID");
+    assert_eq!(inner.metrics.len(), 1, "one SystemMetrics for this machine");
+    let metrics = &inner.metrics[0];
+    let memory = metrics.memory.as_ref().expect("host memory is always measurable");
+    assert!(memory.total_mb > 0);
+    assert!(memory.used_mb <= memory.total_mb);
+    assert!((0.0..=100.0).contains(&memory.usage_percent), "{}", memory.usage_percent);
+    // This service has no view of actors, so it sets no component counters.
+    assert!(metrics.components.is_none());
+    assert!(metrics.timestamp.as_ref().expect("timestamp").seconds > 0);
 }
 
 #[tokio::test]
 async fn test_get_config() {
-    let (service, _node) = create_system_service_with_node().await;
+    let (_db, service, _node) = create_system_service_with_node().await;
 
     let request = Request::new(GetConfigRequest {
         request_id: ulid::Ulid::new().to_string(),
@@ -125,7 +161,7 @@ async fn test_get_config() {
 
 #[tokio::test]
 async fn test_get_config_with_pattern() {
-    let (service, _node) = create_system_service_with_node().await;
+    let (_db, service, _node) = create_system_service_with_node().await;
 
     let request = Request::new(GetConfigRequest {
         request_id: ulid::Ulid::new().to_string(),
@@ -291,7 +327,7 @@ async fn test_get_logs() {
 
 #[tokio::test]
 async fn test_set_config() {
-    let (service, _node) = create_system_service_with_node().await;
+    let (_db, service, _node) = create_system_service_with_node().await;
 
     use plexspaces_proto::prost_types::Value;
     use plexspaces_proto::system::v1::{ConfigSetting, SetConfigRequest};
@@ -319,4 +355,53 @@ async fn test_set_config() {
     let response = service.set_config(request).await;
     // This might fail if validation is strict, but should not panic
     let _ = response;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn the_shutdown_rpc_is_accepted_and_the_started_node_shuts_down_once_in_the_background() {
+    let db = TestDb::new();
+    let port = reserve_free_port();
+    let node = Arc::new(
+        NodeBuilder::new("shutdown-rpc-node")
+            .with_shared_db_connection_string(db.url())
+            .with_listen_addr(format!("127.0.0.1:{port}"))
+            .with_auth_disabled()
+            .build()
+            .await,
+    );
+    let _running = start_node_until_listening(node.clone()).await.expect("the node starts");
+    assert_eq!(node.shutdown_result(), None, "nothing has asked the node to stop");
+    let mut client = SystemServiceClient::connect(format!("http://127.0.0.1:{port}"))
+        .await
+        .expect("the node accepts gRPC connections");
+
+    let response = client
+        .shutdown(ShutdownRequest { request_id: "shutdown-1".to_string(), ..Default::default() })
+        .await
+        .expect("Shutdown is accepted")
+        .into_inner();
+
+    assert!(response.accepted);
+    assert_eq!(response.request_id, "shutdown-1");
+    assert!(response.message.starts_with("Shutdown accepted; "), "{}", response.message);
+    // The call answered without waiting for the node; this joins the sequence it started.
+    tokio::time::timeout(HANG_GUARD, node.shutdown(HANG_GUARD))
+        .await
+        .expect("the shutdown did not finish")
+        .expect("the shutdown succeeded");
+    assert_eq!(node.shutdown_result(), Some(Ok(())));
+    let reporter = node.health_reporter().await.expect("health reporter");
+    assert!(reporter.is_shutting_down().await, "the node went NOT_SERVING");
+
+    // A second call is accepted too and starts no second sequence.
+    let service = SystemServiceImpl::new(reporter, Arc::new(HostMetricsSampler::new()), node.clone());
+    let again = service
+        .shutdown(Request::new(ShutdownRequest::default()))
+        .await
+        .expect("a repeated Shutdown is accepted")
+        .into_inner();
+    assert!(again.accepted);
+    assert!(again.message.contains("already in progress or finished"), "{}", again.message);
+    assert_eq!(node.shutdown_result(), Some(Ok(())), "the stored result is unchanged");
 }

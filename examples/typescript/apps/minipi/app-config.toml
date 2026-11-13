@@ -13,9 +13,7 @@
 # NOTE: args MUST include role = "..." so the TypeScript SDK dispatch table (ActorRouter)
 # routes each supervisor child to the correct actor class.
 
-name = "ts-minipi"
 version = "1.0.0"
-tenant_id = "default"
 
 [supervisor]
 strategy = "one_for_one"
@@ -208,3 +206,9 @@ facets = [
   { type = "virtual_actor", priority = 100, config = { idle_timeout = "60m" } },
   { type = "metrics", priority = 80 }
 ]
+
+# Outbound HTTP link used by the llm_gateway actor to reach Ollama. http-fetch only reaches
+# declared links, and "ollama" must also be defined under runtime.service_links in the
+# release config (release.yaml / release-auth.yaml); deploy is rejected otherwise.
+[[required_service_links]]
+link_name = "ollama"

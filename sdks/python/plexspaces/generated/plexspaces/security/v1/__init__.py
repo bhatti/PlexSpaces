@@ -102,70 +102,67 @@ class JwtConfig(betterproto.Message):
 
      ## Purpose
      Configuration for JWT authentication for user-facing APIs.
-     Supports both symmetric (HS256) and asymmetric (RS256) algorithms.
+     Tokens are signed and verified with an ES256 (ECDSA P-256) key; HS256 shared
+     secrets are not supported.
 
      ## Security Best Practices
-     - Secret should be from environment variable, never in config file
-     - Use JWKS for distributed authentication (RS256)
+     - Prefer a key file (`private_key_file`) or the PLEXSPACES_JWT_PRIVATE_KEY(_FILE) environment
+       variables. An inline PEM (`private_key_pem`) is a supported field; keep a config that
+       contains one out of version control.
      - Extract tenant_id from JWT claims for multi-tenant isolation
-     - Token TTL should be short (15 minutes default)
+     - This message has no TTL fields: token lifetimes are chosen by whoever issues the token.
+
+     ## Wire contract
+     The message carries no `reserved` entries (pre-release rule: no backward compatibility in
+     protos), so serialized `JwtConfig` data and the SDK wire codecs follow this file.
     """
 
     enable_jwt: bool = betterproto.bool_field(1)
-    """Enable JWT authentication (default: true)"""
-
-    secret: str = betterproto.string_field(2)
     """
-    JWT secret (for HS256) - should be from env var, not config file
-     Security: Leave empty in config, set via PLEXSPACES_JWT_SECRET env var
+    Enable JWT authentication (default: true). Only selects whether startup validation
+     demands a key: with authentication on, node startup requires a persistent ES256 key
+     whatever this says, because node-to-node tokens are signed with it as well.
     """
 
-    issuer: str = betterproto.string_field(3)
-    """JWT issuer (e.g., "https://auth.example.com")"""
-
-    jwks_url: str = betterproto.string_field(4)
+    issuer: str = betterproto.string_field(2)
     """
-    JWKS endpoint for key validation (for RS256)
-     If provided, uses RS256 with JWKS validation instead of HS256
+    JWT issuer (e.g., "https://auth.example.com"). Accepted but not enforced: tokens are
+     not checked against it.
     """
 
-    allowed_audiences: List[str] = betterproto.string_field(5)
-    """Allowed JWT audiences"""
-
-    token_ttl: timedelta = betterproto.message_field(6)
-    """Token TTL (default: 15 minutes)"""
-
-    refresh_token_ttl: timedelta = betterproto.message_field(7)
-    """Refresh token TTL (default: 7 days)"""
-
-    tenant_id_claim: str = betterproto.string_field(8)
-    """JWT claim name for tenant_id extraction (default: "tenant_id")"""
-
-    user_id_claim: str = betterproto.string_field(9)
-    """JWT claim name for user_id extraction (default: "sub")"""
-
-    algorithm: str = betterproto.string_field(10)
+    jwks_url: str = betterproto.string_field(3)
     """
-    Algorithm: "ES256" (default, auto-selected when private_key_pem is set) or "HS256"
+    JWKS endpoint for external key validation. Accepted but not enforced: external JWKS
+     validation is not implemented.
     """
 
-    private_key_pem: str = betterproto.string_field(11)
+    allowed_audiences: List[str] = betterproto.string_field(4)
     """
-    EC P-256 private key in PEM format (for signing).
-     Security: Never store in config — set via PLEXSPACES_JWT_PRIVATE_KEY env var
-     or point to a file via PLEXSPACES_JWT_PRIVATE_KEY_FILE.
+    Allowed JWT audiences. Accepted but not enforced: the `aud` claim is not checked.
     """
 
-    private_key_file: str = betterproto.string_field(12)
+    private_key_pem: str = betterproto.string_field(5)
     """
-    Path to EC P-256 private key file. Auto-generates key if file doesn't exist.
-     Set via PLEXSPACES_JWT_PRIVATE_KEY_FILE env var or config.
+    EC P-256 private key in PEM format (for signing). Supported here, but a key in a config
+     file is only as safe as the file: in production take it from a secret store or the
+     PLEXSPACES_JWT_PRIVATE_KEY environment variable.
     """
 
-    auto_generate_key: bool = betterproto.bool_field(13)
+    private_key_file: str = betterproto.string_field(6)
     """
-    Whether to auto-generate an ES256 key pair on startup when no key is configured.
-     Default: true (dev-friendly). Set to false in production to enforce explicit keys.
+    Path to the EC P-256 private key file (PLEXSPACES_JWT_PRIVATE_KEY_FILE when empty). A
+     missing file is generated and saved with mode 0600 on first start only by a node without
+     seed nodes (nodes starting at once on a shared path converge on one key). With
+     authentication on and seed nodes configured, a missing file stops startup naming the
+     path. Every node of a cluster must use the same key, so mount one shared file (a
+     Kubernetes Secret) rather than letting each node generate its own.
+    """
+
+    auto_generate_key: bool = betterproto.bool_field(7)
+    """
+    Whether to generate an ephemeral in-memory ES256 key pair when no key is configured.
+     Default: false. Honoured only when authentication is disabled (local development);
+     it is never honoured with authentication enabled, where a missing key stops startup.
     """
 
 
@@ -209,24 +206,44 @@ class OidcConfig(betterproto.Message):
     default_tenant_id: str = betterproto.string_field(9)
     """Default tenant_id for users without a tenant claim"""
 
+    group_namespaces: Dict[str, "NamespaceList"] = betterproto.map_field(
+        10, betterproto.TYPE_STRING, betterproto.TYPE_MESSAGE
+    )
+    """
+    User group -> namespaces its members may reach (names or "*"). Groups are the ones stored
+     on the user record (set with SetUserGrants), not the IdP's groups claim. At each login the
+     token's namespaces are the user's allowed_namespaces united with the entries of every
+     stored group of the user; the union is not stored. Entries are validated and normalized
+     at config load.
+    """
+
 
 @dataclass(eq=False, repr=False)
-class ApiKey(betterproto.Message):
-    """API key for service authentication"""
+class NamespaceList(betterproto.Message):
+    """
+    A list of namespace names or "*" (proto3 map values cannot be repeated fields).
+    """
 
-    id: str = betterproto.string_field(1)
-    name: str = betterproto.string_field(2)
-    description: str = betterproto.string_field(3)
-    key_hash: str = betterproto.string_field(4)
-    scopes: List[str] = betterproto.string_field(5)
-    expires_at: datetime = betterproto.message_field(6)
-    last_used: datetime = betterproto.message_field(7)
-    metadata: "__common_v1__.Metadata" = betterproto.message_field(8)
+    namespaces: List[str] = betterproto.string_field(1)
+    """
+    At most 64 entries, each "*" or a namespace name (see User.allowed_namespaces).
+    """
 
 
 @dataclass(eq=False, repr=False)
 class AuditLogEntry(betterproto.Message):
-    """Audit log entry"""
+    """
+    Audit log entry.
+
+     PLANNED, NOT SERVED (decision 2026-11-02): no RPC serves this message and nothing writes it.
+     AuditLogEntry, GetAuditLogsRequest and GetAuditLogsResponse are the draft contract for a
+     future audit log, kept because the feature is wanted but not yet designed. The real design
+     (PROJECT_TRACKER.md TODO "Design a real audit log") must be append-only, per-tenant,
+     record who / what / when / outcome, have a retention policy and a tenant-scoped query API;
+     the fields below (service_id, ip_address, user_agent, ...) may change when it is designed.
+     The earlier AuthenticateService* / AuthenticateApi* drafts were deleted: tokens are signed
+     JWTs validated by the tower layer, so no authentication RPC exists or is planned.
+    """
 
     id: str = betterproto.string_field(1)
     timestamp: datetime = betterproto.message_field(2)
@@ -244,84 +261,8 @@ class AuditLogEntry(betterproto.Message):
 
 
 @dataclass(eq=False, repr=False)
-class AuthenticateServiceRequest(betterproto.Message):
-    """Service-to-service authentication (mTLS)"""
-
-    request_id: str = betterproto.string_field(1)
-    service_id: str = betterproto.string_field(2)
-    certificate: bytes = betterproto.bytes_field(3)
-    signature: bytes = betterproto.bytes_field(4)
-
-
-@dataclass(eq=False, repr=False)
-class AuthenticateServiceResponse(betterproto.Message):
-    request_id: str = betterproto.string_field(1)
-    identity: "ServiceIdentity" = betterproto.message_field(2)
-    token: str = betterproto.string_field(3)
-    expires_at: datetime = betterproto.message_field(4)
-
-
-@dataclass(eq=False, repr=False)
-class AuthenticateApiRequest(betterproto.Message):
-    """API authentication (JWT)"""
-
-    request_id: str = betterproto.string_field(1)
-    jwt_token: str = betterproto.string_field(2)
-
-
-@dataclass(eq=False, repr=False)
-class AuthenticateApiResponse(betterproto.Message):
-    request_id: str = betterproto.string_field(1)
-    service_id: str = betterproto.string_field(2)
-    scopes: List[str] = betterproto.string_field(3)
-    expires_at: datetime = betterproto.message_field(4)
-
-
-@dataclass(eq=False, repr=False)
-class CreateApiKeyRequest(betterproto.Message):
-    """API key management"""
-
-    request_id: str = betterproto.string_field(1)
-    name: str = betterproto.string_field(2)
-    description: str = betterproto.string_field(3)
-    scopes: List[str] = betterproto.string_field(4)
-    expires_in: timedelta = betterproto.message_field(5)
-
-
-@dataclass(eq=False, repr=False)
-class CreateApiKeyResponse(betterproto.Message):
-    request_id: str = betterproto.string_field(1)
-    api_key: "ApiKey" = betterproto.message_field(2)
-    key: str = betterproto.string_field(3)
-
-
-@dataclass(eq=False, repr=False)
-class RevokeApiKeyRequest(betterproto.Message):
-    request_id: str = betterproto.string_field(1)
-    key_id: str = betterproto.string_field(2)
-
-
-@dataclass(eq=False, repr=False)
-class RevokeApiKeyResponse(betterproto.Message):
-    request_id: str = betterproto.string_field(1)
-
-
-@dataclass(eq=False, repr=False)
-class ListApiKeysRequest(betterproto.Message):
-    request_id: str = betterproto.string_field(1)
-    page_request: "__common_v1__.PageRequest" = betterproto.message_field(2)
-
-
-@dataclass(eq=False, repr=False)
-class ListApiKeysResponse(betterproto.Message):
-    request_id: str = betterproto.string_field(1)
-    api_keys: List["ApiKey"] = betterproto.message_field(2)
-    page_response: "__common_v1__.PageResponse" = betterproto.message_field(3)
-
-
-@dataclass(eq=False, repr=False)
 class GetAuditLogsRequest(betterproto.Message):
-    """Audit logs"""
+    """Audit log query. PLANNED, NOT SERVED: see AuditLogEntry."""
 
     request_id: str = betterproto.string_field(1)
     start_time: datetime = betterproto.message_field(2)
@@ -334,6 +275,8 @@ class GetAuditLogsRequest(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class GetAuditLogsResponse(betterproto.Message):
+    """Audit log query result. PLANNED, NOT SERVED: see AuditLogEntry."""
+
     request_id: str = betterproto.string_field(1)
     entries: List["AuditLogEntry"] = betterproto.message_field(2)
     page_response: "__common_v1__.PageResponse" = betterproto.message_field(3)
@@ -368,10 +311,13 @@ class User(betterproto.Message):
     """Last update timestamp"""
 
     roles: List[str] = betterproto.string_field(9)
-    """Roles from OIDC claims"""
+    """Roles of the user. Changed only with SetUserGrants."""
 
     groups: List[str] = betterproto.string_field(10)
-    """Groups from OIDC claims"""
+    """
+    Groups of the user (the key of oidc.group_namespaces and the match of oidc.admin_groups,
+     not the IdP's groups claim). Changed only with SetUserGrants.
+    """
 
     avatar_url: str = betterproto.string_field(11)
     """Avatar URL from OIDC profile"""
@@ -381,6 +327,15 @@ class User(betterproto.Message):
 
     provider_sub: str = betterproto.string_field(13)
     """OIDC subject identifier from provider"""
+
+    allowed_namespaces: List[str] = betterproto.string_field(14)
+    """
+    Namespaces of the tenant this user may reach: namespace names or "*" (all). Empty = none.
+     Caps every token minted for this user and, at OIDC login, is united with the namespaces
+     mapped from the user's stored groups. Changed only with SetUserGrants.
+     At most 64 entries, each "*" or a namespace name (1 to 128 characters of [A-Za-z0-9._-],
+     not only dots; the dots-only rule is enforced by plexspaces_common::scope_names).
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -405,10 +360,17 @@ class GetOrCreateByEmailRequest(betterproto.Message):
     """OIDC subject ID"""
 
     roles: List[str] = betterproto.string_field(8)
-    """Roles from OIDC claims"""
+    """Roles of a newly created user (an existing user keeps its roles)."""
 
     groups: List[str] = betterproto.string_field(9)
-    """Groups from OIDC claims"""
+    """Groups of a newly created user (an existing user keeps its groups)."""
+
+    allowed_namespaces: List[str] = betterproto.string_field(10)
+    """
+    Namespaces granted to a newly created user (see User.allowed_namespaces). The RPC is
+     closed to remote callers; only in-process provisioning sets this. Same entry rule and
+     64-entry bound as User.allowed_namespaces.
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -431,15 +393,46 @@ class UpdateUserRequest(betterproto.Message):
     """Fields to update (only non-empty/set fields are applied)"""
 
     admin: Optional[bool] = betterproto.bool_field(4, optional=True)
-    roles: List[str] = betterproto.string_field(5)
-    groups: List[str] = betterproto.string_field(6)
-    avatar_url: str = betterproto.string_field(7)
+    avatar_url: str = betterproto.string_field(5)
 
 
 @dataclass(eq=False, repr=False)
 class UpdateUserResponse(betterproto.Message):
     request_id: str = betterproto.string_field(1)
     user: "User" = betterproto.message_field(2)
+
+
+@dataclass(eq=False, repr=False)
+class SetUserGrantsRequest(betterproto.Message):
+    request_id: str = betterproto.string_field(1)
+    user_id: str = betterproto.string_field(2)
+    """
+    User whose grants are replaced. Must belong to the caller's tenant (the system scope may
+     name any user).
+    """
+
+    roles: List[str] = betterproto.string_field(3)
+    """Each list REPLACES the stored one; an empty list clears it."""
+
+    groups: List[str] = betterproto.string_field(4)
+    allowed_namespaces: List[str] = betterproto.string_field(5)
+    """
+    Namespace names or "*". Every entry must be allowed by the caller, else the request is
+     refused. Same entry rule and 64-entry bound as User.allowed_namespaces.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class SetUserGrantsResponse(betterproto.Message):
+    request_id: str = betterproto.string_field(1)
+    user: "User" = betterproto.message_field(2)
+    """The user with the stored (normalized) grants."""
+
+    revoked_api_tokens: int = betterproto.int32_field(3)
+    """
+    API tokens of the user revoked because their namespaces are no longer covered by the
+     user's allowed namespaces.
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -454,6 +447,11 @@ class Tenant(betterproto.Message):
     slug: str = betterproto.string_field(2)
     """
     URL-safe slug, unique. Derived from OIDC org claim or config default_tenant_id.
+     Rule (shared with every door that names a tenant): 1 to 128 characters of [A-Za-z0-9._-],
+     not only dots, and not a name the platform keeps for itself (plexspaces-node, __other__,
+     system, plexspaces; compared ignoring case; with authentication on, also the no-auth
+     tenant). The reserved-name rule cannot be a pattern; plexspaces_common::scope_names is the
+     authority and a violation is INVALID_ARGUMENT.
     """
 
     display_name: str = betterproto.string_field(3)
@@ -500,6 +498,13 @@ class ApiToken(betterproto.Message):
     """
     Snapshot of the owner's admin status at token creation time.
      Stored so validation does not require a users table JOIN on every request.
+    """
+
+    namespaces: List[str] = betterproto.string_field(12)
+    """
+    Namespaces the token reaches: namespace names or "*" (all). Empty = none. Capped at
+     creation by the minter's and the owner's namespaces. Same entry rule and 64-entry bound as
+     User.allowed_namespaces.
     """
 
 
@@ -552,6 +557,13 @@ class CreateApiTokenRequest(betterproto.Message):
 
     ttl: timedelta = betterproto.message_field(4)
     """TTL for the token. Defaults to 100× the session JWT TTL if unset."""
+
+    namespaces: List[str] = betterproto.string_field(5)
+    """
+    Namespaces the token may reach: namespace names or "*" (all). Empty = none (fail closed).
+     Every entry must be allowed by the caller, else the request is refused. Same entry rule
+     and 64-entry bound as User.allowed_namespaces.
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -618,6 +630,23 @@ class UserServiceStub(betterproto.ServiceStub):
             "/plexspaces.security.v1.UserService/UpdateUser",
             update_user_request,
             UpdateUserResponse,
+            timeout=timeout,
+            deadline=deadline,
+            metadata=metadata,
+        )
+
+    async def set_user_grants(
+        self,
+        set_user_grants_request: "SetUserGrantsRequest",
+        *,
+        timeout: Optional[float] = None,
+        deadline: Optional["Deadline"] = None,
+        metadata: Optional["MetadataLike"] = None
+    ) -> "SetUserGrantsResponse":
+        return await self._unary_unary(
+            "/plexspaces.security.v1.UserService/SetUserGrants",
+            set_user_grants_request,
+            SetUserGrantsResponse,
             timeout=timeout,
             deadline=deadline,
             metadata=metadata,
@@ -721,6 +750,11 @@ class UserServiceBase(ServiceBase):
     ) -> "UpdateUserResponse":
         raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
 
+    async def set_user_grants(
+        self, set_user_grants_request: "SetUserGrantsRequest"
+    ) -> "SetUserGrantsResponse":
+        raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
+
     async def list_users(
         self, list_users_request: "ListUsersRequest"
     ) -> "ListUsersResponse":
@@ -759,6 +793,14 @@ class UserServiceBase(ServiceBase):
     ) -> None:
         request = await stream.recv_message()
         response = await self.update_user(request)
+        await stream.send_message(response)
+
+    async def __rpc_set_user_grants(
+        self,
+        stream: "grpclib.server.Stream[SetUserGrantsRequest, SetUserGrantsResponse]",
+    ) -> None:
+        request = await stream.recv_message()
+        response = await self.set_user_grants(request)
         await stream.send_message(response)
 
     async def __rpc_list_users(
@@ -812,6 +854,12 @@ class UserServiceBase(ServiceBase):
                 grpclib.const.Cardinality.UNARY_UNARY,
                 UpdateUserRequest,
                 UpdateUserResponse,
+            ),
+            "/plexspaces.security.v1.UserService/SetUserGrants": grpclib.const.Handler(
+                self.__rpc_set_user_grants,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                SetUserGrantsRequest,
+                SetUserGrantsResponse,
             ),
             "/plexspaces.security.v1.UserService/ListUsers": grpclib.const.Handler(
                 self.__rpc_list_users,

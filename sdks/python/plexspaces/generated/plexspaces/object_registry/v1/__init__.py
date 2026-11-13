@@ -388,7 +388,10 @@ class DiscoverRequest(betterproto.Message):
     """
 
     health_status: "HealthStatus" = betterproto.enum_field(9)
-    """Filter by health status"""
+    """
+    Filter by health status. Equivalent to a one-element `health_statuses`; when both are
+     set, an object matches if its status is in the union.
+    """
 
     max_heartbeat_age: timedelta = betterproto.message_field(10)
     """
@@ -397,19 +400,33 @@ class DiscoverRequest(betterproto.Message):
     """
 
     page_size: int = betterproto.int32_field(11)
-    """Maximum results per page (default: 100, max: 1000)"""
+    """
+    Maximum results per page. 0 selects the default (100); values above 1000 are clamped to
+     1000; a negative value is rejected with INVALID_ARGUMENT.
+    """
 
     page_token: str = betterproto.string_field(12)
-    """Pagination token from previous response (opaque)"""
+    """
+    Pagination token from previous response (opaque position marker, not a credential: it
+     is checked against the caller's tenant and namespace). Longest token: "v1." plus the hex
+     of "<object_type>\0<tenant>\0<namespace>\0<object_id>" with an 11-digit type and three
+     255-byte key fields, i.e. 3 + 2 * (11 + 3 + 3 * 255) = 1561.
+    """
 
     sort_by: str = betterproto.string_field(13)
     """
-    Sort field (default: "created_at")
-     Options: "object_id", "created_at", "updated_at", "last_heartbeat"
+    Reserved for a future sort order. Results are always ordered by registry key
+     (tenant_id, namespace, object_type, object_id) ascending so that paging is stable; any
+     non-empty value is rejected with INVALID_ARGUMENT.
     """
 
     descending: bool = betterproto.bool_field(14)
-    """Sort order (default: ascending)"""
+    """
+    Reserved for a future sort order; true is rejected with INVALID_ARGUMENT.
+    """
+
+    health_statuses: List["HealthStatus"] = betterproto.enum_field(15)
+    """Filter by any of these health statuses (see `health_status`)."""
 
 
 @dataclass(eq=False, repr=False)
@@ -419,10 +436,15 @@ class DiscoverResponse(betterproto.Message):
 
     registrations: List["ObjectRegistration"] = betterproto.message_field(2)
     total_count: int = betterproto.int64_field(3)
-    """Total count of matching objects (before pagination)"""
+    """
+    Number of registrations in this page (equals registrations.len()); it is not the number of
+     matches across all pages, which is not computed.
+    """
 
     next_page_token: str = betterproto.string_field(4)
-    """Next page token (empty if no more results)"""
+    """
+    Next page token (empty if no more results); same bound as DiscoverRequest.page_token
+    """
 
     has_more: bool = betterproto.bool_field(5)
     """Whether there are more results"""

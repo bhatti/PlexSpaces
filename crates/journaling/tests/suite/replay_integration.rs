@@ -6,14 +6,12 @@
 // Purpose: Verify deterministic replay with real actors, checkpoints, and edge cases
 // Coverage: 95%+ target for all journaling, checkpoint, and replay functionality
 
-#[cfg(any(feature = "sqlite-backend", feature = "postgres-backend"))]
+#[cfg(feature = "sqlite-backend")]
 mod sqlite_integration_tests {
     use async_trait::async_trait;
     use plexspaces_actor::Message;
     use plexspaces_facet::Facet;
-    #[cfg(feature = "postgres-backend")]
-    use plexspaces_journaling::sql::PostgresJournalStorage;
-    #[cfg(feature = "sqlite-backend")]
+    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -21,18 +19,9 @@ mod sqlite_integration_tests {
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
-    /// Helper to create a test storage (SQLite or PostgreSQL)
-    #[cfg(feature = "sqlite-backend")]
+    /// Helper to create a test storage (SQLite in-memory)
     async fn create_test_storage() -> Arc<dyn JournalStorage> {
         Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap())
-    }
-
-    #[cfg(all(feature = "postgres-backend", not(feature = "sqlite-backend")))]
-    async fn create_test_storage() -> Arc<dyn JournalStorage> {
-        let db_url = std::env::var("TEST_POSTGRES_URL").unwrap_or_else(|_| {
-            "postgresql://postgres:postgres@localhost/plexspaces_test".to_string()
-        });
-        Arc::new(PostgresJournalStorage::new(&db_url).await.unwrap())
     }
 
     /// Helper to create durability config
@@ -47,6 +36,7 @@ mod sqlite_integration_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         }
     }
 
@@ -80,47 +70,6 @@ mod sqlite_integration_tests {
 
         fn increment(&mut self) {
             self.count += 1;
-        }
-    }
-
-    /// Test actor: Bank account with balance
-    #[allow(dead_code)]
-    struct BankAccountActor {
-        balance: i64,
-        transactions: Vec<String>,
-    }
-
-    impl BankAccountActor {
-        fn new(initial_balance: i64) -> Self {
-            Self {
-                balance: initial_balance,
-                transactions: Vec::new(),
-            }
-        }
-
-        fn get_balance(&self) -> i64 {
-            self.balance
-        }
-
-        fn deposit(&mut self, amount: i64, description: String) {
-            self.balance += amount;
-            self.transactions
-                .push(format!("deposit: {} ({})", amount, description));
-        }
-
-        fn withdraw(&mut self, amount: i64, description: String) -> Result<(), String> {
-            if self.balance >= amount {
-                self.balance -= amount;
-                self.transactions
-                    .push(format!("withdraw: {} ({})", amount, description));
-                Ok(())
-            } else {
-                Err("Insufficient funds".to_string())
-            }
-        }
-
-        fn get_transactions(&self) -> &[String] {
-            &self.transactions
         }
     }
 
@@ -192,7 +141,7 @@ mod sqlite_integration_tests {
 
         // Phase 1: Normal execution
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -214,7 +163,7 @@ mod sqlite_integration_tests {
         storage.flush().await.unwrap();
 
         // Verify journal entries
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 10, "Should have 10 entries (5 messages * 2)");
 
         // Phase 2: Restart with replay handler
@@ -229,12 +178,12 @@ mod sqlite_integration_tests {
         new_facet.set_replay_handler(Box::new(handler)).await;
 
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify entries still exist
-        let entries_after = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries_after.len(),
             10,
@@ -258,7 +207,7 @@ mod sqlite_integration_tests {
         let actor_id = "counter-2";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -289,7 +238,7 @@ mod sqlite_integration_tests {
                     metadata: Default::default(),
                     state_schema_version: 1,
                 };
-                storage.save_checkpoint(&checkpoint).await.unwrap();
+                storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
             }
         }
 
@@ -297,7 +246,7 @@ mod sqlite_integration_tests {
 
         // Verify checkpoint exists
         // Note: CheckpointManager may create automatic checkpoints, so we check >= 100
-        let checkpoint = storage.get_latest_checkpoint(actor_id).await.unwrap();
+        let checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
         assert!(
             checkpoint.sequence >= 100,
             "Checkpoint should be at sequence >= 100 (got {})",
@@ -325,7 +274,7 @@ mod sqlite_integration_tests {
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet.set_state_loader(Box::new(state_loader)).await;
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -353,7 +302,7 @@ mod sqlite_integration_tests {
         let actor_id = "counter-3";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -367,13 +316,13 @@ mod sqlite_integration_tests {
             metadata: Default::default(),
             state_schema_version: 2, // Newer version
         };
-        storage.save_checkpoint(&checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
 
         // Restart - should fail due to schema version mismatch
         facet.on_detach(actor_id).await.unwrap();
 
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
-        let result = new_facet.on_attach(actor_id, serde_json::json!({})).await;
+        let result = new_facet.on_attach(actor_id, crate::suite::attach_config()).await;
 
         // Should fail with schema version error
         assert!(result.is_err(), "Should fail with schema version mismatch");
@@ -398,7 +347,7 @@ mod sqlite_integration_tests {
         let actor_id = "new-actor";
 
         // Attach to new actor (no journal entries)
-        let result = facet.on_attach(actor_id, serde_json::json!({})).await;
+        let result = facet.on_attach(actor_id, crate::suite::attach_config()).await;
         assert!(result.is_ok(), "Should succeed with empty journal");
 
         // Should be able to process messages
@@ -423,7 +372,7 @@ mod sqlite_integration_tests {
         let actor_id = "counter-4";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -437,7 +386,7 @@ mod sqlite_integration_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
 
         // Restart with StateLoader
         facet.on_detach(actor_id).await.unwrap();
@@ -450,7 +399,7 @@ mod sqlite_integration_tests {
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet.set_state_loader(Box::new(state_loader)).await;
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -473,7 +422,7 @@ mod sqlite_integration_tests {
         let actor_id = "counter-5";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -487,14 +436,14 @@ mod sqlite_integration_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
 
         // Restart without StateLoader
         facet.on_detach(actor_id).await.unwrap();
 
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -526,7 +475,7 @@ mod sqlite_integration_tests {
         let actor_id = "actor-with-side-effects";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -549,11 +498,11 @@ mod sqlite_integration_tests {
                 ),
             ),
         };
-        storage.append_entry(&side_effect_entry).await.unwrap();
+        storage.append_entry(&test_ctx(), &side_effect_entry).await.unwrap();
         storage.flush().await.unwrap();
 
         // Verify side effect was journaled
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         let side_effect_count = entries
             .iter()
             .filter(|e| {
@@ -573,12 +522,12 @@ mod sqlite_integration_tests {
         facet.on_detach(actor_id).await.unwrap();
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify side effect is still in journal (cached, not re-executed)
-        let entries_after = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         let side_effect_count_after = entries_after
             .iter()
             .filter(|e| {
@@ -612,7 +561,7 @@ mod sqlite_integration_tests {
         let actor_id = "counter-6";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -634,17 +583,17 @@ mod sqlite_integration_tests {
         storage.flush().await.unwrap();
 
         // Verify no checkpoint exists
-        let checkpoint_result = storage.get_latest_checkpoint(actor_id).await;
+        let checkpoint_result = storage.get_latest_checkpoint(&test_ctx(), actor_id).await;
         assert!(checkpoint_result.is_err(), "Should have no checkpoint");
 
         // Restart - should replay from beginning
         facet.on_detach(actor_id).await.unwrap();
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
-        let result = new_facet.on_attach(actor_id, serde_json::json!({})).await;
+        let result = new_facet.on_attach(actor_id, crate::suite::attach_config()).await;
         assert!(result.is_ok(), "Should succeed replaying from beginning");
 
         // Verify entries still exist
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries.len(),
             20,
@@ -666,7 +615,7 @@ mod sqlite_integration_tests {
         let actor_id = "counter-7";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -681,14 +630,14 @@ mod sqlite_integration_tests {
                 metadata: Default::default(),
                 state_schema_version: 1,
             };
-            storage.save_checkpoint(&checkpoint).await.unwrap();
+            storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
         }
 
         // Restart
         facet.on_detach(actor_id).await.unwrap();
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -716,7 +665,7 @@ mod sqlite_integration_tests {
         let actor_id = "counter-8";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -741,11 +690,11 @@ mod sqlite_integration_tests {
         facet.on_detach(actor_id).await.unwrap();
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         // Don't set replay handler
-        let result = new_facet.on_attach(actor_id, serde_json::json!({})).await;
+        let result = new_facet.on_attach(actor_id, crate::suite::attach_config()).await;
         assert!(result.is_ok(), "Should succeed with legacy replay mode");
 
         // Verify entries still exist
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 10, "Should have all entries");
     }
 }

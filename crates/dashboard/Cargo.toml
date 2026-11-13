@@ -14,7 +14,6 @@ ulid = { workspace = true }
 # Core dependencies
 plexspaces-proto = { workspace = true }
 plexspaces-common = { workspace = true }
-plexspaces-object-registry = { workspace = true }
 plexspaces-facet = { workspace = true }
 plexspaces-application = { path = "../application" }
 plexspaces-actor = { workspace = true }
@@ -42,7 +41,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
-sysinfo = "0.30"  # For system metrics (CPU, memory, disk)
 
 [features]
 default = []
@@ -54,7 +52,10 @@ pretty_assertions = "1.4"
 plexspaces-node = { workspace = true }
 plexspaces-actor = { workspace = true }
 plexspaces-workflow = { workspace = true }
+plexspaces-test-utils = { workspace = true }
 reqwest = { version = "0.12", features = ["multipart", "json"] }
+# Builds the app zip that the node's deploy route reads (same crate and features as the node).
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 chrono = { workspace = true }

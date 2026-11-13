@@ -1,4 +1,12 @@
 #!/bin/bash
+#
+# pre-commit.sh - run the full pre-commit gate through make: format, proto lint, clippy, the
+# whole test suite and the security audit. Slow (minutes); not for iteration (use targeted
+# `cargo check -p` / `cargo test -p` then).
+#
+# Usage:   scripts/pre-commit.sh                    (from the repository root)
+# Example: scripts/pre-commit.sh
+# Note:    `make format` rewrites files; run it only when a reformat is acceptable.
 
 set -euo pipefail
 

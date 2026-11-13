@@ -16,76 +16,103 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! DynamoDB-based TupleSpaceStorage implementation.
+//! DynamoDB tuple storage, scoped by tenant and namespace.
 //!
 //! ## Purpose
-//! Provides a DynamoDB backend for TupleSpace storage
-//! with proper pattern matching, lease management, and comprehensive observability.
-//!
-//! ## Design
-//! - **Composite Partition Key**: `{tuple_id}` for direct tuple access
-//! - **Auto-table creation**: Creates tables with proper schema on initialization
-//! - **GSI for queries**: For efficient pattern-based queries
-//! - **TTL for leases**: Automatic expiration cleanup
-//! - Full observability (metrics, tracing, structured logging)
+//! Serverless, durable tuple storage. Every item belongs to one tenant and namespace through
+//! its partition key, so spaces sharing a table never see each other's tuples.
 //!
 //! ## Table Schema
-//!
-//! ### tuples
-//! ```
-//! Partition Key: pk = "{tuple_id}"
-//! Sort Key: sk = "TUPLE"
+//! ```text
+//! Partition Key: pk = "{tenant}#{namespace}"      (each part percent-encoded)
+//! Sort Key:      sk = "T#{created_micros}#{id}"   (a Query lists a scope oldest first)
 //! Attributes:
-//!   - tuple_id: String (UUID)
+//!   - tuple_id: String
 //!   - tuple_json: String (serialized Tuple)
-//!   - fields_json: String (JSON array of fields for pattern matching)
-//!   - expires_at: Number (UNIX timestamp, optional, for TTL)
-//!   - renewable: Number (0 or 1)
-//!   - created_at: Number (UNIX timestamp)
+//!   - created_at / expires_at: Number (UNIX milliseconds; expires_at only with a lease)
+//!   - renewable: Bool
+//!   - ttl: Number (UNIX seconds; DynamoDB TTL removes expired items eventually)
 //! ```
 //!
-//! ### GSI: field0_index (for first field queries)
-//! - Partition Key: `field0_type` = "{field_type}"
-//! - Sort Key: `field0_value` = "{field_value}"
-//! - Purpose: Efficient queries by first field
+//! ## Behavior
+//! - **Take** claims each tuple with a conditional `DeleteItem`; only the caller whose delete
+//!   finds the item gets the tuple.
+//! - **Read/Take** query the scope's partition (paginated, consistent) and match patterns
+//!   client-side. Expired items are ignored even before DynamoDB TTL deletes them.
+//! - **Blocking** operations poll with exponential backoff.
 
-use super::TupleSpaceStorage;
+use super::{poll_for_tuples, TupleSpaceStorage};
 use crate::{Pattern, Tuple, TupleSpaceError};
 use async_trait::async_trait;
 use aws_sdk_dynamodb::{
     error::ProvideErrorMetadata,
     types::{
-        AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType,
-        ScalarAttributeType, TimeToLiveSpecification,
+        AttributeDefinition, AttributeValue, BillingMode, DeleteRequest, KeySchemaElement,
+        KeyType, ReturnValue, ScalarAttributeType, TimeToLiveSpecification, WriteRequest,
     },
     Client as DynamoDbClient,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use plexspaces_common::key_segment;
 use plexspaces_proto::tuplespace::v1::StorageStats;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Notify, RwLock};
 use tracing::{debug, error, instrument, warn};
 
-/// DynamoDB TupleSpaceStorage implementation.
+/// DynamoDB allows at most 25 requests per `BatchWriteItem`.
+const BATCH_LIMIT: usize = 25;
+
+/// Operation counters (lock-free).
+#[derive(Debug, Default)]
+struct DdbOperationStats {
+    total_operations: AtomicU64,
+    read_operations: AtomicU64,
+    write_operations: AtomicU64,
+    take_operations: AtomicU64,
+    total_latency_us: AtomicU64,
+}
+
+/// A live tuple read from DynamoDB.
+struct Entry {
+    sk: String,
+    id: String,
+    tuple: Tuple,
+    renewable: bool,
+}
+
+/// DynamoDB tuple storage for one tenant and namespace.
+///
+/// Create a root with [`DynamoDBStorage::new`], then call [`TupleSpaceStorage::scoped`] for each
+/// tenant and namespace. Scoped views share the client and table.
 #[derive(Clone)]
 pub struct DynamoDBStorage {
-    /// DynamoDB client
     client: DynamoDbClient,
-    /// Table name
     table_name: String,
-    /// Schema version
-    #[allow(dead_code)]
-    schema_version: u32,
-    /// Notify for blocking reads
-    notify: Arc<Notify>,
-    /// Statistics
-    stats: Arc<RwLock<StorageStats>>,
+    /// Partition key value for this scope.
+    pk: String,
+    stats: Arc<DdbOperationStats>,
+}
+
+fn partition_key(tenant: &str, namespace: &str) -> String {
+    format!("{}#{}", key_segment(tenant), key_segment(namespace))
+}
+
+fn s(value: impl Into<String>) -> AttributeValue {
+    AttributeValue::S(value.into())
+}
+
+fn n(value: i64) -> AttributeValue {
+    AttributeValue::N(value.to_string())
+}
+
+fn backend_err(context: &'static str) -> impl Fn(String) -> TupleSpaceError {
+    move |e| TupleSpaceError::BackendError(format!("{context}: {e}"))
 }
 
 impl DynamoDBStorage {
-    /// Create a new DynamoDB TupleSpaceStorage.
+    /// Connects to DynamoDB and creates the table (with TTL enabled) if it does not exist.
     ///
     /// ## Arguments
     /// * `region` - AWS region (e.g., "us-east-1")
@@ -97,167 +124,90 @@ impl DynamoDBStorage {
         table_name: String,
         endpoint_url: Option<String>,
     ) -> Result<Self, TupleSpaceError> {
-        let start_time = std::time::Instant::now();
-
-        // Build AWS config
         let mut config_builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(aws_config::Region::new(region.clone()));
-
+            .region(aws_config::Region::new(region));
         if let Some(endpoint) = endpoint_url {
             config_builder = config_builder.endpoint_url(endpoint);
         }
+        let client = DynamoDbClient::new(&config_builder.load().await);
 
-        let config = config_builder.load().await;
-        let client = DynamoDbClient::new(&config);
-
-        // Create table if it doesn't exist
         Self::ensure_table_exists(&client, &table_name).await?;
-
-        // Enable TTL
         Self::enable_ttl(&client, &table_name).await?;
-
-        let duration = start_time.elapsed();
-        metrics::histogram!(
-            "plexspaces_tuplespace_ddb_init_duration_seconds",
-            "backend" => "dynamodb"
-        )
-        .record(duration.as_secs_f64());
-
-        debug!(
-            table_name = %table_name,
-            region = %region,
-            duration_ms = duration.as_millis(),
-            "DynamoDB TupleSpaceStorage initialized"
-        );
 
         Ok(Self {
             client,
             table_name,
-            schema_version: 1,
-            notify: Arc::new(Notify::new()),
-            stats: Arc::new(RwLock::new(StorageStats {
-                tuple_count: 0,
-                memory_bytes: 0,
-                total_operations: 0,
-                read_operations: 0,
-                write_operations: 0,
-                take_operations: 0,
-                avg_latency_ms: 0.0,
-            })),
+            pk: partition_key("", ""),
+            stats: Arc::new(DdbOperationStats::default()),
         })
     }
 
-    /// Ensure table exists.
+    /// Creates the table if it does not exist, then waits until it is active.
     #[instrument(skip(client), fields(table_name = %table_name))]
     async fn ensure_table_exists(
         client: &DynamoDbClient,
         table_name: &str,
     ) -> Result<(), TupleSpaceError> {
-        // Check if table exists
-        match client.describe_table().table_name(table_name).send().await {
-            Ok(_) => {
-                debug!(table_name = %table_name, "DynamoDB table already exists");
-                return Ok(());
-            }
-            Err(e) => {
-                // Table doesn't exist, create it
-                let error_msg = format!("{}", e);
-                let error_code = e
-                    .code()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-                let error_message = e
-                    .message()
-                    .map(|m| m.to_string())
-                    .unwrap_or_else(|| error_msg.clone());
-
-                if !error_msg.contains("ResourceNotFoundException")
-                    && error_code != "ResourceNotFoundException"
-                {
-                    error!(
-                        error = %e,
-                        error_code = %error_code,
-                        error_message = %error_message,
-                        "DynamoDB describe_table failed"
-                    );
+        if !Self::table_exists(client, table_name).await? {
+            debug!(table_name = %table_name, "Creating DynamoDB tuples table");
+            match Self::create_table(client, table_name).await {
+                Ok(()) => {}
+                // Another node created it between our check and our create.
+                Err(e) if e.contains("ResourceInUseException") => {}
+                Err(e) => {
                     return Err(TupleSpaceError::BackendError(format!(
-                        "Failed to check table existence: {} (code: {})",
-                        error_message, error_code
-                    )));
-                }
-            }
-        }
-
-        debug!(table_name = %table_name, "Creating DynamoDB tuples table");
-
-        let pk_key_schema = KeySchemaElement::builder()
-            .attribute_name("pk")
-            .key_type(KeyType::Hash)
-            .build()
-            .map_err(|e| {
-                TupleSpaceError::BackendError(format!("Failed to build key schema: {}", e))
-            })?;
-
-        let sk_key_schema = KeySchemaElement::builder()
-            .attribute_name("sk")
-            .key_type(KeyType::Range)
-            .build()
-            .map_err(|e| {
-                TupleSpaceError::BackendError(format!("Failed to build key schema: {}", e))
-            })?;
-
-        let pk_attr = AttributeDefinition::builder()
-            .attribute_name("pk")
-            .attribute_type(ScalarAttributeType::S)
-            .build()
-            .map_err(|e| {
-                TupleSpaceError::BackendError(format!(
-                    "Failed to build attribute definition: {}",
-                    e
-                ))
-            })?;
-
-        let sk_attr = AttributeDefinition::builder()
-            .attribute_name("sk")
-            .attribute_type(ScalarAttributeType::S)
-            .build()
-            .map_err(|e| {
-                TupleSpaceError::BackendError(format!(
-                    "Failed to build attribute definition: {}",
-                    e
-                ))
-            })?;
-
-        let create_table_result = client
-            .create_table()
-            .table_name(table_name)
-            .billing_mode(BillingMode::PayPerRequest)
-            .key_schema(pk_key_schema)
-            .key_schema(sk_key_schema)
-            .attribute_definitions(pk_attr)
-            .attribute_definitions(sk_attr)
-            .send()
-            .await;
-
-        match create_table_result {
-            Ok(_) => {
-                debug!(table_name = %table_name, "DynamoDB table created successfully");
-                Self::wait_for_table_active(client, table_name).await?;
-                Ok(())
-            }
-            Err(e) => {
-                if e.to_string().contains("ResourceInUseException") {
-                    debug!(table_name = %table_name, "Table created concurrently, waiting for active");
-                    Self::wait_for_table_active(client, table_name).await?;
-                    Ok(())
-                } else {
-                    Err(TupleSpaceError::BackendError(format!(
-                        "Failed to create DynamoDB table: {}",
-                        e
+                        "Failed to create DynamoDB table: {e}"
                     )))
                 }
             }
         }
+        Self::wait_for_table_active(client, table_name).await
+    }
+
+    async fn table_exists(
+        client: &DynamoDbClient,
+        table_name: &str,
+    ) -> Result<bool, TupleSpaceError> {
+        match client.describe_table().table_name(table_name).send().await {
+            Ok(_) => Ok(true),
+            Err(e) if e.code() == Some("ResourceNotFoundException") => Ok(false),
+            Err(e) => {
+                error!(error = %e, "DynamoDB describe_table failed");
+                Err(TupleSpaceError::BackendError(format!(
+                    "Failed to check table existence: {e}"
+                )))
+            }
+        }
+    }
+
+    /// Table keyed by `pk` (scope) and `sk` (creation time and id).
+    async fn create_table(client: &DynamoDbClient, table_name: &str) -> Result<(), String> {
+        let key = |name: &str, key_type: KeyType| {
+            KeySchemaElement::builder()
+                .attribute_name(name)
+                .key_type(key_type)
+                .build()
+                .map_err(|e| format!("Failed to build key schema: {e}"))
+        };
+        let attribute = |name: &str| {
+            AttributeDefinition::builder()
+                .attribute_name(name)
+                .attribute_type(ScalarAttributeType::S)
+                .build()
+                .map_err(|e| format!("Failed to build attribute definition: {e}"))
+        };
+        client
+            .create_table()
+            .table_name(table_name)
+            .billing_mode(BillingMode::PayPerRequest)
+            .key_schema(key("pk", KeyType::Hash)?)
+            .key_schema(key("sk", KeyType::Range)?)
+            .attribute_definitions(attribute("pk")?)
+            .attribute_definitions(attribute("sk")?)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// Enable TTL on the table.
@@ -348,266 +298,221 @@ impl DynamoDBStorage {
         }
     }
 
-    /// Convert Tuple to DDB item.
-    fn tuple_to_item(
-        &self,
-        tuple_id: &str,
-        tuple: &Tuple,
-        now_secs: i64,
-    ) -> HashMap<String, AttributeValue> {
-        let tuple_json = serde_json::to_string(tuple).unwrap_or_else(|_| "{}".to_string());
-        let fields_json =
-            serde_json::to_string(tuple.fields()).unwrap_or_else(|_| "[]".to_string());
-
-        let mut item = HashMap::new();
-        item.insert("pk".to_string(), AttributeValue::S(tuple_id.to_string()));
-        item.insert("sk".to_string(), AttributeValue::S("TUPLE".to_string()));
-        item.insert(
-            "tuple_id".to_string(),
-            AttributeValue::S(tuple_id.to_string()),
-        );
-        item.insert("tuple_json".to_string(), AttributeValue::S(tuple_json));
-        item.insert("fields_json".to_string(), AttributeValue::S(fields_json));
-        item.insert(
-            "created_at".to_string(),
-            AttributeValue::N(now_secs.to_string()),
-        );
-
-        // Handle lease
-        if let Some(lease) = &tuple.lease() {
-            let expires_at_secs = lease.expires_at().timestamp();
-            item.insert(
-                "expires_at".to_string(),
-                AttributeValue::N(expires_at_secs.to_string()),
-            );
-            item.insert(
-                "renewable".to_string(),
-                AttributeValue::N(if lease.is_renewable() { "1" } else { "0" }.to_string()),
-            );
-
-            // TTL is expires_at + 1 day (DynamoDB TTL requires future timestamp)
-            let ttl_secs = expires_at_secs + 86400;
-            item.insert("ttl".to_string(), AttributeValue::N(ttl_secs.to_string()));
+    fn record_operation(&self, op: &str, started: std::time::Instant) {
+        self.stats.total_operations.fetch_add(1, Relaxed);
+        self.stats
+            .total_latency_us
+            .fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        match op {
+            "read" => &self.stats.read_operations,
+            "write" => &self.stats.write_operations,
+            _ => &self.stats.take_operations,
         }
-
-        item
+        .fetch_add(1, Relaxed);
     }
 
-    /// Convert DDB item to Tuple.
-    fn item_to_tuple(item: &HashMap<String, AttributeValue>) -> Result<Tuple, TupleSpaceError> {
-        let tuple_json = item
-            .get("tuple_json")
-            .and_then(|v| v.as_s().ok())
-            .ok_or_else(|| TupleSpaceError::BackendError("Missing tuple_json".to_string()))?;
-
-        let tuple: Tuple = serde_json::from_str(tuple_json).map_err(|e| {
-            TupleSpaceError::SerializationError(format!("Failed to deserialize tuple: {}", e))
+    /// Item for `tuple`, plus its sort key and generated id.
+    fn new_item(
+        &self,
+        tuple: &Tuple,
+    ) -> Result<(String, HashMap<String, AttributeValue>), TupleSpaceError> {
+        let id = ulid::Ulid::new().to_string();
+        let created = Utc::now();
+        let sk = format!("T#{:020}#{id}", created.timestamp_micros());
+        let tuple_json = serde_json::to_string(tuple).map_err(|e| {
+            TupleSpaceError::SerializationError(format!("Serialization failed: {e}"))
         })?;
 
-        Ok(tuple)
+        let mut item = HashMap::new();
+        item.insert("pk".to_string(), s(&self.pk));
+        item.insert("sk".to_string(), s(sk));
+        item.insert("tuple_id".to_string(), s(&id));
+        item.insert("tuple_json".to_string(), s(tuple_json));
+        item.insert("created_at".to_string(), n(created.timestamp_millis()));
+        let lease = tuple.lease();
+        item.insert(
+            "renewable".to_string(),
+            AttributeValue::Bool(lease.is_some_and(|l| l.is_renewable())),
+        );
+        if let Some(lease) = lease {
+            item.insert("expires_at".to_string(), n(lease.expires_at().timestamp_millis()));
+            item.insert("ttl".to_string(), n(lease.expires_at().timestamp()));
+        }
+        Ok((id, item))
     }
 
-    /// Find tuples matching pattern.
-    async fn find_matching(&self, pattern: &Pattern) -> Result<Vec<Tuple>, TupleSpaceError> {
-        let mut tuples = Vec::new();
-        let mut last_evaluated_key = None;
-
-        // Scan all tuples and filter by pattern (not ideal, but works)
-        // In production, consider adding GSIs for common pattern queries
-        loop {
-            let mut scan = self.client.scan().table_name(&self.table_name);
-
-            if let Some(lek) = last_evaluated_key {
-                scan = scan.set_exclusive_start_key(Some(lek));
+    fn entry_from_item(
+        item: &HashMap<String, AttributeValue>,
+    ) -> Result<(Entry, Option<i64>), TupleSpaceError> {
+        let text = |name: &str| -> Result<&String, TupleSpaceError> {
+            match item.get(name) {
+                Some(AttributeValue::S(v)) => Ok(v),
+                _ => Err(TupleSpaceError::BackendError(format!("Item missing {name}"))),
             }
+        };
+        let tuple: Tuple = serde_json::from_str(text("tuple_json")?).map_err(|e| {
+            TupleSpaceError::SerializationError(format!("Deserialization failed: {e}"))
+        })?;
+        let expires_ms = match item.get("expires_at") {
+            Some(AttributeValue::N(v)) => v.parse::<i64>().ok(),
+            _ => None,
+        };
+        let renewable = matches!(item.get("renewable"), Some(AttributeValue::Bool(true)));
+        Ok((
+            Entry {
+                sk: text("sk")?.clone(),
+                id: text("tuple_id")?.clone(),
+                tuple,
+                renewable,
+            },
+            expires_ms,
+        ))
+    }
 
-            match scan.send().await {
-                Ok(result) => {
-                    for item in result.items() {
-                        // Check if expired
-                        if let Some(expires_at_attr) = item.get("expires_at") {
-                            if let Some(expires_at_secs) = expires_at_attr
-                                .as_n()
-                                .ok()
-                                .and_then(|s| s.parse::<i64>().ok())
-                            {
-                                let now_secs = Utc::now().timestamp();
-                                if expires_at_secs <= now_secs {
-                                    continue; // Skip expired tuples
-                                }
-                            }
-                        }
-
-                        // Deserialize and match
-                        match Self::item_to_tuple(&item) {
-                            Ok(tuple) => {
-                                if tuple.matches(pattern) && !tuple.is_expired() {
-                                    tuples.push(tuple);
-                                }
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "Failed to parse tuple, skipping");
-                            }
-                        }
-                    }
-
-                    last_evaluated_key = result.last_evaluated_key().cloned();
-                    if last_evaluated_key.is_none() {
-                        break;
-                    }
+    /// Live tuples of this scope, oldest first.
+    async fn live_entries(&self) -> Result<Vec<Entry>, TupleSpaceError> {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut live = Vec::new();
+        let mut start_key = None;
+        loop {
+            let page = self
+                .client
+                .query()
+                .table_name(&self.table_name)
+                .key_condition_expression("pk = :pk")
+                .expression_attribute_values(":pk", s(&self.pk))
+                .consistent_read(true)
+                .set_exclusive_start_key(start_key.take())
+                .send()
+                .await
+                .map_err(|e| backend_err("Query failed")(e.to_string()))?;
+            for item in page.items() {
+                let (entry, expires_ms) = Self::entry_from_item(item)?;
+                if expires_ms.map_or(true, |at| at > now_ms) {
+                    live.push(entry);
                 }
-                Err(e) => {
-                    return Err(TupleSpaceError::BackendError(format!(
-                        "DynamoDB scan failed: {}",
-                        e
-                    )));
-                }
+            }
+            match page.last_evaluated_key() {
+                Some(key) if !key.is_empty() => start_key = Some(key.clone()),
+                _ => return Ok(live),
             }
         }
-
-        Ok(tuples)
     }
 
-    /// Update statistics.
-    async fn update_stats<F>(&self, update_fn: F)
-    where
-        F: FnOnce(&mut StorageStats),
-    {
-        let mut stats = self.stats.write().await;
-        update_fn(&mut stats);
+    async fn read_now(&self, pattern: &Pattern) -> Result<Vec<Tuple>, TupleSpaceError> {
+        Ok(self
+            .live_entries()
+            .await?
+            .into_iter()
+            .filter(|e| e.tuple.matches(pattern))
+            .map(|e| e.tuple)
+            .collect())
+    }
+
+    /// Deletes `sk`; true only for the caller whose delete found the item.
+    async fn delete_if_present(&self, sk: &str) -> Result<bool, TupleSpaceError> {
+        let result = self
+            .client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", s(&self.pk))
+            .key("sk", s(sk))
+            .condition_expression("attribute_exists(pk)")
+            .return_values(ReturnValue::AllOld)
+            .send()
+            .await;
+        match result {
+            Ok(_) => Ok(true),
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(|se| se.is_conditional_check_failed_exception()) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(backend_err("DeleteItem failed")(e.to_string())),
+        }
+    }
+
+    /// Removes up to `limit` matching tuples, each claimed by its own conditional delete.
+    async fn claim(&self, pattern: &Pattern, limit: usize) -> Result<Vec<Tuple>, TupleSpaceError> {
+        let mut claimed = Vec::new();
+        for entry in self.live_entries().await? {
+            if claimed.len() >= limit {
+                break;
+            }
+            if entry.tuple.matches(pattern) && self.delete_if_present(&entry.sk).await? {
+                claimed.push(entry.tuple);
+            }
+        }
+        Ok(claimed)
+    }
+
+    /// Applies `requests` in `BatchWriteItem` calls, retrying unprocessed items.
+    async fn batch_write(&self, requests: Vec<WriteRequest>) -> Result<(), TupleSpaceError> {
+        for chunk in requests.chunks(BATCH_LIMIT) {
+            let mut pending = chunk.to_vec();
+            while !pending.is_empty() {
+                let output = self
+                    .client
+                    .batch_write_item()
+                    .request_items(&self.table_name, pending)
+                    .send()
+                    .await
+                    .map_err(|e| backend_err("BatchWriteItem failed")(e.to_string()))?;
+                pending = output
+                    .unprocessed_items()
+                    .and_then(|m| m.get(&self.table_name))
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+        Ok(())
     }
 }
 
 #[async_trait]
 impl TupleSpaceStorage for DynamoDBStorage {
-    async fn write(&self, tuple: Tuple) -> Result<String, TupleSpaceError> {
-        let start_time = std::time::Instant::now();
-        let tuple_id = ulid::Ulid::new().to_string();
-        let now_secs = Utc::now().timestamp();
-        let item = self.tuple_to_item(&tuple_id, &tuple, now_secs);
+    fn scoped(&self, tenant: &str, namespace: &str) -> Arc<dyn TupleSpaceStorage> {
+        Arc::new(Self {
+            pk: partition_key(tenant, namespace),
+            stats: Arc::new(DdbOperationStats::default()),
+            ..self.clone()
+        })
+    }
 
-        match self
-            .client
+    async fn write(&self, tuple: Tuple) -> Result<String, TupleSpaceError> {
+        let started = std::time::Instant::now();
+        let (id, item) = self.new_item(&tuple)?;
+        self.client
             .put_item()
             .table_name(&self.table_name)
             .set_item(Some(item))
             .send()
             .await
-        {
-            Ok(_) => {
-                self.update_stats(|stats| {
-                    stats.tuple_count += 1;
-                    stats.write_operations += 1;
-                    stats.total_operations += 1;
-                })
-                .await;
-
-                self.notify.notify_waiters(); // Wake up waiting readers
-
-                let duration = start_time.elapsed();
-                metrics::histogram!(
-                    "plexspaces_tuplespace_ddb_write_duration_seconds",
-                    "backend" => "dynamodb"
-                )
-                .record(duration.as_secs_f64());
-                metrics::counter!(
-                    "plexspaces_tuplespace_ddb_write_total",
-                    "backend" => "dynamodb",
-                    "result" => "success"
-                )
-                .increment(1);
-
-                Ok(tuple_id)
-            }
-            Err(e) => {
-                error!(error = %e, "Failed to write tuple");
-                metrics::counter!(
-                    "plexspaces_tuplespace_ddb_write_errors_total",
-                    "backend" => "dynamodb"
-                )
-                .increment(1);
-                Err(TupleSpaceError::BackendError(format!(
-                    "DynamoDB put_item failed: {}",
-                    e
-                )))
-            }
-        }
+            .map_err(|e| backend_err("PutItem failed")(e.to_string()))?;
+        self.record_operation("write", started);
+        Ok(id)
     }
 
     async fn write_batch(&self, tuples: Vec<Tuple>) -> Result<Vec<String>, TupleSpaceError> {
-        if tuples.is_empty() {
-            return Ok(Vec::new());
+        let mut ids = Vec::with_capacity(tuples.len());
+        let mut requests = Vec::with_capacity(tuples.len());
+        for tuple in &tuples {
+            let (id, item) = self.new_item(tuple)?;
+            ids.push(id);
+            requests.push(
+                WriteRequest::builder()
+                    .put_request(
+                        aws_sdk_dynamodb::types::PutRequest::builder()
+                            .set_item(Some(item))
+                            .build()
+                            .map_err(|e| backend_err("PutRequest")(e.to_string()))?,
+                    )
+                    .build(),
+            );
         }
-
-        let start_time = std::time::Instant::now();
-        let mut tuple_ids = Vec::new();
-        const BATCH_SIZE: usize = 25;
-
-        for chunk in tuples.chunks(BATCH_SIZE) {
-            let mut write_requests = Vec::new();
-
-            for tuple in chunk {
-                let tuple_id = ulid::Ulid::new().to_string();
-                let now_secs = Utc::now().timestamp();
-                let item = self.tuple_to_item(&tuple_id, tuple, now_secs);
-
-                let put_request = aws_sdk_dynamodb::types::PutRequest::builder()
-                    .set_item(Some(item))
-                    .build()
-                    .map_err(|e| {
-                        TupleSpaceError::BackendError(format!("Failed to build put request: {}", e))
-                    })?;
-
-                let write_request = aws_sdk_dynamodb::types::WriteRequest::builder()
-                    .put_request(put_request)
-                    .build();
-
-                write_requests.push(write_request);
-
-                tuple_ids.push(tuple_id);
-            }
-
-            match self
-                .client
-                .batch_write_item()
-                .request_items(&self.table_name, write_requests)
-                .send()
-                .await
-            {
-                Ok(_) => {}
-                Err(e) => {
-                    return Err(TupleSpaceError::BackendError(format!(
-                        "DynamoDB batch_write_item failed: {}",
-                        e
-                    )));
-                }
-            }
-        }
-
-        self.update_stats(|stats| {
-            stats.tuple_count += tuple_ids.len() as u64;
-            stats.write_operations += tuple_ids.len() as u64;
-            stats.total_operations += tuple_ids.len() as u64;
-        })
-        .await;
-
-        self.notify.notify_waiters();
-
-        let duration = start_time.elapsed();
-        metrics::histogram!(
-            "plexspaces_tuplespace_ddb_write_batch_duration_seconds",
-            "backend" => "dynamodb"
-        )
-        .record(duration.as_secs_f64());
-        metrics::counter!(
-            "plexspaces_tuplespace_ddb_write_batch_total",
-            "backend" => "dynamodb",
-            "result" => "success",
-            "count" => tuple_ids.len().to_string()
-        )
-        .increment(1);
-
-        Ok(tuple_ids)
+        self.batch_write(requests).await?;
+        Ok(ids)
     }
 
     async fn read(
@@ -615,402 +520,226 @@ impl TupleSpaceStorage for DynamoDBStorage {
         pattern: Pattern,
         timeout: Option<Duration>,
     ) -> Result<Vec<Tuple>, TupleSpaceError> {
-        let start_time = std::time::Instant::now();
-
-        // Try immediate read first
-        let mut tuples = self.find_matching(&pattern).await?;
-
-        // If no matches and timeout specified, block
-        if tuples.is_empty() && timeout.is_some() {
-            let timeout_duration = timeout.unwrap();
-            let deadline = std::time::Instant::now() + timeout_duration;
-
-            loop {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    break; // Timeout
-                }
-
-                // Wait for notification or timeout
-                tokio::select! {
-                    _ = self.notify.notified() => {
-                        // New tuple added, try reading again
-                        tuples = self.find_matching(&pattern).await?;
-                        if !tuples.is_empty() {
-                            break;
-                        }
-                    }
-                    _ = tokio::time::sleep(remaining.min(Duration::from_millis(100))) => {
-                        // Check again
-                        tuples = self.find_matching(&pattern).await?;
-                        if !tuples.is_empty() {
-                            break;
-                        }
-                        if std::time::Instant::now() >= deadline {
-                            break; // Timeout
-                        }
-                    }
-                }
-            }
-        }
-
-        self.update_stats(|stats| {
-            stats.read_operations += 1;
-            stats.total_operations += 1;
-        })
-        .await;
-
-        let duration = start_time.elapsed();
-        metrics::histogram!(
-            "plexspaces_tuplespace_ddb_read_duration_seconds",
-            "backend" => "dynamodb"
-        )
-        .record(duration.as_secs_f64());
-        metrics::counter!(
-            "plexspaces_tuplespace_ddb_read_total",
-            "backend" => "dynamodb",
-            "result" => "success",
-            "count" => tuples.len().to_string()
-        )
-        .increment(1);
-
-        Ok(tuples)
+        let started = std::time::Instant::now();
+        let found = match timeout {
+            None => self.read_now(&pattern).await?,
+            Some(t) => poll_for_tuples(t, || self.read_now(&pattern)).await?,
+        };
+        self.record_operation("read", started);
+        Ok(found)
     }
 
     async fn take(
         &self,
         pattern: Pattern,
+        limit: usize,
         timeout: Option<Duration>,
     ) -> Result<Vec<Tuple>, TupleSpaceError> {
-        let start_time = std::time::Instant::now();
-
-        // Find matching tuples
-        let tuples = self.read(pattern.clone(), timeout).await?;
-
-        if tuples.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Delete the tuples (take is destructive)
-        for tuple in &tuples {
-            // We need to find the tuple_id - for now, we'll scan to find it
-            // In production, consider storing tuple_id in the tuple metadata
-            let mut last_evaluated_key = None;
-            let mut found = false;
-
-            loop {
-                let mut scan = self.client.scan().table_name(&self.table_name);
-
-                if let Some(lek) = last_evaluated_key {
-                    scan = scan.set_exclusive_start_key(Some(lek));
-                }
-
-                match scan.send().await {
-                    Ok(result) => {
-                        for item in result.items() {
-                            match Self::item_to_tuple(&item) {
-                                Ok(stored_tuple) => {
-                                    if stored_tuple.fields() == tuple.fields() {
-                                        if let Some(tuple_id_attr) = item.get("tuple_id") {
-                                            if let Ok(_tuple_id) = tuple_id_attr.as_s() {
-                                                // Delete the tuple
-                                                if let Some(pk_attr) = item.get("pk") {
-                                                    if let Ok(pk) = pk_attr.as_s() {
-                                                        let _ = self
-                                                            .client
-                                                            .delete_item()
-                                                            .table_name(&self.table_name)
-                                                            .key(
-                                                                "pk",
-                                                                AttributeValue::S(pk.clone()),
-                                                            )
-                                                            .key(
-                                                                "sk",
-                                                                AttributeValue::S(
-                                                                    "TUPLE".to_string(),
-                                                                ),
-                                                            )
-                                                            .send()
-                                                            .await;
-                                                        found = true;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(_) => continue,
-                            }
-                        }
-
-                        if found {
-                            break;
-                        }
-
-                        last_evaluated_key = result.last_evaluated_key().cloned();
-                        if last_evaluated_key.is_none() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "Failed to scan for tuple deletion");
-                        break;
-                    }
-                }
-            }
-        }
-
-        self.update_stats(|stats| {
-            stats.tuple_count = stats.tuple_count.saturating_sub(tuples.len() as u64);
-            stats.take_operations += 1;
-            stats.total_operations += 1;
-        })
-        .await;
-
-        let duration = start_time.elapsed();
-        metrics::histogram!(
-            "plexspaces_tuplespace_ddb_take_duration_seconds",
-            "backend" => "dynamodb"
-        )
-        .record(duration.as_secs_f64());
-        metrics::counter!(
-            "plexspaces_tuplespace_ddb_take_total",
-            "backend" => "dynamodb",
-            "result" => "success",
-            "count" => tuples.len().to_string()
-        )
-        .increment(1);
-
-        Ok(tuples)
+        let started = std::time::Instant::now();
+        let taken = match timeout {
+            None => self.claim(&pattern, limit).await?,
+            Some(t) => poll_for_tuples(t, || self.claim(&pattern, limit)).await?,
+        };
+        self.record_operation("take", started);
+        Ok(taken)
     }
 
     async fn count(&self, pattern: Pattern) -> Result<usize, TupleSpaceError> {
-        let tuples = self.find_matching(&pattern).await?;
-        Ok(tuples.len())
+        Ok(self.read_now(&pattern).await?.len())
     }
 
     async fn exists(&self, pattern: Pattern) -> Result<bool, TupleSpaceError> {
-        let count = self.count(pattern).await?;
-        Ok(count > 0)
+        Ok(!self.read_now(&pattern).await?.is_empty())
     }
 
     async fn renew_lease(
         &self,
         tuple_id: &str,
         new_ttl: Option<Duration>,
-    ) -> Result<chrono::DateTime<chrono::Utc>, TupleSpaceError> {
-        let start_time = std::time::Instant::now();
-
-        // Get the tuple first
-        match self
-            .client
-            .get_item()
+    ) -> Result<DateTime<Utc>, TupleSpaceError> {
+        let entry = self
+            .live_entries()
+            .await?
+            .into_iter()
+            .find(|e| e.id == tuple_id)
+            .ok_or(TupleSpaceError::NotFound)?;
+        if !entry.renewable {
+            return Err(TupleSpaceError::LeaseError("Lease is not renewable".to_string()));
+        }
+        let extension = match (new_ttl, entry.tuple.lease()) {
+            (Some(ttl), _) => chrono::Duration::milliseconds(ttl.as_millis() as i64),
+            (None, Some(lease)) => chrono::Duration::seconds(lease.ttl_seconds() as i64),
+            (None, None) => {
+                return Err(TupleSpaceError::LeaseError(
+                    "No lease associated with tuple".to_string(),
+                ))
+            }
+        };
+        let new_expiry = Utc::now() + extension;
+        self.client
+            .update_item()
             .table_name(&self.table_name)
-            .key("pk", AttributeValue::S(tuple_id.to_string()))
-            .key("sk", AttributeValue::S("TUPLE".to_string()))
+            .key("pk", s(&self.pk))
+            .key("sk", s(&entry.sk))
+            .update_expression("SET expires_at = :ms, #t = :secs")
+            .condition_expression("attribute_exists(pk)")
+            .expression_attribute_names("#t", "ttl")
+            .expression_attribute_values(":ms", n(new_expiry.timestamp_millis()))
+            .expression_attribute_values(":secs", n(new_expiry.timestamp()))
             .send()
             .await
-        {
-            Ok(result) => {
-                if let Some(item) = result.item().cloned() {
-                    // Check if renewable
-                    if let Some(renewable_attr) = item.get("renewable") {
-                        if let Some(renewable_str) = renewable_attr
-                            .as_n()
-                            .ok()
-                            .and_then(|s| s.parse::<i64>().ok())
-                        {
-                            if renewable_str == 0 {
-                                return Err(TupleSpaceError::LeaseError(
-                                    "Tuple lease is not renewable".to_string(),
-                                ));
-                            }
-                        }
-                    }
-
-                    // Calculate new expiry
-                    let ttl_duration = new_ttl.unwrap_or(Duration::from_secs(60));
-                    let new_expires_at = Utc::now()
-                        + chrono::Duration::from_std(ttl_duration).map_err(|e| {
-                            TupleSpaceError::BackendError(format!("Invalid duration: {}", e))
-                        })?;
-
-                    // Update expires_at and ttl
-                    let expires_at_secs = new_expires_at.timestamp();
-                    let ttl_secs = expires_at_secs + 86400;
-
-                    match self
-                        .client
-                        .update_item()
-                        .table_name(&self.table_name)
-                        .key("pk", AttributeValue::S(tuple_id.to_string()))
-                        .key("sk", AttributeValue::S("TUPLE".to_string()))
-                        .update_expression("SET expires_at = :expires_at, #ttl = :ttl")
-                        .expression_attribute_names("#ttl", "ttl")
-                        .expression_attribute_values(
-                            ":expires_at",
-                            AttributeValue::N(expires_at_secs.to_string()),
-                        )
-                        .expression_attribute_values(
-                            ":ttl",
-                            AttributeValue::N(ttl_secs.to_string()),
-                        )
-                        .send()
-                        .await
-                    {
-                        Ok(_) => {
-                            let duration = start_time.elapsed();
-                            metrics::histogram!(
-                                "plexspaces_tuplespace_ddb_renew_lease_duration_seconds",
-                                "backend" => "dynamodb"
-                            )
-                            .record(duration.as_secs_f64());
-                            metrics::counter!(
-                                "plexspaces_tuplespace_ddb_renew_lease_total",
-                                "backend" => "dynamodb",
-                                "result" => "success"
-                            )
-                            .increment(1);
-                            Ok(new_expires_at)
-                        }
-                        Err(e) => {
-                            let error_str = e.to_string();
-                            let error_code = e
-                                .code()
-                                .map(|c| c.to_string())
-                                .unwrap_or_else(|| "unknown".to_string());
-                            let error_message = e
-                                .message()
-                                .map(|m| m.to_string())
-                                .unwrap_or_else(|| error_str.clone());
-                            error!(
-                                error = %e,
-                                tuple_id = %tuple_id,
-                                error_code = %error_code,
-                                error_message = %error_message,
-                                "Failed to renew lease"
-                            );
-                            Err(TupleSpaceError::BackendError(format!(
-                                "DynamoDB update_item failed: {} (code: {})",
-                                error_message, error_code
-                            )))
-                        }
-                    }
-                } else {
-                    Err(TupleSpaceError::NotFound)
-                }
-            }
-            Err(e) => {
-                error!(error = %e, tuple_id = %tuple_id, "Failed to get tuple for lease renewal");
-                Err(TupleSpaceError::BackendError(format!(
-                    "DynamoDB get_item failed: {}",
-                    e
-                )))
-            }
-        }
+            .map_err(|e| backend_err("UpdateItem failed")(e.to_string()))?;
+        Ok(new_expiry)
     }
 
     async fn clear(&self) -> Result<(), TupleSpaceError> {
-        let start_time = std::time::Instant::now();
-
-        // Scan and delete all tuples
-        let mut last_evaluated_key = None;
-        let mut deleted_count = 0;
-
+        let mut requests = Vec::new();
+        let mut start_key = None;
         loop {
-            let mut scan = self.client.scan().table_name(&self.table_name);
-
-            if let Some(lek) = last_evaluated_key {
-                scan = scan.set_exclusive_start_key(Some(lek));
-            }
-
-            let result = match scan.send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    return Err(TupleSpaceError::BackendError(format!(
-                        "DynamoDB scan failed: {}",
-                        e
-                    )));
-                }
-            };
-
-            // Delete in batches
-            const BATCH_SIZE: usize = 25;
-            for chunk in result.items().chunks(BATCH_SIZE) {
-                let mut write_requests = Vec::new();
-
-                for item in chunk {
-                    if let Some(pk_attr) = item.get("pk") {
-                        if let Ok(pk) = pk_attr.as_s() {
-                            let delete_request = aws_sdk_dynamodb::types::DeleteRequest::builder()
-                                .key("pk", AttributeValue::S(pk.clone()))
-                                .key("sk", AttributeValue::S("TUPLE".to_string()))
+            let page = self
+                .client
+                .query()
+                .table_name(&self.table_name)
+                .key_condition_expression("pk = :pk")
+                .expression_attribute_values(":pk", s(&self.pk))
+                .projection_expression("pk, sk")
+                .consistent_read(true)
+                .set_exclusive_start_key(start_key.take())
+                .send()
+                .await
+                .map_err(|e| backend_err("Query failed")(e.to_string()))?;
+            for item in page.items() {
+                let key: HashMap<_, _> = ["pk", "sk"]
+                    .into_iter()
+                    .filter_map(|k| item.get(k).map(|v| (k.to_string(), v.clone())))
+                    .collect();
+                requests.push(
+                    WriteRequest::builder()
+                        .delete_request(
+                            DeleteRequest::builder()
+                                .set_key(Some(key))
                                 .build()
-                                .map_err(|e| {
-                                    TupleSpaceError::BackendError(format!(
-                                        "Failed to build delete request: {}",
-                                        e
-                                    ))
-                                })?;
-
-                            let write_request = aws_sdk_dynamodb::types::WriteRequest::builder()
-                                .delete_request(delete_request)
-                                .build();
-
-                            write_requests.push(write_request);
-                        }
-                    }
-                }
-
-                if !write_requests.is_empty() {
-                    match self
-                        .client
-                        .batch_write_item()
-                        .request_items(&self.table_name, write_requests)
-                        .send()
-                        .await
-                    {
-                        Ok(_) => {
-                            deleted_count += chunk.len();
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "Failed to delete tuples in batch");
-                        }
-                    }
-                }
+                                .map_err(|e| backend_err("DeleteRequest")(e.to_string()))?,
+                        )
+                        .build(),
+                );
             }
-
-            last_evaluated_key = result.last_evaluated_key().cloned();
-            if last_evaluated_key.is_none() {
-                break;
+            match page.last_evaluated_key() {
+                Some(key) if !key.is_empty() => start_key = Some(key.clone()),
+                _ => break,
             }
         }
-
-        self.update_stats(|stats| {
-            stats.tuple_count = 0;
-        })
-        .await;
-
-        let duration = start_time.elapsed();
-        metrics::histogram!(
-            "plexspaces_tuplespace_ddb_clear_duration_seconds",
-            "backend" => "dynamodb"
-        )
-        .record(duration.as_secs_f64());
-        metrics::counter!(
-            "plexspaces_tuplespace_ddb_clear_total",
-            "backend" => "dynamodb",
-            "result" => "success",
-            "deleted" => deleted_count.to_string()
-        )
-        .increment(1);
-
-        Ok(())
+        self.batch_write(requests).await
     }
 
     async fn stats(&self) -> Result<StorageStats, TupleSpaceError> {
-        let stats = self.stats.read().await.clone();
-        Ok(stats)
+        let tuple_count = self.live_entries().await?.len() as u64;
+        let total_ops = self.stats.total_operations.load(Relaxed);
+        let avg_latency_ms = if total_ops > 0 {
+            ((self.stats.total_latency_us.load(Relaxed) as f64 / total_ops as f64) / 1000.0) as f32
+        } else {
+            0.0
+        };
+        Ok(StorageStats {
+            tuple_count,
+            memory_bytes: 0,
+            total_operations: total_ops,
+            read_operations: self.stats.read_operations.load(Relaxed),
+            write_operations: self.stats.write_operations.load(Relaxed),
+            take_operations: self.stats.take_operations.load(Relaxed),
+            avg_latency_ms,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::conformance;
+    use super::*;
+    use crate::{Lease, PatternField, TupleField};
+
+    #[test]
+    fn partition_keys_cannot_address_other_scopes() {
+        assert_ne!(partition_key("a#b", "c"), partition_key("a", "b#c"));
+        assert_eq!(partition_key("a#b", "c"), "a%23b#c");
+    }
+
+    /// DynamoDB tests need a server, e.g. DynamoDB Local:
+    /// `PLEXSPACES_TEST_DYNAMODB_ENDPOINT=http://localhost:8000 cargo test -- --ignored`.
+    async fn ddb_root() -> Arc<dyn TupleSpaceStorage> {
+        let endpoint = std::env::var("PLEXSPACES_TEST_DYNAMODB_ENDPOINT")
+            .expect("PLEXSPACES_TEST_DYNAMODB_ENDPOINT must be set");
+        // DynamoDB Local accepts any credentials; set them once for all tests in the process.
+        static CREDENTIALS: std::sync::Once = std::sync::Once::new();
+        CREDENTIALS.call_once(|| {
+            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
+        });
+        Arc::new(
+            DynamoDBStorage::new(
+                "us-east-1".to_string(),
+                format!("test-tuples-{}", ulid::Ulid::new()),
+                Some(endpoint),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    fn wildcard() -> Pattern {
+        Pattern::new(vec![PatternField::Wildcard])
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DynamoDB Local: set PLEXSPACES_TEST_DYNAMODB_ENDPOINT"]
+    async fn dynamodb_conforms() {
+        let root = ddb_root().await;
+        conformance::scopes_are_isolated(Arc::clone(&root)).await;
+        conformance::clear_is_scoped(Arc::clone(&root)).await;
+        conformance::take_honors_limit(Arc::clone(&root)).await;
+        conformance::concurrent_takers_claim_distinct_tuples(Arc::clone(&root)).await;
+        conformance::basic_operations(Arc::clone(&root)).await;
+        conformance::blocking_take_waits_for_a_tuple(root).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DynamoDB Local: set PLEXSPACES_TEST_DYNAMODB_ENDPOINT"]
+    async fn dynamodb_expired_tuples_disappear_and_leases_renew() {
+        let space = ddb_root().await.scoped("t", "n");
+        space
+            .write(
+                Tuple::new(vec![TupleField::Integer(1)])
+                    .with_lease(Lease::new(chrono::Duration::milliseconds(-1))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(space.count(wildcard()).await.unwrap(), 0);
+
+        let id = space
+            .write(
+                Tuple::new(vec![TupleField::Integer(2)])
+                    .with_lease(Lease::new(chrono::Duration::seconds(60)).renewable()),
+            )
+            .await
+            .unwrap();
+        let renewed = space.renew_lease(&id, Some(Duration::from_secs(3600))).await.unwrap();
+        assert!(renewed > Utc::now() + chrono::Duration::seconds(3000));
+        assert!(matches!(
+            space.renew_lease("missing", None).await,
+            Err(TupleSpaceError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DynamoDB Local: set PLEXSPACES_TEST_DYNAMODB_ENDPOINT"]
+    async fn dynamodb_lists_every_tuple_beyond_one_page() {
+        let space = ddb_root().await.scoped("t", "n");
+        let tuples: Vec<_> = (0..300)
+            .map(|i| Tuple::new(vec![TupleField::Integer(i), TupleField::String("x".repeat(4000))]))
+            .collect();
+        space.write_batch(tuples).await.unwrap();
+
+        let any_two = Pattern::new(vec![PatternField::Wildcard, PatternField::Wildcard]);
+        assert_eq!(space.count(any_two).await.unwrap(), 300);
     }
 }

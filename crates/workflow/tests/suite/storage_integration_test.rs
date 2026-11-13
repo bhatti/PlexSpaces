@@ -1,24 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 
-//! Integration tests for WorkflowStorage
+//! Integration tests for SqlWorkflowStorage
 //!
 //! Tests all SQL operations with SQLite to ensure:
 //! - All queries work correctly
 //! - Optimistic locking prevents race conditions
-//! - Node ownership transfer works
+//! - A recovery claim never displaces a live owner
 //! - Health monitoring (heartbeat) works
-//! - Stale workflow detection works
 
+use super::paged::{all_executions, all_stale, full_history};
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_workflow::*;
 use serde_json::json;
 use std::collections::HashMap;
-use std::time::Duration;
 
 #[tokio::test]
 async fn test_create_and_get_execution() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -47,7 +46,7 @@ async fn test_create_and_get_execution() {
 
 #[tokio::test]
 async fn test_create_execution_with_node() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -72,7 +71,7 @@ async fn test_create_execution_with_node() {
 
 #[tokio::test]
 async fn test_update_execution_status() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -84,7 +83,7 @@ async fn test_update_execution_status() {
         .unwrap();
 
     storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id,ExecutionStatus::ExecutionStatusRunning)
         .await
         .unwrap();
 
@@ -97,7 +96,7 @@ async fn test_update_execution_status() {
 
 #[tokio::test]
 async fn test_optimistic_locking_version_check() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -111,6 +110,7 @@ async fn test_optimistic_locking_version_check() {
     // Update with correct version (version=1) should succeed
     storage
         .update_execution_status_with_version(
+            &ctx,
             &execution_id,
             ExecutionStatus::ExecutionStatusRunning,
             Some(1),
@@ -121,6 +121,7 @@ async fn test_optimistic_locking_version_check() {
     // Update with wrong version (still 1 but now version is 2) should fail
     let result = storage
         .update_execution_status_with_version(
+            &ctx,
             &execution_id,
             ExecutionStatus::ExecutionStatusCompleted,
             Some(1),
@@ -131,8 +132,8 @@ async fn test_optimistic_locking_version_check() {
 }
 
 #[tokio::test]
-async fn test_transfer_ownership() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+async fn test_create_execution_with_node_records_the_owner() {
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -152,52 +153,12 @@ async fn test_transfer_ownership() {
 
     let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
     assert_eq!(execution.node_id, "node-1");
-
-    // Transfer to node-2 (version=1)
-    storage
-        .transfer_ownership(&execution_id, "node-2", 1)
-        .await
-        .unwrap();
-
-    let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
-    assert_eq!(execution.node_id, "node-2");
-}
-
-#[tokio::test]
-async fn test_transfer_ownership_optimistic_locking() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
-    let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
-
-    let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
-    storage.save_definition(&ctx, &definition).await.unwrap();
-
-    let execution_id = storage
-        .create_execution_with_node(
-            &ctx,
-            "test-workflow",
-            "1.0",
-            json!({}),
-            HashMap::new(),
-            Some("node-1"),
-        )
-        .await
-        .unwrap();
-
-    // Transfer with version=1 (should succeed)
-    storage
-        .transfer_ownership(&execution_id, "node-2", 1)
-        .await
-        .unwrap();
-
-    // Transfer with stale version=1 (should fail, current version is now 2)
-    let result = storage.transfer_ownership(&execution_id, "node-3", 1).await;
-
-    assert!(matches!(result, Err(WorkflowError::ConcurrentUpdate(_))));
+    assert!(execution.last_heartbeat.is_some());
 }
 
 #[tokio::test]
 async fn test_update_heartbeat() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -215,11 +176,9 @@ async fn test_update_heartbeat() {
         .await
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
     // Update heartbeat — should succeed without error
     storage
-        .update_heartbeat(&execution_id, "node-1")
+        .update_heartbeat(&ctx, &execution_id, "node-1")
         .await
         .unwrap();
 
@@ -230,7 +189,7 @@ async fn test_update_heartbeat() {
 
 #[tokio::test]
 async fn test_list_executions_by_status() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let def1 = make_workflow_definition("workflow-1", "Workflow 1", "1.0", vec![]);
@@ -264,22 +223,22 @@ async fn test_list_executions_by_status() {
         .unwrap();
 
     storage
-        .update_execution_status(&exec1, ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &exec1,ExecutionStatus::ExecutionStatusRunning)
         .await
         .unwrap();
 
-    let running = storage
-        .list_executions_by_status(&ctx, vec![ExecutionStatus::ExecutionStatusRunning], None)
-        .await
-        .unwrap();
+    let running =
+        all_executions(&storage, &ctx, vec![ExecutionStatus::ExecutionStatusRunning], None)
+            .await
+            .unwrap();
 
     assert_eq!(running.len(), 1);
     assert_eq!(running[0].execution_id, exec1);
 
-    let pending = storage
-        .list_executions_by_status(&ctx, vec![ExecutionStatus::ExecutionStatusPending], None)
-        .await
-        .unwrap();
+    let pending =
+        all_executions(&storage, &ctx, vec![ExecutionStatus::ExecutionStatusPending], None)
+            .await
+            .unwrap();
 
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].execution_id, exec2);
@@ -287,7 +246,7 @@ async fn test_list_executions_by_status() {
 
 #[tokio::test]
 async fn test_list_executions_by_node() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let def1 = make_workflow_definition("workflow-1", "Workflow 1", "1.0", vec![]);
@@ -320,14 +279,14 @@ async fn test_list_executions_by_node() {
         .await
         .unwrap();
 
-    let node1_execs = storage
-        .list_executions_by_status(
-            &ctx,
-            vec![ExecutionStatus::ExecutionStatusPending],
-            Some("node-1"),
-        )
-        .await
-        .unwrap();
+    let node1_execs = all_executions(
+        &storage,
+        &ctx,
+        vec![ExecutionStatus::ExecutionStatusPending],
+        Some("node-1"),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(node1_execs.len(), 1);
     assert_eq!(node1_execs[0].execution_id, exec1);
@@ -335,7 +294,7 @@ async fn test_list_executions_by_node() {
 
 #[tokio::test]
 async fn test_list_stale_executions() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("workflow-1", "Workflow 1", "1.0", vec![]);
@@ -354,22 +313,23 @@ async fn test_list_stale_executions() {
         .unwrap();
 
     storage
-        .update_execution_status(&exec1, ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &exec1,ExecutionStatus::ExecutionStatusRunning)
         .await
         .unwrap();
 
     // Should not be stale immediately
-    let stale = storage
-        .list_stale_executions(300, vec![ExecutionStatus::ExecutionStatusRunning])
-        .await
-        .unwrap();
+    let recovery = RecoveryScope::from_system_context(&RequestContext::system_admin()).unwrap();
+    let stale =
+        all_stale(&storage, &recovery, None, 300, vec![ExecutionStatus::ExecutionStatusRunning])
+            .await
+            .unwrap();
 
     assert_eq!(stale.len(), 0);
 }
 
 #[tokio::test]
 async fn test_save_and_get_definition() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -387,7 +347,7 @@ async fn test_save_and_get_definition() {
 
 #[tokio::test]
 async fn test_send_and_check_signal() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -399,12 +359,12 @@ async fn test_send_and_check_signal() {
         .unwrap();
 
     storage
-        .send_signal(&execution_id, "approval", json!({"approved": true}))
+        .send_signal(&ctx, &execution_id,"approval", json!({"approved": true}))
         .await
         .unwrap();
 
     let signal = storage
-        .check_signal(&execution_id, "approval")
+        .check_signal(&ctx, &execution_id, "approval")
         .await
         .unwrap();
 
@@ -413,7 +373,7 @@ async fn test_send_and_check_signal() {
 
     // Signal should be consumed (removed)
     let signal2 = storage
-        .check_signal(&execution_id, "approval")
+        .check_signal(&ctx, &execution_id, "approval")
         .await
         .unwrap();
 
@@ -422,7 +382,7 @@ async fn test_send_and_check_signal() {
 
 #[tokio::test]
 async fn test_step_execution_lifecycle() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -434,12 +394,13 @@ async fn test_step_execution_lifecycle() {
         .unwrap();
 
     let step_exec_id = storage
-        .create_step_execution(&execution_id, "step-1", json!({"input": "test"}))
+        .create_step_execution(&ctx, &execution_id, "step-1", json!({"input": "test"}))
         .await
         .unwrap();
 
     storage
         .complete_step_execution(
+            &ctx,
             &step_exec_id,
             StepStatus::StepStatusCompleted,
             Some(json!({"output": "result"})),
@@ -448,7 +409,7 @@ async fn test_step_execution_lifecycle() {
         .await
         .unwrap();
 
-    let step_exec = storage.get_step_execution(&step_exec_id).await.unwrap();
+    let step_exec = storage.get_step_execution(&ctx, &step_exec_id).await.unwrap();
 
     assert_eq!(step_exec.step_status(), StepStatus::StepStatusCompleted);
     assert_eq!(step_exec.attempt, 1);
@@ -456,7 +417,7 @@ async fn test_step_execution_lifecycle() {
 
 #[tokio::test]
 async fn test_step_execution_with_retry() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -468,12 +429,13 @@ async fn test_step_execution_with_retry() {
         .unwrap();
 
     let step_exec_id1 = storage
-        .create_step_execution_with_attempt(&execution_id, "step-1", json!({}), 1)
+        .create_step_execution_with_attempt(&ctx, &execution_id, "step-1", json!({}), 1)
         .await
         .unwrap();
 
     storage
         .complete_step_execution(
+            &ctx,
             &step_exec_id1,
             StepStatus::StepStatusFailed,
             None,
@@ -483,12 +445,13 @@ async fn test_step_execution_with_retry() {
         .unwrap();
 
     let step_exec_id2 = storage
-        .create_step_execution_with_attempt(&execution_id, "step-1", json!({}), 2)
+        .create_step_execution_with_attempt(&ctx, &execution_id, "step-1", json!({}), 2)
         .await
         .unwrap();
 
     storage
         .complete_step_execution(
+            &ctx,
             &step_exec_id2,
             StepStatus::StepStatusCompleted,
             Some(json!({"result": "success"})),
@@ -497,10 +460,7 @@ async fn test_step_execution_with_retry() {
         .await
         .unwrap();
 
-    let history = storage
-        .get_step_execution_history(&execution_id)
-        .await
-        .unwrap();
+    let history = full_history(&storage, &ctx, &execution_id).await.unwrap();
 
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].attempt, 1);
@@ -511,7 +471,7 @@ async fn test_step_execution_with_retry() {
 
 #[tokio::test]
 async fn test_update_execution_output() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -523,7 +483,7 @@ async fn test_update_execution_output() {
         .unwrap();
 
     storage
-        .update_execution_output(&execution_id, json!({"result": "success"}))
+        .update_execution_output(&ctx, &execution_id, json!({"result": "success"}))
         .await
         .unwrap();
 
@@ -536,7 +496,7 @@ async fn test_update_execution_output() {
 
 #[tokio::test]
 async fn test_concurrent_update_detection() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -550,6 +510,7 @@ async fn test_concurrent_update_detection() {
     // Node A updates with version 1 (should succeed)
     storage
         .update_execution_status_with_version(
+            &ctx,
             &execution_id,
             ExecutionStatus::ExecutionStatusRunning,
             Some(1),
@@ -560,6 +521,7 @@ async fn test_concurrent_update_detection() {
     // Node A tries to update again with stale version (should fail)
     let result = storage
         .update_execution_status_with_version(
+            &ctx,
             &execution_id,
             ExecutionStatus::ExecutionStatusCompleted,
             Some(1),
@@ -571,7 +533,7 @@ async fn test_concurrent_update_detection() {
 
 #[tokio::test]
 async fn test_update_execution_output_with_version() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -584,7 +546,7 @@ async fn test_update_execution_output_with_version() {
 
     // Update output with correct version (should succeed)
     storage
-        .update_execution_output_with_version(&execution_id, json!({"result": "success"}), Some(1))
+        .update_execution_output_with_version(&ctx, &execution_id, json!({"result": "success"}), Some(1))
         .await
         .unwrap();
 
@@ -596,15 +558,15 @@ async fn test_update_execution_output_with_version() {
 
     // Update with wrong version (should fail)
     let result = storage
-        .update_execution_output_with_version(&execution_id, json!({"result": "fail"}), Some(1))
+        .update_execution_output_with_version(&ctx, &execution_id, json!({"result": "fail"}), Some(1))
         .await;
 
     assert!(matches!(result, Err(WorkflowError::ConcurrentUpdate(_))));
 }
 
 #[tokio::test]
-async fn test_recovery_scenario_node_crash() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+async fn test_recovery_scenario_live_owner_keeps_its_execution() {
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -623,36 +585,42 @@ async fn test_recovery_scenario_node_crash() {
         .unwrap();
 
     storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id,ExecutionStatus::ExecutionStatusRunning)
         .await
         .unwrap();
 
     // Find RUNNING executions on node-1
-    let running = storage
-        .list_executions_by_status(
-            &ctx,
-            vec![ExecutionStatus::ExecutionStatusRunning],
-            Some("node-1"),
-        )
-        .await
-        .unwrap();
+    let running = all_executions(
+        &storage,
+        &ctx,
+        vec![ExecutionStatus::ExecutionStatusRunning],
+        Some("node-1"),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(running.len(), 1);
     assert_eq!(running[0].execution_id, execution_id);
 
-    // Node-2 transfers ownership (recovery) with version=2 (after update_execution_status)
-    storage
-        .transfer_ownership(&execution_id, "node-2", 2)
-        .await
-        .unwrap();
+    // Node-1 heartbeats, so node-2 must not take the execution over
+    let result = storage
+        .claim_stale_execution(
+            &ctx,
+            &execution_id,
+            "node-2",
+            300,
+            ClaimDecision::Resume { expected_attempts: 0, retry_delay_secs: 60 },
+        )
+        .await;
+    assert!(matches!(result, Err(WorkflowError::ConcurrentUpdate(_))), "{result:?}");
 
     let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
-    assert_eq!(execution.node_id, "node-2");
+    assert_eq!(execution.node_id, "node-1");
 }
 
 #[tokio::test]
-async fn test_recovery_scenario_concurrent_ownership_transfer() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+async fn test_recovery_scenario_concurrent_status_updates() {
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -670,21 +638,35 @@ async fn test_recovery_scenario_concurrent_ownership_transfer() {
         .await
         .unwrap();
 
-    // Node-2 transfers ownership with version=1 (should succeed)
+    // Two writers read version 1; the first write wins
     storage
-        .transfer_ownership(&execution_id, "node-2", 1)
+        .update_execution_status_with_version(
+            &ctx,
+            &execution_id,
+            ExecutionStatus::ExecutionStatusRunning,
+            Some(1),
+        )
         .await
         .unwrap();
 
-    // Node-3 tries to transfer with stale version=1 (should fail)
-    let result = storage.transfer_ownership(&execution_id, "node-3", 1).await;
+    // The second writer still holds version 1 and loses
+    let result = storage
+        .update_execution_status_with_version(
+            &ctx,
+            &execution_id,
+            ExecutionStatus::ExecutionStatusFailed,
+            Some(1),
+        )
+        .await;
 
     assert!(matches!(result, Err(WorkflowError::ConcurrentUpdate(_))));
+    let execution = storage.get_execution(&ctx, &execution_id).await.unwrap();
+    assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusRunning);
 }
 
 #[tokio::test]
 async fn test_heartbeat_updates_health_monitoring() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -703,14 +685,13 @@ async fn test_heartbeat_updates_health_monitoring() {
         .unwrap();
 
     storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id,ExecutionStatus::ExecutionStatusRunning)
         .await
         .unwrap();
 
     for _ in 0..3 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
         storage
-            .update_heartbeat(&execution_id, "node-1")
+            .update_heartbeat(&ctx, &execution_id, "node-1")
             .await
             .unwrap();
     }
@@ -725,7 +706,7 @@ async fn test_heartbeat_updates_health_monitoring() {
 
 #[tokio::test]
 async fn test_get_nonexistent_execution() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let result = storage.get_execution(&ctx, "nonexistent-id").await;
@@ -734,7 +715,7 @@ async fn test_get_nonexistent_execution() {
 
 #[tokio::test]
 async fn test_get_nonexistent_definition() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let result = storage.get_definition(&ctx, "nonexistent", "1.0").await;
@@ -743,16 +724,16 @@ async fn test_get_nonexistent_definition() {
 
 #[tokio::test]
 async fn test_get_nonexistent_step_execution() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
-    let result = storage.get_step_execution("nonexistent-id").await;
+    let result = storage.get_step_execution(&ctx, "nonexistent-id").await;
     assert!(matches!(result, Err(WorkflowError::NotFound(_))));
 }
 
 #[tokio::test]
 async fn test_multiple_signals_same_name() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -764,38 +745,38 @@ async fn test_multiple_signals_same_name() {
         .unwrap();
 
     storage
-        .send_signal(&execution_id, "approval", json!({"id": 1}))
+        .send_signal(&ctx, &execution_id,"approval", json!({"id": 1}))
         .await
         .unwrap();
     storage
-        .send_signal(&execution_id, "approval", json!({"id": 2}))
+        .send_signal(&ctx, &execution_id,"approval", json!({"id": 2}))
         .await
         .unwrap();
     storage
-        .send_signal(&execution_id, "approval", json!({"id": 3}))
+        .send_signal(&ctx, &execution_id,"approval", json!({"id": 3}))
         .await
         .unwrap();
 
     let signal1 = storage
-        .check_signal(&execution_id, "approval")
+        .check_signal(&ctx, &execution_id, "approval")
         .await
         .unwrap();
     assert_eq!(signal1.unwrap()["id"], 1);
 
     let signal2 = storage
-        .check_signal(&execution_id, "approval")
+        .check_signal(&ctx, &execution_id, "approval")
         .await
         .unwrap();
     assert_eq!(signal2.unwrap()["id"], 2);
 
     let signal3 = storage
-        .check_signal(&execution_id, "approval")
+        .check_signal(&ctx, &execution_id, "approval")
         .await
         .unwrap();
     assert_eq!(signal3.unwrap()["id"], 3);
 
     let signal4 = storage
-        .check_signal(&execution_id, "approval")
+        .check_signal(&ctx, &execution_id, "approval")
         .await
         .unwrap();
     assert!(signal4.is_none());
@@ -803,33 +784,33 @@ async fn test_multiple_signals_same_name() {
 
 #[tokio::test]
 async fn test_list_executions_empty() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
-    let running = storage
-        .list_executions_by_status(&ctx, vec![ExecutionStatus::ExecutionStatusRunning], None)
-        .await
-        .unwrap();
+    let running =
+        all_executions(&storage, &ctx, vec![ExecutionStatus::ExecutionStatusRunning], None)
+            .await
+            .unwrap();
 
     assert_eq!(running.len(), 0);
 }
 
 #[tokio::test]
 async fn test_list_stale_executions_empty() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
-    let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
+    let recovery = RecoveryScope::from_system_context(&RequestContext::system_admin()).unwrap();
 
-    let stale = storage
-        .list_stale_executions(300, vec![ExecutionStatus::ExecutionStatusRunning])
-        .await
-        .unwrap();
+    let stale =
+        all_stale(&storage, &recovery, None, 300, vec![ExecutionStatus::ExecutionStatusRunning])
+            .await
+            .unwrap();
 
     assert_eq!(stale.len(), 0);
 }
 
 #[tokio::test]
 async fn test_step_execution_history_empty() {
-    let storage = WorkflowStorage::new_in_memory().await.unwrap();
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -840,10 +821,7 @@ async fn test_step_execution_history_empty() {
         .await
         .unwrap();
 
-    let history = storage
-        .get_step_execution_history(&execution_id)
-        .await
-        .unwrap();
+    let history = full_history(&storage, &ctx, &execution_id).await.unwrap();
 
     assert_eq!(history.len(), 0);
 }

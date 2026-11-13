@@ -19,97 +19,144 @@
 //! AWS SQS backend for distributed channels.
 //!
 //! ## Purpose
-//! Provides an AWS SQS backend for channel messaging with
-//! Dead Letter Queue (DLQ) support, ACK/NACK operations, and comprehensive observability.
+//! A durable queue on AWS SQS with explicit acknowledgement, delayed redelivery and
+//! dead-lettering.
 //!
 //! ## Design
-//! - **Auto-queue creation**: Creates main queue and DLQ on initialization
-//! - **Visibility timeout**: Messages become invisible after receive, visible again if not ACKed
-//! - **DLQ support**: Messages exceeding max receive count are sent to DLQ
-//! - **Long polling**: Efficient message receiving with configurable wait time
-//! - **Production-grade**: Full observability (metrics, tracing, structured logging)
-//!
-//! ## Queue Configuration
-//! - **Main Queue**: `{queue_prefix}{channel_name}`
-//! - **DLQ**: `{queue_prefix}{channel_name}-dlq` (if enabled)
-//! - **Attributes**:
-//!   - VisibilityTimeout: Configurable (default: 30 seconds)
-//!   - MessageRetentionPeriod: Configurable (default: 4 days)
-//!   - ReceiveMessageWaitTimeSeconds: Long polling (default: 20 seconds)
-//!   - RedrivePolicy: Points to DLQ if enabled
-//!
-//! ## Message Flow
-//! 1. **Send**: Message sent to main queue
-//! 2. **Receive**: Message received (becomes invisible for visibility timeout)
-//! 3. **ACK**: Message deleted from queue
-//! 4. **NACK (requeue)**: Message becomes visible again immediately
-//! 5. **NACK (DLQ)**: Receive count incremented, sent to DLQ if max exceeded
-//!
-//! ## Observability
-//! - Metrics: Operation latency, error rates, throughput, DLQ metrics
-//! - Tracing: Distributed tracing with channel context
-//! - Logging: Structured logging with message/channel context
+//! - **Queue names**: `{queue_prefix}{scope.queue_name(channel)}` (the prefix defaults to
+//!   `plexspaces-`), so tenants, namespaces and channels never share a queue. SQS names are
+//!   limited to 80 characters and bytes outside `[A-Za-z0-9]` expand to three characters
+//!   (`_XX`), so a long or unusual tenant, namespace or channel name can exceed the limit: such
+//!   a channel is rejected with `InvalidConfiguration` naming the derived length. A name is never
+//!   truncated or hashed, because that could make two scopes share a queue.
+//! - **Auto-creation**: the main queue (and the DLQ when `dlq_enabled`) is created on
+//!   construction; this is idempotent.
+//! - **Wire format**: the whole protobuf `Message`, base64 encoded, so headers, idempotency
+//!   keys and metadata survive a round trip. `delivery_count` comes from
+//!   `ApproximateReceiveCount`.
+//! - **Visibility timeout**: `ChannelConfig.visibility_timeout` when set, otherwise
+//!   `SqsConfig.visibility_timeout_seconds`. It is applied to the queue at creation and passed
+//!   on every receive, so it also holds for a queue that already exists with another default.
+//! - **Receive**: long polling (interrupted by `close`; once closed, `receive` drains with a
+//!   short poll and then fails with `ChannelClosed`); each message is claimed (invisible to other consumers, so
+//!   competing consumers on any number of nodes are native) for the visibility timeout and
+//!   reappears with `ApproximateReceiveCount + 1` when it passes. `ack` deletes it. SQS owns
+//!   the timer, so the claim cannot be driven by an injected [`crate::Clock`].
+//! - **Nack**: `requeue` changes the message's visibility to the `delay` (immediately visible
+//!   without one; SQS caps delays at 12 hours). Once the retry budget
+//!   ([`crate::max_retries_from_config`]) is spent, or when `requeue` is false, the message is
+//!   copied to the DLQ and deleted, or just deleted when dead-lettering is disabled.
+//! - **Redrive safety net**: the main queue also carries an SQS redrive policy, so a consumer
+//!   that crashes without nacking still ends up in the DLQ after `max_receive_count` receives.
+//! - **Ordering**: standard queues order on a best-effort basis only.
+//! - **Not supported**: `subscribe` (SQS has no push delivery) returns
+//!   [`ChannelError::NotSupported`]; `publish` is `send`.
 
-use crate::{Channel, ChannelError, ChannelResult};
+use crate::observability::{ChannelOperation, ChannelOutcome, ChannelTelemetry};
+use crate::scope::ChannelScope;
+use crate::{max_retries_from_config, visibility_timeout_from_config, Channel, ChannelError, ChannelResult};
 use async_trait::async_trait;
 use aws_sdk_sqs::{
     error::ProvideErrorMetadata,
-    types::{Message, QueueAttributeName},
+    types::{MessageSystemAttributeName, QueueAttributeName},
     Client as SqsClient,
 };
+use base64::{engine::general_purpose, Engine as _};
 use futures::stream::BoxStream;
-use plexspaces_proto::channel::v1::{channel_config, ChannelConfig, ChannelStats};
+use plexspaces_proto::channel::v1::{channel_config, ChannelConfig, ChannelProvider, ChannelStats};
 use plexspaces_proto::common::v1::Message as ChannelMessage;
 use plexspaces_proto::config::v1::{DlqConfig, SqsConfig};
+use prost::Message as _;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::RwLock;
-use tracing::{debug, error, instrument, warn};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use tokio::sync::Notify;
+use std::time::{Duration, Instant};
+use tracing::{debug, warn};
 
-#[cfg(feature = "sqs-backend")]
-use base64::{engine::general_purpose, Engine as _};
+/// SQS limit on queue name length.
+const MAX_QUEUE_NAME_LEN: usize = 80;
+/// SQS limit on a visibility timeout (12 hours).
+const MAX_VISIBILITY_SECONDS: u64 = 43_200;
+/// SQS limit on messages per receive call.
+const MAX_BATCH: u32 = 10;
+const DEFAULT_PREFIX: &str = "plexspaces-";
 
 /// Load SQS config from environment variables with defaults.
 fn sqs_config_from_env() -> SqsConfig {
-    let dlq_enabled: bool = std::env::var("PLEXSPACES_SQS_DLQ_ENABLED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(true);
-    let dlq_max_receive_count: u32 = std::env::var("PLEXSPACES_SQS_DLQ_MAX_RECEIVE_COUNT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(3);
+    let var = |name: &str| std::env::var(name).ok();
+    let number = |name: &str, default: u32| var(name).and_then(|s| s.parse().ok()).unwrap_or(default);
     SqsConfig {
-        region: std::env::var("AWS_REGION")
-            .or_else(|_| std::env::var("PLEXSPACES_AWS_REGION"))
-            .unwrap_or_else(|_| "us-east-1".to_string()),
-        queue_prefix: std::env::var("PLEXSPACES_SQS_QUEUE_PREFIX")
-            .unwrap_or_else(|_| "plexspaces-".to_string()),
-        endpoint_url: std::env::var("SQS_ENDPOINT_URL")
-            .or_else(|_| std::env::var("PLEXSPACES_SQS_ENDPOINT_URL"))
+        region: var("AWS_REGION")
+            .or_else(|| var("PLEXSPACES_AWS_REGION"))
+            .unwrap_or_else(|| "us-east-1".to_string()),
+        queue_prefix: var("PLEXSPACES_SQS_QUEUE_PREFIX").unwrap_or_else(|| DEFAULT_PREFIX.to_string()),
+        endpoint_url: var("SQS_ENDPOINT_URL")
+            .or_else(|| var("PLEXSPACES_SQS_ENDPOINT_URL"))
             .unwrap_or_default(),
-        visibility_timeout_seconds: std::env::var("PLEXSPACES_SQS_VISIBILITY_TIMEOUT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(30),
-        message_retention_seconds: std::env::var("PLEXSPACES_SQS_MESSAGE_RETENTION")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(345600),
-        dlq: if dlq_enabled {
-            Some(DlqConfig {
-                enabled: true,
-                max_receive_count: dlq_max_receive_count,
-            })
-        } else {
-            None
-        },
-        receive_message_wait_time_seconds: std::env::var("PLEXSPACES_SQS_RECEIVE_WAIT_TIME")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(20),
+        visibility_timeout_seconds: number("PLEXSPACES_SQS_VISIBILITY_TIMEOUT", 30),
+        message_retention_seconds: number("PLEXSPACES_SQS_MESSAGE_RETENTION", 345_600),
+        dlq: Some(DlqConfig {
+            enabled: true,
+            max_receive_count: number("PLEXSPACES_SQS_DLQ_MAX_RECEIVE_COUNT", 3),
+        }),
+        receive_message_wait_time_seconds: number("PLEXSPACES_SQS_RECEIVE_WAIT_TIME", 20),
+    }
+}
+
+/// A received message that has not been acked or nacked yet.
+#[derive(Clone)]
+struct InFlight {
+    receipt_handle: String,
+    /// The wire body, so a dead-lettered message is copied verbatim.
+    body: String,
+    /// Deliveries before this one (`ApproximateReceiveCount - 1`).
+    delivered: u32,
+    /// When the claim lapses and SQS makes the message visible again. The receipt handle is
+    /// useless after that, so the entry is too.
+    expires: Instant,
+}
+
+/// Messages received and not yet settled, by message id.
+///
+/// ## Why entries expire
+/// SQS owns the visibility timer: a consumer that never acks or nacks simply lets the message
+/// reappear. Without expiry such entries would stay here forever (one per crashed or slow
+/// handler), so an entry is dropped once its visibility window ends, and `ack`/`nack` on it fail
+/// with `MessageNotFound` as the queue contract requires. Entries are purged on every receive,
+/// so the table is bounded by the messages received within one visibility window.
+#[derive(Default)]
+struct InFlightTable {
+    by_id: HashMap<String, InFlight>,
+}
+
+impl InFlightTable {
+    fn insert(&mut self, id: String, flight: InFlight, now: Instant) {
+        self.purge(now);
+        self.by_id.insert(id, flight);
+    }
+
+    /// The live entry of `id`; an entry past its expiry is removed and reported absent.
+    fn get(&mut self, id: &str, now: Instant) -> Option<InFlight> {
+        let flight = self.by_id.get(id)?;
+        if flight.expires <= now {
+            self.by_id.remove(id);
+            return None;
+        }
+        Some(flight.clone())
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.by_id.remove(id);
+    }
+
+    fn purge(&mut self, now: Instant) {
+        self.by_id.retain(|_, flight| flight.expires > now);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_id.len()
     }
 }
 
@@ -117,7 +164,7 @@ fn sqs_config_from_env() -> SqsConfig {
 ///
 /// ## Example
 /// ```rust,no_run
-/// use plexspaces_channel::{Channel, SQSChannel};
+/// use plexspaces_channel::{Channel, ChannelScope, SQSChannel};
 /// use plexspaces_proto::channel::v1::{channel_config, ChannelConfig, ChannelProvider};
 /// use plexspaces_proto::config::v1::{DlqConfig, SqsConfig};
 /// use plexspaces_proto::common::v1::Message;
@@ -139,10 +186,9 @@ fn sqs_config_from_env() -> SqsConfig {
 ///     )),
 ///     ..Default::default()
 /// };
-/// let channel = SQSChannel::new(config).await?;
+/// let channel = SQSChannel::new(&ChannelScope::new("tenant", "ns"), config).await?;
 /// let msg = Message {
 ///     id: ulid::Ulid::new().to_string(),
-///     channel: "my-channel".to_string(),
 ///     payload: b"test".to_vec(),
 ///     ..Default::default()
 /// };
@@ -155,830 +201,650 @@ pub struct SQSChannel {
     sqs_config: SqsConfig,
     client: SqsClient,
     queue_url: String,
-    #[allow(dead_code)]
     dlq_url: Option<String>,
-    stats: Arc<ChannelStatsData>,
-    closed: Arc<AtomicBool>,
-    // Map message_id to receipt_handle for ACK/NACK operations
-    receipt_handles: Arc<RwLock<HashMap<String, String>>>,
+    /// Seconds a received message stays invisible.
+    visibility_seconds: i32,
+    telemetry: ChannelTelemetry,
+    /// Wakes a blocked long poll when the channel closes.
+    close_signal: Notify,
+    closed: AtomicBool,
+    in_flight: Mutex<InFlightTable>,
 }
 
-struct ChannelStatsData {
-    messages_sent: AtomicU64,
-    messages_received: AtomicU64,
-    messages_acked: AtomicU64,
-    messages_nacked: AtomicU64,
-    messages_dlq: AtomicU64,
-    errors: AtomicU64,
+/// Names of the main queue and (when dead-lettering) the DLQ for a channel.
+fn queue_names(
+    scope: &ChannelScope,
+    config: &ChannelConfig,
+    sqs: &SqsConfig,
+) -> ChannelResult<(String, Option<String>)> {
+    let prefix = if sqs.queue_prefix.is_empty() {
+        DEFAULT_PREFIX
+    } else {
+        &sqs.queue_prefix
+    };
+    let name = |channel: &str| -> ChannelResult<String> {
+        let full = format!("{prefix}{}", scope.queue_name(channel));
+        let legal = full.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !legal {
+            return Err(ChannelError::InvalidConfiguration(format!(
+                "SQS queue name `{full}` has illegal characters (queue_prefix must use [A-Za-z0-9_-])"
+            )));
+        }
+        if full.len() > MAX_QUEUE_NAME_LEN {
+            return Err(ChannelError::InvalidConfiguration(format!(
+                "SQS queue name `{full}` is {} characters; the limit is {MAX_QUEUE_NAME_LEN} \
+                 (special characters in the tenant, namespace or channel name count three each): \
+                 shorten the queue_prefix or the names",
+                full.len()
+            )));
+        }
+        Ok(full)
+    };
+    let dlq = if config.dlq_enabled {
+        let dlq_channel = if config.dead_letter_queue.is_empty() {
+            format!("{}-dlq", config.name)
+        } else {
+            config.dead_letter_queue.clone()
+        };
+        Some(name(&dlq_channel)?)
+    } else {
+        None
+    };
+    Ok((name(&config.name)?, dlq))
+}
+
+/// Visibility timeout in whole seconds: the channel's, else the SQS config's.
+fn visibility_seconds(config: &ChannelConfig, sqs: &SqsConfig) -> ChannelResult<i32> {
+    let seconds = if config.visibility_timeout.is_some() {
+        visibility_timeout_from_config(config)?.as_secs().max(1)
+    } else {
+        u64::from(sqs.visibility_timeout_seconds)
+    };
+    if seconds > MAX_VISIBILITY_SECONDS {
+        return Err(ChannelError::InvalidConfiguration(format!(
+            "SQS visibility timeout {seconds}s exceeds the {MAX_VISIBILITY_SECONDS}s limit"
+        )));
+    }
+    Ok(seconds as i32)
+}
+
+fn encode_body(message: &ChannelMessage) -> String {
+    general_purpose::STANDARD.encode(message.encode_to_vec())
+}
+
+fn decode_body(body: &str) -> ChannelResult<ChannelMessage> {
+    let bytes = general_purpose::STANDARD
+        .decode(body)
+        .map_err(|e| ChannelError::SerializationError(format!("Invalid SQS message body: {e}")))?;
+    ChannelMessage::decode(bytes.as_slice())
+        .map_err(|e| ChannelError::SerializationError(format!("Invalid SQS message: {e}")))
+}
+
+fn backend_error(what: &str, e: impl std::fmt::Display) -> ChannelError {
+    ChannelError::BackendError(format!("{what}: {e}"))
 }
 
 impl SQSChannel {
     /// Create a new SQS channel.
     ///
     /// ## Arguments
-    /// * `config` - Channel configuration with SQS backend config
+    /// * `scope` - Tenant and namespace the channel belongs to
+    /// * `config` - Channel configuration with SQS backend config (environment variables are
+    ///   used when it has none)
     ///
     /// ## Behavior
-    /// - Creates main queue if it doesn't exist (idempotent)
-    /// - Creates DLQ if enabled and doesn't exist (idempotent)
-    /// - Configures redrive policy to point main queue to DLQ
+    /// - Creates the main queue if it doesn't exist (idempotent)
+    /// - Creates the DLQ when `dlq_enabled` and points the main queue's redrive policy at it
     ///
-    /// ## Returns
-    /// SQSChannel or error if queue creation fails
-    #[instrument(skip(config), fields(channel_name = %config.name))]
-    pub async fn new(config: ChannelConfig) -> ChannelResult<Self> {
-        let start_time = std::time::Instant::now();
-
-        // Extract SQS config from proto ChannelConfig or fall back to environment variables
+    /// ## Errors
+    /// - [`ChannelError::InvalidConfiguration`]: wrong provider or an invalid queue name
+    /// - [`ChannelError::BackendError`]: SQS rejected queue creation
+    pub async fn new(scope: &ChannelScope, config: ChannelConfig) -> ChannelResult<Self> {
+        scope.validate()?;
+        if config.provider() != ChannelProvider::ChannelProviderSqs {
+            return Err(ChannelError::InvalidConfiguration(format!(
+                "Invalid backend for SQSChannel: {:?}",
+                config.provider()
+            )));
+        }
         let sqs_config = match &config.backend_config {
             Some(channel_config::BackendConfig::Sqs(c)) => c.clone(),
             _ => sqs_config_from_env(),
         };
-
-        // Build AWS config
-        let mut config_builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(aws_config::Region::new(sqs_config.region.clone()));
-
-        // Set endpoint URL if provided (for local testing)
-        if !sqs_config.endpoint_url.is_empty() {
-            config_builder = config_builder.endpoint_url(&sqs_config.endpoint_url);
-        }
-
-        let aws_cfg = config_builder.load().await;
-        let client = SqsClient::new(&aws_cfg);
-
-        // Load AWS config for queue naming
-        let queue_prefix = if sqs_config.queue_prefix.is_empty() {
-            "plexspaces-".to_string()
-        } else {
-            sqs_config.queue_prefix.clone()
+        let (queue_name, dlq_name) = queue_names(scope, &config, &sqs_config)?;
+        let visibility_seconds = visibility_seconds(&config, &sqs_config)?;
+        let sqs_config = SqsConfig { visibility_timeout_seconds: visibility_seconds as u32, ..sqs_config };
+        let client = build_client(&sqs_config).await;
+        let dlq_url = match &dlq_name {
+            Some(name) => Some(ensure_queue(&client, name, &sqs_config, None).await?),
+            None => None,
         };
-
-        let queue_name = format!("{}{}", queue_prefix, config.name);
-        let dlq_enabled = sqs_config.dlq.as_ref().map(|d| d.enabled).unwrap_or(true);
-        let dlq_name = if dlq_enabled {
-            Some(format!("{}{}-dlq", queue_prefix, config.name))
-        } else {
-            None
+        let redrive = match &dlq_url {
+            Some(url) => Some(redrive_policy(&client, url, &sqs_config, &config).await?),
+            None => None,
         };
-
-        // Create DLQ first if enabled
-        let dlq_url = if let Some(dlq_name) = &dlq_name {
-            Some(Self::ensure_queue_exists(&client, dlq_name, None).await?)
-        } else {
-            None
-        };
-
-        // Create main queue with redrive policy if DLQ enabled
-        let redrive_policy = if let Some(ref dlq_url) = dlq_url {
-            let dlq_arn = Self::get_queue_arn(&client, dlq_url).await?;
-            let max_receive_count = sqs_config
-                .dlq
-                .as_ref()
-                .map(|d| d.max_receive_count)
-                .unwrap_or(3);
-            Some(format!(
-                r#"{{"deadLetterTargetArn":"{}","maxReceiveCount":{}}}"#,
-                dlq_arn, max_receive_count
-            ))
-        } else {
-            None
-        };
-
-        let queue_url =
-            Self::ensure_queue_exists(&client, &queue_name, redrive_policy.as_deref()).await?;
-
-        let duration = start_time.elapsed();
-        metrics::histogram!(
-            "plexspaces_channel_sqs_init_duration_seconds",
-            "backend" => "sqs"
-        )
-        .record(duration.as_secs_f64());
-
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            debug!(
-                channel_name = %config.name,
-                queue_url = %queue_url,
-                dlq_enabled = dlq_enabled,
-                duration_ms = duration.as_millis(),
-                "SQS channel initialized"
-            );
-        }
-
+        let queue_url = ensure_queue(&client, &queue_name, &sqs_config, redrive.as_deref()).await?;
+        debug!(queue = %queue_name, dead_letter = dlq_name.is_some(), "SQS channel initialized");
         Ok(Self {
+            telemetry: ChannelTelemetry::new(config.provider(), scope, &config.name),
             config,
             sqs_config,
             client,
             queue_url,
             dlq_url,
-            stats: Arc::new(ChannelStatsData {
-                messages_sent: AtomicU64::new(0),
-                messages_received: AtomicU64::new(0),
-                messages_acked: AtomicU64::new(0),
-                messages_nacked: AtomicU64::new(0),
-                messages_dlq: AtomicU64::new(0),
-                errors: AtomicU64::new(0),
-            }),
-            closed: Arc::new(AtomicBool::new(false)),
-            receipt_handles: Arc::new(RwLock::new(HashMap::new())),
+            visibility_seconds,
+            close_signal: Notify::new(),
+            closed: AtomicBool::new(false),
+            in_flight: Mutex::new(InFlightTable::default()),
         })
     }
 
-    /// Ensure queue exists, create if it doesn't.
-    #[instrument(skip(client), fields(queue_name = %queue_name))]
-    async fn ensure_queue_exists(
-        client: &SqsClient,
-        queue_name: &str,
-        redrive_policy: Option<&str>,
-    ) -> ChannelResult<String> {
-        // Try to get queue URL (check if exists)
-        match client.get_queue_url().queue_name(queue_name).send().await {
-            Ok(result) => {
-                if let Some(url) = result.queue_url() {
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        debug!(queue_name = %queue_name, "SQS queue already exists");
-                    }
-                    return Ok(url.to_string());
-                }
-            }
-            Err(e) => {
-                // Queue doesn't exist, create it
-                let error_msg = format!("{}", e);
-                let error_code = e.code().unwrap_or("unknown");
-                let error_message = e.message().unwrap_or(&error_msg);
-
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!(
-                        queue_name = %queue_name,
-                        error_code = %error_code,
-                        error_message = %error_message,
-                        "SQS get_queue_url result"
-                    );
-                }
-
-                if !error_msg.contains("AWS.SimpleQueueService.NonExistentQueue")
-                    && error_code != "AWS.SimpleQueueService.NonExistentQueue"
-                {
-                    error!(
-                        queue_name = %queue_name,
-                        error_code = %error_code,
-                        error_message = %error_message,
-                        error = %e,
-                        "SQS get_queue_url failed with unexpected error"
-                    );
-                    return Err(ChannelError::BackendError(format!(
-                        "Failed to check queue existence: {} (code: {})",
-                        error_message, error_code
-                    )));
-                }
-            }
+    fn ensure_open(&self) -> ChannelResult<()> {
+        if self.is_closed() {
+            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
         }
-
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            debug!(queue_name = %queue_name, "Creating SQS queue");
-        }
-
-        // Create queue
-        let mut create_request = client
-            .create_queue()
-            .queue_name(queue_name)
-            .attributes(
-                QueueAttributeName::VisibilityTimeout,
-                "30", // Default, will be overridden if specified
-            )
-            .attributes(
-                QueueAttributeName::MessageRetentionPeriod,
-                "345600", // 4 days default
-            )
-            .attributes(
-                QueueAttributeName::ReceiveMessageWaitTimeSeconds,
-                "20", // Long polling default
-            );
-
-        // Add redrive policy if provided
-        if let Some(policy) = redrive_policy {
-            create_request = create_request.attributes(QueueAttributeName::RedrivePolicy, policy);
-        }
-
-        let create_result = create_request.send().await;
-
-        match create_result {
-            Ok(result) => {
-                let queue_url = result
-                    .queue_url()
-                    .ok_or_else(|| {
-                        ChannelError::BackendError("Queue URL not returned from create".to_string())
-                    })?
-                    .to_string();
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!(queue_name = %queue_name, queue_url = %queue_url, "SQS queue created successfully");
-                }
-                Ok(queue_url)
-            }
-            Err(e) => {
-                // Check if queue was created concurrently
-                if e.to_string().contains("QueueAlreadyExists") {
-                    // Try to get URL again
-                    match client.get_queue_url().queue_name(queue_name).send().await {
-                        Ok(result) => {
-                            if let Some(url) = result.queue_url() {
-                                Ok(url.to_string())
-                            } else {
-                                Err(ChannelError::BackendError(
-                                    "Queue created concurrently but URL not available".to_string(),
-                                ))
-                            }
-                        }
-                        Err(e2) => Err(ChannelError::BackendError(format!(
-                            "Failed to get queue URL after concurrent creation: {}",
-                            e2
-                        ))),
-                    }
-                } else {
-                    Err(ChannelError::BackendError(format!(
-                        "Failed to create SQS queue: {}",
-                        e
-                    )))
-                }
-            }
-        }
+        Ok(())
     }
 
-    /// Get queue ARN for redrive policy.
-    #[instrument(skip(client))]
-    async fn get_queue_arn(client: &SqsClient, queue_url: &str) -> ChannelResult<String> {
-        let attributes = client
-            .get_queue_attributes()
-            .queue_url(queue_url)
-            .attribute_names(QueueAttributeName::QueueArn)
+    /// Short-polls once on a closed channel: what is visible is still delivered, nothing left
+    /// means `ChannelClosed`.
+    async fn drain(&self, max: u32) -> ChannelResult<Vec<ChannelMessage>> {
+        let batch = self.fetch(max, 0).await?;
+        if batch.is_empty() {
+            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
+        }
+        Ok(batch)
+    }
+
+    /// Receives up to `max` messages, waiting up to `wait_seconds` for the first.
+    async fn fetch(&self, max: u32, wait_seconds: i32) -> ChannelResult<Vec<ChannelMessage>> {
+        let result = self
+            .client
+            .receive_message()
+            .queue_url(&self.queue_url)
+            .max_number_of_messages(max.clamp(1, MAX_BATCH) as i32)
+            .wait_time_seconds(wait_seconds)
+            .visibility_timeout(self.visibility_seconds)
+            .message_system_attribute_names(MessageSystemAttributeName::ApproximateReceiveCount)
             .send()
             .await
-            .map_err(|e| ChannelError::BackendError(format!("Failed to get queue ARN: {}", e)))?;
-
-        attributes
-            .attributes()
-            .and_then(|attrs| attrs.get(&QueueAttributeName::QueueArn))
-            .ok_or_else(|| {
-                ChannelError::BackendError("Queue ARN not found in attributes".to_string())
-            })
-            .map(|arn| arn.to_string())
+            .map_err(|e| {
+                self.telemetry.failed(ChannelOperation::Receive);
+                backend_error("SQS receive_message failed", e)
+            })?;
+        let mut messages = Vec::new();
+        for raw in result.messages() {
+            match self.track(raw).await {
+                Ok(Some(message)) => messages.push(message),
+                Ok(None) => {}
+                Err(e) => warn!(channel = %self.config.name, error = %e, "dropping undecodable SQS message"),
+            }
+        }
+        self.telemetry.received(messages.len());
+        Ok(messages)
     }
 
-    /// Convert SQS message to ChannelMessage.
-    fn sqs_message_to_channel_message(sqs_msg: &Message) -> ChannelResult<ChannelMessage> {
-        let body = sqs_msg
-            .body()
-            .ok_or_else(|| ChannelError::BackendError("SQS message has no body".to_string()))?;
-
-        // Parse message body (JSON-encoded ChannelMessage)
-        // ChannelMessage needs serde derives - for now, parse manually or use prost
-        // TODO: Add serde derives to ChannelMessage or use prost encoding
-        let channel_msg = serde_json::from_str::<serde_json::Value>(body).map_err(|e| {
-            ChannelError::SerializationError(format!("Failed to parse message JSON: {}", e))
-        })?;
-
-        // Reconstruct ChannelMessage from JSON
-        // This is a workaround until ChannelMessage has serde derives
-        let channel_msg = ChannelMessage {
-            id: channel_msg
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            channel: channel_msg
-                .get("channel")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            payload: channel_msg
-                .get("payload")
-                .and_then(|v| v.as_str())
-                .and_then(|s| general_purpose::STANDARD.decode(s).ok())
-                .unwrap_or_default(),
-            ..Default::default()
+    /// Decodes a received SQS message and remembers how to ack it. Undecodable messages are
+    /// deleted so they cannot block the queue.
+    async fn track(&self, raw: &aws_sdk_sqs::types::Message) -> ChannelResult<Option<ChannelMessage>> {
+        let (Some(handle), Some(body)) = (raw.receipt_handle(), raw.body()) else {
+            return Ok(None);
         };
-
-        Ok(channel_msg)
+        let mut message = match decode_body(body) {
+            Ok(message) => message,
+            Err(e) => {
+                self.delete(handle).await?;
+                return Err(e);
+            }
+        };
+        let received = raw
+            .attributes()
+            .and_then(|a| a.get(&MessageSystemAttributeName::ApproximateReceiveCount))
+            .and_then(|c| c.parse::<u32>().ok())
+            .unwrap_or(1);
+        let delivered = received.saturating_sub(1);
+        message.delivery_count = delivered;
+        let now = Instant::now();
+        let flight = InFlight {
+            receipt_handle: handle.to_string(),
+            body: body.to_string(),
+            delivered,
+            expires: now + Duration::from_secs(self.visibility_seconds as u64),
+        };
+        self.in_flight.lock().expect("in_flight lock").insert(message.id.clone(), flight, now);
+        Ok(Some(message))
     }
 
-    /// Convert ChannelMessage to SQS message body.
-    fn channel_message_to_body(msg: &ChannelMessage) -> String {
-        // ChannelMessage doesn't have serde derives, so we construct JSON manually
-        let json = serde_json::json!({
-            "id": msg.id,
-            "channel": msg.channel,
-            "payload": general_purpose::STANDARD.encode(&msg.payload),
-        });
-        serde_json::to_string(&json).unwrap_or_else(|_| {
-            // Fallback: use payload as-is if serialization fails
-            String::from_utf8_lossy(&msg.payload).to_string()
-        })
+    async fn delete(&self, receipt_handle: &str) -> ChannelResult<()> {
+        self.client
+            .delete_message()
+            .queue_url(&self.queue_url)
+            .receipt_handle(receipt_handle)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| backend_error("SQS delete_message failed", e))
     }
+
+    fn in_flight(&self, message_id: &str) -> ChannelResult<InFlight> {
+        self.in_flight
+            .lock()
+            .expect("in_flight lock")
+            .get(message_id, Instant::now())
+            .ok_or_else(|| ChannelError::MessageNotFound(message_id.to_string()))
+    }
+
+    fn forget(&self, message_id: &str) {
+        self.in_flight.lock().expect("in_flight lock").remove(message_id);
+    }
+
+    async fn change_visibility(&self, flight: &InFlight, delay: Option<Duration>) -> ChannelResult<()> {
+        let seconds = delay.map_or(0, |d| d.as_secs().min(MAX_VISIBILITY_SECONDS)) as i32;
+        self.client
+            .change_message_visibility()
+            .queue_url(&self.queue_url)
+            .receipt_handle(&flight.receipt_handle)
+            .visibility_timeout(seconds)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| backend_error("SQS change_message_visibility failed", e))
+    }
+
+    /// Copies the message to the DLQ, then deletes it from the main queue.
+    async fn move_to_dlq(&self, dlq_url: &str, flight: &InFlight) -> ChannelResult<()> {
+        self.client
+            .send_message()
+            .queue_url(dlq_url)
+            .message_body(&flight.body)
+            .send()
+            .await
+            .map_err(|e| backend_error("SQS dead-letter send failed", e))?;
+        self.delete(&flight.receipt_handle).await
+    }
+
+    /// Approximate number of messages (visible plus in flight) in `queue_url`.
+    async fn depth(&self, queue_url: &str) -> ChannelResult<u64> {
+        let attributes = self
+            .client
+            .get_queue_attributes()
+            .queue_url(queue_url)
+            .attribute_names(QueueAttributeName::ApproximateNumberOfMessages)
+            .attribute_names(QueueAttributeName::ApproximateNumberOfMessagesNotVisible)
+            .send()
+            .await
+            .map_err(|e| backend_error("SQS get_queue_attributes failed", e))?;
+        let count = |name: QueueAttributeName| {
+            attributes
+                .attributes()
+                .and_then(|a| a.get(&name))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        Ok(count(QueueAttributeName::ApproximateNumberOfMessages)
+            + count(QueueAttributeName::ApproximateNumberOfMessagesNotVisible))
+    }
+}
+
+async fn build_client(sqs: &SqsConfig) -> SqsClient {
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new(sqs.region.clone()));
+    if !sqs.endpoint_url.is_empty() {
+        loader = loader.endpoint_url(&sqs.endpoint_url);
+    }
+    SqsClient::new(&loader.load().await)
+}
+
+/// Redrive policy that sends messages received more than `max_receive_count` times to the DLQ.
+async fn redrive_policy(
+    client: &SqsClient,
+    dlq_url: &str,
+    sqs: &SqsConfig,
+    config: &ChannelConfig,
+) -> ChannelResult<String> {
+    let attributes = client
+        .get_queue_attributes()
+        .queue_url(dlq_url)
+        .attribute_names(QueueAttributeName::QueueArn)
+        .send()
+        .await
+        .map_err(|e| backend_error("Failed to get DLQ ARN", e))?;
+    let arn = attributes
+        .attributes()
+        .and_then(|a| a.get(&QueueAttributeName::QueueArn))
+        .ok_or_else(|| ChannelError::BackendError("DLQ ARN not found in attributes".to_string()))?;
+    let max_receive_count = sqs
+        .dlq
+        .as_ref()
+        .map(|d| d.max_receive_count)
+        .filter(|&c| c > 0)
+        .unwrap_or_else(|| max_retries_from_config(config) + 1);
+    Ok(serde_json::json!({
+        "deadLetterTargetArn": arn,
+        "maxReceiveCount": max_receive_count,
+    })
+    .to_string())
+}
+
+/// Returns the URL of `queue_name`, creating the queue when it does not exist.
+async fn ensure_queue(
+    client: &SqsClient,
+    queue_name: &str,
+    sqs: &SqsConfig,
+    redrive: Option<&str>,
+) -> ChannelResult<String> {
+    match client.get_queue_url().queue_name(queue_name).send().await {
+        Ok(found) => {
+            return found
+                .queue_url()
+                .map(str::to_string)
+                .ok_or_else(|| ChannelError::BackendError("Queue URL not returned".to_string()));
+        }
+        Err(e) if e.code() == Some("AWS.SimpleQueueService.NonExistentQueue") => {}
+        Err(e) => return Err(backend_error("Failed to check queue existence", e)),
+    }
+    let mut create = client
+        .create_queue()
+        .queue_name(queue_name)
+        .attributes(QueueAttributeName::VisibilityTimeout, sqs.visibility_timeout_seconds.to_string())
+        .attributes(QueueAttributeName::MessageRetentionPeriod, sqs.message_retention_seconds.to_string())
+        .attributes(QueueAttributeName::ReceiveMessageWaitTimeSeconds, sqs.receive_message_wait_time_seconds.to_string());
+    if let Some(policy) = redrive {
+        create = create.attributes(QueueAttributeName::RedrivePolicy, policy);
+    }
+    let created = create
+        .send()
+        .await
+        .map_err(|e| backend_error("Failed to create SQS queue", e))?;
+    created
+        .queue_url()
+        .map(str::to_string)
+        .ok_or_else(|| ChannelError::BackendError("Queue URL not returned from create".to_string()))
 }
 
 #[async_trait]
 impl Channel for SQSChannel {
-    #[instrument(
-        skip(self, message),
-        fields(
-            channel_name = %self.config.name,
-            message_id = %message.id
-        )
-    )]
-    async fn send(&self, message: ChannelMessage) -> ChannelResult<String> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
+    async fn send(&self, mut message: ChannelMessage) -> ChannelResult<String> {
+        self.ensure_open()?;
+        if message.id.is_empty() {
+            message.id = ulid::Ulid::new().to_string();
         }
-
-        let start_time = std::time::Instant::now();
-        let message_id = message.id.clone();
-
-        let body = Self::channel_message_to_body(&message);
-
-        match self
+        let start = Instant::now();
+        let result = self
             .client
             .send_message()
             .queue_url(&self.queue_url)
-            .message_body(&body)
+            .message_body(encode_body(&message))
             .send()
-            .await
-        {
-            Ok(result) => {
-                let sqs_message_id = result
-                    .message_id()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| message_id.clone());
-
-                let duration = start_time.elapsed();
-                metrics::histogram!(
-                    "plexspaces_channel_sqs_send_duration_seconds",
-                    "backend" => "sqs"
-                )
-                .record(duration.as_secs_f64());
-                metrics::counter!(
-                    "plexspaces_channel_sqs_send_total",
-                    "backend" => "sqs",
-                    "result" => "success"
-                )
-                .increment(1);
-                self.stats.messages_sent.fetch_add(1, Ordering::Relaxed);
-
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!(
-                        channel_name = %self.config.name,
-                        message_id = %message_id,
-                        sqs_message_id = %sqs_message_id,
-                        duration_ms = duration.as_millis(),
-                        "Message sent successfully"
-                    );
-                }
-
-                Ok(sqs_message_id)
+            .await;
+        match result {
+            Ok(_) => {
+                self.telemetry.sent(ChannelOperation::Send, start);
+                Ok(message.id)
             }
             Err(e) => {
-                error!(
-                    error = %e,
-                    channel_name = %self.config.name,
-                    message_id = %message_id,
-                    "Failed to send message"
-                );
-                metrics::counter!(
-                    "plexspaces_channel_sqs_send_errors_total",
-                    "backend" => "sqs",
-                    "error_type" => "send_failed"
-                )
-                .increment(1);
-                self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                Err(ChannelError::BackendError(format!(
-                    "SQS send_message failed: {}",
-                    e
-                )))
+                self.telemetry.failed(ChannelOperation::Send);
+                Err(backend_error("SQS send_message failed", e))
             }
         }
     }
 
-    #[instrument(
-        skip(self),
-        fields(
-            channel_name = %self.config.name,
-            max_messages = max_messages
-        )
-    )]
+    /// Long-polls for up to `receive_message_wait_time_seconds`; returns at most ten messages.
+    /// `close` interrupts the poll; a closed channel drains what is visible, then fails with
+    /// `ChannelClosed`.
     async fn receive(&self, max_messages: u32) -> ChannelResult<Vec<ChannelMessage>> {
-        // Allow receiving after close to drain messages (but not sending)
-        // The check for closed is only in send()
-
-        let start_time = std::time::Instant::now();
-        let max_messages = max_messages.min(10); // SQS limit is 10
-
-        let wait_time = self.sqs_config.receive_message_wait_time_seconds as i32;
-
-        match self
-            .client
-            .receive_message()
-            .queue_url(&self.queue_url)
-            .max_number_of_messages(max_messages as i32)
-            .wait_time_seconds(wait_time)
-            .send()
-            .await
-        {
-            Ok(result) => {
-                let mut messages = Vec::new();
-                let sqs_messages = result.messages();
-                if !sqs_messages.is_empty() {
-                    let mut handles = self.receipt_handles.write().await;
-                    for sqs_msg in sqs_messages {
-                        if let Some(receipt_handle) = sqs_msg.receipt_handle() {
-                            match Self::sqs_message_to_channel_message(sqs_msg) {
-                                Ok(channel_msg) => {
-                                    // Store receipt handle for ACK/NACK
-                                    handles
-                                        .insert(channel_msg.id.clone(), receipt_handle.to_string());
-                                    messages.push(channel_msg);
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        error = %e,
-                                        channel_name = %self.config.name,
-                                        "Failed to parse SQS message, skipping"
-                                    );
-                                    // Still ACK the message to avoid infinite retries
-                                    let _ = self
-                                        .client
-                                        .delete_message()
-                                        .queue_url(&self.queue_url)
-                                        .receipt_handle(receipt_handle)
-                                        .send()
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let duration = start_time.elapsed();
-                metrics::histogram!(
-                    "plexspaces_channel_sqs_receive_duration_seconds",
-                    "backend" => "sqs"
-                )
-                .record(duration.as_secs_f64());
-                metrics::counter!(
-                    "plexspaces_channel_sqs_receive_total",
-                    "backend" => "sqs",
-                    "result" => "success",
-                    "message_count" => messages.len().to_string()
-                )
-                .increment(1);
-                self.stats
-                    .messages_received
-                    .fetch_add(messages.len() as u64, Ordering::Relaxed);
-
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!(
-                        channel_name = %self.config.name,
-                        message_count = messages.len(),
-                        duration_ms = duration.as_millis(),
-                        "Messages received"
-                    );
-                }
-
-                Ok(messages)
-            }
-            Err(e) => {
-                error!(
-                    error = %e,
-                    channel_name = %self.config.name,
-                    "Failed to receive messages"
-                );
-                metrics::counter!(
-                    "plexspaces_channel_sqs_receive_errors_total",
-                    "backend" => "sqs",
-                    "error_type" => "receive_failed"
-                )
-                .increment(1);
-                self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                Err(ChannelError::BackendError(format!(
-                    "SQS receive_message failed: {}",
-                    e
-                )))
-            }
+        // Registered before the closed check so a `close` racing with it is not missed.
+        let closed = self.close_signal.notified();
+        tokio::pin!(closed);
+        closed.as_mut().enable();
+        if self.is_closed() {
+            return self.drain(max_messages).await;
+        }
+        let wait = self.sqs_config.receive_message_wait_time_seconds as i32;
+        tokio::select! {
+            batch = self.fetch(max_messages, wait) => batch,
+            // A poll cut short may have claimed messages in transit; they become visible again
+            // when the visibility timeout passes, which at-least-once delivery allows.
+            _ = &mut closed => self.drain(max_messages).await,
         }
     }
 
+    /// Short-polls once. SQS short polling samples a subset of servers, so a message that was
+    /// just sent may not be returned by the first call.
     async fn try_receive(&self, max_messages: u32) -> ChannelResult<Vec<ChannelMessage>> {
-        // Use short polling (wait_time_seconds = 0) for non-blocking
-        let max_messages = max_messages.min(10);
-
-        match self
-            .client
-            .receive_message()
-            .queue_url(&self.queue_url)
-            .max_number_of_messages(max_messages as i32)
-            .wait_time_seconds(0) // Short polling
-            .send()
-            .await
-        {
-            Ok(result) => {
-                let mut messages = Vec::new();
-                let sqs_messages = result.messages();
-                if !sqs_messages.is_empty() {
-                    let mut handles = self.receipt_handles.write().await;
-                    for sqs_msg in sqs_messages {
-                        if let Some(receipt_handle) = sqs_msg.receipt_handle() {
-                            if let Ok(channel_msg) = Self::sqs_message_to_channel_message(sqs_msg) {
-                                handles.insert(channel_msg.id.clone(), receipt_handle.to_string());
-                                messages.push(channel_msg);
-                            }
-                        }
-                    }
-                }
-                Ok(messages)
-            }
-            Err(e) => Err(ChannelError::BackendError(format!(
-                "SQS receive_message failed: {}",
-                e
-            ))),
-        }
+        self.fetch(max_messages, 0).await
     }
 
     async fn subscribe(
         &self,
         _consumer_group: Option<String>,
     ) -> ChannelResult<BoxStream<'static, ChannelMessage>> {
-        // SQS doesn't support pub/sub natively, but we can create a stream that polls
-        let queue_url = self.queue_url.clone();
-        let client = self.client.clone();
-        let closed = self.closed.clone();
-        let receipt_handles = self.receipt_handles.clone();
-        let wait_time = self.sqs_config.receive_message_wait_time_seconds as i32;
-
-        let stream = async_stream::stream! {
-            while !closed.load(Ordering::Relaxed) {
-                match client
-                    .receive_message()
-                    .queue_url(&queue_url)
-                    .max_number_of_messages(10)
-                    .wait_time_seconds(wait_time)
-                    .send()
-                    .await
-                {
-                    Ok(result) => {
-                        let sqs_messages = result.messages();
-                        if !sqs_messages.is_empty() {
-                            let mut handles = receipt_handles.write().await;
-                            for sqs_msg in sqs_messages {
-                                if let Some(receipt_handle) = sqs_msg.receipt_handle() {
-                                    if let Ok(channel_msg) = Self::sqs_message_to_channel_message(sqs_msg) {
-                                        handles.insert(channel_msg.id.clone(), receipt_handle.to_string());
-                                        yield channel_msg;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        // Error already logged in receive, just continue
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                }
-            }
-        };
-
-        Ok(Box::pin(stream))
+        Err(ChannelError::NotSupported(
+            "SQS has no push delivery; poll with receive".to_string(),
+        ))
     }
 
+    /// Enqueues `message`; a queue has no subscribers, so the count is always zero.
     async fn publish(&self, message: ChannelMessage) -> ChannelResult<u32> {
-        // SQS doesn't support true pub/sub, so we just send
-        // Return 1 to indicate message was sent
         self.send(message).await?;
-        Ok(1)
+        Ok(0)
     }
 
-    #[instrument(
-        skip(self),
-        fields(
-            channel_name = %self.config.name,
-            message_id = %message_id
-        )
-    )]
     async fn ack(&self, message_id: &str) -> ChannelResult<()> {
-        let start_time = std::time::Instant::now();
-
-        // Get receipt handle from stored map
-        let receipt_handle = {
-            let handles = self.receipt_handles.read().await;
-            handles.get(message_id).cloned()
-        };
-
-        if let Some(receipt_handle) = receipt_handle {
-            // Delete message from queue
-            match self
-                .client
-                .delete_message()
-                .queue_url(&self.queue_url)
-                .receipt_handle(&receipt_handle)
-                .send()
-                .await
-            {
-                Ok(_) => {
-                    // Remove from stored handles
-                    let mut handles = self.receipt_handles.write().await;
-                    handles.remove(message_id);
-
-                    let duration = start_time.elapsed();
-                    metrics::histogram!(
-                        "plexspaces_channel_sqs_ack_duration_seconds",
-                        "backend" => "sqs"
-                    )
-                    .record(duration.as_secs_f64());
-                    metrics::counter!(
-                        "plexspaces_channel_sqs_ack_total",
-                        "backend" => "sqs",
-                        "result" => "success"
-                    )
-                    .increment(1);
-                    self.stats.messages_acked.fetch_add(1, Ordering::Relaxed);
-
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        debug!(
-                            channel_name = %self.config.name,
-                            message_id = %message_id,
-                            duration_ms = duration.as_millis(),
-                            "Message acknowledged"
-                        );
-                    }
-                    Ok(())
-                }
-                Err(e) => {
-                    error!(
-                        error = %e,
-                        channel_name = %self.config.name,
-                        message_id = %message_id,
-                        "Failed to delete message"
-                    );
-                    metrics::counter!(
-                        "plexspaces_channel_sqs_ack_errors_total",
-                        "backend" => "sqs",
-                        "error_type" => "delete_failed"
-                    )
-                    .increment(1);
-                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                    Err(ChannelError::BackendError(format!(
-                        "SQS delete_message failed: {}",
-                        e
-                    )))
-                }
-            }
-        } else {
-            metrics::counter!(
-                "plexspaces_channel_sqs_ack_errors_total",
-                "backend" => "sqs",
-                "error_type" => "message_not_found"
-            )
-            .increment(1);
-            Err(ChannelError::MessageNotFound(message_id.to_string()))
-        }
+        let flight = self.in_flight(message_id)?;
+        self.delete(&flight.receipt_handle)
+            .await
+            .inspect_err(|_| self.telemetry.failed(ChannelOperation::Ack))?;
+        self.forget(message_id);
+        self.telemetry.acked(message_id);
+        Ok(())
     }
 
-    async fn nack(&self, message_id: &str, requeue: bool, _delay: Option<std::time::Duration>) -> ChannelResult<()> {
-        let start_time = std::time::Instant::now();
-
-        // Get receipt handle from stored map
-        let receipt_handle = {
-            let handles = self.receipt_handles.read().await;
-            handles.get(message_id).cloned()
-        };
-
-        if let Some(receipt_handle) = receipt_handle {
-            if requeue {
-                // Change visibility timeout to 0 to make message immediately visible
-                match self
-                    .client
-                    .change_message_visibility()
-                    .queue_url(&self.queue_url)
-                    .receipt_handle(&receipt_handle)
-                    .visibility_timeout(0)
-                    .send()
-                    .await
-                {
-                    Ok(_) => {
-                        // Remove from stored handles (message will be redelivered)
-                        let mut handles = self.receipt_handles.write().await;
-                        handles.remove(message_id);
-
-                        let duration = start_time.elapsed();
-                        metrics::histogram!(
-                            "plexspaces_channel_sqs_nack_duration_seconds",
-                            "backend" => "sqs"
-                        )
-                        .record(duration.as_secs_f64());
-                        metrics::counter!(
-                            "plexspaces_channel_sqs_nack_total",
-                            "backend" => "sqs",
-                            "requeue" => "true"
-                        )
-                        .increment(1);
-                        self.stats.messages_nacked.fetch_add(1, Ordering::Relaxed);
-
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            debug!(
-                                channel_name = %self.config.name,
-                                message_id = %message_id,
-                                duration_ms = duration.as_millis(),
-                                "Message nacked with requeue"
-                            );
-                        }
-                        Ok(())
-                    }
-                    Err(e) => {
-                        error!(
-                            error = %e,
-                            channel_name = %self.config.name,
-                            message_id = %message_id,
-                            "Failed to change message visibility"
-                        );
-                        metrics::counter!(
-                            "plexspaces_channel_sqs_nack_errors_total",
-                            "backend" => "sqs",
-                            "error_type" => "change_visibility_failed"
-                        )
-                        .increment(1);
-                        self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                        Err(ChannelError::BackendError(format!(
-                            "SQS change_message_visibility failed: {}",
-                            e
-                        )))
-                    }
-                }
-            } else {
-                // For DLQ, we don't need to do anything - SQS redrive policy handles it
-                // Just remove from stored handles and let visibility timeout expire
-                let mut handles = self.receipt_handles.write().await;
-                handles.remove(message_id);
-
-                let duration = start_time.elapsed();
-                metrics::histogram!(
-                    "plexspaces_channel_sqs_nack_duration_seconds",
-                    "backend" => "sqs"
-                )
-                .record(duration.as_secs_f64());
-                metrics::counter!(
-                    "plexspaces_channel_sqs_nack_total",
-                    "backend" => "sqs",
-                    "requeue" => "false"
-                )
-                .increment(1);
-                self.stats.messages_nacked.fetch_add(1, Ordering::Relaxed);
-                self.stats.messages_dlq.fetch_add(1, Ordering::Relaxed);
-
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!(
-                        channel_name = %self.config.name,
-                        message_id = %message_id,
-                        duration_ms = duration.as_millis(),
-                        "Message nacked (will go to DLQ if max receive count exceeded)"
-                    );
-                }
-                Ok(())
-            }
+    async fn nack(&self, message_id: &str, requeue: bool, delay: Option<Duration>) -> ChannelResult<()> {
+        let flight = self.in_flight(message_id)?;
+        let attempt = flight.delivered + 1;
+        if requeue && flight.delivered < max_retries_from_config(&self.config) {
+            self.change_visibility(&flight, delay).await?;
+            self.telemetry.nacked(message_id, ChannelOutcome::Requeued, attempt);
+        } else if let Some(dlq_url) = &self.dlq_url {
+            self.move_to_dlq(dlq_url, &flight).await?;
+            let reason = if requeue { "max_retries_exceeded" } else { "rejected" };
+            self.telemetry.dead_lettered(message_id, attempt, reason);
         } else {
-            metrics::counter!(
-                "plexspaces_channel_sqs_nack_errors_total",
-                "backend" => "sqs",
-                "error_type" => "message_not_found"
-            )
-            .increment(1);
-            Err(ChannelError::MessageNotFound(message_id.to_string()))
+            self.delete(&flight.receipt_handle).await?;
+            self.telemetry.nacked(message_id, ChannelOutcome::Dropped, attempt);
         }
+        self.forget(message_id);
+        Ok(())
     }
 
+    /// Queue depths come from SQS attributes and are approximate.
     async fn get_stats(&self) -> ChannelResult<ChannelStats> {
-        Ok(ChannelStats {
-            name: self.config.name.clone(),
-            provider: 6, // ChannelProviderSqs - TODO: use enum once proto regenerated
-            messages_sent: self.stats.messages_sent.load(Ordering::Relaxed),
-            messages_received: self.stats.messages_received.load(Ordering::Relaxed),
-            messages_pending: 0, // Would need to query queue attributes
-            avg_latency_us: 0,   // Would need to track latency
-            messages_failed: self.stats.messages_nacked.load(Ordering::Relaxed),
-            throughput: 0.0, // Would need to calculate
-            backend_stats: Default::default(),
-        })
+        let mut stats = self.telemetry.snapshot(self.depth(&self.queue_url).await?);
+        if let Some(dlq_url) = &self.dlq_url {
+            stats
+                .backend_stats
+                .insert("dead_lettered".to_string(), self.depth(dlq_url).await?.to_string());
+        }
+        Ok(stats)
     }
 
     async fn close(&self) -> ChannelResult<()> {
-        self.closed.store(true, Ordering::Relaxed);
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            debug!(channel_name = %self.config.name, "Channel closed");
-        }
+        self.closed.store(true, Ordering::Release);
+        self.close_signal.notify_waiters();
         Ok(())
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Relaxed)
+        self.closed.load(Ordering::Acquire)
     }
 
     fn get_config(&self) -> &ChannelConfig {
         &self.config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conformance::{run_all, Fixture, Options};
+    use plexspaces_common::test_helpers::{get_sqs_endpoint, setup_aws_local_env, sqs_simulator_available};
+    use std::sync::Arc;
+
+    fn sqs(prefix: &str) -> SqsConfig {
+        SqsConfig {
+            queue_prefix: prefix.to_string(),
+            ..sqs_config_from_env()
+        }
+    }
+
+    fn config(name: &str) -> ChannelConfig {
+        ChannelConfig {
+            name: name.to_string(),
+            provider: ChannelProvider::ChannelProviderSqs as i32,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn queue_names_are_scoped_and_legal() {
+        let (a, _) = queue_names(&ChannelScope::new("t1", "ns"), &config("q"), &sqs("p-")).unwrap();
+        let (b, _) = queue_names(&ChannelScope::new("t2", "ns"), &config("q"), &sqs("p-")).unwrap();
+        assert_ne!(a, b);
+        assert!(a.starts_with("p-"));
+        let (tricky, _) = queue_names(&ChannelScope::new("a.b", "c:d"), &config("e f"), &sqs("")).unwrap();
+        assert!(tricky.starts_with(DEFAULT_PREFIX));
+        assert!(tricky.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    }
+
+    #[test]
+    fn dead_letter_queue_name_follows_config() {
+        let dlq = |name: &str| ChannelConfig {
+            dlq_enabled: true,
+            dead_letter_queue: name.to_string(),
+            ..config("q")
+        };
+        let scope = ChannelScope::new("t", "n");
+        let (_, derived) = queue_names(&scope, &dlq(""), &sqs("p-")).unwrap();
+        let (_, named) = queue_names(&scope, &dlq("failed"), &sqs("p-")).unwrap();
+        assert_ne!(derived, named);
+        assert!(queue_names(&scope, &config("q"), &sqs("p-")).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn visibility_comes_from_the_channel_config_before_the_sqs_config() {
+        let sqs = SqsConfig { visibility_timeout_seconds: 45, ..sqs("p-") };
+        assert_eq!(visibility_seconds(&config("q"), &sqs).unwrap(), 45);
+        let channel = ChannelConfig {
+            visibility_timeout: Some(prost_types::Duration { seconds: 7, nanos: 0 }),
+            ..config("q")
+        };
+        assert_eq!(visibility_seconds(&channel, &sqs).unwrap(), 7);
+        let too_long = SqsConfig { visibility_timeout_seconds: 50_000, ..sqs };
+        assert!(visibility_seconds(&config("q"), &too_long).is_err());
+    }
+
+    #[test]
+    fn overlong_names_are_rejected() {
+        let err = queue_names(&ChannelScope::new("t", "n"), &config(&"x".repeat(80)), &sqs("p-")).unwrap_err();
+        assert!(matches!(err, ChannelError::InvalidConfiguration(_)));
+    }
+
+    #[test]
+    fn overlong_and_illegal_names_get_distinct_typed_errors() {
+        // 30 special bytes expand to 90 characters.
+        let scope = ChannelScope::new("t", "n");
+        let long = queue_names(&scope, &config(&".".repeat(30)), &sqs("p-")).unwrap_err();
+        assert!(matches!(&long, ChannelError::InvalidConfiguration(m) if m.contains("limit is 80")), "{long:?}");
+        let illegal = queue_names(&scope, &config("q"), &sqs("bad prefix ")).unwrap_err();
+        assert!(matches!(&illegal, ChannelError::InvalidConfiguration(m) if m.contains("illegal")), "{illegal:?}");
+        let exactly_80 = "x".repeat(80 - "p-t-n-".len());
+        assert_eq!(queue_names(&scope, &config(&exactly_80), &sqs("p-")).unwrap().0.len(), 80);
+    }
+
+    fn flight(expires: Instant) -> InFlight {
+        InFlight { receipt_handle: "h".into(), body: "b".into(), delivered: 0, expires }
+    }
+
+    #[test]
+    fn in_flight_entries_lapse_with_their_visibility_window() {
+        let t0 = Instant::now();
+        let window = Duration::from_secs(30);
+        let mut table = InFlightTable::default();
+        table.insert("a".into(), flight(t0 + window), t0);
+        assert!(table.get("a", t0 + window - Duration::from_millis(1)).is_some());
+        assert!(table.get("a", t0 + window).is_none(), "an expired claim cannot be settled");
+        assert_eq!(table.len(), 0, "and the lookup dropped it");
+    }
+
+    #[test]
+    fn unsettled_entries_that_are_never_looked_up_are_purged_by_later_receives() {
+        let t0 = Instant::now();
+        let mut table = InFlightTable::default();
+        for i in 0..100 {
+            table.insert(format!("crashed-{i}"), flight(t0 + Duration::from_secs(30)), t0);
+        }
+        assert_eq!(table.len(), 100);
+        table.insert("fresh".into(), flight(t0 + Duration::from_secs(90)), t0 + Duration::from_secs(60));
+        assert_eq!(table.len(), 1, "the leaked entries are gone");
+        table.remove("fresh");
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn wire_body_round_trips_every_field() {
+        let message = ChannelMessage {
+            id: "m".to_string(),
+            payload: vec![0, 255, 7],
+            headers: HashMap::from([("k".to_string(), "v".to_string())]),
+            idempotency_key: "key".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(decode_body(&encode_body(&message)).unwrap(), message);
+        assert!(matches!(decode_body("not base64 !"), Err(ChannelError::SerializationError(_))));
+    }
+
+    struct SqsFixture;
+
+    #[async_trait]
+    impl Fixture for SqsFixture {
+        fn provider(&self) -> ChannelProvider {
+            ChannelProvider::ChannelProviderSqs
+        }
+
+        async fn open(&self, scope: &ChannelScope, name: &str, options: &Options) -> Arc<dyn Channel> {
+            let mut cfg = config(name);
+            cfg.backend_config = Some(channel_config::BackendConfig::Sqs(SqsConfig {
+                endpoint_url: get_sqs_endpoint(),
+                receive_message_wait_time_seconds: 1,
+                ..sqs("plexspaces-conformance-")
+            }));
+            if let Some(dlq) = &options.dead_letter_queue {
+                cfg.dlq_enabled = true;
+                cfg.dead_letter_queue = dlq.clone();
+            }
+            cfg.visibility_timeout = options
+                .visibility_timeout
+                .map(|t| prost_types::Duration { seconds: t.as_secs() as i64, nanos: 0 });
+            cfg.retry_policy = options.max_retries.map(|max_attempts| plexspaces_proto::common::v1::RetryPolicy {
+                max_attempts,
+                ..Default::default()
+            });
+            Arc::new(SQSChannel::new(scope, cfg).await.expect("sqs channel"))
+        }
+
+        async fn dead_lettered(&self, _: &ChannelScope, _: &str, channel: &dyn Channel) -> usize {
+            let stats = channel.get_stats().await.expect("stats");
+            stats.backend_stats["dead_lettered"].parse().expect("count")
+        }
+    }
+
+    /// Needs LocalStack (or SQS) at `SQS_ENDPOINT_URL`, default `http://localhost:4566`.
+    #[tokio::test]
+    #[ignore = "requires LocalStack SQS"]
+    async fn conformance() {
+        setup_aws_local_env();
+        assert!(sqs_simulator_available().await, "LocalStack is not reachable");
+        run_all(&SqsFixture).await;
     }
 }

@@ -18,6 +18,7 @@
 
 //! Error types for blob storage service
 
+use plexspaces_proto::storage::v1::BlobErrorCode;
 use thiserror::Error;
 
 /// Result type for blob operations
@@ -34,6 +35,15 @@ pub enum BlobError {
 
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+
+    #[error("Payload too large: {0}")]
+    PayloadTooLarge(String),
+
+    #[error("Unauthenticated: {0}")]
+    Unauthenticated(String),
+
+    #[error("Permission denied: {0}")]
+    PermissionDenied(String),
 
     #[error("Storage error: {0}")]
     StorageError(String),
@@ -58,6 +68,77 @@ pub enum BlobError {
     InternalError(String),
 }
 
+impl BlobError {
+    /// The proto error code of this error: one code per client-visible cause.
+    ///
+    /// Every backend failure is `BlobErrorInternal`, so a caller cannot tell which backend failed.
+    /// The match has no wildcard arm: a new variant must be given a code here.
+    pub fn code(&self) -> BlobErrorCode {
+        match self {
+            BlobError::NotFound(_) => BlobErrorCode::BlobErrorNotFound,
+            BlobError::InvalidInput(_) => BlobErrorCode::BlobErrorInvalidInput,
+            BlobError::PayloadTooLarge(_) => BlobErrorCode::BlobErrorPayloadTooLarge,
+            BlobError::Unauthenticated(_) => BlobErrorCode::BlobErrorUnauthenticated,
+            BlobError::PermissionDenied(_) => BlobErrorCode::BlobErrorPermissionDenied,
+            BlobError::ConfigError(_)
+            | BlobError::StorageError(_)
+            | BlobError::RepositoryError(_)
+            | BlobError::IoError(_)
+            | BlobError::ObjectStoreError(_)
+            | BlobError::SerializationError(_)
+            | BlobError::InternalError(_) => BlobErrorCode::BlobErrorInternal,
+            #[cfg(feature = "sql-backend")]
+            BlobError::SqlError(_) => BlobErrorCode::BlobErrorInternal,
+        }
+    }
+
+    /// The gRPC status every blob RPC reports for this error (see [`BlobError::transport`]).
+    #[cfg(feature = "server")]
+    pub fn to_status(&self) -> tonic::Status {
+        let (code, _, message) = self.transport();
+        tonic::Status::new(code, message)
+    }
+
+    /// The gRPC code, HTTP status and caller-visible message of this error.
+    ///
+    /// Decision: the blob crate owns the only table from [`BlobErrorCode`] to the two statuses,
+    /// read by both the gRPC and the REST surface. Rejected alternative: the shared gateway
+    /// table (it maps `RESOURCE_EXHAUSTED` to 429, but an oversized payload is a 413). See
+    /// docs/detailed-design.md "Error codes".
+    ///
+    /// Client-caused errors keep their message. Internal errors are logged at error level and
+    /// reported as a generic "Internal error", so backend details never reach the caller.
+    #[cfg(feature = "server")]
+    pub(crate) fn transport(&self) -> (tonic::Code, axum::http::StatusCode, String) {
+        use axum::http::StatusCode;
+        let code = self.code();
+        let (grpc, http) = match code {
+            BlobErrorCode::BlobErrorNotFound => (tonic::Code::NotFound, StatusCode::NOT_FOUND),
+            BlobErrorCode::BlobErrorInvalidInput => {
+                (tonic::Code::InvalidArgument, StatusCode::BAD_REQUEST)
+            }
+            BlobErrorCode::BlobErrorPayloadTooLarge => {
+                (tonic::Code::ResourceExhausted, StatusCode::PAYLOAD_TOO_LARGE)
+            }
+            BlobErrorCode::BlobErrorUnauthenticated => {
+                (tonic::Code::Unauthenticated, StatusCode::UNAUTHORIZED)
+            }
+            BlobErrorCode::BlobErrorPermissionDenied => {
+                (tonic::Code::PermissionDenied, StatusCode::FORBIDDEN)
+            }
+            BlobErrorCode::BlobErrorInternal | BlobErrorCode::BlobErrorUnspecified => {
+                tracing::error!(error = %self, "Blob request failed");
+                return (
+                    tonic::Code::Internal,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal error".to_string(),
+                );
+            }
+        };
+        (grpc, http, self.to_string())
+    }
+}
+
 impl From<&str> for BlobError {
     fn from(s: &str) -> Self {
         BlobError::InternalError(s.to_string())
@@ -67,5 +148,101 @@ impl From<&str> for BlobError {
 impl From<String> for BlobError {
     fn from(s: String) -> Self {
         BlobError::InternalError(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn every_variant() -> Vec<(BlobError, BlobErrorCode)> {
+        use BlobErrorCode::*;
+        let mut all = vec![
+            (BlobError::ConfigError("x".into()), BlobErrorInternal),
+            (BlobError::NotFound("x".into()), BlobErrorNotFound),
+            (BlobError::InvalidInput("x".into()), BlobErrorInvalidInput),
+            (BlobError::PayloadTooLarge("x".into()), BlobErrorPayloadTooLarge),
+            (BlobError::Unauthenticated("x".into()), BlobErrorUnauthenticated),
+            (BlobError::PermissionDenied("x".into()), BlobErrorPermissionDenied),
+            (BlobError::StorageError("x".into()), BlobErrorInternal),
+            (BlobError::RepositoryError("x".into()), BlobErrorInternal),
+            (BlobError::IoError(std::io::Error::other("x")), BlobErrorInternal),
+            (BlobError::ObjectStoreError(object_store::Error::NotImplemented), BlobErrorInternal),
+            (
+                BlobError::SerializationError(serde_json::from_str::<u8>("x").unwrap_err()),
+                BlobErrorInternal,
+            ),
+            (BlobError::InternalError("x".into()), BlobErrorInternal),
+        ];
+        #[cfg(feature = "sql-backend")]
+        all.push((BlobError::SqlError(sqlx::Error::RowNotFound), BlobErrorInternal));
+        all
+    }
+
+    #[test]
+    fn every_variant_has_its_code() {
+        for (error, code) in every_variant() {
+            assert_eq!(error.code(), code, "{error:?}");
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn every_code_has_one_grpc_and_one_http_status() {
+        use axum::http::StatusCode;
+        let table = [
+            (BlobError::NotFound("x".into()), tonic::Code::NotFound, StatusCode::NOT_FOUND),
+            (
+                BlobError::InvalidInput("x".into()),
+                tonic::Code::InvalidArgument,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                BlobError::PayloadTooLarge("x".into()),
+                tonic::Code::ResourceExhausted,
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                BlobError::Unauthenticated("x".into()),
+                tonic::Code::Unauthenticated,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                BlobError::PermissionDenied("x".into()),
+                tonic::Code::PermissionDenied,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                BlobError::StorageError("x".into()),
+                tonic::Code::Internal,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ];
+        for (error, grpc, http) in table {
+            let (got_grpc, got_http, _) = error.transport();
+            assert_eq!((got_grpc, got_http), (grpc, http), "{error:?}");
+            assert_eq!(error.to_status().code(), grpc, "{error:?}");
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn internal_detail_never_reaches_the_caller() {
+        for (error, code) in every_variant() {
+            if code != BlobErrorCode::BlobErrorInternal {
+                continue;
+            }
+            let status = error.to_status();
+            assert_eq!(status.code(), tonic::Code::Internal, "{error:?}");
+            assert_eq!(status.message(), "Internal error", "{error:?}");
+            assert_eq!(error.transport().2, "Internal error", "{error:?}");
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn client_errors_keep_their_message() {
+        let status = BlobError::NotFound("blob-1".into()).to_status();
+        assert_eq!(status.message(), "Blob not found: blob-1");
     }
 }

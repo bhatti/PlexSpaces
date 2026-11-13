@@ -19,15 +19,19 @@
 //! # VM Health Monitoring
 //!
 //! ## Purpose
-//! Provides health checking for Firecracker VMs using hybrid approach:
-//! - Periodic polling (every N seconds)
-//! - Event-driven monitoring (process exit detection)
+//! Reports changes in the health of one Firecracker VM by polling it.
 //!
 //! ## Health Criteria
 //! A VM is considered healthy if:
-//! 1. Firecracker process is running
-//! 2. API is responsive (get_instance_info() succeeds)
-//! 3. VM state is valid (Running, not Failed)
+//! 1. Its state is Running or Paused
+//! 2. The Firecracker API answers (`get_instance_info()` succeeds)
+//! 3. The API reports `Running` or `Paused`
+//!
+//! ## Status
+//! Nothing acts on these events yet, and there is deliberately no restart logic here. When
+//! the VM product is built (one VM per application), the monitor is to emit VM-exit events
+//! into the application supervisor, which owns the restart policy for all application
+//! children; a second, VM-only supervisor was removed as a duplicate of it.
 
 use crate::api_client::FirecrackerApiClient;
 use crate::error::{FirecrackerError, FirecrackerResult};
@@ -72,18 +76,14 @@ pub type HealthEventCallback = Arc<
 /// Monitors health of a single Firecracker VM using periodic checks.
 ///
 /// ## Design
-/// - Checks health every `check_interval` seconds
-/// - Tracks consecutive failures
+/// - Checks health every `check_interval`
+/// - Calls the registered callback on the first check and whenever the status changes
 /// - Can be started/stopped independently
 pub struct VmHealthMonitor {
     /// VM being monitored
     vm: Arc<RwLock<FirecrackerVm>>,
     /// Health check interval
     check_interval: Duration,
-    /// Number of consecutive health check failures
-    consecutive_failures: Arc<RwLock<u32>>,
-    /// Failure threshold (after this many failures, consider VM unhealthy)
-    failure_threshold: u32,
     /// Monitoring task handle (if monitoring is active)
     monitoring_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
     /// Health event callback (called when health status changes)
@@ -97,7 +97,7 @@ impl VmHealthMonitor {
     ///
     /// ## Arguments
     /// * `vm` - VM to monitor (wrapped in Arc for shared ownership)
-    /// * `check_interval` - How often to check health (default: 5 seconds)
+    /// * `check_interval` - How often to check health
     ///
     /// ## Returns
     /// New health monitor (not started yet)
@@ -105,25 +105,6 @@ impl VmHealthMonitor {
         Self {
             vm,
             check_interval,
-            consecutive_failures: Arc::new(RwLock::new(0)),
-            failure_threshold: 3, // Default: 3 consecutive failures = unhealthy
-            monitoring_handle: Arc::new(RwLock::new(None)),
-            health_event_callback: Arc::new(RwLock::new(None)),
-            last_health_status: Arc::new(RwLock::new(None)),
-        }
-    }
-
-    /// Create health monitor with custom failure threshold
-    pub fn with_threshold(
-        vm: Arc<RwLock<FirecrackerVm>>,
-        check_interval: Duration,
-        failure_threshold: u32,
-    ) -> Self {
-        Self {
-            vm,
-            check_interval,
-            consecutive_failures: Arc::new(RwLock::new(0)),
-            failure_threshold,
             monitoring_handle: Arc::new(RwLock::new(None)),
             health_event_callback: Arc::new(RwLock::new(None)),
             last_health_status: Arc::new(RwLock::new(None)),
@@ -141,84 +122,17 @@ impl VmHealthMonitor {
         self.check_interval
     }
 
-    /// Get number of consecutive failures
-    pub async fn consecutive_failures(&self) -> u32 {
-        *self.consecutive_failures.read().await
-    }
-
     /// Check VM health (synchronous check)
     ///
     /// ## Returns
     /// HealthStatus indicating if VM is healthy
     ///
     /// ## Health Criteria
-    /// 1. VM state must be Running (not Failed/Stopped)
+    /// 1. VM state must be Running or Paused
     /// 2. API must be responsive (get_instance_info() succeeds)
-    /// 3. Process must be running (checked via VM state)
-    pub async fn check_health(&mut self) -> HealthStatus {
-        let vm = self.vm.read().await;
-        let state = vm.state();
-
-        // Check 1: VM state must be valid
-        match state {
-            VmState::Failed => {
-                let mut failures = self.consecutive_failures.write().await;
-                *failures += 1;
-                return HealthStatus::Unhealthy("VM state is Failed".to_string());
-            }
-            VmState::Stopped => {
-                let mut failures = self.consecutive_failures.write().await;
-                *failures += 1;
-                return HealthStatus::Unhealthy("VM is stopped".to_string());
-            }
-            VmState::Created | VmState::Ready | VmState::Booting => {
-                // Not running yet, but not necessarily unhealthy
-                // Don't increment failure counter for these states
-                return HealthStatus::Unhealthy("VM not running yet".to_string());
-            }
-            VmState::Running | VmState::Paused => {
-                // These states are potentially healthy, check API
-            }
-            VmState::Stopping => {
-                // VM is shutting down, not unhealthy
-                return HealthStatus::Unhealthy("VM is stopping".to_string());
-            }
-        }
-
-        // Check 2: API must be responsive
-        let config = vm.config();
-        if config.socket_path.is_empty() {
-            let mut failures = self.consecutive_failures.write().await;
-            *failures += 1;
-            return HealthStatus::Unhealthy("No socket path configured".to_string());
-        }
-
-        // Try to get instance info via API
-        let client = FirecrackerApiClient::new(&config.socket_path);
-        match client.get_instance_info().await {
-            Ok(info) => {
-                // Check 3: API state should match VM state
-                match info.state.as_str() {
-                    "Running" | "Paused" => {
-                        // Healthy - reset failure counter
-                        let mut failures = self.consecutive_failures.write().await;
-                        *failures = 0;
-                        HealthStatus::Healthy
-                    }
-                    _ => {
-                        let mut failures = self.consecutive_failures.write().await;
-                        *failures += 1;
-                        HealthStatus::Unhealthy(format!("API reports state: {}", info.state))
-                    }
-                }
-            }
-            Err(e) => {
-                // API unresponsive
-                let mut failures = self.consecutive_failures.write().await;
-                *failures += 1;
-                HealthStatus::Unhealthy(format!("API unresponsive: {}", e))
-            }
-        }
+    /// 3. The API must report Running or Paused
+    pub async fn check_health(&self) -> HealthStatus {
+        check_vm_health(&self.vm).await
     }
 
     /// Start background health monitoring
@@ -239,68 +153,30 @@ impl VmHealthMonitor {
 
         let vm = Arc::clone(&self.vm);
         let check_interval = self.check_interval;
-        let consecutive_failures = Arc::clone(&self.consecutive_failures);
-        let failure_threshold = self.failure_threshold;
-
-        // Clone callback and last_status for the task
         let health_event_callback = Arc::clone(&self.health_event_callback);
         let last_health_status = Arc::clone(&self.last_health_status);
-
-        // Get VM ID for events
-        let vm_id = {
-            let vm_guard = self.vm.read().await;
-            vm_guard.vm_id().to_string()
-        };
+        let vm_id = self.vm.read().await.vm_id().to_string();
 
         let task = tokio::spawn(async move {
             loop {
                 sleep(check_interval).await;
 
-                // Check health (create temporary monitor for check)
-                // We need to create a monitor just for the check, but we'll use the shared state
-                let vm_for_check = Arc::clone(&vm);
-                let consecutive_failures_for_check = Arc::clone(&consecutive_failures);
-                let status = {
-                    let mut monitor = VmHealthMonitor {
-                        vm: vm_for_check,
-                        check_interval,
-                        consecutive_failures: consecutive_failures_for_check,
-                        failure_threshold,
-                        monitoring_handle: Arc::new(RwLock::new(None)),
-                        health_event_callback: Arc::new(RwLock::new(None)),
-                        last_health_status: Arc::new(RwLock::new(None)),
-                    };
-                    monitor.check_health().await
-                };
-
-                // Check if status changed
-                let status_changed = {
-                    let last_status = last_health_status.read().await;
-                    last_status.as_ref() != Some(&status)
-                };
-
-                // Emit health events via callback if registered and status changed
-                if status_changed {
-                    if let Some(callback) = health_event_callback.read().await.as_ref() {
-                        let previous_status = {
-                            let last_status = last_health_status.read().await;
-                            last_status.clone()
-                        };
-
-                        let event = HealthEvent {
-                            vm_id: vm_id.clone(),
-                            timestamp: std::time::SystemTime::now(),
-                            status: status.clone(),
-                            previous_status,
-                        };
-                        callback(event).await;
-                    }
+                let status = check_vm_health(&vm).await;
+                let previous_status = last_health_status.write().await.replace(status.clone());
+                if previous_status.as_ref() == Some(&status) {
+                    continue;
                 }
 
-                // Update last known status
-                {
-                    let mut last_status = last_health_status.write().await;
-                    *last_status = Some(status);
+                // Clone the callback out so no lock is held while it runs.
+                let callback = health_event_callback.read().await.clone();
+                if let Some(callback) = callback {
+                    callback(HealthEvent {
+                        vm_id: vm_id.clone(),
+                        timestamp: std::time::SystemTime::now(),
+                        status,
+                        previous_status,
+                    })
+                    .await;
                 }
             }
         });
@@ -325,99 +201,88 @@ impl VmHealthMonitor {
     }
 }
 
+/// One health check of `vm`. The VM lock is released before the API is called, so a slow
+/// Firecracker never blocks `pause`/`resume`/`stop`.
+async fn check_vm_health(vm: &RwLock<FirecrackerVm>) -> HealthStatus {
+    let (state, socket_path) = {
+        let vm = vm.read().await;
+        (vm.state(), vm.config().socket_path.clone())
+    };
+
+    match state {
+        VmState::Failed => return HealthStatus::Unhealthy("VM state is Failed".to_string()),
+        VmState::Stopped => return HealthStatus::Unhealthy("VM is stopped".to_string()),
+        VmState::Created | VmState::Ready | VmState::Booting => {
+            return HealthStatus::Unhealthy("VM not running yet".to_string())
+        }
+        VmState::Stopping => return HealthStatus::Unhealthy("VM is stopping".to_string()),
+        VmState::Running | VmState::Paused => {}
+    }
+
+    if socket_path.is_empty() {
+        return HealthStatus::Unhealthy("No socket path configured".to_string());
+    }
+
+    match FirecrackerApiClient::new(&socket_path).get_instance_info().await {
+        Ok(info) => match info.state.as_str() {
+            "Running" | "Paused" => HealthStatus::Healthy,
+            _ => HealthStatus::Unhealthy(format!("API reports state: {}", info.state)),
+        },
+        Err(e) => HealthStatus::Unhealthy(format!("API unresponsive: {}", e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_health_monitor_creation() {
+    async fn created_vm() -> Arc<RwLock<FirecrackerVm>> {
         let config = crate::config::VmConfig {
             vm_id: ulid::Ulid::new().to_string(),
             vcpu_count: 1,
             mem_size_mib: 256,
             ..Default::default()
         };
+        Arc::new(RwLock::new(FirecrackerVm::create(config).await.unwrap()))
+    }
 
-        let vm = FirecrackerVm::create(config).await.unwrap();
-        let vm_arc = Arc::new(RwLock::new(vm));
-
-        let monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
+    #[tokio::test]
+    async fn test_health_monitor_creation() {
+        let monitor = VmHealthMonitor::new(created_vm().await, Duration::from_secs(5));
         assert_eq!(monitor.check_interval(), Duration::from_secs(5));
-        assert_eq!(monitor.consecutive_failures().await, 0);
+        assert!(!monitor.is_monitoring().await);
     }
 
     #[tokio::test]
     async fn test_health_check_created_vm() {
-        let config = crate::config::VmConfig {
-            vm_id: ulid::Ulid::new().to_string(),
-            vcpu_count: 1,
-            mem_size_mib: 256,
-            ..Default::default()
-        };
-
-        let vm = FirecrackerVm::create(config).await.unwrap();
-        let vm_arc = Arc::new(RwLock::new(vm));
-
-        let mut monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
+        let monitor = VmHealthMonitor::new(created_vm().await, Duration::from_secs(5));
 
         // VM in Created state should be unhealthy (not running)
-        let status = monitor.check_health().await;
         assert_eq!(
-            status,
+            monitor.check_health().await,
             HealthStatus::Unhealthy("VM not running yet".to_string())
         );
     }
 
     #[tokio::test]
     async fn test_health_check_failed_vm() {
-        let config = crate::config::VmConfig {
-            vm_id: ulid::Ulid::new().to_string(),
-            vcpu_count: 1,
-            mem_size_mib: 256,
-            ..Default::default()
-        };
-
-        let vm = FirecrackerVm::create(config).await.unwrap();
-        let vm_arc = Arc::new(RwLock::new(vm));
-
-        // Note: We can't directly set state to Failed, but we can test the logic
-        // In real usage, state would be set by VM operations
-
-        let mut monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
-        let status = monitor.check_health().await;
+        let monitor = VmHealthMonitor::new(created_vm().await, Duration::from_secs(5));
         // Should detect VM is not running
-        assert!(matches!(status, HealthStatus::Unhealthy(_)));
+        assert!(matches!(
+            monitor.check_health().await,
+            HealthStatus::Unhealthy(_)
+        ));
     }
 
     #[tokio::test]
-    async fn test_consecutive_failures_tracking() {
-        let config = crate::config::VmConfig {
-            vm_id: ulid::Ulid::new().to_string(),
-            vcpu_count: 1,
-            mem_size_mib: 256,
-            ..Default::default()
-        };
+    async fn test_health_check_stopped_vm() {
+        let vm = created_vm().await;
+        vm.write().await.stop().await.unwrap();
+        let monitor = VmHealthMonitor::new(vm, Duration::from_secs(5));
 
-        let vm = FirecrackerVm::create(config).await.unwrap();
-        let vm_arc = Arc::new(RwLock::new(vm));
-
-        let mut monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
-
-        // Initial state
-        assert_eq!(monitor.consecutive_failures().await, 0);
-
-        // First failure (VM not running)
-        monitor.check_health().await;
-        // Note: Created state doesn't increment counter, so still 0
-        // But if we had a Failed state, it would increment
-
-        // Test with threshold
-        let monitor_with_threshold =
-            VmHealthMonitor::with_threshold(vm_arc.clone(), Duration::from_secs(5), 5);
-        // Can't access failure_threshold directly (private), but we can verify it works
         assert_eq!(
-            monitor_with_threshold.check_interval(),
-            Duration::from_secs(5)
+            monitor.check_health().await,
+            HealthStatus::Unhealthy("VM is stopped".to_string())
         );
     }
 }

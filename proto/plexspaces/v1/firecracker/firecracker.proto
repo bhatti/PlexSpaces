@@ -177,12 +177,14 @@ service FirecrackerVmService {
 // - vcpu_count limited to 1-32 (Firecracker limit)
 // - mem_size_mib limited to 128-32768 (practical limits)
 message VmConfig {
-  // VM identifier (ULID format)
+  // VM identifier: names the VM's runtime directory and TAP device, so only
+  // [A-Za-z0-9_-] up to 64 characters is accepted (a ULID fits).
   string vm_id = 1 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
       min_len: 1
-      max_len: 255
+      max_len: 64
+      pattern: "^[A-Za-z0-9_-]{1,64}$"
     }
   ];
 
@@ -488,7 +490,8 @@ message BootVmRequest {
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
       min_len: 1
-      max_len: 255
+      max_len: 64
+      pattern: "^[A-Za-z0-9_-]{1,64}$"
     }
   ];
 }
@@ -508,7 +511,8 @@ message PauseVmRequest {
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
       min_len: 1
-      max_len: 255
+      max_len: 64
+      pattern: "^[A-Za-z0-9_-]{1,64}$"
     }
   ];
 }
@@ -528,7 +532,8 @@ message ResumeVmRequest {
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
       min_len: 1
-      max_len: 255
+      max_len: 64
+      pattern: "^[A-Za-z0-9_-]{1,64}$"
     }
   ];
 }
@@ -548,7 +553,8 @@ message StopVmRequest {
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
       min_len: 1
-      max_len: 255
+      max_len: 64
+      pattern: "^[A-Za-z0-9_-]{1,64}$"
     }
   ];
   bool force = 3; // Force kill if graceful shutdown fails
@@ -568,7 +574,8 @@ message GetVmStateRequest {
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
       min_len: 1
-      max_len: 255
+      max_len: 64
+      pattern: "^[A-Za-z0-9_-]{1,64}$"
     }
   ];
 }
@@ -615,7 +622,8 @@ message DeployApplicationRequest {
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
       min_len: 1
-      max_len: 255
+      max_len: 64
+      pattern: "^[A-Za-z0-9_-]{1,64}$"
     }
   ];
 
@@ -657,7 +665,8 @@ message UndeployApplicationRequest {
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).string = {
       min_len: 1
-      max_len: 255
+      max_len: 64
+      pattern: "^[A-Za-z0-9_-]{1,64}$"
     }
   ];
   string application_id = 3 [

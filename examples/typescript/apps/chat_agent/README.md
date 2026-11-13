@@ -15,7 +15,7 @@ A minimal chat agent that demonstrates **Cloudflare Agents SDK equivalence** in 
 | `async onAlarm() { ... }` | `on__alarm__()` handler (reminder facet) |
 | `connection.send(reply)` | `return { reply }` (sync response) |
 | `Agent.schedule(cron, ...)` | `host.alarm.set(nextRunMs)` inside `__alarm__` |
-| `env.AI` binding in wrangler.toml | `[service_links.llm-link]` in app-config.toml |
+| `env.AI` binding in wrangler.toml | `[[required_service_links]]` (`link_name = "llm-link"`) in app-config.toml, with `llm-link` defined under `runtime.service_links` in `release.yaml` / `release-auth.yaml` |
 | Durable Object per-agent | `virtual_actor` + `reminder` facets |
 
 ## Features
@@ -53,7 +53,7 @@ A minimal chat agent that demonstrates **Cloudflare Agents SDK equivalence** in 
 ./test.sh [PORT]
 ```
 
-> LLM calls require a real API key configured in `service_links`. `test.sh` tests state and alarm logic only and passes without an API key.
+> LLM calls require a real API key (the `llm-link` entry in `runtime.service_links` reads it from `ANTHROPIC_API_KEY`). `test.sh` tests state and alarm logic only and passes without an API key.
 
 ## References
 

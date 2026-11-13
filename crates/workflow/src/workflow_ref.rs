@@ -81,11 +81,3 @@ where
 
     Ok(WorkflowRef::new(actor_ref))
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn test_workflow_ref_id() {
-        // Integration tests in tests/workflow_ref_test.rs cover the full flow.
-    }
-}

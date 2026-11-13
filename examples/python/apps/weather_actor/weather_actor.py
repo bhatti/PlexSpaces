@@ -15,21 +15,18 @@ SDK Features Used
 
 Service Link Configuration
 --------------------------
-The "weather-api" link must exist in RuntimeConfig.service_links (release.toml):
+The "weather-api" link must exist in RuntimeConfig.service_links (release.yaml):
 
-  [[runtime.service_links]]
-  name           = "weather-api"
-  base_url       = "https://api.open-meteo.com"
-  transport      = "HTTP"
-  publish_to_registry = false
-
-  [runtime.service_links.retry_policy]
-  max_attempts = 3
-  initial_delay_ms = 100
+  runtime:
+    service_links:
+      - name: weather-api
+        base_url: "https://api.open-meteo.com"
+        transport: HTTP
+        publish_to_registry: false
 
 Required in app-config.toml:
-  [[applications.required_service_links]]
-  name = "weather-api"
+  [[required_service_links]]
+  link_name = "weather-api"
 """
 
 # SPDX-License-Identifier: AGPL-3.0-or-later

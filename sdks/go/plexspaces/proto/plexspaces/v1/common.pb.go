@@ -138,6 +138,7 @@ package commonv1
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
+	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -400,6 +401,8 @@ const (
 	RequestContextErrorCode_REQUEST_CONTEXT_ERROR_INVALID_TENANT_ID RequestContextErrorCode = 2
 	// namespace exceeds max length
 	RequestContextErrorCode_REQUEST_CONTEXT_ERROR_INVALID_NAMESPACE RequestContextErrorCode = 3
+	// the caller's token does not reach the requested namespace (gRPC PERMISSION_DENIED, HTTP 403)
+	RequestContextErrorCode_REQUEST_CONTEXT_ERROR_NAMESPACE_NOT_ALLOWED RequestContextErrorCode = 4
 )
 
 // Enum value maps for RequestContextErrorCode.
@@ -409,12 +412,14 @@ var (
 		1: "REQUEST_CONTEXT_ERROR_MISSING_TENANT_ID",
 		2: "REQUEST_CONTEXT_ERROR_INVALID_TENANT_ID",
 		3: "REQUEST_CONTEXT_ERROR_INVALID_NAMESPACE",
+		4: "REQUEST_CONTEXT_ERROR_NAMESPACE_NOT_ALLOWED",
 	}
 	RequestContextErrorCode_value = map[string]int32{
-		"REQUEST_CONTEXT_ERROR_UNSPECIFIED":       0,
-		"REQUEST_CONTEXT_ERROR_MISSING_TENANT_ID": 1,
-		"REQUEST_CONTEXT_ERROR_INVALID_TENANT_ID": 2,
-		"REQUEST_CONTEXT_ERROR_INVALID_NAMESPACE": 3,
+		"REQUEST_CONTEXT_ERROR_UNSPECIFIED":           0,
+		"REQUEST_CONTEXT_ERROR_MISSING_TENANT_ID":     1,
+		"REQUEST_CONTEXT_ERROR_INVALID_TENANT_ID":     2,
+		"REQUEST_CONTEXT_ERROR_INVALID_NAMESPACE":     3,
+		"REQUEST_CONTEXT_ERROR_NAMESPACE_NOT_ALLOWED": 4,
 	}
 )
 
@@ -939,7 +944,8 @@ type PageRequest struct {
 	// Offset for pagination (0-based, default: 0)
 	RequestId string `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	Offset    int32  `protobuf:"varint,2,opt,name=offset,proto3" json:"offset,omitempty"`
-	// Limit/Page size (default: 50, max: 1000)
+	// Limit/Page size: 0 (unset) or a negative value means the default of 100
+	// (plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.
 	Limit int32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
 	// Filter string (optional)
 	Filter string `protobuf:"bytes,4,opt,name=filter,proto3" json:"filter,omitempty"`
@@ -1016,18 +1022,28 @@ func (x *PageRequest) GetOrderBy() string {
 
 // Standard pagination response
 type PageResponse struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Total number of items (across all pages)
-	RequestId string `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	TotalSize int32  `protobuf:"varint,2,opt,name=total_size,json=totalSize,proto3" json:"total_size,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	RequestId string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	// Total number of items across all pages. Meaningful only when `total_size_known` is true;
+	// when it is false the value is 0 and must be ignored (a count that is not computed is not
+	// the same as an empty list).
+	TotalSize int32 `protobuf:"varint,2,opt,name=total_size,json=totalSize,proto3" json:"total_size,omitempty"`
 	// Current offset
 	Offset int32 `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
 	// Current limit/page size
 	Limit int32 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
-	// Whether there are more pages (has_next = offset + limit < total_size)
-	HasNext       bool `protobuf:"varint,5,opt,name=has_next,json=hasNext,proto3" json:"has_next,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Whether at least one more item exists after this page. Exact whether or not the total is
+	// known: when the total is known it equals `offset + items_in_page < total_size`, and when it
+	// is not known the producer looks one item ahead to decide it.
+	HasNext bool `protobuf:"varint,5,opt,name=has_next,json=hasNext,proto3" json:"has_next,omitempty"`
+	// Whether `total_size` is the real total. False for a listing that pages through a store
+	// without counting it (for example a registry or blob store with a look-ahead page, or a
+	// tenant-restricted view whose total would count rows the caller may not see); a client then
+	// shows "N+" from `offset` and the page size and follows `has_next`. Rejected alternative: a
+	// sentinel `total_size` of -1 (a client that ignores the convention shows a negative count).
+	TotalSizeKnown bool `protobuf:"varint,6,opt,name=total_size_known,json=totalSizeKnown,proto3" json:"total_size_known,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PageResponse) Reset() {
@@ -1091,6 +1107,13 @@ func (x *PageResponse) GetLimit() int32 {
 func (x *PageResponse) GetHasNext() bool {
 	if x != nil {
 		return x.HasNext
+	}
+	return false
+}
+
+func (x *PageResponse) GetTotalSizeKnown() bool {
+	if x != nil {
+		return x.TotalSizeKnown
 	}
 	return false
 }
@@ -1729,10 +1752,20 @@ type RequestContext struct {
 	//
 	// When true, indicates authentication is enabled.
 	// If auth is enabled and tenant_id is empty, RequestContext creation will fail.
-	// If auth is disabled, tenant_id can be empty.
-	AuthEnabled   bool `protobuf:"varint,10,opt,name=auth_enabled,json=authEnabled,proto3" json:"auth_enabled,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// If auth is disabled, requests without a tenant belong to the constant
+	// NO_AUTH_TENANT_ID; the only empty-tenant context is the admin system scope.
+	AuthEnabled bool `protobuf:"varint,10,opt,name=auth_enabled,json=authEnabled,proto3" json:"auth_enabled,omitempty"`
+	// Namespaces of tenant_id the caller may reach (from the JWT `namespaces` claim, stamped
+	// by the auth layers as `x-allowed-namespaces`).
+	//
+	// Entries are validated namespace names or the single wildcard "*" (every namespace of
+	// the tenant). Only meaningful when auth_enabled is true: without authentication, and in the
+	// system scope, every namespace is reachable. With authentication an empty list reaches
+	// nothing (fail closed) unless the context is admin (all namespaces of its own tenant).
+	// See RequestContextExt::authorize_namespace.
+	AllowedNamespaces []string `protobuf:"bytes,12,rep,name=allowed_namespaces,json=allowedNamespaces,proto3" json:"allowed_namespaces,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *RequestContext) Reset() {
@@ -1842,6 +1875,13 @@ func (x *RequestContext) GetAuthEnabled() bool {
 	return false
 }
 
+func (x *RequestContext) GetAllowedNamespaces() []string {
+	if x != nil {
+		return x.AllowedNamespaces
+	}
+	return nil
+}
+
 // Unified message envelope for all PlexSpaces communication
 type Message struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1904,9 +1944,14 @@ type Message struct {
 	UriPath string `protobuf:"bytes,16,opt,name=uri_path,json=uriPath,proto3" json:"uri_path,omitempty"`
 	// HTTP method for HTTP-based requests (optional)
 	// Example: "GET", "POST", "PUT", "DELETE"
-	UriMethod     string `protobuf:"bytes,17,opt,name=uri_method,json=uriMethod,proto3" json:"uri_method,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	UriMethod string `protobuf:"bytes,17,opt,name=uri_method,json=uriMethod,proto3" json:"uri_method,omitempty"`
+	// Policy applied when this message's idempotency_key matches a queued message.
+	// KEEP_ORIGINAL (0, default): drop the incoming duplicate; original stays.
+	// OVERWRITE (1): remove the queued copy and enqueue this one (Last-Write-Wins).
+	// Only meaningful when idempotency_key is non-empty.
+	ConflictResolution common.ConflictResolutionPolicy `protobuf:"varint,18,opt,name=conflict_resolution,json=conflictResolution,proto3,enum=plexspaces.common.v1.ConflictResolutionPolicy" json:"conflict_resolution,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *Message) Reset() {
@@ -2056,6 +2101,13 @@ func (x *Message) GetUriMethod() string {
 		return x.UriMethod
 	}
 	return ""
+}
+
+func (x *Message) GetConflictResolution() common.ConflictResolutionPolicy {
+	if x != nil {
+		return x.ConflictResolution
+	}
+	return common.ConflictResolutionPolicy(0)
 }
 
 // A single HTTP header key-value pair.
@@ -2268,7 +2320,7 @@ var File_plexspaces_v1_common_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_common_proto_rawDesc = "" +
 	"\n" +
-	"\x1aplexspaces/v1/common.proto\x12\x14plexspaces.common.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x19google/protobuf/any.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\a\n" +
+	"\x1aplexspaces/v1/common.proto\x12\x14plexspaces.common.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x19google/protobuf/any.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a&plexspaces/v1/common/idempotency.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\a\n" +
 	"\x05Empty\"\xb7\x04\n" +
 	"\bMetadata\x12@\n" +
 	"\vcreate_time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x03R\n" +
@@ -2314,16 +2366,15 @@ const file_plexspaces_v1_common_proto_rawDesc = "" +
 	"\fjitter_ratio\x18\x05 \x01(\x01B\x17\xbaH\x14\x12\x12\x19\x00\x00\x00\x00\x00\x00\xf0?)\x00\x00\x00\x00\x00\x00\x00\x00R\vjitterRatio\x12:\n" +
 	"\x10retryable_errors\x18\x06 \x03(\tB\x0f\xbaH\f\x92\x01\t\x10d\"\x05r\x03\x18\x80\x02R\x0fretryableErrors\x120\n" +
 	"\x14allow_non_idempotent\x18\a \x01(\bR\x12allowNonIdempotent:_\x92A\\\n" +
-	"Z*\fRetry Policy2JExponential backoff retry policy with optional jitter and error filtering.\"\x8a\x02\n" +
+	"Z*\fRetry Policy2JExponential backoff retry policy with optional jitter and error filtering.\"\xfe\x01\n" +
 	"\vPageRequest\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12\x1f\n" +
-	"\x06offset\x18\x02 \x01(\x05B\a\xbaH\x04\x1a\x02(\x00R\x06offset\x12 \n" +
-	"\x05limit\x18\x03 \x01(\x05B\n" +
-	"\xbaH\a\x1a\x05\x18\xe8\a(\x01R\x05limit\x12 \n" +
+	"\x06offset\x18\x02 \x01(\x05B\a\xbaH\x04\x1a\x02(\x00R\x06offset\x12\x14\n" +
+	"\x05limit\x18\x03 \x01(\x05R\x05limit\x12 \n" +
 	"\x06filter\x18\x04 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x10R\x06filter\x12#\n" +
 	"\border_by\x18\x05 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x02R\aorderBy:I\x92AF\n" +
-	"D*\fPage Request24Standard pagination parameters with offset and limit\"\xdb\x01\n" +
+	"D*\fPage Request24Standard pagination parameters with offset and limit\"\x85\x02\n" +
 	"\fPageResponse\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12\x1d\n" +
@@ -2331,7 +2382,8 @@ const file_plexspaces_v1_common_proto_rawDesc = "" +
 	"total_size\x18\x02 \x01(\x05R\ttotalSize\x12\x16\n" +
 	"\x06offset\x18\x03 \x01(\x05R\x06offset\x12\x14\n" +
 	"\x05limit\x18\x04 \x01(\x05R\x05limit\x12\x19\n" +
-	"\bhas_next\x18\x05 \x01(\bR\ahasNext:;\x92A8\n" +
+	"\bhas_next\x18\x05 \x01(\bR\ahasNext\x12(\n" +
+	"\x10total_size_known\x18\x06 \x01(\bR\x0etotalSizeKnown:;\x92A8\n" +
 	"6*\rPage Response2%Standard pagination response metadata\"\xf3\x03\n" +
 	"\x05Facet\x124\n" +
 	"\x04type\x18\x01 \x01(\tB \xe0A\x02\xbaH\x1ar\x18\x10\x01\x18\xff\x012\x11^[a-z][a-z0-9_]*$R\x04type\x12?\n" +
@@ -2396,7 +2448,7 @@ const file_plexspaces_v1_common_proto_rawDesc = "" +
 	"disk_bytes\x18\x03 \x01(\x04R\tdiskBytes\x12\x1b\n" +
 	"\tgpu_count\x18\x04 \x01(\rR\bgpuCount\x12\"\n" +
 	"\bgpu_type\x18\x05 \x01(\tB\a\xbaH\x04r\x02\x18@R\agpuType:P\x92AM\n" +
-	"K*\x16Resource Specification21CPU, memory, disk, and GPU resource specification\"\xe1\x05\n" +
+	"K*\x16Resource Specification21CPU, memory, disk, and GPU resource specification\"\x90\x06\n" +
 	"\x0eRequestContext\x12)\n" +
 	"\ttenant_id\x18\x01 \x01(\tB\f\xe0A\x02\xbaH\x06r\x04\x10\x01\x18@R\btenantId\x12%\n" +
 	"\tnamespace\x18\x02 \x01(\tB\a\xbaH\x04r\x02\x18 R\tnamespace\x12!\n" +
@@ -2410,14 +2462,15 @@ const file_plexspaces_v1_common_proto_rawDesc = "" +
 	"\x05admin\x18\b \x01(\bR\x05admin\x12\x1a\n" +
 	"\binternal\x18\t \x01(\bR\binternal\x12!\n" +
 	"\fauth_enabled\x18\n" +
-	" \x01(\bR\vauthEnabled\x1a;\n" +
+	" \x01(\bR\vauthEnabled\x12-\n" +
+	"\x12allowed_namespaces\x18\f \x03(\tR\x11allowedNamespaces\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a:\n" +
 	"\fHeadersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01:[\x92AX\n" +
-	"V*\x0fRequest Context27Request-scoped context for tenant isolation and tracing\xd2\x01\ttenant_id\"\xd2\a\n" +
+	"V*\x0fRequest Context27Request-scoped context for tenant isolation and tracing\xd2\x01\ttenant_id\"\xb8\b\n" +
 	"\aMessage\x12\x1d\n" +
 	"\x02id\x18\x01 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\x02id\x12%\n" +
 	"\tsender_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\bsenderId\x12)\n" +
@@ -2438,7 +2491,8 @@ const file_plexspaces_v1_common_proto_rawDesc = "" +
 	"\rpartition_key\x18\x0f \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\fpartitionKey\x12#\n" +
 	"\buri_path\x18\x10 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x10R\auriPath\x12&\n" +
 	"\n" +
-	"uri_method\x18\x11 \x01(\tB\a\xbaH\x04r\x02\x18\x10R\turiMethod\x1a:\n" +
+	"uri_method\x18\x11 \x01(\tB\a\xbaH\x04r\x02\x18\x10R\turiMethod\x12d\n" +
+	"\x13conflict_resolution\x18\x12 \x01(\x0e2..plexspaces.common.v1.ConflictResolutionPolicyB\x03\xe0A\x01R\x12conflictResolution\x1a:\n" +
 	"\fHeadersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01:g\x92Ad\n" +
@@ -2483,24 +2537,21 @@ const file_plexspaces_v1_common_proto_rawDesc = "" +
 	"\x17RESOURCE_STATE_UPDATING\x10\x04\x12\x1b\n" +
 	"\x17RESOURCE_STATE_DELETING\x10\x05\x12\x19\n" +
 	"\x15RESOURCE_STATE_FAILED\x10\x06\x12\x1a\n" +
-	"\x16RESOURCE_STATE_UNKNOWN\x10\a*\xc7\x01\n" +
+	"\x16RESOURCE_STATE_UNKNOWN\x10\a*\xf8\x01\n" +
 	"\x17RequestContextErrorCode\x12%\n" +
 	"!REQUEST_CONTEXT_ERROR_UNSPECIFIED\x10\x00\x12+\n" +
 	"'REQUEST_CONTEXT_ERROR_MISSING_TENANT_ID\x10\x01\x12+\n" +
 	"'REQUEST_CONTEXT_ERROR_INVALID_TENANT_ID\x10\x02\x12+\n" +
-	"'REQUEST_CONTEXT_ERROR_INVALID_NAMESPACE\x10\x03*\x83\x02\n" +
+	"'REQUEST_CONTEXT_ERROR_INVALID_NAMESPACE\x10\x03\x12/\n" +
+	"+REQUEST_CONTEXT_ERROR_NAMESPACE_NOT_ALLOWED\x10\x04*\x83\x02\n" +
 	"\x1bOutboundHttpClientErrorCode\x12#\n" +
 	"\x1fOUTBOUND_HTTP_ERROR_UNSPECIFIED\x10\x00\x12$\n" +
 	" OUTBOUND_HTTP_ERROR_UNKNOWN_LINK\x10\x01\x12$\n" +
 	" OUTBOUND_HTTP_ERROR_CIRCUIT_OPEN\x10\x02\x12#\n" +
 	"\x1fOUTBOUND_HTTP_ERROR_INVALID_URL\x10\x03\x12&\n" +
 	"\"OUTBOUND_HTTP_ERROR_REQUEST_FAILED\x10\x04\x12&\n" +
-	"\"OUTBOUND_HTTP_ERROR_BODY_TOO_LARGE\x10\x05B\xa5\x06\x92A\xba\x04\x12Z\n" +
-	"\x16PlexSpace Common Types\x12;Common data types and utilities for the PlexSpace framework2\x031.0*\x01\x022\x10application/json:\x10application/jsonZ\xa2\x03\n" +
-	"q\n" +
-	"\fApiKeyHeader\x12a\b\x02\x12PAPI key authentication via header. Service-scoped keys with configurable scopes.\x1a\tX-API-Key \x02\n" +
-	"n\n" +
-	"\vApiKeyQuery\x12_\b\x02\x12PAPI key authentication via query parameter. Use only when headers cannot be set.\x1a\aapi_key \x01\n" +
+	"\"OUTBOUND_HTTP_ERROR_BODY_TOO_LARGE\x10\x05B\xc2\x04\x92A\xd7\x02\x12Z\n" +
+	"\x16PlexSpace Common Types\x12;Common data types and utilities for the PlexSpace framework2\x031.0*\x01\x022\x10application/json:\x10application/jsonZ\xbf\x01\n" +
 	"\xbc\x01\n" +
 	"\n" +
 	"BearerAuth\x12\xad\x01\b\x02\x12\x97\x01JWT Bearer token. Format: `Bearer <token>`. Must contain a `tenant_id` claim for multi-tenant isolation. Create tokens via `plexspaces-cli jwt create`.\x1a\rAuthorization \x02b\x10\n" +
@@ -2524,44 +2575,45 @@ func file_plexspaces_v1_common_proto_rawDescGZIP() []byte {
 var file_plexspaces_v1_common_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
 var file_plexspaces_v1_common_proto_msgTypes = make([]protoimpl.MessageInfo, 29)
 var file_plexspaces_v1_common_proto_goTypes = []any{
-	(ActivationStrategy)(0),          // 0: plexspaces.common.v1.ActivationStrategy
-	(BackpressureStrategy)(0),        // 1: plexspaces.common.v1.BackpressureStrategy
-	(QoSLevel)(0),                    // 2: plexspaces.common.v1.QoSLevel
-	(ResourceState)(0),               // 3: plexspaces.common.v1.ResourceState
-	(RequestContextErrorCode)(0),     // 4: plexspaces.common.v1.RequestContextErrorCode
-	(OutboundHttpClientErrorCode)(0), // 5: plexspaces.common.v1.OutboundHttpClientErrorCode
-	(*Empty)(nil),                    // 6: plexspaces.common.v1.Empty
-	(*Metadata)(nil),                 // 7: plexspaces.common.v1.Metadata
-	(*ActorId)(nil),                  // 8: plexspaces.common.v1.ActorId
-	(*ActorIdentity)(nil),            // 9: plexspaces.common.v1.ActorIdentity
-	(*ErrorDetail)(nil),              // 10: plexspaces.common.v1.ErrorDetail
-	(*RetryPolicy)(nil),              // 11: plexspaces.common.v1.RetryPolicy
-	(*PageRequest)(nil),              // 12: plexspaces.common.v1.PageRequest
-	(*PageResponse)(nil),             // 13: plexspaces.common.v1.PageResponse
-	(*Facet)(nil),                    // 14: plexspaces.common.v1.Facet
-	(*FacetDescriptor)(nil),          // 15: plexspaces.common.v1.FacetDescriptor
-	(*ConfigOption)(nil),             // 16: plexspaces.common.v1.ConfigOption
-	(*SecurityPolicy)(nil),           // 17: plexspaces.common.v1.SecurityPolicy
-	(*ResourceQuota)(nil),            // 18: plexspaces.common.v1.ResourceQuota
-	(*ResourceSpec)(nil),             // 19: plexspaces.common.v1.ResourceSpec
-	(*RequestContext)(nil),           // 20: plexspaces.common.v1.RequestContext
-	(*Message)(nil),                  // 21: plexspaces.common.v1.Message
-	(*HttpHeader)(nil),               // 22: plexspaces.common.v1.HttpHeader
-	(*OutboundHttpRequest)(nil),      // 23: plexspaces.common.v1.OutboundHttpRequest
-	(*OutboundHttpResponse)(nil),     // 24: plexspaces.common.v1.OutboundHttpResponse
-	nil,                              // 25: plexspaces.common.v1.Metadata.LabelsEntry
-	nil,                              // 26: plexspaces.common.v1.Metadata.AnnotationsEntry
-	nil,                              // 27: plexspaces.common.v1.ErrorDetail.DetailsEntry
-	nil,                              // 28: plexspaces.common.v1.Facet.ConfigEntry
-	nil,                              // 29: plexspaces.common.v1.Facet.StateEntry
-	nil,                              // 30: plexspaces.common.v1.SecurityPolicy.CustomRulesEntry
-	nil,                              // 31: plexspaces.common.v1.ResourceQuota.CustomQuotasEntry
-	nil,                              // 32: plexspaces.common.v1.RequestContext.MetadataEntry
-	nil,                              // 33: plexspaces.common.v1.RequestContext.HeadersEntry
-	nil,                              // 34: plexspaces.common.v1.Message.HeadersEntry
-	(*timestamppb.Timestamp)(nil),    // 35: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),      // 36: google.protobuf.Duration
-	(*anypb.Any)(nil),                // 37: google.protobuf.Any
+	(ActivationStrategy)(0),              // 0: plexspaces.common.v1.ActivationStrategy
+	(BackpressureStrategy)(0),            // 1: plexspaces.common.v1.BackpressureStrategy
+	(QoSLevel)(0),                        // 2: plexspaces.common.v1.QoSLevel
+	(ResourceState)(0),                   // 3: plexspaces.common.v1.ResourceState
+	(RequestContextErrorCode)(0),         // 4: plexspaces.common.v1.RequestContextErrorCode
+	(OutboundHttpClientErrorCode)(0),     // 5: plexspaces.common.v1.OutboundHttpClientErrorCode
+	(*Empty)(nil),                        // 6: plexspaces.common.v1.Empty
+	(*Metadata)(nil),                     // 7: plexspaces.common.v1.Metadata
+	(*ActorId)(nil),                      // 8: plexspaces.common.v1.ActorId
+	(*ActorIdentity)(nil),                // 9: plexspaces.common.v1.ActorIdentity
+	(*ErrorDetail)(nil),                  // 10: plexspaces.common.v1.ErrorDetail
+	(*RetryPolicy)(nil),                  // 11: plexspaces.common.v1.RetryPolicy
+	(*PageRequest)(nil),                  // 12: plexspaces.common.v1.PageRequest
+	(*PageResponse)(nil),                 // 13: plexspaces.common.v1.PageResponse
+	(*Facet)(nil),                        // 14: plexspaces.common.v1.Facet
+	(*FacetDescriptor)(nil),              // 15: plexspaces.common.v1.FacetDescriptor
+	(*ConfigOption)(nil),                 // 16: plexspaces.common.v1.ConfigOption
+	(*SecurityPolicy)(nil),               // 17: plexspaces.common.v1.SecurityPolicy
+	(*ResourceQuota)(nil),                // 18: plexspaces.common.v1.ResourceQuota
+	(*ResourceSpec)(nil),                 // 19: plexspaces.common.v1.ResourceSpec
+	(*RequestContext)(nil),               // 20: plexspaces.common.v1.RequestContext
+	(*Message)(nil),                      // 21: plexspaces.common.v1.Message
+	(*HttpHeader)(nil),                   // 22: plexspaces.common.v1.HttpHeader
+	(*OutboundHttpRequest)(nil),          // 23: plexspaces.common.v1.OutboundHttpRequest
+	(*OutboundHttpResponse)(nil),         // 24: plexspaces.common.v1.OutboundHttpResponse
+	nil,                                  // 25: plexspaces.common.v1.Metadata.LabelsEntry
+	nil,                                  // 26: plexspaces.common.v1.Metadata.AnnotationsEntry
+	nil,                                  // 27: plexspaces.common.v1.ErrorDetail.DetailsEntry
+	nil,                                  // 28: plexspaces.common.v1.Facet.ConfigEntry
+	nil,                                  // 29: plexspaces.common.v1.Facet.StateEntry
+	nil,                                  // 30: plexspaces.common.v1.SecurityPolicy.CustomRulesEntry
+	nil,                                  // 31: plexspaces.common.v1.ResourceQuota.CustomQuotasEntry
+	nil,                                  // 32: plexspaces.common.v1.RequestContext.MetadataEntry
+	nil,                                  // 33: plexspaces.common.v1.RequestContext.HeadersEntry
+	nil,                                  // 34: plexspaces.common.v1.Message.HeadersEntry
+	(*timestamppb.Timestamp)(nil),        // 35: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),          // 36: google.protobuf.Duration
+	(common.ConflictResolutionPolicy)(0), // 37: plexspaces.common.v1.ConflictResolutionPolicy
+	(*anypb.Any)(nil),                    // 38: google.protobuf.Any
 }
 var file_plexspaces_v1_common_proto_depIdxs = []int32{
 	35, // 0: plexspaces.common.v1.Metadata.create_time:type_name -> google.protobuf.Timestamp
@@ -2583,16 +2635,17 @@ var file_plexspaces_v1_common_proto_depIdxs = []int32{
 	35, // 16: plexspaces.common.v1.Message.timestamp:type_name -> google.protobuf.Timestamp
 	34, // 17: plexspaces.common.v1.Message.headers:type_name -> plexspaces.common.v1.Message.HeadersEntry
 	36, // 18: plexspaces.common.v1.Message.ttl:type_name -> google.protobuf.Duration
-	22, // 19: plexspaces.common.v1.OutboundHttpRequest.headers:type_name -> plexspaces.common.v1.HttpHeader
-	22, // 20: plexspaces.common.v1.OutboundHttpResponse.headers:type_name -> plexspaces.common.v1.HttpHeader
-	37, // 21: plexspaces.common.v1.Metadata.AnnotationsEntry.value:type_name -> google.protobuf.Any
-	37, // 22: plexspaces.common.v1.ErrorDetail.DetailsEntry.value:type_name -> google.protobuf.Any
-	37, // 23: plexspaces.common.v1.Facet.StateEntry.value:type_name -> google.protobuf.Any
-	24, // [24:24] is the sub-list for method output_type
-	24, // [24:24] is the sub-list for method input_type
-	24, // [24:24] is the sub-list for extension type_name
-	24, // [24:24] is the sub-list for extension extendee
-	0,  // [0:24] is the sub-list for field type_name
+	37, // 19: plexspaces.common.v1.Message.conflict_resolution:type_name -> plexspaces.common.v1.ConflictResolutionPolicy
+	22, // 20: plexspaces.common.v1.OutboundHttpRequest.headers:type_name -> plexspaces.common.v1.HttpHeader
+	22, // 21: plexspaces.common.v1.OutboundHttpResponse.headers:type_name -> plexspaces.common.v1.HttpHeader
+	38, // 22: plexspaces.common.v1.Metadata.AnnotationsEntry.value:type_name -> google.protobuf.Any
+	38, // 23: plexspaces.common.v1.ErrorDetail.DetailsEntry.value:type_name -> google.protobuf.Any
+	38, // 24: plexspaces.common.v1.Facet.StateEntry.value:type_name -> google.protobuf.Any
+	25, // [25:25] is the sub-list for method output_type
+	25, // [25:25] is the sub-list for method input_type
+	25, // [25:25] is the sub-list for extension type_name
+	25, // [25:25] is the sub-list for extension extendee
+	0,  // [0:25] is the sub-list for field type_name
 }
 
 func init() { file_plexspaces_v1_common_proto_init() }

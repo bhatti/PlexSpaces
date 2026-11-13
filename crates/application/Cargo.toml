@@ -14,12 +14,8 @@ plexspaces-common = { path = "../common" }
 plexspaces-proto = { workspace = true }
 plexspaces-actor = { path = "../actor" }
 plexspaces-wasm-runtime = { path = "../wasm-runtime", features = ["component-model"] }
-plexspaces-channel = { workspace = true, features = ["channel-service"] }
-plexspaces-mailbox = { workspace = true }
+plexspaces-channel = { workspace = true, features = ["mailbox"] }
 plexspaces-journaling = { path = "../journaling" }
-plexspaces-keyvalue = { workspace = true }
-plexspaces-locks = { workspace = true }
-plexspaces-blob = { path = "../blob" }
 plexspaces-facet = { workspace = true }
 plexspaces-tuplespace = { path = "../tuplespace" }
 
@@ -37,6 +33,9 @@ chrono = { workspace = true }  # For timestamps
 futures = { workspace = true }  # For stream handling
 
 [dev-dependencies]
+# Tests build actor contexts over TestServiceLocatorStub.
+plexspaces-actor = { path = "../actor", features = ["test-support"] }
+plexspaces-test-utils = { workspace = true }
 tokio-test = { version = "0.4" }
 plexspaces-node = { path = "../node" }
 plexspaces-services = { path = "../services" }

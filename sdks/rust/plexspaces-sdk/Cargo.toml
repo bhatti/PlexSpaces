@@ -22,8 +22,8 @@ plexspaces-facet = { path = "../../../crates/facet", optional = true }
 plexspaces-journaling = { path = "../../../crates/journaling", optional = true }
 plexspaces-workflow = { path = "../../../crates/workflow", optional = true }
 plexspaces-common = { path = "../../../crates/common", optional = true }
-plexspaces-outbox = { path = "../../../crates/outbox", optional = true }
-plexspaces-channel = { path = "../../../crates/channel", optional = true }
+plexspaces-service-traits = { path = "../../../crates/service-traits", optional = true }
+plexspaces-channel = { path = "../../../crates/channel", features = ["outbox"], optional = true }
 async-trait = { workspace = true, optional = true }
 base64 = "0.22"
 serde = { workspace = true }
@@ -47,10 +47,10 @@ native = [
     "dep:futures",
     "dep:plexspaces-actor",
     "dep:plexspaces-common",
+    "dep:plexspaces-service-traits",
     "dep:plexspaces-facet",
     "dep:plexspaces-journaling",
     "dep:plexspaces-node",
-    "dep:plexspaces-outbox",
     "dep:plexspaces-channel",
     "plexspaces-proto/grpc",
     "dep:plexspaces-workflow",
@@ -60,3 +60,7 @@ native = [
     "dep:ulid",
 ]
 grpc = ["native", "dep:tonic"]
+
+[dev-dependencies]
+# Tests build actor contexts over TestServiceLocatorStub.
+plexspaces-actor = { path = "../../../crates/actor", features = ["test-support"] }

@@ -36,7 +36,7 @@ mod tests {
         // Not recovery-related, so memory is appropriate
         // For in-memory SQLite, use max_connections=1 to ensure all operations share the same database
         use sqlx::any::AnyPoolOptions;
-        use sqlx::AnyPool;
+        
 
         let db_url = "sqlite::memory:";
 
@@ -74,19 +74,22 @@ mod tests {
     }
 
     fn create_test_host_functions_with_blob(blob_service: Arc<BlobService>) -> Arc<HostFunctions> {
-        Arc::new(HostFunctions::with_all_services(
-            None,               // message_sender
-            None,               // channel_service
-            None,               // keyvalue_store
-            None,               // process_group_registry
-            None,               // lock_manager
-            None,               // object_registry
-            None,               // journal_storage
-            Some(blob_service), // blob_service
-            None,               // elastic_pool_service
-            None,               // outbound_http_client
-            None,               // shared_timer_pool
-        ))
+        Arc::new(
+            HostFunctions::with_all_services(
+                None,               // message_sender
+                None,               // channel_service
+                None,               // keyvalue_store
+                None,               // process_group_registry
+                None,               // lock_manager
+                None,               // object_registry
+                None,               // journal_storage
+                Some(blob_service), // blob_service
+                None,               // elastic_pool_service
+                None,               // outbound_http_client
+                None,               // shared_timer_pool
+            )
+            .with_tenant("tenant-a".to_string(), "test-ns".to_string()),
+        )
     }
 
     fn create_test_blob_impl(host_functions: Arc<HostFunctions>) -> BlobImpl {
@@ -103,6 +106,55 @@ mod tests {
             namespace: namespace.to_string(),
             headers: vec![],
         }
+    }
+
+    /// A guest that names another tenant in its context still reads only its own deploy-time
+    /// tenant's blobs, and its uploads land in that tenant.
+    #[tokio::test]
+    async fn blob_calls_ignore_the_tenant_a_guest_claims() {
+        let (service, _temp_dir) = create_test_blob_service().await;
+        let host_a = create_test_host_functions_with_blob(service.clone());
+        let host_b = Arc::new(
+            HostFunctions::with_all_services(
+                None, None, None, None, None, None, None,
+                Some(service.clone()),
+                None, None, None,
+            )
+            .with_tenant("tenant-b".to_string(), "test-ns".to_string()),
+        );
+        let mut a = create_test_blob_impl(host_a);
+        let mut b = create_test_blob_impl(host_b);
+
+        let uploaded = a
+            .upload(
+                test_context("tenant-b", "test-ns"),
+                "bucket".to_string(),
+                "secret.txt".to_string(),
+                b"a-secret".to_vec(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let stolen = b
+            .download(
+                test_context("tenant-a", "test-ns"),
+                uploaded.blob_id.clone(),
+                "bucket".to_string(),
+                "secret.txt".to_string(),
+            )
+            .await;
+        assert!(stolen.is_err(), "tenant-b read tenant-a's blob by claiming tenant-a");
+        let own = a
+            .download(
+                test_context("tenant-b", "test-ns"),
+                uploaded.blob_id,
+                "bucket".to_string(),
+                "secret.txt".to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(own, b"a-secret".to_vec());
     }
 
     #[tokio::test]

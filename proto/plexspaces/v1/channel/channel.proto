@@ -48,7 +48,7 @@ import "google/api/annotations.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "plexspaces/v1/common.proto";
-import "plexspaces/v1/config.proto";
+import "plexspaces/v1/config/config.proto";
 
 option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/channel/channel;plexspaces_channel_v1";
 
@@ -60,14 +60,17 @@ enum ChannelProvider {
   // - Bounded or unbounded capacity
   CHANNEL_PROVIDER_IN_MEMORY = 0;
 
-  // Redis Streams for distributed messaging
-  // - Persistent, survives crashes
-  // - Consumer groups for load balancing
+  // Redis for distributed queues and pub/sub
+  // - Queue: sorted sets + Lua scripts with visibility-timeout leases (competing consumers,
+  //   ack/nack, redelivery, dead-lettering); persistent, survives crashes
+  // - Pub/sub: real Redis PUBLISH/SUBSCRIBE fan-out (not stored)
   // - Cross-node communication
   CHANNEL_PROVIDER_REDIS = 1;
 
   // Kafka for high-throughput distributed streaming
   // - Durable, partitioned, replicated
+  // - One consumer per topic: unacked records are redelivered when the channel is reopened
+  //   (no visibility timeout, no competing consumers on one topic)
   // - Horizontal scalability
   // - Cross-node, cross-datacenter
   CHANNEL_PROVIDER_KAFKA = 2;
@@ -119,12 +122,33 @@ enum ChannelProvider {
   CHANNEL_PROVIDER_CUSTOM = 99;
 }
 
-// Channel delivery semantics
+// Channel delivery semantics.
+//
+// Queue contract of every provider that supports acknowledgement (SQLite, PostgreSQL, Redis,
+// SQS, Kafka, and in-memory channels configured for AT_LEAST_ONCE):
+//   - receive/try_receive CLAIM each returned message for `ChannelConfig.visibility_timeout`.
+//     A claimed message is invisible to other consumers, so any number of competing consumers
+//     may read one channel and each message goes to one of them at a time.
+//   - ack deletes the message.
+//   - nack(requeue = true) makes it visible again immediately (or after the given delay on
+//     providers that support it) and increments delivery_count.
+//   - nack(requeue = false), or a nack/expiry when delivery_count has reached the retry budget
+//     (retry_policy.max_attempts, default 3), dead-letters the message when dlq_enabled and
+//     drops it otherwise.
+//   - A claim that is neither acked nor nacked expires after the visibility timeout; the
+//     message becomes visible again with delivery_count + 1 (same retry-budget rule).
+//   - ack/nack of a message with no live claim (unknown, already settled, or expired) fails
+//     with CHANNEL_ERROR_MESSAGE_NOT_FOUND.
+//   - Ordering inside a channel is best-effort FIFO; redelivered messages return to their
+//     original position where the provider allows it.
+// Redelivery means consumers must be idempotent.
 enum DeliveryGuarantee {
-  // At-most-once: Fire and forget, may lose messages
+  // At-most-once: Fire and forget, may lose messages. The in-memory provider hands the message
+  // over without a claim (receive consumes it; ack/nack are no-ops).
   DELIVERY_GUARANTEE_AT_MOST_ONCE = 0;
 
-  // At-least-once: Retries until acknowledged, may duplicate
+  // At-least-once: Claim with visibility timeout, redelivery until acknowledged, may duplicate.
+  // All durable queue providers always behave this way regardless of this setting.
   DELIVERY_GUARANTEE_AT_LEAST_ONCE = 1;
 
   // Exactly-once: Deduplication, no retries needed (Kafka only)
@@ -145,15 +169,17 @@ enum OrderingGuarantee {
 
 // Channel configuration
 message ChannelConfig {
-  // Unique channel name/topic
+  // Channel name, unique within the (tenant, namespace) the channel is created for.
+  // Backend names (Redis keys, topics, subjects, queues, SQL rows) are derived from
+  // tenant + namespace + name, never from the bare name.
   string name = 1;
 
   // Provider type (in-memory, Redis, Kafka, etc.)
   ChannelProvider provider = 2;
 
   // Capacity (0 = unbounded, >0 = bounded)
-  // - In-memory: buffer size
-  // - Redis: stream max length
+  // - In-memory: bounds unsettled messages (waiting + claimed); senders block when full
+  // - Redis: use RedisConfig.max_length
   // - Kafka: batch size hint
   uint64 capacity = 3;
 
@@ -185,12 +211,18 @@ message ChannelConfig {
   // Only applies to channels that support ack/nack/dlq (Redis, Kafka, SQLite, etc.)
   plexspaces.common.v1.RetryPolicy retry_policy = 22;
 
-  // Enable Dead Letter Queue (DLQ) for failed messages (default: true)
+  // Enable Dead Letter Queue (DLQ) for failed messages (default: false)
   // When enabled, messages that fail max_retries times are sent to DLQ
   // When disabled, messages are dropped after max_retries failures
-  // Only applies to channels that support DLQ (Redis, Kafka, etc.)
-  // InMemory channels ignore this (no retry/DLQ support)
+  // Channel creation fails with InvalidConfiguration for providers that cannot
+  // dead-letter (see ChannelCapabilities in the Rust crate).
   bool dlq_enabled = 23;
+
+  // How long a received message stays claimed (invisible to other consumers) before it becomes
+  // visible again for redelivery. Unset or zero = 30 seconds. Must be between 1 second and
+  // 12 hours (the SQS limit) when set; channel creation fails otherwise. See DeliveryGuarantee
+  // for the full claim/ack/nack contract. Ignored by providers without acknowledgement.
+  google.protobuf.Duration visibility_timeout = 24;
 }
 
 // In-memory channel configuration
@@ -209,19 +241,15 @@ message RedisConfig {
   // Redis connection URL
   string url = 1;
 
-  // Stream key (channel name in Redis)
+  // Key name in place of the channel name (never bypasses tenant/namespace scoping)
   string stream_key = 2;
 
-  // Consumer group name (for load balancing)
-  string consumer_group = 3;
-
-  // Consumer name (unique per worker)
-  string consumer_name = 4;
-
-  // Maximum stream length (MAXLEN in Redis)
+  // Maximum number of unsettled (waiting + claimed) messages; send fails with
+  // CHANNEL_ERROR_FULL beyond it. 0 = unbounded.
   uint64 max_length = 5;
 
-  // Claim timeout for failed consumers
+  // How long a blocking receive waits for a message before returning an empty batch
+  // (default 5s). The visibility timeout of claims is ChannelConfig.visibility_timeout.
   google.protobuf.Duration claim_timeout = 6;
 
   // Connection pool size
@@ -287,12 +315,6 @@ message SqliteConfig {
 
   // Enable WAL mode for better concurrency (default: true)
   bool wal_mode = 3;
-
-  // Cleanup old messages after ack (default: true)
-  bool cleanup_acked = 4;
-
-  // Maximum age for acked messages before cleanup (in seconds, 0 = no cleanup)
-  uint64 cleanup_age_seconds = 5;
 }
 
 // NATS configuration (for lightweight distributed messaging)
@@ -377,14 +399,12 @@ message ChannelStats {
   // Messages failed
   uint64 messages_failed = 6;
 
-  // Average latency (microseconds)
+  // Mean duration of send operations observed by this channel instance (microseconds).
+  // 0 until the first send completes.
   uint64 avg_latency_us = 7;
 
-  // Current throughput (messages/second)
-  double throughput = 8;
-
   // Backend-specific stats
-  map<string, string> backend_stats = 9;
+  map<string, string> backend_stats = 8;
 }
 
 // CreateChannel request
@@ -627,4 +647,6 @@ enum ChannelErrorCode {
   CHANNEL_ERROR_NOT_FOUND = 6;
   // Channel with this name already exists
   CHANNEL_ERROR_ALREADY_EXISTS = 7;
+  // The backend does not implement the requested capability (for example dead-lettering)
+  CHANNEL_ERROR_NOT_SUPPORTED = 8;
 }

@@ -1,20 +1,20 @@
 # Durability and Journaling
 
 **Status**: Production Ready  
-**Last Updated**: 2025-01-XX
+**Last Updated**: 2026-10
 
 ## Overview
 
-PlexSpaces provides **durable execution** for actors through journaling and deterministic replay, inspired by industry-leading systems like [Restate](https://www.restate.dev), Temporal, and AWS Step Functions. This enables actors to survive crashes, recover state automatically, and guarantee exactly-once execution semantics.
+PlexSpaces provides **durable execution** for actors through journaling and deterministic replay, inspired by industry-leading systems like [Restate](https://www.restate.dev), Temporal, and AWS Step Functions. This enables actors to survive crashes and recover state automatically. Delivery is at-least-once for the message that was in flight at the crash and effectively-once for each completed `ctx.run` step (see [Delivery Semantics](#delivery-semantics)).
 
 ### Key Features
 
 - **Journaling**: All actor operations (messages, side effects, state changes) are automatically journaled
 - **Deterministic Replay**: Actor state is recovered through replay of journal entries
 - **Checkpointing**: Periodic state snapshots for fast recovery (90%+ faster than full replay)
-- **Side Effect Caching**: External calls are cached during replay to prevent duplicates
-- **Exactly-Once Semantics**: Guarantees no duplicate side effects or state corruption
-- **Channel-Based Mailbox**: Durable channels (Kafka, Redis, SQLite, NATS) can serve as actor mailboxes with ACK/NACK
+- **Durable Side Effects (`ctx.run`)**: External calls are journaled per step and returned from the journal during replay instead of running again
+- **Failure Journaling**: A message whose handler failed is journaled as failed and is not re-run by recovery
+- **Channel-Based Mailbox**: Durable channels (SQLite, PostgreSQL, Redis, SQS, Kafka) can serve as actor mailboxes with ACK/NACK
 - **UDP Channels**: Best-effort multicast channels for low-latency cluster-wide messaging (no ACK/NACK)
 - **Dead Letter Queue (DLQ)**: Automatic handling of poisonous messages that fail repeatedly
 - **Message Recovery**: Unacked messages are automatically recovered on restart
@@ -40,7 +40,7 @@ graph TB
     subgraph Actor["Actor with DurabilityFacet"]
         AF["DurabilityFacet<br/>(Facet Pattern)"]
         AC["Actor Core<br/>(Business Logic)"]
-        EC["ExecutionContext<br/>(Side Effect Cache)"]
+        EC["ctx.run Recorder<br/>(Per-Step Journal)"]
     end
     
     subgraph Journaling["Journaling Layer"]
@@ -56,15 +56,15 @@ graph TB
     
     AC -->|before_method| AF
     AF -->|Journal MessageReceived| JS
-    AC -->|Execute with EC| EC
-    AF -->|Journal SideEffects| JS
-    AF -->|after_method| JS
+    AC -->|ctx.run steps| EC
+    EC -->|Journal SideEffectExecuted| JS
+    AF -->|after_method / on_error| JS
     JS -->|Periodic| CM
     CM -->|Save Checkpoint| JE
     
     AF -.->|Recovery| JS
     JS -->|Replay Entries| AF
-    AF -->|Load Side Effects| EC
+    AF -->|Load Message Steps| EC
     
     CH -->|Messages| AC
     AC -->|ACK/NACK| CH
@@ -85,7 +85,7 @@ sequenceDiagram
     participant Client
     participant Actor
     participant DurabilityFacet
-    participant ExecutionContext
+    participant Recorder as ctx.run Recorder
     participant JournalStorage
     participant CheckpointManager
     participant Channel
@@ -96,11 +96,16 @@ sequenceDiagram
     Channel->>Actor: Receive Message
     Actor->>DurabilityFacet: before_method()
     DurabilityFacet->>JournalStorage: Journal MessageReceived
-    DurabilityFacet->>ExecutionContext: Create/Get Context (NORMAL mode)
-    Actor->>ExecutionContext: record_side_effect()
-    ExecutionContext->>JournalStorage: Journal SideEffectExecuted
-    Actor->>DurabilityFacet: after_method()
-    DurabilityFacet->>JournalStorage: Journal MessageProcessed
+    DurabilityFacet->>Recorder: Open message steps
+    Actor->>Recorder: ctx.run("step", ..)
+    Recorder->>JournalStorage: Journal SideEffectExecuted (as the step completes)
+    alt Handler succeeded
+        Actor->>DurabilityFacet: after_method()
+        DurabilityFacet->>JournalStorage: Journal MessageProcessed (success)
+    else Handler failed
+        Actor->>DurabilityFacet: on_error()
+        DurabilityFacet->>JournalStorage: Journal MessageProcessed (failure + error)
+    end
     DurabilityFacet->>CheckpointManager: Check if checkpoint needed
     CheckpointManager->>JournalStorage: Save Checkpoint (if interval reached)
     Actor->>Channel: ACK Message
@@ -112,15 +117,28 @@ sequenceDiagram
     JournalStorage-->>DurabilityFacet: Checkpoint (sequence N)
     DurabilityFacet->>JournalStorage: Replay from sequence N+1
     JournalStorage-->>DurabilityFacet: Journal Entries
-    DurabilityFacet->>ExecutionContext: Create Context (REPLAY mode)
-    DurabilityFacet->>ExecutionContext: Load Cached Side Effects
-    DurabilityFacet->>Actor: Replay Messages (via ReplayHandler)
-    Actor->>ExecutionContext: record_side_effect() (returns cached result)
-    ExecutionContext-->>Actor: Cached Side Effect (no external call)
+    DurabilityFacet->>Recorder: Load the message's journaled steps
+    DurabilityFacet->>Actor: Replay message (via ReplayHandler)
+    Actor->>Recorder: ctx.run("step", ..)
+    Recorder-->>Actor: Journaled result (no external call)
     DurabilityFacet->>Actor: Continue Normal Execution
 ```
 
 ---
+
+## Reminders
+
+Reminders are the durable counterpart of timers. `ReminderFacet` stores a `ReminderRegistration` in `JournalStorage` under the actor's tenant and namespace; every reminder is durable (there is no persistence flag), and detaching the facet or exiting the actor leaves it in place.
+
+Delivery belongs to the node, not to the facet. One `ReminderService` per node (started last during service initialization, stopped by the node's shutdown sequence) polls `query_due_reminders` across all tenants every second and whenever a reminder is registered, and delivers `ReminderFired` to each owner under its own tenant and namespace, activating a deactivated virtual actor first. Because the source of truth is storage, a reminder fires after a crash, after deactivation and when the registering facet is long gone.
+
+Several nodes can share one database. Before sending, a dispatcher takes a **lease** with `claim_due_reminder`: a compare-and-set that moves the reminder's fire time to `now + 30 s`, of which exactly one claimer wins (SQL `UPDATE ... WHERE next_fire = expected`, DynamoDB conditional `UpdateItem` of the `next_fire_ms` attribute). After a successful send it advances the reminder with a compare-and-set on the lease value (next fire `now + interval`, or delete when one-shot, at `max_occurrences`, or if the next time is not representable), so a node whose lease expired cannot overwrite the node that took over.
+
+Delivery is **at least once**. A failed send leaves the lease in place, so the reminder is due again when it expires and is never lost; a handler that outlives the lease, or a crash between send and advance, can deliver twice, so handlers must be idempotent. Retry is bounded: the claim adds one to the reminder's stored `delivery_attempts` in the same atomic write (SQL `delivery_attempts = delivery_attempts + 1`, DynamoDB `ADD delivery_attempts :one`), a successful advance stores 0 (so the happy path has no extra write), and the lease of attempt `n` is `min(30 s * 2^n, 1 h)`, i.e. 30 s, 60 s, 120 s, ... A reminder that fails 10 consecutive attempts (failed or timed-out activation or send; a crash mid-attempt also counts) is deleted with a compare-and-set on its lease and counted as `retired`, with a warn log naming tenant, namespace, actor and reminder (never the payload). A failure that can never succeed (an actor id that is not canonical) retires the reminder at once. Concurrent claimers count one attempt because only the claim winner writes. `delivery_attempts` is runtime state in `ReminderState`, not part of the registration. The clock is read when a delivery starts, after it won one of the 64 concurrency permits, so queueing never shortens the lease it grants. Activation and the send are each cut off after 5 s and counted as `failed`, so a hung target cannot hold a permit or stall a pass; a tenant gets at most 64 deliveries per pass (the rest follow in an immediate next pass) so one tenant's backlog cannot monopolize the permits, and each pass starts at a random offset into the due batch so nodes polling one backlog do not all race for the same reminder. Registration rejects empty names, missing or zero intervals and intervals above the proto `Duration` maximum (315,576,000,000 s). Outcomes are counted in `plexspaces_journaling_reminders_total{tenant_id,namespace,outcome}` (`delivered`, `failed`, `claim_lost`, `retired`); see [Metrics](metrics.md).
+
+**Clock requirement.** Fire times, leases and expiry are Unix milliseconds read from each node's own wall clock and compared across nodes through storage, so nodes must run NTP (or equivalent) with skew far below the 30 s lease (aim for under one second). A node whose clock runs ahead by `d` fires reminders up to `d` early and sees another node's lease expire `d` early, so a handler still running on the lease holder can be delivered a second time once `d` plus the handler time exceeds the lease; a node running behind only delays delivery.
+
+**Fire-time validation.** Every producer validates fire times with `plexspaces_journaling::validate_fire_time(&Timestamp) -> JournalResult<u64>` (Unix epoch to 9999-12-31, `nanos` in range; returns milliseconds); storage backends reject out-of-range values with `JournalError::Configuration` instead of wrapping. SQL backends compare the stored `(next_fire_time_seconds, next_fire_time_nanos)` pair with a row comparison served by one partial index on those columns; DynamoDB keeps the fire time only in the `next_fire_ms` attribute (the stored message omits it), so a claim is a single conditional `UpdateItem`, and one due poll reads at most `limit` reminders and 8 MiB of items.
 
 ## How It Works
 
@@ -128,51 +146,74 @@ sequenceDiagram
 
 During normal execution, the `DurabilityFacet` intercepts all actor operations and journals them:
 
-1. **Message Received**: `before_method()` is called → Journal `MessageReceived` entry
-2. **Method Execution**: Actor executes business logic in `ExecutionContext` (NORMAL mode)
-3. **Side Effects**: External calls are recorded via `record_side_effect()` → Journal `SideEffectExecuted` entry
-4. **Message Processed**: `after_method()` is called → Journal `MessageProcessed` entry
-5. **Checkpointing**: If `checkpoint_interval` is reached, `CheckpointManager` saves a snapshot
+1. **Message Received**: `before_method()` journals a `MessageReceived` entry (payload and headers)
+2. **Method Execution**: The handler runs; each `ctx.run(name, effect_type, op)` step is journaled as a `SideEffectExecuted` entry the moment it completes
+3. **Message Processed**: `after_method()` journals `MessageProcessed` (success). If the handler failed, `on_error()` journals `MessageProcessed` with the failure and the error message instead. The actor loop closes the entry on the other exits too: when a later facet's `before_method` fails it runs the facets' error path, and when a facet short-circuits the message it runs the error path with a short-circuit reason, so a `MessageReceived` is never left open and recovery never replays a message the handler did not run (for example one a schema facet rejected). A facet that runs before durability and rejects or short-circuits the message means nothing was journaled, and nothing is closed
+
+**Tenant scope.** The journal is partitioned by the tenant and namespace the actor was spawned under (the facet container injects them into the attach config). Two tenants may use the same actor id; neither sees the other's entries, checkpoints, events or reminders, and an actor attached without a tenant fails to activate.
+4. **Checkpointing**: Once `checkpoint_interval` journal entries have been written since the last checkpoint, the actor's state is captured and saved
+
+Handlers call `ctx.run` on the `ActorContext`:
 
 ```rust
-// Example: Normal execution with durability
+use plexspaces_journaling::SideEffectType;
+
+#[handler("charge")]
+async fn charge(&mut self, ctx: &ActorContext, msg: &Message) -> Result<Value, BehaviorError> {
+    // Journaled when it completes; returned from the journal if this message is replayed.
+    let receipt = ctx
+        .run("payment", SideEffectType::SideEffectTypeExternalCall, || async {
+            payment_api.charge(payment_id, amount, idempotency_key).await // -> Result<Vec<u8>, E>
+        })
+        .await
+        .map_err(|e| BehaviorError::ProcessingError(e.to_string()))?;
+    self.receipts.push(receipt);
+    Ok(json!({ "ok": true }))
+}
+```
+
+Without the durability facet `ctx.run` simply runs the operation, so the same handler works for durable and non-durable actors.
+
+The facet is attached through the actor runtime (`attach_facet`), which installs the `ctx.run` recorder, the replay handler and the checkpoint adapter before the facet's `on_attach` replays the journal. Driving the facet by hand (tests) looks like:
+
+```rust
 let mut facet = DurabilityFacet::new(storage, config, 50);
 facet.on_attach("actor-123", serde_json::json!({})).await?;
 
-// This is automatically journaled:
-facet.before_method("process", &payload).await?;
-
-// Side effects are cached and journaled:
-let ctx = facet.get_execution_context().read().await;
-let result = ctx.as_ref().unwrap()
-    .record_side_effect("api_call", "http_request", || async {
-        // External API call - only executed once, cached for replay
-        Ok(api_client.call().await?)
-    })
+facet.before_method("process", &payload, &headers).await?;
+let recorder = facet.side_effect_recorder(); // what the runtime installs on the ActorContext
+let result = recorder
+    .run("api_call", SideEffectType::SideEffectTypeExternalCall, Box::pin(async { Ok(vec![1]) }))
     .await?;
-
-facet.after_method("process", &payload, &result).await?;
+facet.after_method("process", &payload, &[], &headers).await?;
 ```
+
+#### Step identity
+
+A message's steps are identified by their position: the first `ctx.run` is step 0, the next is step 1. Names may therefore repeat. On replay the name must match the journaled step, otherwise the handler is not deterministic and replay fails with `SideEffectError::Diverged`; asking for a step that was never journaled in a message that completed fails with `NotJournaled`. A step whose operation failed is journaled with its error and fails the same way on replay. Step state is held only for the message being processed or replayed and is dropped when it ends.
 
 ### Recovery and Replay
 
-When an actor restarts (after a crash), the `DurabilityFacet` automatically recovers state:
+When an actor restarts (after a crash), the `DurabilityFacet` recovers state in `on_attach`:
 
-1. **Load Checkpoint**: Load the latest checkpoint (if exists) to restore state up to sequence N
-2. **Replay Journal**: Replay all journal entries from sequence N+1 to current
-3. **Restore Context**: Create `ExecutionContext` in REPLAY mode with cached side effects
-4. **Replay Messages**: Replay `MessageReceived` entries through the actor's message handler
-5. **Cache Side Effects**: Side effects return cached results (no external calls during replay)
-6. **Continue Execution**: Actor continues normal execution from recovered state
+1. **Load Checkpoint**: Load the latest checkpoint (if any), check its schema version and decompress its state (zstd/snappy)
+2. **Restore State**: Restore the actor from the checkpoint through the checkpoint adapter (or a `StateLoader`)
+3. **Read the Delta**: Read only the journal entries after the checkpoint. The journal sequence continues from the last entry, or from the checkpoint's sequence if the journal was truncated, so sequence numbers are never reused
+4. **Replay Messages**: Replay each journaled message through the actor's handler, in order. A message whose original run failed is skipped; the message that was in flight at the crash is replayed and finishes live
+5. **Serve Steps from the Journal**: During replay each `ctx.run` step returns its journaled result without running; a step the in-flight message had not yet completed runs for the first time
+6. **Rebuild Promises**: Durable promise state is rebuilt from the same delta
+7. **Continue Execution**: The actor continues normal execution
+
+If any step fails (incompatible checkpoint, a completed message that no longer replays, storage errors) activation fails and the facet stays detached.
 
 ```mermaid
 graph LR
     subgraph Recovery["Recovery Process"]
         A["Actor Restarts"] --> B["Load Checkpoint<br/>(Sequence N)"]
-        B --> C["Replay Journal<br/>(N+1 to Current)"]
-        C --> D["Restore ExecutionContext<br/>(REPLAY Mode)"]
+        B --> C["Read Journal Delta<br/>(N+1 to Current)"]
+        C --> D["Load Message Steps<br/>(ctx.run results)"]
         D --> E["Replay Messages<br/>(via ReplayHandler)"]
-        E --> F["Side Effects Cached<br/>(No External Calls)"]
+        E --> F["Steps Served from Journal<br/>(No External Calls)"]
         F --> G["State Restored<br/>(Continue Execution)"]
     end
     
@@ -189,10 +230,13 @@ graph LR
 
 Checkpoints are periodic snapshots of actor state that dramatically speed up recovery:
 
-- **Frequency**: Configurable via `checkpoint_interval` (e.g., every 100 journal entries)
-- **Content**: Serialized actor state + metadata
+- **Trigger**: A checkpoint is written after a message once at least `checkpoint_interval` journal entries (messages, steps, promises) have been written since the last checkpoint, or `checkpoint_timeout_secs` have passed. Messages with several `ctx.run` steps write more entries, so checkpoints are not at multiples of the interval. A restored checkpoint counts as the last checkpoint
+- **Stop and EXIT**: A checkpoint is also written unconditionally on graceful stop and when a linked actor's EXIT signal is handled, unless one already exists at the current sequence
+- **Content**: Serialized actor state (optionally zstd or snappy compressed) stamped with the `state_schema_version`; a checkpoint with a newer or missing schema version is rejected on load
+- **Retention**: The newest `checkpoint_retention_count` checkpoints are kept (default 2, `0` keeps all). DynamoDB keeps one checkpoint per actor
+- **Truncation**: With `auto_truncate`, journal entries up to and including the checkpoint's sequence are deleted. Pending durable promises are re-journaled after the checkpoint so they survive
 - **Recovery**: Load checkpoint → Replay only entries after checkpoint (delta replay)
-- **Performance**: 90%+ faster recovery vs. full replay from sequence 0
+- **Performance**: Recovery cost is bounded by the interval rather than the actor's lifetime
 
 ```mermaid
 graph TB
@@ -220,14 +264,100 @@ graph TB
 
 ---
 
+## Delivery Semantics
+
+| What | Guarantee |
+|------|-----------|
+| Message in flight at a crash | **At-least-once**: it is replayed through the handler on recovery and finishes live |
+| `ctx.run` step completed before the crash | **Effectively-once**: the journaled result is returned, the operation is not run again |
+| `ctx.run` step in flight at the crash | **At-least-once**: it may run again |
+| Message whose handler failed | Journaled as failed and not re-run on recovery |
+| Journal sequence | Never reused, including after truncation |
+
+State rebuilt by replay equals the original state only for deterministic handlers (see Best Practices). A durable mailbox's own delivery guarantee is described next.
+
+---
+
 ## Channel-Based Mailbox with Reliable Queuing
 
-Durable channels (Kafka, Redis Streams, SQLite) can serve as actor mailboxes, providing:
+Durable channels (SQLite, PostgreSQL, Redis, SQS, Kafka) can serve as actor mailboxes, providing:
 
 - **At-Least-Once Delivery**: Messages are persisted and redelivered if not ACKed
-- **Message Acknowledgment**: Actors ACK messages after successful processing
-- **Rollback on Error**: Actors NACK messages to requeue or send to DLQ
+- **Message Acknowledgment**: The actor loop ACKs a message (`Mailbox::ack_message`) after the handler succeeded
+- **Rollback on Error**: The actor loop NACKs a message (`Mailbox::nack_message`) after the handler failed; the channel requeues it, or dead-letters it once its retry policy is exhausted
 - **Dead Letter Queue**: Poisonous messages (fail repeatedly) are sent to DLQ
+
+### Channel queue contract
+
+Every acknowledging channel provider implements the same SQS/RabbitMQ-style protocol (full
+reference, per-provider table and capability matrix: [Channel README](../crates/channel/README.md#queue-contract)):
+
+| Step | Effect |
+|------|--------|
+| `receive` / `try_receive` | **Claims** each message for the visibility timeout (`ChannelConfig.visibility_timeout`, default 30 s, 1 s to 12 h). Claimed messages are invisible to other consumers, so competing consumers share a channel. |
+| `ack` | Deletes the message. |
+| `nack(requeue = true)` | Visible again immediately (or after the backoff `delay`) with `delivery_count + 1`. |
+| `nack(requeue = false)`, or retry budget spent | Dead-lettered when `dlq_enabled`, otherwise dropped (counted). |
+| claim neither acked nor nacked | Visible again when the timeout expires, with `delivery_count + 1`. |
+| `ack` / `nack` of an unknown, settled or expired claim | `MessageNotFound`. |
+
+This is **at-least-once**: a consumer that crashes (or outlives the timeout) before `ack` sees the
+message again, so handlers must be idempotent. Kafka is the exception on mechanism: one consumer per
+topic, and unacked records are redelivered when the channel is reopened rather than after a timeout.
+
+Provider notes: a SQL channel releases expired claims with a sweep that runs at most once per
+interval (a tenth of the visibility timeout, 100 ms to 5 s) per handle, so redelivery can lag the
+timeout by up to one interval, and claims never pick up a row whose expiry has not been swept (no
+redelivery skips the `delivery_count + 1` or the retry-budget check). Dead letters of the SQL and
+Redis providers are counted in `get_stats()` (`backend_stats["dead_lettered"]`) but not readable
+through the Channel API (SQL keeps flagged rows in `channel_messages`; Redis keeps the latest 1000
+in the channel's `dead` list). Kafka commits only the contiguous settled prefix of each partition,
+so acking a later record never acknowledges an earlier unsettled one. Closing a channel wakes
+blocked receivers, which drain and then fail with `ChannelClosed`. SQLite uses WAL with an
+automatic checkpoint every 1000 pages, so the WAL stays bounded while the process runs.
+
+### Delivery guarantee
+
+A durable mailbox delivers **at least once**; an in-memory mailbox delivers at most once.
+
+1. The mailbox persists the message, then **claims** it from the channel for a *visibility timeout*
+   (`ChannelConfig.visibility_timeout`, default 30 s) and hands it to the actor. Claiming does not
+   acknowledge.
+2. The message is **acked (deleted) only after the actor finished processing it**, and **nacked**
+   when processing failed (delivery count + 1, then requeue or dead-letter per retry policy).
+3. If the process dies between hand-off and processing, nothing acks the message; its claim
+   expires and the channel **redelivers** it (`delivery_count > 0`).
+4. With an idempotency store, a redelivered message whose `idempotency_key` already completed is
+   acked and skipped without running the handler (a read-only lookup, so a message that is
+   delivered leaves no record behind). Keys are stored per mailbox: the same client key sent to two
+   actors is two entries. Handlers must still be idempotent, because a crash can happen after the
+   handler's side effects and before the ack.
+5. Control messages (`__EXIT__`, `__DOWN__`, ...) never pass through the channel, so settling one
+   does not touch it.
+
+**Persist failures.** `enqueue` returns once the message is staged. The writer retries a failed
+`Channel::send` 8 times with backoff; if it still fails the message is dropped with an error log and
+`plexspaces_mailbox_persist_failed_total`. A closed channel can never succeed, so `enqueue` then
+fails instead of accepting messages that cannot be saved.
+
+**Idle cost.** An idle durable actor re-reads its channel only to find expired claims, on a jittered
+timer that backs off to half the visibility timeout (15 s by default), about four reads a minute.
+
+| Event | Result |
+|-------|--------|
+| handler returns Ok | ack: key completed, message deleted |
+| handler returns Err | nack: requeued with `delivery_count + 1`, dead-lettered after `max_attempts` |
+| crash / abort mid-handler | redelivered after the visibility timeout |
+| crash after ack | not redelivered |
+| crash after the key completed but before the ack | redelivered, then acked and skipped |
+
+### Persistence rules
+
+`ActorConfig.enable_persistence` makes the actor factory inject the node `ChannelRepository`
+channel into the mailbox. The mailbox accepts it only if the backend is durable, acknowledges
+messages and can redeliver; otherwise actor creation fails with a typed configuration error
+(`MailboxError::PersistenceUnavailable`) rather than running with an in-memory mailbox. The full
+provider x channel table is in the [channel README](../crates/channel/README.md#persistence-rules).
 
 ### Architecture
 
@@ -251,11 +381,11 @@ graph TB
     P -->|Send| Q
     Q -->|Receive| MB
     MB -->|Process| AC
-    AC -->|Success| AF
-    AF -->|ACK| Q
-    AC -->|Error| AF
-    AF -->|NACK (requeue)| Q
-    AF -->|NACK (DLQ)| DLQ
+    AC -->|Success| MB
+    MB -->|ACK| Q
+    AC -->|Error| MB
+    MB -->|NACK (requeue)| Q
+    MB -->|NACK (retries exhausted)| DLQ
     
     style Producer fill:#3b82f6,stroke:#2563eb,stroke-width:2px,color:#fff
     style Channel fill:#10b981,stroke:#059669,stroke-width:3px,color:#000
@@ -287,8 +417,8 @@ sequenceDiagram
         Actor->>Channel: NACK (requeue=true)
         Channel->>Channel: Requeue Message
         Note over Channel: Message will be redelivered
-    else Error (Poisonous)
-        Actor->>Channel: NACK (requeue=false)
+    else Error (Poisonous, retries exhausted)
+        Actor->>Channel: NACK (requeue=true)
         Channel->>DLQ: Send to Dead Letter Queue
         Note over DLQ: Message moved to DLQ<br/>for manual inspection
     end
@@ -301,8 +431,8 @@ Durable channels support graceful shutdown and automatic message recovery:
 **Graceful Shutdown** (for non-memory channels):
 - **Stop Accepting New Messages**: When `graceful_shutdown()` is called, the mailbox stops accepting new messages via `enqueue()`
 - **Complete In-Progress Messages**: The mailbox waits for all in-progress messages to complete (with configurable timeout)
-- **Stop Receiving from Channel**: The mailbox stops receiving new messages from the channel backend
-- **Close Channel**: The underlying channel is explicitly closed
+- **Stop Receiving from Channel**: The mailbox stops its pump, so a successor mailbox on the same channel is not starved (up to 16 messages already claimed into the old lane are redelivered when their visibility timeout expires)
+- **Close Channel**: Closed only if the mailbox created it. A channel lent to the mailbox (the node `ChannelRepository`'s cached per-actor channel, which the actor's next incarnation reuses) is left open
 - **ACK/NACK In-Progress**: Messages that are currently being processed can still be ACKed/NACKed
 - **In-Memory Channels**: Continue accepting messages during shutdown (no persistence needed)
 
@@ -314,10 +444,10 @@ Durable channels support graceful shutdown and automatic message recovery:
 
 **Restart Recovery**:
 - Durable backends (Redis, SQLite, Kafka) automatically recover unacked messages
-- On channel recreation, unacked messages are redelivered
+- On channel recreation, unacked messages are redelivered once their claim expired
 - Processing continues from the next unacked message
-- No message loss for durable backends
-- ACKed messages are not redelivered (exactly-once semantics)
+- No message loss for durable backends (at-least-once; handlers must be idempotent)
+- ACKed messages are not redelivered
 
 **Example Flow**:
 1. Channel receives messages 1-10
@@ -330,34 +460,21 @@ Durable channels support graceful shutdown and automatic message recovery:
 - `Mailbox::graceful_shutdown(timeout)` orchestrates the shutdown sequence
 - `shutdown_flag` prevents new message acceptance for non-memory channels
 - `in_progress_count` tracks active message processing
-- Channel `close()` method stops accepting/receiving messages
+- Channel `close()` stops accepting/receiving messages; the mailbox calls it only on a channel it owns
 - Timeout ensures shutdown completes even if in-progress messages hang
 
-See [Shutdown/Restart Tests](../crates/channel/tests/shutdown_restart_test.rs) and [Shutdown Tests](../crates/mailbox/tests/shutdown_tests.rs) for comprehensive examples.
+See the restart and shutdown tests in `crates/channel/src/sql.rs` and [Shutdown Tests](../crates/channel/tests/suite/mailbox/shutdown.rs) for examples.
 
 ### Observability
 
-All channel operations support comprehensive observability:
+Every backend reports through one `ChannelTelemetry` (`crates/channel/src/observability.rs`):
 
-- **Structured Logging**: Consistent logging with channel name, message ID, backend type
-- **Metrics Ready**: Helpers designed for easy integration with metrics systems
-- **Error Tracking**: Automatic error logging with context
-- **Latency Measurement**: Built-in latency tracking for operations
-
-```rust
-use plexspaces_channel::observability::*;
-
-// Record ACK
-record_channel_ack("my-channel", &message_id, "redis");
-
-// Record NACK with retry info
-record_channel_nack("my-channel", &message_id, true, 2, "redis");
-
-// Record DLQ event
-record_channel_dlq("my-channel", &message_id, 3, "max_retries_exceeded", "redis");
-```
-
-See the `record_channel_*` functions in `crates/channel/src/observability.rs` for details.
+- **Metrics**: `plexspaces_channel_backend_operations_total{tenant_id, namespace, backend, operation, outcome}`
+  with closed label sets (see [metrics](metrics.md#channel-operations)).
+- **Structured logging**: channel name and message id appear as log fields only (trace/debug are
+  level-gated; dead-lettering logs at warn).
+- **Statistics**: `Channel::get_stats()` returns sent/received/pending/failed counts and the mean
+  send latency of the channel instance.
 
 ### Example: Channel-Based Mailbox
 
@@ -386,7 +503,7 @@ facet.on_attach("actor-123", serde_json::json!({})).await?;
 match process_message(&message).await {
     Ok(_) => {
         // Success: Journal and ACK
-        facet.after_method("process", &message.payload, &result).await?;
+        facet.after_method("process", &message.payload, &[], &headers).await?;
         channel.ack(&message.id).await?;
     }
     Err(e) => {
@@ -441,9 +558,9 @@ graph LR
 
 **Recovery**:
 - Journal has `MessageReceived` entry but no `MessageProcessed` entry
-- On replay, message is replayed through `ReplayHandler`
-- Side effects are cached (not re-executed)
-- State is restored to pre-crash point
+- On replay, the message is replayed through `ReplayHandler` (**at-least-once** delivery of the in-flight message) and finishes live; recovery then journals its `MessageProcessed` entry
+- `ctx.run` steps that completed before the crash return their journaled results (not re-executed); steps after them run for the first time
+- State is restored to the pre-crash point plus the completed message
 
 ```mermaid
 graph TB
@@ -476,43 +593,41 @@ graph TB
 
 ### 2. Crash During Side Effect Execution
 
-**Scenario**: Actor crashes while executing external API call
+**Scenario**: Actor crashes while a `ctx.run` step is executing an external call
 
 **Recovery**:
-- Side effect may or may not have completed externally
-- On replay, side effect returns cached result (if it was journaled)
-- If side effect wasn't journaled, it's re-executed (idempotent operations recommended)
+- A step is journaled as soon as its operation returns. If the crash happened after that, replay returns the journaled result and the call is not repeated (**effectively-once**)
+- If the crash happened before the result was journaled, the call may or may not have reached the other system, and the step runs again on recovery (**at-least-once** for that one step)
 
-**Best Practice**: Make side effects idempotent or use idempotency keys
+**Best Practice**: Make operations idempotent or pass an idempotency key, because the one step in flight at a crash can run twice
 
 ```rust
-// Idempotent side effect example
-let ctx = execution_context.read().await;
-let result = ctx.as_ref().unwrap()
-    .record_side_effect(
-        &format!("payment_{}", payment_id), // Unique ID for idempotency
-        "payment_api",
-        || async {
-            // External API call with idempotency key
-            payment_api.charge(payment_id, amount, idempotency_key).await
-        }
+let receipt = ctx
+    .run(
+        "payment", // names may repeat; steps are identified by their order in the message
+        SideEffectType::SideEffectTypeExternalCall,
+        || async { payment_api.charge(payment_id, amount, idempotency_key).await },
     )
     .await?;
 ```
 
+### 2b. Handler Failure
+
+**Scenario**: A handler returns an error
+
+**Behavior**: The actor loop calls the facets' error path; `DurabilityFacet` journals `MessageProcessed` with a failure result and the error message. Recovery does not re-run that message, so a message that always fails cannot block activation. Handlers should not leave partial state behind when they fail, because the failed message is skipped rather than replayed. Errors raised by facets after the handler ran (for example a failing journal write) cannot change the handler's outcome but are logged and counted in `plexspaces_actor_after_method_errors_total{tenant_id, namespace, phase}`.
+
 ### 3. Checkpoint Corruption
 
-**Scenario**: Checkpoint file is corrupted or missing
+**Scenario**: The latest checkpoint is corrupt, undecompressable, or written by a newer state schema
 
-**Recovery**:
-- System falls back to full replay from sequence 0
-- All journal entries are replayed
-- Recovery is slower but still works
+**Behavior**:
+- Activation fails with an error naming the cause; the actor is not started with partial state
+- A missing checkpoint is not an error: recovery replays the journal from the start
 
 **Mitigation**:
-- Checkpoints are stored with checksums
-- Multiple checkpoint versions are retained
-- Automatic fallback to previous checkpoint if corruption detected
+- The newest `checkpoint_retention_count` checkpoints are kept (default 2), so an operator can restore an older one
+- Raise `state_schema_version` when the state format changes; checkpoints from older versions still load
 
 ### 4. Journal Storage Failure
 
@@ -533,8 +648,7 @@ let result = ctx.as_ref().unwrap()
 **Scenario**: Actor restarts but `ReplayHandler` is not configured
 
 **Recovery**:
-- Journal entries are loaded but messages are not replayed
-- Side effects are cached
+- Checkpoint state is restored, but journaled messages after it are not replayed (a warning is logged)
 - Actor state may be inconsistent
 
 **Mitigation**:
@@ -570,51 +684,36 @@ let result = ctx.as_ref().unwrap()
 
 ### DurabilityConfig
 
-```rust
-pub struct DurabilityConfig {
-    /// Journal backend (SQLite, PostgreSQL, Redis, Memory)
-    pub backend: i32, // JournalBackend enum
-    
-    /// Checkpoint every N journal entries (0 = disabled)
-    pub checkpoint_interval: u32,
-    
-    /// Optional checkpoint timeout (time-based checkpointing)
-    pub checkpoint_timeout: Option<prost_types::Duration>,
-    
-    /// Enable replay on actor activation (restart)
-    pub replay_on_activation: bool,
-    
-    /// Cache side effects during replay (prevent duplicates)
-    pub cache_side_effects: bool,
-    
-    /// Compression for checkpoints (None, Gzip, Zstd)
-    pub compression: i32, // CompressionType enum
-    
-    /// State schema version (for migration)
-    pub state_schema_version: u32,
-    
-    /// Backend-specific configuration
-    pub backend_config: Option<BackendConfig>,
-}
-```
+The facet takes its configuration as JSON (`DurabilityFacet::new(storage, config, priority)`); the values are parsed into the proto `DurabilityConfig` and validated when the facet attaches. A negative or non-numeric value, an unknown compression type, a compression whose Cargo feature is off, or `state_schema_version: 0` fails `on_attach` with `InvalidConfig` instead of falling back to a default.
 
-### Example Configuration
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `checkpoint_interval` | integer >= 0 | `100` | Checkpoint after this many journal entries since the last checkpoint (`0` disables the entry trigger) |
+| `checkpoint_timeout_secs` | integer >= 0 | none | Also checkpoint when this many seconds have passed since the last checkpoint |
+| `replay_on_activation` | bool | `true` | Restore the checkpoint and replay the journal delta on attach |
+| `cache_side_effects` | bool | `true` | Journal `ctx.run` steps and serve them on replay. When `false`, `ctx.run` runs its operation every time and journals nothing |
+| `compression` | `CompressionType` value | `1` (none) | Checkpoint compression: `1` none, `2` zstd (`compression-zstd` feature), `3` snappy (`compression-snappy` feature) |
+| `state_schema_version` | integer >= 1 | `1` | Version stamped on checkpoints; a checkpoint with a higher version is rejected |
+| `checkpoint_retention_count` | integer >= 0 | `2` | Newest checkpoints to keep (`0` keeps all) |
+| `auto_truncate` | bool | `false` | Delete journal entries covered by a new checkpoint |
 
 ```rust
-let config = DurabilityConfig {
-    backend: JournalBackend::JournalBackendSqlite as i32,
-    checkpoint_interval: 100, // Checkpoint every 100 entries
-    checkpoint_timeout: Some(Duration::from_secs(3600)), // Or every hour
-    replay_on_activation: true,
-    cache_side_effects: true,
-    compression: CompressionType::CompressionTypeGzip as i32,
-    state_schema_version: 1,
-    backend_config: Some(BackendConfig::Sqlite(SqliteConfig {
-        database_path: "journal.db".to_string(),
-        ..Default::default()
-    })),
-};
+let config = serde_json::json!({
+    "checkpoint_interval": 100,
+    "checkpoint_timeout_secs": 3600,
+    "replay_on_activation": true,
+    "cache_side_effects": true,
+    "compression": 2,
+    "state_schema_version": 1,
+    "checkpoint_retention_count": 3,
+    "auto_truncate": true,
+});
+let facet = DurabilityFacet::new(storage, config, 50);
 ```
+
+### Durable promises
+
+`create_promise` / `resolve_promise` journal their entry and update state under one lock, so concurrent creators of an id cannot both succeed and a promise resolves once (`JournalError::Conflict` otherwise). Recovery rebuilds promise state from the journal after the latest checkpoint; each checkpoint re-journals the pending promises first so they survive truncation. Resolved promises are kept in a bounded map (the most recent 1024), at most 10,000 promises may be pending, and `get_promise_result` returns `None` for a pending or evicted promise.
 
 ---
 
@@ -644,23 +743,21 @@ let config = DurabilityConfig {
 
 ### 1. Make Side Effects Idempotent
 
-Always design side effects to be idempotent or use idempotency keys:
+A completed `ctx.run` step is never repeated, but the one step in flight at a crash can run twice. Use idempotency keys:
 
 ```rust
-// ✅ Good: Idempotent with key
-ctx.record_side_effect(
-    &format!("payment_{}", payment_id),
-    "payment_api",
-    || async { payment_api.charge(payment_id, amount, idempotency_key).await }
-).await?;
+// Good: idempotent with a key, so a repeat after a crash is harmless
+ctx.run("payment", SideEffectType::SideEffectTypeExternalCall, || async {
+    payment_api.charge(payment_id, amount, idempotency_key).await
+}).await?;
 
-// ❌ Bad: Non-idempotent (may charge twice on replay)
-ctx.record_side_effect(
-    "payment",
-    "payment_api",
-    || async { payment_api.charge(amount).await } // No idempotency key!
-).await?;
+// Bad: no idempotency key, may charge twice if the crash lands between charge and journal
+ctx.run("payment", SideEffectType::SideEffectTypeExternalCall, || async {
+    payment_api.charge(amount).await
+}).await?;
 ```
+
+Keep handlers deterministic apart from `ctx.run` steps: read the clock, random numbers and other nondeterministic inputs inside a step.
 
 ### 2. Use Appropriate Checkpoint Intervals
 
@@ -680,7 +777,7 @@ Balance recovery speed vs. storage:
 
 For production systems requiring message durability:
 
-- Use **Kafka** or **Redis Streams** as mailbox backend
+- Use **PostgreSQL**, **Redis** or **Kafka** as mailbox backend
 - Configure **DLQ** for poisonous messages
 - Set appropriate **retry limits** before DLQ routing
 
@@ -779,7 +876,7 @@ Polyglot WASM actors declare durability through the same facet model as native a
 3. Configure checkpoint behavior through facet config when needed
 
 When durability is enabled, the framework uses the same checkpoint storage and the same actor
-lifecycle semantics across all languages. See [Bank Account example](../../examples/python/apps/bank_account/README.md) and [SDK Guide](sdk.md#facets).
+lifecycle semantics across all languages. See [Bank Account example](../examples/python/apps/bank_account/README.md) and [SDK Guide](sdk.md#facets).
 
 ### Implementation in Python WASM
 
@@ -827,7 +924,7 @@ WASM state persistence operations are fully instrumented:
 
 ### WASM Durability Examples
 
-See [`examples/python/apps/bank_account`](../../examples/python/apps/bank_account/) for a complete example demonstrating:
+See [`examples/python/apps/bank_account`](../examples/python/apps/bank_account/) for a complete example demonstrating:
 
 - State management with `get-state()`/`set-state()`
 - Transaction tracking
@@ -848,11 +945,9 @@ See [`examples/python/apps/bank_account`](../../examples/python/apps/bank_accoun
 
 See the following examples for complete working demonstrations:
 
-- **Rust SDK**: [`examples/rust/embedded/bank_account/`](../../examples/rust/embedded/bank_account/) - Durable bank account with journaling using SDK annotations (`#[gen_server_actor(facets = ["durability"])]`, `spawn_with_storage()`)
-- **Python WASM**: [`examples/python/apps/bank_account/`](../../examples/python/apps/bank_account/) - Durable bank account using Python SDK (`@actor(facets=["durability"])`, `state()`)
-- **TypeScript WASM**: [`examples/typescript/apps/bank_account/`](../../examples/typescript/apps/bank_account/) - Durable bank account using TypeScript SDK (WIT types auto-generated, iterative serializer)
-- **Legacy Example**: [`examples/simple/durable_actor_example/`](../../examples/simple/durable_actor_example/) - Complete durability example with journaling, checkpoints, replay, side effect caching, channel-based mailboxes, and dead letter queues
-
+- **Rust SDK**: [`examples/rust/embedded/bank_account/`](../examples/rust/embedded/bank_account/) - Durable bank account with journaling using SDK annotations (`#[gen_server_actor(facets = ["durability"])]`, `spawn_with_storage()`)
+- **Python WASM**: [`examples/python/apps/bank_account/`](../examples/python/apps/bank_account/) - Durable bank account using Python SDK (`@actor(facets=["durability"])`, `state()`)
+- **TypeScript WASM**: [`examples/typescript/apps/bank_account/`](../examples/typescript/apps/bank_account/) - Durable bank account using TypeScript SDK (WIT types auto-generated, iterative serializer)
 ---
 
 ## References

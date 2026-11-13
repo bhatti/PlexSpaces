@@ -22,27 +22,40 @@ gRPC service for scheduling requests:
 ```rust
 pub struct SchedulingServiceImpl {
     state_store: Arc<dyn SchedulingStateStore>,
-    node_selector: NodeSelector,
-    capacity_tracker: CapacityTracker,
+    request_channel: Arc<dyn Channel>,
+    capacity_tracker: Arc<CapacityTracker>,
 }
 ```
 
+`SchedulingServiceImpl::new(state_store, request_channel, capacity_tracker)` takes no authentication
+switch: the service has no service locator, and each request carries the auth layer's
+`plexspaces_actor::AuthLayerApplied` marker (inserted by the gRPC layer on every path, including a
+node with authentication off). `ScheduleActor` and `GetSchedulingStatus` build the caller's context
+with `plexspaces_actor::grpc_request_context::authorized_context_from_metadata`, which reads the
+marker itself, takes the tenant, namespace and namespace grant from the verified headers and
+authorizes the final namespace: a request without the marker skipped the layer and is
+`UNAUTHENTICATED`; a caller without a wildcard or admin grant is refused an empty namespace or one
+outside its grant with `PERMISSION_DENIED`, before the body is validated and before anything is
+stored or published. On a node with authentication off a request without `x-tenant-id` belongs to
+the no-auth tenant.
+`ScheduleActor` answers `ALREADY_EXISTS` for a `request_id` the tenant and namespace used already
+(the key is `(tenant_id, namespace, request_id)`). See
+[Security](../../docs/security.md#namespace-authorization).
+
 ### TaskRouter
 
-Routes tasks to appropriate actors:
+Routes tasks to the actors of a shard group. All routing state (groups, round-robin
+counters, actor load) is keyed by tenant, namespace and group id, so two tenants (or two
+namespaces of one tenant) can use the same group id without sharing anything. Every method
+takes a `&RequestContext` first; an empty tenant fails with `TaskRouterError::MissingTenant`.
 
 ```rust
-pub struct TaskRouter {
-    routing_strategy: RoutingStrategy,
-    state_store: Arc<dyn SchedulingStateStore>,
-}
+pub enum RoutingStrategy { RoundRobin, LeastLoaded, Random, Hash, Broadcast }
 
-pub enum RoutingStrategy {
-    RoundRobin,
-    LeastLoaded,
-    Random,
-    ConsistentHashing,
-}
+// TaskRouter::new(|scope: ChannelScope, group_id: String| async { /* channel in `scope` */ })
+async fn register_group(&self, ctx: &RequestContext, group: ShardGroup) -> TaskRouterResult<()>;
+async fn route_task(&self, ctx: &RequestContext, group_id: &str, payload: Vec<u8>,
+                    strategy: RoutingStrategy) -> TaskRouterResult<u32>;
 ```
 
 ### Background Scheduler
@@ -64,7 +77,7 @@ pub struct BackgroundScheduler {
 use plexspaces_scheduler::SchedulingServiceImpl;
 use plexspaces_proto::scheduler::v1::ScheduleActorRequest;
 
-let scheduler = SchedulingServiceImpl::new(state_store, node_selector, capacity_tracker);
+let scheduler = SchedulingServiceImpl::new(state_store, request_channel, capacity_tracker);
 
 let request = ScheduleActorRequest {
     actor_id: "counter//gen_server::default@node1".to_string(),
@@ -83,25 +96,24 @@ let response = scheduler.schedule_actor(request).await?;
 ### Route Task to Actor
 
 ```rust
-use plexspaces_scheduler::TaskRouter;
+use plexspaces_common::{RequestContext, RequestContextExt};
+use plexspaces_scheduler::{RoutingStrategy, TaskRouter};
 
-let router = TaskRouter::new(RoutingStrategy::LeastLoaded, state_store);
+let ctx = RequestContext::new_without_auth("tenant".into(), "namespace".into());
+let router = TaskRouter::new(|scope, name| async move { /* get channel `name` in `scope` */ });
 
-let task = Task {
-    task_id: "task-001".to_string(),
-    actor_group: "workers".to_string(),
-    payload: vec![1, 2, 3],
-};
-
-let actor_id = router.route_task(task).await?;
+router.register_group(&ctx, shard_group).await?;
+let delivered = router
+    .route_task(&ctx, "workers", vec![1, 2, 3], RoutingStrategy::LeastLoaded)
+    .await?;
 ```
 
 ## Dependencies
 
 This crate depends on:
 - `plexspaces_proto`: Protocol buffer definitions
-- `plexspaces_locks`: Distributed locks for coordination
-- `plexspaces_object_registry`: Node capacity tracking
+- `plexspaces_keyvalue::locks`: Distributed locks for coordination
+- `plexspaces_actor::object_registry`: Node capacity tracking
 - `sqlx`: SQL backends (optional)
 
 ## Dependents
@@ -114,4 +126,4 @@ This crate is used by:
 
 - Implementation: `crates/scheduler/src/`
 - Tests: `crates/scheduler/tests/`
-- Proto definitions: `proto/plexspaces/v1/scheduler.proto`
+- Proto definitions: `proto/plexspaces/v1/scheduling/scheduling.proto`

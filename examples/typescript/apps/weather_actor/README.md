@@ -8,7 +8,8 @@ Demonstrates **outbound HTTP via a named service link** combined with **KV-based
 |---------|---------|
 | `ServiceHttpClient` | Ergonomic HTTP client backed by `"weather-api"` service link and shared protobuf HTTP models |
 | KV caching | `host.kvGet` / `host.kvPut` cache protobuf-backed weather entries for 5 minutes |
-| Service link config | `[[runtime.service_links]]` in `release.toml` |
+| Service link config | `runtime.service_links` in `release.yaml` |
+| Required link declaration | `[[required_service_links]]` (`link_name = "weather-api"`) in `app-config.toml`; `http-fetch` only reaches declared links and deploy is rejected if the link is not defined in the release config |
 | Example harness | `./test.sh` runs contract tests, builds WASM, deploys the actor, exercises cache/API paths, and prints output + metrics |
 
 ## Run the example
@@ -31,7 +32,7 @@ cd examples/typescript/apps/weather_actor
 
 ## Further reading
 
-- [Service links reference](../../../../../docs/services.md)
-- [Python weather actor](../../../../python/apps/weather_actor/)
-- [Rust weather actor](../../../../rust/apps/weather_actor/)
-- [Go weather actor](../../../../go/apps/weather_actor/)
+- [Service links reference](../../../../docs/services.md)
+- [Python weather actor](../../../python/apps/weather_actor/)
+- [Rust weather actor](../../../rust/apps/weather_actor/)
+- [Go weather actor](../../../go/apps/weather_actor/)

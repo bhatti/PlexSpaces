@@ -508,6 +508,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "contracts".to_string(),
     );
     
+    let actor_service = node
+        .service_locator()
+        .get_actor_service()
+        .await
+        .expect("node registers an ActorService");
+
     // Spawn multiple workflows to demonstrate scalability and show real metrics
     let num_workflows = 10;
     let mut workflows: Vec<WorkflowRef> = Vec::new();
@@ -522,7 +528,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             node.service_locator(),
             &workflow_name,
             DocumentApprovalWorkflow::new(),
-            vec![Box::new(TimerFacet::new(serde_json::json!({}), 50, node.service_locator()))],
+            vec![Box::new(TimerFacet::new(serde_json::json!({}), 50, actor_service.clone()))],
         ).await?;
         
         workflows.push(workflow);

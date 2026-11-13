@@ -5,7 +5,7 @@
 // gRPC support can be added later for remote pool access.
 
 use anyhow::Context;
-use plexspaces_actor::{ElasticPoolService, PoolServiceError};
+use plexspaces_service_traits::elastic_pool::{ElasticPoolService, PoolServiceError};
 use plexspaces_proto::pool::v1::{ActorHandle, PoolConfig, PoolMetrics};
 use std::sync::Arc;
 use std::time::Duration;

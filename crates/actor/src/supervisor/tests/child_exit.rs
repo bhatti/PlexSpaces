@@ -1,0 +1,706 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+//
+// This file is part of PlexSpaces.
+//
+// PlexSpaces is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// PlexSpaces is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
+
+//! End-to-end tests of supervision: a child that dies on its own is detected by the registry's
+//! termination watcher and handled by its supervisor according to the restart policy, and every
+//! supervisor-initiated stop reaches the monitors of the child.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use plexspaces_proto::common::v1::Message;
+use plexspaces_proto::supervision::v1::{SupervisorEvent, SupervisorEventType};
+use tokio::sync::mpsc;
+
+use super::common::{
+    create_child_spec_sync, create_child_spec_with, create_child_spec_with_mail, test_actor_id,
+    test_actor_id_string,
+};
+use crate::actor_registry::ActorRegistrationParams;
+use crate::recording_sender::RecordingSender;
+use crate::supervisor::{RestartPolicy, SupervisionStrategy, Supervisor};
+use crate::ExitReason;
+use crate::{
+    Actor, ActorContext, ActorId, ActorRegistry, BehaviorError, BehaviorType, MessageSender,
+    RequestContext, RequestContextExt,
+};
+
+/// Upper bound for waiting on a supervisor event; only reached when the supervisor is broken.
+const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Behavior that crashes its actor task on the first message.
+struct PanicsOnMessage;
+
+#[async_trait]
+impl Actor for PanicsOnMessage {
+    async fn handle_message(&mut self, _ctx: &ActorContext, _msg: Message) -> Result<(), BehaviorError> {
+        panic!("boom");
+    }
+
+    fn behavior_type(&self) -> BehaviorType {
+        BehaviorType::Custom("Panics".to_string())
+    }
+}
+
+struct Fixture {
+    registry: Arc<ActorRegistry>,
+    supervisor: Supervisor,
+    events: mpsc::Receiver<SupervisorEvent>,
+    /// Tenant scope the test children register under (their actor context).
+    scope: RequestContext,
+}
+
+async fn fixture(strategy: SupervisionStrategy) -> Fixture {
+    fixture_with(strategy, crate::in_memory_object_registry().await)
+}
+
+fn fixture_with(
+    strategy: SupervisionStrategy,
+    objects: Arc<dyn crate::actor_context::ObjectRegistry>,
+) -> Fixture {
+    let registry = Arc::new(ActorRegistry::new("test-node".to_string(), objects, Arc::new(crate::NoMetricScopes)));
+    let (supervisor, events) = Supervisor::new(
+        test_actor_id_string("supervisor"),
+        strategy,
+        Arc::clone(&registry),
+        Arc::new(plexspaces_facet::FacetRegistry::new()),
+    );
+    let scope = RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string());
+    Fixture { registry, supervisor, events, scope }
+}
+
+fn one_for_one(max_restarts: u32) -> SupervisionStrategy {
+    SupervisionStrategy::OneForOne { max_restarts, within_seconds: 60 }
+}
+
+impl Fixture {
+    /// Waits for the next supervisor event of `kind`, skipping others.
+    async fn next_event(&mut self, kind: SupervisorEventType) -> SupervisorEvent {
+        let wanted = kind as i32;
+        let wait = async {
+            loop {
+                let event = self.events.recv().await.expect("supervisor event channel open");
+                if event.event_type == wanted {
+                    return event;
+                }
+            }
+        };
+        tokio::time::timeout(EVENT_TIMEOUT, wait)
+            .await
+            .expect("the supervisor event arrives")
+    }
+
+    /// Like `next_event` without the upper bound: under a paused clock an idle runtime (the
+    /// SQLite object registry is waiting on its I/O thread) auto-advances virtual time past any
+    /// `timeout`, so the bound would fire spuriously. A broken supervisor shows as a hang.
+    async fn next_event_unbounded(&mut self, kind: SupervisorEventType) -> SupervisorEvent {
+        let wanted = kind as i32;
+        loop {
+            let event = self.events.recv().await.expect("supervisor event channel open");
+            if event.event_type == wanted {
+                return event;
+            }
+        }
+    }
+
+    /// Ends the child's task the way a crash would (the loop task is cancelled).
+    async fn kill(&self, id: &ActorId) {
+        self.supervisor
+            .children
+            .read()
+            .await
+            .get(id)
+            .and_then(|child| child.handle.as_ref())
+            .expect("running child")
+            .abort();
+    }
+
+    /// The sender currently registered for `id`.
+    async fn registered(&self, id: &ActorId) -> Option<Arc<dyn MessageSender>> {
+        self.registry.lookup_actor(&self.scope, id).await
+    }
+
+    /// Registers an actor that records its mail and monitors `target` from it.
+    async fn monitor(&self, target: &ActorId) -> mpsc::UnboundedReceiver<Message> {
+        let observer = observer_id();
+        let (sender, deliveries) = RecordingSender::new(self.scope.tenant_id());
+        self.registry
+            .register_actor(
+                &self.scope,
+                ActorRegistrationParams {
+                    actor_id: observer.clone(),
+                    sender,
+                    actor_type: "worker".to_string(),
+                    config: None,
+                    instance: None,
+                    behavior_kind: None,
+                },
+            )
+            .await;
+        self.registry
+            .local_monitor(&self.scope, target, &observer, "monitor-1".to_string())
+            .await
+            .unwrap();
+        deliveries
+    }
+}
+
+/// The monitoring actor: on the registry's own node, so the DOWN is delivered locally.
+fn observer_id() -> ActorId {
+    ActorId::new("observer", "worker", "default", "test-node").expect("valid observer id")
+}
+
+fn same_instance(a: &Arc<dyn MessageSender>, b: &Arc<dyn MessageSender>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_permanent_child_that_dies_is_restarted_each_time() {
+    let mut f = fixture(one_for_one(5)).await;
+    let id = test_actor_id("worker");
+    f.supervisor
+        .add_child(create_child_spec_sync("worker".to_string(), RestartPolicy::Permanent))
+        .await
+        .unwrap();
+    let first = f.registered(&id).await.expect("registered");
+
+    f.kill(&id).await;
+    let restarted = f.next_event(SupervisorEventType::SupervisorEventChildRestarted).await;
+    assert_eq!(restarted.restart_count, 1);
+    let second = f.registered(&id).await.expect("the replacement is registered");
+    assert!(!same_instance(&first, &second), "a new instance runs under the same id");
+
+    // The replacement is supervised too.
+    f.kill(&id).await;
+    let restarted = f.next_event(SupervisorEventType::SupervisorEventChildRestarted).await;
+    assert_eq!(restarted.restart_count, 2);
+    assert_eq!(f.supervisor.stats().await.successful_restarts, 2);
+}
+
+#[tokio::test]
+async fn a_child_whose_task_panics_is_reported_with_the_panic_and_restarted() {
+    let mut f = fixture(one_for_one(5)).await;
+    let id = test_actor_id("crasher");
+    f.supervisor
+        .add_child(create_child_spec_with("crasher".to_string(), RestartPolicy::Permanent, || {
+            Box::new(PanicsOnMessage)
+        }))
+        .await
+        .unwrap();
+    let first = f.registered(&id).await.expect("registered");
+
+    let message = Message {
+        id: ulid::Ulid::new().to_string(),
+        message_type: "cast".to_string(),
+        ..Default::default()
+    };
+    f.registry.tell(&f.scope, &id, message).await.unwrap();
+
+    let failed = f.next_event(SupervisorEventType::SupervisorEventChildFailed).await;
+    assert!(failed.reason.starts_with("panic: boom"), "{}", failed.reason);
+    f.next_event(SupervisorEventType::SupervisorEventChildRestarted).await;
+    assert!(!same_instance(&first, &f.registered(&id).await.unwrap()));
+}
+
+#[tokio::test]
+async fn a_transient_child_is_restarted_after_an_abnormal_exit_but_not_after_a_normal_one() {
+    let mut f = fixture(one_for_one(5)).await;
+    let abnormal = test_actor_id("abnormal");
+    let normal = test_actor_id("normal");
+    for name in ["abnormal", "normal"] {
+        f.supervisor
+            .add_child(create_child_spec_sync(name.to_string(), RestartPolicy::Transient))
+            .await
+            .unwrap();
+    }
+
+    f.kill(&abnormal).await;
+    f.next_event(SupervisorEventType::SupervisorEventChildRestarted).await;
+    assert!(f.registered(&abnormal).await.is_some());
+
+    // The child ends its own loop without error.
+    f.registry
+        .get_actor_instance(&f.scope, &normal)
+        .await
+        .unwrap()
+        .stop_actor()
+        .await
+        .unwrap();
+    let stopped = f.next_event(SupervisorEventType::SupervisorEventChildStopped).await;
+    assert_eq!(ActorId::from(stopped.actor_id), normal);
+    assert!(f.registered(&normal).await.is_none(), "not restarted");
+    assert!(!f.supervisor.children.read().await.contains_key(&normal), "and no longer supervised");
+    assert_eq!(f.supervisor.stats().await.total_restarts, 1);
+}
+
+#[tokio::test]
+async fn a_temporary_child_is_never_restarted_and_is_dropped() {
+    let mut f = fixture(one_for_one(5)).await;
+    let id = test_actor_id("temp");
+    f.supervisor
+        .add_child(create_child_spec_sync("temp".to_string(), RestartPolicy::Temporary))
+        .await
+        .unwrap();
+
+    f.kill(&id).await;
+    f.next_event(SupervisorEventType::SupervisorEventChildFailed).await;
+    f.next_event(SupervisorEventType::SupervisorEventChildStopped).await;
+
+    assert!(f.registered(&id).await.is_none());
+    assert!(f.supervisor.children.read().await.is_empty());
+    assert_eq!(f.supervisor.stats().await.total_restarts, 0);
+}
+
+/// A child supervisor with a restart budget of one, nested under `parent`, with the workers
+/// `names`. Returns a handle sharing the child supervisor's state and its event stream.
+async fn nested_supervisor(
+    parent: &Supervisor,
+    registry: &Arc<ActorRegistry>,
+    names: &[&str],
+) -> (Supervisor, mpsc::Receiver<SupervisorEvent>) {
+    let (child, child_events) = Supervisor::new(
+        test_actor_id_string("child-supervisor"),
+        one_for_one(1),
+        Arc::clone(registry),
+        Arc::new(plexspaces_facet::FacetRegistry::new()),
+    );
+    let child = child.with_parent(Arc::new(parent.clone()));
+    for name in names {
+        child
+            .add_child(create_child_spec_sync(name.to_string(), RestartPolicy::Permanent))
+            .await
+            .unwrap();
+    }
+    // The nested supervisor takes its parent's tenant scope on `add_supervisor_child`.
+    let view = child.clone();
+    let (forwarded_tx, forwarded_rx) = mpsc::channel(100);
+    drop(forwarded_tx);
+    parent
+        .add_supervisor_child(
+            child,
+            forwarded_rx,
+            plexspaces_proto::supervision::v1::EventPropagation::EventPropagationNone,
+            RestartPolicy::Permanent,
+            None,
+        )
+        .await
+        .unwrap();
+    (view, child_events)
+}
+
+/// Waits for the next event of `kind` on `events`, skipping others.
+async fn next_event_of(
+    events: &mut mpsc::Receiver<SupervisorEvent>,
+    kind: SupervisorEventType,
+) -> SupervisorEvent {
+    let wanted = kind as i32;
+    let wait = async {
+        loop {
+            let event = events.recv().await.expect("supervisor event channel open");
+            if event.event_type == wanted {
+                return event;
+            }
+        }
+    };
+    tokio::time::timeout(EVENT_TIMEOUT, wait)
+        .await
+        .expect("the supervisor event arrives")
+}
+
+async fn kill_child(supervisor: &Supervisor, id: &ActorId) {
+    supervisor
+        .children
+        .read()
+        .await
+        .get(id)
+        .and_then(|child| child.handle.as_ref())
+        .expect("running child")
+        .abort();
+}
+
+#[tokio::test]
+async fn an_exhausted_restart_budget_stops_restarting_and_the_parent_restarts_the_child_supervisor() {
+    let registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+    let (parent, mut parent_events) = Supervisor::new(
+        test_actor_id_string("parent"),
+        one_for_one(5),
+        Arc::clone(&registry),
+        Arc::new(plexspaces_facet::FacetRegistry::new()),
+    );
+    let (child, mut child_events) = nested_supervisor(&parent, &registry, &["flaky"]).await;
+    let id = test_actor_id("flaky");
+
+    kill_child(&child, &id).await;
+    next_event_of(&mut child_events, SupervisorEventType::SupervisorEventChildRestarted).await;
+    kill_child(&child, &id).await;
+    next_event_of(&mut child_events, SupervisorEventType::SupervisorEventMaxRestartsExceeded).await;
+    next_event_of(&mut child_events, SupervisorEventType::SupervisorEventChildStopped).await;
+
+    // The parent recorded the failure of the child supervisor and restarted it.
+    let failed = next_event_of(&mut parent_events, SupervisorEventType::SupervisorEventChildFailed).await;
+    assert_eq!(failed.actor_id, test_actor_id_string("child-supervisor"));
+    let restarted =
+        next_event_of(&mut parent_events, SupervisorEventType::SupervisorEventChildRestarted).await;
+    assert_eq!(restarted.actor_id, test_actor_id_string("child-supervisor"));
+    assert_eq!(restarted.restart_count, 1);
+    assert!(
+        registry.lookup_actor(&RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string()), &id)
+            .await
+            .is_none(),
+        "the dead worker is not restarted again"
+    );
+    assert_eq!(child.stats().await.successful_restarts, 1);
+}
+
+#[tokio::test]
+async fn a_parent_whose_own_budget_is_spent_reports_the_exhaustion_to_its_parent() {
+    let registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+    let facets = Arc::new(plexspaces_facet::FacetRegistry::new());
+    let (grandparent, mut grandparent_events) = Supervisor::new(
+        test_actor_id_string("grandparent"),
+        one_for_one(5),
+        Arc::clone(&registry),
+        Arc::clone(&facets),
+    );
+    let (parent, mut parent_events) = Supervisor::new(
+        test_actor_id_string("parent"),
+        one_for_one(1),
+        Arc::clone(&registry),
+        facets,
+    );
+    let parent = parent.with_parent(Arc::new(grandparent.clone()));
+    let (parent_events_tx, parent_events_rx) = mpsc::channel(1);
+    drop(parent_events_tx);
+    let parent_view = parent.clone();
+    grandparent
+        .add_supervisor_child(
+            parent,
+            parent_events_rx,
+            plexspaces_proto::supervision::v1::EventPropagation::EventPropagationNone,
+            RestartPolicy::Permanent,
+            None,
+        )
+        .await
+        .unwrap();
+    let (child, mut child_events) =
+        nested_supervisor(&parent_view, &registry, &["first", "second"]).await;
+
+    // Each exhausted worker is one failure of the child supervisor; the second one is more
+    // than the parent's budget of one restart allows.
+    for name in ["first", "second"] {
+        let id = test_actor_id(name);
+        kill_child(&child, &id).await;
+        next_event_of(&mut child_events, SupervisorEventType::SupervisorEventChildRestarted).await;
+        kill_child(&child, &id).await;
+        next_event_of(&mut child_events, SupervisorEventType::SupervisorEventMaxRestartsExceeded).await;
+    }
+
+    next_event_of(&mut parent_events, SupervisorEventType::SupervisorEventChildRestarted).await;
+    let exceeded =
+        next_event_of(&mut parent_events, SupervisorEventType::SupervisorEventMaxRestartsExceeded).await;
+    assert_eq!(exceeded.actor_id, test_actor_id_string("child-supervisor"));
+    // And the failure travels up: the grandparent handles the parent as failed.
+    let failed = next_event_of(
+        &mut grandparent_events,
+        SupervisorEventType::SupervisorEventChildFailed,
+    )
+    .await;
+    assert_eq!(failed.actor_id, test_actor_id_string("parent"));
+}
+
+/// Behavior that crashes its actor task on a message; each instance of a child built from it
+/// with mail dies right after it starts.
+fn crash_message() -> Message {
+    Message {
+        id: ulid::Ulid::new().to_string(),
+        message_type: "cast".to_string(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_that_dies_on_every_start_exhausts_its_budget_and_escalates() {
+    let registry = Arc::new(ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes)));
+    let facets = Arc::new(plexspaces_facet::FacetRegistry::new());
+    let (parent, mut parent_events) =
+        Supervisor::new(test_actor_id_string("parent"), one_for_one(5), Arc::clone(&registry), Arc::clone(&facets));
+    let (supervisor, events) =
+        Supervisor::new(test_actor_id_string("child-supervisor"), one_for_one(3), Arc::clone(&registry), facets);
+    let mut f = Fixture {
+        registry,
+        supervisor: supervisor.with_parent(Arc::new(parent)),
+        events,
+        scope: RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string()),
+    };
+    let id = test_actor_id("crash-loop");
+    // Every instance, the first included, crashes on the message waiting in its mailbox.
+    f.supervisor
+        .add_child(create_child_spec_with_mail(
+            "crash-loop".to_string(),
+            RestartPolicy::Permanent,
+            || Box::new(PanicsOnMessage),
+            vec![crash_message()],
+        ))
+        .await
+        .unwrap();
+
+    // Every restart is accounted for, then the budget runs out.
+    for expected in 1..=3 {
+        let restarted = f.next_event(SupervisorEventType::SupervisorEventChildRestarted).await;
+        assert_eq!(restarted.restart_count, expected);
+    }
+    f.next_event(SupervisorEventType::SupervisorEventMaxRestartsExceeded).await;
+    let stopped = f.next_event(SupervisorEventType::SupervisorEventChildStopped).await;
+    assert_eq!(ActorId::from(stopped.actor_id), id);
+
+    assert!(f.supervisor.children.read().await.is_empty());
+    assert_eq!(f.supervisor.stats().await.total_restarts, 3);
+    let escalated = next_event_of(&mut parent_events, SupervisorEventType::SupervisorEventChildFailed).await;
+    assert_eq!(escalated.actor_id, test_actor_id_string("child-supervisor"));
+}
+
+#[tokio::test]
+async fn a_restarted_child_whose_new_instance_is_already_gone_is_not_dropped_unaccounted() {
+    let f = fixture(one_for_one(5)).await;
+    let id = test_actor_id("worker");
+    f.supervisor
+        .add_child(create_child_spec_sync("worker".to_string(), RestartPolicy::Permanent))
+        .await
+        .unwrap();
+    // An instance id that is not the child's current one: the handled (old) instance.
+    let old_instance = tokio::spawn(async {}).id();
+
+    f.supervisor.reap_dead_children(&id, Some(old_instance)).await;
+    assert!(f.supervisor.children.read().await.contains_key(&id), "the new instance stays");
+
+    let current = f.supervisor.children.read().await[&id].handle.as_ref().unwrap().id();
+    f.supervisor.reap_dead_children(&id, Some(current)).await;
+    assert!(f.supervisor.children.read().await.is_empty(), "the ended instance is removed");
+}
+
+#[tokio::test]
+async fn simultaneous_crashes_in_a_one_for_all_group_restart_the_group_once() {
+    let f = fixture(SupervisionStrategy::OneForAll { max_restarts: 5, within_seconds: 60 }).await;
+    let (a, b) = (test_actor_id("a"), test_actor_id("b"));
+    for name in ["a", "b"] {
+        f.supervisor
+            .add_child(create_child_spec_sync(name.to_string(), RestartPolicy::Permanent))
+            .await
+            .unwrap();
+    }
+    let instance = |id: &ActorId| {
+        let supervisor = &f.supervisor;
+        let id = id.clone();
+        async move { supervisor.children.read().await[&id].handle.as_ref().unwrap().id() }
+    };
+    let (instance_a, instance_b) = (instance(&a).await, instance(&b).await);
+
+    // Both exit reports are handled concurrently, as when two children crash together.
+    tokio::join!(
+        f.supervisor.handle_child_exit(&a, instance_a, ExitReason::Error("a".to_string())),
+        f.supervisor.handle_child_exit(&b, instance_b, ExitReason::Error("b".to_string())),
+    );
+
+    let stats = f.supervisor.stats().await;
+    assert_eq!(stats.total_restarts, 2, "each child restarted once, not once per crash");
+    let children = f.supervisor.children.read().await;
+    assert!(children.values().all(|child| child.restart_count == 1));
+}
+
+#[tokio::test]
+async fn a_group_restart_that_cannot_restart_one_child_still_restarts_the_others() {
+    let mut f = fixture(SupervisionStrategy::OneForAll { max_restarts: 5, within_seconds: 60 }).await;
+    let (broken, healthy) = (test_actor_id("broken"), test_actor_id("healthy"));
+    // `broken` can be started once; its restart fails.
+    let starts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let mut spec = create_child_spec_sync("broken".to_string(), RestartPolicy::Permanent);
+    let build = Arc::clone(&spec.start_fn);
+    spec.start_fn = Arc::new({
+        let starts = Arc::clone(&starts);
+        move || {
+            let build = Arc::clone(&build);
+            let attempt = starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if attempt == 0 {
+                    build().await
+                } else {
+                    Err(crate::ActorError::InvalidState("cannot start".to_string()))
+                }
+            })
+        }
+    });
+    f.supervisor.add_child(spec).await.unwrap();
+    f.supervisor
+        .add_child(create_child_spec_sync("healthy".to_string(), RestartPolicy::Permanent))
+        .await
+        .unwrap();
+    let before = f.registered(&healthy).await.unwrap();
+
+    f.kill(&healthy).await;
+    f.next_event(SupervisorEventType::SupervisorEventChildStopped).await;
+
+    assert!(!same_instance(&before, &f.registered(&healthy).await.unwrap()), "healthy was restarted");
+    assert!(!f.supervisor.children.read().await.contains_key(&broken), "the failed one is gone");
+    assert!(f.supervisor.children.read().await.contains_key(&healthy));
+}
+
+#[tokio::test]
+async fn an_exponential_backoff_child_waits_longer_before_each_restart() {
+    let mut f = fixture(one_for_one(10)).await;
+    let id = test_actor_id("backoff");
+    f.supervisor
+        .add_child(create_child_spec_with(
+            "backoff".to_string(),
+            RestartPolicy::ExponentialBackoff {
+                initial_delay_ms: 10,
+                max_delay_ms: 10_000,
+                factor: 2.0,
+            },
+            || Box::new(crate::behavior::MockBehavior::new()),
+        ))
+        .await
+        .unwrap();
+
+    // Paused after setup so the backoff sleep runs on virtual time: with every task idle the
+    // clock jumps exactly to the sleep's deadline, making the measured wait exact.
+    tokio::time::pause();
+
+    // The delays grow with the restarts inside the window.
+    for expected_delay in [10, 20, 40] {
+        assert_eq!(
+            f.supervisor.backoff_delay(&id).await,
+            Duration::from_millis(expected_delay)
+        );
+        let killed_at = tokio::time::Instant::now();
+        f.kill(&id).await;
+        f.next_event_unbounded(SupervisorEventType::SupervisorEventChildRestarted).await;
+        assert!(
+            killed_at.elapsed() >= Duration::from_millis(expected_delay),
+            "waited {:?}, expected at least {expected_delay}ms",
+            killed_at.elapsed()
+        );
+    }
+}
+
+#[tokio::test]
+async fn removing_a_child_delivers_down_to_its_monitors() {
+    let f = fixture(one_for_one(5)).await;
+    let id = test_actor_id("watched");
+    f.supervisor
+        .add_child(create_child_spec_sync("watched".to_string(), RestartPolicy::Permanent))
+        .await
+        .unwrap();
+    let mut downs = f.monitor(&id).await;
+
+    f.supervisor.remove_child(&id).await.unwrap();
+
+    let down = downs.recv().await.expect("DOWN");
+    assert_eq!(down.message_type, "__DOWN__");
+    assert_eq!(down.headers["down_reason"], "shutdown");
+    assert!(f.registered(&id).await.is_none());
+    assert!(downs.try_recv().is_err(), "exactly one DOWN");
+}
+
+#[tokio::test]
+async fn shutting_the_supervisor_down_delivers_down_to_monitors_of_every_child() {
+    let mut f = fixture(one_for_one(5)).await;
+    let (first, second) = (test_actor_id("first"), test_actor_id("second"));
+    for name in ["first", "second"] {
+        f.supervisor
+            .add_child(create_child_spec_sync(name.to_string(), RestartPolicy::Permanent))
+            .await
+            .unwrap();
+    }
+    let mut first_downs = f.monitor(&first).await;
+    f.registry
+        .local_monitor(&f.scope, &second, &observer_id(), "monitor-2".to_string())
+        .await
+        .unwrap();
+
+    f.supervisor.shutdown().await.unwrap();
+
+    assert_eq!(first_downs.recv().await.unwrap().message_type, "__DOWN__");
+    assert_eq!(first_downs.recv().await.unwrap().message_type, "__DOWN__");
+    assert!(f.registered(&first).await.is_none() && f.registered(&second).await.is_none());
+    f.next_event(SupervisorEventType::SupervisorEventChildStopped).await;
+}
+
+#[tokio::test]
+async fn a_group_is_stopped_last_started_first_before_any_member_starts_again() {
+    let mut f = fixture(SupervisionStrategy::OneForAll { max_restarts: 5, within_seconds: 60 }).await;
+    let ids: Vec<ActorId> = ["a", "b", "c"].iter().map(|name| test_actor_id(name)).collect();
+    for name in ["a", "b", "c"] {
+        f.supervisor
+            .add_child(create_child_spec_sync(name.to_string(), RestartPolicy::Permanent))
+            .await
+            .unwrap();
+    }
+    // One observer monitors the whole group; each stop delivers a DOWN naming its member.
+    let mut downs = f.monitor(&ids[0]).await;
+    for (n, id) in ids.iter().enumerate().skip(1) {
+        f.registry
+            .local_monitor(&f.scope, id, &observer_id(), format!("monitor-{n}"))
+            .await
+            .unwrap();
+    }
+
+    // The failure is reported while "b" is alive, so its own stop is part of the group's.
+    f.supervisor.handle_failure(&ids[1], "boom".to_string(), None).await.unwrap();
+
+    let mut stopped = Vec::new();
+    while let Ok(down) = downs.try_recv() {
+        stopped.push(down.headers["down_from"].clone());
+    }
+    assert_eq!(
+        stopped,
+        [ids[2].to_string(), ids[1].to_string(), ids[0].to_string()],
+        "last started stops first"
+    );
+    let mut restarted = Vec::new();
+    while let Ok(event) = f.events.try_recv() {
+        if event.event_type == SupervisorEventType::SupervisorEventChildRestarted as i32 {
+            restarted.push(event.actor_id);
+        }
+    }
+    assert_eq!(restarted, ids.iter().map(ToString::to_string).collect::<Vec<_>>(), "started in order");
+}
+
+#[tokio::test]
+async fn restarting_a_healthy_sibling_delivers_down_for_the_replaced_instance() {
+    let mut f = fixture(SupervisionStrategy::OneForAll { max_restarts: 5, within_seconds: 60 }).await;
+    let (failing, sibling) = (test_actor_id("failing"), test_actor_id("sibling"));
+    for name in ["failing", "sibling"] {
+        f.supervisor
+            .add_child(create_child_spec_sync(name.to_string(), RestartPolicy::Permanent))
+            .await
+            .unwrap();
+    }
+    let mut downs = f.monitor(&sibling).await;
+    let before = f.registered(&sibling).await.unwrap();
+
+    f.kill(&failing).await;
+    // One restart event per child of the one-for-all group.
+    f.next_event(SupervisorEventType::SupervisorEventChildRestarted).await;
+    f.next_event(SupervisorEventType::SupervisorEventChildRestarted).await;
+
+    let down = downs.recv().await.expect("DOWN of the replaced sibling");
+    assert_eq!(down.headers["down_from"], sibling.to_string());
+    assert!(!same_instance(&before, &f.registered(&sibling).await.unwrap()));
+    assert!(downs.try_recv().is_err(), "the replacement is not reported dead");
+}

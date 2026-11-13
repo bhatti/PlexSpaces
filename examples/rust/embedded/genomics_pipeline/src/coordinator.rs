@@ -24,7 +24,7 @@
 
 use crate::models::*;
 use plexspaces_actor::{Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType};
-use plexspaces_mailbox::Message;
+use plexspaces_channel::mailbox::Message;
 use std::collections::HashMap;
 use tracing::{info, warn};
 

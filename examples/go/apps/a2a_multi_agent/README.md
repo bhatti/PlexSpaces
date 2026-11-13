@@ -27,8 +27,8 @@ Five actors collaborate to decompose a high-level task into specialist sub-tasks
 
 ```bash
 # Start a PlexSpaces node (gRPC and HTTP share port 8091)
-PLEXSPACES_JWT_SECRET=test cargo run -p plexspaces-cli -- start \
-  --node-id test-node --listen-addr 0.0.0.0:8091
+PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem cargo run -p plexspaces-cli -- start \
+  --node-id test-node --listen-addr 0.0.0.0:8091 --release-config release-auth.yaml
 
 # Build and test
 ./build.sh

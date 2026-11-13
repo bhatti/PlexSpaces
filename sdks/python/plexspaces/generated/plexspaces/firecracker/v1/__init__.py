@@ -88,7 +88,10 @@ class VmConfig(betterproto.Message):
     """
 
     vm_id: str = betterproto.string_field(1)
-    """VM identifier (ULID format)"""
+    """
+    VM identifier: names the VM's runtime directory and TAP device, so only
+     [A-Za-z0-9_-] up to 64 characters is accepted (a ULID fits).
+    """
 
     vcpu_count: int = betterproto.uint32_field(2)
     """Number of vCPUs (1-32)"""

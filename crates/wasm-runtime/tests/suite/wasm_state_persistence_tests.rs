@@ -34,7 +34,7 @@
 
 #[cfg(test)]
 mod tests {
-    use plexspaces_wasm_runtime::{WasmConfig, WasmResult, WasmRuntime};
+    use plexspaces_wasm_runtime::WasmRuntime;
 
     /// Test: Runtime has state persistence methods available
     ///

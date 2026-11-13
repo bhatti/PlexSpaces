@@ -112,7 +112,7 @@ curl -s -X POST "http://localhost:8091/api/v1/actors/$APP_ID/redis-coordinator" 
 
 - [Getting Started](../../../../docs/getting-started.md)
 - [Architecture](../../../../docs/architecture.md)
-- [Rust Embedded Version](../../embedded/redis_cluster/) — same example, Rust actors embedded in-process
+- [Rust Embedded Version](../../../rust/embedded/redis_cluster/) — same example, Rust actors embedded in-process
 - [Parameter Server Example](../parameter_server/) — `scatter_gather` + `create_shard_group` pattern
 
 ## License

@@ -2,10 +2,36 @@
 // Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 //
 // This file is part of PlexSpaces.
+//
+// PlexSpaces is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// PlexSpaces is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! ObjectRegistry trait for service discovery.
+//! `ObjectRegistry`: the trait through which actors, services and applications register
+//! themselves and discover each other.
+//!
+//! # Purpose
+//! One storage-neutral contract for registering objects (actors, tuple spaces, services,
+//! applications, nodes), looking them up by id or alias, discovering them with filters and
+//! keyset pages, and keeping them alive with heartbeats.
+//!
+//! # Architecture Context
+//! Every operation takes the caller's `RequestContext`: rows are keyed by tenant and namespace,
+//! and [`DiscoverOptions::namespaces`] narrows a tenant-wide read to the namespaces a caller may
+//! list, inside the storage query. Implementations live in the actor crate (SQLite, PostgreSQL,
+//! DynamoDB repositories behind one service); the gRPC handler is in the services crate.
 
 use async_trait::async_trait;
+use crate::discover_cursor::DiscoverCursor;
 use plexspaces_common::RequestContext;
 
 pub type ObjectRegistration = plexspaces_proto::object_registry::v1::ObjectRegistration;
@@ -19,16 +45,63 @@ pub struct DiscoverOptions {
     pub object_type: Option<ObjectType>,
     /// Filter by object category
     pub object_category: Option<String>,
+    /// Filter by owning node. Lets a node page only the entries it owns (the actor liveness
+    /// sweep), so nobody judges an entry whose owner is another node.
+    pub node_id: Option<String>,
+    /// Restrict to rows of these namespaces, in the storage query itself, so keyset paging and
+    /// totals stay exact (a service-side filter would shorten pages). `None` filters nothing;
+    /// `Some(empty)` matches NO row and every backend answers it with an empty page without
+    /// querying. Decision: the absence of a restriction and a restriction to nothing are two
+    /// types of value, so a caller allowed no namespace fails closed by construction. Rejected:
+    /// `Vec<String>` where empty meant "no filter" (a caller with an empty grant would see every
+    /// namespace the moment one call site forgot the special case). Combines with the namespace
+    /// of the `RequestContext` (both must hold).
+    pub namespaces: Option<Vec<String>>,
     /// Filter by required capabilities
     pub capabilities: Option<Vec<String>>,
     /// Filter by required labels
     pub labels: Option<Vec<String>>,
-    /// Filter by health status
+    /// Filter by health status; shorthand for a one-element `health_statuses`
     pub health_status: Option<HealthStatus>,
-    /// Pagination offset
+    /// Filter by any of these health statuses, together with `health_status`. Lets one read
+    /// cover several statuses so an entry is visited once, whatever its status becomes midway.
+    pub health_statuses: Vec<HealthStatus>,
+    /// Pagination offset; mutually exclusive with `cursor`
     pub offset: usize,
+    /// Keyset position. When set, results are ordered by registry key
+    /// `(tenant_id, namespace, object_type, object_id)` and start strictly after the cursor, so
+    /// entries changing between pages are never skipped or repeated. `offset` must be 0.
+    pub cursor: Option<DiscoverCursor>,
     /// Page size limit
     pub limit: usize,
+}
+
+/// What a scanner saw when it judged a registration stale: the key of an idempotent failure
+/// record (`ObjectRegistry::record_stale_heartbeat_failure`).
+///
+/// Decision: the key is (the heartbeat the scanner observed, the interval slot it is in), not a
+/// failure count. Every node scans each interval and one is elected to record, but two nodes
+/// can briefly disagree about the election; a count compare-and-set would not stop the second
+/// one when it reads after the first wrote, the slot does. Kept out of the proto: it is an
+/// internal write guard, not part of the registration contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaleObservation {
+    /// `last_heartbeat` (Unix seconds) of the registration as the scanner read it; `None` when
+    /// it had none.
+    pub last_heartbeat_secs: Option<i64>,
+    /// Heartbeat intervals elapsed since that heartbeat when the scanner looked,
+    /// `(now - observed heartbeat) / interval`: one value per interval of silence.
+    pub slot: i64,
+}
+
+/// Outcome of an idempotent failure record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeartbeatFailureOutcome {
+    /// This call counted the failure; carries the resulting health.
+    Recorded(HealthStatus),
+    /// Nothing was written: the failure of this heartbeat and slot was already counted (or the
+    /// object heartbeated, or is not live); carries the current health.
+    AlreadyRecorded(HealthStatus),
 }
 
 /// Result of a `register_with_unique_alias` call.
@@ -48,6 +121,9 @@ pub enum RegisterResult {
 /// Trait for object registry (service discovery).
 #[async_trait]
 pub trait ObjectRegistry: Send + Sync {
+    /// Looks up an object by id. Ids are unique per object type, so the type is required:
+    /// `None` is an invalid-input error, never a search across types. Prefer
+    /// [`Self::lookup_full`], which cannot omit it.
     async fn lookup(
         &self,
         ctx: &RequestContext,
@@ -55,6 +131,7 @@ pub trait ObjectRegistry: Send + Sync {
         object_type: Option<plexspaces_proto::object_registry::v1::ObjectType>,
     ) -> Result<Option<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>>;
 
+    /// Looks up the object of `object_type` with `object_id` in the scope of `ctx`.
     async fn lookup_full(
         &self,
         ctx: &RequestContext,
@@ -200,10 +277,29 @@ pub trait ObjectRegistry: Send + Sync {
     async fn record_heartbeat_failure(
         &self,
         _ctx: &RequestContext,
+        _object_type: plexspaces_proto::object_registry::v1::ObjectType,
         _object_id: &str,
     ) -> Result<HealthStatus, Box<dyn std::error::Error + Send + Sync>> {
         Ok(HealthStatus::HealthStatusDegraded)
     }
+
+    /// Records one missed heartbeat for an object found stale, at most once per
+    /// (observed heartbeat, slot) of `observed`.
+    ///
+    /// The write is one atomic compare-and-set: it counts the failure only while the object's
+    /// `last_heartbeat` still equals the observed one and no failure of this or a later slot is
+    /// stored; a heartbeat clears the stored slot. A second recorder of the same observation,
+    /// or one that lost a race with a heartbeat, gets `AlreadyRecorded`, which is not an error.
+    /// A missing object is an error (`NotFound`), as for `record_heartbeat_failure`. Use the
+    /// plain `record_heartbeat_failure` when a single recorder is guaranteed by construction
+    /// (a node judging its own actors).
+    async fn record_stale_heartbeat_failure(
+        &self,
+        ctx: &RequestContext,
+        object_type: plexspaces_proto::object_registry::v1::ObjectType,
+        object_id: &str,
+        observed: StaleObservation,
+    ) -> Result<HeartbeatFailureOutcome, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Mark all HEALTHY/DEGRADED/STARTING objects on `node_id` as DEAD.
     ///
@@ -221,11 +317,14 @@ pub trait ObjectRegistry: Send + Sync {
     ///
     /// Only returns objects in HEALTHY or DEGRADED state (not already DEAD/STOPPING).
     /// An empty `ctx.tenant_id()` with `is_admin=true` performs a cross-tenant scan.
+    /// `object_type` restricts the scan to one type inside the query, before `limit`, so a
+    /// caller that wants one type is never crowded out by stale entries of other types.
     /// Default implementation returns an empty list for adapters that do not persist heartbeats.
     async fn find_stale_heartbeats(
         &self,
         _ctx: &RequestContext,
         _threshold_seconds: i64,
+        _object_type: Option<ObjectType>,
         _limit: usize,
     ) -> Result<Vec<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
         Ok(vec![])

@@ -290,6 +290,10 @@ mod tests {
         ) -> Result<OutboundHttpResponse, OutboundHttpClientError> {
             Ok(self.response.clone())
         }
+
+        fn link_allows_tenant(&self, _link_name: &str, _tenant_id: &str) -> bool {
+            true
+        }
     }
 
     fn mock_client(status: u16, body: &str) -> Arc<dyn OutboundHttpClient> {

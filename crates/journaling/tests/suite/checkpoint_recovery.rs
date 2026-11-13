@@ -6,6 +6,7 @@
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
     use plexspaces_facet::Facet;
+    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -47,13 +48,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "test-actor-checkpoint-1";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -84,19 +86,19 @@ mod sqlite_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
         storage.flush().await.unwrap();
 
         // Restart actor
         facet.on_detach(actor_id).await.unwrap();
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify checkpoint was loaded
-        let loaded_checkpoint = storage.get_latest_checkpoint(actor_id).await.unwrap();
+        let loaded_checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
         assert_eq!(
             loaded_checkpoint.sequence, 10,
             "Checkpoint should be at sequence 10"
@@ -107,7 +109,7 @@ mod sqlite_tests {
         );
 
         // Verify replay started from after checkpoint (no entries to replay)
-        let entries_after_checkpoint = storage.replay_from(actor_id, 11).await.unwrap();
+        let entries_after_checkpoint = storage.replay_from(&test_ctx(), actor_id, 11).await.unwrap();
         assert_eq!(
             entries_after_checkpoint.len(),
             0,
@@ -134,13 +136,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "test-actor-checkpoint-2";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -171,7 +174,7 @@ mod sqlite_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
         storage.flush().await.unwrap();
 
         // Process 5 more messages (sequences 11-20)
@@ -195,19 +198,19 @@ mod sqlite_tests {
         facet.on_detach(actor_id).await.unwrap();
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify checkpoint was loaded (should be at sequence 10, not 20, since we disabled auto-checkpointing)
-        let loaded_checkpoint = storage.get_latest_checkpoint(actor_id).await.unwrap();
+        let loaded_checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
         assert_eq!(
             loaded_checkpoint.sequence, 10,
             "Checkpoint should be at sequence 10"
         );
 
         // Verify delta entries exist (sequences 11-20)
-        let delta_entries = storage.replay_from(actor_id, 11).await.unwrap();
+        let delta_entries = storage.replay_from(&test_ctx(), actor_id, 11).await.unwrap();
         assert_eq!(
             delta_entries.len(),
             10,
@@ -240,13 +243,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "test-actor-checkpoint-3";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -268,19 +272,19 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify no checkpoint exists
-        let checkpoint_result = storage.get_latest_checkpoint(actor_id).await;
+        let checkpoint_result = storage.get_latest_checkpoint(&test_ctx(), actor_id).await;
         assert!(checkpoint_result.is_err(), "Should have no checkpoint");
 
         // Restart actor
         facet.on_detach(actor_id).await.unwrap();
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify full replay happened (all entries should be replayed)
-        let all_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let all_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             all_entries.len(),
             10,
@@ -305,13 +309,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "test-actor-checkpoint-4";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -342,7 +347,7 @@ mod sqlite_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&checkpoint1).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint1).await.unwrap();
 
         // Process 5 more messages (sequences 11-20) - second checkpoint
         for i in 6..=10 {
@@ -371,19 +376,19 @@ mod sqlite_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&checkpoint2).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint2).await.unwrap();
         storage.flush().await.unwrap();
 
         // Restart actor
         facet.on_detach(actor_id).await.unwrap();
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify latest checkpoint was loaded (sequence 20)
-        let loaded_checkpoint = storage.get_latest_checkpoint(actor_id).await.unwrap();
+        let loaded_checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
         assert_eq!(
             loaded_checkpoint.sequence, 20,
             "Should load latest checkpoint at sequence 20"
@@ -394,7 +399,7 @@ mod sqlite_tests {
         );
 
         // Verify replay starts from after latest checkpoint (sequence 21)
-        let delta_entries = storage.replay_from(actor_id, 21).await.unwrap();
+        let delta_entries = storage.replay_from(&test_ctx(), actor_id, 21).await.unwrap();
         assert_eq!(
             delta_entries.len(),
             0,
@@ -422,13 +427,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "test-actor-checkpoint-5";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -460,7 +466,7 @@ mod sqlite_tests {
             metadata: Default::default(),
             state_schema_version: 1,
         };
-        storage.save_checkpoint(&checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
         storage.flush().await.unwrap();
 
         // Restart actor
@@ -473,16 +479,16 @@ mod sqlite_tests {
         // Should succeed (current implementation doesn't validate)
         // Future: Should detect corruption and fallback to full replay
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify checkpoint exists (even if corrupted)
-        let loaded_checkpoint = storage.get_latest_checkpoint(actor_id).await.unwrap();
+        let loaded_checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
         assert_eq!(loaded_checkpoint.sequence, 10, "Checkpoint should exist");
 
         // Verify all entries still exist for full replay fallback
-        let all_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let all_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             all_entries.len(),
             10,

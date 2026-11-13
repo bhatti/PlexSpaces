@@ -7,6 +7,7 @@ plexspaces/decorators.py
 plexspaces/host.py
 plexspaces/leader_worker.py
 plexspaces/proto_wire.py
+plexspaces/registry_wire.py
 plexspaces/runtime.py
 plexspaces/shard_types.py
 plexspaces/workflow.py
@@ -67,8 +68,6 @@ plexspaces/generated/plexspaces/object_registry/__init__.py
 plexspaces/generated/plexspaces/object_registry/v1/__init__.py
 plexspaces/generated/plexspaces/outbox/__init__.py
 plexspaces/generated/plexspaces/outbox/v1/__init__.py
-plexspaces/generated/plexspaces/persistence/__init__.py
-plexspaces/generated/plexspaces/persistence/prv/__init__.py
 plexspaces/generated/plexspaces/pool/__init__.py
 plexspaces/generated/plexspaces/pool/v1/__init__.py
 plexspaces/generated/plexspaces/processgroups/__init__.py
@@ -109,6 +108,7 @@ tests/test_host_collective.py
 tests/test_host_tuple_space.py
 tests/test_http_fetch_wire.py
 tests/test_lock_wire.py
+tests/test_registry_wire.py
 tests/test_runtime.py
 tests/test_workflow_retry.py
 tests/test_ws_thin_client.py

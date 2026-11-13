@@ -23,16 +23,9 @@
 //! - Actor references (ActorRef) for location-transparent messaging
 //! - Actor registry for service discovery
 //! - Resource contracts and health monitoring
-//!
-//! Previously split between plexspaces-core and plexspaces-actor; now unified here.
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]
-
-// ---------------------------------------------------------------------------
-// Modules merged from plexspaces-core (Phase 9)
-// These are declared first so that crate::core and crate::behavior can use them.
-// ---------------------------------------------------------------------------
 
 pub mod actor_types;
 pub use actor_types::{Actor, ActorError, BehaviorContext, BehaviorError, BehaviorType};
@@ -40,19 +33,22 @@ pub use actor_types::{Actor, ActorError, BehaviorContext, BehaviorError, Behavio
 pub mod behavior_factory;
 pub use behavior_factory::{BehaviorFactory, BehaviorFactoryError, BehaviorRegistry};
 
+pub use plexspaces_service_traits::{DiscoverCursor, ObjectKey, MAX_KEY_FIELD_LEN, MAX_TOKEN_LEN};
+
 pub mod actor_context;
-pub use actor_context::LinkProvider;
 pub use actor_context::{
-    ActorContext, ActorService, ChannelService, DiscoverOptions, FacetService, ObjectRegistration,
-    ObjectRegistry, ObjectRegistryHealthStatus, ProcessGroupService, RegisterResult,
-    TupleSpaceProvider,
+    ActorContext, ActorService, ChannelService, DiscoverOptions, HeartbeatFailureOutcome,
+    ObjectRegistration, ObjectRegistry, ObjectRegistryHealthStatus, ProcessGroupService,
+    RegisterResult, StaleObservation, TupleSpaceProvider,
 };
 
 pub mod actor_monitor;
 pub use actor_monitor::{
     create_down_message, create_exit_message, create_ping_message, create_pong_message,
-    exit_reason_to_string, is_ctrl_message, start_monitor_gc_task, ActorMonitor,
-    LocalOnlyActorService, MonitorLink, CTRL_MSG_PREFIX,
+    exit_reason_to_string, group_state_queries, inactive_actors, is_ctrl_message,
+    start_monitor_gc_task, ActorMonitor, ActorStateQuery, GrpcRemoteActorStates,
+    LocalOnlyActorService, MonitorLink, RemoteActorStates, ACTOR_STATES_REQUEST_TIMEOUT,
+    CTRL_MSG_PREFIX, MAX_ACTOR_STATES_PER_REQUEST,
 };
 
 pub mod actor_visibility;
@@ -62,13 +58,13 @@ pub use actor_visibility::{
 
 pub mod actor_registry;
 pub use actor_registry::{
-    ActorRegistrationParams, ActorRegistry, ActorRegistryError,
+    ActorRegistrationParams, ActorRegistry, ActorRegistryError, LifecycleSubscription,
+    LifecycleSubscriptionId, TooManyLifecycleSubscribers, LIFECYCLE_SUBSCRIBER_CAPACITY,
+    MAX_LIFECYCLE_SUBSCRIBERS,
 };
 
 pub mod service_trait;
 pub use service_trait::{Service, ServiceName};
-
-pub mod service_wrappers;
 
 pub mod service_locator_trait;
 pub use service_locator_trait::{
@@ -85,33 +81,41 @@ pub use outbound_http_client::{
 pub mod node_connectivity;
 pub use node_connectivity::{ConnectNodesResult, NodeConnectivity};
 
-pub mod keyvalue_store;
-pub use keyvalue_store::{KeyValueStore, KeyValueStoreError, KeyValueStoreResult};
-
-pub mod service_locator;
-pub use service_locator::{
-    apply_request_context_to_grpc_metadata, request_context_from_grpc_request,
+mod namespace_authorization;
+pub mod grpc_request_context;
+pub use grpc_request_context::{
+    apply_request_context_to_grpc_metadata, request_context_from_grpc_metadata, NodeCallKind,
+    request_context_status, FallbackStatus, ALLOWED_NAMESPACES_HEADER, NODE_CALLER_HEADER, NODE_CALL_KIND_HEADER,
+    request_context_from_grpc_request, request_context_from_grpc_call, AuthLayerApplied,
+    AuthenticatedNodeCall,
 };
 
 pub mod application_node_trait;
 pub use application_node_trait::ApplicationNode;
 
+pub mod grpc_compression;
+pub use grpc_compression::GrpcCompression;
+
 pub mod grpc_connection_manager;
-pub use grpc_connection_manager::{GrpcConnectionManager, ServiceType};
+pub use grpc_connection_manager::{
+    GrpcConnectionManager, NodeChannel, NodeTokenInterceptor, NodeTokenSource, ServiceType,
+    GRPC_CONNECT_TIMEOUT,
+};
 
 pub mod grpc_transport_client;
-pub use grpc_transport_client::{GrpcActorTransportClient, GrpcNodeTransportClient};
+pub use grpc_transport_client::{
+    actor_service_channel, internal_request, scoped_request, GrpcActorTransportClient,
+    GrpcNodeTransportClient,
+};
 
-pub mod elastic_pool_service;
-pub use elastic_pool_service::{ElasticPoolService, PoolServiceError};
+pub mod object_registrations;
 
-pub mod object_registry_helpers;
+pub mod object_registry;
 
-pub mod actor_trait;
-pub use actor_trait::MessageSender;
+pub use plexspaces_service_traits::MessageSender;
 
-pub mod exit_reason;
-pub use exit_reason::{ExitAction, ExitReason};
+pub use plexspaces_facet::ExitReason;
+pub use plexspaces_proto::v1::actor::ExitAction;
 
 pub mod virtual_actor_lifecycle_facet;
 pub use virtual_actor_lifecycle_facet::{VirtualActorLifecycleFacet, VirtualActorLifecycleState};
@@ -140,10 +144,14 @@ pub mod metrics_renderer;
 pub use metrics_renderer::MetricsPrometheusRenderer;
 
 pub mod metrics_service_access;
-pub use metrics_service_access::MetricsServiceAccess;
+pub use metrics_service_access::{MetricScopeAdmission, MetricsServiceAccess, NoMetricScopes};
+
+pub mod metric_scopes;
+pub use metric_scopes::{
+    BoundedScopes, ScopeLabels, MAX_METRIC_SCOPES, MAX_SCOPES_PER_TENANT, OTHER_SCOPE_LABEL,
+};
 
 pub mod monitoring;
-pub use monitoring::NodeConnectionInfo;
 
 pub mod process_metrics;
 pub use process_metrics::{ProcessResourceSampler, ProcessResourceSnapshot};
@@ -161,28 +169,21 @@ pub mod reply_waiter;
 pub mod pending_asks;
 pub use pending_asks::PendingAsks;
 
-pub mod journal_storage;
-pub use journal_storage::{JournalError, JournalResult, JournalStorage};
-
 pub mod secret_masker;
 pub use secret_masker::{mask_map_secrets, mask_release_spec, SecretMasker, DEFAULT_MASK};
 
-/// Runtime constants for actor type names and prefixes.
-pub mod constants;
-pub use constants::{TEMP_SENDER_ACTOR_TYPE, TEMP_SENDER_PREFIX};
-
-pub mod actor_id;
-pub use actor_id::{
+pub use plexspaces_service_traits::{
     wasm_root_supervisor_actor_type_from_application_name,
-    wasm_worker_actor_type_from_application_name, ActorId, ActorIdError,
+    wasm_worker_actor_type_from_application_name, ActorId, ActorIdError, TEMP_SENDER_ACTOR_TYPE,
+    TEMP_SENDER_PREFIX,
 };
 
-pub mod facet_helpers;
-pub use facet_helpers::{create_facet_from_proto, create_facets_from_proto};
+pub mod facet_config;
+pub use facet_config::{create_facet_from_proto, create_facets_from_proto};
 
 pub mod facet_factories;
 pub use facet_factories::{
-    CachingFacetFactory, EventEmitterFacetFactory, HttpClientFacetFactory, KeyValueFacetFactory,
+    EventEmitterFacetFactory, HttpClientFacetFactory, KeyValueFacetFactory,
     LockFacetFactory, LoggingFacetFactory, MetricsFacetFactory, ProcessGroupFacetFactory,
     RegistryFacetFactory,
 };
@@ -191,52 +192,51 @@ pub use facet_factories::{
 pub mod health;
 pub use health::checker as health_checker;
 pub use health::checker::{
-    run_health_check, HealthCheckContext, HealthCheckError, HealthCheckResult, HealthChecker,
+    check_within_timeout, run_health_check, HealthCheckContext, HealthCheckError, HealthCheckResult, HealthChecker,
 };
 pub use health::reporter as health_reporter;
 pub use health::reporter::HealthReporter;
 pub use health::service as health_service;
-pub use health::service::PlexSpacesHealthReporter;
+pub use health::service::{
+    HealthSnapshot, InFlightGuard, InFlightRequests, PlexSpacesHealthReporter, ShutdownHook,
+};
 
-pub mod test_helpers;
-
-// Re-export from external crates (same as plexspaces-core did)
+// Re-exports of the types actor APIs expose
 pub use plexspaces_common::{RequestContext, RequestContextError, RequestContextExt};
 pub use plexspaces_facet::FacetManager;
-pub use plexspaces_locks::{LockError, LockManager, LockResult};
+pub use plexspaces_keyvalue::locks::{LockError, LockManager, LockResult};
 pub use plexspaces_proto::actor::v1::ActorSpawnSpec;
 pub use plexspaces_proto::common::v1::Message;
 pub use plexspaces_proto::locks::prv::{
     AcquireLockOptions, Lock, ReleaseLockOptions, RenewLockOptions,
 };
 pub use plexspaces_service_traits::{
-    ActorRef as ServiceTraitsActorRef, ActorStateChecker, ServiceLocatorBase,
+    ActorRef as ServiceTraitsActorRef, ActorStateChecker,
 };
-
-/// Core types module — re-exports all merged types so `crate::core::X` paths work.
-pub mod core;
 
 // ---------------------------------------------------------------------------
 // OTP-style behaviors (GenServer, GenEvent, GenStateMachine, Workflow)
 // ---------------------------------------------------------------------------
 /// OTP-style actor behaviors (GenServer, GenEvent, GenStateMachine, Workflow).
 pub mod behavior;
-pub use behavior::*;
+pub use behavior::{
+    EventHandler, GenEventBehavior, GenServer, GenStateMachineBehavior, MessageType,
+    MessageTypeExt, MockBehavior, StateHandler, Workflow,
+};
 
 // ---------------------------------------------------------------------------
 // Main actor module
 // ---------------------------------------------------------------------------
-mod r#mod;
-pub use r#mod::*;
+mod actor_instance;
 // ActorInstance is the runtime actor container; Actor (above) is the behavior trait.
-pub use r#mod::ActorInstance;
+pub use actor_instance::{ActorInstance, ActorState};
 
 // Resource management
 pub mod resource;
 
 // Actor reference (overrides ServiceTraitsActorRef with the full-featured version)
 pub mod actor_ref;
-pub use actor_ref::{ActorRef, ActorRefError};
+pub use actor_ref::{ActorRef, ActorRefError, ROUTING_FAILURE_REASONS};
 
 // High-level typed actor references
 pub mod typed_refs;
@@ -245,10 +245,6 @@ pub use typed_refs::{
     WorkflowRefError, DEFAULT_CALL_TIMEOUT, DEFAULT_FSM_TIMEOUT, DEFAULT_OPERATION_TIMEOUT,
     DEFAULT_RUN_TIMEOUT,
 };
-
-// TTL tests
-#[cfg(test)]
-mod actor_ref_ttl_tests;
 
 // Actor builder
 pub mod builder;
@@ -260,17 +256,29 @@ pub use actor_factory::ActorFactory;
 pub mod actor_factory_impl;
 pub use actor_factory_impl::ActorFactoryImpl;
 
-// Test stub for ServiceLocator
+#[cfg(test)]
+mod recording_sender;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_metrics;
+#[cfg(any(test, feature = "test-support"))]
+pub mod namespace_test_callers;
+
+// Test stub for ServiceLocator; never part of a production build.
+#[cfg(any(test, feature = "test-support"))]
 mod test_service_locator;
+#[cfg(any(test, feature = "test-support"))]
 pub use test_service_locator::TestServiceLocatorStub;
+#[cfg(any(test, feature = "test-support"))]
+mod test_object_registry;
+#[cfg(any(test, feature = "test-support"))]
+pub use test_object_registry::{in_memory_object_registry, in_memory_object_registry_with_clock};
 
 // Supervision tree implementation
 pub mod supervisor;
-pub use supervisor::*;
-
-// Proto-based supervisor builder
-pub mod supervisor_builder_proto;
-pub use supervisor_builder_proto::ProtoSupervisorBuilder;
+pub use supervisor::{
+    ChildCount, ChildInfo, RestartPolicy, SupervisedChild, SupervisionStrategy, Supervisor,
+    SupervisorBuilder, SupervisorError, SupervisorEvent, SupervisorEventType,
+};
 
 // Child specification module
 pub mod child_spec;
@@ -282,7 +290,7 @@ pub mod parallel;
 // Re-export SupervisorStats from proto (for public API)
 pub use plexspaces_proto::supervision::v1::SupervisorStats;
 
-// Process groups (merged from plexspaces-process-groups)
+// Process groups
 pub mod process_groups;
 pub use process_groups::{ProcessGroupError, ProcessGroupRegistry};
 

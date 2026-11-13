@@ -24,7 +24,10 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
 
-/// Run an mTLS-wrapped axum server until the listener is dropped or an I/O error occurs.
+/// Run an mTLS-wrapped axum server until `stop` completes.
+///
+/// `stop` ends only the accepting; connections already accepted run on their own tasks until they
+/// close. The caller bounds the wait for them (the node ends its serve future with the shutdown).
 ///
 /// Each accepted TCP connection is upgraded to TLS (client cert required), then
 /// driven as an HTTP/2-or-1.1 connection by `hyper_util`.
@@ -32,9 +35,15 @@ pub async fn serve_tls(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     mut make_service: IntoMakeServiceWithConnectInfo<axum::Router, SocketAddr>,
+    stop: impl std::future::Future<Output = ()>,
 ) -> io::Result<()> {
+    tokio::pin!(stop);
     loop {
-        let (tcp_stream, remote_addr) = match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = &mut stop => return Ok(()),
+        };
+        let (tcp_stream, remote_addr) = match accepted {
             Ok(v) => v,
             Err(e) => {
                 // Non-fatal I/O errors (e.g., "connection reset by peer") — keep looping.

@@ -7,6 +7,7 @@
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
     use plexspaces_facet::Facet;
+    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -44,6 +45,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
@@ -51,7 +53,7 @@ mod sqlite_tests {
 
         // Attach
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -74,7 +76,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify entries exist BEFORE detach
-        let entries_before_detach = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_before_detach = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries before detach: {}", entries_before_detach.len());
         assert_eq!(
             entries_before_detach.len(),
@@ -86,7 +88,7 @@ mod sqlite_tests {
         facet.on_detach(actor_id).await.unwrap();
 
         // Verify entries still exist AFTER detach
-        let entries_after_detach = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_detach = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after detach: {}", entries_after_detach.len());
         assert_eq!(
             entries_after_detach.len(),
@@ -99,12 +101,12 @@ mod sqlite_tests {
 
         // Attach should trigger replay
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify entries still exist after reattach
-        let entries_after_reattach = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_reattach = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after reattach: {}", entries_after_reattach.len());
         assert_eq!(
             entries_after_reattach.len(),
@@ -124,13 +126,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "test-actor-checkpoint-isolation";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -161,7 +164,7 @@ mod sqlite_tests {
                     metadata: Default::default(),
                     state_schema_version: 1,
                 };
-                storage.save_checkpoint(&checkpoint).await.unwrap();
+                storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
             }
         }
 
@@ -169,14 +172,14 @@ mod sqlite_tests {
 
         // Verify checkpoint exists
         // Note: Automatic checkpointing at sequence 200 (checkpoint_interval=50) will create a checkpoint
-        let checkpoint = storage.get_latest_checkpoint(actor_id).await.unwrap();
+        let checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
         assert!(
             checkpoint.sequence >= 100,
             "Checkpoint should be at sequence >= 100"
         );
 
         // Verify all entries exist
-        let all_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let all_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("All entries: {}", all_entries.len());
         assert_eq!(
             all_entries.len(),
@@ -190,12 +193,12 @@ mod sqlite_tests {
         // Create new facet
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify entries still exist after restart
-        let entries_after_restart = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_restart = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after restart: {}", entries_after_restart.len());
         assert_eq!(
             entries_after_restart.len(),
@@ -204,7 +207,7 @@ mod sqlite_tests {
         );
 
         // Verify checkpoint still exists
-        let checkpoint_after_restart = storage.get_latest_checkpoint(actor_id).await.unwrap();
+        let checkpoint_after_restart = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
         assert_eq!(
             checkpoint_after_restart.sequence, checkpoint.sequence,
             "Checkpoint should persist after restart"
@@ -222,6 +225,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet1 = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
@@ -229,7 +233,7 @@ mod sqlite_tests {
 
         // Attach and write entries
         facet1
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -251,14 +255,14 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify entries
-        let entries1 = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries1 = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries1.len(), 6, "Should have 6 entries");
 
         // Detach
         facet1.on_detach(actor_id).await.unwrap();
 
         // Verify entries still exist
-        let entries2 = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries2 = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries2.len(),
             6,
@@ -268,12 +272,12 @@ mod sqlite_tests {
         // Create new facet and reattach
         let mut facet2 = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         facet2
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify entries still exist
-        let entries3 = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries3 = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries3.len(),
             6,

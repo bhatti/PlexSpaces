@@ -84,6 +84,9 @@ impl ConfigError {
 ///
 /// ## Usage
 /// ```rust
+/// use plexspaces_node::config::ConfigBootstrap;
+/// use serde::Deserialize;
+///
 /// #[derive(Deserialize, Default)]
 /// struct MyConfig {
 ///     port: u16,
@@ -208,8 +211,18 @@ impl ConfigBootstrap {
     ///
     /// ## Examples
     /// ```rust
+    /// use plexspaces_node::config::{ConfigBootstrap, ConfigError};
+    /// use serde::Deserialize;
+    ///
+    /// #[derive(Deserialize, Default)]
+    /// struct MyConfig {
+    ///     port: Option<u16>,
+    ///     host: Option<String>,
+    /// }
+    ///
     /// // Load from MY_APP_PORT, MY_APP_HOST, etc.
     /// let config = ConfigBootstrap::load_from_env_with_prefix::<MyConfig>("MY_APP")?;
+    /// # Ok::<(), ConfigError>(())
     /// ```
     pub fn load_from_env_with_prefix<T: DeserializeOwned>(prefix: &str) -> Result<T, ConfigError> {
         use config::{Config, Environment};
@@ -217,9 +230,9 @@ impl ConfigBootstrap {
         let config = Config::builder()
             .add_source(
                 Environment::with_prefix(prefix)
+                    .prefix_separator("_")
                     .separator("__")
-                    .try_parsing(true)
-                    .list_separator(","),
+                    .try_parsing(true),
             )
             .build()
             .map_err(|e| {
@@ -309,5 +322,17 @@ mod tests {
 
         // Cleanup
         fs::remove_file(&temp_file).ok();
+    }
+
+    #[test]
+    fn test_load_from_env_with_prefix_uses_single_underscore_after_prefix() {
+        std::env::set_var("BOOTSTRAP_PREFIX_TEST_PORT", "9090");
+        std::env::set_var("BOOTSTRAP_PREFIX_TEST_HOST", "example.org");
+
+        let config: TestConfig =
+            ConfigBootstrap::load_from_env_with_prefix("BOOTSTRAP_PREFIX_TEST").unwrap();
+
+        assert_eq!(config.port, 9090);
+        assert_eq!(config.host, "example.org");
     }
 }

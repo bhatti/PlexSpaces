@@ -3,8 +3,6 @@
 # Deploys 3 bank account instances under a supervisor.
 # Each account has its own durable state (balance, transactions).
 
-tenant_id = "default"
-
 [supervisor]
 strategy = "one_for_one"
 max_restarts = 10
@@ -13,7 +11,6 @@ max_restart_window_seconds = 60
 # Alice's account
 [[supervisor.children]]
 name = "account-alice"
-tenant_id = "default"
 actor_type = "bank_account_wasm"
 role = "account-alice"
 restart = "permanent"

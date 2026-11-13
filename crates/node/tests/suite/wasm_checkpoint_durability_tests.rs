@@ -32,9 +32,15 @@
 
 #[cfg(test)]
 mod tests {
-    use plexspaces_actor::journal_storage::{Checkpoint, JournalStorage};
+    use plexspaces_proto::v1::journaling::Checkpoint;
+    use plexspaces_service_traits::JournalStorage;
     use plexspaces_actor::ActorId;
     use plexspaces_journaling::sql::SqliteJournalStorage;
+    use plexspaces_common::{RequestContext, RequestContextExt};
+
+    fn test_ctx() -> RequestContext {
+        RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string())
+    }
 
     fn canonical_actor_id(name: &str) -> String {
         ActorId::new(name, "gen_server", "default", "test-node")
@@ -86,13 +92,13 @@ mod tests {
         };
 
         storage
-            .save_checkpoint(&checkpoint)
+            .save_checkpoint(&test_ctx(), &checkpoint)
             .await
             .expect("Failed to save checkpoint");
 
         // Load checkpoint
         let loaded = storage
-            .get_latest_checkpoint(&actor_id)
+            .get_latest_checkpoint(&test_ctx(), &actor_id)
             .await
             .expect("Failed to load checkpoint");
 
@@ -124,7 +130,7 @@ mod tests {
             state_schema_version: 1,
             metadata: std::collections::HashMap::new(),
         };
-        storage.save_checkpoint(&checkpoint1).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint1).await.unwrap();
 
         // Save updated checkpoint with balance 500
         let checkpoint2 = Checkpoint {
@@ -136,10 +142,10 @@ mod tests {
             state_schema_version: 1,
             metadata: std::collections::HashMap::new(),
         };
-        storage.save_checkpoint(&checkpoint2).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint2).await.unwrap();
 
         // Load latest should return balance 500
-        let loaded = storage.get_latest_checkpoint(&actor_id).await.unwrap();
+        let loaded = storage.get_latest_checkpoint(&test_ctx(), &actor_id).await.unwrap();
         let state: serde_json::Value = serde_json::from_slice(&loaded.state_data).unwrap();
         assert_eq!(state["balance"], 500);
     }
@@ -152,12 +158,12 @@ mod tests {
             .expect("Failed to create storage");
 
         let result = storage
-            .get_latest_checkpoint(&canonical_actor_id("nonexistent-actor"))
+            .get_latest_checkpoint(&test_ctx(), &canonical_actor_id("nonexistent-actor"))
             .await;
 
         assert!(result.is_err());
         match result {
-            Err(plexspaces_actor::journal_storage::JournalError::CheckpointNotFound(_)) => {
+            Err(plexspaces_service_traits::JournalError::CheckpointNotFound(_)) => {
                 // Expected error
             }
             Err(e) => panic!("Expected CheckpointNotFound, got: {:?}", e),
@@ -182,7 +188,7 @@ mod tests {
             state_schema_version: 1,
             metadata: std::collections::HashMap::new(),
         };
-        storage.save_checkpoint(&alice_checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &alice_checkpoint).await.unwrap();
 
         // Save checkpoint for Bob with balance 500
         let bob_checkpoint = Checkpoint {
@@ -194,11 +200,11 @@ mod tests {
             state_schema_version: 1,
             metadata: std::collections::HashMap::new(),
         };
-        storage.save_checkpoint(&bob_checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &bob_checkpoint).await.unwrap();
 
         // Load Alice's checkpoint
         let alice_loaded = storage
-            .get_latest_checkpoint(&canonical_actor_id("account-alice"))
+            .get_latest_checkpoint(&test_ctx(), &canonical_actor_id("account-alice"))
             .await
             .unwrap();
         let alice_state: serde_json::Value =
@@ -207,11 +213,50 @@ mod tests {
 
         // Load Bob's checkpoint
         let bob_loaded = storage
-            .get_latest_checkpoint(&canonical_actor_id("account-bob"))
+            .get_latest_checkpoint(&test_ctx(), &canonical_actor_id("account-bob"))
             .await
             .unwrap();
         let bob_state: serde_json::Value = serde_json::from_slice(&bob_loaded.state_data).unwrap();
         assert_eq!(bob_state["balance"], 500);
+    }
+
+    /// Test: Same actor id under two tenants keeps separate checkpoints
+    #[tokio::test]
+    async fn test_same_actor_id_isolated_per_tenant() {
+        let storage = SqliteJournalStorage::new(":memory:")
+            .await
+            .expect("Failed to create storage");
+        let actor_id = canonical_actor_id("shared-name");
+        let tenant_a = RequestContext::new_without_auth("tenant-a".to_string(), "default".to_string());
+        let tenant_b = RequestContext::new_without_auth("tenant-b".to_string(), "default".to_string());
+
+        for (ctx, balance) in [(&tenant_a, 100), (&tenant_b, 900)] {
+            storage
+                .save_checkpoint(
+                    ctx,
+                    &Checkpoint {
+                        actor_id: actor_id.clone(),
+                        sequence: 1,
+                        timestamp: None,
+                        state_data: format!(r#"{{"balance":{}}}"#, balance).into_bytes(),
+                        compression: 0,
+                        state_schema_version: 1,
+                        metadata: std::collections::HashMap::new(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        for (ctx, balance) in [(&tenant_a, 100), (&tenant_b, 900)] {
+            let loaded = storage.get_latest_checkpoint(ctx, &actor_id).await.unwrap();
+            let state: serde_json::Value = serde_json::from_slice(&loaded.state_data).unwrap();
+            assert_eq!(state["balance"], balance);
+        }
+
+        // A tenant that never saved sees nothing.
+        let tenant_c = RequestContext::new_without_auth("tenant-c".to_string(), "default".to_string());
+        assert!(storage.get_latest_checkpoint(&tenant_c, &actor_id).await.is_err());
     }
 
     /// Test: State schema versioning
@@ -233,7 +278,7 @@ mod tests {
             state_schema_version: 1,
             metadata: std::collections::HashMap::new(),
         };
-        storage.save_checkpoint(&checkpoint_v1).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint_v1).await.unwrap();
 
         // Upgrade to v2 checkpoint with additional fields
         let checkpoint_v2 = Checkpoint {
@@ -245,10 +290,10 @@ mod tests {
             state_schema_version: 2,
             metadata: std::collections::HashMap::new(),
         };
-        storage.save_checkpoint(&checkpoint_v2).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint_v2).await.unwrap();
 
         // Load and verify version 2
-        let loaded = storage.get_latest_checkpoint(&actor_id).await.unwrap();
+        let loaded = storage.get_latest_checkpoint(&test_ctx(), &actor_id).await.unwrap();
         assert_eq!(loaded.state_schema_version, 2);
 
         let state: serde_json::Value = serde_json::from_slice(&loaded.state_data).unwrap();
@@ -293,10 +338,10 @@ mod tests {
             state_schema_version: 1,
             metadata: std::collections::HashMap::new(),
         };
-        storage.save_checkpoint(&checkpoint).await.unwrap();
+        storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
 
         // Load and verify
-        let loaded = storage.get_latest_checkpoint(&actor_id).await.unwrap();
+        let loaded = storage.get_latest_checkpoint(&test_ctx(), &actor_id).await.unwrap();
         assert_eq!(loaded.state_data.len(), state_bytes.len());
 
         let loaded_state: serde_json::Value = serde_json::from_slice(&loaded.state_data).unwrap();
@@ -308,9 +353,15 @@ mod tests {
 /// Integration tests that simulate WASM actor restart scenarios
 #[cfg(test)]
 mod restart_scenario_tests {
-    use plexspaces_actor::journal_storage::{Checkpoint, JournalStorage};
+    use plexspaces_proto::v1::journaling::Checkpoint;
+    use plexspaces_service_traits::JournalStorage;
     use plexspaces_actor::ActorId;
     use plexspaces_journaling::sql::SqliteJournalStorage;
+    use plexspaces_common::{RequestContext, RequestContextExt};
+
+    fn test_ctx() -> RequestContext {
+        RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string())
+    }
 
     fn canonical_actor_id(name: &str) -> String {
         ActorId::new(name, "gen_server", "default", "test-node")
@@ -337,7 +388,7 @@ mod restart_scenario_tests {
         // === PHASE 1: First run (fresh start) ===
 
         // Simulate actor init - no checkpoint exists
-        let init_result = storage.get_latest_checkpoint(&actor_id).await;
+        let init_result = storage.get_latest_checkpoint(&test_ctx(), &actor_id).await;
         assert!(
             init_result.is_err(),
             "Should have no checkpoint on first run"
@@ -363,7 +414,7 @@ mod restart_scenario_tests {
             metadata: std::collections::HashMap::new(),
         };
         storage
-            .save_checkpoint(&checkpoint)
+            .save_checkpoint(&test_ctx(), &checkpoint)
             .await
             .expect("Failed to save checkpoint on shutdown");
 
@@ -371,7 +422,7 @@ mod restart_scenario_tests {
 
         // Simulate actor init - checkpoint should exist
         let loaded_checkpoint = storage
-            .get_latest_checkpoint(&actor_id)
+            .get_latest_checkpoint(&test_ctx(), &actor_id)
             .await
             .expect("Should have checkpoint after restart");
 
@@ -410,12 +461,12 @@ mod restart_scenario_tests {
             metadata: std::collections::HashMap::new(),
         };
         storage
-            .save_checkpoint(&updated_checkpoint)
+            .save_checkpoint(&test_ctx(), &updated_checkpoint)
             .await
             .expect("Failed to save updated checkpoint");
 
         // Verify final state
-        let final_checkpoint = storage.get_latest_checkpoint(&actor_id).await.unwrap();
+        let final_checkpoint = storage.get_latest_checkpoint(&test_ctx(), &actor_id).await.unwrap();
         let final_state: serde_json::Value =
             serde_json::from_slice(&final_checkpoint.state_data).unwrap();
         assert_eq!(final_state["balance"], 1300);
@@ -433,7 +484,7 @@ mod restart_scenario_tests {
         let alice_actor_id = "account-alice//account::default@node";
         let alice_state = serde_json::json!({"balance": 1000, "name": "alice"});
         storage
-            .save_checkpoint(&Checkpoint {
+            .save_checkpoint(&test_ctx(), &Checkpoint {
                 actor_id: alice_actor_id.to_string(),
                 sequence: 1,
                 timestamp: None,
@@ -449,7 +500,7 @@ mod restart_scenario_tests {
         let bob_actor_id = "account-bob//account::default@node";
         let bob_state = serde_json::json!({"balance": 500, "name": "bob"});
         storage
-            .save_checkpoint(&Checkpoint {
+            .save_checkpoint(&test_ctx(), &Checkpoint {
                 actor_id: bob_actor_id.to_string(),
                 sequence: 1,
                 timestamp: None,
@@ -465,7 +516,7 @@ mod restart_scenario_tests {
         let charlie_actor_id = "account-charlie//account::default@node";
         let charlie_state = serde_json::json!({"balance": 250, "name": "charlie"});
         storage
-            .save_checkpoint(&Checkpoint {
+            .save_checkpoint(&test_ctx(), &Checkpoint {
                 actor_id: charlie_actor_id.to_string(),
                 sequence: 1,
                 timestamp: None,
@@ -480,7 +531,7 @@ mod restart_scenario_tests {
         // Simulate restart - all accounts should restore independently
         let alice_restored: serde_json::Value = serde_json::from_slice(
             &storage
-                .get_latest_checkpoint(alice_actor_id)
+                .get_latest_checkpoint(&test_ctx(), alice_actor_id)
                 .await
                 .unwrap()
                 .state_data,
@@ -488,7 +539,7 @@ mod restart_scenario_tests {
         .unwrap();
         let bob_restored: serde_json::Value = serde_json::from_slice(
             &storage
-                .get_latest_checkpoint(bob_actor_id)
+                .get_latest_checkpoint(&test_ctx(), bob_actor_id)
                 .await
                 .unwrap()
                 .state_data,
@@ -496,7 +547,7 @@ mod restart_scenario_tests {
         .unwrap();
         let charlie_restored: serde_json::Value = serde_json::from_slice(
             &storage
-                .get_latest_checkpoint(charlie_actor_id)
+                .get_latest_checkpoint(&test_ctx(), charlie_actor_id)
                 .await
                 .unwrap()
                 .state_data,

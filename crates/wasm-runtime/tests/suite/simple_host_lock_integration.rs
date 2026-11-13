@@ -11,7 +11,7 @@
 #[cfg(feature = "component-model")]
 mod tests {
     use plexspaces_actor::ActorId;
-    use plexspaces_locks::sql::SqliteLockManager;
+    use plexspaces_keyvalue::locks::sql::SqlLockManager;
     use plexspaces_proto::locks::prv::Lock as ProtoLock;
     use plexspaces_wasm_runtime::simple_component_host::plexspaces::actor::host_locks::Host;
     use plexspaces_wasm_runtime::simple_component_host::SimpleHostImpl;
@@ -20,7 +20,7 @@ mod tests {
     use std::sync::Arc;
 
     async fn create_simple_host_with_lock_manager() -> SimpleHostImpl {
-        let lock_manager = Arc::new(SqliteLockManager::new(":memory:").await.unwrap());
+        let lock_manager = Arc::new(SqlLockManager::new_sqlite("sqlite::memory:").await.unwrap());
         let actor_id = ActorId::new("test-actor", "test-type", "test-ns", "test-node").unwrap();
         let host_functions = Arc::new(HostFunctions::new());
         SimpleHostImpl::with_services(actor_id, host_functions, None, Some(lock_manager), None)

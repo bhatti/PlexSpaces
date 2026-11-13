@@ -507,99 +507,6 @@ func (pg *ProcessGroups) First(group string) (string, error) {
 	return members[0], nil
 }
 
-// Object Registry
-
-type ObjectRegistration struct {
-	ObjectID       string
-	ObjectType     string
-	GRPCAddress    string
-	ObjectCategory string
-	TenantID       string
-	Namespace      string
-	Capabilities   []string
-	Labels         []string
-	HealthStatus   string
-	CreatedAt      uint64
-	UpdatedAt      uint64
-	LastHeartbeat  *uint64
-	Alias          *string
-}
-
-type Registry struct{}
-
-func (r *Registry) Register(reg ObjectRegistration) error {
-	reqBytes := encodeRegisterRequest(reg)
-	return checkError(hostRegistryRegister(string(reqBytes)))
-}
-
-func (r *Registry) Unregister(objectID string, objectType int32, tenantID, namespace string) error {
-	reqBytes := encodeUnregisterRequest(objectID, objectType, tenantID, namespace)
-	return checkError(hostRegistryUnregister(string(reqBytes)))
-}
-
-func (r *Registry) Lookup(objectID string, objectType int32, tenantID, namespace string) (*ObjectRegistration, error) {
-	reqBytes := encodeLookupRequest(objectID, objectType, tenantID, namespace, "")
-	result := hostRegistryLookup(string(reqBytes))
-	if isHostError(result) {
-		return nil, &HostError{result}
-	}
-	if result == "" {
-		return nil, nil
-	}
-	reg, found := decodeLookupResponse([]byte(result))
-	if !found {
-		return nil, nil
-	}
-	return reg, nil
-}
-
-func (r *Registry) LookupByAlias(alias string) (*ObjectRegistration, error) {
-	result := hostRegistryLookupByAlias(alias)
-	if isHostError(result) {
-		return nil, &HostError{result}
-	}
-	if result == "" {
-		return nil, nil
-	}
-	reg, found := decodeLookupResponse([]byte(result))
-	if !found {
-		return nil, nil
-	}
-	return reg, nil
-}
-
-type DiscoverOptions struct {
-	ObjectType     int32
-	ObjectCategory string
-	TenantID       string
-	Namespace      string
-	Capabilities   []string
-	Labels         []string
-	PageSize       int32
-}
-
-func (r *Registry) Discover(opts DiscoverOptions) ([]ObjectRegistration, error) {
-	pageSize := opts.PageSize
-	if pageSize == 0 {
-		pageSize = 100
-	}
-	reqBytes := encodeDiscoverRequest(opts.ObjectType, opts.ObjectCategory,
-		opts.TenantID, opts.Namespace, opts.Capabilities, opts.Labels, pageSize)
-	result := hostRegistryDiscover(string(reqBytes))
-	if isHostError(result) {
-		return nil, &HostError{result}
-	}
-	if result == "" {
-		return nil, nil
-	}
-	return decodeDiscoverResponse([]byte(result)), nil
-}
-
-func (r *Registry) Heartbeat(objectID string, objectType int32, tenantID, namespace string) error {
-	reqBytes := encodeHeartbeatRequest(objectID, objectType, tenantID, namespace)
-	return checkError(hostRegistryHeartbeat(string(reqBytes)))
-}
-
 // Channel
 
 type Channel struct {
@@ -978,10 +885,18 @@ type ApplicationMetrics struct {
 type ApplicationStatus struct {
 	ApplicationID      string
 	ApplicationName    string
+	TenantID           string
 	ApplicationVersion string
 	StatusCode         string
-	NodeID             string
-	NodeAddress        string
+	// Namespace is the namespace the application is registered under (field 8 of ApplicationInfo).
+	Namespace string
+	// Metrics is the application's metrics (supervisor_count included); nil when the response
+	// carries none.
+	Metrics *ApplicationMetrics
+	// Error is the server's error text (for example "Application not found"); empty when none.
+	Error       string
+	NodeID      string
+	NodeAddress string
 }
 
 func (h *Host) ApplicationMetricsAdd(applicationID string, metrics any) (ApplicationMetrics, error) {

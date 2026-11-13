@@ -2,7 +2,15 @@
 # Copyright (C) 2026 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
 # Dockerfile for PlexSpaces - Framework-only with hybrid backends
-# Variation 3: SQLite for journaling, Redis for channel/tuplespace
+# Variation 3: SQLite for the shared database (journaling), Redis for channels
+#
+# Build: docker build -f Dockerfile.hybrid -t plexspaces:hybrid .
+# Run:   docker run -e PLEXSPACES_REDIS_URL=redis://host:6379 \
+#          -e PLEXSPACES_JWT_PRIVATE_KEY_FILE=/app/jwt/jwt-es256.pem \
+#          -v "$PWD/jwt-es256.pem:/app/jwt/jwt-es256.pem:ro" plexspaces:hybrid
+#
+# The binary is `plexspaces` (the `[[bin]]` of crates/cli) and the release config is
+# config/release.yaml, which reads its backends from the environment (see the ENV block).
 
 # Stage 1: Builder
 # Pin Rust version: rust:1-bookworm currently provides 1.93.0 (matches rust-toolchain.toml)
@@ -29,24 +37,20 @@ RUN apt-get update && apt-get install -y \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy dependency files first (for better caching - cached unless Cargo.toml/Cargo.lock changes)
+# Workspace members and sources (the same set the main Dockerfile copies)
 COPY Cargo.toml Cargo.lock ./
-
-# Copy SDKs (workspace members required for cargo build, but not needed at runtime)
-COPY sdks/ ./sdks/
-
-# Copy all crates (includes pre-generated proto files in crates/proto/src/generated/)
-# .dockerignore excludes examples/, tests/, etc. to minimize cache invalidation
-# Proto-generated Rust files are checked into git, so no need to run buf generate
+COPY build.rs ./
+COPY src/ ./src/
+COPY db/ ./db/
 COPY crates/ ./crates/
+COPY sdks/ ./sdks/
+COPY wit/ ./wit/
 
-# Build plexspaces-node
-# Docker will cache this layer unless source code or dependencies changed
-# Cache-busting: Force rebuild by touching a file (increment version to bust cache)
-# Version: 2026-02-06-v1.0 (updated after fixing bindgen type resolution errors)
-RUN echo "Build cache version: 2026-02-06-v1.0" > /tmp/build_version.txt && cat /tmp/build_version.txt
+# Default release configuration, copied into the runtime image below
+COPY config/release.yaml ./config/release.yaml
 
-RUN cargo build --release -p plexspaces-node
+# Build the CLI, whose binary is `plexspaces`
+RUN cargo build --release -p plexspaces-cli --bin plexspaces
 
 # Stage 2: Runtime
 FROM debian:bookworm-slim
@@ -56,6 +60,7 @@ RUN apt-get update && apt-get install -y \
     libssl3 \
     ca-certificates \
     curl \
+    netcat-openbsd \
     sqlite3 \
     && rm -rf /var/lib/apt/lists/*
 
@@ -69,26 +74,40 @@ RUN useradd -m -u 1000 plexspaces
 
 WORKDIR /app
 
-# Copy binary
-COPY --from=builder /app/target/release/plexspaces-node ./plexspaces-node
+COPY --from=builder /app/target/release/plexspaces /usr/local/bin/plexspaces
 
 # Create directories
-RUN mkdir -p /app/config /app/data && chown -R plexspaces:plexspaces /app
+RUN mkdir -p /app/config /app/data /app/data/blob /app/certs && chown -R plexspaces:plexspaces /app
+
+COPY --from=builder /app/config/release.yaml /app/config/release.yaml
+RUN chown plexspaces:plexspaces /app/config/release.yaml
 
 USER plexspaces
 
-EXPOSE 9001
+EXPOSE 8000
 
-# Hybrid configuration: SQLite for journaling, Redis for channel/tuplespace
-ENV PLEXSPACES_JOURNALING_BACKEND=sqlite
-ENV PLEXSPACES_JOURNALING_SQLITE_PATH=/app/data/journal.db
-ENV PLEXSPACES_CHANNEL_BACKEND=redis
-ENV PLEXSPACES_TUPLESPACE_BACKEND=redis
-# Note: Redis URLs should be provided via environment variables
+# Core node config (the same variables the main Dockerfile sets)
+ENV PLEXSPACES_RELEASE_CONFIG_PATH=/app/config/release.yaml
+ENV PLEXSPACES_NODE_ID=node1
+ENV PLEXSPACES_LISTEN_ADDR=0.0.0.0:8000
+ENV PLEXSPACES_BASE_DIR=/app/data
+
+# Hybrid configuration, as config/release.yaml reads it: the shared database, locks, key-value
+# and tuple spaces stay on SQLite files under /app/data (the release config's defaults), and
+# channels use Redis. The Redis URL comes from PLEXSPACES_REDIS_URL at run time.
+ENV CHANNEL_BACKEND=redis
+# To put the tuple spaces on Redis too, mount a release config whose `tuplespace_provider` is
+# `provider_type: redis` with a `redis: {url: ...}` block and point
+# PLEXSPACES_RELEASE_CONFIG_PATH at it; the shipped file's TUPLESPACE_BACKEND only selects
+# between sqlite and postgres.
+
+# Authentication is ON in this image (it does not set PLEXSPACES_DISABLE_AUTH): the node
+# refuses to start without an ES256 key, so set PLEXSPACES_JWT_PRIVATE_KEY_FILE (or
+# PLEXSPACES_JWT_PRIVATE_KEY) as in the run example above.
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD grpc_health_probe -addr=:9001 -service=readiness || exit 1
+    CMD grpc_health_probe -addr=:8000 -service=readiness || nc -z localhost 8000 || exit 1
 
-ENTRYPOINT ["./plexspaces-node"]
-CMD ["--config", "/app/config/node.toml"]
+ENTRYPOINT ["plexspaces", "start"]
+CMD ["--node-id", "node1", "--listen-addr", "0.0.0.0:8000", "--release-config", "/app/config/release.yaml"]

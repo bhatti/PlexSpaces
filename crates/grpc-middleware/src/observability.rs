@@ -39,7 +39,7 @@ use prometheus::{Encoder, Registry, TextEncoder};
 use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 /// Observability errors
 #[derive(Debug, Error)]
@@ -124,24 +124,29 @@ impl ObservabilityManager {
     /// * `fields` - Additional structured fields
     pub fn log_with_context(
         &self,
-        level: LogLevel,
+        level: tracing::Level,
         message: &str,
         tenant_id: &str,
         fields: HashMap<String, String>,
     ) {
         match level {
-            LogLevel::Debug => {
+            tracing::Level::TRACE => {
+                if tracing::enabled!(tracing::Level::TRACE) {
+                    trace!(tenant_id = %tenant_id, ?fields, "{}", message);
+                }
+            }
+            tracing::Level::DEBUG => {
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     debug!(tenant_id = %tenant_id, ?fields, "{}", message);
                 }
             }
-            LogLevel::Info => {
+            tracing::Level::INFO => {
                 info!(tenant_id = %tenant_id, ?fields, "{}", message);
             }
-            LogLevel::Warn => {
+            tracing::Level::WARN => {
                 warn!(tenant_id = %tenant_id, ?fields, "{}", message);
             }
-            LogLevel::Error => {
+            tracing::Level::ERROR => {
                 error!(tenant_id = %tenant_id, ?fields, "{}", message);
             }
         }
@@ -157,19 +162,6 @@ impl Default for ObservabilityManager {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Log levels
-#[derive(Debug, Clone, Copy)]
-pub enum LogLevel {
-    /// Detailed diagnostic information
-    Debug,
-    /// General operational events
-    Info,
-    /// Non-critical issues that may need attention
-    Warn,
-    /// Critical failures requiring immediate action
-    Error,
 }
 
 /// HTTP handler for Prometheus metrics endpoint
@@ -213,7 +205,7 @@ mod tests {
         fields.insert("key1".to_string(), "value1".to_string());
 
         // Should not panic
-        manager.log_with_context(LogLevel::Info, "test message", "tenant-123", fields);
+        manager.log_with_context(tracing::Level::INFO, "test message", "tenant-123", fields);
     }
 
     #[test]

@@ -107,29 +107,32 @@ mod tests {
 
         // ACT
         let timestamp1 = messaging.now().await;
-        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-        let timestamp2 = messaging.now().await;
+        // The host reads the wall clock in milliseconds: yield until it ticks over.
+        let mut timestamp2 = messaging.now().await;
+        while timestamp2 <= timestamp1 {
+            tokio::task::yield_now().await;
+            timestamp2 = messaging.now().await;
+        }
 
         // ASSERT
         assert!(timestamp2 > timestamp1, "timestamp should increase");
         assert!(timestamp1 > 0, "timestamp should be positive");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_messaging_impl_sleep() {
         // ARRANGE
         let actor_id = ActorId::new("test-actor", "test-type", "test-ns", "test-node").unwrap();
         let host_functions = create_test_host_functions();
         let mut messaging = MessagingImpl::new(actor_id, host_functions);
 
-        // ACT: Sleep for 50ms
-        let start = std::time::Instant::now();
+        // ACT: Sleep for 50ms on the paused clock
+        let start = tokio::time::Instant::now();
         messaging.sleep(50).await;
         let duration = start.elapsed();
 
-        // ASSERT: Should sleep approximately 50ms (allow some tolerance)
-        assert!(duration.as_millis() >= 45, "should sleep at least 45ms");
-        assert!(duration.as_millis() <= 100, "should not sleep too long");
+        // ASSERT: The paused clock advances exactly to the sleep deadline
+        assert_eq!(duration, std::time::Duration::from_millis(50));
     }
 
     #[tokio::test]
@@ -281,7 +284,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_messaging_impl_ask_timeout() {
         // ARRANGE: Create mock sender that simulates timeout
         use plexspaces_wasm_runtime::MessageSender;
@@ -418,7 +421,7 @@ mod tests {
     async fn test_channels_impl_send_to_queue() {
         // ARRANGE
         let host_functions = create_test_host_functions();
-        let mut channels = ChannelsImpl::new(host_functions);
+        let channels = ChannelsImpl::new(host_functions);
 
         // ACT: Test send_to_queue
         let result = channels
@@ -437,7 +440,7 @@ mod tests {
     async fn test_channels_impl_receive_from_queue() {
         // ARRANGE
         let host_functions = create_test_host_functions();
-        let mut channels = ChannelsImpl::new(host_functions);
+        let channels = ChannelsImpl::new(host_functions);
 
         // ACT: Test receive_from_queue (with timeout 0 = poll immediately)
         let result = channels
@@ -456,7 +459,7 @@ mod tests {
     async fn test_channels_impl_publish_to_topic() {
         // ARRANGE
         let host_functions = create_test_host_functions();
-        let mut channels = ChannelsImpl::new(host_functions);
+        let channels = ChannelsImpl::new(host_functions);
 
         // ACT: Test publish_to_topic
         let result = channels
@@ -469,6 +472,75 @@ mod tests {
             result.is_err(),
             "publish_to_topic should fail without channel service"
         );
+    }
+
+    /// `ChannelsImpl` on a real channel service, deployed for tenant `tenant-1` / `ns-1`.
+    fn channels_on_real_service() -> ChannelsImpl {
+        let service = Arc::new(plexspaces_channel::ChannelServiceImpl::new());
+        let host_functions = HostFunctions::with_channel_service(service)
+            .with_tenant("tenant-1".to_string(), "ns-1".to_string());
+        ChannelsImpl::new(Arc::new(host_functions))
+    }
+
+    #[tokio::test]
+    async fn test_channels_impl_send_then_receive_with_poll_and_timeout() {
+        let mut channels = channels_on_real_service();
+
+        // timeout-ms = 0 polls: an empty queue answers immediately.
+        assert!(channels
+            .channel_receive(String::new(), "jobs".to_string(), 0)
+            .await
+            .unwrap()
+            .is_none());
+
+        channels
+            .channel_send(String::new(), "jobs".to_string(), "job".to_string(), b"payload".to_vec())
+            .await
+            .unwrap();
+        let message = channels
+            .channel_receive(String::new(), "jobs".to_string(), 0)
+            .await
+            .unwrap()
+            .expect("message");
+        assert_eq!((message.msg_type.as_str(), message.payload.as_slice()), ("job", &b"payload"[..]));
+        // Consumed: a second receive finds nothing.
+        assert!(channels
+            .channel_receive(String::new(), "jobs".to_string(), 0)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn test_channels_impl_ack_nack_and_subscribe_are_refused_not_faked() {
+        let mut channels = channels_on_real_service();
+        channels
+            .channel_send(String::new(), "jobs".to_string(), "job".to_string(), vec![1])
+            .await
+            .unwrap();
+        let message = channels
+            .channel_receive(String::new(), "jobs".to_string(), 0)
+            .await
+            .unwrap()
+            .expect("message");
+
+        let ack = channels
+            .channel_ack(String::new(), "jobs".to_string(), message.id.clone())
+            .await
+            .unwrap_err();
+        assert!(ack.contains("not-supported"), "{ack}");
+        let nack = channels
+            .channel_nack(String::new(), "jobs".to_string(), message.id, true)
+            .await
+            .unwrap_err();
+        assert!(nack.contains("not-supported"), "{nack}");
+        let subscribe = channels
+            .channel_subscribe(String::new(), "events".to_string(), String::new())
+            .await
+            .unwrap_err();
+        assert!(subscribe.contains("not-supported"), "{subscribe}");
+        let unsubscribe = channels.channel_unsubscribe("any".to_string()).await.unwrap_err();
+        assert!(unsubscribe.contains("not-supported"), "{unsubscribe}");
     }
 
     #[tokio::test]
@@ -580,7 +652,7 @@ mod tests {
             async fn spawn_actor(
                 &self,
                 _from: &str,
-                module_ref: &str,
+                _module_ref: &str,
                 _role: String,
                 _args: Vec<(String, String)>,
                 actor_name: Option<String>,

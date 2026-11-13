@@ -27,7 +27,9 @@
 //!
 //! ## Usage
 //! ```rust
-//! let mut metrics = CoordinationComputeTracker::new("workflow-123");
+//! use plexspaces_node::metrics_helper::CoordinationComputeTracker;
+//!
+//! let mut metrics = CoordinationComputeTracker::new("workflow-123".to_string());
 //!
 //! // Track computation
 //! metrics.start_compute();
@@ -45,7 +47,9 @@
 //! ```
 
 use plexspaces_proto::metrics::v1::{CoordinationComputeMetrics, StepMetrics};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// The tokio clock is the real clock in production and can be paused and advanced in tests.
+use tokio::time::Instant;
 
 /// Tracker for coordination vs compute metrics
 pub struct CoordinationComputeTracker {
@@ -232,59 +236,45 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    #[test]
-    fn test_basic_tracking() {
+    #[tokio::test(start_paused = true)]
+    async fn test_basic_tracking() {
         let mut tracker = CoordinationComputeTracker::new("test-workflow".to_string());
 
-        // Track some computation - use longer sleep times to avoid timing precision issues
+        // The paused clock moves only when advanced, so the durations are exact.
         tracker.start_compute();
-        std::thread::sleep(Duration::from_millis(50)); // Increased from 10ms for better reliability
+        tokio::time::advance(Duration::from_millis(50)).await;
         tracker.end_compute();
 
-        // Track some coordination - use shorter sleep time
         tracker.start_coordinate();
-        std::thread::sleep(Duration::from_millis(5)); // Increased from 1ms for better reliability
+        tokio::time::advance(Duration::from_millis(5)).await;
         tracker.end_coordinate();
 
         let metrics = tracker.finalize();
 
-        // Verify durations are at least the sleep times (allowing for some overhead)
-        assert!(
-            metrics.compute_duration_ms >= 45,
-            "compute_duration_ms was {}, expected >= 45",
-            metrics.compute_duration_ms
-        );
-        assert!(
-            metrics.coordinate_duration_ms >= 4,
-            "coordinate_duration_ms was {}, expected >= 4",
-            metrics.coordinate_duration_ms
-        );
+        assert_eq!(metrics.compute_duration_ms, 50);
+        assert_eq!(metrics.coordinate_duration_ms, 5);
 
-        // Granularity ratio should be compute/coordinate = 50/5 = 10.0
-        // Allow tolerance for timing variations (minimum 4.0 to account for system load and timing precision)
-        // This makes the test more robust when run with other tests under load or with coverage instrumentation
+        // Granularity ratio is compute/coordinate = 50/5
         assert!(
-            metrics.granularity_ratio >= 4.0,
-            "granularity_ratio was {}, expected >= 4.0 (compute_ms={}, coordinate_ms={})",
-            metrics.granularity_ratio,
-            metrics.compute_duration_ms,
-            metrics.coordinate_duration_ms
+            (metrics.granularity_ratio - 10.0).abs() < 1e-9,
+            "granularity_ratio was {}, expected 10.0",
+            metrics.granularity_ratio
         );
     }
 
-    #[test]
-    fn test_step_tracking() {
+    #[tokio::test(start_paused = true)]
+    async fn test_step_tracking() {
         let mut tracker = CoordinationComputeTracker::new("test-workflow".to_string());
 
         tracker.start_step("step1".to_string());
         tracker.start_compute();
-        std::thread::sleep(Duration::from_millis(5));
+        tokio::time::advance(Duration::from_millis(5)).await;
         tracker.end_compute();
         tracker.increment_message();
 
         tracker.start_step("step2".to_string());
         tracker.start_compute();
-        std::thread::sleep(Duration::from_millis(5));
+        tokio::time::advance(Duration::from_millis(5)).await;
         tracker.end_compute();
 
         let metrics = tracker.finalize();

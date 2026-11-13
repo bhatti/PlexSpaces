@@ -7,7 +7,7 @@ multiplayer game lobbies — anywhere you need per-entity stateful coordination
 at the edge. Inspired by [Discord's guild process architecture](https://discord.com/blog/how-discord-scaled-elixir-to-5-000-000-concurrent-users)
 and the [Cloudflare workers-chat-demo](https://github.com/cloudflare/workers-chat-demo).
 
-See also: [Go version](../../go/apps/migrating_cloudflare_workers/) | [Rust version](../../rust/apps/migrating_cloudflare_workers/)
+See also: [Go version](../../../go/apps/migrating_cloudflare_workers/) | [Rust version](../../../rust/apps/migrating_cloudflare_workers/)
 
 ## Architecture
 
@@ -120,8 +120,8 @@ cd examples/python/apps/migrating_cloudflare_workers
 
 ## Related Examples
 
-- [Go version](../../go/apps/migrating_cloudflare_workers/README.md) — Go WASM implementation
-- [Rust version](../../rust/apps/migrating_cloudflare_workers/README.md) — Rust WASM with SDK macros
+- [Go version](../../../go/apps/migrating_cloudflare_workers/README.md) — Go WASM implementation
+- [Rust version](../../../rust/apps/migrating_cloudflare_workers/README.md) — Rust WASM with SDK macros
 - [Python WebSocket Chat Room](../ws_chat_room/README.md) — WebSocket-based chat variant
 - [Getting Started](../../../../docs/getting-started.md)
 - [Architecture](../../../../docs/architecture.md)

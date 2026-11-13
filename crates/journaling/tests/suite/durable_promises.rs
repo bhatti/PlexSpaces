@@ -6,6 +6,7 @@
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
     use plexspaces_facet::Facet;
+    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use std::sync::Arc;
@@ -39,12 +40,13 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let actor_id = "test-actor-1";
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -57,7 +59,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify promise was journaled
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         let promise_entries: Vec<_> = entries
             .iter()
             .filter(|e| {
@@ -95,12 +97,13 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let actor_id = "test-actor-2";
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -122,7 +125,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify both entries were journaled
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         let promise_created: Vec<_> = entries
             .iter()
             .filter(|e| {
@@ -181,6 +184,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let actor_id = "test-actor-3";
@@ -188,7 +192,7 @@ mod sqlite_tests {
         // Phase 1: Create promise and detach
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -204,7 +208,7 @@ mod sqlite_tests {
         // Phase 2: Restart and verify promise can be queried
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -224,6 +228,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let actor_id = "test-actor-4";
@@ -231,7 +236,7 @@ mod sqlite_tests {
         // Phase 1: Create and resolve promise, then detach
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -253,7 +258,7 @@ mod sqlite_tests {
         // Phase 2: Restart and verify promise is marked as resolved
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -287,12 +292,13 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let actor_id = "test-actor-5";
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -312,7 +318,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         // Verify timeout was journaled
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         let promise_resolved: Vec<_> = entries
             .iter()
             .filter(|e| {
@@ -356,12 +362,13 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let actor_id = "test-actor-6";
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -395,7 +402,7 @@ mod sqlite_tests {
         // Restart and verify state
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 

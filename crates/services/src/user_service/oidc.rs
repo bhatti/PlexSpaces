@@ -36,6 +36,8 @@ struct OidcDiscovery {
 
 /// Token response from OIDC provider.
 #[derive(Debug, Deserialize)]
+// Only `access_token` is read (to call userinfo); `id_token` and `token_type` document the
+// provider's response shape and are never consulted.
 #[allow(dead_code)]
 struct TokenResponse {
     access_token: String,
@@ -186,6 +188,73 @@ async fn do_callback(
         .remove(&params.state)
         .ok_or(OidcCallbackError::InvalidState)?;
 
+    let token_response = exchange_code_for_token(&oidc, &params.code).await?;
+    let user_info = fetch_user_info(&oidc, &token_response.access_token).await?;
+
+    if user_info.email.is_empty() {
+        return Err(OidcCallbackError::MissingEmail);
+    }
+
+    let (tenant_id, user) = provision_user(&oidc, &user_info).await?;
+
+    let is_admin = user.admin
+        || (!oidc.config.admin_groups.is_empty()
+            && user
+                .groups
+                .iter()
+                .any(|g| oidc.config.admin_groups.contains(g)));
+
+    let jwt_claims = plexspaces_grpc_middleware::JwtClaims {
+        sub: user.user_id.clone(),
+        exp: chrono::Utc::now().timestamp() + 3600,
+        iat: chrono::Utc::now().timestamp(),
+        iss: "plexspaces".to_string(),
+        aud: vec![],
+        tenant_id: tenant_id.to_string(),
+        roles: user.roles.clone(),
+        groups: user.groups.clone(),
+        is_admin,
+        namespaces: login_namespaces(&oidc.config, &user),
+        ..Default::default()
+    };
+
+    let token = plexspaces_grpc_middleware::sign_jwt_with_keypair(&oidc.jwt_key_pair, &jwt_claims)
+        .map_err(|e| OidcCallbackError::JwtCreation(e))?;
+
+    metrics::counter!("plexspaces_auth_logins_total", "status" => "oidc_success").increment(1);
+    tracing::info!(
+        email = %user_info.email,
+        tenant_id = %tenant_id,
+        admin = %is_admin,
+        "auth.oidc.login.success"
+    );
+
+    Ok(session_redirect(&oidc, &token))
+}
+
+/// Namespaces of a login token: the user's `allowed_namespaces` united with the namespaces
+/// mapped from each of the user's groups by `group_namespaces`, sorted and deduplicated.
+///
+/// Design decision: computed at every login and never stored, so removing a group mapping or a
+/// user's group takes effect at the next login and the user row stays the only persisted
+/// grant. Rejected alternative: persisting the union on the user row, which would make a
+/// revoked mapping outlive its config entry.
+fn login_namespaces(config: &OidcConfig, user: &plexspaces_proto::security::v1::User) -> Vec<String> {
+    let mut union: std::collections::BTreeSet<String> =
+        user.allowed_namespaces.iter().cloned().collect();
+    for group in &user.groups {
+        if let Some(mapped) = config.group_namespaces.get(group) {
+            union.extend(mapped.namespaces.iter().cloned());
+        }
+    }
+    union.into_iter().collect()
+}
+
+/// Exchanges the authorization code for the provider's tokens.
+async fn exchange_code_for_token(
+    oidc: &OidcState,
+    code: &str,
+) -> Result<TokenResponse, OidcCallbackError> {
     let client_secret = if oidc.config.client_secret.is_empty() {
         std::env::var("PLEXSPACES_OIDC_CLIENT_SECRET").map_err(|_| {
             OidcCallbackError::TokenExchange("OIDC client secret not configured".into())
@@ -205,7 +274,7 @@ async fn do_callback(
         .post(&oidc.discovery.token_endpoint)
         .form(&[
             ("grant_type", "authorization_code"),
-            ("code", &params.code),
+            ("code", code),
             ("client_id", &oidc.config.client_id),
             ("client_secret", &client_secret),
             ("redirect_uri", &redirect_uri),
@@ -228,24 +297,30 @@ async fn do_callback(
         )));
     }
 
-    let token_response: TokenResponse = serde_json::from_str(&body_text)
-        .map_err(|e| OidcCallbackError::TokenExchange(format!("{}: {}", e, body_text)))?;
+    serde_json::from_str(&body_text)
+        .map_err(|e| OidcCallbackError::TokenExchange(format!("{}: {}", e, body_text)))
+}
 
-    let user_info: UserInfo = oidc
-        .http_client
+async fn fetch_user_info(
+    oidc: &OidcState,
+    access_token: &str,
+) -> Result<UserInfo, OidcCallbackError> {
+    oidc.http_client
         .get(&oidc.discovery.userinfo_endpoint)
-        .bearer_auth(&token_response.access_token)
+        .bearer_auth(access_token)
         .send()
         .await
         .map_err(|e| OidcCallbackError::ClaimVerification(e.to_string()))?
         .json()
         .await
-        .map_err(|e| OidcCallbackError::ClaimVerification(e.to_string()))?;
+        .map_err(|e| OidcCallbackError::ClaimVerification(e.to_string()))
+}
 
-    if user_info.email.is_empty() {
-        return Err(OidcCallbackError::MissingEmail);
-    }
-
+/// Creates the tenant and user records on first login and returns the tenant id and the user.
+async fn provision_user(
+    oidc: &OidcState,
+    user_info: &UserInfo,
+) -> Result<(String, plexspaces_proto::security::v1::User), OidcCallbackError> {
     // Resolve the tenant slug from OIDC claims (or fall back to config default).
     let tenant_slug = if !oidc.config.tenant_claim.is_empty() {
         user_info
@@ -280,41 +355,16 @@ async fn do_callback(
             provider_sub: user_info.sub.clone(),
             roles: vec![],
             groups: vec![],
+            allowed_namespaces: vec![],
         })
         .await
         .map_err(|e| OidcCallbackError::UserCreation(e.to_string()))?;
 
-    let is_admin = user.admin
-        || (!oidc.config.admin_groups.is_empty()
-            && user
-                .groups
-                .iter()
-                .any(|g| oidc.config.admin_groups.contains(g)));
+    Ok((tenant_id, user))
+}
 
-    let jwt_claims = plexspaces_grpc_middleware::JwtClaims {
-        sub: user.user_id.clone(),
-        exp: chrono::Utc::now().timestamp() + 3600,
-        iat: chrono::Utc::now().timestamp(),
-        iss: "plexspaces".to_string(),
-        aud: vec![],
-        tenant_id: tenant_id.to_string(),
-        roles: user.roles.clone(),
-        groups: user.groups.clone(),
-        is_admin,
-        jti: None,
-    };
-
-    let token = plexspaces_grpc_middleware::sign_jwt_with_keypair(&oidc.jwt_key_pair, &jwt_claims)
-        .map_err(|e| OidcCallbackError::JwtCreation(e))?;
-
-    metrics::counter!("plexspaces_auth_logins_total", "status" => "oidc_success").increment(1);
-    tracing::info!(
-        email = %user_info.email,
-        tenant_id = %tenant_id,
-        admin = %is_admin,
-        "auth.oidc.login.success"
-    );
-
+/// Redirects to the dashboard with the session JWT in a cookie.
+fn session_redirect(oidc: &OidcState, token: &str) -> Response {
     // Set JWT as HttpOnly+SameSite cookie to prevent token leakage.
     // Include Secure flag only when redirect_uri uses HTTPS (not localhost dev).
     let is_secure = oidc.config.redirect_uri.starts_with("https://");
@@ -324,12 +374,12 @@ async fn do_callback(
         "plexspaces_token={}; Path=/; HttpOnly; SameSite={}; Max-Age=3600{}",
         token, samesite, secure_flag
     );
-    Ok(Response::builder()
+    Response::builder()
         .status(axum::http::StatusCode::FOUND)
         .header(axum::http::header::LOCATION, "/dashboard")
         .header(axum::http::header::SET_COOKIE, cookie)
         .body(axum::body::Body::empty())
-        .unwrap())
+        .unwrap()
 }
 
 // ─── Error types ──────────────────────────────────────────────────────────────
@@ -399,5 +449,51 @@ impl IntoResponse for OidcCallbackError {
             )
                 .into_response(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plexspaces_proto::security::v1::{NamespaceList, User};
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    fn config_with(mappings: &[(&str, &[&str])]) -> OidcConfig {
+        OidcConfig {
+            group_namespaces: mappings
+                .iter()
+                .map(|(group, namespaces)| {
+                    (group.to_string(), NamespaceList { namespaces: strings(namespaces) })
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn user(groups: &[&str], allowed: &[&str]) -> User {
+        User { groups: strings(groups), allowed_namespaces: strings(allowed), ..Default::default() }
+    }
+
+    #[test]
+    fn login_namespaces_unite_user_row_and_group_mappings_sorted_and_deduplicated() {
+        let config = config_with(&[("devs", &["b", "a"]), ("ops", &["c", "a"]), ("other", &["z"])]);
+        let got = login_namespaces(&config, &user(&["ops", "devs"], &["d", "a"]));
+        assert_eq!(got, strings(&["a", "b", "c", "d"]));
+    }
+
+    #[test]
+    fn login_namespaces_are_empty_without_row_grant_or_mapped_group() {
+        let config = config_with(&[("devs", &["a"])]);
+        assert!(login_namespaces(&config, &user(&["unmapped"], &[])).is_empty());
+        assert!(login_namespaces(&OidcConfig::default(), &user(&["devs"], &[])).is_empty());
+    }
+
+    #[test]
+    fn a_mapped_wildcard_is_kept_as_an_entry() {
+        let config = config_with(&[("admins", &["*"])]);
+        assert_eq!(login_namespaces(&config, &user(&["admins"], &["a"])), strings(&["*", "a"]));
     }
 }

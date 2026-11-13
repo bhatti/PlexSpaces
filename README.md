@@ -7,7 +7,7 @@
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg)](https://www.rust-lang.org/)
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://github.com/plexobject/plexspaces)
-[![API Docs](https://img.shields.io/badge/API-Swagger-green.svg)](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/bhatti/tspaces/main/docs/openapi.json)
+[![API Docs](https://img.shields.io/badge/API-Swagger-green.svg)](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/bhatti/PlexSpaces/main/docs/openapi.json)
 
 [Features](#features) • [Quick Start](#quick-start) • [Documentation](#documentation) • [Examples](#examples) • [Comparison](#comparison)
 
@@ -37,7 +37,7 @@ PlexSpaces is a distributed actor framework that unifies the best patterns from 
 - **TupleSpace Coordination**: Linda-style associative memory for decoupled communication
 - **Supervision Trees**: Erlang/OTP-inspired fault tolerance with restart strategies
 - **WASM Runtime**: Deploy actors written in any language that compiles to WebAssembly
-- **Firecracker Isolation**: Run actors in lightweight microVMs for strong isolation
+- **Firecracker Isolation** (partial): VM lifecycle control and the `plexspaces vm` CLI exist; the target is one lightweight microVM per application, but there is no in-VM runtime yet
 
 ### 🧩 Abstractions
 
@@ -49,7 +49,7 @@ PlexSpaces is a distributed actor framework that unifies the best patterns from 
 
 **Facets** (Runtime capabilities):
 - **Infrastructure**: VirtualActorFacet, DurabilityFacet, MobilityFacet
-- **Python WASM durability**: Use `@actor(facets=["durability"])` and enable via `WasmConfig.durability_enabled` in release/node config — see [Durability](docs/durability.md#durability-facet-parameter-python-sdk) and [Bank Account example](examples/python/apps/bank_account/README.md)
+- **Python WASM durability**: Use `@actor(facets=["durability"])` and enable via `WasmConfig.durability_enabled` in release/node config — see [Durability](docs/durability.md#durability-facet-parameter-polyglot-sdks) and [Bank Account example](examples/python/apps/bank_account/README.md)
 - **Capabilities**: HttpClientFacet, KeyValueFacet, BlobStorageFacet
 - **Timers/Reminders**: TimerFacet, ReminderFacet
 - **Observability**: MetricsFacet, TracingFacet, LoggingFacet
@@ -125,7 +125,7 @@ PlexSpaces follows three core principles:
 2. **Erlang/OTP Philosophy**: Supervision trees, behaviors, and "let it crash" fault tolerance
 3. **Durable Execution**: Restate-inspired journaling for exactly-once semantics and fault recovery
 4. **WASM Runtime**: Portable, secure actors that run anywhere
-5. **Firecracker Isolation**: MicroVM-level isolation for security and resource management
+5. **Firecracker Isolation** (partial): MicroVM-level isolation per application for security and resource management; VM lifecycle control exists, the in-VM runtime does not yet
 
 ## Quick Start
 
@@ -240,12 +240,17 @@ class CounterActor:
 ```bash
 # Build and deploy
 plexspaces-py build counter_actor.py -o counter.wasm
-curl -X POST http://localhost:8094/api/v1/deploy \
-  -F "namespace=default" -F "actor_type=counter" -F "wasm=@counter.wasm"
+#   The deploy upload is a zip: the .wasm at the top level plus an optional app-config.toml.
+#   With auth enabled add: -H "Authorization: Bearer $TOKEN"
+zip -j counter-app.zip counter.wasm app-config.toml
+curl -X POST http://localhost:8094/api/v1/applications/deploy \
+  -F "application_id=default" -F "name=counter" -F "version=1.0.0" \
+  -F "app_file=@counter-app.zip"
 
-# Invoke via HTTP
-curl "http://localhost:8094/api/v1/actors/default/counter/invoke?msg_type=increment" \
-  -d '{"amount": 5}'
+# Invoke via HTTP (request-reply; the application_id is the namespace in the URL)
+curl -X POST "http://localhost:8094/api/v1/actors/default/counter/ask" \
+  -H "Content-Type: application/json" \
+  -d '{"msg_type": "increment", "amount": 5}'
 ```
 
 See the [Getting Started Guide](docs/getting-started.md) for detailed tutorials and the [Concepts Guide](docs/concepts.md) to understand the fundamentals.
@@ -339,7 +344,7 @@ See [Examples](examples/README.md) for the complete list.
 - **[Concepts](docs/concepts.md)**: Core concepts explained (Actors, Behaviors, Facets, TupleSpace, FaaS-Style Invocation, etc.)
 - **[Architecture](docs/architecture.md)**: System design, abstractions, and primitives (including FaaS Invocation)
 - **[Detailed Design](docs/detailed-design.md)**: Comprehensive component documentation with all facets, behaviors, APIs, and primitives (including AskReply and SendMessage)
-- **[Security](docs/security.md)**: Authentication (JWT for HTTP, mTLS for gRPC), tenant isolation, JWT claims and CLI token creation, middleware, and local testing (`PLEXSPACES_DISABLE_AUTH`)
+- **[Security](docs/security.md)**: Authentication (ES256 JWT for HTTP and gRPC, node token over TLS between nodes), tenant isolation, JWT claims and CLI token creation, middleware, and local testing (`PLEXSPACES_DISABLE_AUTH`)
 - **[Installation](docs/installation.md)**: Docker, Kubernetes, and manual setup
 - **[Testing](docs/testing.md)**: How to run unit tests, integration tests, and example tests
 - **[WASM Deployment](docs/wasm-deployment.md)**: Deploy polyglot WASM applications (Rust, Python, TypeScript, Go)
@@ -379,7 +384,7 @@ PlexSpaces unifies patterns from multiple frameworks:
 | Ray | Distributed ML | `GenServerBehavior`, `TupleSpace` |
 | Cloudflare Workers | Durable Objects | `VirtualActorFacet`, `DurabilityFacet` |
 
-See [Framework Comparisons](examples/comparison/README.md) for detailed side-by-side examples.
+See the `migrating_*` examples in the [Examples Gallery](examples/README.md) for detailed side-by-side comparisons.
 
 ## Installation
 
@@ -408,7 +413,7 @@ See [Installation Guide](docs/installation.md) for detailed instructions.
 
 ## Contributing
 
-We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+We welcome contributions! See the development setup below.
 
 ### Development Setup
 
@@ -429,6 +434,19 @@ make test-examples
 cargo tarpaulin --lib --fail-under 95
 ```
 
+### Repository Scripts (`scripts/`)
+
+Every script starts with a usage header (purpose, usage, example).
+
+| Script | Purpose |
+|--------|---------|
+| `scripts/hygiene-check.sh` | Read-only hygiene gate, never runs cargo. Checks: `new-without-auth` (a context built without the caller's grant in non-test code), `spdx`, `allow-no-reason`, `eprintln` and `doc-links` (relative markdown links to missing files) block; `fn-length` (functions over 60 code lines), `test-time` (sleep / clock reads in tests), `bare-is-err` and `removed-names` only report counts. Options: `--blocking` (the gate: exit 1 only for the blocking checks), `--self-test` (run the checks against fixture sources), `--check <name>` (repeatable), `--summary`, `--clippy`, a path to restrict the Rust checks; without `--blocking` any finding exits 1. `make hygiene` runs `--self-test` then `--blocking`. Example: `scripts/hygiene-check.sh --check doc-links` |
+| `scripts/pre-commit.sh` | format, proto lint, clippy, `make test`, audit |
+| `scripts/setup.sh` | one-time setup (`make deps`, `generate`, `build`, `test`) |
+| `scripts/coverage-baseline.sh` | per-crate and workspace coverage with `cargo llvm-cov` |
+| `scripts/check-duplicate-deps.sh` | dependencies declared in 3 or more crates |
+| `scripts/extract-todos.sh` | TODO/FIXME/XXX/HACK comments to `PHASE1_TODOS_EXTRACTED.md` |
+
 ### Testing Backend Initialization Logging
 
 PlexSpaces logs detailed information when initializing storage backends. To see these logs:
@@ -446,7 +464,7 @@ Example output showing backend initialization:
 
 ```
 INFO plexspaces_keyvalue: KeyValue storage initialized db_path="/tmp/plexspaces-test-node.db" table="kv_store" backend="SQLite"
-INFO plexspaces_locks: Locks storage initialized db_url="sqlite:///tmp/plexspaces.db" table="locks" backend="SQLite"
+INFO plexspaces_keyvalue::locks: Locks storage initialized db_url="sqlite:///tmp/plexspaces.db" table="locks" backend="SQLite"
 INFO plexspaces_journaling: Journal storage initialized backend="InMemory"
 INFO plexspaces_blob: Blob storage initialized backend="embedded" bucket="plexspaces" endpoint="http://localhost:9000"
 ```

@@ -3,8 +3,8 @@
 //
 // Performance / benchmark tests for the actor crate.
 //
-// All tests are tagged `#[ignore]` and therefore excluded from `cargo test`.
-// Run explicitly with:
+// All tests are named `bench_*` and tagged `#[ignore = "benchmark"]`, so `cargo test` and
+// `make test-package` skip them. Run them with `make test-bench PACKAGE=plexspaces-actor` or
 //   cargo test -p plexspaces-actor --test performance_tests -- --include-ignored
 
 use async_trait::async_trait;
@@ -147,8 +147,8 @@ impl Actor for SinkActor {
 
 /// Send 10,000 fire-and-forget messages to a local actor; assert completion < 5 s.
 #[tokio::test]
-#[ignore]
-async fn perf_tell_throughput_10k() {
+#[ignore = "benchmark"]
+async fn bench_tell_throughput_10k() {
     let node = NodeBuilder::new("perf-tell-node")
         .with_in_memory_backends()
         .build()
@@ -180,7 +180,7 @@ async fn perf_tell_throughput_10k() {
     let elapsed = start.elapsed();
 
     println!(
-        "[perf_tell_throughput_10k] sent {} messages in {:.3}s  ({:.0} msg/s)",
+        "[bench_tell_throughput_10k] sent {} messages in {:.3}s  ({:.0} msg/s)",
         n,
         elapsed.as_secs_f64(),
         n as f64 / elapsed.as_secs_f64()
@@ -199,8 +199,8 @@ async fn perf_tell_throughput_10k() {
 
 /// 1,000 sequential ask/reply round-trips; assert p95 latency < 10 ms.
 #[tokio::test]
-#[ignore]
-async fn perf_ask_latency_1k_sequential() {
+#[ignore = "benchmark"]
+async fn bench_ask_latency_1k_sequential() {
     let node = NodeBuilder::new("perf-ask-node")
         .with_in_memory_backends()
         .build()
@@ -245,7 +245,7 @@ async fn perf_ask_latency_1k_sequential() {
     let mean_us = latencies_us.iter().sum::<u128>() / n as u128;
 
     println!(
-        "[perf_ask_latency_1k_sequential] n={} mean={:.1}µs p95={}µs p99={}µs",
+        "[bench_ask_latency_1k_sequential] n={} mean={:.1}µs p95={}µs p99={}µs",
         n, mean_us as f64, p95, p99
     );
 
@@ -263,8 +263,8 @@ async fn perf_ask_latency_1k_sequential() {
 
 /// Spawn 100 actors; assert total time < 2 s.
 #[tokio::test]
-#[ignore]
-async fn perf_spawn_throughput_100_actors() {
+#[ignore = "benchmark"]
+async fn bench_spawn_throughput_100_actors() {
     let node = Arc::new(
         NodeBuilder::new("perf-spawn-node")
             .with_in_memory_backends()
@@ -301,7 +301,7 @@ async fn perf_spawn_throughput_100_actors() {
     let elapsed = start.elapsed();
 
     println!(
-        "[perf_spawn_throughput_100_actors] spawned {} actors in {:.3}s  ({:.0} actors/s)",
+        "[bench_spawn_throughput_100_actors] spawned {} actors in {:.3}s  ({:.0} actors/s)",
         n,
         elapsed.as_secs_f64(),
         n as f64 / elapsed.as_secs_f64()
@@ -318,7 +318,7 @@ async fn perf_spawn_throughput_100_actors() {
 // Regression: ActorRegistry O(N) linear scan + write-lock contention under
 // concurrent spawn/stop/ask
 //
-// Root cause (identified in actor_registry.rs):
+// Root cause (identified in actor_registry/lookup.rs):
 //
 //   1. ActorRegistry::tell() calls lookup_actor() on EVERY message to decide
 //      local-vs-remote.  lookup_actor() does a full HashMap::iter() scan —
@@ -358,8 +358,8 @@ async fn perf_spawn_throughput_100_actors() {
 ///
 /// With the fix (merged write lock + O(1) lookup): p99 stays under 50ms.
 #[tokio::test]
-#[ignore]
-async fn perf_concurrent_lifecycle_write_lock_contention() {
+#[ignore = "benchmark"]
+async fn bench_concurrent_lifecycle_write_lock_contention() {
     let node = Arc::new(
         NodeBuilder::new("perf-lock-node")
             .with_in_memory_backends()
@@ -437,7 +437,7 @@ async fn perf_concurrent_lifecycle_write_lock_contention() {
     let max_us = *latencies_us.last().unwrap_or(&0);
 
     println!(
-        "[perf_concurrent_lifecycle_write_lock_contention] {} VUs × {} iters  p95={}µs p99={}µs max={}µs",
+        "[bench_concurrent_lifecycle_write_lock_contention] {} VUs × {} iters  p95={}µs p99={}µs max={}µs",
         vus, iters, p95_us, p99_us, max_us
     );
 
@@ -458,8 +458,8 @@ async fn perf_concurrent_lifecycle_write_lock_contention() {
 /// Baseline: 10 VUs × 10 iterations, sequential (no concurrency).
 /// Should always pass — establishes the floor latency for comparison.
 #[tokio::test]
-#[ignore]
-async fn perf_bounded_actor_lifecycle_ask_latency() {
+#[ignore = "benchmark"]
+async fn bench_bounded_actor_lifecycle_ask_latency() {
     let node = Arc::new(
         NodeBuilder::new("perf-bounded-node")
             .with_in_memory_backends()
@@ -511,7 +511,7 @@ async fn perf_bounded_actor_lifecycle_ask_latency() {
     let p95_us = latencies_us[latencies_us.len() * 95 / 100];
     let p99_us = latencies_us[latencies_us.len() * 99 / 100];
     println!(
-        "[perf_bounded_actor_lifecycle_ask_latency] {} iterations sequential  p95={}µs p99={}µs",
+        "[bench_bounded_actor_lifecycle_ask_latency] {} iterations sequential  p95={}µs p99={}µs",
         vus * iters, p95_us, p99_us
     );
 

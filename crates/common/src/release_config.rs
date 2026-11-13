@@ -31,7 +31,8 @@
 //!     "1.0.0".to_string(),
 //!     "node-1".to_string(),
 //!     "0.0.0.0:8000".to_string(),
-//! ).await?;
+//! );
+//! assert_eq!(config.node.unwrap().id, "node-1");
 //! ```
 
 use plexspaces_proto::node::v1::{
@@ -39,9 +40,72 @@ use plexspaces_proto::node::v1::{
     ShutdownConfig,
 };
 use plexspaces_proto::security::v1::{JwtConfig, MtlsConfig};
-use prost_types::Duration;
 
-use crate::config_manager::{get_env, get_env_or, ENV_JWT_SECRET, ENV_MTLS_CERT_DIR};
+use crate::config_manager::{get_env_or, ENV_MTLS_CERT_DIR};
+
+/// Default hard bound, in seconds, of the whole node shutdown.
+pub const DEFAULT_SHUTDOWN_GLOBAL_TIMEOUT_SECONDS: u64 = 30;
+/// Default budget, in seconds, for stopping the applications.
+pub const DEFAULT_SHUTDOWN_GRACE_PERIOD_SECONDS: u64 = 25;
+/// Default cap, in seconds, on waiting for in-flight requests after NOT_SERVING.
+pub const DEFAULT_SHUTDOWN_GRPC_DRAIN_TIMEOUT_SECONDS: u64 = 10;
+/// Largest accepted value of any shutdown timeout, in seconds.
+pub const MAX_SHUTDOWN_TIMEOUT_SECONDS: u64 = 3600;
+
+/// Fills the unset (zero) shutdown limits with their defaults and checks the result.
+///
+/// Design decision: the three limits nest, `global` > `grace` and `drain`: `global` bounds the
+/// whole shutdown, `grace` the application stops, `drain` the wait for in-flight requests.
+/// A zero means "use the default" because a missing `shutdown:` block and a zero reach the node
+/// the same way (protobuf scalars), and a literal zero limit would abandon every application
+/// without trying to stop it. An inverted nesting is rejected instead of silently clamped, so
+/// the file says what runs. Unset keys are NOT shrunk to fit a short `global_timeout_seconds`:
+/// lowering `global` alone is an error naming the key to lower as well. The sum
+/// `drain + grace` exceeding `global` is legal (a fast drain leaves time to the applications)
+/// and only warned about by the node at startup.
+///
+/// # Errors
+/// A message naming the offending key when a limit exceeds [`MAX_SHUTDOWN_TIMEOUT_SECONDS`],
+/// or `grace` or `drain` exceeds `global`.
+pub fn normalize_shutdown_config(config: &ShutdownConfig) -> Result<ShutdownConfig, String> {
+    let or_default = |value: u64, default: u64| if value == 0 { default } else { value };
+    let normalized = ShutdownConfig {
+        global_timeout_seconds: or_default(
+            config.global_timeout_seconds,
+            DEFAULT_SHUTDOWN_GLOBAL_TIMEOUT_SECONDS,
+        ),
+        grace_period_seconds: or_default(
+            config.grace_period_seconds,
+            DEFAULT_SHUTDOWN_GRACE_PERIOD_SECONDS,
+        ),
+        grpc_drain_timeout_seconds: or_default(
+            config.grpc_drain_timeout_seconds,
+            DEFAULT_SHUTDOWN_GRPC_DRAIN_TIMEOUT_SECONDS,
+        ),
+    };
+    let limits = [
+        ("global_timeout_seconds", normalized.global_timeout_seconds),
+        ("grace_period_seconds", normalized.grace_period_seconds),
+        ("grpc_drain_timeout_seconds", normalized.grpc_drain_timeout_seconds),
+    ];
+    for (key, value) in limits {
+        if value > MAX_SHUTDOWN_TIMEOUT_SECONDS {
+            return Err(format!(
+                "shutdown.{key} ({value}) exceeds the maximum of {MAX_SHUTDOWN_TIMEOUT_SECONDS} seconds"
+            ));
+        }
+    }
+    for (key, value) in &limits[1..] {
+        if *value > normalized.global_timeout_seconds {
+            return Err(format!(
+                "shutdown.{key} ({value}) must not exceed shutdown.global_timeout_seconds ({}); \
+                 0 or unset means the default, so lower both keys together",
+                normalized.global_timeout_seconds
+            ));
+        }
+    }
+    Ok(normalized)
+}
 
 /// Create default release configuration
 ///
@@ -59,135 +123,92 @@ use crate::config_manager::{get_env, get_env_or, ENV_JWT_SECRET, ENV_MTLS_CERT_D
 /// ReleaseSpec with default configuration
 ///
 /// ## Defaults
-/// - JWT: Enabled with secret from PLEXSPACES_JWT_SECRET env var
+/// - JWT: Enabled (ES256); the private key comes from PLEXSPACES_JWT_PRIVATE_KEY(_FILE)
 /// - mTLS: Enabled with auto-generation for development
 /// - gRPC: Standard configuration
 /// - Health: Default heartbeat intervals
-pub async fn create_default_release_config(
+///
+/// Paths, database and providers are left unset for `config_manager::initialize()`, which
+/// resolves them from the environment.
+pub fn create_default_release_config(
     release_name: String,
     release_version: String,
     node_id: String,
     listen_addr: String,
 ) -> ReleaseSpec {
-    // Get JWT secret from env var (empty if not set - will use JWKS or fail validation)
-    let jwt_secret = get_env(ENV_JWT_SECRET).unwrap_or_default();
+    ReleaseSpec {
+        name: release_name,
+        version: release_version,
+        description: format!("PlexSpaces release for node {}", node_id),
+        node: Some(default_node(node_id, &listen_addr)),
+        runtime: Some(default_runtime(listen_addr)),
+        shutdown: Some(ShutdownConfig {
+            global_timeout_seconds: DEFAULT_SHUTDOWN_GLOBAL_TIMEOUT_SECONDS,
+            grace_period_seconds: DEFAULT_SHUTDOWN_GRACE_PERIOD_SECONDS,
+            grpc_drain_timeout_seconds: DEFAULT_SHUTDOWN_GRPC_DRAIN_TIMEOUT_SECONDS,
+        }),
+        ..Default::default()
+    }
+}
 
-    // Get cert directory from env var or use default
+/// Tenant id comes from auth (JWT/mTLS) and namespace from the application, so the node carries
+/// neither.
+fn default_node(id: String, listen_addr: &str) -> NodeConfig {
+    NodeConfig {
+        id,
+        listen_addr: listen_addr.to_string(),
+        max_connections: 100,
+        heartbeat_interval_ms: 10000,
+        clustering_enabled: false,
+        grpc_connection_pool_size: 2,
+        grpc_address: crate::dialable_node_address(listen_addr),
+        ..Default::default()
+    }
+}
+
+fn default_runtime(listen_addr: String) -> RuntimeConfig {
+    RuntimeConfig {
+        grpc: Some(GrpcConfig {
+            enabled: true,
+            address: listen_addr,
+            max_connections: 100,
+            keepalive_interval_seconds: 30,
+            middleware: vec![],
+            // Compression stays off until an operator rolls it out cluster-wide.
+            compression: None,
+            // No CORS headers: only same-origin browser pages may call the node.
+            cors_allowed_origins: vec![],
+        }),
+        health: Some(HealthConfig {
+            heartbeat_interval_seconds: 5,
+            heartbeat_timeout_seconds: 30,
+            registry_url: String::new(),
+        }),
+        security: Some(default_security()),
+        ..Default::default()
+    }
+}
+
+fn default_security() -> SecurityConfig {
     let cert_dir = get_env_or(ENV_MTLS_CERT_DIR, "/app/certs");
 
-    // Create default security config
-    let security = Some(SecurityConfig {
-        service_identity: None,
+    SecurityConfig {
         mtls: Some(MtlsConfig {
             enable_mtls: true,
             ca_certificate_path: format!("{}/ca.crt", cert_dir),
             server_certificate_path: format!("{}/server.crt", cert_dir),
             server_key_path: format!("{}/server.key", cert_dir),
-            auto_generate: true, // Auto-generate for development
-            cert_dir: cert_dir.clone(),
-            certificate_rotation_interval: None, // TODO: Certificate rotation
-            trusted_services: vec![],
+            auto_generate: true,
+            cert_dir,
+            ..Default::default()
         }),
         jwt: Some(JwtConfig {
             enable_jwt: true,
-            secret: jwt_secret,
-            issuer: String::new(),
-            jwks_url: String::new(),
             allowed_audiences: vec!["plexspaces-api".to_string()],
-            token_ttl: Some(Duration {
-                seconds: 900,
-                nanos: 0,
-            }),
-            refresh_token_ttl: Some(Duration {
-                seconds: 604800,
-                nanos: 0,
-            }),
-            tenant_id_claim: "tenant_id".to_string(),
-            user_id_claim: "sub".to_string(),
-            algorithm: "ES256".to_string(),
-            private_key_pem: String::new(),
-            private_key_file: String::new(),
             auto_generate_key: true,
+            ..Default::default()
         }),
-        api_keys: vec![],
-        disable_auth: false,
-        oidc: None,
-    });
-
-    // Create default node config
-    // NOTE: default_tenant_id and default_namespace have been removed.
-    // Tenant-id comes from auth (JWT/mTLS); namespace from application/actor.
-    let node = NodeConfig {
-        id: node_id.clone(),
-        listen_addr: listen_addr.clone(),
-        cluster_seed_nodes: vec![],
-        cluster_name: String::new(),
-        max_connections: 100,
-        heartbeat_interval_ms: 10000,
-        clustering_enabled: false, // Disabled by default
-        grpc_connection_pool_size: 2,
-        metadata: std::collections::HashMap::new(),
-        node_registry: None,
-        grpc_address: crate::dialable_node_address(&listen_addr),
-        blob_http_port: 0,
-    };
-
-    // Create default gRPC config
-    let grpc = GrpcConfig {
-        enabled: true,
-        address: listen_addr.clone(),
-        max_connections: 100,
-        keepalive_interval_seconds: 30,
-        middleware: vec![],
-    };
-
-    // Create default health config
-    let health = HealthConfig {
-        heartbeat_interval_seconds: 5,
-        heartbeat_timeout_seconds: 30,
-        registry_url: String::new(),
-    };
-
-    // Create default runtime config
-    // Note: base_dir, wasm_apps_directory, db, channel_provider, mailbox_provider
-    // are set by config_manager::initialize()
-    let runtime = RuntimeConfig {
-        save_wasm_apps: false, // Default: disabled (only for testing)
-        grpc: Some(grpc),
-        health: Some(health),
-        security,
-        blob: None,
-        db: None, // Set by config_manager::initialize
-        locks_provider: None,
-        channel_provider: 0, // ChannelProvider::ChannelProviderInMemory - set by config_manager::initialize
-        mailbox_provider: 0, // ChannelProvider::ChannelProviderInMemory - set by config_manager::initialize
-        framework_info: None,
-        base_dir: String::new(), // Set by config_manager::initialize
-        wasm_apps_directory: String::new(), // Set by config_manager::initialize
-        default_virtual_actor_config: None, // Defaults applied in code when None (5m, pool 100, lazy)
-        service_links: vec![],
-        default_outbound_client_policy: None,
-        outbound_policy_templates: std::collections::HashMap::new(),
-        static_dirs: vec![], // Set by config_manager::initialize from PLEXSPACES_STATIC_DIRS
-    };
-
-    // Create default shutdown config
-    let shutdown = ShutdownConfig {
-        global_timeout_seconds: 30,
-        grace_period_seconds: 5,
-        grpc_drain_timeout_seconds: 10,
-    };
-
-    ReleaseSpec {
-        name: release_name,
-        version: release_version,
-        description: format!("PlexSpaces release for node {}", node_id),
-        node: Some(node),
-        runtime: Some(runtime),
-        system_applications: vec![], // System apps are always included
-        applications: vec![],        // User applications can be added via config
-        env: std::collections::HashMap::new(),
-        shutdown: Some(shutdown),
+        ..Default::default()
     }
 }
 
@@ -195,15 +216,14 @@ pub async fn create_default_release_config(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_create_default_release_config() {
+    #[test]
+    fn test_create_default_release_config() {
         let config = create_default_release_config(
             "test-cluster".to_string(),
             "1.0.0".to_string(),
             "test-node".to_string(),
             "0.0.0.0:8000".to_string(),
-        )
-        .await;
+        );
 
         assert_eq!(config.name, "test-cluster");
         assert_eq!(config.version, "1.0.0");
@@ -225,5 +245,94 @@ mod tests {
         let mtls = security.mtls.as_ref().unwrap();
         assert!(mtls.enable_mtls);
         assert!(mtls.auto_generate);
+    }
+
+    #[test]
+    fn test_default_release_config_defaults() {
+        let config = create_default_release_config(
+            "c".to_string(),
+            "2.0.0".to_string(),
+            "n1".to_string(),
+            "0.0.0.0:8000".to_string(),
+        );
+
+        assert_eq!(config.description, "PlexSpaces release for node n1");
+        assert!(config.system_applications.is_empty() && config.applications.is_empty());
+
+        let node = config.node.unwrap();
+        assert_eq!(node.max_connections, 100);
+        assert_eq!(node.heartbeat_interval_ms, 10000);
+        assert!(!node.clustering_enabled);
+        assert_eq!(node.grpc_connection_pool_size, 2);
+        assert_eq!(node.grpc_address, crate::dialable_node_address("0.0.0.0:8000"));
+
+        let runtime = config.runtime.unwrap();
+        let grpc = runtime.grpc.unwrap();
+        assert!(grpc.enabled);
+        assert_eq!(grpc.address, "0.0.0.0:8000");
+        assert_eq!(grpc.keepalive_interval_seconds, 30);
+        assert!(grpc.compression.is_none(), "compression is opt-in");
+        let health = runtime.health.unwrap();
+        assert_eq!(
+            (health.heartbeat_interval_seconds, health.heartbeat_timeout_seconds),
+            (5, 30)
+        );
+        assert!(!runtime.save_wasm_apps);
+        assert!(runtime.base_dir.is_empty() && runtime.db.is_none());
+
+        let security = runtime.security.unwrap();
+        assert!(!security.disable_auth);
+        let jwt = security.jwt.unwrap();
+        assert_eq!(jwt.allowed_audiences, vec!["plexspaces-api".to_string()]);
+        assert!(jwt.auto_generate_key);
+
+        let shutdown = config.shutdown.unwrap();
+        assert_eq!(
+            (
+                shutdown.global_timeout_seconds,
+                shutdown.grace_period_seconds,
+                shutdown.grpc_drain_timeout_seconds
+            ),
+            (30, 25, 10)
+        );
+    }
+
+    fn shutdown(global: u64, grace: u64, drain: u64) -> ShutdownConfig {
+        ShutdownConfig {
+            global_timeout_seconds: global,
+            grace_period_seconds: grace,
+            grpc_drain_timeout_seconds: drain,
+        }
+    }
+
+    #[test]
+    fn zero_shutdown_limits_become_the_defaults() {
+        assert_eq!(normalize_shutdown_config(&shutdown(0, 0, 0)).unwrap(), shutdown(30, 25, 10));
+        assert_eq!(
+            normalize_shutdown_config(&ShutdownConfig::default()).unwrap(),
+            normalize_shutdown_config(&shutdown(30, 25, 10)).unwrap()
+        );
+    }
+
+    #[test]
+    fn explicit_shutdown_limits_are_kept() {
+        assert_eq!(normalize_shutdown_config(&shutdown(60, 40, 5)).unwrap(), shutdown(60, 40, 5));
+        // Equal to the global bound is allowed.
+        assert_eq!(normalize_shutdown_config(&shutdown(20, 20, 20)).unwrap(), shutdown(20, 20, 20));
+        // Drain plus grace above global only warns elsewhere.
+        assert!(normalize_shutdown_config(&shutdown(30, 25, 25)).is_ok());
+    }
+
+    #[test]
+    fn invalid_shutdown_limits_name_the_key() {
+        let grace = normalize_shutdown_config(&shutdown(20, 21, 5)).unwrap_err();
+        assert!(grace.contains("grace_period_seconds") && grace.contains("global_timeout_seconds"), "{grace}");
+        let drain = normalize_shutdown_config(&shutdown(20, 5, 21)).unwrap_err();
+        assert!(drain.contains("grpc_drain_timeout_seconds"), "{drain}");
+        let too_big = normalize_shutdown_config(&shutdown(3601, 5, 5)).unwrap_err();
+        assert!(too_big.contains("global_timeout_seconds") && too_big.contains("3600"), "{too_big}");
+        // Lowering only the global bound collides with the default grace.
+        let alone = normalize_shutdown_config(&shutdown(20, 0, 0)).unwrap_err();
+        assert!(alone.contains("grace_period_seconds") && alone.contains("(25)"), "{alone}");
     }
 }

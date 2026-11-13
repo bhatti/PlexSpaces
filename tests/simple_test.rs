@@ -1,3 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+//
+// This file is part of PlexSpaces.
+//
+// PlexSpaces is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// PlexSpaces is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
+
 //! Simple TDD Test
 //!
 //! Start with the absolute minimum to get something working.
@@ -116,17 +134,15 @@ async fn test_end_to_end_simple() {
 
     // Minimal working actor system
     struct MiniActor {
-        id: String,
         counter: Arc<RwLock<i32>>,
         sender: mpsc::Sender<String>,
         receiver: Arc<RwLock<mpsc::Receiver<String>>>,
     }
 
     impl MiniActor {
-        fn new(id: String) -> Self {
+        fn new() -> Self {
             let (tx, rx) = mpsc::channel(10);
             MiniActor {
-                id,
                 counter: Arc::new(RwLock::new(0)),
                 sender: tx,
                 receiver: Arc::new(RwLock::new(rx)),
@@ -154,7 +170,7 @@ async fn test_end_to_end_simple() {
     }
 
     // Test the mini actor
-    let actor = MiniActor::new("test".to_string());
+    let actor = MiniActor::new();
 
     // Send messages
     actor.send("msg1".to_string()).await;

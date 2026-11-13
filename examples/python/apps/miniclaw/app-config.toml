@@ -1,6 +1,4 @@
-name = "py-miniclaw"
 version = "1.0.0"
-tenant_id = "default"
 seed_nodes = ["localhost:8091", "localhost:8094"]
 
 [supervisor]
@@ -135,4 +133,3 @@ args = { role = "health_monitor", poll_interval_ms = "5000" }
 facets = [
   { type = "virtual_actor", priority = 100, config = { idle_timeout = "60m", activation_strategy = "eager" } }
 ]
-tenant_id = "default"

@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 WASM_FILE="$REPO_ROOT/target/examples/go/chat_room/chat_room_actor.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
-HTTP_PORT="${1:-8091}"
+HTTP_PORT="${1:-${HTTP_PORT:-8091}}"
 
 APP_ID="go-chat-room-large-scale"
 GUILD_ACTOR="guild-acme:GuildActor"

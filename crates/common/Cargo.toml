@@ -11,33 +11,30 @@ description = "Common types shared across PlexSpaces crates"
 
 [dependencies]
 plexspaces-proto = { workspace = true }
-tonic = { workspace = true }
-prost = { workspace = true }
-futures = { workspace = true }
-uuid = { workspace = true }
 chrono = { workspace = true }
 ulid = { workspace = true }
 prost-types = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
-tokio = { workspace = true, features = ["net", "fs", "io-util"] }
+tokio = { workspace = true }
 # Certificate generation for mTLS (used by security_validator)
 rcgen = "0.13"
 # Time handling for certificate generation (rcgen uses time crate)
 time = "0.3"
-# TOML parsing for release configuration
-toml = { workspace = true }
-serde = { workspace = true }
 # Tracing for logging
 tracing = { workspace = true }
 # Random number generation for retry jitter
-rand = "0.8"
+rand = { workspace = true }
 # Home directory access for base_dir default
 dirs = "5.0"
+# The request-extension type of the auth-layer marker (same `http` major as tonic and axum)
+http = "1"
+# The service link base_url rule parses with the same parser as the outbound HTTP client
+url = "2.5"
 
 [dev-dependencies]
 tokio = { workspace = true }
-tempfile = "3.8"
+tempfile = { workspace = true }
 serial_test = "3.0"
 
 [features]

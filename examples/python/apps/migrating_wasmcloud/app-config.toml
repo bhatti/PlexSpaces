@@ -7,8 +7,6 @@
 #
 # Capabilities are accessed via host functions (host.kv_*, host.send_after, host.ask)
 
-tenant_id = "default"
-
 [supervisor]
 strategy = "one_for_one"
 max_restarts = 10
@@ -17,7 +15,6 @@ max_restart_window_seconds = 60
 # Session Store actor
 [[supervisor.children]]
 name = "session-store"
-tenant_id = "default"
 actor_type = "migrating_wasmcloud_wasm"
 restart = "permanent"
 shutdown_timeout_seconds = 10

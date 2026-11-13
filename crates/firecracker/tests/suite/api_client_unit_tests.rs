@@ -29,17 +29,6 @@ mod tests {
         BootSource, Drive, FirecrackerApiClient, MachineConfig, NetworkInterface,
     };
 
-    /// Test: API client creation
-    ///
-    /// ## Purpose
-    /// Verify that FirecrackerApiClient can be created with a socket path.
-    #[test]
-    fn test_api_client_creation() {
-        let client = FirecrackerApiClient::new("/tmp/firecracker.sock");
-        // Client creation should succeed
-        assert!(true);
-    }
-
     /// Test: Machine config serialization
     ///
     /// ## Purpose

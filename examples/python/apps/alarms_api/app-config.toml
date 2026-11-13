@@ -9,9 +9,7 @@
 # | name = "REQUEST_QUEUE"                    | name = "RequestQueueActor"             |
 # | class_name = "RequestQueue"               | actor_type = "RequestQueueActor"       |
 
-name = "py-alarms-api"
 version = "1.0.0"
-tenant_id = "default"
 
 [supervisor]
 strategy = "one_for_one"
@@ -28,4 +26,3 @@ facets = [
   { type = "virtual_actor", priority = 100, config = { idle_timeout = "1h", activation_strategy = "lazy" } },
   { type = "reminder", priority = 80, config = {} }
 ]
-tenant_id = "default"

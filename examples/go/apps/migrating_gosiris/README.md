@@ -43,7 +43,7 @@
 
 ```bash
 # Start PlexSpaces node
-PLEXSPACES_JWT_SECRET=test cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:7992
+PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:7992 --release-config release-auth.yaml
 
 # Build and test
 ./build.sh

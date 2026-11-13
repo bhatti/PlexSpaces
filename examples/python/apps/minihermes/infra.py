@@ -143,7 +143,7 @@ class HealthMonitorActor:
         # Also show registry counts for "agent" and "skill_store" categories
         for cat in ("agent", "skill_store", "llm_gateway"):
             try:
-                actors = host.registry.discover(ctx="", object_type="actor", object_category=cat)
+                actors = host.registry.discover_all(ctx="", object_type="actor", object_category=cat)
                 health[f"registry:{cat}"] = len(actors)
             except Exception:
                 health[f"registry:{cat}"] = 0

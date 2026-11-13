@@ -28,8 +28,8 @@
 // - **Observability**: CoordinationComputeTracker for metrics
 // - **Tenant Isolation**: Explicit RequestContext with tenant/namespace (no internal())
 
-use plexspaces_keyvalue::SqliteKVStore;
-use plexspaces_process_groups::ProcessGroupRegistry;
+use plexspaces_keyvalue::sql::SqlKVStore;
+use plexspaces_actor::process_groups::ProcessGroupRegistry;
 use plexspaces_actor::{ActorId, RequestContext, RequestContextExt};
 use plexspaces_node::CoordinationComputeTracker;
 use serde::Serialize;
@@ -100,7 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let total_start = Instant::now();
 
     // Create backend (SQLite :memory: for demo, use Redis/PostgreSQL for production)
-    let kv_store = Arc::new(SqliteKVStore::new(":memory:").await?);
+    let kv_store = Arc::new(SqlKVStore::new_sqlite("sqlite::memory:").await?);
     let registry = ProcessGroupRegistry::new("chat-server", kv_store);
 
     let tenant_id = "acme-corp";
@@ -197,11 +197,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &sender.to_string(),
                 &format!("Message {} from {} in {}", msg_idx + 1, sender, room_name)
             );
-            let payload = msg.to_bytes()?;
             
-            // Broadcast to all room members (coordination overhead)
+            // Resolve the room's recipients (coordination overhead); delivery to each member's
+            // mailbox is the caller's job
             let recipients = registry
-                .publish_to_group(&ctx, room_name, None, payload)
+                .recipients_for_publish(&ctx, room_name, None)
                 .await?;
             
             total_recipients += recipients.len() as u64;

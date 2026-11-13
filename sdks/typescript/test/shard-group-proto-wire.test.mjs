@@ -391,6 +391,30 @@ describe('decodeBarrierShardGroupResponse — same layout as broadcast', () => {
   });
 });
 
+describe('decodeBarrierShardGroupResponse — round, arrived_shards, missing_shard_ids', () => {
+  it('decodes round=4, arrived_shards=5 and missing_shard_ids=6 beside stats=3', () => {
+    let buf = buildBroadcastResponseProto([], buildStatsProto(3, 2, 1));
+    buf = concat(buf, encodeVarintField(4, 7));
+    buf = concat(buf, encodeVarintField(5, 2));
+    buf = concat(buf, encodeLenField(6, new TextEncoder().encode('slow-shard@node-a')));
+
+    const out = decodeBarrierShardGroupResponse(buf);
+
+    assert.equal(out.round, 7);
+    assert.equal(out.arrived_shards, 2);
+    assert.deepEqual(out.missing_shard_ids, ['slow-shard@node-a']);
+    assert.equal(out.stats.shards_queried, 3);
+    assert.equal(out.stats.shards_responded, 2);
+  });
+
+  it('defaults the barrier fields when absent', () => {
+    const out = decodeBarrierShardGroupResponse(new Uint8Array(0));
+    assert.equal(out.round, 0);
+    assert.equal(out.arrived_shards, 0);
+    assert.deepEqual(out.missing_shard_ids, []);
+  });
+});
+
 describe('decodeReduceShardGroupResponse — result=2, shard_responses=3', () => {
   it('decodes result payload and shard_responses', () => {
     const enc2 = new TextEncoder();

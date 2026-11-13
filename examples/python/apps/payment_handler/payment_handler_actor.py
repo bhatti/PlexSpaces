@@ -160,10 +160,8 @@ class PaymentHandler:
         
         # Acquire lock to prevent concurrent refunds on same transaction
         lock_key = f"refund-lock:{original_tx_id}"
-        tenant_id = ""
-        namespace = "payment"
         holder_id = f"refund:{refund_id}"
-        out = host.lock_acquire(tenant_id, namespace, holder_id, lock_key, 30, 5000) or ""  # 5s timeout
+        out = host.lock_acquire(holder_id, lock_key, 30, 5000) or ""  # 5s timeout
         if not out or out.startswith("ERROR"):
             return {"error": "Could not acquire lock", "status": "failed"}
         try:
@@ -219,7 +217,7 @@ class PaymentHandler:
             
         finally:
             # Always release lock
-            host.lock_release(lock_key, tenant_id, namespace, holder_id, lock_version)
+            host.lock_release(lock_key, holder_id, lock_version)
     
     @handler("get_transaction")  # GenServer handlers use the call pattern automatically
     def get_transaction(self, tx_id: str = "") -> dict:

@@ -144,11 +144,10 @@ func skipField(data []byte, pos int, wireType uint64) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		end := pos + n + int(ln)
-		if end > len(data) {
+		if ln > uint64(len(data)-pos-n) {
 			return 0, fmt.Errorf("length-delimited underflow")
 		}
-		return end, nil
+		return pos + n + int(ln), nil
 	case 5:
 		if pos+4 > len(data) {
 			return 0, fmt.Errorf("fixed32 underflow")

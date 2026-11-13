@@ -10,7 +10,7 @@ Rust WASM port of the same pipeline available in Python, Go, and TypeScript. All
 - [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools): `cargo install wasm-tools`
 - WASI adapter: `npm install -g @bytecodealliance/jco`
 - A running PlexSpaces node on `localhost:8091` (or pass `HTTP_PORT`)
-- Optional: [Ollama](https://ollama.ai) with `llama3.2` pulled (falls back to mock)
+- Optional: [Ollama](https://ollama.ai) with `llama3.2` pulled (falls back to mock). The app declares the `ollama` service link in `[[required_service_links]]`; the node's release config (`release.yaml` / `release-auth.yaml`) must define `ollama` under `runtime.service_links` or deploy is rejected
 
 ## Usage
 

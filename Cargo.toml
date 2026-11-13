@@ -4,9 +4,6 @@ members = [
     "db",
     "crates/proto",
     "crates/service-traits",
-    "crates/lattice",
-    "crates/mailbox",
-    "crates/persistence",
     "crates/journaling",
     "crates/tuplespace",
     "crates/common",
@@ -22,11 +19,8 @@ members = [
     "crates/firecracker",
     "crates/workflow",
     "crates/channel",
-    "crates/object-registry",
     "crates/elastic-pool",
     "crates/http-client",
-    "crates/locks",
-    "crates/outbox",
     "crates/scheduler",
     "crates/cli",
     "crates/dashboard",
@@ -44,9 +38,6 @@ default-members = [
     "db",
     "crates/proto",
     "crates/service-traits",
-    "crates/lattice",
-    "crates/mailbox",
-    "crates/persistence",
     "crates/journaling",
     "crates/tuplespace",
     "crates/common",
@@ -60,11 +51,8 @@ default-members = [
     "crates/grpc-middleware",
     "crates/workflow",
     "crates/channel",
-    "crates/object-registry",
     "crates/elastic-pool",
     "crates/http-client",
-    "crates/locks",
-    "crates/outbox",
     "crates/scheduler",
     # Excluded from default (rarely changed or optional):
     # "crates/wasm-runtime",    # Only needed for WASM actors
@@ -97,17 +85,14 @@ description = "Distributed actor framework with 5 foundational pillars"
 # Once migration is complete, we'll restore these or make root just re-export
 # plexspaces-proto = { path = "crates/proto" }
 # plexspaces-actor = { path = "crates/actor" }
-# plexspaces-mailbox = { path = "crates/mailbox" }
 # plexspaces-tuplespace = { path = "crates/tuplespace" }
 # # plexspaces-supervisor merged into plexspaces-actor
-# plexspaces-persistence = { path = "crates/persistence" }
 
 # Independent crates - no circular dependencies
 plexspaces-proto = { path = "crates/proto" }
 plexspaces-service-traits = { path = "crates/service-traits" }
-plexspaces-lattice = { path = "crates/lattice" }
-plexspaces-mailbox = { path = "crates/mailbox" }
-plexspaces-persistence = { path = "crates/persistence" }
+plexspaces-channel = { path = "crates/channel", features = ["mailbox"] }
+plexspaces-journaling = { path = "crates/journaling" }
 plexspaces-tuplespace = { path = "crates/tuplespace" }
 plexspaces-facet = { path = "crates/facet" }
 plexspaces-application = { path = "crates/application" }
@@ -143,6 +128,8 @@ md5 = "0.7"
 hex = "0.4"
 
 [dev-dependencies]
+# Tests build actor contexts over TestServiceLocatorStub.
+plexspaces-actor = { path = "crates/actor", features = ["test-support"] }
 env_logger = { workspace = true }
 
 # Examples disabled - need to fix API mismatches
@@ -165,6 +152,7 @@ path = "src/lib.rs"
 [features]
 default = []
 redis-backend = ["plexspaces-tuplespace/redis-backend", "plexspaces-keyvalue/redis-backend"]
+ddb-backend = ["plexspaces-tuplespace/ddb-backend", "plexspaces-keyvalue/ddb-backend", "plexspaces-node/ddb-backend"]
 sql-backend = ["plexspaces-tuplespace/sql-backend", "plexspaces-keyvalue/sql-backend"]
 
 [workspace.package]
@@ -185,7 +173,7 @@ async-trait = "0.1"
 async-stream = "0.3"
 
 # gRPC and HTTP
-tonic = { version = "0.12", features = ["gzip", "tls"] }
+tonic = { version = "0.12", features = ["gzip", "zstd", "tls"] }
 tonic-reflection = "0.12"
 tonic-health = "0.12"
 tonic-web = "0.12"
@@ -268,10 +256,7 @@ metrics-exporter-prometheus = { version = "0.15", default-features = false }
 # Internal crates
 plexspaces-proto = { path = "crates/proto" }
 plexspaces-service-traits = { path = "crates/service-traits" }
-plexspaces-lattice = { path = "crates/lattice" }
-plexspaces-mailbox = { path = "crates/mailbox" }
 plexspaces-common = { path = "crates/common" }
-plexspaces-persistence = { path = "crates/persistence" }
 plexspaces-tuplespace = { path = "crates/tuplespace" }
 plexspaces-keyvalue = { path = "crates/keyvalue" }
 plexspaces-facet = { path = "crates/facet" }
@@ -285,9 +270,7 @@ plexspaces-workflow = { path = "crates/workflow" }
 plexspaces-channel = { path = "crates/channel" }
 plexspaces-elastic-pool = { path = "crates/elastic-pool" }
 plexspaces-http-client = { path = "crates/http-client" }
-plexspaces-locks = { path = "crates/locks" }
 plexspaces-scheduler = { path = "crates/scheduler" }
-plexspaces-object-registry = { path = "crates/object-registry" }
 plexspaces-journaling = { path = "crates/journaling" }
 plexspaces-dashboard = { path = "crates/dashboard" }
 plexspaces-sdk = { path = "sdks/rust/plexspaces-sdk", features = ["native"] }
@@ -304,7 +287,8 @@ criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
 
 [profile.dev]
 opt-level = 0
-debug = true
+# Line tables keep backtraces readable; full variable debuginfo roughly doubles target/ size.
+debug = "line-tables-only"
 overflow-checks = true
 
 # Speed up slow-to-compile heavy dependencies in dev/test builds.
@@ -334,12 +318,18 @@ opt-level = 1
 opt-level = 1
 
 [profile.test]
-# Optimize test builds for faster execution while keeping compilation fast
-# opt-level=1 provides good balance: faster test runtime without much compilation overhead
-opt-level = 1
-debug = true
+# Workspace crates compile unoptimized (fast edit-compile loop); third-party
+# dependencies are optimized once and cached (the "*" override below), which is
+# where test runtime is actually spent. Line tables keep backtraces readable; full
+# debuginfo made test binaries and links much larger. If a test overflows its stack
+# because unoptimized futures are larger, raise opt-level here rather than the
+# thread stack size.
+opt-level = 0
+debug = "line-tables-only"
 overflow-checks = true
 
+[profile.test.package."*"]
+opt-level = 1
 [profile.test.package.wasmtime]
 opt-level = 1
 [profile.test.package.wasmtime-cranelift]

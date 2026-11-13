@@ -78,19 +78,29 @@
 //! cargo test -p plexspaces-node --test wasm_application_spec_integration_tests -- --nocapture
 //! ```
 
-use plexspaces_actor::ApplicationManager; // Trait for get_state() method
+use plexspaces_actor::{ApplicationManager, RequestContext, RequestContextExt}; // Trait for get_state() method
 use plexspaces_dashboard::{DashboardServiceImpl, HealthReporterAccess};
 use plexspaces_node::NodeBuilder;
 use plexspaces_proto::dashboard::v1::{
     dashboard_service_server::DashboardService, GetApplicationsRequest, GetSummaryRequest,
 };
 use plexspaces_proto::v1::application::ApplicationState;
+use plexspaces_test_utils::fixtures::calculator_wasm_bytes;
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 use tonic::Request;
 use wat;
+
+/// Scope of the tenant an unauthenticated deploy belongs to (the nodes of these tests run with
+/// authentication disabled), for asking the application manager about what was deployed.
+fn deploy_ctx() -> RequestContext {
+    RequestContext::new_without_auth(
+        plexspaces_common::NO_AUTH_TENANT_ID.to_string(),
+        String::new(),
+    )
+}
 
 /// Helper to create a test node
 async fn create_test_node(node_id: &str, listen_addr: &str) -> Arc<plexspaces_node::Node> {
@@ -139,11 +149,21 @@ async fn create_dashboard_service(node: Arc<plexspaces_node::Node>) -> Dashboard
     let health_reporter_access: Arc<dyn HealthReporterAccess + Send + Sync> =
         Arc::new(HealthReporterAccessImpl { health_reporter });
 
-    DashboardServiceImpl::with_health_reporter(service_locator, health_reporter_access)
+    DashboardServiceImpl::with_health_reporter(
+        service_locator,
+        health_reporter_access,
+        Arc::new(plexspaces_services::host_metrics::HostMetricsSampler::new()),
+        Arc::new(std::sync::Mutex::new(
+            plexspaces_actor::ProcessResourceSampler::new().expect("current process"),
+        )),
+        None,
+        tokio::time::Instant::now(),
+    )
 }
 
-/// Wait for HTTP server to be ready
-async fn wait_for_http_server(http_url: &str, max_retries: u32) -> bool {
+/// Waits until the HTTP gateway at `http_url` answers, retrying the connection until `timeout`
+/// (a bound for a node that never starts, not a delay the tests rely on).
+async fn wait_for_http_server(http_url: &str, timeout: Duration) -> bool {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
@@ -152,7 +172,8 @@ async fn wait_for_http_server(http_url: &str, max_retries: u32) -> bool {
         Err(_) => return false,
     };
 
-    for i in 0..max_retries {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
         if let Ok(response) = client
             .get(&format!("{}/api/v1/applications", http_url))
             .send()
@@ -163,77 +184,17 @@ async fn wait_for_http_server(http_url: &str, max_retries: u32) -> bool {
                 return true;
             }
         }
-        sleep(Duration::from_millis(500)).await;
+        sleep(Duration::from_millis(20)).await;
     }
     false
 }
 
-/// Shared WASM bytes cache (loaded once, reused for all tests)
-static SHARED_WASM_BYTES: std::sync::OnceLock<tokio::sync::Mutex<Option<Vec<u8>>>> =
-    std::sync::OnceLock::new();
-static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Get calculator WASM file path
-fn get_calculator_wasm_path() -> std::path::PathBuf {
-    // First try: test fixtures (preferred)
-    let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    path.pop(); // crates/node
-    path.push("wasm-runtime");
-    path.push("tests");
-    path.push("fixtures");
-    path.push("calculator_actor.wasm");
-    if path.exists() {
-        return path;
-    }
-
-    // Second try: examples directory (fallback)
-    let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    path.push("../../examples/simple/wasm_calculator/wasm-modules/calculator_actor.wasm");
-    path
-}
-
-/// Get or load shared WASM bytes
-/// Loads the 40MB WASM file once and caches it for all tests
-async fn get_shared_wasm_bytes() -> Option<Vec<u8>> {
-    let cache = SHARED_WASM_BYTES.get_or_init(|| tokio::sync::Mutex::new(None));
-
-    // Fast path: already loaded
-    {
-        let guard = cache.lock().await;
-        if let Some(ref bytes) = *guard {
-            return Some(bytes.clone());
-        }
-    }
-
-    // Slow path: need to load (use lock to ensure only one thread loads)
-    let _guard = INIT_LOCK.lock().unwrap();
-
-    // Double-check after acquiring lock
-    {
-        let guard = cache.lock().await;
-        if let Some(ref bytes) = *guard {
-            return Some(bytes.clone());
-        }
-    }
-
-    // Load WASM file (first time only)
-    let wasm_path = get_calculator_wasm_path();
-    if !wasm_path.exists() {
-        return None;
-    }
-
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&wasm_path))
-        .await
-        .ok()
-        .and_then(|r| r.ok())?;
-
-    // Cache the bytes
-    {
-        let mut guard = cache.lock().await;
-        *guard = Some(bytes.clone());
-    }
-
-    Some(bytes)
+/// Waits until the node listening on `port` serves HTTP.
+async fn wait_until_serving(port: u16) {
+    assert!(
+        wait_for_http_server(&format!("http://127.0.0.1:{port}"), Duration::from_secs(30)).await,
+        "node on port {port} did not start serving"
+    );
 }
 
 /// Create a minimal traditional WASM module for testing
@@ -286,7 +247,7 @@ async fn test_empty_node_dashboard_shows_zero_applications() {
     let node_clone = node.clone();
     let start_handle = tokio::spawn(async move { if let Err(_e) = node_clone.start().await {} });
 
-    sleep(Duration::from_millis(2000)).await;
+    wait_until_serving(9011).await;
 
     let dashboard_service = create_dashboard_service(node.clone()).await;
 
@@ -326,12 +287,12 @@ async fn test_wasm_deployment_creates_applicationspec() {
     let node_clone = node.clone();
     let start_handle = tokio::spawn(async move { if let Err(_e) = node_clone.start().await {} });
 
-    sleep(Duration::from_millis(2000)).await;
+    wait_until_serving(9013).await;
 
     let http_port = 9013;
     let http_url = format!("http://127.0.0.1:{}", http_port);
 
-    if !wait_for_http_server(&http_url, 10).await {
+    if !wait_for_http_server(&http_url, Duration::from_secs(30)).await {
         let _ = node.shutdown(Duration::from_secs(5)).await;
         start_handle.abort();
         panic!("HTTP server not ready");
@@ -389,12 +350,9 @@ async fn test_wasm_deployment_creates_applicationspec() {
     );
     assert_eq!(json["application_id"], "test-app-1");
 
-    // Wait for application to register
-    sleep(Duration::from_millis(1000)).await;
-
     // ASSERT: Verify ApplicationSpec was created and application is registered
     let app_manager = node.application_manager();
-    let app_state = app_manager.get_state("test-application").await;
+    let app_state = app_manager.get_state(&deploy_ctx(), "test-application").await;
     assert!(
         app_state.is_some(),
         "Application should be registered with name 'test-application'"
@@ -420,13 +378,13 @@ async fn test_wasm_deployment_dashboard_reflects_changes() {
     let node_clone = node.clone();
     let start_handle = tokio::spawn(async move { if let Err(_e) = node_clone.start().await {} });
 
-    sleep(Duration::from_millis(2000)).await;
+    wait_until_serving(9015).await;
 
     let dashboard_service = create_dashboard_service(node.clone()).await;
     let http_port = 9015;
     let http_url = format!("http://127.0.0.1:{}", http_port);
 
-    if !wait_for_http_server(&http_url, 10).await {
+    if !wait_for_http_server(&http_url, Duration::from_secs(30)).await {
         let _ = node.shutdown(Duration::from_secs(5)).await;
         start_handle.abort();
         panic!("HTTP server not ready");
@@ -479,9 +437,6 @@ async fn test_wasm_deployment_dashboard_reflects_changes() {
         "Deployment should succeed. Status: {}",
         deploy_response.status()
     );
-
-    // Wait for application to register
-    sleep(Duration::from_millis(1000)).await;
 
     // ACT 3: Check dashboard after deployment
     let after_request = Request::new(GetSummaryRequest {
@@ -545,12 +500,12 @@ async fn test_wasm_deployment_applicationspec_fields() {
     let node_clone = node.clone();
     let start_handle = tokio::spawn(async move { if let Err(_e) = node_clone.start().await {} });
 
-    sleep(Duration::from_millis(2000)).await;
+    wait_until_serving(9017).await;
 
     let http_port = 9017;
     let http_url = format!("http://127.0.0.1:{}", http_port);
 
-    if !wait_for_http_server(&http_url, 10).await {
+    if !wait_for_http_server(&http_url, Duration::from_secs(30)).await {
         let _ = node.shutdown(Duration::from_secs(5)).await;
         start_handle.abort();
         panic!("HTTP server not ready");
@@ -587,13 +542,11 @@ async fn test_wasm_deployment_applicationspec_fields() {
 
     assert!(response.status().is_success(), "Deployment should succeed");
 
-    sleep(Duration::from_millis(1000)).await;
-
     // ASSERT: Verify ApplicationSpec fields via ApplicationManager
     let app_manager = node.application_manager();
 
     // Application should be registered by name (not application_id)
-    let app_state = app_manager.get_state(app_name).await;
+    let app_state = app_manager.get_state(&deploy_ctx(), app_name).await;
     assert!(
         app_state.is_some(),
         "Application should be registered with name '{}'",
@@ -619,13 +572,13 @@ async fn test_wasm_deployment_undeployment_flow() {
     let node_clone = node.clone();
     let start_handle = tokio::spawn(async move { if let Err(_e) = node_clone.start().await {} });
 
-    sleep(Duration::from_millis(2000)).await;
+    wait_until_serving(9019).await;
 
     let dashboard_service = create_dashboard_service(node.clone()).await;
     let http_port = 9019;
     let http_url = format!("http://127.0.0.1:{}", http_port);
 
-    if !wait_for_http_server(&http_url, 10).await {
+    if !wait_for_http_server(&http_url, Duration::from_secs(30)).await {
         let _ = node.shutdown(Duration::from_secs(5)).await;
         start_handle.abort();
         panic!("HTTP server not ready");
@@ -663,11 +616,10 @@ async fn test_wasm_deployment_undeployment_flow() {
         deploy_response.status().is_success(),
         "Deployment should succeed"
     );
-    sleep(Duration::from_millis(1000)).await;
 
     // Verify deployed
     let app_manager = node.application_manager();
-    let app_state = app_manager.get_state(app_name).await;
+    let app_state = app_manager.get_state(&deploy_ctx(), app_name).await;
     assert!(app_state.is_some(), "Application should be registered");
 
     // ACT 2: Undeploy (use name, not application_id)
@@ -692,10 +644,8 @@ async fn test_wasm_deployment_undeployment_flow() {
         "Undeployment should succeed"
     );
 
-    sleep(Duration::from_millis(500)).await;
-
     // ASSERT: Application should be stopped/unregistered
-    let app_state_after = app_manager.get_state(app_name).await;
+    let app_state_after = app_manager.get_state(&deploy_ctx(), app_name).await;
     assert!(
         app_state_after.is_none()
             || matches!(app_state_after, Some(state) if state == ApplicationState::ApplicationStateStopped),
@@ -731,13 +681,13 @@ async fn test_wasm_deployment_multiple_applications() {
     let node_clone = node.clone();
     let start_handle = tokio::spawn(async move { if let Err(_e) = node_clone.start().await {} });
 
-    sleep(Duration::from_millis(2000)).await;
+    wait_until_serving(9021).await;
 
     let dashboard_service = create_dashboard_service(node.clone()).await;
     let http_port = 9021;
     let http_url = format!("http://127.0.0.1:{}", http_port);
 
-    if !wait_for_http_server(&http_url, 10).await {
+    if !wait_for_http_server(&http_url, Duration::from_secs(30)).await {
         let _ = node.shutdown(Duration::from_secs(5)).await;
         start_handle.abort();
         panic!("HTTP server not ready");
@@ -783,14 +733,13 @@ async fn test_wasm_deployment_multiple_applications() {
             app_name
         );
 
-        sleep(Duration::from_millis(500)).await;
     }
 
     // ASSERT: All applications should be registered
     let app_manager = node.application_manager();
 
     for (_, app_name, _) in &apps {
-        let app_state = app_manager.get_state(app_name).await;
+        let app_state = app_manager.get_state(&deploy_ctx(), app_name).await;
         assert!(
             app_state.is_some(),
             "Application '{}' should be registered",
@@ -847,26 +796,19 @@ async fn test_wasm_deployment_component_error_handling() {
     let node_clone = node.clone();
     let start_handle = tokio::spawn(async move { if let Err(_e) = node_clone.start().await {} });
 
-    sleep(Duration::from_millis(2000)).await;
+    wait_until_serving(9023).await;
 
     let http_port = 9023;
     let http_url = format!("http://127.0.0.1:{}", http_port);
 
-    if !wait_for_http_server(&http_url, 10).await {
+    if !wait_for_http_server(&http_url, Duration::from_secs(30)).await {
         let _ = node.shutdown(Duration::from_secs(5)).await;
         start_handle.abort();
         panic!("HTTP server not ready");
     }
 
-    // Try to use calculator WASM (component) if it exists (use shared module for performance)
-    let wasm_bytes = match get_shared_wasm_bytes().await {
-        Some(bytes) => bytes,
-        None => {
-            let _ = node.shutdown(Duration::from_secs(5)).await;
-            start_handle.abort();
-            return;
-        }
-    };
+    // Calculator WASM component (checked-in fixture, loaded once)
+    let wasm_bytes = calculator_wasm_bytes().to_vec();
 
     // ACT: Try to deploy component
     let client = reqwest::Client::builder()
@@ -925,12 +867,12 @@ async fn test_wasm_deployment_applicationspec_auto_generation() {
     let node_clone = node.clone();
     let start_handle = tokio::spawn(async move { if let Err(_e) = node_clone.start().await {} });
 
-    sleep(Duration::from_millis(2000)).await;
+    wait_until_serving(9025).await;
 
     let http_port = 9025;
     let http_url = format!("http://127.0.0.1:{}", http_port);
 
-    if !wait_for_http_server(&http_url, 10).await {
+    if !wait_for_http_server(&http_url, Duration::from_secs(30)).await {
         let _ = node.shutdown(Duration::from_secs(5)).await;
         start_handle.abort();
         panic!("HTTP server not ready");
@@ -966,11 +908,9 @@ async fn test_wasm_deployment_applicationspec_auto_generation() {
 
     assert!(response.status().is_success(), "Deployment should succeed");
 
-    sleep(Duration::from_millis(1000)).await;
-
     // ASSERT: ApplicationSpec should be auto-generated and application should be registered
     let app_manager = node.application_manager();
-    let app_state = app_manager.get_state(app_name).await;
+    let app_state = app_manager.get_state(&deploy_ctx(), app_name).await;
     assert!(
         app_state.is_some(),
         "Application should be registered (ApplicationSpec auto-generated)"
@@ -993,12 +933,12 @@ async fn test_wasm_deployment_name_vs_application_id() {
     let node_clone = node.clone();
     let start_handle = tokio::spawn(async move { if let Err(_e) = node_clone.start().await {} });
 
-    sleep(Duration::from_millis(2000)).await;
+    wait_until_serving(9027).await;
 
     let http_port = 9027;
     let http_url = format!("http://127.0.0.1:{}", http_port);
 
-    if !wait_for_http_server(&http_url, 10).await {
+    if !wait_for_http_server(&http_url, Duration::from_secs(30)).await {
         let _ = node.shutdown(Duration::from_secs(5)).await;
         start_handle.abort();
         panic!("HTTP server not ready");
@@ -1035,13 +975,11 @@ async fn test_wasm_deployment_name_vs_application_id() {
 
     assert!(response.status().is_success(), "Deployment should succeed");
 
-    sleep(Duration::from_millis(1000)).await;
-
     // ASSERT: Application should be found by both application_id (primary) and name (fallback)
     let app_manager = node.application_manager();
 
     // Should be found by application_id (primary key)
-    let app_state_by_id = app_manager.get_state(app_id).await;
+    let app_state_by_id = app_manager.get_state(&deploy_ctx(), app_id).await;
     assert!(
         app_state_by_id.is_some(),
         "Application should be registered with application_id '{}'",
@@ -1049,7 +987,7 @@ async fn test_wasm_deployment_name_vs_application_id() {
     );
 
     // Should also be found by name (via fallback scan)
-    let app_state_by_name = app_manager.get_state(app_name).await;
+    let app_state_by_name = app_manager.get_state(&deploy_ctx(), app_name).await;
     assert!(
         app_state_by_name.is_some(),
         "Application should also be findable by name '{}'",
@@ -1081,13 +1019,13 @@ async fn test_wasm_deployment_complete_workflow() {
     let node_clone = node.clone();
     let start_handle = tokio::spawn(async move { if let Err(_e) = node_clone.start().await {} });
 
-    sleep(Duration::from_millis(2000)).await;
+    wait_until_serving(9029).await;
 
     let dashboard_service = create_dashboard_service(node.clone()).await;
     let http_port = 9029;
     let http_url = format!("http://127.0.0.1:{}", http_port);
 
-    if !wait_for_http_server(&http_url, 10).await {
+    if !wait_for_http_server(&http_url, Duration::from_secs(30)).await {
         let _ = node.shutdown(Duration::from_secs(5)).await;
         start_handle.abort();
         panic!("HTTP server not ready");
@@ -1142,7 +1080,6 @@ async fn test_wasm_deployment_complete_workflow() {
         deploy_response.status().is_success(),
         "Deployment should succeed"
     );
-    sleep(Duration::from_millis(1000)).await;
 
     // STEP 3: Verify dashboard shows application
     let after_request = Request::new(GetSummaryRequest {
@@ -1163,7 +1100,7 @@ async fn test_wasm_deployment_complete_workflow() {
 
     // STEP 4: Verify ApplicationSpec was created and used
     let app_manager = node.application_manager();
-    let app_state = app_manager.get_state(app_name).await;
+    let app_state = app_manager.get_state(&deploy_ctx(), app_name).await;
     assert!(app_state.is_some(), "Application should be registered");
     assert_eq!(
         app_state,
@@ -1183,7 +1120,6 @@ async fn test_wasm_deployment_complete_workflow() {
         reqwest::StatusCode::OK,
         "Undeployment should succeed"
     );
-    sleep(Duration::from_millis(500)).await;
 
     // STEP 6: Verify dashboard shows 0 applications again
     let final_request = Request::new(GetSummaryRequest {

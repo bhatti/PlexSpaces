@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+#
+# This file is part of PlexSpaces.
+
+# Node 1: coordinator (port 8000). Release config of the node itself (identity, address, seed
+# nodes, security). The application's own worker-pool sizes are in app-node1.toml.
+#
+# Authentication is ON. All four nodes must use the SAME ES256 key: set
+# PLEXSPACES_JWT_PRIVATE_KEY_FILE (scripts/multi_node_start.sh points it at certs/jwt-es256.pem).
+# A node with seed nodes refuses to start without a persistent key file.
+
+name: genomics-pipeline
+version: 0.1.0
+description: "Genomics pipeline, node 1 (coordinator)"
+
+node:
+  id: genomics-node-1
+  listen_addr: 127.0.0.1:8000
+  # Started last: it dials the other three, which are already listening.
+  cluster_seed_nodes:
+    - 127.0.0.1:8001
+    - 127.0.0.1:8002
+    - 127.0.0.1:8003
+
+runtime:
+  grpc:
+    enabled: true
+    address: 127.0.0.1:8000
+    max_connections: 100
+    keepalive_interval_seconds: 30
+    middleware: []
+
+  health:
+    heartbeat_interval_seconds: 5
+    heartbeat_timeout_seconds: 30
+    registry_url: ""
+
+  security:
+    # Node-to-node calls carry a node token, which must travel over TLS. This local demo runs
+    # all four nodes on the loopback interface, so the plaintext opt-in is ON: the token is sent
+    # to the seed nodes only. REMOVE it for a real deployment and configure mTLS instead.
+    allow_insecure_node_transport: true
+    jwt:
+      enable_jwt: true
+      private_key_pem: ""
+      private_key_file: ""   # reads PLEXSPACES_JWT_PRIVATE_KEY_FILE
+    mtls:
+      enable_mtls: false
+    disable_auth: false
+
+system_applications: []
+
+applications: []
+
+env: {}
+
+shutdown:
+  global_timeout_seconds: 30
+  grace_period_seconds: 25
+  grpc_drain_timeout_seconds: 10

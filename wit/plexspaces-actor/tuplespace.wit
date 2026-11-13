@@ -19,7 +19,7 @@ interface tuplespace {
     /// - `err`: Write failed
     ///
     /// # Example (Rust)
-    /// ```rust
+    /// ```text
     /// // Write a configuration tuple
     /// let tuple = vec![
     ///     TupleField::StringVal("config".into()),
@@ -51,7 +51,7 @@ interface tuplespace {
     /// - `err`: Read failed
     ///
     /// # Example (Rust)
-    /// ```rust
+    /// ```text
     /// // Read config tuple
     /// let pattern = vec![
     ///     PatternField::Exact(TupleField::StringVal("config".into())),

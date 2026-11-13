@@ -24,15 +24,15 @@ use plexspaces_services::service_locator::ServiceLocatorImpl;
 use tempfile::TempDir;
 
 #[tokio::test]
-async fn test_security_config_validation_jwt_missing_secret() {
+async fn test_security_config_validation_jwt_missing_key() {
     std::env::remove_var("PLEXSPACES_JWT_SECRET");
+    std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY");
+    std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE");
     std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
 
     let config = SecurityConfig {
         jwt: Some(JwtConfig {
             enable_jwt: true,
-            secret: String::new(),
-            jwks_url: String::new(),
             ..Default::default()
         }),
         disable_auth: false,
@@ -46,7 +46,7 @@ async fn test_security_config_validation_jwt_missing_secret() {
             service_locator.register_security_config(config).await;
         });
     }));
-    assert!(result.is_err(), "Should panic when JWT secret is missing");
+    assert!(result.is_err(), "Should panic when the JWT private key is missing");
 }
 
 #[tokio::test]
@@ -113,15 +113,41 @@ async fn test_security_config_validation_mtls_auto_generate() {
 }
 
 #[tokio::test]
-async fn test_security_config_validation_jwt_jwks() {
+async fn test_security_config_validation_jwt_jwks_only_is_rejected() {
+    std::env::remove_var("PLEXSPACES_JWT_SECRET");
+    std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY");
+    std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE");
+    std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
+
+    let config = SecurityConfig {
+        jwt: Some(JwtConfig {
+            enable_jwt: true,
+            jwks_url: "https://auth.example.com/.well-known/jwks.json".to_string(),
+            ..Default::default()
+        }),
+        disable_auth: false,
+        oidc: None,
+        ..Default::default()
+    };
+
+    let service_locator = ServiceLocatorImpl::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            service_locator.register_security_config(config).await;
+        });
+    }));
+    assert!(result.is_err(), "A JWKS URL is not a substitute for a private key");
+}
+
+#[tokio::test]
+async fn test_security_config_validation_jwt_key_file_without_secret() {
     std::env::remove_var("PLEXSPACES_JWT_SECRET");
     std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
 
     let config = SecurityConfig {
         jwt: Some(JwtConfig {
             enable_jwt: true,
-            secret: String::new(),
-            jwks_url: "https://auth.example.com/.well-known/jwks.json".to_string(),
+            private_key_file: "/keys/jwt-es256.pem".to_string(),
             ..Default::default()
         }),
         disable_auth: false,

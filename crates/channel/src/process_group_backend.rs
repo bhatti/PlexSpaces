@@ -6,253 +6,194 @@
 // This provides Kafka/NATS-like pub/sub semantics using Erlang pg/pg2-style
 // process groups for distributed messaging without external dependencies.
 
-#![cfg(feature = "process-group-backend")]
+//! Process-group backend: channel pub/sub over a `ProcessGroupService`.
+//!
+//! ## Purpose
+//! Gives actors Erlang `pg`-style fan-out through the [`Channel`] trait without an external
+//! broker: `publish` reaches every member of the group, and local subscribers also see
+//! the message directly.
+//!
+//! ## Architecture Context
+//! The group name is resolved by the service under the tenant and namespace of the channel's
+//! [`ChannelScope`] (carried in the `RequestContext` of every call), so scopes never share a
+//! group. The channel is live fan-out: it retains nothing and has no per-message state, so
+//! `ack` and `nack` return [`ChannelError::NotSupported`].
 
+use crate::observability::{ChannelOperation, ChannelTelemetry};
+use crate::scope::ChannelScope;
+use crate::{Channel, ChannelError, ChannelResult};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use plexspaces_common::{RequestContext, RequestContextExt};
+use plexspaces_proto::channel::v1::{ChannelConfig, ChannelStats};
+use plexspaces_proto::common::v1::Message;
+use plexspaces_proto::processgroups::v1::ProcessGroupErrorCode;
+use plexspaces_service_traits::{ProcessGroupError, ProcessGroupService};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, RwLock};
-use tracing::{debug, info, trace, warn};
-
-use crate::{Channel, ChannelError, ChannelResult};
-use plexspaces_common::{RequestContext, RequestContextExt};
-use plexspaces_proto::channel::v1::{ChannelConfig, ChannelProvider, ChannelStats};
-use plexspaces_proto::common::v1::Message;
-use plexspaces_service_traits::ServiceLocatorBase as ServiceLocator;
+use tokio::sync::broadcast;
+use tracing::{debug, warn};
 
 const DEFAULT_BROADCAST_CAPACITY: usize = 1024;
-const DEFAULT_RECEIVE_TIMEOUT_MS: u64 = 5000;
+/// How long `receive` waits for the first message before returning an empty batch.
+const RECEIVE_WAIT: Duration = Duration::from_secs(5);
 
-/// ProcessGroupChannel - Channel implementation using ProcessGroupService
+/// Channel implementation on top of a [`ProcessGroupService`].
 ///
 /// ## Features
 /// - Distributed pub/sub using Erlang pg/pg2-style process groups
 /// - No external dependencies (Redis, Kafka, etc.)
-/// - Multi-tenant support with namespace isolation
-/// - Observability with metrics and tracing
+/// - Tenant and namespace isolation through the service's `RequestContext`
 ///
 /// ## Example
-/// ```rust,ignore
-/// use plexspaces_channel::ProcessGroupChannel;
-///
-/// let channel = ProcessGroupChannel::new(
-///     service_locator,
-///     "my-channel".to_string(),
-///     "tenant-1".to_string(),
-///     "default".to_string(),
-///     config,
-/// ).await?;
-///
-/// // Publish to all subscribers
-/// channel.publish(message).await?;
+/// ```rust,no_run
+/// # use plexspaces_channel::{Channel, ChannelScope, ProcessGroupChannel};
+/// # use plexspaces_proto::channel::v1::ChannelConfig;
+/// # use plexspaces_proto::common::v1::Message;
+/// # use plexspaces_service_traits::ProcessGroupService;
+/// # use std::sync::Arc;
+/// # async fn example(pg_service: Arc<dyn ProcessGroupService>) -> Result<(), Box<dyn std::error::Error>> {
+/// let scope = ChannelScope::new("tenant-1", "default");
+/// let config = ChannelConfig::default();
+/// let channel = ProcessGroupChannel::new(pg_service, &scope, "my-group".to_string(), config).await?;
+/// channel.publish(Message::default()).await?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct ProcessGroupChannel {
-    service_locator: Arc<dyn ServiceLocator>,
+    pg_service: Arc<dyn ProcessGroupService>,
     group_name: String,
-    tenant_id: String,
-    namespace: String,
+    ctx: RequestContext,
     config: ChannelConfig,
     broadcast_tx: broadcast::Sender<Message>,
-    pending_messages: RwLock<HashMap<String, Message>>,
-    stats: RwLock<InternalStats>,
+    telemetry: Arc<ChannelTelemetry>,
     closed: AtomicBool,
-    total_sent: AtomicU64,
-    total_received: AtomicU64,
-    total_failed: AtomicU64,
-    #[allow(dead_code)]
-    created_at: Instant,
     actor_id: String,
 }
 
-#[derive(Debug, Default)]
-struct InternalStats {
-    messages_sent: u64,
-    messages_received: u64,
-    messages_pending: u64,
-    #[allow(dead_code)]
-    messages_failed: u64,
-    total_latency_us: u64,
-    latency_count: u64,
-}
-
 impl ProcessGroupChannel {
-    /// Create a new ProcessGroupChannel
+    /// Creates the channel and the process group behind it (idempotent).
     ///
     /// ## Arguments
-    /// * `service_locator` - ServiceLocator for accessing ProcessGroupService
-    /// * `group_name` - Name of the process group (channel name)
-    /// * `tenant_id` - Tenant ID for multi-tenancy
-    /// * `namespace` - Namespace for isolation
-    /// * `config` - Channel configuration
+    /// * `pg_service` - Service that owns the groups
+    /// * `scope` - Tenant and namespace the group is created in
+    /// * `group_name` - Name of the process group
+    /// * `config` - Channel configuration (`capacity` sizes the local broadcast buffer)
+    ///
+    /// ## Errors
+    /// - [`ChannelError::BackendError`]: the service failed to create the group
     pub async fn new(
-        service_locator: Arc<dyn ServiceLocator>,
+        pg_service: Arc<dyn ProcessGroupService>,
+        scope: &ChannelScope,
         group_name: String,
-        tenant_id: String,
-        namespace: String,
         config: ChannelConfig,
     ) -> ChannelResult<Self> {
-        let start = Instant::now();
-        info!("Creating ProcessGroupChannel: group={}", group_name);
-
-        let actor_id = format!("pg-channel-{}-{}", group_name, ulid::Ulid::new());
-        let capacity = std::cmp::max(config.capacity as usize, DEFAULT_BROADCAST_CAPACITY);
-        let (broadcast_tx, _) = broadcast::channel(capacity);
-
-        let ctx = RequestContext::new_without_auth(tenant_id.clone(), namespace.clone());
-
-        let pg_service = service_locator
-            .get_process_group_service()
-            .await
-            .ok_or_else(|| {
-                ChannelError::BackendError("ProcessGroupService not available".to_string())
-            })?;
-
-        // Create the process group (idempotent)
-        match pg_service.create_group(&ctx, &group_name).await {
-            Ok(()) => {
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!("Created process group: {}", group_name);
-                }
-            }
-            Err(e) => {
-                let err_str = e.to_string();
-                if !err_str.contains("already exists") {
-                    warn!("Error creating process group {}: {}", group_name, e);
-                }
+        // tenant-source: the channel's own tenant and namespace (`scope`), fixed at construction.
+        let ctx = RequestContext::new_without_auth(
+            scope.tenant_id().to_string(),
+            scope.namespace().to_string(),
+        );
+        if let Err(e) = pg_service.create_group(&ctx, &group_name).await {
+            // Creating an existing group is not an error. Decided by the typed code, never by
+            // the message text (docs/detailed-design.md, "Error codes").
+            let already_exists = e.downcast_ref::<ProcessGroupError>().is_some_and(|typed| {
+                typed.code() == ProcessGroupErrorCode::ProcessGroupErrorGroupAlreadyExists
+            });
+            if !already_exists {
+                return Err(ChannelError::BackendError(format!(
+                    "Failed to create process group {group_name}: {e}"
+                )));
             }
         }
-
-        metrics::counter!("plexspaces_pg_channel_created_total").increment(1);
-        info!("Created ProcessGroupChannel in {:?}", start.elapsed());
-
+        let capacity = std::cmp::max(config.capacity as usize, DEFAULT_BROADCAST_CAPACITY);
         Ok(ProcessGroupChannel {
-            service_locator,
-            group_name,
-            tenant_id,
-            namespace,
-            config,
-            broadcast_tx,
-            pending_messages: RwLock::new(HashMap::new()),
-            stats: RwLock::new(InternalStats::default()),
+            telemetry: Arc::new(ChannelTelemetry::new(config.provider(), scope, &config.name)),
+            actor_id: format!("pg-channel-{group_name}-{}", ulid::Ulid::new()),
+            broadcast_tx: broadcast::channel(capacity).0,
             closed: AtomicBool::new(false),
-            total_sent: AtomicU64::new(0),
-            total_received: AtomicU64::new(0),
-            total_failed: AtomicU64::new(0),
-            created_at: Instant::now(),
-            actor_id,
+            pg_service,
+            group_name,
+            ctx,
+            config,
         })
     }
 
-    fn create_context(&self) -> RequestContext {
-        RequestContext::new_without_auth(self.tenant_id.clone(), self.namespace.clone())
+    fn ensure_open(&self) -> ChannelResult<()> {
+        if self.is_closed() {
+            return Err(ChannelError::ChannelClosed(self.group_name.clone()));
+        }
+        Ok(())
     }
 
-    fn record_latency(&self, duration: Duration) {
-        metrics::histogram!("plexspaces_pg_channel_latency_seconds").record(duration.as_secs_f64());
+    /// Publishes to the group and to local subscribers; returns the group's recipient count.
+    async fn fan_out(&self, operation: ChannelOperation, message: Message) -> ChannelResult<u32> {
+        self.ensure_open()?;
+        let start = Instant::now();
+        let topic = message.headers.get("topic").cloned();
+        let recipients = self
+            .pg_service
+            .publish_to_group(&self.ctx, &self.group_name, topic.as_deref(), message.clone())
+            .await
+            .map_err(|e| {
+                self.telemetry.failed(operation);
+                ChannelError::BackendError(format!("Failed to publish to group: {e}"))
+            })?;
+        // The publisher is not necessarily a group member; local subscribers get it directly.
+        let _ = self.broadcast_tx.send(message);
+        self.telemetry.sent(operation, start);
+        Ok(recipients)
     }
 }
 
 #[async_trait]
 impl Channel for ProcessGroupChannel {
-    async fn send(&self, message: Message) -> ChannelResult<String> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.group_name.clone()));
+    async fn send(&self, mut message: Message) -> ChannelResult<String> {
+        if message.id.is_empty() {
+            message.id = ulid::Ulid::new().to_string();
         }
-
-        let start = Instant::now();
-        let message_id = if message.id.is_empty() {
-            ulid::Ulid::new().to_string()
-        } else {
-            message.id.clone()
-        };
-
-        let ctx = self.create_context();
-        let pg_service = self
-            .service_locator
-            .get_process_group_service()
-            .await
-            .ok_or_else(|| {
-                ChannelError::BackendError("ProcessGroupService not available".to_string())
-            })?;
-
-        let topic = message.headers.get("topic").map(|s| s.as_str());
-
-        pg_service
-            .publish_to_group(&ctx, &self.group_name, topic, message.clone())
-            .await
-            .map_err(|e| {
-                self.total_failed.fetch_add(1, Ordering::Relaxed);
-                ChannelError::BackendError(format!("Failed to send: {}", e))
-            })?;
-
-        let _ = self.broadcast_tx.send(message.clone());
-
-        {
-            let mut pending = self.pending_messages.write().await;
-            pending.insert(message_id.clone(), message);
-            let mut stats = self.stats.write().await;
-            stats.messages_sent += 1;
-            stats.messages_pending = pending.len() as u64;
-        }
-
-        self.total_sent.fetch_add(1, Ordering::Relaxed);
-        self.record_latency(start.elapsed());
-        metrics::counter!("plexspaces_pg_channel_send_total").increment(1);
-
-        Ok(message_id)
+        let id = message.id.clone();
+        self.fan_out(ChannelOperation::Send, message).await?;
+        Ok(id)
     }
 
+    /// Waits up to five seconds for a message, then returns it with any others already
+    /// delivered; an empty batch means nothing arrived.
     async fn receive(&self, max_messages: u32) -> ChannelResult<Vec<Message>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.group_name.clone()));
-        }
-
+        self.ensure_open()?;
         let mut receiver = self.broadcast_tx.subscribe();
-        let timeout = Duration::from_millis(DEFAULT_RECEIVE_TIMEOUT_MS);
-        let mut messages = Vec::with_capacity(max_messages as usize);
-
-        for _ in 0..max_messages {
-            match tokio::time::timeout(timeout, receiver.recv()).await {
-                Ok(Ok(msg)) => {
-                    self.total_received.fetch_add(1, Ordering::Relaxed);
-                    let mut stats = self.stats.write().await;
-                    stats.messages_received += 1;
-                    messages.push(msg);
-                }
-                Ok(Err(broadcast::error::RecvError::Lagged(n))) => {
-                    warn!("Subscriber lagged, skipped {} messages", n);
-                }
-                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => {
-                    break;
-                }
-            }
+        let mut messages = Vec::new();
+        if max_messages == 0 {
+            return Ok(messages);
         }
-
-        metrics::counter!("plexspaces_pg_channel_receive_total").increment(messages.len() as u64);
-        Ok(messages)
-    }
-
-    async fn try_receive(&self, max_messages: u32) -> ChannelResult<Vec<Message>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.group_name.clone()));
+        if let Ok(Ok(first)) = tokio::time::timeout(RECEIVE_WAIT, receiver.recv()).await {
+            messages.push(first);
         }
-
-        let mut receiver = self.broadcast_tx.subscribe();
-        let mut messages = Vec::with_capacity(max_messages as usize);
-
-        for _ in 0..max_messages {
+        while messages.len() < max_messages as usize {
             match receiver.try_recv() {
-                Ok(msg) => {
-                    self.total_received.fetch_add(1, Ordering::Relaxed);
-                    messages.push(msg);
-                }
+                Ok(msg) => messages.push(msg),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,
             }
         }
+        self.telemetry.received(messages.len());
+        Ok(messages)
+    }
 
+    /// Returns messages delivered since the call began. Each call starts a fresh subscription,
+    /// so this is normally empty; use [`Channel::subscribe`] for a continuous feed.
+    async fn try_receive(&self, max_messages: u32) -> ChannelResult<Vec<Message>> {
+        self.ensure_open()?;
+        let mut receiver = self.broadcast_tx.subscribe();
+        let mut messages = Vec::new();
+        while messages.len() < max_messages as usize {
+            match receiver.try_recv() {
+                Ok(msg) => messages.push(msg),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        self.telemetry.received(messages.len());
         Ok(messages)
     }
 
@@ -260,140 +201,62 @@ impl Channel for ProcessGroupChannel {
         &self,
         _consumer_group: Option<String>,
     ) -> ChannelResult<BoxStream<'static, Message>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.group_name.clone()));
-        }
-
-        let ctx = self.create_context();
-        let pg_service = self
-            .service_locator
-            .get_process_group_service()
+        self.ensure_open()?;
+        self.pg_service
+            .join_group(&self.ctx, &self.group_name, &self.actor_id, vec![])
             .await
-            .ok_or_else(|| {
-                ChannelError::BackendError("ProcessGroupService not available".to_string())
-            })?;
-
-        pg_service
-            .join_group(&ctx, &self.group_name, &self.actor_id, vec![])
-            .await
-            .map_err(|e| ChannelError::BackendError(format!("Failed to join group: {}", e)))?;
-
+            .map_err(|e| ChannelError::BackendError(format!("Failed to join group: {e}")))?;
         let mut receiver = self.broadcast_tx.subscribe();
-        metrics::counter!("plexspaces_pg_channel_subscribe_total").increment(1);
-
+        let telemetry = self.telemetry.clone();
         let stream = async_stream::stream! {
             loop {
                 match receiver.recv().await {
-                    Ok(msg) => yield msg,
+                    Ok(msg) => {
+                        telemetry.received(1);
+                        yield msg;
+                    }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!("Subscriber lagged, skipped {} messages", n);
+                        warn!(skipped = n, "process group subscriber lagged");
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         };
-
         Ok(Box::pin(stream))
     }
 
     async fn publish(&self, message: Message) -> ChannelResult<u32> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.group_name.clone()));
-        }
-
-        let start = Instant::now();
-        let ctx = self.create_context();
-
-        let pg_service = self
-            .service_locator
-            .get_process_group_service()
-            .await
-            .ok_or_else(|| {
-                ChannelError::BackendError("ProcessGroupService not available".to_string())
-            })?;
-
-        let topic = message.headers.get("topic").map(|s| s.as_str());
-
-        let recipients = pg_service
-            .publish_to_group(&ctx, &self.group_name, topic, message.clone())
-            .await
-            .map_err(|e| {
-                self.total_failed.fetch_add(1, Ordering::Relaxed);
-                ChannelError::BackendError(format!("Failed to publish: {}", e))
-            })?;
-
-        let _ = self.broadcast_tx.send(message);
-
-        self.total_sent.fetch_add(1, Ordering::Relaxed);
-        self.record_latency(start.elapsed());
-        metrics::counter!("plexspaces_pg_channel_publish_total").increment(1);
-
-        Ok(recipients)
+        self.fan_out(ChannelOperation::Publish, message).await
     }
 
-    async fn ack(&self, message_id: &str) -> ChannelResult<()> {
-        let mut pending = self.pending_messages.write().await;
-        if pending.remove(message_id).is_some() {
-            let mut stats = self.stats.write().await;
-            stats.messages_pending = pending.len() as u64;
-            metrics::counter!("plexspaces_pg_channel_ack_total").increment(1);
-            if tracing::enabled!(tracing::Level::TRACE) {
-                trace!("Acknowledged message: {}", message_id);
-            }
-            Ok(())
-        } else {
-            Err(ChannelError::MessageNotFound(message_id.to_string()))
-        }
+    async fn ack(&self, _message_id: &str) -> ChannelResult<()> {
+        Err(ChannelError::NotSupported(
+            "process group delivery is fan-out; there is no per-message state to acknowledge"
+                .to_string(),
+        ))
     }
 
-    async fn nack(&self, message_id: &str, requeue: bool, _delay: Option<std::time::Duration>) -> ChannelResult<()> {
-        let mut pending = self.pending_messages.write().await;
-        if let Some(msg) = pending.get(message_id).cloned() {
-            if requeue {
-                drop(pending);
-                let _ = self.publish(msg).await?;
-            } else {
-                pending.remove(message_id);
-            }
-            metrics::counter!("plexspaces_pg_channel_nack_total").increment(1);
-            Ok(())
-        } else {
-            Err(ChannelError::MessageNotFound(message_id.to_string()))
-        }
+    async fn nack(&self, _message_id: &str, _requeue: bool, _delay: Option<Duration>) -> ChannelResult<()> {
+        Err(ChannelError::NotSupported(
+            "process group delivery is fan-out; messages cannot be redelivered".to_string(),
+        ))
     }
 
     async fn get_stats(&self) -> ChannelResult<ChannelStats> {
-        let stats = self.stats.read().await;
-        let avg_latency = if stats.latency_count > 0 {
-            stats.total_latency_us / stats.latency_count
-        } else {
-            0
-        };
-
-        Ok(ChannelStats {
-            name: self.group_name.clone(),
-            provider: ChannelProvider::ChannelProviderProcessGroup as i32,
-            messages_sent: stats.messages_sent,
-            messages_received: stats.messages_received,
-            messages_pending: stats.messages_pending,
-            messages_failed: self.total_failed.load(Ordering::Relaxed),
-            avg_latency_us: avg_latency,
-            ..Default::default()
-        })
+        Ok(self.telemetry.snapshot(0))
     }
 
     async fn close(&self) -> ChannelResult<()> {
-        info!("Closing ProcessGroupChannel: {}", self.group_name);
-        self.closed.store(true, Ordering::Relaxed);
-
-        let ctx = self.create_context();
-        if let Some(pg_service) = self.service_locator.get_process_group_service().await {
-            let _ = pg_service
-                .leave_group(&ctx, &self.group_name, &self.actor_id)
-                .await;
+        if self.closed.swap(true, Ordering::Relaxed) {
+            return Ok(());
         }
-
-        metrics::counter!("plexspaces_pg_channel_closed_total").increment(1);
+        if let Err(e) = self
+            .pg_service
+            .leave_group(&self.ctx, &self.group_name, &self.actor_id)
+            .await
+        {
+            debug!(group = %self.group_name, error = %e, "leaving process group failed on close");
+        }
         Ok(())
     }
 
@@ -409,174 +272,156 @@ impl Channel for ProcessGroupChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plexspaces_actor::ProcessGroupService;
-    use std::sync::Arc;
-    use tokio::sync::RwLock;
+    use crate::conformance::{run_all, Fixture, Options};
+    use futures::StreamExt;
+    use plexspaces_proto::channel::v1::ChannelProvider;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
 
-    struct TestServiceLocator {
-        process_group_service: Arc<RwLock<Option<Arc<dyn ProcessGroupService>>>>,
+    type ServiceResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+    /// `(tenant, namespace, group)`.
+    type GroupKey = (String, String, String);
+
+    /// Process-group service that keeps groups per tenant and namespace, like the real one.
+    #[derive(Default)]
+    struct InMemoryGroups {
+        members: Mutex<HashMap<GroupKey, HashSet<String>>>,
     }
 
-    impl TestServiceLocator {
-        fn new() -> Self {
-            TestServiceLocator {
-                process_group_service: Arc::new(RwLock::new(None)),
-            }
+    impl InMemoryGroups {
+        fn key(ctx: &RequestContext, group: &str) -> GroupKey {
+            (ctx.tenant_id().to_string(), ctx.namespace().to_string(), group.to_string())
         }
 
-        async fn with_process_group_service(self, svc: Arc<dyn ProcessGroupService>) -> Self {
-            *self.process_group_service.write().await = Some(svc);
-            self
-        }
-    }
-
-    #[async_trait]
-    impl ServiceLocator for TestServiceLocator {
-        async fn get_actor_service(
-            &self,
-        ) -> Option<Arc<dyn plexspaces_service_traits::ActorService>> {
-            None
-        }
-
-        async fn get_journal_storage(
-            &self,
-        ) -> Option<Arc<dyn plexspaces_service_traits::JournalStorage + Send + Sync>> {
-            None
-        }
-
-        async fn get_keyvalue_store(&self) -> Option<Arc<dyn plexspaces_common::KeyValueStore>> {
-            None
-        }
-
-        async fn get_lock_manager(
-            &self,
-        ) -> Option<Arc<dyn plexspaces_locks::LockManager + Send + Sync>> {
-            None
-        }
-
-        async fn get_actor_factory(
-            &self,
-        ) -> Option<Arc<dyn plexspaces_service_traits::ActorFactory>> {
-            None
-        }
-
-        fn is_shutdown_requested(&self) -> bool {
-            false
-        }
-
-        async fn request_context_for_system_operations(&self) -> plexspaces_common::RequestContext {
-            plexspaces_common::RequestContext::new_without_auth(String::new(), String::new())
-        }
-
-        async fn request_context_for_system_operations_with_namespace(
-            &self,
-            namespace: String,
-        ) -> plexspaces_common::RequestContext {
-            plexspaces_common::RequestContext::new_without_auth(String::new(), namespace)
-        }
-
-        async fn get_process_group_service(&self) -> Option<Arc<dyn ProcessGroupService>> {
-            self.process_group_service.read().await.clone()
-        }
-    }
-
-    struct MockProcessGroupService {
-        groups: RwLock<HashMap<String, Vec<String>>>,
-    }
-
-    impl MockProcessGroupService {
-        fn new() -> Self {
-            MockProcessGroupService {
-                groups: RwLock::new(HashMap::new()),
-            }
+        fn members_of(&self, ctx: &RequestContext, group: &str) -> Option<HashSet<String>> {
+            self.members.lock().unwrap().get(&Self::key(ctx, group)).cloned()
         }
     }
 
     #[async_trait]
-    impl ProcessGroupService for MockProcessGroupService {
-        async fn create_group(
-            &self,
-            _ctx: &RequestContext,
-            group_name: &str,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let mut groups = self.groups.write().await;
-            groups
-                .entry(group_name.to_string())
-                .or_insert_with(Vec::new);
+    impl ProcessGroupService for InMemoryGroups {
+        async fn create_group(&self, ctx: &RequestContext, group: &str) -> ServiceResult<()> {
+            self.members.lock().unwrap().entry(Self::key(ctx, group)).or_default();
             Ok(())
         }
-        async fn delete_group(
-            &self,
-            _ctx: &RequestContext,
-            group_name: &str,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let mut groups = self.groups.write().await;
-            groups.remove(group_name);
+        async fn delete_group(&self, ctx: &RequestContext, group: &str) -> ServiceResult<()> {
+            self.members.lock().unwrap().remove(&Self::key(ctx, group));
             Ok(())
         }
-        async fn join_group(
-            &self,
-            _ctx: &RequestContext,
-            group_name: &str,
-            actor_id: &str,
-            _topics: Vec<String>,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let mut groups = self.groups.write().await;
-            let members = groups
-                .entry(group_name.to_string())
-                .or_insert_with(Vec::new);
-            if !members.contains(&actor_id.to_string()) {
-                members.push(actor_id.to_string());
+        async fn join_group(&self, ctx: &RequestContext, group: &str, actor_id: &str, _topics: Vec<String>) -> ServiceResult<()> {
+            self.members.lock().unwrap().entry(Self::key(ctx, group)).or_default().insert(actor_id.to_string());
+            Ok(())
+        }
+        async fn leave_group(&self, ctx: &RequestContext, group: &str, actor_id: &str) -> ServiceResult<()> {
+            if let Some(m) = self.members.lock().unwrap().get_mut(&Self::key(ctx, group)) {
+                m.remove(actor_id);
             }
             Ok(())
         }
-        async fn leave_group(
-            &self,
-            _ctx: &RequestContext,
-            group_name: &str,
-            actor_id: &str,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let mut groups = self.groups.write().await;
-            if let Some(members) = groups.get_mut(group_name) {
-                members.retain(|m| m != actor_id);
-            }
-            Ok(())
+        async fn get_members(&self, ctx: &RequestContext, group: &str) -> ServiceResult<Vec<String>> {
+            Ok(self.members_of(ctx, group).unwrap_or_default().into_iter().collect())
         }
-        async fn get_members(
-            &self,
-            _ctx: &RequestContext,
-            group_name: &str,
-        ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-            let groups = self.groups.read().await;
-            Ok(groups.get(group_name).cloned().unwrap_or_default())
+        async fn get_local_members(&self, ctx: &RequestContext, group: &str) -> ServiceResult<Vec<String>> {
+            self.get_members(ctx, group).await
         }
-        async fn get_local_members(
-            &self,
-            ctx: &RequestContext,
-            group_name: &str,
-        ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-            self.get_members(ctx, group_name).await
+        async fn list_groups(&self, ctx: &RequestContext) -> ServiceResult<Vec<String>> {
+            let (tenant, namespace) = (ctx.tenant_id(), ctx.namespace());
+            let members = self.members.lock().unwrap();
+            Ok(members.keys().filter(|(t, n, _)| t == tenant && n == namespace).map(|(_, _, g)| g.clone()).collect())
         }
-        async fn list_groups(
-            &self,
-            _ctx: &RequestContext,
-        ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-            let groups = self.groups.read().await;
-            Ok(groups.keys().cloned().collect())
-        }
-        async fn publish_to_group(
-            &self,
-            _ctx: &RequestContext,
-            group_name: &str,
-            _topic: Option<&str>,
-            _message: Message,
-        ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
-            let groups = self.groups.read().await;
-            Ok(groups.get(group_name).map(|m| m.len()).unwrap_or(0) as u32)
+        async fn publish_to_group(&self, ctx: &RequestContext, group: &str, _topic: Option<&str>, _message: Message) -> ServiceResult<u32> {
+            Ok(self.members_of(ctx, group).map_or(0, |m| m.len() as u32))
         }
     }
 
-    fn create_test_config(name: &str) -> ChannelConfig {
+    /// A service whose `create_group` fails with the error `fail` builds; nothing else is used.
+    struct CreateFails {
+        fail: fn() -> Box<dyn std::error::Error + Send + Sync>,
+    }
+
+    #[async_trait]
+    impl ProcessGroupService for CreateFails {
+        async fn create_group(&self, _ctx: &RequestContext, _group: &str) -> ServiceResult<()> {
+            Err((self.fail)())
+        }
+        async fn delete_group(&self, _ctx: &RequestContext, _group: &str) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn join_group(&self, _ctx: &RequestContext, _group: &str, _actor_id: &str, _topics: Vec<String>) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn leave_group(&self, _ctx: &RequestContext, _group: &str, _actor_id: &str) -> ServiceResult<()> {
+            Ok(())
+        }
+        async fn get_members(&self, _ctx: &RequestContext, _group: &str) -> ServiceResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn get_local_members(&self, _ctx: &RequestContext, _group: &str) -> ServiceResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn list_groups(&self, _ctx: &RequestContext) -> ServiceResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn publish_to_group(&self, _ctx: &RequestContext, _group: &str, _topic: Option<&str>, _message: Message) -> ServiceResult<u32> {
+            Ok(0)
+        }
+    }
+
+    async fn open_with_create_failure(
+        fail: fn() -> Box<dyn std::error::Error + Send + Sync>,
+    ) -> ChannelResult<ProcessGroupChannel> {
+        let scope = ChannelScope::new("t1", "ns");
+        ProcessGroupChannel::new(Arc::new(CreateFails { fail }), &scope, "g".to_string(), config("g"))
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_typed_already_exists_error_is_an_idempotent_create() {
+        let opened = open_with_create_failure(|| {
+            Box::new(plexspaces_service_traits::ProcessGroupError::GroupAlreadyExists("g".into()))
+        })
+        .await;
+
+        assert!(opened.is_ok(), "{:?}", opened.err());
+    }
+
+    #[tokio::test]
+    async fn a_typed_storage_error_that_says_already_exists_is_a_failure() {
+        let opened = open_with_create_failure(|| {
+            Box::new(plexspaces_service_traits::ProcessGroupError::StorageError(
+                "row already exists".into(),
+            ))
+        })
+        .await;
+
+        assert!(matches!(opened, Err(ChannelError::BackendError(_))));
+    }
+
+    #[tokio::test]
+    async fn an_untyped_error_that_says_already_exists_is_a_failure() {
+        let opened = open_with_create_failure(|| "group already exists".into()).await;
+
+        assert!(matches!(opened, Err(ChannelError::BackendError(_))));
+    }
+
+    #[tokio::test]
+    async fn every_other_typed_error_is_a_failure() {
+        use plexspaces_service_traits::ProcessGroupError as E;
+        let others: [fn() -> Box<dyn std::error::Error + Send + Sync>; 5] = [
+            || Box::new(E::GroupNotFound("g".into())),
+            || Box::new(E::PermissionDenied("x".into())),
+            || Box::new(E::InvalidGroupName("x".into())),
+            || Box::new(E::SerializationError("x".into())),
+            || Box::new(E::ShuttingDown),
+        ];
+        for fail in others {
+            let opened = open_with_create_failure(fail).await;
+
+            assert!(matches!(opened, Err(ChannelError::BackendError(_))));
+        }
+    }
+
+    fn config(name: &str) -> ChannelConfig {
         ChannelConfig {
             name: name.to_string(),
             provider: ChannelProvider::ChannelProviderProcessGroup as i32,
@@ -585,164 +430,84 @@ mod tests {
         }
     }
 
-    fn create_test_message(id: &str, payload: &str) -> Message {
-        Message {
-            id: id.to_string(),
-            sender_id: "test-sender".to_string(),
-            payload: payload.as_bytes().to_vec(),
-            ..Default::default()
-        }
+    fn message(id: &str) -> Message {
+        Message { id: id.to_string(), payload: id.as_bytes().to_vec(), ..Default::default() }
+    }
+
+    async fn open(service: &Arc<InMemoryGroups>, scope: &ChannelScope, group: &str) -> ProcessGroupChannel {
+        ProcessGroupChannel::new(service.clone(), scope, group.to_string(), config(group)).await.unwrap()
     }
 
     #[tokio::test]
-    async fn test_channel_creation() {
-        let mock_pg = Arc::new(MockProcessGroupService::new());
-        let service_locator = Arc::new(
-            TestServiceLocator::new()
-                .with_process_group_service(mock_pg.clone())
-                .await,
-        );
-
-        let channel = ProcessGroupChannel::new(
-            service_locator,
-            "test-group".to_string(),
-            "tenant-1".to_string(),
-            "default".to_string(),
-            create_test_config("test-channel"),
-        )
-        .await;
-
-        assert!(channel.is_ok());
-        let channel = channel.unwrap();
-        assert!(!channel.is_closed());
+    async fn creates_the_group_in_the_channels_scope_only() {
+        let service = Arc::new(InMemoryGroups::default());
+        let scope = ChannelScope::new("tenant-1", "ns");
+        open(&service, &scope, "feed").await;
+        let ctx = |t: &str, n: &str| RequestContext::new_without_auth(t.to_string(), n.to_string());
+        assert!(service.members_of(&ctx("tenant-1", "ns"), "feed").is_some());
+        assert!(service.members_of(&ctx("tenant-2", "ns"), "feed").is_none());
+        assert!(service.members_of(&ctx("tenant-1", "other"), "feed").is_none());
     }
 
     #[tokio::test]
-    async fn test_send_message() {
-        let mock_pg = Arc::new(MockProcessGroupService::new());
-        let service_locator = Arc::new(
-            TestServiceLocator::new()
-                .with_process_group_service(mock_pg.clone())
-                .await,
-        );
-
-        let channel = ProcessGroupChannel::new(
-            service_locator,
-            "test-group".to_string(),
-            "tenant-1".to_string(),
-            "default".to_string(),
-            create_test_config("test-channel"),
-        )
-        .await
-        .unwrap();
-
-        let message = create_test_message("msg-1", "Hello");
-        let result = channel.send(message).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_publish_message() {
-        let mock_pg = Arc::new(MockProcessGroupService::new());
-        let service_locator = Arc::new(
-            TestServiceLocator::new()
-                .with_process_group_service(mock_pg.clone())
-                .await,
-        );
-
-        let channel = ProcessGroupChannel::new(
-            service_locator,
-            "test-group".to_string(),
-            "tenant-1".to_string(),
-            "default".to_string(),
-            create_test_config("test-channel"),
-        )
-        .await
-        .unwrap();
-
-        let message = create_test_message("msg-1", "Hello");
-        let result = channel.publish(message).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_ack_nack() {
-        let mock_pg = Arc::new(MockProcessGroupService::new());
-        let service_locator = Arc::new(
-            TestServiceLocator::new()
-                .with_process_group_service(mock_pg.clone())
-                .await,
-        );
-
-        let channel = ProcessGroupChannel::new(
-            service_locator,
-            "test-group".to_string(),
-            "tenant-1".to_string(),
-            "default".to_string(),
-            create_test_config("test-channel"),
-        )
-        .await
-        .unwrap();
-
-        let message = create_test_message("msg-ack", "Test");
-        channel.send(message).await.unwrap();
-
-        assert!(channel.ack("msg-ack").await.is_ok());
-        assert!(channel.ack("non-existent").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_channel_stats() {
-        let mock_pg = Arc::new(MockProcessGroupService::new());
-        let service_locator = Arc::new(
-            TestServiceLocator::new()
-                .with_process_group_service(mock_pg.clone())
-                .await,
-        );
-
-        let channel = ProcessGroupChannel::new(
-            service_locator,
-            "test-group".to_string(),
-            "tenant-1".to_string(),
-            "default".to_string(),
-            create_test_config("test-channel"),
-        )
-        .await
-        .unwrap();
-
-        for i in 0..3 {
-            let message = create_test_message(&format!("msg-{}", i), "Test");
-            channel.send(message).await.unwrap();
-        }
-
-        let stats = channel.get_stats().await.unwrap();
-        assert_eq!(stats.messages_sent, 3);
-    }
-
-    #[tokio::test]
-    async fn test_channel_close() {
-        let mock_pg = Arc::new(MockProcessGroupService::new());
-        let service_locator = Arc::new(
-            TestServiceLocator::new()
-                .with_process_group_service(mock_pg.clone())
-                .await,
-        );
-
-        let channel = ProcessGroupChannel::new(
-            service_locator,
-            "test-group".to_string(),
-            "tenant-1".to_string(),
-            "default".to_string(),
-            create_test_config("test-channel"),
-        )
-        .await
-        .unwrap();
-
-        assert!(!channel.is_closed());
+    async fn subscribe_joins_and_close_leaves_the_group() {
+        let service = Arc::new(InMemoryGroups::default());
+        let scope = ChannelScope::new("t", "ns");
+        let channel = open(&service, &scope, "feed").await;
+        let ctx = RequestContext::new_without_auth("t".to_string(), "ns".to_string());
+        let _stream = channel.subscribe(None).await.unwrap();
+        assert_eq!(service.members_of(&ctx, "feed").unwrap().len(), 1);
         channel.close().await.unwrap();
-        assert!(channel.is_closed());
+        assert!(service.members_of(&ctx, "feed").unwrap().is_empty());
+        channel.close().await.unwrap();
+    }
 
-        let message = create_test_message("msg-after-close", "Fail");
-        assert!(channel.send(message).await.is_err());
+    #[tokio::test]
+    async fn publish_returns_group_size_and_reaches_local_subscribers() {
+        let service = Arc::new(InMemoryGroups::default());
+        let scope = ChannelScope::new("t", "ns");
+        let channel = open(&service, &scope, "feed").await;
+        let mut stream = channel.subscribe(None).await.unwrap();
+        assert_eq!(channel.publish(message("tick")).await.unwrap(), 1);
+        assert_eq!(stream.next().await.unwrap().id, "tick");
+        assert_eq!(channel.get_stats().await.unwrap().messages_sent, 1);
+    }
+
+    #[tokio::test]
+    async fn send_assigns_an_id_when_missing() {
+        let service = Arc::new(InMemoryGroups::default());
+        let channel = open(&service, &ChannelScope::new("t", "ns"), "feed").await;
+        let id = channel.send(Message::default()).await.unwrap();
+        assert!(!id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ack_and_nack_are_not_supported() {
+        let service = Arc::new(InMemoryGroups::default());
+        let channel = open(&service, &ChannelScope::new("t", "ns"), "feed").await;
+        assert!(matches!(channel.ack("m").await, Err(ChannelError::NotSupported(_))));
+        assert!(matches!(channel.nack("m", true, None).await, Err(ChannelError::NotSupported(_))));
+    }
+
+    struct GroupFixture(Arc<InMemoryGroups>);
+
+    #[async_trait]
+    impl Fixture for GroupFixture {
+        fn provider(&self) -> ChannelProvider {
+            ChannelProvider::ChannelProviderProcessGroup
+        }
+
+        async fn open(&self, scope: &ChannelScope, name: &str, _options: &Options) -> Arc<dyn Channel> {
+            Arc::new(open(&self.0, scope, name).await)
+        }
+
+        async fn dead_lettered(&self, _: &ChannelScope, _: &str, _: &dyn Channel) -> usize {
+            unreachable!("process groups cannot dead-letter")
+        }
+    }
+
+    #[tokio::test]
+    async fn conformance() {
+        run_all(&GroupFixture(Arc::new(InMemoryGroups::default()))).await;
     }
 }

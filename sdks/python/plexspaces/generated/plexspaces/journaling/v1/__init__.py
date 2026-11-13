@@ -61,28 +61,6 @@ class CompressionType(betterproto.Enum):
     SNAPPY = 3
 
 
-class ExecutionMode(betterproto.Enum):
-    """
-    / Execution mode for ExecutionContext
-    /
-    / ## Purpose
-    / Determines whether to execute side effects or return cached results.
-    /
-    / ## States
-    / - NORMAL: Execute side effects, cache results
-    / - REPLAY: Return cached results, don't re-execute
-    """
-
-    UNSPECIFIED = 0
-    NORMAL = 1
-    """/ Normal execution mode: execute side effects and cache results"""
-
-    REPLAY = 2
-    """
-    / Replay mode: return cached side effect results without re-execution
-    """
-
-
 class JournalErrorCode(betterproto.Enum):
     """Error codes for journal storage operations."""
 
@@ -200,6 +178,11 @@ class SideEffectExecuted(betterproto.Message):
     """/ Side effect execution (external call, cached during replay)"""
 
     effect_id: str = betterproto.string_field(1)
+    """
+    Name the handler gave the step (ctx.run). A message's steps are matched on replay by
+     their order after its MessageReceived entry, and the name is checked for divergence.
+    """
+
     effect_type: "SideEffectType" = betterproto.enum_field(2)
     request: bytes = betterproto.bytes_field(3)
     response: bytes = betterproto.bytes_field(4)
@@ -397,6 +380,12 @@ class DurabilityConfig(betterproto.Message):
      Default: 1 (initial schema version)
      Increment when actor state format changes (breaking changes)
     """
+
+    checkpoint_retention_count: int = betterproto.uint32_field(7)
+    """Number of most recent checkpoints to keep (0 = keep all)"""
+
+    auto_truncate: bool = betterproto.bool_field(8)
+    """Truncate journal entries covered by a new checkpoint"""
 
 
 @dataclass(eq=False, repr=False)
@@ -644,129 +633,6 @@ class JournalStats(betterproto.Message):
 
 
 @dataclass(eq=False, repr=False)
-class ExecutionContext(betterproto.Message):
-    """
-    / Execution context for deterministic replay
-    /
-    / ## Purpose
-    / Tracks side effects during actor execution to enable deterministic replay.
-    / When replaying from journal, cached results are returned instead of re-executing
-    / side effects (external API calls, random number generation, etc.).
-    /
-    / ## Why This Exists (RESTATE Pattern)
-    / - **Deterministic Replay**: Actors must produce same result given same inputs
-    / - **Side Effect Deduplication**: Don't re-execute HTTP calls, DB writes on replay
-    / - **Idempotency**: Multiple replays produce identical state
-    / - **Time-Travel Debugging**: Step through execution with cached side effects
-    /
-    / ## Architecture Context
-    / Used by DurabilityFacet to wrap actor message processing:
-    / - Normal mode: Execute side effects, cache results
-    / - Replay mode: Return cached results, don't re-execute
-    /
-    / ## Example Flow
-    / ```
-    / Normal Execution:
-    / 1. Actor receives message
-    / 2. ExecutionContext in NORMAL mode
-    / 3. Actor calls external API via context.record_side_effect("api_call", ...)
-    / 4. Context executes API call, caches result in journal
-    / 5. Returns result to actor
-    /
-    / Replay After Crash:
-    / 1. Actor restarts, replays journal
-    / 2. ExecutionContext in REPLAY mode
-    / 3. Actor calls context.record_side_effect("api_call", ...)
-    / 4. Context finds cached result in journal, returns it
-    / 5. API call NOT re-executed (idempotent)
-    / ```
-    """
-
-    actor_id: str = betterproto.string_field(1)
-    """/ Actor ID this context belongs to"""
-
-    current_sequence: int = betterproto.uint64_field(2)
-    """/ Current sequence number being executed"""
-
-    mode: "ExecutionMode" = betterproto.enum_field(3)
-    """/ Execution mode (NORMAL or REPLAY)"""
-
-    side_effect_cache: Dict[str, bytes] = betterproto.map_field(
-        4, betterproto.TYPE_STRING, betterproto.TYPE_BYTES
-    )
-    """
-    / Cached side effect results (keyed by side_effect_id)
-    /
-    / ## Structure
-    / Key: side_effect_id (unique per side effect, e.g., "http_get_1", "random_1")
-    / Value: Serialized result bytes
-    /
-    / ## Why Map
-    / - Fast lookup during replay (O(1))
-    / - Preserves execution order via keyed IDs
-    / - Extensible (add any side effect type)
-    """
-
-    metadata: Dict[str, str] = betterproto.map_field(
-        5, betterproto.TYPE_STRING, betterproto.TYPE_STRING
-    )
-    """/ Metadata for debugging"""
-
-
-@dataclass(eq=False, repr=False)
-class SideEffectEntry(betterproto.Message):
-    """
-    / Side effect entry (recorded in journal during normal execution)
-    /
-    / ## Purpose
-    / Represents a single side effect execution and its cached result.
-    / Stored in journal as SideEffectExecuted entry.
-    /
-    / ## Why This Exists
-    / - Enables replay without re-executing side effects
-    / - Captures input/output for debugging
-    / - Preserves execution determinism
-    /
-    / ## Example
-    / HTTP GET request:
-    / - side_effect_id: "http_get_1"
-    / - side_effect_type: "http_request"
-    / - input_data: {"url": "https://api.example.com/user/123", "method": "GET"}
-    / - output_data: {"status": 200, "body": "{\"name\": \"Alice\"}"}
-    """
-
-    side_effect_id: str = betterproto.string_field(1)
-    """
-    / Unique ID for this side effect within the actor's execution
-    /
-    / ## Format
-    / Recommended: "{type}_{sequence}" (e.g., "http_get_1", "db_write_2")
-    /
-    / ## Why Unique
-    / Multiple side effects of same type need distinct IDs for cache lookup
-    """
-
-    side_effect_type: str = betterproto.string_field(2)
-    """
-    / Side effect type (e.g., "http_request", "db_query", "random", "timestamp")
-    """
-
-    input_data: bytes = betterproto.bytes_field(3)
-    """/ Input to the side effect (serialized, format depends on type)"""
-
-    output_data: bytes = betterproto.bytes_field(4)
-    """/ Output from the side effect (cached result)"""
-
-    executed_at: datetime = betterproto.message_field(5)
-    """/ Timestamp when side effect was executed (for debugging)"""
-
-    metadata: Dict[str, str] = betterproto.map_field(
-        6, betterproto.TYPE_STRING, betterproto.TYPE_STRING
-    )
-    """/ Metadata (HTTP headers, DB connection info, etc.)"""
-
-
-@dataclass(eq=False, repr=False)
 class CheckpointManagerStats(betterproto.Message):
     """
     / Checkpoint manager runtime statistics
@@ -956,67 +822,3 @@ class ActorEvent(betterproto.Message):
         8, betterproto.TYPE_STRING, betterproto.TYPE_STRING
     )
     """/ Metadata (custom key-value data)"""
-
-
-@dataclass(eq=False, repr=False)
-class EventSourcingConfig(betterproto.Message):
-    """
-    / Event sourcing configuration (used by EventSourcingFacet)
-    /
-    / ## Purpose
-    / Configures event sourcing behavior for actors with EventSourcingFacet.
-    / Event sourcing is opt-in (via facet) and builds on DurabilityFacet.
-    /
-    / ## Why This Exists
-    / - User requirement: Event sourcing as enhancement to journaling (not replacement)
-    / - Facet-based design: Event sourcing attached dynamically, not in core
-    / - Flexibility: Different actors can have different event sourcing configs
-    / - Performance: Can disable event sourcing for performance-critical actors
-    /
-    / ## Design Notes
-    / - Requires DurabilityFacet (event sourcing builds on journaling)
-    / - event_log_enabled: Enable event log (default: true)
-    / - auto_replay: Automatically replay events on activation (default: true)
-    / - snapshot_interval: Create snapshot every N events (0 = disabled)
-    / - time_travel_enabled: Enable time-travel debugging (default: true)
-    /
-    / ## Usage
-    / ```rust
-    / let config = EventSourcingConfig {
-    /     event_log_enabled: true,
-    /     auto_replay: true,
-    /     snapshot_interval: 100,  // Snapshot every 100 events
-    /     time_travel_enabled: true,
-    /     metadata: Default::default(),
-    / };
-    / actor.attach_facet(EventSourcingFacet::new(config));
-    / ```
-    """
-
-    event_log_enabled: bool = betterproto.bool_field(1)
-    """/ Enable event log (if false, only journaling, no events)"""
-
-    auto_replay: bool = betterproto.bool_field(2)
-    """/ Automatically replay events on actor activation"""
-
-    snapshot_interval: int = betterproto.uint64_field(3)
-    """
-    / Snapshot interval (every N events, 0 = disabled)
-    / Shared with DurabilityFacet checkpointing (efficiency)
-    """
-
-    time_travel_enabled: bool = betterproto.bool_field(4)
-    """/ Enable time-travel debugging (replay to any sequence)"""
-
-    metadata: Dict[str, str] = betterproto.map_field(
-        5, betterproto.TYPE_STRING, betterproto.TYPE_STRING
-    )
-    """/ Metadata for debugging"""
-
-    default_page_size: int = betterproto.int32_field(6)
-    """
-    / Default page size for paginated queries (0 = use system default, typically 100)
-    """
-
-    max_page_size: int = betterproto.int32_field(7)
-    """/ Maximum page size (enforced limit, default: 1000)"""

@@ -26,36 +26,57 @@
 //! UDP backend enables:
 //! - **Very Low Latency**: < 100μs latency for local network
 //! - **Pub/Sub**: Broadcast messages to all subscribers via multicast
-//! - **Cluster-Based**: Nodes with same cluster_name can communicate
+//! - **Cluster-Based**: Nodes sharing a multicast address and port can communicate
 //! - **Best-Effort**: No persistence, messages may be lost
 //!
 //! ## Design Decisions
 //! - **Multicast**: Uses UDP multicast for pub/sub (one-to-many)
-//! - **Unicast**: Optional point-to-point messaging
-//! - **No ACK/NACK**: UDP is best-effort, no delivery guarantees
-//! - **Cluster Name**: Nodes must share cluster_name to communicate
+//! - **No ACK/NACK**: UDP is best-effort; `ack` and `nack` return
+//!   [`ChannelError::NotSupported`]
+//! - **Scope on the wire**: all scopes and channels of a cluster share one multicast group, so
+//!   every datagram carries [`ChannelScope::key`] of its channel in `Message.channel`.
+//!   Receivers drop datagrams for any other scope or channel and restore the plain channel
+//!   name on the messages they deliver.
 //!
 //! ## Performance
 //! - Latency: < 100μs for send/receive (local network)
 //! - Throughput: > 1M messages/second (limited by network)
 //! - Persistence: None (messages lost on restart)
 
-use crate::observability::record_channel_error;
+use crate::observability::{ChannelOperation, ChannelTelemetry};
+use crate::scope::ChannelScope;
 use crate::{Channel, ChannelError, ChannelResult};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use plexspaces_proto::channel::v1::{
-    channel_config, ChannelConfig, ChannelProvider, ChannelStats, UdpConfig,
-};
+use plexspaces_proto::channel::v1::{channel_config, ChannelConfig, ChannelProvider, ChannelStats, UdpConfig};
 use plexspaces_proto::common::v1::Message;
+use prost::Message as _;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket as TokioUdpSocket;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use tokio::time::timeout;
-use tracing::{debug, info};
+use tracing::warn;
+
+/// Largest payload of one UDP datagram.
+const MAX_DATAGRAM_BYTES: usize = 65507;
+/// How long `receive` waits for the first datagram before returning an empty batch.
+const RECEIVE_WAIT: Duration = Duration::from_secs(5);
+const DEFAULT_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 0, 1);
+const DEFAULT_PORT: u16 = 9999;
+
+/// Shared state of a [`UdpChannel`] and its receive loop.
+struct Shared {
+    /// Scope-qualified channel name carried in `Message.channel` on the wire.
+    wire_name: String,
+    name: String,
+    telemetry: ChannelTelemetry,
+    closed: AtomicBool,
+    close_signal: Notify,
+}
 
 /// UDP channel implementation using UDP multicast
 ///
@@ -65,397 +86,229 @@ use tracing::{debug, info};
 ///
 /// ## Invariants
 /// - Multicast address: Must be in multicast range (224.0.0.0 to 239.255.255.255)
-/// - Cluster name: All nodes must share same cluster_name
 /// - Best-effort delivery: No ACK/NACK, messages may be lost
 /// - No persistence: Messages lost on restart
-#[derive(Clone)]
+/// - Only datagrams of this channel's scope and name are delivered
 pub struct UdpChannel {
     config: ChannelConfig,
-    #[allow(dead_code)]
-    udp_config: UdpConfig,
     socket: Arc<TokioUdpSocket>,
     multicast_addr: SocketAddr,
-    stats: Arc<ChannelStatsData>,
-    closed: Arc<AtomicBool>,
-    broadcast_tx: Arc<broadcast::Sender<Message>>,
+    shared: Arc<Shared>,
+    broadcast_tx: broadcast::Sender<Message>,
 }
 
-struct ChannelStatsData {
-    messages_sent: AtomicU64,
-    messages_received: AtomicU64,
-    messages_failed: AtomicU64,
-    errors: AtomicU64,
+/// Multicast group, port and bind address resolved from a `UdpConfig`.
+#[derive(Clone, Copy)]
+struct Endpoint {
+    multicast_ip: Ipv4Addr,
+    port: u16,
+    bind_ip: Ipv4Addr,
+}
+
+fn parse_ipv4(value: &str, what: &str, default: Ipv4Addr) -> ChannelResult<Ipv4Addr> {
+    if value.is_empty() {
+        return Ok(default);
+    }
+    value.parse().map_err(|e| {
+        ChannelError::InvalidConfiguration(format!("Invalid {what} '{value}': {e}"))
+    })
+}
+
+fn resolve_endpoint(cfg: &UdpConfig) -> ChannelResult<Endpoint> {
+    let multicast_ip = parse_ipv4(&cfg.multicast_address, "multicast address", DEFAULT_MULTICAST)?;
+    if !multicast_ip.is_multicast() {
+        return Err(ChannelError::InvalidConfiguration(format!(
+            "Address {multicast_ip} is not a multicast address (must be in 224.0.0.0-239.255.255.255)"
+        )));
+    }
+    let port = if cfg.multicast_port == 0 {
+        DEFAULT_PORT
+    } else {
+        u16::try_from(cfg.multicast_port).map_err(|_| {
+            ChannelError::InvalidConfiguration(format!("Invalid multicast port {}", cfg.multicast_port))
+        })?
+    };
+    let bind_ip = parse_ipv4(&cfg.bind_address, "bind address", Ipv4Addr::UNSPECIFIED)?;
+    Ok(Endpoint { multicast_ip, port, bind_ip })
+}
+
+/// Binds a non-blocking socket that shares the multicast port and joins the group.
+fn bind_multicast(endpoint: &Endpoint) -> std::io::Result<std::net::UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    // Several sockets (channels, nodes) share the multicast port.
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    // Tokio requires non-blocking sockets.
+    socket.set_nonblocking(true)?;
+    let bind_addr = SocketAddr::new(IpAddr::V4(endpoint.bind_ip), endpoint.port);
+    socket.bind(&bind_addr.into())?;
+    // TTL 1: local network only.
+    socket.set_multicast_ttl_v4(1)?;
+    socket.join_multicast_v4(&endpoint.multicast_ip, &Ipv4Addr::UNSPECIFIED)?;
+    Ok(socket.into())
+}
+
+/// Decodes a datagram and keeps it only when it was sent to `wire_name`; the delivered message
+/// carries the plain channel `name`.
+fn decode_for_channel(data: &[u8], wire_name: &str, name: &str) -> Option<Message> {
+    let mut message = Message::decode(data).ok()?;
+    if message.channel != wire_name {
+        return None;
+    }
+    message.channel = name.to_string();
+    Some(message)
 }
 
 impl UdpChannel {
     /// Create a new UDP channel
     ///
     /// ## Arguments
+    /// * `scope` - Tenant and namespace the channel belongs to
     /// * `config` - Channel configuration with UDP backend config
-    ///
-    /// ## Returns
-    /// New UdpChannel instance bound to multicast address
     ///
     /// ## Errors
     /// - [`ChannelError::InvalidConfiguration`]: Missing UDP config or invalid multicast address
     /// - [`ChannelError::BackendError`]: Failed to bind socket or join multicast group
-    pub async fn new(config: ChannelConfig) -> ChannelResult<Self> {
-        // Validate backend
+    pub async fn new(scope: &ChannelScope, config: ChannelConfig) -> ChannelResult<Self> {
         if config.provider() != ChannelProvider::ChannelProviderUdp {
             return Err(ChannelError::InvalidConfiguration(format!(
                 "Invalid backend for UdpChannel: {:?}",
                 config.provider()
             )));
         }
-
-        // Extract UDP config
-        let udp_config = match &config.backend_config {
-            Some(channel_config::BackendConfig::Udp(cfg)) => cfg.clone(),
-            _ => {
-                return Err(ChannelError::InvalidConfiguration(
-                    "Missing UDP configuration".to_string(),
-                ))
-            }
+        let Some(channel_config::BackendConfig::Udp(udp_config)) = &config.backend_config else {
+            return Err(ChannelError::InvalidConfiguration("Missing UDP configuration".to_string()));
         };
-
-        // Note: UDP config no longer has cluster_name field
-        // Cluster membership is determined by multicast_address and multicast_port
-
-        // Parse multicast address
-        let multicast_ip: Ipv4Addr = if udp_config.multicast_address.is_empty() {
-            Ipv4Addr::new(239, 255, 0, 1)
-        } else {
-            udp_config.multicast_address.parse().map_err(|e| {
-                ChannelError::InvalidConfiguration(format!(
-                    "Invalid multicast address '{}': {}",
-                    udp_config.multicast_address, e
-                ))
-            })?
-        };
-
-        // Validate multicast range
-        if !is_multicast_ip(multicast_ip) {
-            return Err(ChannelError::InvalidConfiguration(format!(
-                "Address {} is not a multicast address (must be in 224.0.0.0-239.255.255.255)",
-                multicast_ip
-            )));
-        }
-
-        let multicast_port = if udp_config.multicast_port == 0 {
-            9999u16
-        } else {
-            udp_config.multicast_port as u16
-        };
-
-        let multicast_addr = SocketAddr::new(IpAddr::V4(multicast_ip), multicast_port);
-
-        // Parse bind address
-        let bind_ip: Ipv4Addr = if udp_config.bind_address.is_empty() {
-            Ipv4Addr::new(0, 0, 0, 0)
-        } else {
-            udp_config.bind_address.parse().map_err(|e| {
-                ChannelError::InvalidConfiguration(format!(
-                    "Invalid bind address '{}': {}",
-                    udp_config.bind_address, e
-                ))
-            })?
-        };
-
-        let bind_addr = SocketAddr::new(IpAddr::V4(bind_ip), multicast_port as u16);
-
-        // Create UDP socket using socket2 (for multicast support)
-        // We need to do this in a blocking context, then convert to async
-        let multicast_ip_clone = multicast_ip;
-        let bind_addr_clone = bind_addr;
-        // Use default multicast TTL of 1 (local network only)
-        // Note: message_ttl_seconds is for message expiration, not multicast TTL
-        let ttl = 1;
-        let std_socket =
-            tokio::task::spawn_blocking(move || -> Result<std::net::UdpSocket, std::io::Error> {
-                let socket = socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::DGRAM,
-                    Some(socket2::Protocol::UDP),
-                )?;
-
-                // Set reuse address and reuse port for multicast
-                // SO_REUSEADDR: Allows binding to same address/port (required for multicast)
-                // SO_REUSEPORT: Allows multiple sockets to bind to same address/port (required on macOS/Linux)
-                socket.set_reuse_address(true)?;
-                #[cfg(unix)]
-                {
-                    // SO_REUSEPORT is available on Unix systems (macOS, Linux)
-                    // This allows multiple sockets to bind to the same multicast address/port
-                    if let Err(e) = socket.set_reuse_port(true) {
-                        // If SO_REUSEPORT is not supported, log warning but continue
-                        // Some systems may not support it, but SO_REUSEADDR should still work
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            debug!(
-                                "SO_REUSEPORT not supported: {}, continuing with SO_REUSEADDR only",
-                                e
-                            );
-                        }
-                    }
-                }
-
-                // CRITICAL: Set socket to non-blocking before binding
-                // Tokio requires non-blocking sockets for async operations
-                socket.set_nonblocking(true)?;
-
-                // Bind socket
-                socket.bind(&bind_addr_clone.into())?;
-
-                // Set multicast TTL
-                socket.set_multicast_ttl_v4(ttl)?;
-
-                // Join multicast group
-                socket.join_multicast_v4(&multicast_ip_clone, &Ipv4Addr::new(0, 0, 0, 0))?;
-
-                // Convert to std::net::UdpSocket (now non-blocking)
-                Ok(socket.into())
-            })
+        let endpoint = resolve_endpoint(udp_config)?;
+        let std_socket = tokio::task::spawn_blocking(move || bind_multicast(&endpoint))
             .await
-            .map_err(|e| {
-                ChannelError::BackendError(format!(
-                    "Failed to create socket in blocking context: {}",
-                    e
-                ))
-            })?
-            .map_err(|e| {
-                ChannelError::BackendError(format!("Failed to create UDP socket: {}", e))
-            })?;
-
-        // Convert to Tokio socket
-        let socket = TokioUdpSocket::from_std(std_socket)
-            .map_err(|e| ChannelError::BackendError(format!("Failed to convert socket: {}", e)))?;
-
-        // Create broadcast channel for local subscribers
-        let (broadcast_tx, _) = broadcast::channel(1024);
-        let broadcast_tx_arc = Arc::new(broadcast_tx);
-
-        // Start receive loop in background
-        let socket_clone = Arc::new(socket);
-        let broadcast_tx_clone = broadcast_tx_arc.clone();
-        let stats_clone = Arc::new(ChannelStatsData {
-            messages_sent: AtomicU64::new(0),
-            messages_received: AtomicU64::new(0),
-            messages_failed: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-        });
-        let closed_clone = Arc::new(AtomicBool::new(false));
-        // Use default max UDP packet size (65507 bytes)
-        let max_message_size = 65507;
-
-        // Spawn receive loop
-        let channel_name = config.name.clone();
-        tokio::spawn(Self::receive_loop(
-            socket_clone.clone(),
-            broadcast_tx_clone,
-            stats_clone.clone(),
-            closed_clone.clone(),
-            max_message_size,
-            channel_name,
-        ));
-
-        info!(
-            channel = %config.name,
-            multicast = %multicast_addr,
-            "UDP channel created"
+            .map_err(|e| ChannelError::BackendError(format!("Socket task failed: {e}")))?
+            .map_err(|e| ChannelError::BackendError(format!("Failed to create UDP socket: {e}")))?;
+        let socket = Arc::new(
+            TokioUdpSocket::from_std(std_socket)
+                .map_err(|e| ChannelError::BackendError(format!("Failed to convert socket: {e}")))?,
         );
-
+        let shared = Arc::new(Shared {
+            wire_name: scope.key(&config.name),
+            name: config.name.clone(),
+            telemetry: ChannelTelemetry::new(config.provider(), scope, &config.name),
+            closed: AtomicBool::new(false),
+            close_signal: Notify::new(),
+        });
+        let (broadcast_tx, _) = broadcast::channel(1024);
+        tokio::spawn(Self::receive_loop(socket.clone(), broadcast_tx.clone(), shared.clone()));
         Ok(UdpChannel {
+            multicast_addr: SocketAddr::new(IpAddr::V4(endpoint.multicast_ip), endpoint.port),
             config,
-            udp_config,
-            socket: socket_clone,
-            multicast_addr,
-            stats: stats_clone,
-            closed: closed_clone,
-            broadcast_tx: broadcast_tx_arc,
+            socket,
+            shared,
+            broadcast_tx,
         })
     }
 
-    /// Serialize message to protobuf bytes for UDP payload
-    fn serialize_message(msg: &Message) -> ChannelResult<Vec<u8>> {
-        use prost::Message;
-        let mut buf = Vec::new();
-        msg.encode(&mut buf).map_err(|e| {
-            ChannelError::SerializationError(format!("Failed to encode message: {}", e))
-        })?;
-        Ok(buf)
-    }
-
-    /// Deserialize message from UDP payload (protobuf bytes)
-    fn deserialize_message(data: &[u8]) -> ChannelResult<Message> {
-        use prost::Message;
-        Message::decode(data).map_err(|e| {
-            ChannelError::SerializationError(format!("Failed to decode message: {}", e))
-        })
-    }
-
-    /// Start receiving loop (spawned as background task)
+    /// Reads datagrams until the channel is closed, forwarding this channel's messages to local
+    /// subscribers.
     async fn receive_loop(
         socket: Arc<TokioUdpSocket>,
-        broadcast_tx: Arc<broadcast::Sender<Message>>,
-        stats: Arc<ChannelStatsData>,
-        closed: Arc<AtomicBool>,
-        max_message_size: usize,
-        channel_name: String,
+        broadcast_tx: broadcast::Sender<Message>,
+        shared: Arc<Shared>,
     ) {
-        let mut buf = vec![0u8; max_message_size];
-
+        let mut buf = vec![0u8; MAX_DATAGRAM_BYTES];
         loop {
-            if closed.load(Ordering::Relaxed) {
+            if shared.closed.load(Ordering::Relaxed) {
                 break;
             }
-
-            match timeout(Duration::from_millis(100), socket.recv_from(&mut buf)).await {
-                Ok(Ok((len, _addr))) => {
-                    let data = &buf[..len];
-                    match Self::deserialize_message(data) {
-                        Ok(msg) => {
-                            // Broadcast to local subscribers (ignore errors if no subscribers)
+            tokio::select! {
+                _ = shared.close_signal.notified() => break,
+                read = socket.recv_from(&mut buf) => match read {
+                    Ok((len, _)) => {
+                        if let Some(msg) = decode_for_channel(&buf[..len], &shared.wire_name, &shared.name) {
+                            shared.telemetry.received(1);
                             let _ = broadcast_tx.send(msg);
-                            stats.messages_received.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            stats.errors.fetch_add(1, Ordering::Relaxed);
-                            record_channel_error(
-                                &channel_name,
-                                "deserialize",
-                                &format!("Failed to deserialize: {}", e),
-                                "udp",
-                            );
                         }
                     }
-                }
-                Ok(Err(e)) => {
-                    if !closed.load(Ordering::Relaxed) {
-                        stats.errors.fetch_add(1, Ordering::Relaxed);
-                        record_channel_error(
-                            &channel_name,
-                            "receive",
-                            &format!("Failed to receive: {}", e),
-                            "udp",
-                        );
+                    Err(e) => {
+                        shared.telemetry.failed(ChannelOperation::Receive);
+                        warn!(channel = %shared.name, error = %e, "UDP receive failed");
                     }
-                }
-                Err(_) => {
-                    // Timeout - continue loop to check closed flag
-                    continue;
                 }
             }
         }
     }
-}
 
-/// Check if IP address is in multicast range
-fn is_multicast_ip(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    octets[0] >= 224 && octets[0] <= 239
+    fn ensure_open(&self) -> ChannelResult<()> {
+        if self.is_closed() {
+            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl Channel for UdpChannel {
     async fn send(&self, message: Message) -> ChannelResult<String> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
-        }
-
-        let payload = Self::serialize_message(&message)?;
-
-        // Check message size
-        // Use default max UDP packet size (65507 bytes)
-        let max_size = 65507;
-
-        if payload.len() > max_size {
+        self.ensure_open()?;
+        let start = Instant::now();
+        let id = message.id.clone();
+        let wire = Message {
+            channel: self.shared.wire_name.clone(),
+            ..message
+        };
+        let payload = wire.encode_to_vec();
+        if payload.len() > MAX_DATAGRAM_BYTES {
             return Err(ChannelError::BackendError(format!(
-                "Message size {} exceeds max_message_size {}",
-                payload.len(),
-                max_size
+                "Message size {} exceeds max datagram size {MAX_DATAGRAM_BYTES}",
+                payload.len()
             )));
         }
-
-        // Send to multicast address
-        self.socket
-            .send_to(&payload, self.multicast_addr)
-            .await
-            .map_err(|e| {
-                self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                ChannelError::BackendError(format!("Failed to send UDP message: {}", e))
-            })?;
-
-        self.stats.messages_sent.fetch_add(1, Ordering::Relaxed);
-        debug!(
-            channel = %self.config.name,
-            message_id = %message.id,
-            "UDP message sent"
-        );
-
-        Ok(message.id.clone())
+        if let Err(e) = self.socket.send_to(&payload, self.multicast_addr).await {
+            self.shared.telemetry.failed(ChannelOperation::Send);
+            return Err(ChannelError::BackendError(format!("Failed to send UDP message: {e}")));
+        }
+        self.shared.telemetry.sent(ChannelOperation::Send, start);
+        Ok(id)
     }
 
+    /// Waits up to five seconds for a datagram, then returns it with any others already
+    /// received; an empty batch means nothing arrived.
     async fn receive(&self, max_messages: u32) -> ChannelResult<Vec<Message>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
-        }
-
-        // For UDP, we use the broadcast channel for local subscribers
-        // This is a simplified implementation - in practice, you'd use subscribe() for streaming
+        self.ensure_open()?;
         let mut subscriber = self.broadcast_tx.subscribe();
         let mut messages = Vec::new();
-        let mut count = 0;
-
-        while count < max_messages {
-            match timeout(Duration::from_secs(5), subscriber.recv()).await {
-                Ok(Ok(msg)) => {
-                    messages.push(msg);
-                    count += 1;
-                }
-                Ok(Err(_)) => {
-                    // Channel closed
-                    break;
-                }
-                Err(_) => {
-                    // Timeout
-                    break;
-                }
+        if max_messages == 0 {
+            return Ok(messages);
+        }
+        if let Ok(Ok(first)) = timeout(RECEIVE_WAIT, subscriber.recv()).await {
+            messages.push(first);
+        }
+        while messages.len() < max_messages as usize {
+            match subscriber.try_recv() {
+                Ok(msg) => messages.push(msg),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
             }
         }
-
         Ok(messages)
     }
 
+    /// Returns datagrams that arrived since the call began; because every call starts a fresh
+    /// subscription this is normally empty. Use [`Channel::subscribe`] for a continuous feed.
     async fn try_receive(&self, max_messages: u32) -> ChannelResult<Vec<Message>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
-        }
-
-        // Non-blocking receive from broadcast channel
+        self.ensure_open()?;
         let mut subscriber = self.broadcast_tx.subscribe();
         let mut messages = Vec::new();
-        let mut count = 0;
-
-        while count < max_messages {
+        while messages.len() < max_messages as usize {
             match subscriber.try_recv() {
-                Ok(msg) => {
-                    messages.push(msg);
-                    count += 1;
-                }
-                Err(broadcast::error::TryRecvError::Empty) => {
-                    // No more messages available
-                    break;
-                }
-                Err(broadcast::error::TryRecvError::Closed) => {
-                    // Channel closed
-                    break;
-                }
-                Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                    // Lagged - skip and continue
-                    continue;
-                }
+                Ok(msg) => messages.push(msg),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
             }
         }
-
         Ok(messages)
     }
 
@@ -463,91 +316,144 @@ impl Channel for UdpChannel {
         &self,
         _consumer_group: Option<String>,
     ) -> ChannelResult<BoxStream<'static, Message>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
-        }
-
-        // Create stream from broadcast channel
-        let subscriber = self.broadcast_tx.subscribe();
-        let closed = self.closed.clone();
-
+        self.ensure_open()?;
+        let mut subscriber = self.broadcast_tx.subscribe();
+        let shared = self.shared.clone();
         let stream = async_stream::stream! {
-            let mut sub = subscriber;
-            loop {
-                if closed.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                match sub.recv().await {
+            while !shared.closed.load(Ordering::Relaxed) {
+                match subscriber.recv().await {
                     Ok(msg) => yield msg,
-                    Err(_) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         };
-
         Ok(Box::pin(stream))
     }
 
+    /// Multicasts `message`; the subscriber count is unknowable, so the result is always zero.
     async fn publish(&self, message: Message) -> ChannelResult<u32> {
-        // UDP multicast is inherently pub/sub - all subscribers receive
-        // We can't know the exact count, so we return 1 (best-effort)
         self.send(message).await?;
-        Ok(1) // Best-effort count
+        Ok(0)
     }
 
     async fn ack(&self, _message_id: &str) -> ChannelResult<()> {
-        // UDP is best-effort, no ACK support
-        // This is a no-op for UDP channels
-        Ok(())
+        Err(ChannelError::NotSupported("UDP delivery is best-effort; there is nothing to acknowledge".to_string()))
     }
 
-    async fn nack(&self, _message_id: &str, _requeue: bool, _delay: Option<std::time::Duration>) -> ChannelResult<()> {
-        // UDP is best-effort, no NACK support
-        // This is a no-op for UDP channels
-        Ok(())
+    async fn nack(&self, _message_id: &str, _requeue: bool, _delay: Option<Duration>) -> ChannelResult<()> {
+        Err(ChannelError::NotSupported("UDP delivery is best-effort; messages cannot be redelivered".to_string()))
     }
 
     async fn get_stats(&self) -> ChannelResult<ChannelStats> {
-        Ok(ChannelStats {
-            name: self.config.name.clone(),
-            provider: ChannelProvider::ChannelProviderUdp as i32,
-            messages_sent: self.stats.messages_sent.load(Ordering::Relaxed),
-            messages_received: self.stats.messages_received.load(Ordering::Relaxed),
-            messages_pending: 0, // UDP has no queue
-            messages_failed: self.stats.messages_failed.load(Ordering::Relaxed),
-            avg_latency_us: 0, // Not tracked for UDP
-            throughput: 0.0,   // Not tracked for UDP
-            backend_stats: {
-                let mut stats = std::collections::HashMap::new();
-                stats.insert(
-                    "multicast_address".to_string(),
-                    self.multicast_addr.to_string(),
-                );
-                // Note: cluster_name field removed from UdpConfig
-                // Cluster membership determined by multicast_address and multicast_port
-                stats.insert(
-                    "errors".to_string(),
-                    self.stats.errors.load(Ordering::Relaxed).to_string(),
-                );
-                stats
-            },
-        })
+        let mut stats = self.shared.telemetry.snapshot(0);
+        stats.backend_stats = HashMap::from([(
+            "multicast_address".to_string(),
+            self.multicast_addr.to_string(),
+        )]);
+        Ok(stats)
     }
 
     async fn close(&self) -> ChannelResult<()> {
-        self.closed.store(true, Ordering::Relaxed);
-        info!(
-            channel = %self.config.name,
-            "UDP channel closed"
-        );
+        self.shared.closed.store(true, Ordering::Relaxed);
+        self.shared.close_signal.notify_one();
         Ok(())
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Relaxed)
+        self.shared.closed.load(Ordering::Relaxed)
     }
 
     fn get_config(&self) -> &ChannelConfig {
         &self.config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conformance::{run_all, Fixture, Options};
+    use std::sync::atomic::AtomicU32;
+
+    static PORTS: AtomicU32 = AtomicU32::new(21000);
+
+    fn config(name: &str, port: u32) -> ChannelConfig {
+        ChannelConfig {
+            name: name.to_string(),
+            provider: ChannelProvider::ChannelProviderUdp as i32,
+            backend_config: Some(channel_config::BackendConfig::Udp(UdpConfig {
+                multicast_address: "239.255.0.1".to_string(),
+                multicast_port: port,
+                bind_address: "0.0.0.0".to_string(),
+                message_ttl_seconds: 60,
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn encoded(channel: &str) -> Vec<u8> {
+        Message { id: "m".to_string(), channel: channel.to_string(), ..Default::default() }.encode_to_vec()
+    }
+
+    #[test]
+    fn datagrams_of_another_scope_or_channel_are_dropped() {
+        let mine = ChannelScope::new("t", "n:x").key("q");
+        let other_scope = ChannelScope::new("t:n", "x").key("q");
+        let other_channel = ChannelScope::new("t", "n:x").key("r");
+        assert_eq!(decode_for_channel(&encoded(&mine), &mine, "q").unwrap().channel, "q");
+        assert!(decode_for_channel(&encoded(&other_scope), &mine, "q").is_none());
+        assert!(decode_for_channel(&encoded(&other_channel), &mine, "q").is_none());
+        assert!(decode_for_channel(b"\xff\xff garbage", &mine, "q").is_none());
+    }
+
+    #[test]
+    fn endpoint_validation_rejects_non_multicast_and_bad_ports() {
+        let cfg = |addr: &str, port: u32| UdpConfig {
+            multicast_address: addr.to_string(),
+            multicast_port: port,
+            ..Default::default()
+        };
+        assert!(resolve_endpoint(&cfg("10.0.0.1", 1)).is_err());
+        assert!(resolve_endpoint(&cfg("not-an-ip", 1)).is_err());
+        assert!(resolve_endpoint(&cfg("239.1.1.1", 70000)).is_err());
+        let defaults = resolve_endpoint(&cfg("", 0)).unwrap();
+        assert_eq!((defaults.multicast_ip, defaults.port), (DEFAULT_MULTICAST, DEFAULT_PORT));
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_config_and_wrong_provider() {
+        let scope = ChannelScope::new("t", "n");
+        let mut missing = config("q", 22000);
+        missing.backend_config = None;
+        assert!(matches!(UdpChannel::new(&scope, missing).await, Err(ChannelError::InvalidConfiguration(_))));
+        let mut wrong = config("q", 22000);
+        wrong.provider = ChannelProvider::ChannelProviderRedis as i32;
+        assert!(matches!(UdpChannel::new(&scope, wrong).await, Err(ChannelError::InvalidConfiguration(_))));
+    }
+
+    struct UdpFixture {
+        port: u32,
+    }
+
+    #[async_trait]
+    impl Fixture for UdpFixture {
+        fn provider(&self) -> ChannelProvider {
+            ChannelProvider::ChannelProviderUdp
+        }
+
+        async fn open(&self, scope: &ChannelScope, name: &str, _options: &Options) -> Arc<dyn Channel> {
+            Arc::new(UdpChannel::new(scope, config(name, self.port)).await.expect("udp channel"))
+        }
+
+        async fn dead_lettered(&self, _: &ChannelScope, _: &str, _: &dyn Channel) -> usize {
+            unreachable!("UDP cannot dead-letter")
+        }
+    }
+
+    /// Needs working loopback multicast, which CI sandboxes may lack.
+    #[tokio::test]
+    #[ignore = "requires loopback multicast"]
+    async fn conformance() {
+        run_all(&UdpFixture { port: PORTS.fetch_add(1, Ordering::Relaxed) }).await;
     }
 }

@@ -641,6 +641,7 @@ mod tests {
                     .map(|duration| duration.as_millis() as u64)
                     .unwrap_or(0),
                 http_response: encode_message(&plexspaces_proto::wasm::v1::HttpFetchResponse {
+                    request_id: String::new(),
                     status: 200,
                     headers: Default::default(),
                     body: b"{}".to_vec(),
@@ -652,6 +653,7 @@ mod tests {
             let body =
                 json!({ "current": { "temperature_2m": temp_c, "wind_speed_10m": wind_kph } });
             self.http_response = encode_message(&plexspaces_proto::wasm::v1::HttpFetchResponse {
+                request_id: String::new(),
                 status: 200,
                 headers: Default::default(),
                 body: body.to_string().into_bytes(),

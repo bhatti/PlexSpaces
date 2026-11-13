@@ -8,14 +8,16 @@
 //! - Loading private key from PEM (env var or file)
 //! - Deriving public key from private key
 //! - JWKS (JSON Web Key Set) endpoint data generation
-//! - Fallback to HS256 when only a shared secret is configured
+//!
+//! HS256 shared secrets are not supported.
 
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
+use plexspaces_proto::security::v1::ApiToken;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 
-/// A unified JWT validator/signer that supports ES256 (preferred) or HS256 (legacy fallback).
+/// A JWT signer/validator backed by an ES256 key pair.
 #[derive(Clone)]
 pub struct JwtKeyPair {
     inner: Arc<JwtKeyPairInner>,
@@ -25,9 +27,6 @@ struct JwtKeyPairInner {
     algorithm: Algorithm,
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
-    /// PEM of the private key (for persistence/logging key ID; read in tests via inner.private_key_pem)
-    #[allow(dead_code)]
-    private_key_pem: Option<String>,
     /// PEM of the public key (for JWKS endpoint)
     public_key_pem: Option<String>,
     /// Key ID for JWKS
@@ -44,21 +43,6 @@ impl std::fmt::Debug for JwtKeyPair {
 }
 
 impl JwtKeyPair {
-    /// Create from an HS256 shared secret (legacy mode).
-    pub fn from_secret(secret: &str) -> Self {
-        let kid = format!("hs256-{}", &ulid::Ulid::new().to_string()[..8]);
-        Self {
-            inner: Arc::new(JwtKeyPairInner {
-                algorithm: Algorithm::HS256,
-                encoding_key: EncodingKey::from_secret(secret.as_bytes()),
-                decoding_key: DecodingKey::from_secret(secret.as_bytes()),
-                private_key_pem: None,
-                public_key_pem: None,
-                kid,
-            }),
-        }
-    }
-
     /// Create from an ES256 PEM-encoded private key.
     /// Supports both PKCS#8 (`BEGIN PRIVATE KEY`) and SEC1 (`BEGIN EC PRIVATE KEY`) formats.
     pub fn from_ec_pem(private_key_pem: &str) -> Result<Self, JwtKeyError> {
@@ -89,7 +73,6 @@ impl JwtKeyPair {
                 algorithm: Algorithm::ES256,
                 encoding_key,
                 decoding_key,
-                private_key_pem: Some(private_key_pem.to_string()),
                 public_key_pem: Some(public_key_pem),
                 kid,
             }),
@@ -103,101 +86,72 @@ impl JwtKeyPair {
     }
 
     /// Load from file path, or generate and save if not found.
-    /// Uses atomic write (temp file + rename) to avoid TOCTOU races.
+    ///
+    /// Safe for nodes that start at the same time on a shared path: a generated key is written
+    /// to a private temp file and hard-linked into place, which fails if the file already
+    /// exists, so exactly one key is ever published and every caller reads that one back.
     pub fn load_or_generate(path: &Path) -> Result<Self, JwtKeyError> {
-        if path.exists() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = std::fs::metadata(path) {
-                    let mode = meta.permissions().mode();
-                    if mode & 0o077 != 0 {
-                        tracing::warn!(
-                            path = ?path,
-                            mode = format!("{:o}", mode),
-                            "JWT private key file has overly permissive permissions (should be 0600)"
-                        );
-                    }
-                }
-            }
-            let pem = std::fs::read_to_string(path).map_err(|e| {
-                JwtKeyError::Io(format!("Failed to read key file {:?}: {}", path, e))
-            })?;
-            Self::from_ec_pem(&pem)
-        } else {
-            let pem = generate_ec_private_key_pem()?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    JwtKeyError::Io(format!("Failed to create dir {:?}: {}", parent, e))
-                })?;
-            }
-            // Atomic write: write to temp file with restrictive permissions, then rename
-            let tmp_path = path.with_extension("pem.tmp");
-            #[cfg(unix)]
-            {
-                use std::fs::OpenOptions;
-                use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&tmp_path)
-                    .map_err(|e| {
-                        JwtKeyError::Io(format!("Failed to create temp key file: {}", e))
-                    })?;
-                file.write_all(pem.as_bytes()).map_err(|e| {
-                    JwtKeyError::Io(format!("Failed to write temp key file: {}", e))
-                })?;
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::write(&tmp_path, &pem)
-                    .map_err(|e| JwtKeyError::Io(format!("Failed to write key file: {}", e)))?;
-            }
-            std::fs::rename(&tmp_path, path).map_err(|e| {
-                JwtKeyError::Io(format!("Failed to rename key file {:?}: {}", path, e))
-            })?;
-            tracing::info!(path = ?path, "Generated new ES256 JWT signing key");
-            Self::from_ec_pem(&pem)
+        if !path.exists() {
+            write_new_key_file_if_absent(path)?;
         }
+        Self::load(path)
     }
 
-    /// Resolve a JwtKeyPair from config values with environment variable overrides.
+    /// Load the key from an existing PEM file.
+    fn load(path: &Path) -> Result<Self, JwtKeyError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mode = meta.permissions().mode();
+                // Design decision: group read is accepted (0440 is how a Kubernetes Secret
+                // volume with fsGroup is mounted); group write or any access for others is
+                // not. Rejected alternative: demanding 0600, which warned on every start of a
+                // correctly mounted Secret.
+                if key_file_mode_too_open(mode) {
+                    tracing::warn!(
+                        path = ?path,
+                        mode = format!("{:o}", mode),
+                        "JWT private key file is group-writable or accessible by others (use 0600 or 0440)"
+                    );
+                }
+            }
+        }
+        let pem = std::fs::read_to_string(path)
+            .map_err(|e| JwtKeyError::Io(format!("Failed to read key file {:?}: {}", path, e)))?;
+        Self::from_ec_pem(&pem)
+    }
+
+    /// Resolve a JwtKeyPair from config values with environment variable fallback.
     ///
-    /// Resolution order (first match wins):
-    /// 1. `private_key_pem` (already resolved from env `PLEXSPACES_JWT_PRIVATE_KEY` or config)
-    /// 2. `private_key_file` (already resolved from env `PLEXSPACES_JWT_PRIVATE_KEY_FILE` or config)
+    /// The key source is chosen by `plexspaces_common::resolve_jwt_key_source` (the same rule
+    /// startup validation uses): config fields win over `PLEXSPACES_JWT_PRIVATE_KEY(_FILE)`,
+    /// which are read only when both fields are blank. Then, first match wins:
+    /// 1. Inline PEM
+    /// 2. Key file (generated and saved if missing)
     /// 3. Auto-generate ES256 key pair if `auto_generate_key` is true
     ///
-    /// HS256 is not supported. All tokens must use ES256 asymmetric signing.
+    /// All tokens use ES256 asymmetric signing.
     pub fn from_config(
         private_key_pem: &str,
         private_key_file: &str,
-        secret: &str,
         auto_generate_key: bool,
     ) -> Result<Self, JwtKeyError> {
+        let (pem, file) = plexspaces_common::resolve_jwt_key_source_warning_on_conflict(
+            private_key_pem,
+            private_key_file,
+        );
+
         // 1. Inline PEM
-        if !private_key_pem.is_empty() {
+        if !pem.is_empty() {
             tracing::info!("Using ES256 JWT key from private_key_pem config");
-            return Self::from_ec_pem(private_key_pem);
+            return Self::from_ec_pem(&pem);
         }
 
         // 2. File path (auto-generates if missing)
-        if !private_key_file.is_empty() {
-            tracing::info!(path = %private_key_file, "Using ES256 JWT key from private_key_file");
-            return Self::load_or_generate(Path::new(private_key_file));
-        }
-
-        // Reject HS256 secret — ES256 only
-        if !secret.is_empty() {
-            tracing::error!(
-                "HS256 JWT secret provided but HS256 is not supported. Use ES256: set PLEXSPACES_JWT_PRIVATE_KEY_FILE."
-            );
-            return Err(JwtKeyError::InvalidKey(
-                "HS256 is not supported. Set PLEXSPACES_JWT_PRIVATE_KEY_FILE for ES256.".into(),
-            ));
+        if !file.is_empty() {
+            tracing::info!(path = %file, "Using ES256 JWT key from private_key_file");
+            return Self::load_or_generate(Path::new(&file));
         }
 
         // 3. Auto-generate ephemeral (dev mode)
@@ -211,16 +165,13 @@ impl JwtKeyPair {
         ))
     }
 
-    /// Resolve from environment variables (ES256 only).
-    /// Checks env vars directly (used when proto config is not yet loaded).
-    pub fn from_env(jwt_secret_fallback: Option<&str>) -> Result<Self, JwtKeyError> {
-        let private_key_pem = std::env::var("PLEXSPACES_JWT_PRIVATE_KEY").unwrap_or_default();
-        let private_key_file = std::env::var("PLEXSPACES_JWT_PRIVATE_KEY_FILE").unwrap_or_default();
-        let secret = jwt_secret_fallback.unwrap_or("");
-        Self::from_config(&private_key_pem, &private_key_file, secret, true)
+    /// Resolve from environment variables only (ES256), falling back to an ephemeral key; for
+    /// use when no security config is available.
+    pub fn from_env() -> Result<Self, JwtKeyError> {
+        Self::from_config("", "", true)
     }
 
-    /// Return the JWT signing algorithm (ES256 or HS256).
+    /// Return the JWT signing algorithm (always ES256).
     pub fn algorithm(&self) -> Algorithm {
         self.inner.algorithm
     }
@@ -245,59 +196,32 @@ impl JwtKeyPair {
         self.inner.public_key_pem.as_deref()
     }
 
-    /// Returns true if this is an ES256 key (asymmetric).
-    pub fn is_asymmetric(&self) -> bool {
-        self.inner.algorithm == Algorithm::ES256
-    }
-
     /// Sign a long-lived API token as a JWT.
     ///
     /// The token contains the same claims as a session JWT but with a longer TTL
     /// and a `jti` (JWT ID) claim that maps to the `token_id` in the `api_tokens` table
-    /// for revocation checking.
-    pub fn sign_api_token(
-        &self,
-        user_id: &str,
-        tenant_id: &str,
-        is_admin: bool,
-        scopes: &[String],
-        token_id: &str,
-        ttl_secs: u64,
-    ) -> Result<String, String> {
-        use jsonwebtoken::{encode, Header};
-        use serde::Serialize;
-
-        #[derive(Serialize)]
-        struct ApiTokenClaims {
-            sub: String,
-            tenant_id: String,
-            is_admin: bool,
-            roles: Vec<String>,
-            jti: String,
-            iat: i64,
-            exp: i64,
-            iss: String,
-        }
-
+    /// for revocation checking. `token` is the stored record: its `scopes` travel in `roles`,
+    /// its `namespaces` (already capped) are the namespace grant, and `token_id`, `user_id`,
+    /// `tenant_id` and `is_admin` map to `jti`, `sub`, `tenant_id` and `is_admin`. The expiry
+    /// is `ttl_secs` from now; the caller computes the record's `expires_at` from the same TTL.
+    ///
+    /// The claims are a [`JwtClaims`] signed by `sign_jwt_with_keypair`, so API and session
+    /// tokens cannot drift apart.
+    pub fn sign_api_token(&self, token: &ApiToken, ttl_secs: u64) -> Result<String, String> {
         let now = chrono::Utc::now().timestamp();
-        let claims = ApiTokenClaims {
-            sub: user_id.to_string(),
-            tenant_id: tenant_id.to_string(),
-            is_admin,
-            roles: scopes.to_vec(),
-            jti: token_id.to_string(),
-            iat: now,
+        let claims = crate::jwt::JwtClaims {
+            sub: token.user_id.clone(),
             exp: now + ttl_secs as i64,
+            iat: now,
             iss: "plexspaces".to_string(),
+            tenant_id: token.tenant_id.clone(),
+            roles: token.scopes.clone(),
+            is_admin: token.is_admin,
+            jti: Some(token.token_id.clone()),
+            namespaces: token.namespaces.clone(),
+            ..Default::default()
         };
-
-        let mut header = Header::new(self.inner.algorithm);
-        if self.is_asymmetric() {
-            header.kid = Some(self.inner.kid.clone());
-        }
-
-        encode(&header, &claims, &self.inner.encoding_key)
-            .map_err(|e| format!("Failed to sign API token JWT: {}", e))
+        crate::jwt::sign_jwt_with_keypair(self, &claims)
     }
 
     /// Generate JWKS JSON for the `/.well-known/jwks.json` endpoint.
@@ -312,6 +236,12 @@ impl JwtKeyPair {
     }
 }
 
+/// Whether a key file's mode lets the group write it or others touch it at all.
+#[cfg(unix)]
+fn key_file_mode_too_open(mode: u32) -> bool {
+    mode & 0o027 != 0
+}
+
 /// Generate an EC P-256 private key in PEM format using the `ring` crate.
 fn generate_ec_private_key_pem() -> Result<String, JwtKeyError> {
     use ring::rand::SystemRandom;
@@ -324,6 +254,76 @@ fn generate_ec_private_key_pem() -> Result<String, JwtKeyError> {
 
     let pem = pem_encode("PRIVATE KEY", pkcs8_bytes.as_ref());
     Ok(pem)
+}
+
+/// Publishes a freshly generated key at `path` unless a file is already there.
+///
+/// The key is written in full to a uniquely named 0600 sibling file (pid + ULID, so concurrent
+/// starters never share a temp path) and then hard-linked to `path`. The link is atomic and
+/// fails with `AlreadyExists` if another process won the race, in which case its key stands
+/// and ours is discarded. Readers therefore never see a partial file, and the temp file is
+/// removed on every path that returns.
+///
+/// Limits: a process killed between creating the temp file and removing it leaves a
+/// `<name>.<pid>.<ulid>.tmp` file behind (harmless, safe to delete; the next start writes a new
+/// one). The temp name is the key file name plus about 40 characters, so a key file name within
+/// 40 characters of the 255-byte file name limit cannot be generated.
+///
+/// Design decision: publish with link-then-reread instead of `rename`. A rename replaces an
+/// existing target, so when several nodes start together on a shared volume each would
+/// overwrite the previous winner's key and nodes that already loaded it would sign tokens
+/// the rest reject. The caller re-reads the published file, so every racer ends with the
+/// same key. Rejected alternative: `create_new` on the target directly, which exposes a
+/// partially written file to a concurrent reader.
+fn write_new_key_file_if_absent(path: &Path) -> Result<(), JwtKeyError> {
+    let pem = generate_ec_private_key_pem()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| JwtKeyError::Io(format!("Failed to create dir {:?}: {}", parent, e)))?;
+    }
+
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), ulid::Ulid::new()));
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let published = write_private_file(&tmp_path, &pem).and_then(|()| {
+        match std::fs::hard_link(&tmp_path, path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(JwtKeyError::Io(format!(
+                "Failed to publish key file {:?}: {}",
+                path, e
+            ))),
+        }
+    });
+    if let Err(e) = std::fs::remove_file(&tmp_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = ?tmp_path, error = %e, "Failed to remove temporary JWT key file");
+        }
+    }
+    if published? {
+        tracing::info!(path = ?path, "Generated new ES256 JWT signing key");
+    }
+    Ok(())
+}
+
+/// Creates `path` (which must not exist) with owner-only permissions and writes `contents`.
+fn write_private_file(path: &Path, contents: &str) -> Result<(), JwtKeyError> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| JwtKeyError::Io(format!("Failed to create temp key file: {}", e)))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|e| JwtKeyError::Io(format!("Failed to write temp key file: {}", e)))
 }
 
 /// Extract public key PEM from a private key PEM.
@@ -527,15 +527,33 @@ pub struct JwksResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
+
+    /// Signs a token with `signer` and verifies it with `verifier`: the check that a key pair
+    /// is usable, without reading the private key back out of it.
+    fn assert_signs_and_verifies(signer: &JwtKeyPair, verifier: &JwtKeyPair) {
+        use jsonwebtoken::{decode, encode, Header, Validation};
+        let claims = serde_json::json!({
+            "sub": "user",
+            "tenant_id": "t1",
+            "exp": chrono::Utc::now().timestamp() + 3600,
+        });
+        let token = encode(&Header::new(Algorithm::ES256), &claims, signer.encoding_key())
+            .expect("sign");
+        let mut validation = Validation::new(Algorithm::ES256);
+        validation.validate_aud = false;
+        let decoded = decode::<serde_json::Value>(&token, verifier.decoding_key(), &validation)
+            .expect("verify");
+        assert_eq!(decoded.claims["sub"], "user");
+    }
 
     #[test]
     fn test_generate_es256_key_pair() {
         let kp = JwtKeyPair::generate_es256().expect("key generation");
         assert_eq!(kp.algorithm(), Algorithm::ES256);
-        assert!(kp.is_asymmetric());
         assert!(kp.public_key_pem().is_some());
-        assert!(kp.inner.private_key_pem.as_deref().is_some());
         assert!(kp.kid().starts_with("es256-"));
+        assert_signs_and_verifies(&kp, &kp);
     }
 
     #[test]
@@ -566,12 +584,15 @@ mod tests {
         assert_eq!(decoded.claims["tenant_id"], "test-tenant");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn test_hs256_fallback() {
-        let kp = JwtKeyPair::from_secret("my-secret");
-        assert_eq!(kp.algorithm(), Algorithm::HS256);
-        assert!(!kp.is_asymmetric());
-        assert!(kp.public_key_pem().is_none());
+    fn key_file_modes_warn_only_for_group_write_or_other_access() {
+        for fine in [0o600, 0o400, 0o440, 0o640] {
+            assert!(!key_file_mode_too_open(fine), "{fine:o}");
+        }
+        for open in [0o660, 0o620, 0o604, 0o644, 0o601, 0o666] {
+            assert!(key_file_mode_too_open(open), "{open:o}");
+        }
     }
 
     #[test]
@@ -588,14 +609,6 @@ mod tests {
     }
 
     #[test]
-    fn test_jwks_json_hs256_empty() {
-        let kp = JwtKeyPair::from_secret("secret");
-        let jwks = kp.jwks_json();
-        let keys = jwks["keys"].as_array().expect("keys array");
-        assert_eq!(keys.len(), 0);
-    }
-
-    #[test]
     fn test_load_or_generate_creates_file() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let path = dir.path().join("jwt-es256.pem");
@@ -603,76 +616,158 @@ mod tests {
         assert!(!path.exists());
         let kp1 = JwtKeyPair::load_or_generate(&path).expect("generate");
         assert!(path.exists());
-        assert!(kp1.is_asymmetric());
 
         // Loading again should give same key
         let kp2 = JwtKeyPair::load_or_generate(&path).expect("load");
         assert_eq!(kp1.kid(), kp2.kid());
     }
 
+    fn file_names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Nodes started together on a shared key path must all end up with the key that was
+    /// published first, and must leave no temp files behind.
+    #[test]
+    fn test_load_or_generate_concurrent_first_start_yields_one_key() {
+        const THREADS: usize = 16;
+        const ROUNDS: usize = 5;
+
+        for _ in 0..ROUNDS {
+            let dir = tempfile::tempdir().expect("tmpdir");
+            let path = dir.path().join("jwt-es256.pem");
+            let barrier = std::sync::Barrier::new(THREADS);
+
+            let kids: Vec<String> = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            JwtKeyPair::load_or_generate(&path)
+                                .expect("load_or_generate")
+                                .kid()
+                                .to_string()
+                        })
+                    })
+                    .collect();
+                workers.into_iter().map(|w| w.join().expect("worker")).collect()
+            });
+
+            let published = JwtKeyPair::load_or_generate(&path).expect("reload");
+            assert!(kids.iter().all(|kid| kid == published.kid()), "{kids:?}");
+            assert_eq!(file_names(dir.path()), vec!["jwt-es256.pem".to_string()]);
+        }
+    }
+
+    #[test]
+    fn test_write_new_key_file_if_absent_keeps_an_existing_key() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("jwt-es256.pem");
+        let existing = generate_ec_private_key_pem().expect("gen");
+        std::fs::write(&path, &existing).expect("seed");
+
+        write_new_key_file_if_absent(&path).expect("lost race is not an error");
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), existing);
+        assert_eq!(file_names(dir.path()), vec!["jwt-es256.pem".to_string()]);
+    }
+
     #[test]
     fn test_roundtrip_pem() {
-        let kp1 = JwtKeyPair::generate_es256().expect("gen");
-        let pem = kp1.inner.private_key_pem.as_deref().expect("pem");
-        let kp2 = JwtKeyPair::from_ec_pem(pem).expect("from pem");
+        let pem = generate_ec_private_key_pem().expect("gen");
+        let kp1 = JwtKeyPair::from_ec_pem(&pem).expect("from pem");
+        let kp2 = JwtKeyPair::from_ec_pem(&pem).expect("from pem again");
         assert_eq!(kp1.kid(), kp2.kid());
+        assert_signs_and_verifies(&kp1, &kp2);
+    }
+
+    fn clear_key_env() {
+        std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY");
+        std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE");
     }
 
     #[test]
-    fn test_sign_and_verify_hs256_roundtrip() {
-        use jsonwebtoken::{decode, encode, Header, Validation};
-
-        let kp = JwtKeyPair::from_secret("test-secret-at-least-32-characters-long");
-
-        let claims = serde_json::json!({
-            "sub": "user-1",
-            "tenant_id": "tenant-1",
-            "exp": chrono::Utc::now().timestamp() + 3600,
-            "iat": chrono::Utc::now().timestamp(),
-        });
-
-        let header = Header::new(Algorithm::HS256);
-        let token = encode(&header, &claims, kp.encoding_key()).expect("encode");
-
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.validate_aud = false;
-
-        let decoded =
-            decode::<serde_json::Value>(&token, kp.decoding_key(), &validation).expect("decode");
-        assert_eq!(decoded.claims["sub"], "user-1");
-        assert_eq!(decoded.claims["tenant_id"], "tenant-1");
-    }
-
-    #[test]
+    #[serial]
     fn test_from_config_priority_inline_pem_first() {
-        let kp = JwtKeyPair::generate_es256().expect("gen");
-        let pem = kp.inner.private_key_pem.as_deref().expect("pem");
+        clear_key_env();
+        let pem = generate_ec_private_key_pem().expect("gen");
+        let kp = JwtKeyPair::from_ec_pem(&pem).expect("from pem");
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let unused_file = dir.path().join("unused.pem");
 
-        let result =
-            JwtKeyPair::from_config(pem, "/nonexistent", "some-secret", true).expect("from_config");
+        let result = JwtKeyPair::from_config(&pem, unused_file.to_str().unwrap(), true)
+            .expect("from_config");
+
         assert_eq!(result.algorithm(), Algorithm::ES256);
         assert_eq!(result.kid(), kp.kid());
+        assert_signs_and_verifies(&result, &kp);
+        assert!(!unused_file.exists(), "the ignored key file must not be generated");
     }
 
     #[test]
-    fn test_from_config_rejects_hs256_secret() {
-        let result = JwtKeyPair::from_config("", "", "my-hs256-secret", false);
-        assert!(result.is_err(), "HS256 should be rejected");
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("HS256 is not supported"), "error: {}", err);
-    }
-
-    #[test]
+    #[serial]
     fn test_from_config_auto_generate_when_nothing_set() {
-        let result = JwtKeyPair::from_config("", "", "", true).expect("from_config");
+        clear_key_env();
+        let result = JwtKeyPair::from_config("", "", true).expect("from_config");
         assert_eq!(result.algorithm(), Algorithm::ES256);
-        assert!(result.is_asymmetric());
     }
 
     #[test]
+    #[serial]
     fn test_from_config_error_when_nothing_set_and_auto_generate_disabled() {
-        let result = JwtKeyPair::from_config("", "", "", false);
-        assert!(result.is_err());
+        clear_key_env();
+        let err = JwtKeyPair::from_config("", "", false).unwrap_err();
+        assert!(
+            matches!(&err, JwtKeyError::InvalidKey(m) if m.contains("No JWT key configured")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_from_config_config_key_file_wins_over_env_pem() {
+        clear_key_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("config-key.pem");
+        let config_key = JwtKeyPair::load_or_generate(&path).expect("generate");
+        let env_pem = generate_ec_private_key_pem().expect("gen");
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY", &env_pem);
+
+        let resolved = JwtKeyPair::from_config("", path.to_str().unwrap(), false);
+        clear_key_env();
+
+        assert_eq!(resolved.expect("from_config").kid(), config_key.kid());
+    }
+
+    #[test]
+    #[serial]
+    fn test_from_config_reads_env_key_file_when_config_is_blank() {
+        clear_key_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("env-key.pem");
+        let env_key = JwtKeyPair::load_or_generate(&path).expect("generate");
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE", format!("  {}  ", path.display()));
+
+        let resolved = JwtKeyPair::from_config(" ", "", false);
+        clear_key_env();
+
+        assert_eq!(resolved.expect("from_config").kid(), env_key.kid());
+    }
+
+    #[test]
+    #[serial]
+    fn test_from_env_with_blank_variables_is_ephemeral_and_creates_no_file() {
+        clear_key_env();
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE", "   ");
+
+        let resolved = JwtKeyPair::from_env();
+        clear_key_env();
+
+        resolved.expect("ephemeral key");
+        assert!(!Path::new("   ").exists(), "a blank path must not name a file");
     }
 
     #[test]
@@ -711,8 +806,9 @@ mod tests {
 
         // SEC1 format key (openssl ecparam -genkey -name prime256v1 -noout)
         // Generate a key via ring and manually test the SEC1 path by re-encoding
-        let pkcs8_kp = JwtKeyPair::generate_es256().expect("gen");
-        let pkcs8_pem = pkcs8_kp.inner.private_key_pem.as_deref().expect("pem");
+        let pkcs8_pem = generate_ec_private_key_pem().expect("gen");
+        let pkcs8_kp = JwtKeyPair::from_ec_pem(&pkcs8_pem).expect("from pem");
+        let pkcs8_pem = pkcs8_pem.as_str();
 
         // Simulate a SEC1 key by converting: load via ring, get raw private key,
         // Actually, let's test with a real SEC1 key from openssl output
@@ -743,7 +839,6 @@ mod tests {
 
         // If SEC1 fixture exists, verify it works too
         if let Ok(sec1_kp) = kp {
-            assert!(sec1_kp.is_asymmetric());
             let token2 = encode(
                 &Header::new(Algorithm::ES256),
                 &claims,

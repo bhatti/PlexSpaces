@@ -14,7 +14,7 @@ path = "src/main.rs"
 plexspaces-sdk = { path = "../../../../sdks/rust/plexspaces-sdk", features = ["native"] }
 plexspaces-actor = { path = "../../../../crates/actor" }
 plexspaces-proto = { path = "../../../../crates/proto" }
-plexspaces-mailbox = { path = "../../../../crates/mailbox" }
+plexspaces-channel = { path = "../../../../crates/channel", features = ["mailbox"] }
 
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"

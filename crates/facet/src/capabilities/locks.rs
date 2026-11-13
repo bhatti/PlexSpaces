@@ -27,7 +27,7 @@
 //! - **Message Interception**: Facet intercepts messages with types like `"acquire_lock"`, `"release_lock"`, etc.
 //! - **Short-Circuit Handling**: Facet handles the operation and returns result without calling the actor
 //! - **Works for Rust and WASM**: Both Rust and WASM actors send messages, facet handles them uniformly
-//! - **Uses Real Backend**: Wraps LockManager (MemoryLockManager, SQLite, Redis, etc.)
+//! - **Uses Real Backend**: Wraps any `LockManager` (memory, SQL, Redis, DynamoDB)
 //!
 //! ## Message Types
 //! - `"acquire_lock"`: Acquire a lock with lease duration
@@ -37,7 +37,7 @@
 //! - `"get_lock"`: Get current lock state
 //!
 //! ## Usage Example
-//! ```rust
+//! ```rust,ignore
 //! // Attach LockFacet to actor
 //! let lock_facet = LockFacet::new(lock_manager, json!({}), 50);
 //! actor.attach_facet(Box::new(lock_facet)).await?;
@@ -54,15 +54,15 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::{Facet, FacetError, InterceptResult};
 use plexspaces_common::{RequestContext, RequestContextExt};
-use plexspaces_proto::locks::prv::{
-    AcquireLockOptions, Lock, ReleaseLockOptions, RenewLockOptions,
+use plexspaces_keyvalue::locks::{
+    AcquireLockOptions, Lock, LockError, LockManager, ReleaseLockOptions, RenewLockOptions,
 };
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{debug, instrument};
 
 /// Convert Lock proto struct to JSON Value (Lock doesn't implement Serialize)
 fn lock_to_json(lock: &Lock) -> Value {
@@ -101,36 +101,54 @@ impl Default for LockConfig {
     }
 }
 
-/// Trait for lock manager implementations (to avoid circular dependency with plexspaces-core)
-#[async_trait]
-pub trait LockManager: Send + Sync {
-    /// Acquire a lock
-    async fn acquire_lock(
-        &self,
-        ctx: &RequestContext,
-        options: AcquireLockOptions,
-    ) -> Result<Lock, String>;
-    /// Renew a lock
-    async fn renew_lock(
-        &self,
-        ctx: &RequestContext,
-        options: RenewLockOptions,
-    ) -> Result<Lock, String>;
-    /// Release a lock
-    async fn release_lock(
-        &self,
-        ctx: &RequestContext,
-        options: ReleaseLockOptions,
-    ) -> Result<(), String>;
-    /// Get current lock state
-    async fn get_lock(&self, ctx: &RequestContext, lock_key: &str) -> Result<Option<Lock>, String>;
+/// Arguments of `acquire_lock` and `try_acquire_lock`.
+#[derive(Deserialize)]
+struct AcquireArgs {
+    lock_key: String,
+    holder_id: String,
+    lease_duration_secs: Option<u32>,
+    additional_wait_time_ms: Option<u32>,
+    refresh_period_ms: Option<u32>,
+    metadata: Option<HashMap<String, String>>,
 }
+
+/// Arguments of `release_lock`.
+#[derive(Deserialize)]
+struct ReleaseArgs {
+    lock_key: String,
+    holder_id: String,
+    version: String,
+    delete_lock: Option<bool>,
+}
+
+/// Arguments of `renew_lock`.
+#[derive(Deserialize)]
+struct RenewArgs {
+    lock_key: String,
+    holder_id: String,
+    version: String,
+    lease_duration_secs: Option<u32>,
+}
+
+/// Lock operations the facet answers itself.
+const LOCK_METHODS: [&str; 5] = [
+    "acquire_lock",
+    "release_lock",
+    "renew_lock",
+    "try_acquire_lock",
+    "get_lock",
+];
 
 /// Distributed lock capability facet
 ///
 /// ## Purpose
 /// Provides distributed lock coordination to actors via message interception.
 /// Actors send messages with lock operation types, facet handles them using LockManager.
+///
+/// ## Tenant isolation
+/// Locks are scoped to the tenant and namespace of the actor the facet is attached to. They
+/// arrive in the `on_attach` config as `_tenant_id` / `_namespace` (injected by the actor's
+/// `attach_facet`); attaching without them is an error.
 pub struct LockFacet {
     /// Facet configuration as Value (immutable, for Facet trait)
     config_value: Value,
@@ -140,6 +158,8 @@ pub struct LockFacet {
     lock_manager: Arc<dyn LockManager>,
     /// Configuration (parsed from config_value)
     config: LockConfig,
+    /// Scope of every lock operation; set by `on_attach`
+    ctx: Option<RequestContext>,
 }
 
 impl LockFacet {
@@ -150,8 +170,7 @@ impl LockFacet {
     /// * `config` - Facet configuration JSON
     /// * `priority` - Facet priority
     pub fn new(lock_manager: Arc<dyn LockManager>, config: Value, priority: i32) -> Self {
-        let config_clone = config.clone();
-        let lock_config = serde_json::from_value::<LockConfig>(config_clone)
+        let lock_config = serde_json::from_value::<LockConfig>(config.clone())
             .unwrap_or_else(|_| LockConfig::default());
 
         LockFacet {
@@ -159,315 +178,136 @@ impl LockFacet {
             priority,
             lock_manager,
             config: lock_config,
+            ctx: None,
         }
     }
 
-    /// Handle lock operations with observability
-    #[instrument(skip(self, args), fields(operation = method))]
+    fn lease_secs(&self, requested: Option<u32>) -> u32 {
+        requested.or(self.config.default_lease_secs).unwrap_or(30)
+    }
+
+    fn parse<T: serde::de::DeserializeOwned>(args: &[u8]) -> Result<T, FacetError> {
+        serde_json::from_slice(args).map_err(|e| FacetError::InvalidConfig(e.to_string()))
+    }
+
+    fn encode(value: &Value) -> Result<Vec<u8>, FacetError> {
+        serde_json::to_vec(value).map_err(|e| FacetError::InterceptionFailed(e.to_string()))
+    }
+
+    fn acquire_options(&self, args: AcquireArgs, wait: bool) -> AcquireLockOptions {
+        AcquireLockOptions {
+            lock_key: args.lock_key,
+            holder_id: args.holder_id,
+            lease_duration_secs: self.lease_secs(args.lease_duration_secs),
+            additional_wait_time_ms: if wait {
+                args.additional_wait_time_ms.unwrap_or(0)
+            } else {
+                0
+            },
+            refresh_period_ms: args.refresh_period_ms.unwrap_or(100),
+            metadata: args.metadata.unwrap_or_default(),
+        }
+    }
+
+    async fn acquire(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let options = self.acquire_options(Self::parse(args)?, true);
+        let lock = self
+            .lock_manager
+            .acquire_lock(ctx, options)
+            .await
+            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))?;
+        Self::encode(&lock_to_json(&lock))
+    }
+
+    /// Single attempt; contention is an answer (`acquired: false`), not an error.
+    async fn try_acquire(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let options = self.acquire_options(Self::parse(args)?, false);
+        match self.lock_manager.try_acquire_lock(ctx, options).await {
+            Ok(lock) => Self::encode(&lock_to_json(&lock)),
+            Err(e @ LockError::LockAlreadyHeld(_)) => {
+                Self::encode(&json!({"acquired": false, "reason": e.to_string()}))
+            }
+            Err(e) => Err(FacetError::InterceptionFailed(e.to_string())),
+        }
+    }
+
+    async fn renew(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let args: RenewArgs = Self::parse(args)?;
+        let options = RenewLockOptions {
+            lock_key: args.lock_key,
+            holder_id: args.holder_id,
+            version: args.version,
+            lease_duration_secs: self.lease_secs(args.lease_duration_secs),
+            metadata: HashMap::new(),
+        };
+        let lock = self
+            .lock_manager
+            .renew_lock(ctx, options)
+            .await
+            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))?;
+        Self::encode(&lock_to_json(&lock))
+    }
+
+    async fn release(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let args: ReleaseArgs = Self::parse(args)?;
+        let options = ReleaseLockOptions {
+            lock_key: args.lock_key,
+            holder_id: args.holder_id,
+            version: args.version,
+            delete_lock: args.delete_lock.unwrap_or(false),
+        };
+        self.lock_manager
+            .release_lock(ctx, options)
+            .await
+            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))?;
+        Self::encode(&json!({"status": "ok"}))
+    }
+
+    async fn get(&self, ctx: &RequestContext, args: &[u8]) -> Result<Vec<u8>, FacetError> {
+        let lock_key: String = Self::parse(args)?;
+        match self.lock_manager.get_lock(ctx, &lock_key).await {
+            Ok(Some(lock)) => Self::encode(&lock_to_json(&lock)),
+            Ok(None) => Self::encode(&json!({"found": false})),
+            Err(e) => Err(FacetError::InterceptionFailed(e.to_string())),
+        }
+    }
+
+    /// Runs one lock operation and records its outcome, labelled with the actor's scope.
+    #[instrument(skip(self, args), fields(
+        operation = method,
+        tenant_id = self.ctx.as_ref().map(|c| c.tenant_id()).unwrap_or_default(),
+        namespace = self.ctx.as_ref().map(|c| c.namespace()).unwrap_or_default(),
+    ))]
     async fn handle_lock_operation(
         &self,
         method: &str,
         args: &[u8],
     ) -> Result<Vec<u8>, FacetError> {
-        let start = Instant::now();
-
-        // Create request context - locks facet doesn't have access to ServiceLocator or actor context
-        // TODO: Extract tenant/namespace from actor context when available (similar to RegistryFacet)
-        // For now, use empty strings (locks will work but without tenant/namespace isolation)
-        let ctx = RequestContext::new_without_auth(String::new(), String::new());
-
+        let ctx = self.ctx.as_ref().ok_or_else(|| {
+            FacetError::InvalidConfig("LockFacet used before it was attached".to_string())
+        })?;
         let result = match method {
-            "acquire_lock" => {
-                metrics::counter!("plexspaces_facet_locks_operations_total", "operation" => "acquire_lock").increment(1);
-
-                #[derive(Deserialize)]
-                struct AcquireArgs {
-                    lock_key: String,
-                    holder_id: String,
-                    lease_duration_secs: Option<u32>,
-                    additional_wait_time_ms: Option<u32>,
-                    refresh_period_ms: Option<u32>,
-                    metadata: Option<std::collections::HashMap<String, String>>,
-                }
-
-                let args: AcquireArgs = serde_json::from_slice(args)
-                    .map_err(|e| {
-                        metrics::counter!("plexspaces_facet_locks_errors_total", "operation" => "acquire_lock", "error" => "deserialization").increment(1);
-                        FacetError::InvalidConfig(e.to_string())
-                    })?;
-
-                let lease_duration = args
-                    .lease_duration_secs
-                    .or(self.config.default_lease_secs)
-                    .unwrap_or(30);
-
-                let options = AcquireLockOptions {
-                    lock_key: args.lock_key.clone(),
-                    holder_id: args.holder_id.clone(),
-                    lease_duration_secs: lease_duration,
-                    additional_wait_time_ms: args.additional_wait_time_ms.unwrap_or(0),
-                    refresh_period_ms: args.refresh_period_ms.unwrap_or(100),
-                    metadata: args.metadata.unwrap_or_default(),
-                };
-
-                match self.lock_manager.acquire_lock(&ctx, options).await {
-                    Ok(lock) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_locks_operation_duration_seconds", "operation" => "acquire_lock").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_locks_operations_success_total", "operation" => "acquire_lock").increment(1);
-                        info!(lock_key = %lock.lock_key, holder_id = %lock.holder_id, version = %lock.version, lease_secs = lock.lease_duration_secs, duration_ms = duration.as_millis(), "🔒 LockFacet: Lock acquired");
-
-                        let lock_json = lock_to_json(&lock);
-                        serde_json::to_vec(&lock_json)
-                            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        let error_str = e.to_string();
-                        metrics::histogram!("plexspaces_facet_locks_operation_duration_seconds", "operation" => "acquire_lock").record(duration.as_secs_f64());
-
-                        // Check if it's a lock contention error (already held)
-                        if error_str.contains("already held")
-                            || error_str.contains("LockAlreadyHeld")
-                        {
-                            let current_holder = if error_str.contains("already held by:") {
-                                error_str
-                                    .split("already held by: ")
-                                    .nth(1)
-                                    .unwrap_or("unknown")
-                                    .trim()
-                                    .to_string()
-                            } else {
-                                "unknown".to_string()
-                            };
-                            metrics::counter!("plexspaces_facet_locks_errors_total", "operation" => "acquire_lock", "error" => "lock_already_held").increment(1);
-                            warn!(lock_key = %args.lock_key, holder_id = %args.holder_id, current_holder = %current_holder, duration_ms = duration.as_millis(), "⚔️  LockFacet: Lock contention - lock already held by another worker");
-                        } else {
-                            metrics::counter!("plexspaces_facet_locks_errors_total", "operation" => "acquire_lock", "error" => "lock_failed").increment(1);
-                            error!(lock_key = %args.lock_key, error = %e, duration_ms = duration.as_millis(), "Failed to acquire lock");
-                        }
-                        Err(FacetError::InterceptionFailed(e))
-                    }
-                }
-            }
-            "release_lock" => {
-                metrics::counter!("plexspaces_facet_locks_operations_total", "operation" => "release_lock").increment(1);
-
-                #[derive(Deserialize)]
-                struct ReleaseArgs {
-                    lock_key: String,
-                    holder_id: String,
-                    version: String,
-                    delete_lock: Option<bool>,
-                }
-
-                let args: ReleaseArgs = serde_json::from_slice(args)
-                    .map_err(|e| {
-                        metrics::counter!("plexspaces_facet_locks_errors_total", "operation" => "release_lock", "error" => "deserialization").increment(1);
-                        FacetError::InvalidConfig(e.to_string())
-                    })?;
-
-                let options = ReleaseLockOptions {
-                    lock_key: args.lock_key.clone(),
-                    holder_id: args.holder_id.clone(),
-                    version: args.version.clone(),
-                    delete_lock: args.delete_lock.unwrap_or(false),
-                };
-
-                match self.lock_manager.release_lock(&ctx, options).await {
-                    Ok(()) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_locks_operation_duration_seconds", "operation" => "release_lock").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_locks_operations_success_total", "operation" => "release_lock").increment(1);
-                        info!(lock_key = %args.lock_key, holder_id = %args.holder_id, duration_ms = duration.as_millis(), "🔓 LockFacet: Lock released");
-
-                        serde_json::to_vec(&json!({"status": "ok"}))
-                            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_locks_operation_duration_seconds", "operation" => "release_lock").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_locks_errors_total", "operation" => "release_lock", "error" => "lock_failed").increment(1);
-                        error!(lock_key = %args.lock_key, error = %e, duration_ms = duration.as_millis(), "Failed to release lock");
-                        Err(FacetError::InterceptionFailed(e))
-                    }
-                }
-            }
-            "renew_lock" => {
-                metrics::counter!("plexspaces_facet_locks_operations_total", "operation" => "renew_lock").increment(1);
-
-                #[derive(Deserialize)]
-                struct RenewArgs {
-                    lock_key: String,
-                    holder_id: String,
-                    version: String,
-                    lease_duration_secs: Option<u32>,
-                }
-
-                let args: RenewArgs = serde_json::from_slice(args)
-                    .map_err(|e| {
-                        metrics::counter!("plexspaces_facet_locks_errors_total", "operation" => "renew_lock", "error" => "deserialization").increment(1);
-                        FacetError::InvalidConfig(e.to_string())
-                    })?;
-
-                let lease_duration = args
-                    .lease_duration_secs
-                    .or(self.config.default_lease_secs)
-                    .unwrap_or(30);
-
-                let options = RenewLockOptions {
-                    lock_key: args.lock_key.clone(),
-                    holder_id: args.holder_id.clone(),
-                    version: args.version.clone(),
-                    lease_duration_secs: lease_duration,
-                    metadata: std::collections::HashMap::new(),
-                };
-
-                match self.lock_manager.renew_lock(&ctx, options).await {
-                    Ok(lock) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_locks_operation_duration_seconds", "operation" => "renew_lock").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_locks_operations_success_total", "operation" => "renew_lock").increment(1);
-                        info!(lock_key = %lock.lock_key, holder_id = %lock.holder_id, version = %lock.version, lease_secs = lock.lease_duration_secs, duration_ms = duration.as_millis(), "🔄 LockFacet: Lock renewed (heartbeat)");
-
-                        let lock_json = lock_to_json(&lock);
-                        serde_json::to_vec(&lock_json)
-                            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_locks_operation_duration_seconds", "operation" => "renew_lock").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_locks_errors_total", "operation" => "renew_lock", "error" => "lock_failed").increment(1);
-                        error!(lock_key = %args.lock_key, error = %e, duration_ms = duration.as_millis(), "Failed to renew lock");
-                        Err(FacetError::InterceptionFailed(e))
-                    }
-                }
-            }
-            "try_acquire_lock" => {
-                metrics::counter!("plexspaces_facet_locks_operations_total", "operation" => "try_acquire_lock").increment(1);
-
-                #[derive(Deserialize)]
-                struct TryAcquireArgs {
-                    lock_key: String,
-                    holder_id: String,
-                    lease_duration_secs: Option<u32>,
-                }
-
-                let args: TryAcquireArgs = serde_json::from_slice(args)
-                    .map_err(|e| {
-                        metrics::counter!("plexspaces_facet_locks_errors_total", "operation" => "try_acquire_lock", "error" => "deserialization").increment(1);
-                        FacetError::InvalidConfig(e.to_string())
-                    })?;
-
-                let lease_duration = args
-                    .lease_duration_secs
-                    .or(self.config.default_lease_secs)
-                    .unwrap_or(30);
-
-                let options = AcquireLockOptions {
-                    lock_key: args.lock_key.clone(),
-                    holder_id: args.holder_id.clone(),
-                    lease_duration_secs: lease_duration,
-                    additional_wait_time_ms: 0, // Non-blocking
-                    refresh_period_ms: 100,
-                    metadata: std::collections::HashMap::new(),
-                };
-
-                match self.lock_manager.acquire_lock(&ctx, options).await {
-                    Ok(lock) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_locks_operation_duration_seconds", "operation" => "try_acquire_lock").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_locks_operations_success_total", "operation" => "try_acquire_lock").increment(1);
-                        info!(lock_key = %lock.lock_key, holder_id = %lock.holder_id, version = %lock.version, lease_secs = lock.lease_duration_secs, duration_ms = duration.as_millis(), "🔒 LockFacet: Lock acquired (try_acquire_lock)");
-
-                        let lock_json = lock_to_json(&lock);
-                        serde_json::to_vec(&lock_json)
-                            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_locks_operation_duration_seconds", "operation" => "try_acquire_lock").record(duration.as_secs_f64());
-                        // Check if error is "lock already held" - that's expected for try_acquire
-                        let error_str = e.to_string();
-                        if error_str.contains("already held")
-                            || error_str.contains("LockAlreadyHeld")
-                        {
-                            // Extract current holder from error message (format: "Lock already held by: {holder_id}")
-                            let current_holder = if error_str.contains("already held by:") {
-                                error_str
-                                    .split("already held by: ")
-                                    .nth(1)
-                                    .unwrap_or("unknown")
-                                    .trim()
-                                    .to_string()
-                            } else if error_str.contains("LockAlreadyHeld") {
-                                // Try to extract from error string
-                                error_str
-                                    .split("LockAlreadyHeld")
-                                    .nth(1)
-                                    .and_then(|s| s.split('"').nth(1))
-                                    .unwrap_or("unknown")
-                                    .to_string()
-                            } else {
-                                "unknown".to_string()
-                            };
-
-                            metrics::counter!("plexspaces_facet_locks_operations_success_total", "operation" => "try_acquire_lock", "result" => "not_acquired").increment(1);
-                            warn!(lock_key = %args.lock_key, holder_id = %args.holder_id, current_holder = %current_holder, duration_ms = duration.as_millis(), "⚔️  LockFacet: Try acquire failed - lock already held by another worker");
-                            serde_json::to_vec(&json!({"acquired": false, "reason": error_str}))
-                                .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                        } else {
-                            metrics::counter!("plexspaces_facet_locks_errors_total", "operation" => "try_acquire_lock", "error" => "lock_failed").increment(1);
-                            error!(lock_key = %args.lock_key, error = %e, duration_ms = duration.as_millis(), "Failed to try acquire lock");
-                            Err(FacetError::InterceptionFailed(e))
-                        }
-                    }
-                }
-            }
-            "get_lock" => {
-                metrics::counter!("plexspaces_facet_locks_operations_total", "operation" => "get_lock").increment(1);
-
-                let lock_key: String = serde_json::from_slice(args)
-                    .map_err(|e| {
-                        metrics::counter!("plexspaces_facet_locks_errors_total", "operation" => "get_lock", "error" => "deserialization").increment(1);
-                        FacetError::InvalidConfig(e.to_string())
-                    })?;
-
-                match self.lock_manager.get_lock(&ctx, &lock_key).await {
-                    Ok(Some(lock)) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_locks_operation_duration_seconds", "operation" => "get_lock").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_locks_operations_success_total", "operation" => "get_lock").increment(1);
-                        info!(lock_key = %lock_key, holder_id = %lock.holder_id, version = %lock.version, lease_secs = lock.lease_duration_secs, duration_ms = duration.as_millis(), "🔍 LockFacet: Lock retrieved");
-
-                        let lock_json = lock_to_json(&lock);
-                        serde_json::to_vec(&lock_json)
-                            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Ok(None) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_locks_operation_duration_seconds", "operation" => "get_lock").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_locks_operations_success_total", "operation" => "get_lock", "result" => "not_found").increment(1);
-                        debug!(lock_key = %lock_key, duration_ms = duration.as_millis(), "Lock not found");
-
-                        serde_json::to_vec(&json!({"found": false}))
-                            .map_err(|e| FacetError::InterceptionFailed(e.to_string()))
-                    }
-                    Err(e) => {
-                        let duration = start.elapsed();
-                        metrics::histogram!("plexspaces_facet_locks_operation_duration_seconds", "operation" => "get_lock").record(duration.as_secs_f64());
-                        metrics::counter!("plexspaces_facet_locks_errors_total", "operation" => "get_lock", "error" => "lock_failed").increment(1);
-                        error!(lock_key = %lock_key, error = %e, duration_ms = duration.as_millis(), "Failed to get lock");
-                        Err(FacetError::InterceptionFailed(e))
-                    }
-                }
-            }
-            _ => {
-                warn!(method = %method, "Unknown lock operation method");
-                Ok(vec![])
-            }
+            "acquire_lock" => self.acquire(ctx, args).await,
+            "try_acquire_lock" => self.try_acquire(ctx, args).await,
+            "renew_lock" => self.renew(ctx, args).await,
+            "release_lock" => self.release(ctx, args).await,
+            "get_lock" => self.get(ctx, args).await,
+            other => Err(FacetError::InvalidConfig(format!(
+                "unknown lock operation: {other}"
+            ))),
         };
-
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        metrics::counter!(
+            "plexspaces_facet_locks_operations_total",
+            "operation" => LOCK_METHODS.iter().copied().find(|m| *m == method).unwrap_or("unknown"),
+            "outcome" => outcome,
+            "tenant_id" => ctx.tenant_id().to_string(),
+            "namespace" => ctx.namespace().to_string(),
+        )
+        .increment(1);
+        if let Err(e) = &result {
+            debug!(error = %e, "lock operation failed");
+        }
         result
     }
 }
@@ -486,15 +326,17 @@ impl Facet for LockFacet {
         self
     }
 
-    async fn on_attach(&mut self, actor_id: &str, _config: Value) -> Result<(), FacetError> {
-        metrics::counter!("plexspaces_facet_locks_attached_total").increment(1);
-        info!(actor_id = %actor_id, "🔧 LockFacet: Lock capability attached to actor");
+    async fn on_attach(&mut self, actor_id: &str, config: Value) -> Result<(), FacetError> {
+        let (tenant_id, namespace) = super::attach_scope("LockFacet", &config)?;
+        let ctx = RequestContext::new_without_auth(tenant_id, namespace);
+        debug!(actor_id = %actor_id, tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace(), "LockFacet attached");
+        self.ctx = Some(ctx);
         Ok(())
     }
 
     async fn on_detach(&mut self, actor_id: &str) -> Result<(), FacetError> {
-        metrics::counter!("plexspaces_facet_locks_detached_total").increment(1);
-        debug!(actor_id = %actor_id, "Lock capability detached from actor");
+        debug!(actor_id = %actor_id, "LockFacet detached");
+        self.ctx = None;
         Ok(())
     }
 
@@ -502,18 +344,10 @@ impl Facet for LockFacet {
         &self,
         method: &str,
         args: &[u8],
-        _headers: &std::collections::HashMap<String, String>,
+        _headers: &HashMap<String, String>,
     ) -> Result<InterceptResult, FacetError> {
-        // Intercept lock operations
-        if method == "acquire_lock"
-            || method == "release_lock"
-            || method == "renew_lock"
-            || method == "try_acquire_lock"
-            || method == "get_lock"
-        {
-            info!(method = %method, args_len = args.len(), "🔧 LockFacet: Intercepting lock operation");
+        if LOCK_METHODS.contains(&method) {
             let result = self.handle_lock_operation(method, args).await?;
-            info!(method = %method, result_len = result.len(), "✅ LockFacet: Lock operation completed");
             return Ok(InterceptResult::ShortCircuit(result));
         }
         Ok(InterceptResult::Continue)
@@ -535,105 +369,20 @@ impl Facet for LockFacet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plexspaces_keyvalue::locks::MemoryLockManager;
 
-    // In-memory lock manager for testing
-    struct TestLockManager {
-        locks: Arc<tokio::sync::RwLock<std::collections::HashMap<String, Lock>>>,
-    }
-
-    impl TestLockManager {
-        fn new() -> Self {
-            Self {
-                locks: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl LockManager for TestLockManager {
-        async fn acquire_lock(
-            &self,
-            _ctx: &RequestContext,
-            options: AcquireLockOptions,
-        ) -> Result<Lock, String> {
-            let mut locks = self.locks.write().await;
-            // Check if lock already exists and is locked
-            if let Some(existing_lock) = locks.get(&options.lock_key) {
-                if existing_lock.locked {
-                    return Err(format!("Lock already held by: {}", existing_lock.holder_id));
-                }
-            }
-            let lock = Lock {
-                lock_key: options.lock_key.clone(),
-                holder_id: options.holder_id.clone(),
-                version: ulid::Ulid::new().to_string(),
-                expires_at: None,
-                lease_duration_secs: options.lease_duration_secs,
-                last_heartbeat: None,
-                metadata: options.metadata,
-                locked: true,
-            };
-            locks.insert(options.lock_key, lock.clone());
-            Ok(lock)
-        }
-
-        async fn renew_lock(
-            &self,
-            _ctx: &RequestContext,
-            options: RenewLockOptions,
-        ) -> Result<Lock, String> {
-            let mut locks = self.locks.write().await;
-            let lock = locks
-                .get_mut(&options.lock_key)
-                .ok_or_else(|| "Lock not found".to_string())?;
-            if lock.version != options.version {
-                return Err("Version mismatch".to_string());
-            }
-            lock.version = ulid::Ulid::new().to_string();
-            lock.lease_duration_secs = options.lease_duration_secs;
-            Ok(lock.clone())
-        }
-
-        async fn release_lock(
-            &self,
-            _ctx: &RequestContext,
-            options: ReleaseLockOptions,
-        ) -> Result<(), String> {
-            let mut locks = self.locks.write().await;
-            let lock = locks
-                .get(&options.lock_key)
-                .ok_or_else(|| "Lock not found".to_string())?;
-            if lock.version != options.version {
-                return Err("Version mismatch".to_string());
-            }
-            if options.delete_lock {
-                locks.remove(&options.lock_key);
-            } else {
-                if let Some(lock) = locks.get_mut(&options.lock_key) {
-                    lock.locked = false;
-                }
-            }
-            Ok(())
-        }
-
-        async fn get_lock(
-            &self,
-            _ctx: &RequestContext,
-            lock_key: &str,
-        ) -> Result<Option<Lock>, String> {
-            let locks = self.locks.read().await;
-            Ok(locks.get(lock_key).cloned())
-        }
+    fn scope(tenant: &str) -> Value {
+        serde_json::json!({"_tenant_id": tenant, "_namespace": "ns"})
     }
 
     #[tokio::test]
     async fn test_lock_facet_acquire_release() {
         // ARRANGE
-        let lock_manager = Arc::new(TestLockManager::new());
+        let lock_manager = Arc::new(MemoryLockManager::new());
         let mut facet = LockFacet::new(lock_manager, serde_json::json!({}), 50);
 
         // Attach to actor
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
+        facet.on_attach("test-actor", scope("t1")).await.unwrap();
 
         // ACT: Acquire lock
         let acquire_args = serde_json::json!({
@@ -696,10 +445,10 @@ mod tests {
     #[tokio::test]
     async fn test_lock_facet_try_acquire() {
         // ARRANGE
-        let lock_manager = Arc::new(TestLockManager::new());
+        let lock_manager = Arc::new(MemoryLockManager::new());
         let mut facet = LockFacet::new(lock_manager, serde_json::json!({}), 50);
 
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
+        facet.on_attach("test-actor", scope("t1")).await.unwrap();
 
         // ACT: Try acquire (should succeed)
         let try_acquire_args = serde_json::json!({
@@ -726,11 +475,16 @@ mod tests {
             _ => panic!("Expected short circuit"),
         }
 
-        // ACT: Try acquire again (should fail - already held)
+        // ACT: A different holder tries the same key (should fail - already held)
+        let rival_args = serde_json::json!({
+            "lock_key": "resource-2",
+            "holder_id": "actor-3",
+            "lease_duration_secs": 30
+        });
         let result2 = facet
             .before_method(
                 "try_acquire_lock",
-                serde_json::to_vec(&try_acquire_args).unwrap().as_slice(),
+                serde_json::to_vec(&rival_args).unwrap().as_slice(),
                 &std::collections::HashMap::new(),
             )
             .await
@@ -749,10 +503,10 @@ mod tests {
     #[tokio::test]
     async fn test_lock_facet_get_lock() {
         // ARRANGE
-        let lock_manager = Arc::new(TestLockManager::new());
+        let lock_manager = Arc::new(MemoryLockManager::new());
         let mut facet = LockFacet::new(lock_manager, serde_json::json!({}), 50);
 
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
+        facet.on_attach("test-actor", scope("t1")).await.unwrap();
 
         // ACT: Get lock that doesn't exist
         let get_args = serde_json::json!("resource-3");
@@ -812,7 +566,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_facet_type() {
-        let lock_manager = Arc::new(TestLockManager::new());
+        let lock_manager = Arc::new(MemoryLockManager::new());
         let facet = LockFacet::new(lock_manager, serde_json::json!({}), 50);
         assert_eq!(facet.facet_type(), "locks");
     }
@@ -820,9 +574,9 @@ mod tests {
     #[tokio::test]
     async fn test_lock_facet_renew_lock() {
         // ARRANGE
-        let lock_manager = Arc::new(TestLockManager::new());
+        let lock_manager = Arc::new(MemoryLockManager::new());
         let mut facet = LockFacet::new(lock_manager, serde_json::json!({}), 50);
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
+        facet.on_attach("test-actor", scope("t1")).await.unwrap();
 
         // ACT: Acquire lock first
         let acquire_args = serde_json::json!({
@@ -881,9 +635,9 @@ mod tests {
     #[tokio::test]
     async fn test_lock_facet_renew_lock_version_mismatch() {
         // ARRANGE
-        let lock_manager = Arc::new(TestLockManager::new());
+        let lock_manager = Arc::new(MemoryLockManager::new());
         let mut facet = LockFacet::new(lock_manager, serde_json::json!({}), 50);
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
+        facet.on_attach("test-actor", scope("t1")).await.unwrap();
 
         // ACT: Try to renew with wrong version
         let renew_args = serde_json::json!({
@@ -908,9 +662,9 @@ mod tests {
     #[tokio::test]
     async fn test_lock_facet_release_lock_version_mismatch() {
         // ARRANGE
-        let lock_manager = Arc::new(TestLockManager::new());
+        let lock_manager = Arc::new(MemoryLockManager::new());
         let mut facet = LockFacet::new(lock_manager, serde_json::json!({}), 50);
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
+        facet.on_attach("test-actor", scope("t1")).await.unwrap();
 
         // ACT: Acquire lock first
         let acquire_args = serde_json::json!({
@@ -951,9 +705,9 @@ mod tests {
     #[tokio::test]
     async fn test_lock_facet_invalid_message_type() {
         // ARRANGE
-        let lock_manager = Arc::new(TestLockManager::new());
+        let lock_manager = Arc::new(MemoryLockManager::new());
         let mut facet = LockFacet::new(lock_manager, serde_json::json!({}), 50);
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
+        facet.on_attach("test-actor", scope("t1")).await.unwrap();
 
         // ACT: Send non-lock message
         let result = facet
@@ -973,9 +727,9 @@ mod tests {
     #[tokio::test]
     async fn test_lock_facet_invalid_json() {
         // ARRANGE
-        let lock_manager = Arc::new(TestLockManager::new());
+        let lock_manager = Arc::new(MemoryLockManager::new());
         let mut facet = LockFacet::new(lock_manager, serde_json::json!({}), 50);
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
+        facet.on_attach("test-actor", scope("t1")).await.unwrap();
 
         // ACT: Send invalid JSON
         let result = facet
@@ -993,7 +747,7 @@ mod tests {
     #[tokio::test]
     async fn test_lock_facet_config_priority() {
         // ARRANGE: Create facet with custom priority
-        let lock_manager = Arc::new(TestLockManager::new());
+        let lock_manager = Arc::new(MemoryLockManager::new());
         let facet = LockFacet::new(lock_manager, serde_json::json!({}), 75);
 
         // ASSERT: Priority should be set correctly
@@ -1003,12 +757,12 @@ mod tests {
     #[tokio::test]
     async fn test_lock_facet_default_lease_duration() {
         // ARRANGE: Create facet with default lease duration in config
-        let lock_manager = Arc::new(TestLockManager::new());
+        let lock_manager = Arc::new(MemoryLockManager::new());
         let config = serde_json::json!({
             "default_lease_secs": 60
         });
         let mut facet = LockFacet::new(lock_manager, config, 50);
-        facet.on_attach("test-actor", Value::Null).await.unwrap();
+        facet.on_attach("test-actor", scope("t1")).await.unwrap();
 
         // ACT: Acquire lock without specifying lease_duration_secs
         let acquire_args = serde_json::json!({
@@ -1035,8 +789,45 @@ mod tests {
             _ => panic!("Expected short circuit"),
         }
     }
-}
 
-// Note: LockFacetFactory is created in actor crate (plexspaces-actor) to avoid circular dependency
-// The factory needs ServiceLocator which is in core, but facet can't depend on core.
-// See actor::facet_helpers for LockFacetFactory implementation.
+    async fn acquire_as(facet: &LockFacet, holder: &str) -> Result<InterceptResult, FacetError> {
+        let args = serde_json::json!({"lock_key": "shared", "holder_id": holder});
+        facet
+            .before_method(
+                "try_acquire_lock",
+                serde_json::to_vec(&args).unwrap().as_slice(),
+                &HashMap::new(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn attach_without_scope_is_rejected() {
+        let mut facet = LockFacet::new(Arc::new(MemoryLockManager::new()), Value::Null, 50);
+        let err = facet.on_attach("a", serde_json::json!({})).await.unwrap_err();
+        assert!(matches!(err, FacetError::InvalidConfig(_)), "{err}");
+        assert!(acquire_as(&facet, "a").await.is_err(), "unattached facet must not run");
+
+        let empty_tenant = serde_json::json!({"_tenant_id": "", "_namespace": "ns"});
+        let err = facet.on_attach("a", empty_tenant).await.unwrap_err();
+        assert!(matches!(err, FacetError::InvalidConfig(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn locks_are_scoped_to_the_attached_tenant() {
+        let manager = Arc::new(MemoryLockManager::new());
+        let mut tenant_a = LockFacet::new(manager.clone(), Value::Null, 50);
+        let mut tenant_b = LockFacet::new(manager, Value::Null, 50);
+        tenant_a.on_attach("a", scope("tenant-a")).await.unwrap();
+        tenant_b.on_attach("b", scope("tenant-b")).await.unwrap();
+
+        for (facet, holder) in [(&tenant_a, "a"), (&tenant_b, "b")] {
+            let InterceptResult::ShortCircuit(data) = acquire_as(facet, holder).await.unwrap()
+            else {
+                panic!("expected short circuit");
+            };
+            let reply: Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(reply["holder_id"], holder, "same key, different tenant, no contention");
+        }
+    }
+}

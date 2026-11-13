@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+//
+// This file is part of PlexSpaces.
+//
+// PlexSpaces is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// PlexSpaces is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
+
+//! The runtime supervision strategy and its construction from the proto spec.
+
+use serde::{Deserialize, Serialize};
+
+use super::SupervisorError;
+
+/// Runtime view of the proto `SupervisionStrategy` enum plus its `SupervisorSpec` parameters.
+///
+/// The proto spec is the contract; this enum carries the restart-intensity window that the
+/// supervisor needs while handling failures (`TryFrom<&SupervisorSpec>` builds it).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SupervisionStrategy {
+    /// One-for-one: restart only the failed actor
+    OneForOne {
+        /// Maximum number of restarts allowed within the time window.
+        max_restarts: u32,
+        /// Time window in seconds for counting restarts.
+        within_seconds: u64,
+    },
+    /// One-for-all: restart all actors if one fails
+    OneForAll {
+        /// Maximum number of restarts allowed within the time window.
+        max_restarts: u32,
+        /// Time window in seconds for counting restarts.
+        within_seconds: u64,
+    },
+    /// Rest-for-one: restart failed actor and all started after it
+    RestForOne {
+        /// Maximum number of restarts allowed within the time window.
+        max_restarts: u32,
+        /// Time window in seconds for counting restarts.
+        within_seconds: u64,
+    },
+    /// Adaptive: Learn from failures and adapt strategy
+    Adaptive {
+        /// Initial supervision strategy before learning kicks in.
+        initial_strategy: Box<SupervisionStrategy>,
+        /// Learning rate for adapting the strategy (0.0–1.0).
+        learning_rate: f64,
+    },
+}
+
+impl SupervisionStrategy {
+    /// The restart budget: at most `max_restarts` restarts within a rolling window of
+    /// `within_seconds` (that of the initial strategy for an adaptive one).
+    pub(super) fn restart_budget(&self) -> (u32, u64) {
+        match self {
+            Self::OneForOne {
+                max_restarts,
+                within_seconds,
+            }
+            | Self::OneForAll {
+                max_restarts,
+                within_seconds,
+            }
+            | Self::RestForOne {
+                max_restarts,
+                within_seconds,
+            } => (*max_restarts, *within_seconds),
+            Self::Adaptive {
+                initial_strategy, ..
+            } => initial_strategy.restart_budget(),
+        }
+    }
+
+    /// The rolling window in which restarts count against the restart budget.
+    pub(super) fn restart_window(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.restart_budget().1)
+    }
+}
+
+/// Restart-intensity window applied when `SupervisorSpec.max_restart_window` is unset.
+const DEFAULT_RESTART_WINDOW_SECS: u64 = 60;
+
+/// Learning rate applied when `SupervisorSpec.adaptive` is unset.
+const DEFAULT_ADAPTIVE_LEARNING_RATE: f64 = 0.1;
+
+/// Builds the runtime strategy from its proto spec, which is the single source of truth.
+///
+/// `SIMPLE_ONE_FOR_ONE` maps to `OneForOne`: the pool-of-identical-workers distinction lives in
+/// the `ChildSpec` template, not in the runtime strategy.
+impl TryFrom<&plexspaces_proto::supervision::v1::SupervisorSpec> for SupervisionStrategy {
+    type Error = SupervisorError;
+
+    fn try_from(
+        spec: &plexspaces_proto::supervision::v1::SupervisorSpec,
+    ) -> Result<Self, Self::Error> {
+        use plexspaces_proto::supervision::v1::SupervisionStrategy as Proto;
+
+        let max_restarts = spec.max_restarts;
+        let within_seconds = spec
+            .max_restart_window
+            .as_ref()
+            .map_or(DEFAULT_RESTART_WINDOW_SECS, |d| d.seconds as u64);
+        let one_for_one = || SupervisionStrategy::OneForOne {
+            max_restarts,
+            within_seconds,
+        };
+
+        match Proto::try_from(spec.strategy) {
+            Ok(Proto::SupervisionStrategyUnspecified)
+            | Ok(Proto::SupervisionStrategyOneForOne)
+            | Ok(Proto::SupervisionStrategySimpleOneForOne) => Ok(one_for_one()),
+            Ok(Proto::SupervisionStrategyOneForAll) => Ok(SupervisionStrategy::OneForAll {
+                max_restarts,
+                within_seconds,
+            }),
+            Ok(Proto::SupervisionStrategyRestForOne) => Ok(SupervisionStrategy::RestForOne {
+                max_restarts,
+                within_seconds,
+            }),
+            Ok(Proto::SupervisionStrategyAdaptive) => Ok(SupervisionStrategy::Adaptive {
+                initial_strategy: Box::new(one_for_one()),
+                learning_rate: spec
+                    .adaptive
+                    .as_ref()
+                    .map_or(DEFAULT_ADAPTIVE_LEARNING_RATE, |a| a.learning_rate),
+            }),
+            Err(_) => Err(SupervisorError::ConfigError(format!(
+                "Unknown supervision strategy: {}",
+                spec.strategy
+            ))),
+        }
+    }
+}

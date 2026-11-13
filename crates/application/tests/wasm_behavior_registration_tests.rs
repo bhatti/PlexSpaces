@@ -4,6 +4,7 @@
 // Tests for behavior registration patterns (embedded and WASM)
 
 use async_trait::async_trait;
+use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
     Actor, BehaviorFactory, BehaviorRegistry, InitializableServiceLocator, Message, ServiceLocator,
 };
@@ -17,15 +18,15 @@ use std::sync::Arc;
 /// using BehaviorRegistry, which is the pattern for embedded apps.
 #[tokio::test]
 async fn test_embedded_application_explicit_behavior_registration() {
+    let test_db = TestDb::new();
     // Create a test node
     let node = NodeBuilder::new("test-node-embedded-registration")
+        .with_shared_db_connection_string(test_db.url())
         .build()
         .await;
 
     // Create a simple test behavior
-    struct TestWorker {
-        id: String,
-    }
+    struct TestWorker;
 
     #[async_trait]
     impl Actor for TestWorker {
@@ -47,9 +48,7 @@ async fn test_embedded_application_explicit_behavior_registration() {
     behavior_registry
         .register_simple("worker", || {
             Box::pin(async move {
-                Ok(Box::new(TestWorker {
-                    id: "worker-1".to_string(),
-                }) as Box<dyn plexspaces_actor::Actor>)
+                Ok(Box::new(TestWorker) as Box<dyn plexspaces_actor::Actor>)
             })
         })
         .await;
@@ -92,9 +91,7 @@ async fn test_embedded_application_explicit_behavior_registration() {
 /// across multiple contexts without requiring mutable access.
 #[tokio::test]
 async fn test_behavior_registry_arc_interior_mutability() {
-    struct TestActor {
-        name: String,
-    }
+    struct TestActor;
 
     #[async_trait]
     impl Actor for TestActor {
@@ -118,9 +115,7 @@ async fn test_behavior_registry_arc_interior_mutability() {
     registry
         .register_simple("actor1", || {
             Box::pin(async move {
-                Ok(Box::new(TestActor {
-                    name: "actor1".to_string(),
-                }) as Box<dyn plexspaces_actor::Actor>)
+                Ok(Box::new(TestActor) as Box<dyn plexspaces_actor::Actor>)
             })
         })
         .await;
@@ -128,9 +123,7 @@ async fn test_behavior_registry_arc_interior_mutability() {
     registry
         .register_simple("actor2", || {
             Box::pin(async move {
-                Ok(Box::new(TestActor {
-                    name: "actor2".to_string(),
-                }) as Box<dyn plexspaces_actor::Actor>)
+                Ok(Box::new(TestActor) as Box<dyn plexspaces_actor::Actor>)
             })
         })
         .await;

@@ -903,6 +903,7 @@ class BenchmarkActor:
         t0 = host.now_ms()
         barrier_result = host.barrier_shard_group(BarrierShardGroupRequest(
             group_id=group_id,
+            barrier_id="collective-ready",
             timeout_ms=10000,
         ))
         timings["barrier_ms"] = host.now_ms() - t0
@@ -938,7 +939,7 @@ class BenchmarkActor:
             "shard_actor_ids": shard_actor_ids,
             "timings": timings,
             "broadcast_acks": broadcast_result.get("acks", 0) if isinstance(broadcast_result, dict) else 0,
-            "barrier_reached": barrier_result.get("reached", False) if isinstance(barrier_result, dict) else False,
+            "barrier_reached": barrier_result.get("arrived_shards", 0) >= num_shards,
             "reduce_responses": len(reduce_result.get("shard_responses", [])),
             "allreduce_responses": len(allreduce_result.get("shard_responses", [])),
         }
@@ -1151,7 +1152,9 @@ class OrchestratorWorkflow:
 
         # Step 2: Barrier — synchronize all workers before inference
         t0 = host.now_ms()
-        host.barrier_shard_group(BarrierShardGroupRequest(group_id=group_id, timeout_ms=10000))
+        host.barrier_shard_group(BarrierShardGroupRequest(
+            group_id=group_id, barrier_id="inference-ready", timeout_ms=10000,
+        ))
         timings["barrier_ms"] = host.now_ms() - t0
 
         # Step 3: Scatter-gather one round of inference

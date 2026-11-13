@@ -17,7 +17,7 @@ mod tests {
         types::{Context, SpawnOptions},
     };
     use plexspaces_wasm_runtime::component_host::{
-        ChannelsImpl, DurabilityImpl, LoggingImpl, MessagingImpl, TuplespaceImpl,
+        DurabilityImpl, LoggingImpl, MessagingImpl, TuplespaceImpl,
     };
     use plexspaces_wasm_runtime::HostFunctions;
     use std::sync::Arc;
@@ -36,85 +36,15 @@ mod tests {
     }
 
     fn create_test_host_functions_with_channel_service() -> Arc<HostFunctions> {
-        use async_trait::async_trait;
-        use futures::stream;
-        use plexspaces_actor::ChannelService;
-        use plexspaces_proto::common::v1::Message;
-        use std::collections::HashMap;
-
-        struct MockChannelService {
-            queues: Arc<tokio::sync::RwLock<HashMap<String, Vec<Message>>>>,
-            topics: Arc<tokio::sync::RwLock<HashMap<String, Vec<Message>>>>,
-        }
-
-        impl MockChannelService {
-            fn new() -> Self {
-                Self {
-                    queues: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-                    topics: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-                }
-            }
-        }
-
-        #[async_trait]
-        impl ChannelService for MockChannelService {
-            async fn send_to_queue(
-                &self,
-                queue_name: &str,
-                message: Message,
-            ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-                let mut queues = self.queues.write().await;
-                queues
-                    .entry(queue_name.to_string())
-                    .or_insert_with(Vec::new)
-                    .push(message);
-                Ok("msg-001".to_string())
-            }
-
-            async fn publish_to_topic(
-                &self,
-                topic_name: &str,
-                message: Message,
-            ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-                let mut topics = self.topics.write().await;
-                topics
-                    .entry(topic_name.to_string())
-                    .or_insert_with(Vec::new)
-                    .push(message);
-                Ok("msg-001".to_string())
-            }
-
-            async fn subscribe_to_topic(
-                &self,
-                _topic_name: &str,
-            ) -> Result<
-                futures::stream::BoxStream<'static, Message>,
-                Box<dyn std::error::Error + Send + Sync>,
-            > {
-                Ok(Box::pin(stream::empty()))
-            }
-
-            async fn receive_from_queue(
-                &self,
-                queue_name: &str,
-                _timeout: Option<std::time::Duration>,
-            ) -> Result<Option<Message>, Box<dyn std::error::Error + Send + Sync>> {
-                let mut queues = self.queues.write().await;
-                if let Some(queue) = queues.get_mut(queue_name) {
-                    if !queue.is_empty() {
-                        return Ok(Some(queue.remove(0)));
-                    }
-                }
-                Ok(None)
-            }
-        }
-
-        let channel_service = Arc::new(MockChannelService::new());
-        Arc::new(HostFunctions::with_channel_service(channel_service))
+        let channel_service = Arc::new(plexspaces_channel::ChannelServiceImpl::new());
+        Arc::new(
+            HostFunctions::with_channel_service(channel_service)
+                .with_tenant("tenant-1".to_string(), "ns-1".to_string()),
+        )
     }
 
     /// Test that all messaging functions are accessible
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_messaging_functions_accessible() {
         use MessagingHost;
         let actor_id = ActorId::new("test-actor", "test-type", "test-ns", "test-node").unwrap();
@@ -180,11 +110,11 @@ mod tests {
             .unwrap();
         assert!(messaging.cancel_timer(timer_id).await.is_ok());
 
-        // Test sleep
-        let start = std::time::Instant::now();
+        // Test sleep (virtual time: the test runs with `start_paused`, so nothing waits)
+        let start = tokio::time::Instant::now();
         messaging.sleep(50).await;
         let duration = start.elapsed();
-        assert!(duration.as_millis() >= 45);
+        assert!(duration.as_millis() >= 50);
     }
 
     /// Test that all channel functions are accessible

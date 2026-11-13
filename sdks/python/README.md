@@ -55,10 +55,14 @@ plexspaces-py build bank_account.py -o bank_account_actor.wasm
 ### 3. Deploy
 
 ```bash
-curl -X POST http://localhost:8094/api/v1/deploy \
-  -F "namespace=default" \
-  -F "actor_type=bank_account" \
-  -F "wasm=@bank_account_actor.wasm"
+# The upload is a zip: the .wasm at the top level plus an optional app-config.toml.
+# With auth enabled add: -H "Authorization: Bearer $TOKEN"
+zip -j bank_account.zip bank_account_actor.wasm app-config.toml
+curl -X POST http://localhost:8094/api/v1/applications/deploy \
+  -F "application_id=bank-account" \
+  -F "name=bank-account" \
+  -F "version=1.0.0" \
+  -F "app_file=@bank_account.zip"
 ```
 
 ## Proto-generated types (optional)
@@ -207,6 +211,48 @@ class DurableAccount:
 
 **Note**: WASM durability uses checkpoint-based persistence (get_state/set_state), not the Rust `DurabilityFacet`. Enable via `durability_enabled: true` in release.yaml or WasmConfig.
 
+#### Object Registry
+
+```python
+host.registry.register(ctx, actor_id, "actor", "", object_category="worker")
+reg = host.registry.lookup(ctx, "actor", actor_id)            # dict or None
+reg = host.registry.lookup_by_alias(ctx, "my-service-alias")  # dict or None
+host.registry.heartbeat(ctx, "actor", actor_id)
+
+# Every match (object_type omitted = no filter); follows next_page_token
+workers = host.registry.discover_all(ctx, object_category="worker", health_status="healthy")
+
+# One page; has_more says the result is incomplete
+page = host.registry.discover(ctx, object_category="worker", page_size=50)
+page.registrations      # list of registration dicts
+page.has_more           # True: more matches exist than this page returned
+page.next_page_token    # pass as page_token= to fetch the next page
+page.total_count        # registrations in this page (not a count of all matches)
+```
+
+Requests are protobuf (`plexspaces.object_registry.v1`, encoded by `plexspaces/registry_wire.py`).
+
+- **Object types**: the lowercase names `actor`, `tuplespace`, `service`, `vm`, `application`, `workflow`,
+  `node`, `process_group`, or the exact proto names (`OBJECT_TYPE_ACTOR`, ...); nothing else (`ACTOR` is
+  rejected). `register`, `unregister`, `lookup` and `heartbeat` raise `ValueError` before calling the host
+  when it is empty or unknown; `discover` accepts `None` for no type filter.
+- **Health filters**: `health_status` and `health_statuses` take `healthy`, `degraded`, `dead`, `starting`,
+  `stopping`, `unknown` or the exact `HEALTH_STATUS_*` names; a registration matches if its status is in the
+  union.
+- **Paging**: `discover` returns one `DiscoverPage`. The host caps a page (100 by default, 1000 at most;
+  `page_size=0` selects the default), so a call with `has_more` set returned only part of the matches. Use
+  `discover_all` (follows `next_page_token`, raises `RuntimeError` instead of returning a truncated list when
+  more than `max_pages=100` pages remain) unless you only need the first few matches. The old `offset`/`limit`
+  arguments are gone: the wire has no offset.
+- **Tenant and namespace**: `register`, `unregister`, `lookup`, `heartbeat` and `discover` accept `tenant_id`
+  and `namespace`; the host takes the tenant from the deployment context and overrides any value passed.
+  `register` also takes `alias` (found later with `lookup_by_alias`).
+- **Outside a WASM host** `host.registry` runs against an in-memory single-tenant mock. It returns the same
+  `DiscoverPage` shape and pages by offset (the token is the next offset), but ignores `tenant_id` and
+  `namespace`.
+- The wire bytes are pinned against the Go and TypeScript SDKs by `sdks/testdata/registry_golden.json`.
+- `host.application_get_status` decodes `GetApplicationStatusResponse` (application id, name, tenant, version, status name, namespace, metrics with `supervisor_count`, error, node). A truncated field ends the decode with the fields before it kept, never an exception. The bytes are pinned against the Go and TypeScript SDKs and prost by `sdks/testdata/application_status_golden.json`.
+
 ### Host Functions (Capabilities)
 
 PlexSpaces provides comprehensive host functions for WASM actors, following wasmCloud-style capability-based design.
@@ -282,9 +328,12 @@ PlexSpaces provides comprehensive host functions for WASM actors, following wasm
 | `host.bulk_update_shard_group(request)` | Bulk update shard members | `host.bulk_update_shard_group({"group_id": "g1", "updates": {"k1": {"op": "init"}}})` |
 | `host.map_shard_group(request)` | Map a query across shards | `resp = host.map_shard_group({"group_id": "g1", "query": {"op": "stats"}})` |
 | `host.scatter_gather(request)` | Scatter/gather across shards | `resp = host.scatter_gather({"group_id": "g1", "query": {"op": "compute"}, "aggregation": "concat"})` |
+| `host.barrier_shard_group(request)` | Drain shard mailboxes; returns `round`, `arrived_shards`, `missing_shard_ids`, `shard_responses`, `stats` | `resp = host.barrier_shard_group(BarrierShardGroupRequest(group_id="g1", barrier_id="phase", min_acks=2))` |
 | `host.application_metrics_add(application_id, metrics)` | Merge node-local application metrics delta | `host.application_metrics_add("heat-app", {"counter_metrics": {"worker_messages": 1}})` |
 | `host.application_get_status(application_id, node_id)` | Get per-node application status and metrics | `status = host.application_get_status("heat-app", "test-node-8093")` |
 
+Barrier rounds are sequential per `barrier_id` (`round=0` means the next round; see
+[SDK guide](../../docs/sdk.md#barrier)); the call returns once `min_acks` shards have acked.
 These methods use the same actor-world WIT host surface as Rust WASM apps. The SDK wrapper is
 thin: it serializes request/response JSON using the framework field names and delegates to the
 underlying framework `ActorService` and application manager.
@@ -306,9 +355,9 @@ Low-level string API (when you need raw JSON): `host.ts_write(tuple_json)`, `hos
 
 | Function | Description | Example |
 |----------|-------------|---------|
-| `host.lock_acquire(tenant_id, namespace, holder_id, lock_name, lease_duration_secs, timeout_ms)` | Acquire lock (returns JSON with version) | `lock = json.loads(host.lock_acquire("tenant", "ns", "actor-1", "resource", 30, 5000))` |
-| `host.lock_renew(lock_id, tenant_id, namespace, holder_id, lock_version, lease_duration_secs)` | Renew lease on held lock | `new_version = host.lock_renew("resource", "tenant", "ns", "actor-1", version, 30)` |
-| `host.lock_release(lock_id, tenant_id, namespace, holder_id, lock_version)` | Release lock | `host.lock_release("resource", "tenant", "ns", "actor-1", version)` |
+| `host.lock_acquire(holder_id, lock_name, lease_duration_secs, timeout_ms)` | Acquire lock (returns JSON with version); scoped to the actor's deploy-time tenant | `lock = json.loads(host.lock_acquire("actor-1", "resource", 30, 5000))` |
+| `host.lock_renew(lock_id, holder_id, lock_version, lease_duration_secs)` | Renew lease on held lock | `new_version = host.lock_renew("resource", "actor-1", version, 30)` |
+| `host.lock_release(lock_id, holder_id, lock_version)` | Release lock | `host.lock_release("resource", "actor-1", version)` |
 
 #### Process Groups (Pub/Sub)
 
@@ -462,6 +511,22 @@ pytest
 cd examples
 plexspaces-py build chat_room.py -v
 ```
+
+### Wire codec layout
+
+Host payloads are raw protobuf, encoded without any protobuf library so they work inside
+componentize-py guests. The codecs are flat modules next to `host.py` (so the build's copy of the
+`plexspaces/` directory picks them up) and `plexspaces.proto_wire` re-exports every name:
+
+| Module | Contents |
+|--------|----------|
+| `wire_primitives` | varints, length-delimited fields, Duration, Timestamp, `common.v1.Message` |
+| `wire_tuplespace` | `ts-write` / `ts-read` requests and responses |
+| `wire_http_fetch` | `host.http-fetch` request and response |
+| `wire_lock` | lock results |
+| `wire_shard_group_encode`, `wire_shard_group_decode` | shard group and collective requests / responses |
+| `wire_application` | application metrics and status |
+| `registry_wire` | object registry |
 
 ## Comparison with Other Frameworks
 

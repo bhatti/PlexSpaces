@@ -16,7 +16,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WASM_FILE="$SCRIPT_DIR/minipi_actor.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
-HTTP_PORT="${1:-8091}"
+HTTP_PORT="${1:-${HTTP_PORT:-8091}}"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -177,31 +177,24 @@ echo -e "  ${GREEN}✓${NC} Deployed — 12 actors registered under supervisor (
 sleep 2
 echo ""
 
-# ── Step 2b: Object Registry — smoke test (known limitation) ─────────────────
-# NOTE: host.registry.register/discover from Python WASM currently does NOT work.
-# Root cause: the Python SDK (host.py) calls the WIT registry functions with flat
-# string arguments (ctx, object_id, object_type, ...) but the current WIT interface
-# (registry.wit, updated May 2026) expects a single `payload = list<u8>` argument
-# (proto-encoded RegisterRequest/DiscoverRequest). The SDK was not updated when the
-# WIT changed to payload-based. Calls silently fail (TypeError caught in WASM) so
-# actors never appear in the object registry, hence "Actor not in object registry,
-# skip unregister" in node logs on shutdown.
+# ── Step 2b: Object Registry — reachability smoke test ───────────────────────
+# NOTE: The Python SDK (sdks/python/plexspaces/host.py) now proto-encodes registry
+# requests (RegisterRequest/DiscoverRequest, see registry_wire.py) and passes them
+# to the WIT registry functions as a single `list<u8>` payload, so
+# host.registry.register/discover work from Python WASM. The minipi actors register
+# themselves on init and look services up with host.registry.discover (a DiscoverPage;
+# see agent.py), falling back to same-node peer IDs.
 #
-# minipi actors intentionally use KV-based discovery (host.kv_put "svc:<role>")
-# and do NOT call host.registry.register — so the pipeline works correctly.
-# This step verifies that actors ARE running (via REST ask) even though they are
-# not in the object registry, and WARNs if any registry call is attempted.
-echo -e "${CYAN}Step 2b: Object Registry — known limitation check  [WIT/SDK mismatch]${NC}"
+# This step only verifies that actors are running and reachable via REST ask. It
+# does not assert registry contents.
+echo -e "${CYAN}Step 2b: Actor reachability smoke test  [actors register with the object registry on init]${NC}"
 _REG_OK=0
 _R_LLM=$(ask "llm_gateway" '{"op":"get_stats"}' 5) && _REG_OK=1 || true
 if [ "$_REG_OK" -eq 1 ] && echo "$_R_LLM" | grep -q '"status"'; then
-  echo -e "  ${GREEN}✓${NC} Actors reachable via KV-based routing (not object registry)"
+  echo -e "  ${GREEN}✓${NC} Actors reachable via REST ask"
 else
-  echo -e "  ${YELLOW}WARN${NC} llm_gateway actor unreachable — may affect registry diagnosis"
+  echo -e "  ${YELLOW}WARN${NC} llm_gateway actor unreachable — registry registration/discovery may be affected"
 fi
-echo -e "  ${YELLOW}WARN${NC} host.registry.register/discover not functional from Python WASM"
-echo -e "       Fix needed: update host.py to proto-encode registry payloads before"
-echo -e "       calling WIT (wit_world.imports.registry.register(request: bytes))"
 echo ""
 
 # ── Step 3: Scenario Store — seed and list ───────────────────────────────────

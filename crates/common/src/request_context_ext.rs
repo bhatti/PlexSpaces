@@ -36,6 +36,30 @@ use plexspaces_proto::common::v1::RequestContext;
 
 use crate::request_context::RequestContextError;
 
+/// Tenant that owns every request of a node that runs with authentication disabled.
+///
+/// Tenant isolation is mandatory, so storage keyed by tenant (journal, channels, task router)
+/// rejects an empty tenant; with auth disabled there is no token to take a tenant from, and
+/// this constant stands in for it.
+pub const NO_AUTH_TENANT_ID: &str = "default";
+
+/// Tenant of an application deployed without an authenticated request (a startup or file-copy
+/// deploy, the release config): the tenant its spec names, else [`NO_AUTH_TENANT_ID`] when
+/// authentication is disabled. With authentication enabled and no tenant in the spec there is
+/// none (`None`): a deployment never gets an empty or guessed tenant.
+///
+/// The one rule shared by deployment and by the node's own start and stop of those
+/// applications, so both name the same `(tenant, application)`.
+pub fn unauthenticated_deploy_tenant(spec_tenant: &str, auth_disabled: bool) -> Option<String> {
+    if !spec_tenant.is_empty() {
+        Some(spec_tenant.to_string())
+    } else if auth_disabled {
+        Some(NO_AUTH_TENANT_ID.to_string())
+    } else {
+        None
+    }
+}
+
 /// Extension trait for `RequestContext` providing ergonomic accessors and builders.
 ///
 /// Import this trait wherever you call methods on `RequestContext`:
@@ -60,31 +84,44 @@ pub trait RequestContextExt: Sized {
     /// use [`RequestContextExt::new`] to get validation.
     fn new_without_auth(tenant_id: String, namespace: String) -> RequestContext;
 
-    /// Create a `RequestContext` from auth parameters (multi-tenancy entry point).
+    /// The one way to express a cross-tenant system scan: an empty tenant and namespace with
+    /// the admin flag set.
     ///
-    /// If `auth_enabled` is true, `tenant_id` must be `Some`. Otherwise the
-    /// `default_tenant_id` fallback is used (or empty string).
-    fn from_auth(
-        tenant_id: Option<String>,
-        namespace: Option<String>,
-        user_id: Option<String>,
-        admin: bool,
-        auth_enabled: bool,
-        default_tenant_id: Option<String>,
-        default_namespace: Option<String>,
-    ) -> Result<RequestContext, RequestContextError>;
+    /// Every other request belongs to a non-empty tenant (see [`NO_AUTH_TENANT_ID`]); scoped
+    /// storage and the actor factory reject an empty tenant, and stores that support
+    /// cross-tenant discovery (object registry, node registry, scheduler) recognise this
+    /// context by its admin flag. Use it only for node-internal background work, never for
+    /// anything derived from a client request.
+    fn system_admin() -> RequestContext;
 
-    /// Same as [`from_auth`](RequestContextExt::from_auth) but also attaches propagation headers.
-    #[allow(clippy::too_many_arguments)]
-    fn from_auth_with_headers(
-        tenant_id: Option<String>,
-        namespace: Option<String>,
-        user_id: Option<String>,
-        admin: bool,
+    /// Create a `RequestContext` from what the auth layer verified (multi-tenancy entry point).
+    ///
+    /// `skeleton` is the proto message carrying the request's identity: its `tenant_id`,
+    /// `namespace`, `user_id`, `admin`, `allowed_namespaces` (the caller's verified grant, see
+    /// [`authorize_namespace`](RequestContextExt::authorize_namespace)) and `headers`
+    /// (propagation headers) are used; every other field is ignored and filled fresh (request id,
+    /// timestamp, `internal = false`), and `auth_enabled` is the explicit parameter. Empty
+    /// strings mean "absent", the proto convention.
+    ///
+    /// If `auth_enabled` is true, the tenant must be non-empty. Otherwise the tenant of the
+    /// skeleton, else `default_tenant_id`, else [`NO_AUTH_TENANT_ID`] is used, so scoped storage
+    /// never sees an empty tenant.
+    ///
+    /// With authentication on, the FINAL namespace (whatever source it came from) must be covered
+    /// by the grant when non-empty, else the result is
+    /// [`RequestContextError::NamespaceNotAllowed`]. An empty namespace is left to the
+    /// per-service `authorize_namespace` calls, because many methods name none.
+    ///
+    /// Decision: the identity arrives as a proto `RequestContext` skeleton, not as positional
+    /// arguments (tenant, namespace, user, admin, grant, headers), so a new identity field is
+    /// added in the proto once and cannot be passed in the wrong position. Rejected alternatives:
+    /// positional arguments (six strings and flags are easy to swap), and refusing the empty
+    /// namespace here (the namespace-less user and node calls would break; the service that
+    /// needs one decides).
+    fn from_auth(
+        skeleton: RequestContext,
         auth_enabled: bool,
         default_tenant_id: Option<String>,
-        default_namespace: Option<String>,
-        headers: HashMap<String, String>,
     ) -> Result<RequestContext, RequestContextError>;
 
     // ========== Accessors ==========
@@ -110,11 +147,61 @@ pub trait RequestContextExt: Sized {
     /// Returns `true` when the internal flag is set.
     fn is_internal(&self) -> bool;
 
+    /// Returns `true` for the cross-tenant system scope built by
+    /// [`system_admin`](RequestContextExt::system_admin): an admin context with no tenant.
+    fn is_system_admin(&self) -> bool;
+
     /// Returns `true` when this context should skip namespace filtering.
     ///
     /// This is true when the context is admin or internal AND the namespace is empty,
     /// which allows cross-namespace administrative/system queries.
     fn should_skip_namespace_filter(&self) -> bool;
+
+    /// Whether the caller may reach namespace `ns` of this context's tenant.
+    ///
+    /// Design decision: the grant rides in the context (`allowed_namespaces`, stamped from the
+    /// verified claims by the auth layers), so every service decides with the one rule
+    /// [`crate::namespace_grant_covers`] instead of re-reading headers. Rejected alternatives:
+    /// per-handler checks only (a missed handler is open) and services reading the layer's
+    /// request extension (node-call proof is invisible to metadata-only readers).
+    ///
+    /// - `auth_enabled == false` (tests, auth-off nodes, the WASM host) and the system scope
+    ///   ([`is_system_admin`](RequestContextExt::is_system_admin)): unrestricted.
+    /// - Admin: every namespace of the context's own tenant, including the empty one.
+    /// - A held `"*"` (a wildcard token, or a delegated node call, which carries it) covers every
+    ///   namespace including the empty one, like an admin.
+    /// - Otherwise `ns` must be non-empty and listed; an empty list (including an absent header)
+    ///   reaches nothing.
+    ///
+    /// # Errors
+    /// [`RequestContextError::NamespaceNotAllowed`], which services map to `PermissionDenied`
+    /// (gRPC) or 403 (HTTP). The decision uses only the grant and the name, so it is identical
+    /// for an existing and a missing resource, and the error never lists the grant.
+    fn authorize_namespace(&self, ns: &str) -> Result<(), RequestContextError>;
+
+    /// Whether a row in namespace `ns` may be shown to this caller: the row predicate of every
+    /// read-only list that filters in memory, exactly
+    /// [`authorize_namespace`](RequestContextExt::authorize_namespace) as a boolean.
+    ///
+    /// Decision: one predicate, the point rule itself, so a filtered list and a point read
+    /// cannot disagree (a row with an empty namespace is shown only to a caller who may name the
+    /// empty namespace). Lists that can push the filter into a storage query use
+    /// `plexspaces_common::namespaces_grant_lists` instead, to keep paging exact. Rejected
+    /// alternative: each list matching the caller's grant against its rows itself (the rule
+    /// would be restated per list, and a list could disagree with the point read about a row
+    /// with an empty namespace or about the wildcard).
+    fn can_see_namespace(&self, ns: &str) -> bool;
+
+    /// The context for work in namespace `ns` on behalf of this caller: authorizes `ns` (see
+    /// [`authorize_namespace`](RequestContextExt::authorize_namespace)), then returns a copy
+    /// whose namespace is `ns` and which keeps everything else, notably `auth_enabled` and the
+    /// grant. A derived context therefore stays restricted; building one with
+    /// [`new_without_auth`](RequestContextExt::new_without_auth) instead would silently make the
+    /// derived work unrestricted.
+    ///
+    /// # Errors
+    /// [`RequestContextError::NamespaceNotAllowed`], exactly as `authorize_namespace`.
+    fn derive_in_namespace(&self, ns: &str) -> Result<RequestContext, RequestContextError>;
 
     // ========== Header / metadata accessors ==========
 
@@ -176,11 +263,6 @@ pub trait RequestContextExt: Sized {
 
     /// Set the internal flag (builder pattern).
     fn with_internal(self, internal: bool) -> RequestContext;
-
-    /// Returns a clone of this context (identity method for sites that used the old `to_proto()`).
-    ///
-    /// Since `RequestContext` IS the proto type, this is just a clone.
-    fn to_proto(&self) -> RequestContext;
 }
 
 impl RequestContextExt for RequestContext {
@@ -199,57 +281,37 @@ impl RequestContextExt for RequestContext {
         make_context(tenant_id, namespace, false)
     }
 
-    fn from_auth(
-        tenant_id: Option<String>,
-        namespace: Option<String>,
-        user_id: Option<String>,
-        admin: bool,
-        auth_enabled: bool,
-        default_tenant_id: Option<String>,
-        _default_namespace: Option<String>,
-    ) -> Result<RequestContext, RequestContextError> {
-        let effective_tenant_id = if auth_enabled {
-            tenant_id.ok_or(RequestContextError::MissingTenantId)?
-        } else {
-            tenant_id.or(default_tenant_id).unwrap_or_default()
-        };
-        let effective_namespace = namespace.unwrap_or_default();
-
-        let ctx = <RequestContext as RequestContextExt>::new(
-            effective_tenant_id,
-            effective_namespace,
-            auth_enabled,
-        )?
-        .with_admin(admin);
-        let ctx = if let Some(uid) = user_id {
-            ctx.with_user_id(uid)
-        } else {
-            ctx
-        };
-        Ok(ctx)
+    fn system_admin() -> RequestContext {
+        make_context(String::new(), String::new(), false).with_admin(true)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn from_auth_with_headers(
-        tenant_id: Option<String>,
-        namespace: Option<String>,
-        user_id: Option<String>,
-        admin: bool,
+    fn from_auth(
+        skeleton: RequestContext,
         auth_enabled: bool,
         default_tenant_id: Option<String>,
-        default_namespace: Option<String>,
-        headers: HashMap<String, String>,
     ) -> Result<RequestContext, RequestContextError> {
-        let ctx = <RequestContext as RequestContextExt>::from_auth(
+        let tenant_id = if auth_enabled {
+            skeleton.tenant_id
+        } else {
+            Some(skeleton.tenant_id)
+                .filter(|t| !t.is_empty())
+                .or(default_tenant_id.filter(|t| !t.is_empty()))
+                .unwrap_or_else(|| NO_AUTH_TENANT_ID.to_string())
+        };
+        // `new` refuses an empty tenant when authentication is on.
+        let mut ctx = <RequestContext as RequestContextExt>::new(
             tenant_id,
-            namespace,
-            user_id,
-            admin,
+            skeleton.namespace,
             auth_enabled,
-            default_tenant_id,
-            default_namespace,
-        )?;
-        Ok(ctx.with_headers(headers))
+        )?
+        .with_admin(skeleton.admin)
+        .with_user_id(skeleton.user_id)
+        .with_headers(skeleton.headers);
+        ctx.allowed_namespaces = skeleton.allowed_namespaces;
+        if !ctx.namespace.is_empty() {
+            ctx.authorize_namespace(&ctx.namespace)?;
+        }
+        Ok(ctx)
     }
 
     // ========== Accessors ==========
@@ -290,8 +352,31 @@ impl RequestContextExt for RequestContext {
         self.internal
     }
 
+    fn is_system_admin(&self) -> bool {
+        self.admin && self.tenant_id.is_empty()
+    }
+
     fn should_skip_namespace_filter(&self) -> bool {
         (self.admin || self.internal) && self.namespace.is_empty()
+    }
+
+    fn authorize_namespace(&self, ns: &str) -> Result<(), RequestContextError> {
+        if !self.auth_enabled
+            || self.is_system_admin()
+            || crate::namespace_grant_covers(&self.allowed_namespaces, self.admin, ns)
+        {
+            return Ok(());
+        }
+        Err(RequestContextError::NamespaceNotAllowed)
+    }
+
+    fn can_see_namespace(&self, ns: &str) -> bool {
+        self.authorize_namespace(ns).is_ok()
+    }
+
+    fn derive_in_namespace(&self, ns: &str) -> Result<RequestContext, RequestContextError> {
+        self.authorize_namespace(ns)?;
+        Ok(self.clone().with_namespace(ns.to_string()))
     }
 
     // ========== Header / metadata accessors ==========
@@ -397,10 +482,6 @@ impl RequestContextExt for RequestContext {
         self.internal = internal;
         self
     }
-
-    fn to_proto(&self) -> RequestContext {
-        self.clone()
-    }
 }
 
 /// Internal helper: construct a `RequestContext` with a fresh request_id and timestamp.
@@ -424,12 +505,25 @@ fn make_context(tenant_id: String, namespace: String, auth_enabled: bool) -> Req
         admin: false,
         internal: false,
         auth_enabled,
+        allowed_namespaces: Vec::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unauthenticated_deploy_takes_the_spec_tenant_else_the_no_auth_tenant_else_none() {
+        assert_eq!(unauthenticated_deploy_tenant("acme", false).as_deref(), Some("acme"));
+        assert_eq!(unauthenticated_deploy_tenant("acme", true).as_deref(), Some("acme"));
+        assert_eq!(
+            unauthenticated_deploy_tenant("", true).as_deref(),
+            Some(NO_AUTH_TENANT_ID)
+        );
+        assert_eq!(unauthenticated_deploy_tenant("", false), None);
+    }
+
 
     #[test]
     fn test_new_request_context() {
@@ -518,6 +612,7 @@ mod tests {
             admin: false,
             internal: false,
             auth_enabled: false,
+            allowed_namespaces: Vec::new(),
         };
 
         assert_eq!(ctx.tenant_id(), "tenant-123");
@@ -528,20 +623,18 @@ mod tests {
     }
 
     #[test]
-    fn test_to_proto() {
+    fn test_builders_populate_fields() {
         let ctx =
             RequestContext::new_without_auth("tenant-123".to_string(), "production".to_string())
                 .with_user_id("user-456".to_string())
                 .with_correlation_id("corr-789".to_string())
                 .with_metadata("key1".to_string(), "value1".to_string());
 
-        let proto = ctx.to_proto();
-
-        assert_eq!(proto.tenant_id, "tenant-123");
-        assert_eq!(proto.namespace, "production");
-        assert_eq!(proto.user_id, "user-456");
-        assert_eq!(proto.correlation_id, "corr-789");
-        assert_eq!(proto.metadata.get("key1"), Some(&"value1".to_string()));
+        assert_eq!(ctx.tenant_id, "tenant-123");
+        assert_eq!(ctx.namespace, "production");
+        assert_eq!(ctx.user_id, "user-456");
+        assert_eq!(ctx.correlation_id, "corr-789");
+        assert_eq!(ctx.metadata.get("key1"), Some(&"value1".to_string()));
     }
 
     #[test]
@@ -650,44 +743,43 @@ mod tests {
     }
 
     #[test]
-    fn test_from_auth_with_headers() {
+    fn test_from_auth_keeps_user_admin_headers_and_ignores_the_rest_of_the_skeleton() {
         let mut headers = HashMap::new();
         headers.insert("authorization".to_string(), "Bearer tok123".to_string());
         headers.insert("x-custom".to_string(), "val".to_string());
 
-        let ctx = RequestContext::from_auth_with_headers(
-            Some("t1".to_string()),
-            Some("ns".to_string()),
-            Some("user1".to_string()),
-            false,
-            false,
-            None,
-            None,
-            headers,
-        )
-        .unwrap();
+        let mut skel = skeleton("t1", "ns", false, &[])
+            .with_user_id("user1".to_string())
+            .with_headers(headers)
+            .with_internal(true);
+        skel.request_id = "forged-request-id".to_string();
+        let ctx = RequestContext::from_auth(skel, false, None).unwrap();
 
         assert_eq!(ctx.tenant_id(), "t1");
+        assert_eq!(ctx.user_id(), Some("user1"));
         assert_eq!(ctx.bearer_token(), Some("tok123"));
         assert_eq!(ctx.get_header("x-custom"), Some("val"));
+        assert!(!ctx.is_internal(), "the skeleton cannot make a context internal");
+        assert_ne!(ctx.request_id(), "forged-request-id");
     }
 
     #[test]
-    fn test_from_auth_auth_disabled_empty_tenant_allowed() {
-        let ctx = RequestContext::from_auth(None, None, None, false, false, None, None).unwrap();
-        assert_eq!(ctx.tenant_id(), "");
+    fn test_from_auth_auth_disabled_without_tenant_uses_no_auth_tenant() {
+        let ctx = RequestContext::from_auth(skeleton("", "", false, &[]), false, None).unwrap();
+        assert_eq!(ctx.tenant_id(), NO_AUTH_TENANT_ID);
         assert_eq!(ctx.namespace(), "");
+
+        let defaulted =
+            RequestContext::from_auth(skeleton("", "", false, &[]), false, Some("dflt".into()))
+                .unwrap();
+        assert_eq!(defaulted.tenant_id(), "dflt");
     }
 
     #[test]
     fn test_from_auth_auth_disabled_tenant_from_request() {
         let ctx = RequestContext::from_auth(
-            Some("tenant-from-jwt".to_string()),
-            Some("ns-from-request".to_string()),
-            None,
+            skeleton("tenant-from-jwt", "ns-from-request", false, &[]),
             false,
-            false,
-            None,
             None,
         )
         .unwrap();
@@ -697,24 +789,15 @@ mod tests {
 
     #[test]
     fn test_from_auth_auth_enabled_missing_tenant_fails() {
-        let result =
-            RequestContext::from_auth(None, Some("ns".to_string()), None, false, true, None, None);
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            RequestContextError::MissingTenantId
-        ));
+        let result = RequestContext::from_auth(skeleton("", "ns", false, &["ns"]), true, None);
+        assert!(matches!(result, Err(RequestContextError::MissingTenantId)));
     }
 
     #[test]
     fn test_from_auth_auth_enabled_tenant_required() {
         let ctx = RequestContext::from_auth(
-            Some("tenant-required".to_string()),
-            Some("ns".to_string()),
-            None,
-            false,
+            skeleton("tenant-required", "ns", false, &["ns"]),
             true,
-            None,
             None,
         )
         .unwrap();
@@ -725,23 +808,161 @@ mod tests {
     #[test]
     fn test_from_auth_namespace_from_request_only() {
         let ctx = RequestContext::from_auth(
-            Some("t1".to_string()),
-            Some("app-namespace".to_string()),
-            None,
-            false,
+            skeleton("t1", "app-namespace", false, &[]),
             false,
             Some("default-tenant".to_string()),
-            Some("default-ns".to_string()),
         )
         .unwrap();
+        assert_eq!(ctx.tenant_id(), "t1", "the skeleton tenant wins over the default");
         assert_eq!(ctx.namespace(), "app-namespace");
     }
 
     #[test]
-    fn test_from_auth_namespace_empty_defaults_to_empty() {
-        let ctx =
-            RequestContext::from_auth(Some("t1".to_string()), None, None, false, false, None, None)
-                .unwrap();
+    fn system_admin_is_an_admin_context_without_tenant_or_namespace() {
+        let ctx = RequestContext::system_admin();
+        assert!(ctx.is_admin());
+        assert_eq!(ctx.tenant_id(), "");
         assert_eq!(ctx.namespace(), "");
+        assert!(ctx.should_skip_namespace_filter());
+        assert!(ctx.is_system_admin());
+        assert!(!RequestContext::new_without_auth(String::new(), String::new()).is_system_admin());
+        assert!(!RequestContext::new_without_auth("t".into(), String::new())
+            .with_admin(true)
+            .is_system_admin());
+    }
+
+    #[test]
+    fn test_from_auth_namespace_empty_defaults_to_empty() {
+        let ctx = RequestContext::from_auth(skeleton("t1", "", false, &[]), false, None).unwrap();
+        assert_eq!(ctx.namespace(), "");
+    }
+
+    fn list(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The proto skeleton `from_auth` takes: identity fields only.
+    fn skeleton(tenant: &str, ns: &str, admin: bool, held: &[&str]) -> RequestContext {
+        let mut skel =
+            RequestContext::new_without_auth(tenant.to_string(), ns.to_string()).with_admin(admin);
+        skel.allowed_namespaces = list(held);
+        skel
+    }
+
+    /// An authenticated context of tenant `t1` with the given grant.
+    fn authed(admin: bool, held: &[&str]) -> RequestContext {
+        RequestContext::from_auth(skeleton("t1", "", admin, held), true, None).unwrap()
+    }
+
+    #[test]
+    fn authorize_namespace_follows_the_grant_table() {
+        // (context, namespace, allowed)
+        let cases: Vec<(RequestContext, &str, bool)> = vec![
+            (authed(false, &["a", "b"]), "a", true),
+            (authed(false, &["a", "b"]), "c", false),
+            (authed(false, &["a", "b"]), "", false),
+            (authed(false, &["*"]), "anything", true),
+            // A held wildcard covers the empty namespace like an admin.
+            (authed(false, &["*"]), "", true),
+            (authed(false, &[]), "a", false),
+            (authed(true, &[]), "a", true),
+            (authed(true, &[]), "", true),
+            // Without authentication nothing is restricted.
+            (RequestContext::new_without_auth("t1".into(), "x".into()), "x", true),
+            (RequestContext::system_admin(), "any", true),
+            (RequestContext::system_admin(), "", true),
+        ];
+        for (ctx, ns, allowed) in cases {
+            assert_eq!(
+                ctx.can_see_namespace(ns),
+                allowed,
+                "the row predicate is the point rule as a boolean for {ns:?}"
+            );
+            let result = ctx.authorize_namespace(ns);
+            if allowed {
+                assert!(result.is_ok(), "{ns:?} should be allowed");
+            } else {
+                assert!(
+                    matches!(result, Err(RequestContextError::NamespaceNotAllowed)),
+                    "{ns:?} should be refused"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn from_auth_validates_the_final_non_empty_namespace_only() {
+        let build = |ns: &str, held: &[&str]| {
+            RequestContext::from_auth(skeleton("t1", ns, false, held), true, None)
+        };
+        assert!(build("a", &["a"]).is_ok());
+        assert!(matches!(build("b", &["a"]), Err(RequestContextError::NamespaceNotAllowed)));
+        assert!(matches!(build("b", &[]), Err(RequestContextError::NamespaceNotAllowed)));
+        // An empty namespace builds; the per-service authorize_namespace call decides.
+        let ctx = build("", &["a"]).unwrap();
+        assert!(matches!(
+            ctx.authorize_namespace(""),
+            Err(RequestContextError::NamespaceNotAllowed)
+        ));
+    }
+
+    fn is_denied<T>(result: &Result<T, RequestContextError>) -> bool {
+        matches!(result, Err(RequestContextError::NamespaceNotAllowed))
+    }
+
+    #[test]
+    fn derive_in_namespace_authorizes_then_keeps_the_grant_and_auth() {
+        // Restricted: the derived context is in the new namespace and stays restricted.
+        let derived = authed(false, &["a", "b"]).derive_in_namespace("b").unwrap();
+        assert_eq!(derived.namespace(), "b");
+        assert_eq!(derived.tenant_id(), "t1");
+        assert!(derived.auth_enabled);
+        assert_eq!(derived.allowed_namespaces, list(&["a", "b"]));
+        assert!(is_denied(&derived.authorize_namespace("c").map(|_| ())));
+        assert!(is_denied(&derived.derive_in_namespace("c")));
+
+        // Refused namespaces, the empty one and an empty grant (no claim).
+        assert!(is_denied(&authed(false, &["a"]).derive_in_namespace("b")));
+        assert!(is_denied(&authed(false, &["a"]).derive_in_namespace("")));
+        assert!(is_denied(&authed(false, &[]).derive_in_namespace("a")));
+
+        // Wildcard and admin reach everything, including the empty namespace.
+        assert!(authed(false, &["*"]).derive_in_namespace("zzz").is_ok());
+        assert!(authed(false, &["*"]).derive_in_namespace("").is_ok());
+        assert!(authed(true, &[]).derive_in_namespace("zzz").is_ok());
+        assert!(authed(true, &[]).derive_in_namespace("").is_ok());
+    }
+
+    #[test]
+    fn derive_in_namespace_without_auth_or_in_the_system_scope_is_unrestricted() {
+        let off = RequestContext::new_without_auth("t1".into(), "x".into());
+        assert_eq!(off.derive_in_namespace("any").unwrap().namespace(), "any");
+        let system = RequestContext::system_admin().derive_in_namespace("any").unwrap();
+        assert_eq!((system.namespace(), system.tenant_id()), ("any", ""));
+        assert!(system.is_system_admin());
+    }
+
+    #[test]
+    fn two_tenants_keep_their_own_tenant_and_grant() {
+        let t1_admin = authed(true, &[]);
+        let t2 = RequestContext::from_auth(skeleton("t2", "", false, &["a"]), true, None).unwrap();
+        // An admin is an admin of its own tenant only: its derived contexts stay in t1.
+        let derived = t1_admin.derive_in_namespace("a").unwrap();
+        assert_eq!(derived.tenant_id(), "t1");
+        assert_ne!(derived.tenant_id(), t2.tenant_id());
+        // The other tenant's restricted grant does not widen with the neighbour's admin flag.
+        assert!(t2.derive_in_namespace("a").is_ok());
+        assert!(is_denied(&t2.derive_in_namespace("b")));
+        assert!(!t2.derive_in_namespace("a").unwrap().admin);
+    }
+
+    #[test]
+    fn the_denial_never_lists_the_grant() {
+        let err = authed(false, &["secret-ns"]).authorize_namespace("other").unwrap_err();
+        assert!(!err.to_string().contains("secret-ns"), "{err}");
+        assert_eq!(
+            err.code(),
+            plexspaces_proto::common::v1::RequestContextErrorCode::RequestContextErrorNamespaceNotAllowed
+        );
     }
 }

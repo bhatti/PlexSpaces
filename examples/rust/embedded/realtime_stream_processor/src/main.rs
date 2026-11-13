@@ -53,7 +53,7 @@ use plexspaces_actor::child_spec::{ChildSpec, StartFn, StartedChild};
 use plexspaces_actor::child_spec::ProtoRestartPolicy;
 use plexspaces_proto::supervision::v1::SupervisorEventType;
 use plexspaces_actor::ActorBuilder;
-use plexspaces_actor::{ActorError, ActorId, ActorRef, RequestContextExt};
+use plexspaces_actor::{ActorError, ActorId, RequestContextExt};
 use plexspaces_node::{NodeBuilder, CoordinationComputeTracker};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -454,7 +454,6 @@ fn create_processor_spec(
             // Architecture:
             // - Use ActorBuilder to create actor WITHOUT registering it
             // - Supervisor will call actor.start() which registers it
-            // - ActorRef is created from actor's mailbox (actor wraps mailbox in Arc)
             // - This matches the design pattern: factory creates, supervisor manages lifecycle
             
             // Get node ID from registry for actor ID normalization
@@ -462,35 +461,18 @@ fn create_processor_spec(
                 .ok_or_else(|| ActorError::InvalidState("ActorRegistry not found".to_string()))?;
             let node_id = actor_registry.local_node_id().to_string();
             
-            // Use ActorBuilder to create actor from the logical actor name.
-            // ActorBuilder handles mailbox creation, context setup, and structured ID construction.
+            // ActorBuilder handles mailbox creation, context setup (with the node's service
+            // locator) and structured ID construction.
             let actor_instance = StreamProcessor::new(&actor_name, event_type);
-            let mut actor = ActorBuilder::new(Box::new(actor_instance))
+            let actor = ActorBuilder::new(Box::new(actor_instance))
                 .with_name(child_actor_id.name())
                 .with_namespace(ctx.namespace().to_string())
                 .with_tenant_id(ctx.tenant_id().to_string())
-                .build()
+                .build(service_locator.clone(), &node_id)
                 .await
                 .map_err(|e| ActorError::InvalidState(format!("Failed to build actor: {}", e)))?;
-            
-            // Update actor context with full ServiceLocator (ActorBuilder uses stub)
-            // Supervisor needs full service access for actor to work properly
-            use plexspaces_actor::ActorContext;
-            let context = Arc::new(ActorContext::new(
-                node_id.clone(),
-                ctx.tenant_id().to_string(),
-                ctx.namespace().to_string(),
-                service_locator.clone(),
-                None,
-            ));
-            actor = actor.set_context(context);
-            
-            // Create ActorRef for supervisor (core ActorRef is just identity, not message sender)
-            // Supervisor handles mailbox internally - we just need the identity
-            let actor_ref = ActorRef::new(actor.id().clone())
-                .map_err(|e| ActorError::InvalidState(format!("Failed to create ActorRef: {}", e)))?;
-            
-            Ok(StartedChild::Worker { actor, actor_ref })
+
+            Ok(StartedChild::Worker { actor: Box::new(actor) })
         })
     });
 
@@ -613,13 +595,23 @@ async fn main() -> Result<()> {
         node_id,
     )
     .map_err(|e| anyhow::anyhow!("invalid supervisor actor id: {}", e))?;
+    let actor_registry = service_locator
+        .actor_registry()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("ActorRegistry not available"))?;
+    let facet_registry = service_locator
+        .get_facet_registry()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("FacetRegistry not available"))?
+        .inner_clone();
     let (supervisor, mut event_rx) = Supervisor::new(
         supervisor_id.to_string(),
         SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,
         },
-        service_locator.clone(),
+        actor_registry,
+        facet_registry,
     );
 
     // Register one processor with supervisor for failure demonstration

@@ -23,12 +23,115 @@ use std::time::Duration;
 use tonic::Status;
 
 use super::ActorServiceImpl;
+use plexspaces_actor::grpc_request_context::authorize;
 use plexspaces_actor::{
     ActorId, ActorRegistry, RequestContext, RequestContextExt,
     ServiceLocator as ServiceLocatorTrait,
 };
 use plexspaces_proto::actor::v1::{AskReplyRequest, SendMessageRequest};
 use plexspaces_proto::common::v1::Message;
+
+/// The actor a remote delivery addresses and the context it is sent under.
+struct RemoteTarget<'a> {
+    ctx: &'a RequestContext,
+    node_id: &'a str,
+    target_id: &'a ActorId,
+}
+
+async fn remote_ask(
+    transport: &dyn plexspaces_service_traits::ActorTransportClient,
+    target: &RemoteTarget<'_>,
+    message: Message,
+    timeout: Option<std::time::Duration>,
+) -> Result<Message, Status> {
+    let node_id = target.node_id;
+    // Decompose canonical ID into name + type + namespace for the gRPC API.
+    // The receiving handler reconstructs the canonical ID via actor_name + actor_type + namespace.
+    let timeout_duration = timeout.unwrap_or(std::time::Duration::from_secs(30));
+    let timeout_proto = prost_types::Duration {
+        seconds: timeout_duration.as_secs() as i64,
+        nanos: timeout_duration.subsec_nanos() as i32,
+    };
+    let ask_req = AskReplyRequest {
+        request_id: ulid::Ulid::new().to_string(),
+        namespace: target.target_id.namespace().to_string(),
+        actor_type: target.target_id.actor_type().to_string(),
+        actor_name: target.target_id.name().to_string(),
+        payload: message.payload,
+        headers: message.headers,
+        sender_id: message.sender_id,
+        message_type: message.message_type,
+        correlation_id: message.correlation_id,
+        reply_to: message.reply_to,
+        message_id: message.id,
+        timeout: Some(timeout_proto),
+        // Must be POST so the ask_reply handler passes payload through unchanged.
+        // The default "" is treated as GET which would replace the payload with
+        // serialized query_params (empty), discarding the actual message payload.
+        http_method: "POST".to_string(),
+        ..Default::default()
+    };
+    let mut req = tonic::Request::new(ask_req);
+    plexspaces_actor::apply_request_context_to_grpc_metadata(target.ctx, req.metadata_mut());
+    let resp = transport
+        .ask_reply(node_id, req)
+        .await
+        .map_err(|e| Status::internal(format!("Remote ask to '{}' failed: {}", node_id, e)))?
+        .into_inner();
+    if !resp.success {
+        return Err(Status::internal(format!(
+            "Remote ask failed: {}",
+            resp.error_message
+        )));
+    }
+    Ok(plexspaces_proto::common::v1::Message {
+        id: ulid::Ulid::new().to_string(),
+        payload: resp.payload,
+        headers: resp.headers,
+        message_type: "reply".to_string(),
+        ..Default::default()
+    })
+}
+
+async fn remote_send(
+    transport: &dyn plexspaces_service_traits::ActorTransportClient,
+    target: &RemoteTarget<'_>,
+    message: Message,
+) -> Result<(), Status> {
+    let node_id = target.node_id;
+    let send_req = SendMessageRequest {
+        request_id: ulid::Ulid::new().to_string(),
+        namespace: target.target_id.namespace().to_string(),
+        actor_type: target.target_id.actor_type().to_string(),
+        actor_name: target.target_id.name().to_string(),
+        payload: message.payload,
+        headers: message.headers,
+        sender_id: message.sender_id,
+        message_type: message.message_type,
+        correlation_id: message.correlation_id,
+        reply_to: message.reply_to,
+        message_id: message.id,
+        ..Default::default()
+    };
+    let mut req = tonic::Request::new(send_req);
+    plexspaces_actor::apply_request_context_to_grpc_metadata(target.ctx, req.metadata_mut());
+    transport
+        .send_message(node_id, req)
+        .await
+        .map_err(|e| Status::internal(format!("Remote send to '{}' failed: {}", node_id, e)))?;
+    Ok(())
+}
+
+/// `RESOURCE_EXHAUSTED` carrying the retry hint callers use to back off.
+fn mailbox_full_status(retry_after_ms: u64) -> Status {
+    let mut status =
+        Status::resource_exhausted(format!("Mailbox full; retry after {}ms", retry_after_ms));
+    status.metadata_mut().insert(
+        "retry-after-ms",
+        retry_after_ms.to_string().parse().unwrap(),
+    );
+    status
+}
 
 impl ActorServiceImpl {
     /// Canonicalize receiver_id at the service boundary so actors always observe the
@@ -55,7 +158,7 @@ impl ActorServiceImpl {
             .ok_or_else(|| Status::internal("VirtualActorManager not found in ServiceLocator"))?;
 
         for actor_id in discovered_actor_ids {
-            if virtual_actor_manager.is_virtual(actor_id).await {
+            if virtual_actor_manager.is_virtual(ctx, actor_id).await {
                 return Ok(actor_id.to_string());
             }
         }
@@ -77,40 +180,11 @@ impl ActorServiceImpl {
 
         let actor_type = requested_actor_type;
 
-        // Generate a ULID instance name for anonymous (bare-type) activation.
-        let actor_name = ulid::Ulid::new().to_string();
-
-        // Try registered virtual type first (most common hot path).
-        if let Some(type_metadata) = virtual_actor_manager.get_virtual_actor_type(actor_type).await {
-            let target_actor_id = self.build_canonical_actor_id(
-                &actor_name,
-                actor_type,
-                type_metadata.namespace(),
-                &self.local_node_id,
-            )?;
-            virtual_actor_manager
-                .prime_instance_from_definition(&target_actor_id, &type_metadata)
-                .await;
-            return Ok(target_actor_id.to_string());
-        }
-
-        // Fallback: look up actor_type as a named virtual actor definition (e.g.
-        // a WASM app registers a definition named "audit-log-test" whose real actor_type
-        // is "audit_log_test_wasm").  The bare name is used as both the instance name and
-        // the lookup key, producing a stable singleton-style canonical ID.
-        let namespace = ctx.namespace().to_string();
-        if let Some(def) = virtual_actor_manager.get_virtual_actor_definition(&namespace, actor_type).await {
-            let real_actor_type = def.spec.identity.as_ref().map(|id| id.actor_type.as_str()).unwrap_or(actor_type);
-            let target_actor_id = self.build_canonical_actor_id(
-                actor_type,
-                real_actor_type,
-                &namespace,
-                &self.local_node_id,
-            )?;
-            virtual_actor_manager
-                .prime_instance_from_definition(&target_actor_id, &def)
-                .await;
-            return Ok(target_actor_id.to_string());
+        if let Some(target) = self
+            .activate_bare_type(ctx, &virtual_actor_manager, actor_type)
+            .await?
+        {
+            return Ok(target);
         }
 
         Err(Status::not_found(format!(
@@ -119,6 +193,55 @@ impl ActorServiceImpl {
             ctx.tenant_id(),
             ctx.namespace()
         )))
+    }
+
+    /// Primes a fresh (ULID-named) instance of a registered virtual type, or the singleton of a
+    /// named virtual actor definition; `None` when neither exists.
+    async fn activate_bare_type(
+        &self,
+        ctx: &RequestContext,
+        virtual_actor_manager: &plexspaces_actor::VirtualActorManager,
+        actor_type: &str,
+    ) -> Result<Option<String>, Status> {
+        // Generate a ULID instance name for anonymous (bare-type) activation.
+        let actor_name = ulid::Ulid::new().to_string();
+
+        // Try registered virtual type first (most common hot path).
+        if let Some(type_metadata) = virtual_actor_manager
+            .get_virtual_actor_type(ctx, ctx.namespace(), actor_type)
+            .await {
+            let target_actor_id = self.build_canonical_actor_id(
+                &actor_name,
+                actor_type,
+                type_metadata.namespace(),
+                &self.local_node_id,
+            )?;
+            virtual_actor_manager
+                .prime_instance_from_definition(ctx, &target_actor_id, &type_metadata)
+                .await;
+            return Ok(Some(target_actor_id.to_string()));
+        }
+
+        // Fallback: look up actor_type as a named virtual actor definition (e.g.
+        // a WASM app registers a definition named "audit-log-test" whose real actor_type
+        // is "audit_log_test_wasm").  The bare name is used as both the instance name and
+        // the lookup key, producing a stable singleton-style canonical ID.
+        let namespace = ctx.namespace().to_string();
+        if let Some(def) = virtual_actor_manager.get_virtual_actor_definition(ctx, &namespace, actor_type).await {
+            let real_actor_type = def.spec.identity.as_ref().map(|id| id.actor_type.as_str()).unwrap_or(actor_type);
+            let target_actor_id = self.build_canonical_actor_id(
+                actor_type,
+                real_actor_type,
+                &namespace,
+                &self.local_node_id,
+            )?;
+            virtual_actor_manager
+                .prime_instance_from_definition(ctx, &target_actor_id, &def)
+                .await;
+            return Ok(Some(target_actor_id.to_string()));
+        }
+
+        Ok(None)
     }
 
     /// Resolves a canonical actor ID from a client-supplied target string.
@@ -145,15 +268,24 @@ impl ActorServiceImpl {
         if requested_actor_type.contains("//") {
             // Canonical actor ID passed directly — prime instance from named definition
             // so reactivation after explicit stop re-derives init from declaration args.
-            if let Ok(actor_id) = plexspaces_actor::ActorId::from_canonical(requested_actor_type) {
+            //
+            // Decision: this method returns the id as given and does NOT authorize it (callers
+            // do: `route_actor_request` and the HTTP stop route compare its namespace with the
+            // request's), but priming is a side effect, so it only happens for a namespace the
+            // caller's grant covers. A caller must keep its namespace check before or after this
+            // call; the priming guard makes the order irrelevant for the side effect.
+            if let Some(actor_id) = plexspaces_actor::ActorId::from_canonical(requested_actor_type)
+                .ok()
+                .filter(|id| ctx.authorize_namespace(id.namespace()).is_ok())
+            {
                 if let Some(manager) = self.service_locator.virtual_actor_manager().await {
                     let name = actor_id.name();
                     if let Some(def) = manager
-                        .get_virtual_actor_definition(actor_id.namespace(), name)
+                        .get_virtual_actor_definition(ctx, actor_id.namespace(), name)
                         .await
                     {
                         manager
-                            .prime_instance_from_definition(&actor_id, &def)
+                            .prime_instance_from_definition(ctx, &actor_id, &def)
                             .await;
                     }
                 }
@@ -174,6 +306,18 @@ impl ActorServiceImpl {
             return None;
         }
 
+        self.resolve_instance_type_target(ctx, instance_name, actor_type)
+            .await
+    }
+
+    /// Resolves the `instance:type` short form (Steps 1-4 of
+    /// [`Self::canonical_actor_id_from_client_target`]).
+    async fn resolve_instance_type_target(
+        &self,
+        ctx: &RequestContext,
+        instance_name: &str,
+        actor_type: &str,
+    ) -> Option<String> {
         let namespace = ctx.namespace().to_string();
 
         // Step 1: O(1) — direct registry lookup for live actors.
@@ -181,55 +325,24 @@ impl ActorServiceImpl {
             self.build_canonical_actor_id(instance_name, actor_type, &namespace, &self.local_node_id)
         {
             if let Some(registry) = self.service_locator.actor_registry().await {
-                if registry
-                    .lookup_actor_in_scope(ctx.tenant_id(), &namespace, &candidate_id)
-                    .await
-                    .is_some()
-                {
+                if registry.lookup_actor(ctx, &candidate_id).await.is_some() {
                     return Some(candidate_id.to_string());
                 }
             }
 
             // Step 2: actor not live in actors map — check virtual manager and type registrations.
             if let Some(manager) = self.service_locator.virtual_actor_manager().await {
-                // Step 2a: actor already registered in the instance-level index (e.g. lazy spawn via
-                // node.spawn() with VirtualActorFacet). Not yet running but the spec is already stored
-                // in the virtual_actors map — activation happens inside ActorRegistry::tell/ask.
-                if manager.get_metadata(&candidate_id).await.is_some() {
-                    return Some(candidate_id.to_string());
-                }
-
-                // Step 2b: registered virtual type — prime the instance spec on-demand so the factory
-                // has a per-instance entry with refreshed init args before the first activation.
-                if let Some(type_meta) = manager.get_virtual_actor_type(actor_type).await {
-                    manager
-                        .prime_instance_from_definition(&candidate_id, &type_meta)
-                        .await;
-                    return Some(candidate_id.to_string());
-                }
-
-                // Step 3a: look up actor_type as a named virtual actor definition slot.
-                // Handles WASM apps where multiple named roles share one behavior class:
-                // "alerts:channel" → instance_name="alerts", actor_type="channel"
-                // "channel" is a named definition whose actor_type provides the real behavior.
-                if let Some(def) = manager.get_virtual_actor_definition(&namespace, actor_type).await {
-                    let real_actor_type = def.spec.identity.as_ref().map(|id| id.actor_type.as_str()).unwrap_or(actor_type);
-                    if let Ok(real_id) = self.build_canonical_actor_id(instance_name, real_actor_type, &namespace, &self.local_node_id) {
-                        manager.prime_instance_from_definition(&real_id, &def).await;
-                        return Some(real_id.to_string());
-                    }
-                }
-
-                // Step 3b: look up instance_name as a named virtual actor definition slot.
-                // Handles the "definition_name:instance_id" pattern where the left side is the
-                // definition name (e.g. "weather") and the right side is the specific instance
-                // (e.g. "session-1"): "weather:session-1" → "session-1//weather_actor_wasm::ns@node"
-                if let Some(def) = manager.get_virtual_actor_definition(&namespace, instance_name).await {
-                    let real_actor_type = def.spec.identity.as_ref().map(|id| id.actor_type.as_str()).unwrap_or(instance_name);
-                    if let Ok(real_id) = self.build_canonical_actor_id(actor_type, real_actor_type, &namespace, &self.local_node_id) {
-                        manager.prime_instance_from_definition(&real_id, &def).await;
-                        return Some(real_id.to_string());
-                    }
+                if let Some(resolved) = self
+                    .resolve_via_virtual_manager(
+                        &manager,
+                        ctx,
+                        &candidate_id,
+                        instance_name,
+                        actor_type,
+                    )
+                    .await
+                {
+                    return Some(resolved);
                 }
             }
 
@@ -238,6 +351,61 @@ impl ActorServiceImpl {
             // directly.  The actor may not be live yet; the caller is responsible for
             // activating it (e.g. via ActorRegistry::tell/ask).
             return Some(candidate_id.to_string());
+        }
+
+        None
+    }
+
+    /// Steps 2-3 of `instance:type` resolution: the instance index, registered virtual types and
+    /// named virtual actor definitions. `None` when none of them knows the target.
+    async fn resolve_via_virtual_manager(
+        &self,
+        manager: &plexspaces_actor::VirtualActorManager,
+        ctx: &RequestContext,
+        candidate_id: &ActorId,
+        instance_name: &str,
+        actor_type: &str,
+    ) -> Option<String> {
+        let namespace = ctx.namespace().to_string();
+
+        // Step 2a: actor already registered in the instance-level index (e.g. lazy spawn via
+        // node.spawn() with VirtualActorFacet). Not yet running but the spec is already stored
+        // in the virtual_actors map — activation happens inside ActorRegistry::tell/ask.
+        if manager.get_metadata(ctx, candidate_id).await.is_some() {
+            return Some(candidate_id.to_string());
+        }
+
+        // Step 2b: registered virtual type — prime the instance spec on-demand so the factory
+        // has a per-instance entry with refreshed init args before the first activation.
+        if let Some(type_meta) = manager.get_virtual_actor_type(ctx, &namespace, actor_type).await {
+            manager
+                .prime_instance_from_definition(ctx, candidate_id, &type_meta)
+                .await;
+            return Some(candidate_id.to_string());
+        }
+
+        // Step 3a: look up actor_type as a named virtual actor definition slot.
+        // Handles WASM apps where multiple named roles share one behavior class:
+        // "alerts:channel" → instance_name="alerts", actor_type="channel"
+        // "channel" is a named definition whose actor_type provides the real behavior.
+        if let Some(def) = manager.get_virtual_actor_definition(ctx, &namespace, actor_type).await {
+            let real_actor_type = def.spec.identity.as_ref().map(|id| id.actor_type.as_str()).unwrap_or(actor_type);
+            if let Ok(real_id) = self.build_canonical_actor_id(instance_name, real_actor_type, &namespace, &self.local_node_id) {
+                manager.prime_instance_from_definition(ctx, &real_id, &def).await;
+                return Some(real_id.to_string());
+            }
+        }
+
+        // Step 3b: look up instance_name as a named virtual actor definition slot.
+        // Handles the "definition_name:instance_id" pattern where the left side is the
+        // definition name (e.g. "weather") and the right side is the specific instance
+        // (e.g. "session-1"): "weather:session-1" → "session-1//weather_actor_wasm::ns@node"
+        if let Some(def) = manager.get_virtual_actor_definition(ctx, &namespace, instance_name).await {
+            let real_actor_type = def.spec.identity.as_ref().map(|id| id.actor_type.as_str()).unwrap_or(instance_name);
+            if let Ok(real_id) = self.build_canonical_actor_id(actor_type, real_actor_type, &namespace, &self.local_node_id) {
+                manager.prime_instance_from_definition(ctx, &real_id, &def).await;
+                return Some(real_id.to_string());
+            }
         }
 
         None
@@ -275,11 +443,7 @@ impl ActorServiceImpl {
             .await;
         let mut active_actor_ids = Vec::with_capacity(discovered_actor_ids.len());
         for actor_id in &discovered_actor_ids {
-            if actor_registry
-                .lookup_actor_in_scope(ctx.tenant_id(), ctx.namespace(), actor_id)
-                .await
-                .is_some()
-            {
+            if actor_registry.lookup_actor(ctx, actor_id).await.is_some() {
                 active_actor_ids.push(actor_id.clone());
             }
         }
@@ -310,8 +474,12 @@ impl ActorServiceImpl {
         wait_for_response: bool,
         timeout: Option<Duration>,
     ) -> Result<(String, String, Option<Message>), Status> {
-        // If the target already looks like a canonical ID, skip resolution.
+        // If the target already looks like a canonical ID, skip resolution. The namespace the id
+        // names is authorized like any other: the lookup is scoped by tenant only, so an id of
+        // another namespace would otherwise be reached under this request's authorization.
         let requested_target = if requested_actor_type.contains("//") {
+            let target = self.parse_canonical_actor_id(requested_actor_type)?;
+            authorize(&ctx, target.namespace())?;
             requested_actor_type.to_string()
         } else {
             self.canonical_actor_id_from_client_target(&ctx, requested_actor_type)
@@ -347,6 +515,7 @@ impl ActorServiceImpl {
     /// ## Arguments
     /// * `actor_id` - Canonical actor ID in format `name//actor_type::namespace@node_id`
     /// * `message` - Message to send
+    /// * `routing_ctx` - Tenant and namespace the message is sent under
     ///
     /// ## Returns
     /// Message ID if successful
@@ -354,7 +523,7 @@ impl ActorServiceImpl {
         &self,
         actor_id: &str,
         message: Message,
-        routing_ctx: Option<&RequestContext>,
+        routing_ctx: &RequestContext,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(
@@ -366,16 +535,9 @@ impl ActorServiceImpl {
         // Route all messages through the unified routing module.
         // `actor_id` MUST be a full canonical ID. gRPC handlers resolve type names to canonical
         // IDs at the transport boundary; WASM actors must supply canonical IDs from PGs or config.
-        // Derive namespace from sender's canonical ID so route_message can build a valid
-        // temporary-sender ActorId when needed — unless an explicit routing context was supplied
-        // (e.g. `__DOWN__` replaying the monitor-establishing scope).
-        let ctx = routing_ctx.cloned().unwrap_or_else(|| {
-            ActorId::from_canonical(&message.sender_id)
-                .map(|id| {
-                    RequestContext::new_without_auth(String::new(), id.namespace().to_string())
-                })
-                .unwrap_or_else(|_| RequestContext::new_without_auth(String::new(), String::new()))
-        });
+        // The caller supplies the routing context (its tenant and namespace); a sender id names
+        // no tenant, so one is never guessed from it.
+        let ctx = routing_ctx.clone();
 
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(
@@ -431,34 +593,7 @@ impl ActorServiceImpl {
         let node_id = target_actor_id.node_id().to_string();
 
         if node_id == self.local_node_id {
-            // LOCAL: use ActorRegistry ask() so virtual activation stays inside the registry.
-            let registry = self.get_actor_registry().await;
-            let timeout_duration = timeout.unwrap_or(std::time::Duration::from_secs(5));
-            if tracing::enabled!(tracing::Level::TRACE) {
-                tracing::trace!(
-                    "🟪 [ACTOR_SERVICE::send_message_and_wait] LOCAL: message_id={}, actor_id={}, calling ActorRegistry::ask()",
-                    message.id, target_actor_id
-                );
-            }
-            let result = registry
-                .ask(&ctx, &target_actor_id, message, timeout_duration)
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    use plexspaces_actor::ActorRegistryError;
-                    match e {
-                        ActorRegistryError::ActorNotFound(_) => "Actor not found".into(),
-                        ActorRegistryError::Timeout => "Request timed out".into(),
-                        ActorRegistryError::VisibilityDenied(m) => m.into(),
-                        _ => format!("Failed to send ask request: {}", e).into(),
-                    }
-                });
-            if tracing::enabled!(tracing::Level::TRACE) {
-                tracing::trace!(
-                    "🟪 [ACTOR_SERVICE::send_message_and_wait] LOCAL COMPLETED: actor_id={}, result={:?}",
-                    target_actor_id, result.is_ok()
-                );
-            }
-            result
+            self.ask_local_actor(&ctx, &target_actor_id, message, timeout).await
         } else {
             // REMOTE: Use route_message (which handles remote routing via gRPC)
             if tracing::enabled!(tracing::Level::TRACE) {
@@ -482,21 +617,57 @@ impl ActorServiceImpl {
         }
     }
 
+    /// LOCAL: use ActorRegistry ask() so virtual activation stays inside the registry.
+    async fn ask_local_actor(
+        &self,
+        ctx: &RequestContext,
+        target_actor_id: &ActorId,
+        message: Message,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Message, Box<dyn std::error::Error + Send + Sync>> {
+        let registry = self.get_actor_registry().await;
+        let timeout_duration = timeout.unwrap_or(std::time::Duration::from_secs(5));
+        if tracing::enabled!(tracing::Level::TRACE) {
+            tracing::trace!(
+                "🟪 [ACTOR_SERVICE::send_message_and_wait] LOCAL: message_id={}, actor_id={}, calling ActorRegistry::ask()",
+                message.id, target_actor_id
+            );
+        }
+        let result = registry
+            .ask(ctx, target_actor_id, message, timeout_duration)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                use plexspaces_actor::ActorRegistryError;
+                match e {
+                    ActorRegistryError::ActorNotFound(_) => "Actor not found".into(),
+                    ActorRegistryError::Timeout => "Request timed out".into(),
+                    ActorRegistryError::VisibilityDenied(m) => m.into(),
+                    _ => format!("Failed to send ask request: {}", e).into(),
+                }
+            });
+        if tracing::enabled!(tracing::Level::TRACE) {
+            tracing::trace!(
+                "🟪 [ACTOR_SERVICE::send_message_and_wait] LOCAL COMPLETED: actor_id={}, result={:?}",
+                target_actor_id, result.is_ok()
+            );
+        }
+        result
+    }
+
     /// Helper function to create ActorRef for local actor
     /// Tries to get mailbox from actor instance and create local ActorRef, falls back to remote if unavailable
     pub(crate) async fn create_actor_ref_for_local_actor(
         ctx: &RequestContext,
-        _registry: &Arc<ActorRegistry>,
+        registry: &Arc<ActorRegistry>,
         actor_id: &ActorId,
         local_node_id: &str,
-        service_locator: Arc<dyn ServiceLocatorTrait>,
     ) -> plexspaces_actor::ActorRef {
         plexspaces_actor::ActorRef::remote(
             actor_id.clone(),
             ctx.tenant_id().to_string(),
             ctx.namespace().to_string(),
             local_node_id.to_string(),
-            service_locator,
+            Arc::clone(registry),
             plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
         )
     }
@@ -525,8 +696,6 @@ impl ActorServiceImpl {
         wait_for_response: bool,
         timeout: Option<std::time::Duration>,
     ) -> Result<(String, Option<Message>), Status> {
-        let message_id = message.id.clone();
-
         let target_id = plexspaces_actor::ActorId::from_canonical(actor_id).map_err(|e| {
             Status::invalid_argument(format!("Invalid actor ID '{}': {}", actor_id, e))
         })?;
@@ -536,143 +705,97 @@ impl ActorServiceImpl {
         let is_remote = target_id.node_id() != self.local_node_id;
 
         if is_remote {
-            let node_id = target_id.node_id().to_string();
-            let transport = self
-                .service_locator
-                .get_actor_transport_client()
+            self.route_remote(&ctx, &target_id, message, wait_for_response, timeout)
                 .await
-                .ok_or_else(|| Status::internal("ActorTransportClient not available"))?;
-
-            // Decompose canonical ID into name + type + namespace for the gRPC API.
-            // The receiving handler reconstructs the canonical ID via actor_name + actor_type + namespace.
-            let actor_name = target_id.name().to_string();
-            let actor_type_str = target_id.actor_type().to_string();
-            let actor_namespace = target_id.namespace().to_string();
-
-            if wait_for_response {
-                let timeout_duration = timeout.unwrap_or(std::time::Duration::from_secs(30));
-                let timeout_proto = prost_types::Duration {
-                    seconds: timeout_duration.as_secs() as i64,
-                    nanos: timeout_duration.subsec_nanos() as i32,
-                };
-                let ask_req = AskReplyRequest {
-                    request_id: ulid::Ulid::new().to_string(),
-                    namespace: actor_namespace.clone(),
-                    actor_type: actor_type_str.clone(),
-                    actor_name: actor_name.clone(),
-                    payload: message.payload,
-                    headers: message.headers,
-                    sender_id: message.sender_id,
-                    message_type: message.message_type,
-                    correlation_id: message.correlation_id,
-                    reply_to: message.reply_to,
-                    message_id: message.id,
-                    timeout: Some(timeout_proto),
-                    // Must be POST so the ask_reply handler passes payload through unchanged.
-                    // The default "" is treated as GET which would replace the payload with
-                    // serialized query_params (empty), discarding the actual message payload.
-                    http_method: "POST".to_string(),
-                    ..Default::default()
-                };
-                let mut req = tonic::Request::new(ask_req);
-                plexspaces_actor::apply_request_context_to_grpc_metadata(&ctx, req.metadata_mut());
-                let resp = transport
-                    .ask_reply(&node_id, req)
-                    .await
-                    .map_err(|e| {
-                        Status::internal(format!("Remote ask to '{}' failed: {}", node_id, e))
-                    })?
-                    .into_inner();
-                if !resp.success {
-                    return Err(Status::internal(format!(
-                        "Remote ask failed: {}",
-                        resp.error_message
-                    )));
-                }
-                let reply_msg = plexspaces_proto::common::v1::Message {
-                    id: ulid::Ulid::new().to_string(),
-                    payload: resp.payload,
-                    headers: resp.headers,
-                    message_type: "reply".to_string(),
-                    ..Default::default()
-                };
-                Ok((message_id, Some(reply_msg)))
-            } else {
-                let send_req = SendMessageRequest {
-                    request_id: ulid::Ulid::new().to_string(),
-                    namespace: actor_namespace,
-                    actor_type: actor_type_str,
-                    actor_name,
-                    payload: message.payload,
-                    headers: message.headers,
-                    sender_id: message.sender_id,
-                    message_type: message.message_type,
-                    correlation_id: message.correlation_id,
-                    reply_to: message.reply_to,
-                    message_id: message.id,
-                    ..Default::default()
-                };
-                let mut req = tonic::Request::new(send_req);
-                plexspaces_actor::apply_request_context_to_grpc_metadata(&ctx, req.metadata_mut());
-                transport.send_message(&node_id, req).await.map_err(|e| {
-                    Status::internal(format!("Remote send to '{}' failed: {}", node_id, e))
-                })?;
-                Ok((message_id, None))
-            }
         } else {
-            let registry = self
-                .service_locator
-                .actor_registry()
+            self.route_local(&ctx, &target_id, message, wait_for_response, timeout)
                 .await
-                .ok_or_else(|| Status::internal("ActorRegistry unavailable"))?;
+        }
+    }
 
-            if wait_for_response {
-                let timeout = timeout.unwrap_or(std::time::Duration::from_secs(30));
-                registry
-                    .ask(&ctx, &target_id, message, timeout)
-                    .await
-                    .map(|reply| (message_id, Some(reply)))
-                    .map_err(|e| match e {
-                        plexspaces_actor::actor_registry::ActorRegistryError::Timeout => {
-                            Status::deadline_exceeded("No reply received within timeout")
-                        }
-                        plexspaces_actor::actor_registry::ActorRegistryError::ActorNotFound(id) => {
-                            Status::not_found(format!("Actor not found: {}", id))
-                        }
-                        plexspaces_actor::actor_registry::ActorRegistryError::MailboxFull { retry_after_ms, .. } => {
-                            let mut status = Status::resource_exhausted(
-                                format!("Mailbox full; retry after {}ms", retry_after_ms)
-                            );
-                            status.metadata_mut().insert(
-                                "retry-after-ms",
-                                retry_after_ms.to_string().parse().unwrap(),
-                            );
-                            status
-                        }
-                        other => Status::internal(format!("Routing error: {}", other)),
-                    })
-            } else {
-                registry
-                    .tell(&ctx, &target_id, message)
-                    .await
-                    .map(|()| (message_id, None))
-                    .map_err(|e| match e {
-                        plexspaces_actor::actor_registry::ActorRegistryError::ActorNotFound(id) => {
-                            Status::not_found(format!("Actor not found: {}", id))
-                        }
-                        plexspaces_actor::actor_registry::ActorRegistryError::MailboxFull { retry_after_ms, .. } => {
-                            let mut status = Status::resource_exhausted(
-                                format!("Mailbox full; retry after {}ms", retry_after_ms)
-                            );
-                            status.metadata_mut().insert(
-                                "retry-after-ms",
-                                retry_after_ms.to_string().parse().unwrap(),
-                            );
-                            status
-                        }
-                        other => Status::internal(format!("Routing error: {}", other)),
-                    })
-            }
+    /// Delivers to an actor on another node over the transport client.
+    async fn route_remote(
+        &self,
+        ctx: &RequestContext,
+        target_id: &ActorId,
+        message: Message,
+        wait_for_response: bool,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<(String, Option<Message>), Status> {
+        let message_id = message.id.clone();
+        let node_id = target_id.node_id().to_string();
+        let transport = self
+            .service_locator
+            .get_actor_transport_client()
+            .await
+            .ok_or_else(|| Status::internal("ActorTransportClient not available"))?;
+
+        let target = RemoteTarget {
+            ctx,
+            node_id: &node_id,
+            target_id,
+        };
+        if wait_for_response {
+            let reply = remote_ask(transport.as_ref(), &target, message, timeout).await?;
+            Ok((message_id, Some(reply)))
+        } else {
+            remote_send(transport.as_ref(), &target, message).await?;
+            Ok((message_id, None))
+        }
+    }
+
+    /// Delivers to an actor on this node through the registry (virtual activation, temp senders).
+    async fn route_local(
+        &self,
+        ctx: &RequestContext,
+        target_id: &ActorId,
+        message: Message,
+        wait_for_response: bool,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<(String, Option<Message>), Status> {
+        use plexspaces_actor::actor_registry::ActorRegistryError;
+        let message_id = message.id.clone();
+        let registry = self
+            .service_locator
+            .actor_registry()
+            .await
+            .ok_or_else(|| Status::internal("ActorRegistry unavailable"))?;
+
+        if wait_for_response {
+            let timeout = timeout.unwrap_or(std::time::Duration::from_secs(30));
+            registry
+                .ask(ctx, target_id, message, timeout)
+                .await
+                .map(|reply| (message_id, Some(reply)))
+                .map_err(|e| match e {
+                    ActorRegistryError::Timeout => {
+                        Status::deadline_exceeded("No reply received within timeout")
+                    }
+                    ActorRegistryError::ActorNotFound(id) => {
+                        Status::not_found(format!("Actor not found: {}", id))
+                    }
+                    ActorRegistryError::MailboxFull { retry_after_ms, .. } => {
+                        mailbox_full_status(retry_after_ms)
+                    }
+                    ActorRegistryError::TooManyAsksInFlight => {
+                        Status::resource_exhausted("Too many asks in flight for the tenant")
+                    }
+                    other => Status::internal(format!("Routing error: {}", other)),
+                })
+        } else {
+            registry
+                .tell(ctx, target_id, message)
+                .await
+                .map(|()| (message_id, None))
+                .map_err(|e| match e {
+                    ActorRegistryError::ActorNotFound(id) => {
+                        Status::not_found(format!("Actor not found: {}", id))
+                    }
+                    ActorRegistryError::MailboxFull { retry_after_ms, .. } => {
+                        mailbox_full_status(retry_after_ms)
+                    }
+                    other => Status::internal(format!("Routing error: {}", other)),
+                })
         }
     }
 

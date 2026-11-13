@@ -55,6 +55,7 @@ pub struct ClusterConfig {
 
 /// Cluster state
 #[derive(Debug)]
+// Why: fields are not read yet; the cluster state is only written until the membership logic that consumes it lands.
 #[allow(dead_code)]
 struct ClusterState {
     /// Current leader (if any)
@@ -67,6 +68,7 @@ struct ClusterState {
 
 /// Node information in cluster
 #[derive(Debug, Clone)]
+// Why: same as ClusterState, member details are stored but not yet read.
 #[allow(dead_code)]
 struct NodeInfo {
     id: NodeId,

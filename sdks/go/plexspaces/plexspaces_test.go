@@ -1227,6 +1227,15 @@ func TestHostBarrierShardGroup(t *testing.T) {
 	if _, exists := out["stats"]; !exists {
 		t.Error("expected stats in response")
 	}
+	if round, _ := out["round"].(float64); round != 1 {
+		t.Errorf("round: got %v, want 1", out["round"])
+	}
+	if _, exists := out["arrived_shards"]; !exists {
+		t.Error("expected arrived_shards in response")
+	}
+	if missing, ok := out["missing_shard_ids"].([]any); !ok || len(missing) != 0 {
+		t.Errorf("missing_shard_ids: got %v, want empty list", out["missing_shard_ids"])
+	}
 }
 
 func TestHostSpawnActors(t *testing.T) {

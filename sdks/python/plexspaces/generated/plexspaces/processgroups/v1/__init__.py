@@ -24,6 +24,47 @@ if TYPE_CHECKING:
     from grpclib.metadata import Deadline
 
 
+class ProcessGroupErrorCode(betterproto.Enum):
+    """
+    Error codes of process group operations. Each code has ONE fixed gRPC status and HTTP status
+     (HTTP follows the shared gateway table); the detail of internal failures is logged and never
+     returned (see docs/detailed-design.md "Error codes").
+    """
+
+    PROCESS_GROUP_ERROR_UNSPECIFIED = 0
+    PROCESS_GROUP_ERROR_GROUP_NOT_FOUND = 1
+    """The group does not exist (gRPC NOT_FOUND, HTTP 404)."""
+
+    PROCESS_GROUP_ERROR_GROUP_ALREADY_EXISTS = 2
+    """The group already exists (gRPC ALREADY_EXISTS, HTTP 409)."""
+
+    PROCESS_GROUP_ERROR_ACTOR_NOT_IN_GROUP = 3
+    """The actor is not a member of the group (gRPC NOT_FOUND, HTTP 404)."""
+
+    PROCESS_GROUP_ERROR_STORAGE = 4
+    """The group store failed (gRPC INTERNAL, HTTP 500)."""
+
+    PROCESS_GROUP_ERROR_SERIALIZATION = 5
+    """
+    A stored group record could not be encoded or decoded (gRPC INTERNAL, HTTP 500).
+    """
+
+    PROCESS_GROUP_ERROR_PERMISSION_DENIED = 6
+    """
+    The caller's namespace grant does not cover the namespace (gRPC PERMISSION_DENIED, HTTP 403).
+    """
+
+    PROCESS_GROUP_ERROR_INVALID_GROUP_NAME = 7
+    """
+    The group name breaks the rule documented on `group_name` (gRPC INVALID_ARGUMENT, HTTP 400).
+    """
+
+    PROCESS_GROUP_ERROR_SHUTTING_DOWN = 8
+    """
+    The node is shutting down and refuses new group work (gRPC UNAVAILABLE, HTTP 503).
+    """
+
+
 @dataclass(eq=False, repr=False)
 class ProcessGroup(betterproto.Message):
     """
@@ -46,8 +87,19 @@ class ProcessGroup(betterproto.Message):
     """
     Unique group name (within tenant + namespace)
     
-     Format: lowercase alphanumeric + hyphens + underscores
-     Example: "config-updates", "user_events", "cluster-nodes"
+     Format: 1 to 255 printable characters: no control character (Unicode Cc), no format
+     character (Unicode Cf: bidirectional overrides, zero-width characters), no other
+     invisible or blank-looking character (whitespace other than a plain space, variation
+     selectors, Hangul filler, braille blank, combining grapheme joiner, ...), and no `:member`
+     segment (the substring `:member:`, or the name ending in `:member`). The pattern below is
+     only a coarse first filter. The registry (`validate_group_name`) is the authority: it
+     enforces the full rule for every operation and answers INVALID_GROUP_NAME. The `:member`
+     rule cannot be written as a pattern, and a second copy of the invisible-character list
+     in proto would drift. Storage keys
+     are `tenant:{tenant_id}:group:{group_name}[:member:{actor_id}]`, and a name with a
+     `:member` segment would address the member key of another group. A `:` anywhere else is
+     allowed and is the usual way to namespace a group ("channel:general").
+     Example: "config-updates", "user_events", "channel:general"
     """
 
     tenant_id: str = betterproto.string_field(2)
@@ -146,7 +198,9 @@ class GroupMembership(betterproto.Message):
 @dataclass(eq=False, repr=False)
 class CreateGroupRequest(betterproto.Message):
     request_id: str = betterproto.string_field(1)
-    """Group name (required)"""
+    """
+    Group name (required); the format is the one of `ProcessGroup.group_name`.
+    """
 
     group_name: str = betterproto.string_field(2)
     namespace: str = betterproto.string_field(4)

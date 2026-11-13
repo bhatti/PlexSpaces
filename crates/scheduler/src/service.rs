@@ -19,8 +19,8 @@
 //! gRPC service implementation for SchedulingService.
 
 use crate::capacity_tracker::CapacityTracker;
-use crate::state_store::SchedulingStateStore;
-use plexspaces_actor::{RequestContext, RequestContextExt};
+use crate::state_store::{RequestAlreadyExists, SchedulingStateStore};
+use plexspaces_actor::{AuthenticatedNodeCall, NodeCallKind, RequestContext, RequestContextExt};
 use plexspaces_channel::Channel;
 use plexspaces_proto::{
     common::v1::Message,
@@ -51,8 +51,10 @@ pub struct SchedulingServiceImpl {
 impl SchedulingServiceImpl {
     /// Create a new scheduling service implementation
     ///
-    /// NOTE: default_tenant_id and default_namespace have been removed.
-    /// Tenant comes from auth (JWT/mTLS); namespace from request context.
+    /// Tenant, namespace and the caller's namespace grant come from the auth layer's verified
+    /// identity headers, and whether the node authenticates from the layer's
+    /// [`plexspaces_actor::AuthLayerApplied`] marker on each request: the service has no
+    /// service locator to ask, and needs no frozen switch of its own.
     pub fn new(
         state_store: Arc<dyn SchedulingStateStore>,
         request_channel: Arc<dyn Channel>,
@@ -65,81 +67,50 @@ impl SchedulingServiceImpl {
         }
     }
 
-    /// RequestContext for system operations.
-    /// NOTE: default_tenant_id and default_namespace have been removed.
-    /// For system operations, use empty strings (admin context).
-    fn default_context(&self) -> RequestContext {
-        RequestContext::new_without_auth(String::new(), String::new()).with_admin(true)
+    /// The caller's context from the verified request metadata, authorized for its FINAL
+    /// namespace: the scheduling requests of a caller live in its own tenant and namespace, so an
+    /// empty namespace is refused for a caller without a wildcard or admin grant, and the
+    /// returned context keeps the grant (`derive_in_namespace`) instead of an unrestricted copy.
+    ///
+    /// Decision: the shared builder requires the layer's
+    /// [`plexspaces_actor::AuthLayerApplied`] marker, which also says whether the node
+    /// authenticates. A request without it skipped the layer (an in-process caller) and is
+    /// `Unauthenticated`, so identity headers nobody verified are never trusted. Rejected
+    /// alternative: a constructor flag with the node's switch (a second source of the same fact,
+    /// and it could not tell a layer-processed request from a bypassing one).
+    fn caller_context<T>(request: &Request<T>) -> Result<RequestContext, Status> {
+        plexspaces_actor::grpc_request_context::authorized_context_from_metadata(
+            request.metadata(),
+            request.extensions(),
+            &HashMap::new(),
+            plexspaces_actor::FallbackStatus::Unauthenticated,
+            "",
+        )
     }
-}
 
-#[tonic::async_trait]
-impl SchedulingService for SchedulingServiceImpl {
-    async fn schedule_actor(
-        &self,
-        request: Request<ScheduleActorRequest>,
-    ) -> Result<Response<ScheduleActorResponse>, Status> {
-        let metadata = request.metadata().clone();
-        let req = request.into_inner();
-
-        // Validate request
-        if req.requirements.is_none() {
-            return Err(Status::invalid_argument("requirements is required"));
+    /// The cross-tenant scope for cluster-infrastructure reads (node capacities).
+    ///
+    /// Granted only on positive proof: the auth layer's [`AuthenticatedNodeCall`] extension for
+    /// an `Internal` node call. A missing tenant header proves nothing (it is also what a
+    /// request that skipped the layer looks like), so everything else is denied, including
+    /// every call on a node running without authentication, where no layer vouches for anyone.
+    fn infrastructure_context<T>(&self, request: &Request<T>) -> Result<RequestContext, Status> {
+        let internal_node_call = request
+            .extensions()
+            .get::<AuthenticatedNodeCall>()
+            .is_some_and(|call| call.kind() == NodeCallKind::Internal);
+        if !internal_node_call {
+            return Err(Status::permission_denied(
+                "node capacity is cluster infrastructure and is only available to peer nodes",
+            ));
         }
+        // system-scope: cluster capacity is node topology, readable only on the proof of an
+        // internal node call (checked above), never in a tenant's scope.
+        Ok(RequestContext::system_admin())
+    }
 
-        // Extract tenant_id and namespace from gRPC metadata (set by JWT middleware)
-        // NOTE: tenant_id and namespace fields have been removed from ScheduleActorRequest.
-        // Tenant must come from auth (JWT/mTLS); namespace from request metadata.
-        let tenant_id = metadata
-            .get("x-tenant-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .ok_or_else(|| {
-                Status::unauthenticated(
-                    "Missing x-tenant-id metadata set by auth middleware. JWT authentication required.",
-                )
-            })?;
-
-        let namespace = metadata
-            .get("x-namespace")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .unwrap_or_default(); // Empty namespace is allowed
-
-        // Generate request ID if not provided
-        let request_id = if req.request_id.is_empty() {
-            ulid::Ulid::new().to_string()
-        } else {
-            req.request_id
-        };
-
-        // Create RequestContext for proper tenant/namespace isolation
-        let ctx = RequestContext::new_without_auth(tenant_id.clone(), namespace.clone());
-
-        // Create scheduling request
-        let scheduling_request = SchedulingRequest {
-            request_id: request_id.clone(),
-            requirements: req.requirements,
-            namespace: namespace.clone(),
-            tenant_id: tenant_id.clone(),
-            status: SchedulingStatus::SchedulingStatusPending as i32,
-            selected_node_id: String::new(),
-            actor_id: String::new(),
-            error_message: String::new(),
-            created_at: Some(prost_types::Timestamp::from(SystemTime::now())),
-            scheduled_at: None,
-            completed_at: None,
-        };
-
-        // Store request in state store (PENDING)
-        self.state_store
-            .store_request(&ctx, scheduling_request.clone())
-            .await
-            .map_err(|e| Status::internal(format!("Failed to store request: {}", e)))?;
-
-        // Publish to scheduling:requests channel
+    /// Publishes a stored request to the `scheduling:requests` channel.
+    async fn publish_request(&self, scheduling_request: &SchedulingRequest) -> Result<(), Status> {
         let mut payload = Vec::new();
         scheduling_request
             .encode(&mut payload)
@@ -170,6 +141,60 @@ impl SchedulingService for SchedulingServiceImpl {
             .publish(channel_msg)
             .await
             .map_err(|e| Status::internal(format!("Failed to publish request: {}", e)))?;
+        Ok(())
+    }
+}
+
+#[tonic::async_trait]
+impl SchedulingService for SchedulingServiceImpl {
+    async fn schedule_actor(
+        &self,
+        request: Request<ScheduleActorRequest>,
+    ) -> Result<Response<ScheduleActorResponse>, Status> {
+        // Tenant and namespace come from the auth layer's verified headers; the request itself
+        // carries neither. Authorized FIRST, before the body is validated or anything is stored
+        // or published, so an unauthorized caller learns nothing about what a valid request is.
+        let ctx = Self::caller_context(&request)?;
+        let req = request.into_inner();
+
+        if req.requirements.is_none() {
+            return Err(Status::invalid_argument("requirements is required"));
+        }
+
+        // Generate request ID if not provided
+        let request_id = if req.request_id.is_empty() {
+            ulid::Ulid::new().to_string()
+        } else {
+            req.request_id
+        };
+
+        // Create scheduling request
+        let scheduling_request = SchedulingRequest {
+            request_id: request_id.clone(),
+            requirements: req.requirements,
+            namespace: ctx.namespace().to_string(),
+            tenant_id: ctx.tenant_id().to_string(),
+            status: SchedulingStatus::SchedulingStatusPending as i32,
+            selected_node_id: String::new(),
+            actor_id: String::new(),
+            error_message: String::new(),
+            created_at: Some(prost_types::Timestamp::from(SystemTime::now())),
+            scheduled_at: None,
+            completed_at: None,
+        };
+
+        // Store request in state store (PENDING)
+        self.state_store
+            .store_request(&ctx, scheduling_request.clone())
+            .await
+            .map_err(|e| match e.downcast_ref::<RequestAlreadyExists>() {
+                // The id is unique per tenant and namespace; the answer names the caller's own id
+                // only, never backend text, and another tenant's id is never a duplicate.
+                Some(duplicate) => Status::already_exists(duplicate.to_string()),
+                None => Status::internal(format!("Failed to store request: {}", e)),
+            })?;
+
+        self.publish_request(&scheduling_request).await?;
 
         // Return immediately with request_id and PENDING status
         Ok(Response::new(ScheduleActorResponse {
@@ -186,30 +211,10 @@ impl SchedulingService for SchedulingServiceImpl {
         &self,
         request: Request<GetSchedulingStatusRequest>,
     ) -> Result<Response<GetSchedulingStatusResponse>, Status> {
-        let metadata = request.metadata().clone();
+        // Tenant and namespace from the verified gRPC metadata (set by the auth layer), with the
+        // caller's grant, so the state store is read in a context that stays restricted.
+        let ctx = Self::caller_context(&request)?;
         let req = request.into_inner();
-
-        // Extract tenant_id and namespace from gRPC metadata (required for security)
-        // These are set by JWT middleware or auth interceptor
-        let tenant_id = metadata
-            .get("x-tenant-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                Status::unauthenticated(
-                    "Missing x-tenant-id metadata set by auth middleware. JWT authentication required.",
-                )
-            })?;
-
-        // Namespace from gRPC metadata; empty if not provided
-        let namespace = metadata
-            .get("x-namespace")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_default();
-
-        // Create RequestContext for proper tenant/namespace isolation
-        let ctx = RequestContext::new_without_auth(tenant_id.to_string(), namespace.to_string());
 
         // Query state store for request (with tenant/namespace isolation)
         let scheduling_request = self
@@ -231,10 +236,7 @@ impl SchedulingService for SchedulingServiceImpl {
         &self,
         request: Request<GetNodeCapacityRequest>,
     ) -> Result<Response<GetNodeCapacityResponse>, Status> {
-        // Create RequestContext for internal operations using default tenant_id/namespace from node config
-        let ctx = self.default_context();
-
-        // Now consume request
+        let ctx = self.infrastructure_context(&request)?;
         let req = request.into_inner();
 
         // Query capacity tracker for node capacity
@@ -255,10 +257,7 @@ impl SchedulingService for SchedulingServiceImpl {
         &self,
         request: Request<ListNodeCapacitiesRequest>,
     ) -> Result<Response<ListNodeCapacitiesResponse>, Status> {
-        // Create RequestContext for internal operations using default tenant_id/namespace from node config
-        let ctx = self.default_context();
-
-        // Now consume request
+        let ctx = self.infrastructure_context(&request)?;
         let req = request.into_inner();
 
         // Extract filters
@@ -296,6 +295,7 @@ impl SchedulingService for SchedulingServiceImpl {
                 plexspaces_proto::common::v1::PageResponse {
                     request_id: ulid::Ulid::new().to_string(),
                     total_size: total_count as i32,
+                    total_size_known: true,
                     offset: 0,
                     limit: total_count as i32,
                     has_next: false,
@@ -310,9 +310,9 @@ mod tests {
     use super::*;
     use crate::capacity_tracker::CapacityTracker;
     use crate::state_store::sql::SqliteSchedulingStateStore;
-    use plexspaces_actor::ObjectRegistry;
+    use plexspaces_actor::{AuthLayerApplied, ObjectRegistry};
     use plexspaces_channel::InMemoryChannel;
-    use plexspaces_object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+    use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
     use plexspaces_proto::{
         actor::v1::ActorResourceRequirements, channel::v1::ChannelConfig, common::v1::ResourceSpec,
     };
@@ -325,7 +325,7 @@ mod tests {
     ) {
         let state_store = Arc::new(SqliteSchedulingStateStore::new(":memory:").await.unwrap());
         let repo = Arc::new(
-            SqliteObjectRegistryRepository::new(":memory:")
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
                 .await
                 .unwrap(),
         );
@@ -344,12 +344,27 @@ mod tests {
             ..Default::default()
         };
         let channel =
-            Arc::new(futures::executor::block_on(InMemoryChannel::new(channel_config)).unwrap());
+            Arc::new(
+                futures::executor::block_on(InMemoryChannel::new(
+                    &plexspaces_channel::ChannelScope::new("test-tenant", "test-ns"),
+                    channel_config,
+                ))
+                .unwrap(),
+            );
 
         let service =
             SchedulingServiceImpl::new(state_store.clone(), channel.clone(), capacity_tracker);
 
         (service, state_store, channel)
+    }
+
+    /// What the auth layer stamps for a wildcard token: the grant and the marker that the layer
+    /// ran on a node that authenticates.
+    fn grant_everything<T>(request: &mut Request<T>) {
+        request
+            .metadata_mut()
+            .insert("x-allowed-namespaces", "*".parse().unwrap());
+        request.extensions_mut().insert(AuthLayerApplied::new(true));
     }
 
     #[tokio::test]
@@ -385,6 +400,7 @@ mod tests {
         request
             .metadata_mut()
             .insert("x-namespace", "default".parse().unwrap());
+        grant_everything(&mut request);
 
         let response = service.schedule_actor(request).await.unwrap().into_inner();
 
@@ -417,18 +433,26 @@ mod tests {
             request_id: ulid::Ulid::new().to_string(),
         };
 
-        let result = service.schedule_actor(Request::new(req)).await;
-        assert!(result.is_err());
+        // Authorized first: only a caller that may schedule learns what a valid body is.
+        let wildcard = &CALLERS[1];
+        let result = service.schedule_actor(sent_by(wildcard, OWN, req)).await;
         assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]
-    async fn test_get_scheduling_status() {
-        let (service, state_store, _) = create_test_service().await;
+    async fn a_refused_caller_is_denied_before_the_body_is_validated() {
+        let (service, _, _) = create_test_service().await;
+        let req = ScheduleActorRequest { requirements: None, request_id: String::new() };
 
-        let request_id = "test-request-1".to_string();
-        let scheduling_request = SchedulingRequest {
-            request_id: request_id.clone(),
+        let result = service.schedule_actor(sent_by(&CALLERS[0], OTHER, req)).await;
+
+        assert_eq!(result.unwrap_err().code(), tonic::Code::PermissionDenied);
+    }
+
+    /// A SCHEDULED request `request_id` of tenant `test-tenant`, namespace `test-ns`.
+    fn scheduled_request(request_id: &str) -> SchedulingRequest {
+        SchedulingRequest {
+            request_id: request_id.to_string(),
             requirements: Some(ActorResourceRequirements {
                 placement: Some(plexspaces_proto::actor::v1::NodePlacement {
                     strategy: plexspaces_proto::actor::v1::NodePlacementStrategy::NodePlacementStrategyUnspecified as i32,
@@ -455,12 +479,17 @@ mod tests {
             created_at: Some(prost_types::Timestamp::from(SystemTime::now())),
             scheduled_at: Some(prost_types::Timestamp::from(SystemTime::now())),
             completed_at: Some(prost_types::Timestamp::from(SystemTime::now())),
-        };
+        }
+    }
 
+    #[tokio::test]
+    async fn test_get_scheduling_status() {        let (service, state_store, _) = create_test_service().await;
+
+        let request_id = "test-request-1".to_string();
         let ctx =
             RequestContext::new_without_auth("test-tenant".to_string(), "test-ns".to_string());
         state_store
-            .store_request(&ctx, scheduling_request.clone())
+            .store_request(&ctx, scheduled_request(&request_id))
             .await
             .unwrap();
 
@@ -474,6 +503,7 @@ mod tests {
         request
             .metadata_mut()
             .insert("x-namespace", "test-ns".parse().unwrap());
+        grant_everything(&mut request);
         let response = service
             .get_scheduling_status(request)
             .await
@@ -504,9 +534,79 @@ mod tests {
         request
             .metadata_mut()
             .insert("x-namespace", "test-ns".parse().unwrap());
+        grant_everything(&mut request);
         let result = service.get_scheduling_status(request).await;
-        assert!(result.is_err());
         assert_eq!(result.unwrap_err().code(), tonic::Code::NotFound);
+    }
+
+    fn capacity_get(node_id: &str) -> Request<GetNodeCapacityRequest> {
+        Request::new(GetNodeCapacityRequest {
+            request_id: ulid::Ulid::new().to_string(),
+            node_id: node_id.to_string(),
+        })
+    }
+
+    fn with_node_call<T>(mut request: Request<T>, kind: NodeCallKind) -> Request<T> {
+        request
+            .extensions_mut()
+            .insert(AuthenticatedNodeCall::new("node:peer", kind));
+        request
+    }
+
+    #[tokio::test]
+    async fn tenants_cannot_read_node_capacities() {
+        let (service, _, _) = create_test_service().await;
+        let mut list = Request::new(ListNodeCapacitiesRequest::default());
+        list.metadata_mut().insert("x-tenant-id", "acme".parse().unwrap());
+        let denied = service.list_node_capacities(list).await.unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+
+        let mut get = capacity_get("node-1");
+        get.metadata_mut().insert("x-tenant-id", "acme".parse().unwrap());
+        let denied = service.get_node_capacity(get).await.unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn a_request_without_proof_of_a_node_call_is_denied_even_without_a_tenant() {
+        let (service, _, _) = create_test_service().await;
+        let denied = service
+            .list_node_capacities(Request::new(ListNodeCapacitiesRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        let denied = service.get_node_capacity(capacity_get("node-1")).await.unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+
+        // Headers that look like a node call prove nothing; only the layer's extension does.
+        let mut forged = Request::new(ListNodeCapacitiesRequest::default());
+        forged.metadata_mut().insert("x-admin", "true".parse().unwrap());
+        forged
+            .metadata_mut()
+            .insert("x-plexspaces-call-kind", "internal".parse().unwrap());
+        let denied = service.list_node_capacities(forged).await.unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn a_delegated_node_call_is_denied() {
+        let (service, _, _) = create_test_service().await;
+        let request = with_node_call(
+            Request::new(ListNodeCapacitiesRequest::default()),
+            NodeCallKind::Delegated,
+        );
+        let denied = service.list_node_capacities(request).await.unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn an_internal_node_call_may_read_node_capacities() {
+        let (service, _, _) = create_test_service().await;
+        let request = with_node_call(
+            Request::new(ListNodeCapacitiesRequest::default()),
+            NodeCallKind::Internal,
+        );
+        assert!(service.list_node_capacities(request).await.is_ok());
     }
 
     #[tokio::test]
@@ -518,9 +618,207 @@ mod tests {
             node_id: "non-existent".to_string(),
         };
 
-        let result = service.get_node_capacity(Request::new(req)).await;
-        assert!(result.is_err());
+        let result = service
+            .get_node_capacity(with_node_call(Request::new(req), NodeCallKind::Internal))
+            .await;
         assert_eq!(result.unwrap_err().code(), tonic::Code::NotFound);
+    }
+
+    // ---- Namespace authorization: callers x header namespace ----
+
+    // The callers, namespaces and denial text are the shared table every service is tested with.
+    // The system scope has no metadata form for this service (its infrastructure reads are
+    // covered above).
+    use plexspaces_actor::namespace_test_callers::{
+        denied_message as denied, request_in as sent_by, Case, CALLERS, OTHER, OWN, TENANT,
+    };
+
+    fn schedule_with_id(id: &str) -> ScheduleActorRequest {
+        ScheduleActorRequest {
+            requirements: Some(ActorResourceRequirements::default()),
+            request_id: id.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduling_follows_the_callers_grant_and_stores_nothing_when_refused() {
+        for caller in CALLERS.iter() {
+            for case in Case::ALL {
+                let namespace = case.body();
+                let (service, state_store, _) = create_test_service().await;
+                let id = format!("req-{}-{case:?}", caller.name);
+
+                let result = service
+                    .schedule_actor(sent_by(caller, namespace, schedule_with_id(&id)))
+                    .await;
+
+                let ctx = RequestContext::new_without_auth(TENANT.to_string(), namespace.to_string());
+                let stored = state_store.get_request(&ctx, &id).await.unwrap();
+                let label = format!("{} / {namespace:?}", caller.name);
+                if caller.is_denied(case) {
+                    let status = result.unwrap_err();
+                    assert_eq!(status.code(), tonic::Code::PermissionDenied, "{label}");
+                    assert_eq!(status.message(), denied(), "{label}");
+                    assert!(stored.is_none(), "{label}: a refused request was stored");
+                } else {
+                    result.unwrap_or_else(|e| panic!("{label}: {e}"));
+                    assert!(stored.is_some(), "{label}: a permitted request was not stored");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_status_read_cannot_tell_an_existing_request_from_a_missing_one() {
+        let (service, state_store, _) = create_test_service().await;
+        let other = RequestContext::new_without_auth(TENANT.to_string(), OTHER.to_string());
+        state_store
+            .store_request(
+                &other,
+                SchedulingRequest {
+                    request_id: "exists".to_string(),
+                    requirements: Some(ActorResourceRequirements::default()),
+                    namespace: OTHER.to_string(),
+                    tenant_id: TENANT.to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let restricted = &CALLERS[0];
+
+        let mut answers = Vec::new();
+        for id in ["exists", "missing"] {
+            let request = sent_by(restricted, OTHER, GetSchedulingStatusRequest { request_id: id.to_string() });
+            let status = service.get_scheduling_status(request).await.unwrap_err();
+            answers.push((status.code(), status.message().to_string()));
+        }
+
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(answers[0], (tonic::Code::PermissionDenied, denied()));
+    }
+
+    #[tokio::test]
+    async fn status_reads_follow_the_callers_grant() {
+        for caller in CALLERS.iter() {
+            for case in Case::ALL {
+                let namespace = case.body();
+                let (service, state_store, _) = create_test_service().await;
+                let ctx = RequestContext::new_without_auth(TENANT.to_string(), namespace.to_string());
+                state_store
+                    .store_request(
+                        &ctx,
+                        SchedulingRequest {
+                            request_id: "r".to_string(),
+                            requirements: Some(ActorResourceRequirements::default()),
+                            namespace: namespace.to_string(),
+                            tenant_id: TENANT.to_string(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+
+                let result = service
+                    .get_scheduling_status(sent_by(
+                        caller,
+                        namespace,
+                        GetSchedulingStatusRequest { request_id: "r".to_string() },
+                    ))
+                    .await;
+
+                let label = format!("{} / {namespace:?}", caller.name);
+                if caller.is_denied(case) {
+                    let status = result.unwrap_err();
+                    assert_eq!(status.code(), tonic::Code::PermissionDenied, "{label}");
+                    assert_eq!(status.message(), denied(), "{label}");
+                } else {
+                    let found = result.unwrap_or_else(|e| panic!("{label}: {e}")).into_inner();
+                    assert!(found.request.is_some(), "{label}");
+                }
+            }
+        }
+    }
+
+    /// A wildcard caller of tenant `tenant` scheduling request `id` in namespace `OWN`.
+    async fn schedule_as_tenant(
+        service: &SchedulingServiceImpl,
+        tenant: &str,
+        id: &str,
+    ) -> Result<Response<ScheduleActorResponse>, Status> {
+        let mut request = sent_by(&CALLERS[1], OWN, schedule_with_id(id));
+        request.metadata_mut().insert("x-tenant-id", tenant.parse().unwrap());
+        service.schedule_actor(request).await
+    }
+
+    #[tokio::test]
+    async fn two_tenants_may_schedule_the_same_request_id() {
+        let (service, state_store, _) = create_test_service().await;
+
+        schedule_as_tenant(&service, TENANT, "same-id").await.unwrap();
+        schedule_as_tenant(&service, "t2", "same-id").await.unwrap();
+
+        for tenant in [TENANT, "t2"] {
+            let ctx = RequestContext::new_without_auth(tenant.to_string(), OWN.to_string());
+            let stored = state_store.get_request(&ctx, "same-id").await.unwrap().unwrap();
+            assert_eq!(stored.tenant_id, tenant);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_request_id_of_the_same_tenant_is_already_exists_without_backend_text() {
+        let (service, _, _) = create_test_service().await;
+        schedule_as_tenant(&service, TENANT, "dup").await.unwrap();
+
+        let status = schedule_as_tenant(&service, TENANT, "dup").await.unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::AlreadyExists);
+        assert_eq!(status.message(), "Request dup already exists");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_skipped_the_auth_layer_is_unauthenticated_and_stores_nothing() {
+        let (service, state_store, _) = create_test_service().await;
+        // Every identity header a layer would stamp, but no marker: nobody vouches for them.
+        let mut schedule = sent_by(&CALLERS[1], OWN, schedule_with_id("bypass"));
+        schedule.extensions_mut().remove::<AuthLayerApplied>();
+        let status = service.schedule_actor(schedule).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+
+        let ctx = RequestContext::new_without_auth(TENANT.to_string(), OWN.to_string());
+        assert!(state_store.get_request(&ctx, "bypass").await.unwrap().is_none());
+
+        let mut read = sent_by(&CALLERS[1], OWN, GetSchedulingStatusRequest { request_id: "bypass".into() });
+        read.extensions_mut().remove::<AuthLayerApplied>();
+        let status = service.get_scheduling_status(read).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn a_node_without_authentication_marks_requests_and_they_need_no_identity() {
+        let (service, state_store, _) = create_test_service().await;
+        // The layer of an authentication-off node stamps the marker and no identity at all.
+        let mut request = Request::new(schedule_with_id("anonymous"));
+        request.extensions_mut().insert(AuthLayerApplied::new(false));
+
+        service.schedule_actor(request).await.unwrap();
+
+        let ctx = RequestContext::new_without_auth(
+            plexspaces_common::NO_AUTH_TENANT_ID.to_string(),
+            String::new(),
+        );
+        assert!(state_store.get_request(&ctx, "anonymous").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_node_with_authentication_refuses_a_marked_request_without_a_tenant() {
+        let (service, _, _) = create_test_service().await;
+        let mut request = Request::new(schedule_with_id("no-tenant"));
+        request.extensions_mut().insert(AuthLayerApplied::new(true));
+
+        let status = service.schedule_actor(request).await.unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
     }
 
     #[tokio::test]
@@ -534,7 +832,7 @@ mod tests {
         };
 
         let response = service
-            .list_node_capacities(Request::new(req))
+            .list_node_capacities(with_node_call(Request::new(req), NodeCallKind::Internal))
             .await
             .unwrap()
             .into_inner();

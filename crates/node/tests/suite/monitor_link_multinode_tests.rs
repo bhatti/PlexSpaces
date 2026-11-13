@@ -5,23 +5,23 @@
 // registered in `NodeRegistry` (same path production uses for remote RPC).
 
 use std::sync::Arc;
-use std::time::Duration;
+use plexspaces_test_utils::test_db::TestDb;
 
 use plexspaces_actor::{
     ActorRegistry, ExitReason, RequestContext, RequestContextExt, ServiceLocator,
-    ServiceLocatorBase,
 };
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use plexspaces_node::NodeBuilder;
 use plexspaces_proto::actor::v1::actor_service_server::ActorServiceServer;
-use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::node::v1::NodeRegistration;
 use plexspaces_services::actor_service::ActorServiceImpl;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 
-use super::test_helpers::{register_actor_with_message_sender, test_runtime_actor_id};
+use super::test_helpers::{
+    helper_ctx, register_actor_for_tenant, test_runtime_actor_id, wait_for_down, HANG_GUARD,
+};
 
 /// Start `ActorService` for `node` on an ephemeral port; returns `host:port` (no scheme).
 /// Polls with TCP connect until the server is actually accepting connections.
@@ -40,56 +40,27 @@ async fn start_actor_grpc_server(node: Arc<plexspaces_node::Node>) -> String {
             .expect("ActorService test server failed");
     });
 
-    // Poll until the port is accepting TCP connections (replaces flaky fixed sleep)
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if tokio::net::TcpStream::connect(bound_addr).await.is_ok() {
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("ActorService server on {} not ready within 5s", bound_addr);
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert!(
+        plexspaces_test_utils::net::wait_until_listening(bound_addr, HANG_GUARD).await,
+        "ActorService server on {bound_addr} never listened"
+    );
 
     bound_addr.to_string()
 }
 
-/// Poll mailbox for a `__DOWN__` (same contract as `distributed_supervision` tests).
-async fn wait_for_down(
-    mailbox: &mut plexspaces_mailbox::MailboxReceiver,
-    deadline: Duration,
-) -> Option<Message> {
-    let start = tokio::time::Instant::now();
-    loop {
-        let remaining = deadline.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return None;
-        }
-        let poll_timeout = remaining.min(Duration::from_millis(50));
-        if let Some(msg) = mailbox.dequeue_with_timeout(Some(poll_timeout)).await {
-            if msg.message_type == "__DOWN__"
-                || msg.headers.get("type").map_or(false, |v| v == "__DOWN__")
-            {
-                return Some(msg);
-            }
-        }
-        if start.elapsed() >= deadline {
-            return None;
-        }
-    }
-}
-
 #[tokio::test]
 async fn test_remote_monitor_then_demonitor_clears_registry_on_worker_node() {
+    let test_db = TestDb::new();
     let node1 = Arc::new(
         NodeBuilder::new("demonitor-node1")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
     );
     let node2 = Arc::new(
         NodeBuilder::new("demonitor-node2")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -105,14 +76,14 @@ async fn test_remote_monitor_then_demonitor_clears_registry_on_worker_node() {
             .await
             .unwrap();
     let sup_mailbox = Arc::new(sup_mailbox_inner);
-    register_actor_with_message_sender(&node1, &sup_id, sup_mailbox).await;
+    register_actor_for_tenant(&node1, "default", &sup_id, sup_mailbox).await;
 
     let (worker_mailbox_inner, _rx) =
         Mailbox::new(MailboxConfig::default(), worker_id.to_string(), String::new(), String::new(), None, None)
             .await
             .unwrap();
     let worker_mailbox = Arc::new(worker_mailbox_inner);
-    register_actor_with_message_sender(&node2, &worker_id, worker_mailbox).await;
+    register_actor_for_tenant(&node2, "default", &worker_id, worker_mailbox).await;
 
     let ctx = node1
         .service_locator()
@@ -135,8 +106,6 @@ async fn test_remote_monitor_then_demonitor_clears_registry_on_worker_node() {
         .await
         .expect("register peer demonitor-node2");
 
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
     let reg2: Arc<ActorRegistry> = node2
         .service_locator()
         .actor_registry()
@@ -144,31 +113,31 @@ async fn test_remote_monitor_then_demonitor_clears_registry_on_worker_node() {
         .expect("demonitor-node2 ActorRegistry");
     assert!(
         reg2.actor_monitor()
-            .get_monitors(&worker_id)
+            .get_monitors(&helper_ctx(&worker_id), &worker_id)
             .await
             .is_empty(),
         "precondition: no monitors on worker"
     );
 
     let monitor_ref = node1
-        .monitor(&ctx, &worker_id, &sup_id)
+        .monitor(&helper_ctx(&worker_id), &worker_id, &sup_id)
         .await
         .expect("remote MonitorActor RPC");
 
     assert_eq!(
-        reg2.actor_monitor().get_monitors(&worker_id).await.len(),
+        reg2.actor_monitor().get_monitors(&helper_ctx(&worker_id), &worker_id).await.len(),
         1,
         "monitor entry should exist on the node hosting the worker"
     );
 
     node1
-        .demonitor(&ctx, &worker_id, &sup_id, &monitor_ref)
+        .demonitor(&helper_ctx(&worker_id), &worker_id, &sup_id, &monitor_ref)
         .await
         .expect("remote DemonitorActor RPC");
 
     assert!(
         reg2.actor_monitor()
-            .get_monitors(&worker_id)
+            .get_monitors(&helper_ctx(&worker_id), &worker_id)
             .await
             .is_empty(),
         "demonitor should remove the monitor on the remote registry"
@@ -177,14 +146,17 @@ async fn test_remote_monitor_then_demonitor_clears_registry_on_worker_node() {
 
 #[tokio::test]
 async fn test_cross_node_link_registers_on_both_actor_registries() {
+    let test_db = TestDb::new();
     let node1 = Arc::new(
         NodeBuilder::new("link-node1")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
     );
     let node2 = Arc::new(
         NodeBuilder::new("link-node2")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -206,8 +178,8 @@ async fn test_cross_node_link_registers_on_both_actor_registries() {
             .await
             .unwrap();
     let mb = Arc::new(mb_inner);
-    register_actor_with_message_sender(&node1, &a_id, ma).await;
-    register_actor_with_message_sender(&node2, &b_id, mb).await;
+    register_actor_for_tenant(&node1, "default", &a_id, ma).await;
+    register_actor_for_tenant(&node2, "default", &b_id, mb).await;
 
     let ctx_sys = node1
         .service_locator()
@@ -269,9 +241,7 @@ async fn test_cross_node_link_registers_on_both_actor_registries() {
     .await
     .expect("register link-node2 on link-node2");
 
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-    let ctx = RequestContext::new_without_auth(String::new(), "default".to_string());
+    let ctx = RequestContext::new_without_auth("default".to_string(), "default".to_string());
     node1
         .link(&ctx, &a_id, &b_id)
         .await
@@ -280,13 +250,13 @@ async fn test_cross_node_link_registers_on_both_actor_registries() {
     let reg1: Arc<ActorRegistry> = node1.service_locator().actor_registry().await.unwrap();
     let reg2: Arc<ActorRegistry> = node2.service_locator().actor_registry().await.unwrap();
 
-    let links_a = reg1.get_links(&a_id).await;
+    let links_a = reg1.get_links(&ctx, &a_id).await;
     assert!(
         links_a.contains(&b_id),
         "node1 registry should record link from A to B: {:?}",
         links_a
     );
-    let links_b = reg2.get_links(&b_id).await;
+    let links_b = reg2.get_links(&ctx, &b_id).await;
     assert!(
         links_b.contains(&a_id),
         "node2 registry should record link from B to A: {:?}",
@@ -299,14 +269,17 @@ async fn test_cross_node_link_registers_on_both_actor_registries() {
 /// routing to the supervisor's canonical `ActorId`).
 #[tokio::test]
 async fn test_remote_monitor_down_delivered_to_supervisor_mailbox() {
+    let test_db = TestDb::new();
     let node1 = Arc::new(
         NodeBuilder::new("down-node1")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
     );
     let node2 = Arc::new(
         NodeBuilder::new("down-node2")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -323,14 +296,14 @@ async fn test_remote_monitor_down_delivered_to_supervisor_mailbox() {
             .await
             .unwrap();
     let supervisor_mailbox = Arc::new(supervisor_mailbox_inner);
-    register_actor_with_message_sender(&node1, &supervisor_id, supervisor_mailbox.clone()).await;
+    register_actor_for_tenant(&node1, "default", &supervisor_id, supervisor_mailbox.clone()).await;
 
     let (worker_mailbox_inner, _rx) =
         Mailbox::new(MailboxConfig::default(), worker_id.to_string(), String::new(), String::new(), None, None)
             .await
             .unwrap();
     let worker_mailbox = Arc::new(worker_mailbox_inner);
-    register_actor_with_message_sender(&node2, &worker_id, worker_mailbox.clone()).await;
+    register_actor_for_tenant(&node2, "default", &worker_id, worker_mailbox.clone()).await;
 
     let ctx1 = node1
         .service_locator()
@@ -384,20 +357,18 @@ async fn test_remote_monitor_down_delivered_to_supervisor_mailbox() {
             .expect("down-node2 nr register");
     }
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
     node1
-        .monitor(&ctx1, &worker_id, &supervisor_id)
+        .monitor(&helper_ctx(&worker_id), &worker_id, &supervisor_id)
         .await
         .expect("establish remote monitor on node2");
 
     let reg2: Arc<ActorRegistry> = node2.service_locator().actor_registry().await.unwrap();
-    assert_eq!(reg2.actor_monitor().get_monitors(&worker_id).await.len(), 1);
+    assert_eq!(reg2.actor_monitor().get_monitors(&helper_ctx(&worker_id), &worker_id).await.len(), 1);
 
-    reg2.handle_actor_termination(&worker_id, ExitReason::Normal)
+    reg2.handle_actor_termination(&helper_ctx(&worker_id), &worker_id, ExitReason::Normal)
         .await;
 
-    let down = wait_for_down(&mut supervisor_rx, Duration::from_secs(2))
+    let down = wait_for_down(&mut supervisor_rx)
         .await
         .expect("supervisor on node1 should receive __DOWN__ after remote worker termination");
     assert!(

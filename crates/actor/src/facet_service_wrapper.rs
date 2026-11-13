@@ -60,12 +60,19 @@ impl FacetManagerServiceWrapper {
         self.inner.clone()
     }
 
-    /// Returns the facet container for `actor_id` if the facet manager holds one for that actor.
+    /// Returns the facet container of the actor with canonical id `actor_id` in the caller's
+    /// tenant, if any. The namespace is the one in the actor id; an id that is not canonical
+    /// has no facets.
     pub async fn facet_container_for_actor(
         &self,
+        ctx: &crate::RequestContext,
         actor_id: &str,
     ) -> Option<Arc<tokio::sync::RwLock<plexspaces_facet::FacetContainer>>> {
-        self.inner.get_facets(actor_id).await
+        use crate::RequestContextExt;
+        let parsed = crate::ActorId::from_canonical(actor_id).ok()?;
+        self.inner
+            .get_facets(ctx.tenant_id(), parsed.namespace(), actor_id)
+            .await
     }
 }
 

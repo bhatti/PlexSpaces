@@ -90,24 +90,36 @@ pub fn resolve_policy_for_link(
     merge_client_transport_policy(default, template)
 }
 
-/// Validate `ApplicationSpec.required_service_links` against `RuntimeConfig.service_links` and templates.
+/// Whether a link with this `allowed_tenants` may be used by `tenant_id`: an empty list allows
+/// every tenant, otherwise the tenant must be named.
+pub fn tenant_allowed(allowed_tenants: &[String], tenant_id: &str) -> bool {
+    allowed_tenants.is_empty() || allowed_tenants.iter().any(|t| t == tenant_id)
+}
+
+/// Validate `ApplicationSpec.required_service_links` of an application of `tenant_id` against
+/// `RuntimeConfig.service_links`, their `allowed_tenants` and the policy templates.
 pub fn validate_application_service_links(
     runtime: &RuntimeConfig,
+    tenant_id: &str,
     required: &[plexspaces_proto::application::v1::ApplicationServiceLinkRequirement],
 ) -> Result<(), String> {
-    let names: std::collections::HashSet<&str> = runtime
-        .service_links
-        .iter()
-        .map(|l| l.name.as_str())
-        .collect();
     for req in required {
         if req.link_name.is_empty() {
             return Err("required_service_links: empty link_name".to_string());
         }
-        if !names.contains(req.link_name.as_str()) {
+        // Decision: a link that does not exist and a link the tenant may not use get ONE message.
+        // Two messages would let a tenant probe which links the node has, and for which other
+        // tenants (the same reason `GetServiceLink` reads such a link as absent). Rejected
+        // alternative: naming the allow-list in the error (it helps the operator, but the error
+        // reaches the deploying tenant).
+        let usable = runtime
+            .service_links
+            .iter()
+            .any(|l| l.name == req.link_name && tenant_allowed(&l.allowed_tenants, tenant_id));
+        if !usable {
             return Err(format!(
-                "required_service_links: unknown link {:?} (not in runtime.service_links)",
-                req.link_name
+                "required_service_links: link {:?} is not available to tenant {:?}",
+                req.link_name, tenant_id
             ));
         }
         if let Some(tpl) = req.policy_template.as_deref() {
@@ -167,7 +179,7 @@ mod tests {
                 policy_template: None,
             },
         ];
-        assert!(validate_application_service_links(&rt, &ok).is_ok());
+        assert!(validate_application_service_links(&rt, "acme", &ok).is_ok());
 
         let bad = [
             plexspaces_proto::application::v1::ApplicationServiceLinkRequirement {
@@ -175,7 +187,37 @@ mod tests {
                 policy_template: None,
             },
         ];
-        assert!(validate_application_service_links(&rt, &bad).is_err());
+        assert!(validate_application_service_links(&rt, "acme", &bad).is_err());
+    }
+
+    #[test]
+    fn allowed_tenants_restrict_who_may_declare_a_link() {
+        let mut rt = RuntimeConfig::default();
+        rt.service_links.push(ServiceLinkConfig {
+            name: "restricted".to_string(),
+            allowed_tenants: vec!["acme".to_string()],
+            ..Default::default()
+        });
+        rt.service_links.push(ServiceLinkConfig {
+            name: "open".to_string(),
+            ..Default::default()
+        });
+        let require = |name: &str| {
+            [plexspaces_proto::application::v1::ApplicationServiceLinkRequirement {
+                link_name: name.to_string(),
+                policy_template: None,
+            }]
+        };
+
+        assert!(validate_application_service_links(&rt, "acme", &require("restricted")).is_ok());
+        let excluded =
+            validate_application_service_links(&rt, "globex", &require("restricted")).unwrap_err();
+        let unknown =
+            validate_application_service_links(&rt, "globex", &require("nonexistent")).unwrap_err();
+        // The message does not tell a link the node lacks from one the tenant may not use.
+        assert_eq!(excluded.replace("restricted", "X"), unknown.replace("nonexistent", "X"));
+        assert!(!excluded.contains("allowed_tenants"), "{excluded}");
+        assert!(validate_application_service_links(&rt, "globex", &require("open")).is_ok());
     }
 
     #[test]
@@ -193,7 +235,7 @@ mod tests {
                 policy_template: Some("fast".to_string()),
             },
         ];
-        assert!(validate_application_service_links(&rt, &ok).is_ok());
+        assert!(validate_application_service_links(&rt, "acme", &ok).is_ok());
 
         let bad = [
             plexspaces_proto::application::v1::ApplicationServiceLinkRequirement {
@@ -201,6 +243,6 @@ mod tests {
                 policy_template: Some("nope".to_string()),
             },
         ];
-        assert!(validate_application_service_links(&rt, &bad).is_err());
+        assert!(validate_application_service_links(&rt, "acme", &bad).is_err());
     }
 }

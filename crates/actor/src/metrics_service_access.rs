@@ -3,4 +3,6 @@
 //
 //! MetricsServiceAccess — re-exported from `plexspaces-service-traits`.
 
-pub use plexspaces_service_traits::metrics::MetricsServiceAccess;
+pub use plexspaces_service_traits::metrics::{
+    MetricScopeAdmission, MetricsServiceAccess, NoMetricScopes,
+};

@@ -28,6 +28,46 @@ if TYPE_CHECKING:
     from grpclib.metadata import Deadline
 
 
+class BlobErrorCode(betterproto.Enum):
+    """
+    Error codes of blob operations. Each code has ONE fixed gRPC status and HTTP status; the
+     blob crate holds the only table (decision: one code per client-visible cause, so backend
+     failures never reveal which backend failed; see docs/detailed-design.md "Error codes").
+    """
+
+    BLOB_ERROR_UNSPECIFIED = 0
+    BLOB_ERROR_NOT_FOUND = 1
+    """
+    The blob does not exist in the caller's scope (gRPC NOT_FOUND, HTTP 404).
+    """
+
+    BLOB_ERROR_INVALID_INPUT = 2
+    """
+    The request is malformed or violates a constraint (gRPC INVALID_ARGUMENT, HTTP 400).
+    """
+
+    BLOB_ERROR_PAYLOAD_TOO_LARGE = 3
+    """
+    The payload exceeds the size limit (gRPC RESOURCE_EXHAUSTED, HTTP 413).
+    """
+
+    BLOB_ERROR_UNAUTHENTICATED = 4
+    """
+    No verified identity, or the identity has no tenant (gRPC UNAUTHENTICATED, HTTP 401).
+    """
+
+    BLOB_ERROR_PERMISSION_DENIED = 5
+    """
+    The caller's namespace grant does not cover the namespace (gRPC PERMISSION_DENIED, HTTP 403).
+    """
+
+    BLOB_ERROR_INTERNAL = 6
+    """
+    Any backend failure: configuration, storage, repository, SQL, object store, IO or
+     serialization (gRPC INTERNAL, HTTP 500). The detail is logged and never returned.
+    """
+
+
 class StorageProvider(betterproto.Enum):
     """
     Storage provider type
@@ -60,7 +100,9 @@ class BlobMetadata(betterproto.Message):
     """Tenant identifier for multi-tenancy isolation"""
 
     namespace: str = betterproto.string_field(3)
-    """Namespace within tenant (e.g., "production", "staging", "dev")"""
+    """
+    Namespace within tenant (e.g., "production", "staging", "dev"). Empty is a valid scope.
+    """
 
     name: str = betterproto.string_field(4)
     """Display name for the blob"""
@@ -162,38 +204,32 @@ class UploadBlobRequest(betterproto.Message):
     """Upload blob request (HTTP multipart/form-data or raw body)"""
 
     request_id: str = betterproto.string_field(1)
-    """Tenant ID"""
-
-    tenant_id: str = betterproto.string_field(2)
-    namespace: str = betterproto.string_field(3)
-    """Namespace"""
-
-    name: str = betterproto.string_field(4)
+    name: str = betterproto.string_field(2)
     """Blob name"""
 
-    content_type: str = betterproto.string_field(5)
+    content_type: str = betterproto.string_field(3)
     """Content type (optional, will be detected if not provided)"""
 
-    blob_group: str = betterproto.string_field(6)
+    blob_group: str = betterproto.string_field(4)
     """Blob group (optional)"""
 
-    kind: str = betterproto.string_field(7)
+    kind: str = betterproto.string_field(5)
     """Blob kind (optional)"""
 
     metadata: Dict[str, str] = betterproto.map_field(
-        8, betterproto.TYPE_STRING, betterproto.TYPE_STRING
+        6, betterproto.TYPE_STRING, betterproto.TYPE_STRING
     )
     """Custom metadata"""
 
     tags: Dict[str, str] = betterproto.map_field(
-        9, betterproto.TYPE_STRING, betterproto.TYPE_STRING
+        7, betterproto.TYPE_STRING, betterproto.TYPE_STRING
     )
     """Custom tags"""
 
-    expires_after: timedelta = betterproto.message_field(10)
+    expires_after: timedelta = betterproto.message_field(8)
     """Expiration duration (optional)"""
 
-    data: bytes = betterproto.bytes_field(11)
+    data: bytes = betterproto.bytes_field(9)
     """Blob data (for gRPC streaming or HTTP body)"""
 
 
@@ -213,11 +249,6 @@ class DownloadBlobRequest(betterproto.Message):
     """Blob ID"""
 
     blob_id: str = betterproto.string_field(2)
-    tenant_id: str = betterproto.string_field(3)
-    """Tenant ID (for authorization)"""
-
-    namespace: str = betterproto.string_field(4)
-    """Namespace (for authorization)"""
 
 
 @dataclass(eq=False, repr=False)
@@ -238,8 +269,6 @@ class GetBlobMetadataRequest(betterproto.Message):
 
     request_id: str = betterproto.string_field(1)
     blob_id: str = betterproto.string_field(2)
-    tenant_id: str = betterproto.string_field(3)
-    namespace: str = betterproto.string_field(4)
 
 
 @dataclass(eq=False, repr=False)
@@ -255,21 +284,19 @@ class ListBlobsRequest(betterproto.Message):
     """List blobs request"""
 
     request_id: str = betterproto.string_field(1)
-    tenant_id: str = betterproto.string_field(2)
-    namespace: str = betterproto.string_field(3)
-    name_prefix: str = betterproto.string_field(4)
+    name_prefix: str = betterproto.string_field(2)
     """Filter by name (prefix match)"""
 
-    blob_group: str = betterproto.string_field(5)
+    blob_group: str = betterproto.string_field(3)
     """Filter by blob_group"""
 
-    kind: str = betterproto.string_field(6)
+    kind: str = betterproto.string_field(4)
     """Filter by kind"""
 
-    sha256: str = betterproto.string_field(7)
+    sha256: str = betterproto.string_field(5)
     """Filter by SHA256"""
 
-    page: "__common_v1__.PageRequest" = betterproto.message_field(8)
+    page: "__common_v1__.PageRequest" = betterproto.message_field(6)
     """Pagination"""
 
 
@@ -288,8 +315,6 @@ class DeleteBlobRequest(betterproto.Message):
 
     request_id: str = betterproto.string_field(1)
     blob_id: str = betterproto.string_field(2)
-    tenant_id: str = betterproto.string_field(3)
-    namespace: str = betterproto.string_field(4)
 
 
 @dataclass(eq=False, repr=False)
@@ -310,9 +335,6 @@ class GeneratePresignedUrlRequest(betterproto.Message):
 
     expires_after: timedelta = betterproto.message_field(4)
     """Expiration duration (default: 1 hour)"""
-
-    tenant_id: str = betterproto.string_field(5)
-    namespace: str = betterproto.string_field(6)
 
 
 @dataclass(eq=False, repr=False)

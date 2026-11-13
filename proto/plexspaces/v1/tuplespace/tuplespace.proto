@@ -656,32 +656,6 @@ message GetStatsResponse {
   plexspaces.tuplespace.v1.StorageStats stats = 2;
 }
 
-// Configuration messages for TupleSpace
-//
-// ## Purpose
-// Defines configuration for TupleSpace initialization.
-// Uses shared database from RuntimeConfig.db (no separate backend config).
-//
-// ## Design Notes
-// - Backend selection handled by factory methods in Rust code (create_storage)
-// - Uses shared database connection from RuntimeConfig.db
-// - Default TTL for tuple leases
-message TupleSpaceConfig {
-  option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
-    json_schema: {
-      title: "TupleSpace Configuration"
-      description: "Configuration for TupleSpace (uses shared database from RuntimeConfig)"
-    }
-  };
-
-  // Default TTL in seconds for tuples with leases
-  // 0 = no default TTL (tuples must specify their own)
-  uint64 default_ttl_seconds = 1 [(buf.validate.field).uint64.lte = 2592000]; // Max 30 days
-
-  // Enable pattern matching optimizations (indexing)
-  bool enable_indexing = 2;
-}
-
 // TupleSpace service
 service TupleSpaceService {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_tag) = {description: "Service for Linda-style tuplespace operations"};

@@ -147,6 +147,40 @@ pub mod user_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /** Replace a user's roles, groups and allowed namespaces. Tenant admin only; an admin cannot
+ grant namespaces it does not hold. Reducing the namespaces revokes the user's API tokens
+ that are no longer covered.
+*/
+        pub async fn set_user_grants(
+            &mut self,
+            request: impl tonic::IntoRequest<super::SetUserGrantsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::SetUserGrantsResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::new(
+                        tonic::Code::Unknown,
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/plexspaces.security.v1.UserService/SetUserGrants",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "plexspaces.security.v1.UserService",
+                        "SetUserGrants",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
         /** List users. Admins see all tenants; non-admins see only their own tenant.
 */
         pub async fn list_users(
@@ -326,6 +360,17 @@ pub mod user_service_server {
             request: tonic::Request<super::UpdateUserRequest>,
         ) -> std::result::Result<
             tonic::Response<super::UpdateUserResponse>,
+            tonic::Status,
+        >;
+        /** Replace a user's roles, groups and allowed namespaces. Tenant admin only; an admin cannot
+ grant namespaces it does not hold. Reducing the namespaces revokes the user's API tokens
+ that are no longer covered.
+*/
+        async fn set_user_grants(
+            &self,
+            request: tonic::Request<super::SetUserGrantsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::SetUserGrantsResponse>,
             tonic::Status,
         >;
         /** List users. Admins see all tenants; non-admins see only their own tenant.
@@ -533,6 +578,52 @@ pub mod user_service_server {
                     let fut = async move {
                         let inner = inner.0;
                         let method = UpdateUserSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/plexspaces.security.v1.UserService/SetUserGrants" => {
+                    #[allow(non_camel_case_types)]
+                    struct SetUserGrantsSvc<T: UserService>(pub Arc<T>);
+                    impl<
+                        T: UserService,
+                    > tonic::server::UnaryService<super::SetUserGrantsRequest>
+                    for SetUserGrantsSvc<T> {
+                        type Response = super::SetUserGrantsResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::SetUserGrantsRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as UserService>::set_user_grants(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let inner = inner.0;
+                        let method = SetUserGrantsSvc(inner);
                         let codec = tonic::codec::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

@@ -68,10 +68,10 @@
 //   - Memory efficiency: Auto-cleanup after completion
 //   - Use case: One-time events at specific time (max_occurrences=1)
 //
-// - **Why persist_across_activations** flag:
-//   - Optimization: Some reminders only needed while actor is active
-//   - Example: Session timeout reminder (only while session active)
-//   - Storage efficiency: Don't persist temporary reminders
+// - **Why reminders are always durable**:
+//   - A reminder that only lived while its actor was active would be a timer; use a timer for
+//     that. Every reminder is stored, owned by a node-level dispatcher (not by the actor's
+//     facet) and delivered at least once, even while the actor is deactivated
 //
 // ## Timer vs Reminder Comparison
 //
@@ -142,7 +142,6 @@
 //     interval: { seconds: 2592000 }      // 30 days
 //     first_fire_time: { /* next month 1st at midnight */ }
 //     callback_data: [billing metadata]
-//     persist_across_activations: true    // Survive deactivation
 //     max_occurrences: 0                  // Infinite (until unregistered)
 //   }
 // }
@@ -159,7 +158,6 @@
 //     interval: { seconds: 60 }           // Retry every minute
 //     first_fire_time: { /* now + 1 min */ }
 //     callback_data: [email data]
-//     persist_across_activations: true
 //     max_occurrences: 3                  // Try 3 times then stop
 //   }
 // }
@@ -176,7 +174,6 @@
 //     interval: { seconds: 3600 }         // Check every hour
 //     first_fire_time: { /* now */ }
 //     callback_data: [SLA policy]
-//     persist_across_activations: true
 //     max_occurrences: 24                 // Check for 24 hours max
 //   }
 // }
@@ -184,7 +181,7 @@
 // // Survives actor restarts
 // ```
 //
-// ### Session Reminder (Temporary)
+// ### Session Reminder (Bounded)
 // ```protobuf
 // RegisterReminderRequest {
 //   registration: {
@@ -192,12 +189,10 @@
 //     reminder_name: "idle_check"
 //     interval: { seconds: 300 }          // Check every 5 minutes
 //     first_fire_time: { /* now + 5 min */ }
-//     persist_across_activations: false   // Only while session active
 //     max_occurrences: 12                 // Max 1 hour (12 * 5 min)
 //   }
 // }
-// // Deactivates session after idle
-// // Not persisted (session-scoped)
+// // Retires itself after 12 fires; unregister it earlier when the session ends
 // ```
 //
 // ## Timer Lifecycle
@@ -258,7 +253,8 @@
 //
 // 3. **Key Differences from Orleans**:
 //    - PlexSpaces: `max_occurrences` for auto-cleanup (Orleans requires manual unregister)
-//    - PlexSpaces: `persist_across_activations` flag (Orleans reminders always persist)
+//    - PlexSpaces: delivery is at-least-once through a lease (claim) on the due reminder, so a
+//      handler must be idempotent; the lease keeps several nodes from firing the same reminder
 //    - PlexSpaces: Reminders integrate with journal for replay (Orleans uses separate storage)
 //
 // ## Use Case Guidelines
@@ -334,20 +330,26 @@ message ReminderRegistration {
   // Unique name for this reminder within the actor
   string reminder_name = 2;
 
-  // How often the reminder fires
+  // How often the reminder fires. Registration rejects zero and anything above the proto
+  // Duration maximum (315,576,000,000 s); a missing interval makes a one-shot reminder.
   google.protobuf.Duration interval = 3;
 
-  // When to fire for the first time
+  // When to fire for the first time (a time in the past fires at once). Fire times have
+  // millisecond resolution.
   google.protobuf.Timestamp first_fire_time = 4;
 
   // Optional data passed to reminder callback
   bytes callback_data = 5;
 
-  // If true, reminder persists across actor deactivation/reactivation
-  bool persist_across_activations = 6;
-
   // Maximum number of times to fire (0 = infinite)
-  int32 max_occurrences = 7;
+  int32 max_occurrences = 6;
+
+  // Tenant of the owning actor. The node-level reminder dispatcher scans due reminders across
+  // all scopes and uses this to act on each one under its own tenant.
+  string tenant_id = 7;
+
+  // Namespace of the owning actor (see tenant_id)
+  string namespace = 8;
 }
 
 // Reminder fired event
@@ -374,6 +376,13 @@ message ReminderState {
 
   // Is this reminder currently active
   bool is_active = 5;
+
+  // Delivery attempts since the last successful delivery. The dispatcher's lease claim counts
+  // an attempt before sending and a successful delivery resets it to 0, so it is the number of
+  // consecutive failed or unfinished attempts. It sets the next retry delay (exponential, capped)
+  // and, at the attempt limit, retires the reminder. Runtime state, not user intent: it is not
+  // part of the registration.
+  uint32 delivery_attempts = 6;
 }
 
 // Timer/Reminder service

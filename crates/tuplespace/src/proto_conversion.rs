@@ -219,4 +219,70 @@ mod tests {
         let decoded = proto_tuple_to_tuple(&encoded).expect("tuple should convert");
         assert_eq!(decoded.fields(), tuple.fields());
     }
+
+    fn field(value: Value) -> ProtoTupleField {
+        ProtoTupleField { value: Some(value) }
+    }
+
+    fn proto_tuple(fields: Vec<ProtoTupleField>) -> ProtoTuple {
+        ProtoTuple {
+            id: String::new(),
+            fields,
+            timestamp: None,
+            lease: None,
+            metadata: Default::default(),
+            location: None,
+        }
+    }
+
+    #[test]
+    fn every_field_type_converts_both_ways() {
+        let cases = [
+            (Value::Integer(42), TupleField::Integer(42)),
+            (Value::Float(1.5), TupleField::Float(crate::OrderedFloat::new(1.5))),
+            (Value::String("s".into()), TupleField::String("s".into())),
+            (Value::Boolean(true), TupleField::Boolean(true)),
+            (Value::Binary(vec![1, 2, 3]), TupleField::Binary(vec![1, 2, 3])),
+            (Value::Null(true), TupleField::Null),
+        ];
+        for (proto, native) in cases {
+            let proto = field(proto);
+            assert_eq!(proto_field_to_tuple_field(&proto).unwrap(), native);
+            assert_eq!(tuple_field_to_proto_field(&native), proto);
+        }
+    }
+
+    #[test]
+    fn invalid_fields_and_tuples_are_rejected() {
+        let wildcard = proto_field_to_tuple_field(&field(Value::Wildcard(true))).unwrap_err();
+        assert!(wildcard.to_string().contains("Wildcard"), "{wildcard}");
+        let empty = proto_field_to_tuple_field(&ProtoTupleField { value: None }).unwrap_err();
+        assert!(empty.to_string().contains("must have a value"), "{empty}");
+        let no_fields = proto_tuple_to_tuple(&proto_tuple(vec![])).unwrap_err();
+        assert!(no_fields.to_string().contains("at least one field"), "{no_fields}");
+    }
+
+    #[test]
+    fn templates_accept_wildcards_but_not_empty_or_valueless_fields() {
+        let template = proto_tuple(vec![field(Value::Integer(1)), field(Value::Wildcard(true))]);
+        let pattern = proto_template_to_pattern(&template).unwrap();
+        assert!(pattern.matches(&Tuple::new(vec![TupleField::Integer(1), TupleField::Null])));
+        assert!(proto_template_to_pattern(&proto_tuple(vec![])).is_err());
+        assert!(proto_template_to_pattern(&proto_tuple(vec![ProtoTupleField { value: None }])).is_err());
+    }
+
+    #[test]
+    fn a_proto_lease_becomes_a_tuple_lease() {
+        let mut proto = proto_tuple(vec![field(Value::Integer(42))]);
+        proto.lease = Some(plexspaces_proto::tuplespace::v1::Lease {
+            ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            owner: String::new(),
+            renewable: false,
+            expires_at: Some(prost_types::Timestamp {
+                seconds: chrono::Utc::now().timestamp() + 60,
+                nanos: 0,
+            }),
+        });
+        assert!(proto_tuple_to_tuple(&proto).unwrap().lease().is_some());
+    }
 }

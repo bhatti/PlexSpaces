@@ -10,9 +10,7 @@
 # Facet priority chain: virtual_actor(100) → schema_validation(95) → durability(90) →
 #                       execution_trace(85) → metrics(80)
 
-name = "rust-minipi"
 version = "1.0.0"
-tenant_id = "default"
 
 [supervisor]
 strategy = "one_for_one"

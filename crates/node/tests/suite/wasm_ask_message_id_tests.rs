@@ -23,31 +23,18 @@ use plexspaces_actor::RequestContextExt;
 use plexspaces_node::NodeBuilder;
 use plexspaces_proto::application::v1::{
     application_service_server::ApplicationService, ApplicationSpec, ApplicationType,
-    DeployApplicationRequest, ShutdownStrategy,
+    DeployApplicationRequest,
 };
-use plexspaces_proto::common::v1::ActorIdentity;
 use plexspaces_proto::common::v1::{Message, Metadata};
 use plexspaces_proto::supervision::v1::{
     ChildSpec, RestartPolicy, SupervisionStrategy, SupervisorSpec,
 };
 use plexspaces_proto::wasm::v1::WasmModule;
 use plexspaces_services::application_service::ApplicationServiceImpl;
+use plexspaces_test_utils::fixtures::calculator_wasm_bytes;
 use prost_types::Duration as ProstDuration;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
-
-/// Get the calculator WASM file path (same as other test files)
-fn get_calculator_wasm_path() -> PathBuf {
-    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    path.pop(); // crates/node -> crates
-    path.push("wasm-runtime");
-    path.push("tests");
-    path.push("fixtures");
-    path.push("calculator_actor.wasm");
-    path
-}
 
 /// Deploy the calculator WASM as a single-actor application via ApplicationService,
 /// then send one ask("add") message and verify message-id prefixes.
@@ -60,15 +47,7 @@ async fn test_wasm_ask_single_message_id_flow() {
         .try_init();
 
     // ── 0. Load WASM file ──────────────────────────────────────────
-    let wasm_path = get_calculator_wasm_path();
-    if !wasm_path.exists() {
-        eprintln!(
-            "Skipping test: calculator_actor.wasm not found at {:?}",
-            wasm_path
-        );
-        return;
-    }
-    let wasm_bytes = tokio::fs::read(&wasm_path).await.expect("read WASM file");
+    let wasm_bytes = calculator_wasm_bytes().to_vec();
     eprintln!("Loaded calculator_actor.wasm: {} bytes", wasm_bytes.len());
 
     // ── 1. Create node ─────────────────────────────────────────────
@@ -123,11 +102,11 @@ async fn test_wasm_ask_single_message_id_flow() {
             seconds: 10,
             nanos: 0,
         }),
-        shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
         seed_nodes: vec![],
         required_service_links: vec![],
         metadata: None,
         static_mount: String::new(),
+        start_timeout: None,
     };
     let wasm_module = WasmModule {
         name: "calc-ask-test".to_string(),
@@ -168,9 +147,6 @@ async fn test_wasm_ask_single_message_id_flow() {
     assert!(inner.success, "deployment should succeed: {:?}", inner);
     eprintln!("Deployed calc-ask-test, waiting for actor to spawn...");
 
-    // Wait for application to start and actor to spawn
-    sleep(Duration::from_millis(2000)).await;
-
     // ── 3. Lookup calculator ActorRef ──────────────────────────────
     let registry = node
         .service_locator()
@@ -189,7 +165,13 @@ async fn test_wasm_ask_single_message_id_flow() {
     eprintln!("Found calculator actor: {}", calc_actor_id);
 
     let actor_ref = registry
-        .lookup_actor(calc_actor_id)
+        .lookup_actor(
+            &plexspaces_actor::RequestContext::new_without_auth(
+                "test-tenant".to_string(),
+                calc_actor_id.namespace().to_string(),
+            ),
+            calc_actor_id,
+        )
         .await
         .expect("calculator ActorRef should exist");
 

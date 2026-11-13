@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::env::set_var("PLEXSPACES_DISABLE_AUTH", "1");
 
     let node_arc = NodeBuilder::new("minipi-node")
-        .with_listen_addr(format!("0.0.0.0:{}", GRPC_PORT))
+        .with_listen_addr(format!("127.0.0.1:{}", GRPC_PORT))
         .with_in_memory_backends()
         .with_auth_disabled()
         .build_started()

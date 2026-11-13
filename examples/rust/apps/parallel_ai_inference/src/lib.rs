@@ -402,12 +402,13 @@ fn broadcast_request_bytes(group_id: &str, payload: Value, min_acks: usize, time
     .encode_to_vec()
 }
 
-fn barrier_request_bytes(group_id: &str, round: u64, min_acks: usize, timeout_ms: u64) -> Vec<u8> {
+fn barrier_request_bytes(group_id: &str, min_acks: usize, timeout_ms: u64) -> Vec<u8> {
     BarrierShardGroupRequest {
         request_id: String::new(),
         group_id: group_id.to_string(),
-        barrier_id: format!("barrier-{group_id}-{round}"),
-        round,
+        barrier_id: "collective-ready".to_string(),
+        // Rounds are sequential per barrier_id; 0 means the next round.
+        round: 0,
         timeout: Some(duration_from_ms(timeout_ms)),
         min_acks: min_acks as u32,
     }
@@ -1156,7 +1157,6 @@ fn handle_benchmark_run_collective(payload: &[u8]) -> Vec<u8> {
     let t0 = now_ms();
     let barrier_result = barrier_shard_group(&barrier_request_bytes(
         &group_id,
-        1,
         num_shards,
         10_000,
     ));
@@ -1387,7 +1387,7 @@ fn orchestrator_run_collective_mode(group_id: &str, num_shards: usize) -> Value 
     timings.insert("broadcast_ms".to_string(), json!(now_ms().saturating_sub(t0)));
 
     let t0 = now_ms();
-    let _ = barrier_shard_group(&barrier_request_bytes(group_id, 1, num_shards, 10_000));
+    let _ = barrier_shard_group(&barrier_request_bytes(group_id, num_shards, 10_000));
     timings.insert("barrier_ms".to_string(), json!(now_ms().saturating_sub(t0)));
 
     let t0 = now_ms();

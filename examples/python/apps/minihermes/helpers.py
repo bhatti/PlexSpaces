@@ -28,7 +28,8 @@ def registry_first(category: str, capabilities: Optional[List[str]] = None,
             object_type="actor",
             object_category=category,
             capabilities=capabilities or [],
-        )
+            page_size=1,
+        ).registrations
         if results:
             return results[0].get("object_id", ""), None
     except Exception as e:
@@ -46,7 +47,7 @@ def registry_first(category: str, capabilities: Optional[List[str]] = None,
 def registry_all(category: str, capabilities: Optional[List[str]] = None) -> List[str]:
     """Return all object IDs matching the given category for fan-out / scatter-gather."""
     try:
-        results = host.registry.discover(
+        results = host.registry.discover_all(
             ctx="",
             object_type="actor",
             object_category=category,

@@ -18,8 +18,6 @@
 #   name = "ALARM_DEMO"
 #   class_name = "AlarmDemo"
 
-tenant_id = "default"
-
 [supervisor]
 strategy = "one_for_one"
 max_restarts = 10
@@ -28,7 +26,6 @@ max_restart_window_seconds = 60
 # ChatRoom actor (Durable Object: one per room)
 [[supervisor.children]]
 name = "ChatRoomActor"
-tenant_id = "default"
 actor_type = "ChatRoomActor"
 restart = "permanent"
 shutdown_timeout_seconds = 10

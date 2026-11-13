@@ -212,7 +212,7 @@ let actor_ref = spawn_with_storage(
 // Alternative: Manual facet creation (for advanced use cases)
 use plexspaces_sdk::{spawn_with_facets, VirtualActorFacet, DurabilityFacet};
 let storage = Arc::new(SqliteJournalStorage::new(":memory:").await?);
-let virtual_facet = Box::new(VirtualActorFacet::new(serde_json::json!({}), 100));
+let virtual_facet = Box::new(VirtualActorFacet::new(serde_json::json!({}), 100)?);
 let durability_facet = Box::new(DurabilityFacet::new(storage, serde_json::json!({}), 50));
 let actor_ref = spawn_with_facets(
     &ctx,
@@ -349,15 +349,19 @@ impl OrderWorkflow {
 ### Example
 
 ```rust
-let supervisor = Supervisor::new()
-    .with_strategy(SupervisionStrategy::OneForOne)
-    .with_max_restarts(5)
-    .with_restart_window(Duration::from_secs(60))
-    .build();
+let (supervisor, events) = Supervisor::new(
+    root_supervisor_id.to_string(),
+    SupervisionStrategy::OneForOne {
+        max_restarts: 5,
+        within_seconds: 60,
+    },
+    actor_registry,
+    facet_registry,
+);
 
-supervisor.add_child(ChildSpec::new("worker")
-    .with_restart_policy(RestartPolicy::Always)
-).await?;
+supervisor
+    .add_child(ChildSpec::worker(worker_id, start_fn).with_restart(ProtoRestartPolicy::RestartPolicyPermanent))
+    .await?;
 ```
 
 ## Location Transparency
@@ -467,7 +471,7 @@ For comprehensive documentation on durability, including recovery scenarios, edg
 
 PlexSpaces supports multiple channel backends:
 - **InMemory**: Fast, same-node MPSC channels
-- **Redis**: Distributed messaging with Redis Streams
+- **Redis**: Distributed queue with visibility-timeout leases (sorted sets + Lua) and pub/sub
 - **Kafka**: High-throughput streaming pipelines
 - **NATS**: Lightweight distributed pub/sub
 - **ProcessGroup**: Distributed pub/sub using Erlang pg/pg2-style process groups (no external dependencies)
@@ -476,7 +480,7 @@ PlexSpaces supports multiple channel backends:
 - **SQS**: AWS SQS integration
 
 - **InMemory**: Fast, non-persistent (testing only)
-- **Redis**: Distributed, durable (Redis Streams with consumer groups)
+- **Redis**: Distributed, durable (competing consumers with leases)
 - **Kafka**: High-throughput, durable (production-grade)
 - **SQLite**: File-based, durable (single-node persistence)
 - **NATS**: Lightweight pub/sub (multi-node)
@@ -540,7 +544,7 @@ mailbox.graceful_shutdown(Some(Duration::from_secs(30))).await?;
 Channels can serve as actor mailboxes, providing durable message processing:
 
 ```rust
-use plexspaces_mailbox::MailboxBuilder;
+use plexspaces_channel::mailbox::MailboxBuilder;
 
 // Create mailbox with Redis channel backend
 let mailbox = MailboxBuilder::new()
@@ -752,7 +756,7 @@ if actor_id.node_id == current_node_id {
 PlexSpaces implements **two-level isolation** for multi-tenancy:
 
 **Tenant-id (Primary isolation)**:
-- **Source of Truth**: JWT token (HTTP) or mTLS certificate (gRPC)
+- **Source of Truth**: the verified JWT (HTTP and gRPC); a client certificate is never a source of identity or tenant
 - **Purpose**: Tenant-level data isolation
 - **When empty**: Only allowed when auth is disabled (`PLEXSPACES_DISABLE_AUTH=1`)
 

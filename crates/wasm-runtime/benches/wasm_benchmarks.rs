@@ -138,14 +138,33 @@ const MEDIUM_WASM: &[u8] = &[
     0x01, 0x6c, 0x0b, // Code: add/mul implementations
 ];
 
-/// Large WASM module (simulated) - repeat SIMPLE_WASM multiple times
+/// Large WASM module: SIMPLE_WASM padded to ~100KB with a custom section, which
+/// keeps the module valid while exercising compile cost for large inputs.
 fn large_wasm_module() -> Vec<u8> {
-    let mut large = Vec::new();
-    // Repeat simple module pattern to create ~100KB module
-    for _ in 0..5000 {
-        large.extend_from_slice(SIMPLE_WASM);
+    const PADDING_BYTES: usize = 100 * 1024;
+    const SECTION_NAME: &[u8] = b"padding";
+
+    fn push_leb128_u32(out: &mut Vec<u8>, mut value: u32) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
     }
-    large
+
+    let mut module = SIMPLE_WASM.to_vec();
+    // Custom section payload: name length (1 byte) + name + padding.
+    let section_len = 1 + SECTION_NAME.len() + PADDING_BYTES;
+    module.push(0x00);
+    push_leb128_u32(&mut module, section_len as u32);
+    module.push(SECTION_NAME.len() as u8);
+    module.extend_from_slice(SECTION_NAME);
+    module.resize(module.len() + PADDING_BYTES, 0);
+    module
 }
 
 // =============================================================================

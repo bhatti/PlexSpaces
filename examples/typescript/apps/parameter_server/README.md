@@ -112,5 +112,5 @@ Network dimensions: `param_count = input_dim × hidden_dim + hidden_dim = 100 ×
 
 - [Architecture](../../../../docs/architecture.md)
 - [Getting Started](../../../../docs/getting-started.md)
-- [Examples gallery](../../README.md)
+- [Examples gallery](../../../README.md)
 - Related: [`examples/python/apps/parameter_server/`](../../../python/apps/parameter_server/), [`examples/rust/apps/parameter_server/`](../../../rust/apps/parameter_server/)

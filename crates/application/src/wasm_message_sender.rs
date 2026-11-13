@@ -19,7 +19,7 @@
 use async_trait::async_trait;
 use plexspaces_actor::ActorRegistryError;
 use plexspaces_actor::ActorService;
-use plexspaces_common::dialable_node_address;
+use plexspaces_common::{canonical_node_address_key, dialable_node_address};
 use plexspaces_proto::actor::v1::{
     AllReduceShardGroupRequest, AllReduceShardGroupResponse, BarrierShardGroupRequest,
     BarrierShardGroupResponse, BroadcastShardGroupRequest, BroadcastShardGroupResponse,
@@ -45,6 +45,9 @@ use tracing::{debug, instrument, trace, warn};
 pub struct ActorServiceMessageSender {
     actor_service: Arc<dyn ActorService + Send + Sync>,
     service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
+    /// Tenant of the application this sender serves. Every host call of its actors runs in
+    /// this tenant; the caller actor only contributes its namespace.
+    tenant_id: String,
     /// Monitor reference mapping: monitor_ref_u64 -> (target_id, monitor_ref_string).
     /// Used to convert between WIT u64 refs and framework string refs.
     monitor_refs: Arc<tokio::sync::RwLock<std::collections::HashMap<u64, (String, String)>>>,
@@ -56,16 +59,19 @@ impl ActorServiceMessageSender {
     /// ## Arguments
     /// * `actor_service` - ActorService for routing messages
     /// * `service_locator` - ServiceLocator for accessing registry and other services
+    /// * `tenant_id` - Tenant of the application whose actors use this sender
     ///
     /// ## Returns
     /// New ActorServiceMessageSender instance
     pub fn new(
         actor_service: Arc<dyn ActorService + Send + Sync>,
         service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
+        tenant_id: String,
     ) -> Self {
         Self {
             actor_service,
             service_locator,
+            tenant_id,
             monitor_refs: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         }
     }
@@ -79,45 +85,27 @@ impl ActorServiceMessageSender {
             .ok_or_else(|| "NodeConfig not found in ServiceLocator".to_string())
     }
 
-    fn canonical_node_address_key(address: &str) -> String {
-        let trimmed = address.trim();
-        let without_scheme = trimmed
-            .strip_prefix("http://")
-            .or_else(|| trimmed.strip_prefix("https://"))
-            .unwrap_or(trimmed);
-        let normalized_host = without_scheme
-            .replace("127.0.0.1", "localhost")
-            .replace("0.0.0.0", "localhost");
-        normalized_host.to_ascii_lowercase()
-    }
-
     fn normalize_node_address(address: &str) -> String {
         dialable_node_address(address)
     }
 
-    /// Resolve tenant/namespace for a WASM caller from the registered sender actor (same rules as
-    /// [`Self::stop_actor`]). Used so monitor registration stores a real [`plexspaces_actor::RequestContext`]
-    /// for cross-node `__DOWN__` routing instead of ad hoc parallel fields.
-    async fn request_context_from_registered_sender_actor(
+    /// Request scope of a WASM caller: the application's tenant and the namespace of the
+    /// calling actor (taken from its canonical id). Used so monitor registration stores a real
+    /// [`plexspaces_actor::RequestContext`] for cross-node `__DOWN__` routing.
+    fn request_context_from_sender_actor(
         &self,
         from: &str,
     ) -> Result<plexspaces_actor::RequestContext, String> {
         use plexspaces_actor::{ActorId, RequestContext, RequestContextExt};
 
-        let registry = self
-            .service_locator
-            .actor_registry()
-            .await
-            .ok_or_else(|| "ActorRegistry not found in ServiceLocator".to_string())?;
         let sender_id = ActorId::from_canonical(from)
             .map_err(|e| format!("Invalid canonical sender actor ID '{from}': {e}"))?;
-
-        if let Some((tenant_id, namespace)) = registry.get_actor_metadata(&sender_id).await {
-            return Ok(RequestContext::new_without_auth(tenant_id, namespace));
-        }
-
-        Err(format!(
-            "Registered sender actor scope not found for '{from}'"
+        // tenant-source: the deployed application's tenant and the calling actor's own namespace.
+        // Deployed code is not confined to a namespace grant (docs/security.md, "Namespaces
+        // confine API callers, not deployed code").
+        Ok(RequestContext::new_without_auth(
+            self.tenant_id.clone(),
+            sender_id.namespace().to_string(),
         ))
     }
 
@@ -133,10 +121,10 @@ impl ActorServiceMessageSender {
         target: &str,
         registrations: &'a [NodeRegistration],
     ) -> Option<&'a NodeRegistration> {
-        let target_key = Self::canonical_node_address_key(target);
+        let target_key = canonical_node_address_key(target);
         registrations.iter().find(|registration| {
             registration.node_id == target
-                || Self::canonical_node_address_key(&registration.node_address) == target_key
+                || canonical_node_address_key(&registration.node_address) == target_key
         })
     }
 
@@ -205,8 +193,12 @@ impl ActorServiceMessageSender {
             .collect())
     }
 
+    /// Asks the node at `connection_target` for the status of the application `application_id`
+    /// of the tenant of `ctx`. The tenant travels with the call (delegated by this node), because
+    /// the peer resolves application names per tenant.
     async fn fetch_remote_application_status(
         &self,
+        ctx: &plexspaces_actor::RequestContext,
         application_id: &str,
         connection_target: &str,
     ) -> Result<(ApplicationInfo, String, String), String> {
@@ -215,12 +207,15 @@ impl ActorServiceMessageSender {
             .get_application_service_client(connection_target)
             .await
             .map_err(|e| e.to_string())?;
-        let mut client = ApplicationServiceClient::new(channel);
+        let mut client = plexspaces_actor::grpc_client!(ApplicationServiceClient, channel);
         let response = client
-            .get_application_status(GetApplicationStatusRequest {
-                request_id: ulid::Ulid::new().to_string(),
-                application_id: application_id.to_string(),
-            })
+            .get_application_status(plexspaces_actor::scoped_request(
+                ctx,
+                GetApplicationStatusRequest {
+                    request_id: ulid::Ulid::new().to_string(),
+                    application_id: application_id.to_string(),
+                },
+            ))
             .await
             .map_err(|e| format!("GetApplicationStatus failed: {}", e.message()))?
             .into_inner();
@@ -265,8 +260,7 @@ impl MessageSender for ActorServiceMessageSender {
             .await
             .ok_or_else(|| "ActorRegistry not found in ServiceLocator".to_string())?;
         let ctx = self
-            .request_context_from_registered_sender_actor(from)
-            .await?;
+            .request_context_from_sender_actor(from)?;
         // resolve_actor_id handles canonical, "type:name", and bare-type addressing.
         let to_id = registry.resolve_actor_id(&ctx, to).await?;
         let msg = Message {
@@ -307,8 +301,7 @@ impl MessageSender for ActorServiceMessageSender {
             .await
             .ok_or_else(|| "ActorRegistry not found in ServiceLocator".to_string())?;
         let ctx = self
-            .request_context_from_registered_sender_actor(from)
-            .await?;
+            .request_context_from_sender_actor(from)?;
         let to_id = registry.resolve_actor_id(&ctx, to).await?;
         let msg = Message {
             id: ulid::Ulid::new().to_string(),
@@ -361,8 +354,7 @@ impl MessageSender for ActorServiceMessageSender {
         // Route through ActorRegistry::ask so virtual actors are reactivated if passivated.
         // The registry owns virtual actor activation — do NOT bypass it via actor_service.
         let ctx = self
-            .request_context_from_registered_sender_actor(from)
-            .await?;
+            .request_context_from_sender_actor(from)?;
 
         use plexspaces_actor::ActorRegistry;
 
@@ -420,8 +412,7 @@ impl MessageSender for ActorServiceMessageSender {
     ) -> Result<String, String> {
         let actor_type = module_ref.to_string();
         let ctx = self
-            .request_context_from_registered_sender_actor(from)
-            .await?;
+            .request_context_from_sender_actor(from)?;
         let args_map: std::collections::HashMap<String, String> = args.into_iter().collect();
         use plexspaces_proto::actor::v1::{ActorSpawnSpec, ActorVisibility};
         use plexspaces_proto::common::v1::ActorIdentity;
@@ -461,8 +452,7 @@ impl MessageSender for ActorServiceMessageSender {
                 .ok_or_else(|| "ActorFactory not found in ServiceLocator".to_string())?;
 
         let ctx = self
-            .request_context_from_registered_sender_actor(from)
-            .await?;
+            .request_context_from_sender_actor(from)?;
 
         let actor_id_typed = ActorId::from_canonical(actor_id)
             .map_err(|e| format!("Invalid canonical actor ID '{actor_id}': {e}"))?;
@@ -495,8 +485,7 @@ impl MessageSender for ActorServiceMessageSender {
             .map_err(|e| format!("Invalid canonical linked actor ID '{linked_actor_id}': {e}"))?;
 
         let ctx = self
-            .request_context_from_registered_sender_actor(from)
-            .await?;
+            .request_context_from_sender_actor(from)?;
 
         actor_registry
             .link(&ctx, &actor1_id, &actor2_id)
@@ -528,8 +517,7 @@ impl MessageSender for ActorServiceMessageSender {
             .map_err(|e| format!("Invalid canonical linked actor ID '{linked_actor_id}': {e}"))?;
 
         let ctx = self
-            .request_context_from_registered_sender_actor(from)
-            .await?;
+            .request_context_from_sender_actor(from)?;
 
         actor_registry
             .unlink(&ctx, &actor1_id, &actor2_id)
@@ -550,8 +538,7 @@ impl MessageSender for ActorServiceMessageSender {
             .ok_or_else(|| "ActorRegistry not found in ServiceLocator".to_string())?;
 
         let ctx = self
-            .request_context_from_registered_sender_actor(from)
-            .await?;
+            .request_context_from_sender_actor(from)?;
 
         let target_id = ActorId::from_canonical(actor_id)
             .map_err(|e| format!("Invalid canonical actor ID '{actor_id}': {e}"))?;
@@ -616,9 +603,7 @@ impl MessageSender for ActorServiceMessageSender {
                 .await
                 .ok_or_else(|| "ActorRegistry not found in ServiceLocator".to_string())?;
 
-            let ctx = self
-                .request_context_from_registered_sender_actor(from)
-                .await?;
+            let ctx = self.request_context_from_sender_actor(from)?;
 
             let target_id = ActorId::from_canonical(actor_id)
                 .map_err(|e| format!("Invalid canonical actor ID '{actor_id}': {e}"))?;
@@ -737,7 +722,7 @@ impl MessageSender for ActorServiceMessageSender {
 
     async fn merge_application_metrics(
         &self,
-        _ctx: &plexspaces_actor::RequestContext,
+        ctx: &plexspaces_actor::RequestContext,
         application_id: &str,
         metrics: ApplicationMetrics,
     ) -> Result<ApplicationMetrics, String> {
@@ -747,17 +732,17 @@ impl MessageSender for ActorServiceMessageSender {
             .await
             .ok_or_else(|| "ApplicationManager not found in ServiceLocator".to_string())?;
         manager
-            .merge_application_metrics(application_id, metrics)
+            .merge_application_metrics(ctx, application_id, metrics)
             .await?;
         manager
-            .get_application_metrics(application_id)
+            .get_application_metrics(ctx, application_id)
             .await
             .ok_or_else(|| format!("Application '{}' metrics not found", application_id))
     }
 
     async fn get_application_metrics(
         &self,
-        _ctx: &plexspaces_actor::RequestContext,
+        ctx: &plexspaces_actor::RequestContext,
         application_id: &str,
         target_node: &str,
     ) -> Result<ApplicationMetrics, String> {
@@ -783,13 +768,13 @@ impl MessageSender for ActorServiceMessageSender {
                 .await
                 .ok_or_else(|| "ApplicationManager not found in ServiceLocator".to_string())?;
             return manager
-                .get_application_metrics(application_id)
+                .get_application_metrics(ctx, application_id)
                 .await
                 .ok_or_else(|| format!("Application '{}' metrics not found", application_id));
         }
 
         if let Ok((info, response_node_id, _response_node_address)) = self
-            .fetch_remote_application_status(application_id, &resolved_node_address)
+            .fetch_remote_application_status(ctx, application_id, &resolved_node_address)
             .await
         {
             if target_is_address || response_node_id == target_node {
@@ -799,14 +784,14 @@ impl MessageSender for ActorServiceMessageSender {
 
         for (candidate_id, candidate_address) in self.known_node_endpoints().await? {
             let result = self
-                .fetch_remote_application_status(application_id, &candidate_address)
+                .fetch_remote_application_status(ctx, application_id, &candidate_address)
                 .await;
             if let Ok((info, response_node_id, response_node_address)) = result {
                 if target_is_address
                     || response_node_id == target_node
                     || candidate_id == target_node
-                    || Self::canonical_node_address_key(&response_node_address)
-                        == Self::canonical_node_address_key(target_node)
+                    || canonical_node_address_key(&response_node_address)
+                        == canonical_node_address_key(target_node)
                 {
                     return extract_metrics(info);
                 }
@@ -818,7 +803,7 @@ impl MessageSender for ActorServiceMessageSender {
 
     async fn get_application_status(
         &self,
-        _ctx: &plexspaces_actor::RequestContext,
+        ctx: &plexspaces_actor::RequestContext,
         application_id: &str,
         target_node: &str,
     ) -> Result<(ApplicationInfo, String), String> {
@@ -839,14 +824,14 @@ impl MessageSender for ActorServiceMessageSender {
                 .await
                 .ok_or_else(|| "ApplicationManager not found in ServiceLocator".to_string())?;
             let info = manager
-                .get_application_info(application_id)
+                .get_application_info(ctx, application_id)
                 .await
                 .ok_or_else(|| format!("Application '{}' not found", application_id))?;
             return Ok((info, resolved_node_address));
         }
 
         if let Ok((info, response_node_id, response_node_address)) = self
-            .fetch_remote_application_status(application_id, &resolved_node_address)
+            .fetch_remote_application_status(ctx, application_id, &resolved_node_address)
             .await
         {
             if target_is_address || response_node_id == target_node {
@@ -856,14 +841,14 @@ impl MessageSender for ActorServiceMessageSender {
 
         for (candidate_id, candidate_address) in self.known_node_endpoints().await? {
             let result = self
-                .fetch_remote_application_status(application_id, &candidate_address)
+                .fetch_remote_application_status(ctx, application_id, &candidate_address)
                 .await;
             if let Ok((info, response_node_id, response_node_address)) = result {
                 if target_is_address
                     || response_node_id == target_node
                     || candidate_id == target_node
-                    || Self::canonical_node_address_key(&response_node_address)
-                        == Self::canonical_node_address_key(target_node)
+                    || canonical_node_address_key(&response_node_address)
+                        == canonical_node_address_key(target_node)
                 {
                     return Ok((info, response_node_address));
                 }
@@ -983,9 +968,10 @@ mod tests {
         );
         // ActorRegistry with local node test-node-8091. The target is on test-node-8093
         // (remote), so tell routes through actor_service.send.
-        let actor_registry = Arc::new(ActorRegistry::new("test-node-8091".to_string()));
+        let actor_registry = Arc::new(ActorRegistry::new("test-node-8091".to_string(), plexspaces_actor::in_memory_object_registry().await, Arc::new(plexspaces_actor::NoMetricScopes)));
         let virtual_actor_manager = Arc::new(plexspaces_actor::VirtualActorManager::new(
             actor_registry.clone(),
+            Arc::new(plexspaces_common::ManualClock::new()),
         ));
         actor_registry
             .set_actor_service(actor_service.clone())
@@ -997,22 +983,22 @@ mod tests {
             .register_actor_registry(actor_registry.clone())
             .await;
         virtual_actor_manager
-            .register_virtual_actor_type(
-                sender_id.actor_type().to_string(),
-                None,
-                sender_ctx.namespace().to_string(),
-                serde_json::json!({
-                    "virtual_actor": {
-                        "activation_strategy": "lazy"
-                    }
-                }),
-                Some(sender_ctx.tenant_id().to_string()),
-                None,
+            .register_virtual_actor_definition(
+                plexspaces_test_utils::actors::virtual_actor_type_spec(
+                    &sender_id.actor_type().to_string(),
+                    &sender_ctx.namespace().to_string(),
+                    &sender_ctx.tenant_id().to_string(),
+                    vec![plexspaces_test_utils::actors::proto_facet("virtual_actor", &[("activation_strategy", "lazy")])],
+                ),
             )
             .await
             .expect("virtual actor type registration should succeed");
 
-        let wasm_sender = ActorServiceMessageSender::new(actor_service, service_locator);
+        let wasm_sender = ActorServiceMessageSender::new(
+            actor_service,
+            service_locator,
+            sender_ctx.tenant_id().to_string(),
+        );
 
         // The sender has only passivated virtual-actor metadata, not a live sender.
         let result = plexspaces_wasm_runtime::MessageSender::send_message(

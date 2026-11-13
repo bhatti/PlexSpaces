@@ -17,11 +17,10 @@
 // - Barrier: Synchronize iterations (all regions compute before next iteration)
 // - Metrics: Track coordination vs. computation time
 
-use plexspaces_sdk::{gen_server_actor, plexspaces_handlers, handler, json, spawn, GenServerRef, RequestContext};
-use plexspaces_tuplespace::{TupleSpace, Tuple, TupleField, Pattern, PatternField};
-use plexspaces_node::{NodeBuilder, CoordinationComputeTracker, service_wrappers::TupleSpaceProviderWrapper};
-use plexspaces_actor::{TupleSpaceProvider, BehaviorError, ActorContext, Message, RequestContextExt};
-use std::sync::Arc;
+use plexspaces_sdk::{gen_server_actor, plexspaces_handlers, json, spawn, GenServerRef, RequestContext};
+use plexspaces_tuplespace::{Tuple, TupleField, Pattern, PatternField};
+use plexspaces_node::{NodeBuilder, CoordinationComputeTracker};
+use plexspaces_actor::{BehaviorError, ActorContext, Message, RequestContextExt, ServiceLocator};
 use std::time::{Duration, Instant};
 use tracing::info;
 use anyhow::Result;
@@ -315,10 +314,13 @@ async fn main() -> Result<()> {
         .await;
     let service_locator = node.service_locator();
 
-    // Create TupleSpace and register with ServiceLocator so actors can access it
-    let tuplespace = Arc::new(TupleSpace::with_tenant_namespace(tenant_id, namespace));
-    let tuplespace_provider: Arc<dyn TupleSpaceProvider> = Arc::new(TupleSpaceProviderWrapper::new(tuplespace.clone()));
-    service_locator.register_tuplespace_provider(tuplespace_provider).await;
+    // The node's factory hands out this tenant/namespace's space; actors reach the same one via
+    // ctx.get_tuplespace()
+    let tuplespace = service_locator
+        .get_tuplespace_factory()
+        .await
+        .expect("node registers a TupleSpaceFactory")
+        .space(tenant_id, namespace);
 
     // =========================================================================
     // Step 1: Spawn region actors

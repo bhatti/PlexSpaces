@@ -64,153 +64,196 @@ use tokio::time::timeout;
 pub async fn register_builtin_dependencies(
     reporter: Arc<PlexSpacesHealthReporter>,
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-    let mut registered_count = 0;
+    let registered = [
+        register_redis(&reporter).await,
+        register_postgres(&reporter).await,
+        register_kafka(&reporter).await,
+        register_object_store(&reporter).await,
+        register_dynamodb(&reporter).await,
+        register_sqs(&reporter).await,
+    ];
+    Ok(registered.into_iter().filter(|registered| *registered).count())
+}
 
-    // Check for Redis (used by KeyValue store and TupleSpace)
-    if let Ok(redis_url) =
-        std::env::var("PLEXSPACES_KV_REDIS_URL").or_else(|_| std::env::var("PLEXSPACES_REDIS_URL"))
-    {
-        let checker = RedisHealthChecker {
-            url: redis_url.clone(),
-        };
-        let checker = Arc::new(checker);
-        // Wrap with circuit breaker (using existing CircuitBreaker implementation)
-        let cb_checker = CircuitBreakerHealthChecker::with_defaults(checker);
-        let cb_checker = Arc::new(cb_checker);
-        reporter
-            .register_readiness_checker(cb_checker.clone())
-            .await;
+/// Registers `checker` behind a circuit breaker for readiness, and for startup when the
+/// dependency is critical.
+async fn register_with_circuit_breaker(
+    reporter: &PlexSpacesHealthReporter,
+    checker: Arc<dyn HealthChecker>,
+    critical: bool,
+) {
+    let cb_checker = Arc::new(CircuitBreakerHealthChecker::with_defaults(checker));
+    reporter
+        .register_readiness_checker(cb_checker.clone())
+        .await;
+    if critical {
         reporter.register_startup_checker(cb_checker.clone()).await;
-        registered_count += 1;
-        tracing::info!(url = %redis_url, "Registered Redis health checker (critical) with circuit breaker");
     }
+}
 
-    // Check for PostgreSQL (used by KeyValue store and TupleSpace)
-    if let Ok(postgres_url) = std::env::var("PLEXSPACES_KV_POSTGRES_URL")
+/// Redis (used by KeyValue store and TupleSpace); returns whether it is configured.
+async fn register_redis(reporter: &PlexSpacesHealthReporter) -> bool {
+    let Ok(redis_url) =
+        std::env::var("PLEXSPACES_KV_REDIS_URL").or_else(|_| std::env::var("PLEXSPACES_REDIS_URL"))
+    else {
+        return false;
+    };
+    let checker = Arc::new(RedisHealthChecker {
+        url: redis_url.clone(),
+    });
+    register_with_circuit_breaker(reporter, checker, true).await;
+    tracing::info!(url = %redis_url, "Registered Redis health checker (critical) with circuit breaker");
+    true
+}
+
+/// PostgreSQL (used by KeyValue store and TupleSpace); returns whether it is configured.
+async fn register_postgres(reporter: &PlexSpacesHealthReporter) -> bool {
+    let Ok(postgres_url) = std::env::var("PLEXSPACES_KV_POSTGRES_URL")
         .or_else(|_| std::env::var("PLEXSPACES_TUPLESPACE_POSTGRES_URL"))
         .or_else(|_| std::env::var("PLEXSPACES_POSTGRES_URL"))
-    {
-        let checker = PostgreSQLHealthChecker {
-            connection_string: postgres_url.clone(),
-        };
-        let checker = Arc::new(checker);
-        // Wrap with circuit breaker (using existing CircuitBreaker implementation)
-        let cb_checker = CircuitBreakerHealthChecker::with_defaults(checker);
-        let cb_checker = Arc::new(cb_checker);
-        reporter
-            .register_readiness_checker(cb_checker.clone())
-            .await;
-        reporter.register_startup_checker(cb_checker.clone()).await;
-        registered_count += 1;
-        tracing::info!(url = %postgres_url, "Registered PostgreSQL health checker (critical) with circuit breaker");
-    }
+    else {
+        return false;
+    };
+    let checker = Arc::new(PostgreSQLHealthChecker {
+        connection_string: postgres_url.clone(),
+    });
+    register_with_circuit_breaker(reporter, checker, true).await;
+    tracing::info!(url = %postgres_url, "Registered PostgreSQL health checker (critical) with circuit breaker");
+    true
+}
 
-    // Check for Kafka (messaging)
-    if let Ok(kafka_brokers) = std::env::var("PLEXSPACES_KAFKA_BROKERS") {
-        let checker = KafkaHealthChecker {
-            brokers: kafka_brokers.clone(),
-        };
-        let checker = Arc::new(checker);
-        // Wrap with circuit breaker (using existing CircuitBreaker implementation)
-        let cb_checker = CircuitBreakerHealthChecker::with_defaults(checker);
-        let cb_checker = Arc::new(cb_checker);
-        reporter
-            .register_readiness_checker(cb_checker.clone())
-            .await;
-        reporter.register_startup_checker(cb_checker.clone()).await;
-        registered_count += 1;
-        tracing::info!(brokers = %kafka_brokers, "Registered Kafka health checker (critical) with circuit breaker");
-    }
+/// Kafka (messaging); returns whether it is configured.
+async fn register_kafka(reporter: &PlexSpacesHealthReporter) -> bool {
+    let Ok(kafka_brokers) = std::env::var("PLEXSPACES_KAFKA_BROKERS") else {
+        return false;
+    };
+    let checker = Arc::new(KafkaHealthChecker {
+        brokers: kafka_brokers.clone(),
+    });
+    register_with_circuit_breaker(reporter, checker, true).await;
+    tracing::info!(brokers = %kafka_brokers, "Registered Kafka health checker (critical) with circuit breaker");
+    true
+}
 
-    // Check for embedded/external S3-compatible blob storage endpoint.
-    // Registers a health checker for any configured S3-compatible endpoint.
-    if let Ok(blob_endpoint) = std::env::var("BLOB_ENDPOINT") {
-        let backend = std::env::var("BLOB_BACKEND")
-            .unwrap_or_else(|_| "embedded".to_string())
-            .to_lowercase();
-        // Register health check for s3-compatible backends (embedded and s3)
-        if backend == "embedded" || backend == "s3" {
-            let checker = EmbeddedObjectStoreHealthChecker::new(blob_endpoint.clone(), true);
-            let checker = Arc::new(checker);
-            let cb_checker = CircuitBreakerHealthChecker::with_defaults(checker);
-            let cb_checker = Arc::new(cb_checker);
-            reporter
-                .register_readiness_checker(cb_checker.clone())
-                .await;
-            reporter.register_startup_checker(cb_checker.clone()).await;
-            registered_count += 1;
-            tracing::info!(
-                endpoint = %blob_endpoint,
-                backend = %backend,
-                "Registered object store health checker (critical) with circuit breaker"
-            );
-        }
+/// Embedded or external S3-compatible blob storage endpoint; returns whether one is
+/// configured for a backend that uses it (`embedded` or `s3`).
+async fn register_object_store(reporter: &PlexSpacesHealthReporter) -> bool {
+    let Ok(blob_endpoint) = std::env::var("BLOB_ENDPOINT") else {
+        return false;
+    };
+    let backend = std::env::var("BLOB_BACKEND")
+        .unwrap_or_else(|_| "embedded".to_string())
+        .to_lowercase();
+    if backend != "embedded" && backend != "s3" {
+        return false;
     }
+    let checker = Arc::new(EmbeddedObjectStoreHealthChecker::new(blob_endpoint.clone(), true));
+    register_with_circuit_breaker(reporter, checker, true).await;
+    tracing::info!(
+        endpoint = %blob_endpoint,
+        backend = %backend,
+        "Registered object store health checker (critical) with circuit breaker"
+    );
+    true
+}
 
-    // Check for DynamoDB (storage backend)
-    if let Ok(aws_region) =
+/// DynamoDB (storage backend); critical only when it is the key/value or tuple space backend.
+/// Returns whether it is configured.
+async fn register_dynamodb(reporter: &PlexSpacesHealthReporter) -> bool {
+    let Ok(aws_region) =
         std::env::var("AWS_REGION").or_else(|_| std::env::var("PLEXSPACES_DYNAMODB_REGION"))
-    {
-        let table_name = std::env::var("PLEXSPACES_DYNAMODB_TABLE").ok();
+    else {
+        return false;
+    };
+    let table_name = std::env::var("PLEXSPACES_DYNAMODB_TABLE").ok();
+    let is_critical = std::env::var("KEYVALUE_BACKEND")
+        .or_else(|_| std::env::var("TUPLESPACE_BACKEND"))
+        .unwrap_or_default()
+        .to_lowercase()
+        == "dynamodb";
 
-        // DynamoDB is critical if used as storage backend
-        let is_critical = std::env::var("KEYVALUE_BACKEND")
-            .or_else(|_| std::env::var("TUPLESPACE_BACKEND"))
-            .unwrap_or_default()
-            .to_lowercase()
-            == "dynamodb";
+    let checker = Arc::new(DynamoDBHealthChecker::new(
+        aws_region.clone(),
+        table_name,
+        is_critical,
+    ));
+    register_with_circuit_breaker(reporter, checker, is_critical).await;
+    tracing::info!(
+        region = %aws_region,
+        critical = is_critical,
+        "Registered DynamoDB health checker with circuit breaker"
+    );
+    true
+}
 
-        let checker = DynamoDBHealthChecker::new(aws_region.clone(), table_name, is_critical);
-        let checker = Arc::new(checker);
-        // Wrap with circuit breaker (using existing CircuitBreaker implementation)
-        let cb_checker = CircuitBreakerHealthChecker::with_defaults(checker);
-        let cb_checker = Arc::new(cb_checker);
-        reporter
-            .register_readiness_checker(cb_checker.clone())
-            .await;
-        if is_critical {
-            reporter.register_startup_checker(cb_checker.clone()).await;
-        }
-        registered_count += 1;
-        tracing::info!(
-            region = %aws_region,
-            critical = is_critical,
-            "Registered DynamoDB health checker with circuit breaker"
-        );
-    }
-
-    // Check for SQS (channel backend)
-    if let Ok(aws_region) =
+/// SQS (channel backend); critical only when it is the channel backend. Returns whether it is
+/// configured.
+async fn register_sqs(reporter: &PlexSpacesHealthReporter) -> bool {
+    let Ok(aws_region) =
         std::env::var("AWS_REGION").or_else(|_| std::env::var("PLEXSPACES_SQS_REGION"))
-    {
-        let queue_url = std::env::var("PLEXSPACES_SQS_QUEUE_URL").ok();
+    else {
+        return false;
+    };
+    let queue_url = std::env::var("PLEXSPACES_SQS_QUEUE_URL").ok();
+    let is_critical = std::env::var("CHANNEL_BACKEND")
+        .unwrap_or_default()
+        .to_lowercase()
+        == "sqs";
 
-        // SQS is critical if used as channel backend
-        let is_critical = std::env::var("CHANNEL_BACKEND")
-            .unwrap_or_default()
-            .to_lowercase()
-            == "sqs";
+    let checker = Arc::new(SQSHealthChecker::new(
+        aws_region.clone(),
+        queue_url,
+        is_critical,
+    ));
+    register_with_circuit_breaker(reporter, checker, is_critical).await;
+    tracing::info!(
+        region = %aws_region,
+        critical = is_critical,
+        "Registered SQS health checker with circuit breaker"
+    );
+    true
+}
 
-        let checker = SQSHealthChecker::new(aws_region.clone(), queue_url, is_critical);
-        let checker = Arc::new(checker);
-        // Wrap with circuit breaker (using existing CircuitBreaker implementation)
-        let cb_checker = CircuitBreakerHealthChecker::with_defaults(checker);
-        let cb_checker = Arc::new(cb_checker);
-        reporter
-            .register_readiness_checker(cb_checker.clone())
-            .await;
-        if is_critical {
-            reporter.register_startup_checker(cb_checker.clone()).await;
-        }
-        registered_count += 1;
-        tracing::info!(
-            region = %aws_region,
-            critical = is_critical,
-            "Registered SQS health checker with circuit breaker"
+/// Parses a `name:type:critical` dependency spec (critical defaults to true when omitted).
+/// Returns `None` after logging a warning when the spec or its type is invalid.
+fn parse_dependency_spec(dep_spec: &str) -> Option<(&str, ObjectType, bool)> {
+    let parts: Vec<&str> = dep_spec.split(':').collect();
+    if parts.len() < 2 {
+        tracing::warn!(
+            "Warning: Invalid dependency spec '{}', expected 'name:type:critical'",
+            dep_spec
         );
+        return None;
     }
 
-    Ok(registered_count)
+    let dep_name = parts[0];
+    let dep_type_str = parts[1];
+    let is_critical = parts.get(2).map(|s| s == &"true").unwrap_or(true);
+
+    let object_type = match dep_type_str {
+        "service" => ObjectType::ObjectTypeService,
+        "actor" => ObjectType::ObjectTypeActor,
+        "tuplespace" => ObjectType::ObjectTypeTuplespace,
+        _ => {
+            tracing::warn!(
+                "Warning: Unknown dependency type '{}' for '{}'",
+                dep_type_str,
+                dep_name
+            );
+            return None;
+        }
+    };
+    Some((dep_name, object_type, is_critical))
+}
+
+/// Registers a dependency checker for readiness always, and for startup when it is critical.
+async fn register_checker(reporter: &PlexSpacesHealthReporter, checker: DependencyHealthChecker) {
+    reporter
+        .register_readiness_checker(Arc::new(checker.clone()))
+        .await;
+    if checker.is_critical {
+        reporter.register_startup_checker(Arc::new(checker)).await;
+    }
 }
 
 /// Register dependencies automatically based on configuration
@@ -233,38 +276,13 @@ pub async fn register_dependencies(
 
     let mut registered_count = 0;
 
-    // Create RequestContext for dependency lookup (tenant comes from auth, not config)
     use plexspaces_actor::{RequestContext, RequestContextExt};
-    let ctx = RequestContext::new_without_auth(String::new(), String::new());
+    // system-scope: dependencies are registered node-wide, across tenants, at startup.
+    let ctx = RequestContext::system_admin();
 
     for dep_spec in &config.dependencies {
-        // Parse dependency spec: "name:type:critical"
-        let parts: Vec<&str> = dep_spec.split(':').collect();
-        if parts.len() < 2 {
-            tracing::warn!(
-                "Warning: Invalid dependency spec '{}', expected 'name:type:critical'",
-                dep_spec
-            );
+        let Some((dep_name, object_type, is_critical)) = parse_dependency_spec(dep_spec) else {
             continue;
-        }
-
-        let dep_name = parts[0];
-        let dep_type_str = parts[1];
-        let is_critical = parts.get(2).map(|s| s == &"true").unwrap_or(true);
-
-        // Parse object type
-        let object_type = match dep_type_str {
-            "service" => ObjectType::ObjectTypeService,
-            "actor" => ObjectType::ObjectTypeActor,
-            "tuplespace" => ObjectType::ObjectTypeTuplespace,
-            _ => {
-                tracing::warn!(
-                    "Warning: Unknown dependency type '{}' for '{}'",
-                    dep_type_str,
-                    dep_name
-                );
-                continue;
-            }
         };
 
         // Lookup dependency in object-registry using RequestContext
@@ -287,19 +305,7 @@ pub async fn register_dependencies(
             is_critical,
         };
 
-        // Register based on criticality
-        if is_critical {
-            reporter
-                .register_readiness_checker(Arc::new(checker.clone()))
-                .await;
-            reporter
-                .register_startup_checker(Arc::new(checker.clone()))
-                .await;
-        } else {
-            reporter
-                .register_readiness_checker(Arc::new(checker.clone()))
-                .await;
-        }
+        register_checker(&reporter, checker).await;
 
         registered_count += 1;
         tracing::info!(
@@ -312,7 +318,6 @@ pub async fn register_dependencies(
     Ok(registered_count)
 }
 
-/// Health checker for dependencies discovered via object-registry
 /// Health checker for dependencies discovered via object-registry
 #[derive(Clone)]
 pub struct DependencyHealthChecker {
@@ -575,6 +580,21 @@ fn parse_host_port(host_port: &str, default_port: u16) -> Result<(String, u16), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dependency_spec_parsing() {
+        let cases = [
+            ("db:service", Some(("db", ObjectType::ObjectTypeService, true))),
+            ("db:service:false", Some(("db", ObjectType::ObjectTypeService, false))),
+            ("db:actor:true", Some(("db", ObjectType::ObjectTypeActor, true))),
+            ("ts:tuplespace:yes", Some(("ts", ObjectType::ObjectTypeTuplespace, false))),
+            ("db", None),
+            ("db:queue", None),
+        ];
+        for (spec, expected) in cases {
+            assert_eq!(parse_dependency_spec(spec), expected, "{spec}");
+        }
+    }
 
     #[tokio::test]
     async fn test_dependency_checker() {

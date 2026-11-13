@@ -26,8 +26,8 @@
 //! - All gRPC service implementations
 //!
 //! ## Architecture
-//! ```
-//! plexspaces-core → plexspaces-services ← plexspaces-application
+//! ```text
+//! plexspaces-actor → plexspaces-services ← plexspaces-application
 //!                      ↑
 //!                      └── All service implementations
 //! ```
@@ -35,16 +35,18 @@
 //! ## Design Notes
 //! - All gRPC services consolidated here for easier management
 
+// Why: handlers return tonic::Status, which is large and is the error type tonic's service trait requires.
 #![allow(clippy::result_large_err)]
 
 pub mod release_runtime_registration;
 pub mod service_locator;
-pub mod service_wrappers;
+mod service_initialization;
 
 // Re-export ServiceLocatorImpl and related types
 /// Single source of truth: RequestContext from gRPC metadata (tenant/namespace propagation).
 pub use plexspaces_actor::{
-    apply_request_context_to_grpc_metadata, request_context_from_grpc_request,
+    apply_request_context_to_grpc_metadata, request_context_from_grpc_call,
+    request_context_from_grpc_request,
 };
 pub use service_locator::{ServiceLocatorImpl, ServiceStorage};
 // ActorFactory is now in core crate - use ServiceLocator methods directly:
@@ -53,7 +55,6 @@ pub use service_locator::{ServiceLocatorImpl, ServiceStorage};
 pub use plexspaces_actor::Service;
 // Re-export ServiceLocator trait from core (trait)
 pub use plexspaces_actor::ServiceLocator as ServiceLocatorTrait;
-pub use service_wrappers::*;
 
 // Type alias for convenience (ServiceLocatorImpl implements ServiceLocator trait)
 pub type ServiceLocator = ServiceLocatorImpl;
@@ -61,10 +62,11 @@ pub type ServiceLocator = ServiceLocatorImpl;
 // Service implementations
 pub mod actor_service;
 pub mod application_service;
-pub mod blob_service;
 pub mod dashboard_service;
 #[cfg(feature = "firecracker")]
 pub mod firecracker_service;
+pub mod host_metrics;
+pub mod keyvalue_service;
 pub mod metrics_service;
 pub mod node_address;
 pub mod node_registry;

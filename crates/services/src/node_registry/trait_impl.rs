@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+//
+// This file is part of PlexSpaces.
+//
+// PlexSpaces is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// PlexSpaces is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
+
+//! [`NodeRegistryTrait`] for [`NodeRegistry`]: a routing table over the `lookup` and `lifecycle`
+//! modules.
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use async_trait::async_trait;
+
+use plexspaces_actor::{NodeRegistryTrait, RequestContext, RequestContextExt};
+use plexspaces_proto::node::v1::{NodeCapacity, NodeRegistration};
+
+use super::ownership::{require_may_register, require_owner, CLUSTER_CAPABILITY};
+use super::registry::NodeRegistry;
+
+#[async_trait]
+impl NodeRegistryTrait for NodeRegistry {
+    async fn lookup_node(
+        &self,
+        _ctx: &RequestContext,
+        target: &str,
+    ) -> Result<Option<NodeRegistration>, Box<dyn std::error::Error + Send + Sync>> {
+        self.lookup_node_impl(target).await
+    }
+
+    async fn register_node(
+        &self,
+        ctx: &RequestContext,
+        mut registration: NodeRegistration,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        require_may_register(ctx, &registration)?;
+        if !ctx.is_system_admin() {
+            // A tenant's node never names the cluster whose namespace it is stored under.
+            registration.capabilities.remove(CLUSTER_CAPABILITY);
+        }
+        self.register_node_impl(registration).await
+    }
+
+    async fn unregister_node(
+        &self,
+        ctx: &RequestContext,
+        node_id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        require_owner(ctx, node_id)?;
+        self.unregister_node_impl(node_id).await
+    }
+
+    async fn list_nodes(
+        &self,
+        ctx: &RequestContext,
+        cluster: Option<&str>,
+        page_size: u32,
+        page_token: &str,
+    ) -> Result<(Vec<NodeRegistration>, String), Box<dyn std::error::Error + Send + Sync>> {
+        self.list_nodes_impl(ctx, cluster, page_size, page_token).await
+    }
+
+    async fn send_heartbeat(
+        &self,
+        ctx: &RequestContext,
+        node_id: &str,
+        capacity: Option<NodeCapacity>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        require_owner(ctx, node_id)?;
+        self.send_heartbeat_impl(node_id, capacity).await
+    }
+
+    fn start_gossip_protocol(&self) {
+        self.start_gossip_protocol_impl();
+    }
+
+    fn stop_gossip_protocol(&self) {
+        self.stop_gossip_protocol_impl();
+    }
+
+    fn is_gossip_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    async fn kickoff_seed_reconcile_ping(
+        &self,
+        node_id: String,
+        node_address: String,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.kickoff_seed_reconcile_ping_background(node_id, node_address);
+        Ok(())
+    }
+
+    async fn cache_stats(&self) -> (usize, usize, Duration) {
+        let cache = self.cache.read().await;
+        let cache_size = cache.len();
+        let hits = self.cache_hits.load(Ordering::Relaxed) as usize;
+        (cache_size, hits, self.config.cache_ttl)
+    }
+}

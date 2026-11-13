@@ -8,7 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 WASM_FILE="$SCRIPT_DIR/storefront_actor.wasm"
-HTTP_PORT="${1:-8091}"
+HTTP_PORT="${1:-${HTTP_PORT:-8091}}"
 
 export CARGO_TARGET_DIR="$WORKSPACE_DIR/target"
 GREEN='\033[0;32m'

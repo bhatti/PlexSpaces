@@ -135,19 +135,26 @@ EXPOSE 8000
 # Env vars take precedence over YAML values.
 
 # Core node config
-ENV PLEXSPACES_RELEASE_CONFIG=/app/config/release.yaml
+ENV PLEXSPACES_RELEASE_CONFIG_PATH=/app/config/release.yaml
 ENV PLEXSPACES_NODE_ID=node1
 ENV PLEXSPACES_LISTEN_ADDR=0.0.0.0:8000
 ENV PLEXSPACES_BASE_DIR=/app/data
 
-# Auth — set AUTH_ENABLED=true to use release-auth.yaml
-# AUTH_ENABLED is used by scripts/server.sh; for Docker use PLEXSPACES_DISABLE_AUTH
+# LOCAL-DEVELOPMENT DEFAULT, NOT FOR SHARED OR PRODUCTION USE: authentication is OFF, so every
+# caller that can reach the port is an administrator of every tenant. A container binds
+# 0.0.0.0, and the node refuses disabled auth on a non-loopback address unless the second
+# variable opts in. Deployments override both and supply a key:
+#   docker-compose.yml  sets PLEXSPACES_DISABLE_AUTH=0 and mounts the ES256 key read-only
+#   k8s/*.yaml          set PLEXSPACES_DISABLE_AUTH=0 and mount the plexspaces-jwt Secret
+# Equivalent for `docker run`: -e PLEXSPACES_DISABLE_AUTH=0 -e PLEXSPACES_JWT_PRIVATE_KEY_FILE=...
+# -v /host/jwt-es256.pem:/app/jwt/jwt-es256.pem:ro (see docs/installation.md).
 ENV PLEXSPACES_DISABLE_AUTH=1
+ENV PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1
 
-# JWT auth (required when PLEXSPACES_DISABLE_AUTH=0)
-# ENV PLEXSPACES_JWT_SECRET=change-me-in-production
-
-# mTLS for node-to-node communication (auto-generated if certs dir mounted)
+# mTLS paths for node-to-node communication. The release config wins: a path set under
+# runtime.security.mtls is used and these variables only fill what the file leaves blank.
+# Certificates are generated into the certs directory only when the config sets
+# auto_generate_certs: true.
 # ENV PLEXSPACES_MTLS_CA_CERT=/app/certs/ca.crt
 # ENV PLEXSPACES_MTLS_SERVER_CERT=/app/certs/server.crt
 # ENV PLEXSPACES_MTLS_SERVER_KEY=/app/certs/server.key
@@ -156,14 +163,17 @@ ENV PLEXSPACES_DISABLE_AUTH=1
 # Configure in release-auth.yaml; override secret via env var:
 # ENV PLEXSPACES_OIDC_CLIENT_SECRET=
 
-# Database backends (override connection strings from release.yaml)
-# ENV PLEXSPACES_POSTGRES_URL=postgres://user:pass@host:5432/db
+# Database backends. PLEXSPACES_DATABASE_URL replaces the shared database URL.
+# - The image's default release.yaml sets no per-service providers, so locks and key-value
+#   follow the shared database, and PLEXSPACES_REDIS_URL switches locks and channels to Redis.
+# - config/release.yaml (the file docker-compose.yml mounts) sets locks_provider,
+#   keyvalue_provider and tuplespace_provider explicitly, to SQLite files under /app/data.
+#   There PLEXSPACES_DATABASE_URL does NOT move them and PLEXSPACES_REDIS_URL only switches the
+#   channel provider; choose them with LOCKS_BACKEND, KEYVALUE_BACKEND, TUPLESPACE_BACKEND and
+#   CHANNEL_BACKEND. With a Postgres shared database the node logs a warning naming every
+#   family still on a node-local SQLite file.
+# ENV PLEXSPACES_DATABASE_URL=postgres://user:pass@host:5432/db
 # ENV PLEXSPACES_REDIS_URL=redis://host:6379
-
-# Backend selection (sqlite|postgres|redis|dynamodb|kafka|nats)
-# ENV CHANNEL_BACKEND=sqlite
-# ENV KEYVALUE_BACKEND=sql
-# ENV TUPLESPACE_BACKEND=sql
 
 # Observability
 ENV RUST_LOG=warn
@@ -171,5 +181,10 @@ ENV RUST_LOG=warn
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD grpc_health_probe -addr=:8000 -service=readiness || nc -z localhost 8000 || exit 1
 
-ENTRYPOINT ["plexspaces", "start"]
-CMD ["--node-id", "node1", "--listen-addr", "0.0.0.0:8000", "--release-config", "/app/config/release.yaml"]
+# The shell expands the variables at start (an exec-form CMD never does, so the node would have
+# been called "${PLEXSPACES_NODE_ID}"), and `exec` keeps the node as PID 1 for signal handling.
+# Change the node id, address or config path with the PLEXSPACES_NODE_ID,
+# PLEXSPACES_LISTEN_ADDR and PLEXSPACES_RELEASE_CONFIG_PATH variables; arguments after the image
+# name are appended, so passing --node-id, --listen-addr or --release-config again duplicates the
+# entrypoint's own flag: set the variables instead.
+ENTRYPOINT ["/bin/sh", "-c", "exec plexspaces start --node-id \"${PLEXSPACES_NODE_ID}\" --listen-addr \"${PLEXSPACES_LISTEN_ADDR}\" --release-config \"${PLEXSPACES_RELEASE_CONFIG_PATH}\" \"$@\"", "plexspaces"]

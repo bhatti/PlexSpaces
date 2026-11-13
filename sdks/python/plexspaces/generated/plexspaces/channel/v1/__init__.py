@@ -39,9 +39,10 @@ class ChannelProvider(betterproto.Enum):
 
     REDIS = 1
     """
-    Redis Streams for distributed messaging
-     - Persistent, survives crashes
-     - Consumer groups for load balancing
+    Redis for distributed queues and pub/sub
+     - Queue: sorted sets + Lua scripts with visibility-timeout leases (competing consumers,
+       ack/nack, redelivery, dead-lettering); persistent, survives crashes
+     - Pub/sub: real Redis PUBLISH/SUBSCRIBE fan-out (not stored)
      - Cross-node communication
     """
 
@@ -49,6 +50,8 @@ class ChannelProvider(betterproto.Enum):
     """
     Kafka for high-throughput distributed streaming
      - Durable, partitioned, replicated
+     - One consumer per topic: unacked records are redelivered when the channel is reopened
+       (no visibility timeout, no competing consumers on one topic)
      - Horizontal scalability
      - Cross-node, cross-datacenter
     """
@@ -113,13 +116,40 @@ class ChannelProvider(betterproto.Enum):
 
 
 class DeliveryGuarantee(betterproto.Enum):
-    """Channel delivery semantics"""
+    """
+    Channel delivery semantics.
+
+     Queue contract of every provider that supports acknowledgement (SQLite, PostgreSQL, Redis,
+     SQS, Kafka, and in-memory channels configured for AT_LEAST_ONCE):
+       - receive/try_receive CLAIM each returned message for `ChannelConfig.visibility_timeout`.
+         A claimed message is invisible to other consumers, so any number of competing consumers
+         may read one channel and each message goes to one of them at a time.
+       - ack deletes the message.
+       - nack(requeue = true) makes it visible again immediately (or after the given delay on
+         providers that support it) and increments delivery_count.
+       - nack(requeue = false), or a nack/expiry when delivery_count has reached the retry budget
+         (retry_policy.max_attempts, default 3), dead-letters the message when dlq_enabled and
+         drops it otherwise.
+       - A claim that is neither acked nor nacked expires after the visibility timeout; the
+         message becomes visible again with delivery_count + 1 (same retry-budget rule).
+       - ack/nack of a message with no live claim (unknown, already settled, or expired) fails
+         with CHANNEL_ERROR_MESSAGE_NOT_FOUND.
+       - Ordering inside a channel is best-effort FIFO; redelivered messages return to their
+         original position where the provider allows it.
+     Redelivery means consumers must be idempotent.
+    """
 
     AT_MOST_ONCE = 0
-    """At-most-once: Fire and forget, may lose messages"""
+    """
+    At-most-once: Fire and forget, may lose messages. The in-memory provider hands the message
+     over without a claim (receive consumes it; ack/nack are no-ops).
+    """
 
     AT_LEAST_ONCE = 1
-    """At-least-once: Retries until acknowledged, may duplicate"""
+    """
+    At-least-once: Claim with visibility timeout, redelivery until acknowledged, may duplicate.
+     All durable queue providers always behave this way regardless of this setting.
+    """
 
     EXACTLY_ONCE = 2
     """Exactly-once: Deduplication, no retries needed (Kafka only)"""
@@ -163,6 +193,11 @@ class ChannelErrorCode(betterproto.Enum):
     CHANNEL_ERROR_ALREADY_EXISTS = 7
     """Channel with this name already exists"""
 
+    CHANNEL_ERROR_NOT_SUPPORTED = 8
+    """
+    The backend does not implement the requested capability (for example dead-lettering)
+    """
+
 
 class KafkaConfigCompressionType(betterproto.Enum):
     """Compression type"""
@@ -192,7 +227,11 @@ class ChannelConfig(betterproto.Message):
     """Channel configuration"""
 
     name: str = betterproto.string_field(1)
-    """Unique channel name/topic"""
+    """
+    Channel name, unique within the (tenant, namespace) the channel is created for.
+     Backend names (Redis keys, topics, subjects, queues, SQL rows) are derived from
+     tenant + namespace + name, never from the bare name.
+    """
 
     provider: "ChannelProvider" = betterproto.enum_field(2)
     """Provider type (in-memory, Redis, Kafka, etc.)"""
@@ -200,8 +239,8 @@ class ChannelConfig(betterproto.Message):
     capacity: int = betterproto.uint64_field(3)
     """
     Capacity (0 = unbounded, >0 = bounded)
-     - In-memory: buffer size
-     - Redis: stream max length
+     - In-memory: bounds unsettled messages (waiting + claimed); senders block when full
+     - Redis: use RedisConfig.max_length
      - Kafka: batch size hint
     """
 
@@ -235,11 +274,19 @@ class ChannelConfig(betterproto.Message):
 
     dlq_enabled: bool = betterproto.bool_field(23)
     """
-    Enable Dead Letter Queue (DLQ) for failed messages (default: true)
+    Enable Dead Letter Queue (DLQ) for failed messages (default: false)
      When enabled, messages that fail max_retries times are sent to DLQ
      When disabled, messages are dropped after max_retries failures
-     Only applies to channels that support DLQ (Redis, Kafka, etc.)
-     InMemory channels ignore this (no retry/DLQ support)
+     Channel creation fails with InvalidConfiguration for providers that cannot
+     dead-letter (see ChannelCapabilities in the Rust crate).
+    """
+
+    visibility_timeout: timedelta = betterproto.message_field(24)
+    """
+    How long a received message stays claimed (invisible to other consumers) before it becomes
+     visible again for redelivery. Unset or zero = 30 seconds. Must be between 1 second and
+     12 hours (the SQS limit) when set; channel creation fails otherwise. See DeliveryGuarantee
+     for the full claim/ack/nack contract. Ignored by providers without acknowledgement.
     """
 
 
@@ -263,19 +310,21 @@ class RedisConfig(betterproto.Message):
     """Redis connection URL"""
 
     stream_key: str = betterproto.string_field(2)
-    """Stream key (channel name in Redis)"""
-
-    consumer_group: str = betterproto.string_field(3)
-    """Consumer group name (for load balancing)"""
-
-    consumer_name: str = betterproto.string_field(4)
-    """Consumer name (unique per worker)"""
+    """
+    Key name in place of the channel name (never bypasses tenant/namespace scoping)
+    """
 
     max_length: int = betterproto.uint64_field(5)
-    """Maximum stream length (MAXLEN in Redis)"""
+    """
+    Maximum number of unsettled (waiting + claimed) messages; send fails with
+     CHANNEL_ERROR_FULL beyond it. 0 = unbounded.
+    """
 
     claim_timeout: timedelta = betterproto.message_field(6)
-    """Claim timeout for failed consumers"""
+    """
+    How long a blocking receive waits for a message before returning an empty batch
+     (default 5s). The visibility timeout of claims is ChannelConfig.visibility_timeout.
+    """
 
     pool_size: int = betterproto.uint32_field(7)
     """Connection pool size"""
@@ -323,14 +372,6 @@ class SqliteConfig(betterproto.Message):
 
     wal_mode: bool = betterproto.bool_field(3)
     """Enable WAL mode for better concurrency (default: true)"""
-
-    cleanup_acked: bool = betterproto.bool_field(4)
-    """Cleanup old messages after ack (default: true)"""
-
-    cleanup_age_seconds: int = betterproto.uint64_field(5)
-    """
-    Maximum age for acked messages before cleanup (in seconds, 0 = no cleanup)
-    """
 
 
 @dataclass(eq=False, repr=False)
@@ -432,13 +473,13 @@ class ChannelStats(betterproto.Message):
     """Messages failed"""
 
     avg_latency_us: int = betterproto.uint64_field(7)
-    """Average latency (microseconds)"""
-
-    throughput: float = betterproto.double_field(8)
-    """Current throughput (messages/second)"""
+    """
+    Mean duration of send operations observed by this channel instance (microseconds).
+     0 until the first send completes.
+    """
 
     backend_stats: Dict[str, str] = betterproto.map_field(
-        9, betterproto.TYPE_STRING, betterproto.TYPE_STRING
+        8, betterproto.TYPE_STRING, betterproto.TYPE_STRING
     )
     """Backend-specific stats"""
 

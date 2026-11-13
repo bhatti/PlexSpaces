@@ -43,6 +43,18 @@ from .shard_types import (
     MapShardGroupRequest,
     BulkUpdateShardGroupRequest,
 )
+from .registry_wire import (
+    DiscoverPage,
+    registry_health_status_name,
+    registry_object_type_value,
+    encode_registry_register_request,
+    encode_registry_unregister_request,
+    encode_registry_lookup_request,
+    encode_registry_heartbeat_request,
+    encode_registry_discover_request,
+    decode_registry_lookup_response,
+    decode_registry_discover_response,
+)
 from .proto_wire import (
     encode_write_request,
     encode_read_request,
@@ -662,7 +674,11 @@ class _MockHost:
         })
 
     def barrier_shard_group(self, request_json: str) -> str:
+        request = json.loads(request_json)
         return json.dumps({
+            "round": request.get("round") or 1,
+            "arrived_shards": 0,
+            "missing_shard_ids": [],
             "shard_responses": [],
             "stats": {"shards_queried": 0, "shards_responded": 0, "shards_failed": 0},
         })
@@ -819,7 +835,8 @@ class _MockHost:
 
     def registry_register(self, ctx: str, object_id: str, object_type: str, grpc_address: str,
                           object_category: Optional[str], capabilities: List[str],
-                          labels: List[str]) -> str:
+                          labels: List[str], alias: str = "") -> str:
+        # Single-tenant: the real host keys registrations by tenant, namespace, type and id.
         if not hasattr(self, "_registry"):
             self._registry: Dict[str, Any] = {}
         self._registry[object_id] = {
@@ -830,6 +847,7 @@ class _MockHost:
             "capabilities": capabilities,
             "labels": labels,
             "health_status": "healthy",
+            "alias": alias,
         }
         return ""
 
@@ -853,20 +871,32 @@ class _MockHost:
         return "null"
 
     def registry_discover(self, ctx: str, object_type: Optional[str], object_category: Optional[str],
-                          capabilities: List[str], labels: List[str], health_status: Optional[str],
-                          offset: int, limit: int) -> str:
-        if not hasattr(self, "_registry"):
-            return "[]"
-        results = []
-        for reg in self._registry.values():
+                          capabilities: List[str], labels: List[str], health_statuses: List[str],
+                          page_token: str, page_size: int) -> str:
+        """Mirror the host's paging contract: results ordered by key, the token is the
+        offset of the next match, page_size 0 means the host default of 100."""
+        matches = []
+        for reg in getattr(self, "_registry", {}).values():
             if object_type and reg.get("object_type") != object_type:
                 continue
             if object_category and reg.get("object_category") != object_category:
                 continue
-            if health_status and reg.get("health_status") != health_status:
+            if health_statuses and reg.get("health_status") not in health_statuses:
                 continue
-            results.append(reg)
-        return json.dumps(results[offset:offset + limit])
+            matches.append(reg)
+        matches.sort(key=lambda r: (r.get("object_type", ""), r["object_id"]))
+        start = int(page_token) if page_token else 0
+        # Like the host: the default is 100 and a larger page is clamped to 1000.
+        end = start + min(page_size if page_size > 0 else 100, 1000)
+        more = end < len(matches)
+        page = matches[start:end]
+        return json.dumps({
+            "registrations": page,
+            "next_page_token": str(end) if more else "",
+            "has_more": more,
+            # The size of this page, as in the host, not of all matches.
+            "total_count": len(page),
+        })
 
     def registry_heartbeat(self, ctx: str, object_type: str, object_id: str) -> str:
         return ""
@@ -1338,6 +1368,14 @@ class Registry:
     Enables actors to register themselves and discover other actors,
     services, and nodes by type, category, capabilities, or alias.
 
+    Object types are the lowercase names ("actor", "tuplespace", "service", "vm",
+    "application", "workflow", "node", "process_group") or the exact proto names
+    ("OBJECT_TYPE_ACTOR", ...); anything else raises ValueError before the host is called.
+
+    ``discover`` returns one ``DiscoverPage`` and the host caps a page (100 by default,
+    1000 at most), so a result with ``has_more`` set is incomplete. Use ``discover_all``
+    to collect every match.
+
     Example::
 
         from plexspaces import host
@@ -1350,8 +1388,17 @@ class Registry:
         if reg:
             actor_grpc = reg["grpc_address"]
 
-        # Discover all actors of a given category
-        actors = host.registry.discover(ctx, object_type="actor", object_category="GenServer")
+        # Discover every actor of a given category, following page tokens
+        actors = host.registry.discover_all(ctx, object_type="actor", object_category="GenServer")
+
+        # One page, with truncation visible
+        page = host.registry.discover(ctx, object_type="actor", page_size=50)
+        if page.has_more:
+            next_page = host.registry.discover(
+                ctx, object_type="actor", page_size=50, page_token=page.next_page_token)
+
+    Outside a WASM host the methods run against an in-memory single-tenant mock: it ignores
+    tenant_id and namespace and pages by offset, but returns the same ``DiscoverPage`` shape.
     """
 
     def register(
@@ -1363,37 +1410,45 @@ class Registry:
         object_category: Optional[str] = None,
         capabilities: Optional[List[str]] = None,
         labels: Optional[List[str]] = None,
+        tenant_id: str = "",
+        namespace: str = "",
+        alias: str = "",
     ) -> None:
         """Register an object in the registry."""
+        registry_object_type_value(object_type)
         h = _get_registry()
         if _registry_impl is not None:
-            # Real WIT path: single JSON-encoded payload argument.
-            req = {
+            h.register(encode_registry_register_request({
                 "object_id": object_id,
                 "object_type": object_type,
                 "grpc_address": grpc_address,
-                "object_category": object_category or "",
-                "capabilities": capabilities or [],
-                "labels": labels or [],
-            }
-            h.register(_to_payload_bytes(json.dumps(req)))
+                "object_category": object_category,
+                "capabilities": capabilities,
+                "labels": labels,
+                "tenant_id": tenant_id,
+                "namespace": namespace,
+                "alias": alias,
+            }))
         else:
             ctx_json = json.dumps(ctx) if not isinstance(ctx, str) else ctx
             fn = getattr(h, "registry_register", None)
             if fn is None:
                 raise RuntimeError("registry.register not available")
             result = fn(ctx_json, object_id, object_type, grpc_address,
-                        object_category, capabilities or [], labels or [])
+                        object_category, capabilities or [], labels or [], alias)
             result_str = result or ""
             if isinstance(result_str, str) and result_str.startswith("ERROR:"):
                 raise RuntimeError(result_str)
 
-    def unregister(self, ctx: Any, object_type: str, object_id: str) -> None:
+    def unregister(
+        self, ctx: Any, object_type: str, object_id: str, tenant_id: str = "", namespace: str = "",
+    ) -> None:
         """Unregister an object from the registry."""
+        registry_object_type_value(object_type)
         h = _get_registry()
         if _registry_impl is not None:
-            req = {"object_type": object_type, "object_id": object_id}
-            h.unregister(_to_payload_bytes(json.dumps(req)))
+            h.unregister(encode_registry_unregister_request(
+                object_id, object_type, tenant_id, namespace))
         else:
             ctx_json = json.dumps(ctx) if not isinstance(ctx, str) else ctx
             fn = getattr(h, "registry_unregister", None)
@@ -1404,13 +1459,15 @@ class Registry:
             if isinstance(result_str, str) and result_str.startswith("ERROR:"):
                 raise RuntimeError(result_str)
 
-    def lookup(self, ctx: Any, object_type: str, object_id: str) -> Optional[Dict[str, Any]]:
+    def lookup(
+        self, ctx: Any, object_type: str, object_id: str, tenant_id: str = "", namespace: str = "",
+    ) -> Optional[Dict[str, Any]]:
         """Look up an object by ID. Returns the registration dict or None; raises on errors."""
+        registry_object_type_value(object_type)
         h = _get_registry()
         if _registry_impl is not None:
-            req = {"object_type": object_type, "object_id": object_id}
-            raw = h.lookup(_to_payload_bytes(json.dumps(req)))
-            result = _from_payload_bytes(raw) if isinstance(raw, (bytes, bytearray)) else (raw or "null")
+            return decode_registry_lookup_response(bytes(h.lookup(
+                encode_registry_lookup_request(object_id, object_type, tenant_id, namespace)) or b""))
         else:
             ctx_json = json.dumps(ctx) if not isinstance(ctx, str) else ctx
             fn = getattr(h, "registry_lookup", None)
@@ -1430,8 +1487,7 @@ class Registry:
         h = _get_registry()
         if _registry_impl is not None:
             # WIT: lookup-by-alias takes a plain string (not a payload).
-            raw = h.lookup_by_alias(alias)
-            result = _from_payload_bytes(raw) if isinstance(raw, (bytes, bytearray)) else (raw or "null")
+            return decode_registry_lookup_response(bytes(h.lookup_by_alias(alias) or b""))
         else:
             ctx_json = json.dumps(ctx) if not isinstance(ctx, str) else ctx
             fn = getattr(h, "registry_lookup_by_alias", None)
@@ -1454,46 +1510,90 @@ class Registry:
         capabilities: Optional[List[str]] = None,
         labels: Optional[List[str]] = None,
         health_status: Optional[str] = None,
-        offset: int = 0,
-        limit: int = 100,
-    ) -> List[Dict[str, Any]]:
-        """Discover objects with optional filtering. Returns list of registration dicts."""
+        page_size: int = 0,
+        tenant_id: str = "",
+        namespace: str = "",
+        page_token: str = "",
+        health_statuses: Optional[List[str]] = None,
+    ) -> DiscoverPage:
+        """Discover one page of objects with optional filtering.
+
+        ``health_status`` and ``health_statuses`` use the lowercase names ("healthy",
+        "degraded", "dead", "starting", "stopping", "unknown") or the exact proto names
+        ("HEALTH_STATUS_HEALTHY", ...); an object matches if its status is in their union.
+        ``page_size`` 0 selects the host default (100; the host clamps a larger value to 1000).
+        Pass the previous page's ``next_page_token`` as ``page_token`` for the next page.
+        """
+        if object_type:
+            registry_object_type_value(object_type)
         h = _get_registry()
         if _registry_impl is not None:
-            req: Dict[str, Any] = {"offset": offset, "limit": limit}
-            if object_type is not None:
-                req["object_type"] = object_type
-            if object_category is not None:
-                req["object_category"] = object_category
-            if capabilities:
-                req["capabilities"] = capabilities
-            if labels:
-                req["labels"] = labels
-            if health_status is not None:
-                req["health_status"] = health_status
-            raw = h.discover(_to_payload_bytes(json.dumps(req)))
-            result = _from_payload_bytes(raw) if isinstance(raw, (bytes, bytearray)) else (raw or "[]")
-        else:
-            ctx_json = json.dumps(ctx) if not isinstance(ctx, str) else ctx
-            fn = getattr(h, "registry_discover", None)
-            if fn is None:
-                raise RuntimeError("registry.discover not available")
-            result = fn(ctx_json, object_type, object_category, capabilities or [],
-                        labels or [], health_status, offset, limit) or "[]"
+            return decode_registry_discover_response(bytes(h.discover(
+                encode_registry_discover_request(
+                    object_type=object_type,
+                    object_category=object_category,
+                    capabilities=capabilities,
+                    labels=labels,
+                    health_status=health_status,
+                    page_size=page_size,
+                    tenant_id=tenant_id,
+                    namespace=namespace,
+                    page_token=page_token,
+                    health_statuses=health_statuses,
+                )) or b""))
+        statuses = [registry_health_status_name(s)
+                    for s in ([health_status] if health_status else []) + list(health_statuses or [])]
+        ctx_json = json.dumps(ctx) if not isinstance(ctx, str) else ctx
+        fn = getattr(h, "registry_discover", None)
+        if fn is None:
+            raise RuntimeError("registry.discover not available")
+        result = fn(ctx_json, object_type, object_category, capabilities or [],
+                    labels or [], statuses, page_token, page_size) or "{}"
         if isinstance(result, str) and result.startswith("ERROR:"):
             raise RuntimeError(result)
         try:
             parsed = json.loads(result)
-            return parsed if isinstance(parsed, list) else []
         except (json.JSONDecodeError, TypeError):
-            return []
+            return DiscoverPage()
+        if not isinstance(parsed, dict):
+            return DiscoverPage()
+        return DiscoverPage(
+            registrations=parsed.get("registrations") or [],
+            next_page_token=parsed.get("next_page_token") or "",
+            has_more=bool(parsed.get("has_more")),
+            total_count=int(parsed.get("total_count") or 0),
+        )
 
-    def heartbeat(self, ctx: Any, object_type: str, object_id: str) -> None:
+    def discover_all(self, ctx: Any, max_pages: int = 100, **filters: Any) -> List[Dict[str, Any]]:
+        """Collect every match by following ``next_page_token`` until the host reports none.
+
+        ``filters`` are the keyword arguments of ``discover`` (including ``page_size``, the
+        size of each page). Raises RuntimeError rather than return a truncated list when
+        more than ``max_pages`` pages remain, which bounds a runaway or looping host.
+        """
+        if "page_token" in filters:
+            raise TypeError("discover_all manages page_token itself")
+        out: List[Dict[str, Any]] = []
+        page_token = ""
+        for _ in range(max_pages):
+            page = self.discover(ctx, page_token=page_token, **filters)
+            out.extend(page.registrations)
+            if not page.next_page_token:
+                if page.has_more:
+                    raise RuntimeError("registry.discover_all: has_more set without a next_page_token")
+                return out
+            page_token = page.next_page_token
+        raise RuntimeError(f"registry.discover_all: more than {max_pages} pages; narrow the filters")
+
+    def heartbeat(
+        self, ctx: Any, object_type: str, object_id: str, tenant_id: str = "", namespace: str = "",
+    ) -> None:
         """Update the heartbeat for a registered object."""
+        registry_object_type_value(object_type)
         h = _get_registry()
         if _registry_impl is not None:
-            req = {"object_type": object_type, "object_id": object_id}
-            h.heartbeat(_to_payload_bytes(json.dumps(req)))
+            h.heartbeat(encode_registry_heartbeat_request(
+                object_id, object_type, tenant_id, namespace))
         else:
             ctx_json = json.dumps(ctx) if not isinstance(ctx, str) else ctx
             fn = getattr(h, "registry_heartbeat", None)
@@ -2266,22 +2366,21 @@ class Host:
 
     def lock_acquire(
         self,
-        tenant_id: str,
-        namespace: str,
         holder_id: str,
         lock_name: str,
         lease_duration_secs: int = 30,
         timeout_ms: int = 0,
     ) -> str:
-        """Acquire a distributed lock. Returns JSON string with lock details."""
+        """Acquire a distributed lock. Returns JSON string with lock details.
+
+        Locks are scoped to the tenant the actor was deployed under; the guest cannot choose one.
+        """
         result = _get_host_locks().lock_acquire(holder_id, lock_name, lease_duration_secs, timeout_ms)
         return _decode_lock_payload(bytes(result) if result else b"")
 
     def lock_release(
         self,
         lock_id: str,
-        tenant_id: str,
-        namespace: str,
         holder_id: str,
         lock_version: str,
     ) -> None:
@@ -2291,8 +2390,6 @@ class Host:
     def lock_renew(
         self,
         lock_id: str,
-        tenant_id: str,
-        namespace: str,
         holder_id: str,
         lock_version: str,
         lease_duration_secs: int = 30,

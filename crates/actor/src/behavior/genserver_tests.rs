@@ -23,7 +23,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use crate::core::{Actor, ActorContext, BehaviorContext, BehaviorError, BehaviorType};
+    use crate::{Actor, ActorContext, BehaviorError, BehaviorType};
     use plexspaces_proto::common::v1::Message;
     use std::sync::Arc;
     use ulid::Ulid;
@@ -49,7 +49,7 @@ mod tests {
     struct Counter {
         value: i32,
         call_count: usize,
-        // Note: cast_count removed (Phase 2 cleanup - GenServer doesn't handle events)
+        // Note: cast_count removed
     }
 
     impl Counter {
@@ -137,7 +137,7 @@ mod tests {
             Ok(())
         }
 
-        // Note: handle_event removed from GenServerBehavior (Phase 2 cleanup)
+        // Note: handle_event removed from GenServerBehavior
         // For events, use GenEvent instead
     }
 
@@ -145,9 +145,9 @@ mod tests {
     async fn create_test_context_and_message(
         mut message: Message,
         correlation_id: Option<String>,
-    ) -> (Arc<ActorContext>, Message, Arc<plexspaces_mailbox::Mailbox>) {
-        use crate::core::{ActorId, ActorRef};
-        use plexspaces_mailbox::{Mailbox, MailboxConfig};
+    ) -> (Arc<ActorContext>, Message, Arc<plexspaces_channel::mailbox::Mailbox>) {
+        use crate::ActorId;
+        use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 
         // Create a mailbox for the reply channel
         let (mailbox_inner, _receiver) =
@@ -157,7 +157,7 @@ mod tests {
         let mailbox = Arc::new(mailbox_inner);
 
         let node_id = "test-node".to_string();
-        let service_locator: Arc<dyn crate::core::ServiceLocator> =
+        let service_locator: Arc<dyn crate::ServiceLocator> =
             Arc::new(crate::TestServiceLocatorStub::new());
         let actor_id = ActorId::new(
             "test-genserver".to_string(),
@@ -167,7 +167,7 @@ mod tests {
         )
         .expect("genserver test actor id should be valid");
         let self_ref =
-            ActorRef::new(actor_id).expect("genserver test ActorContext self_ref should be valid");
+            crate::ServiceTraitsActorRef::new(actor_id).expect("genserver test ActorContext self_ref should be valid");
 
         // Create context with ServiceLocator and spawned-actor self_ref.
         let ctx = Arc::new(

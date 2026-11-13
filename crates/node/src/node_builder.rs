@@ -66,6 +66,7 @@ pub struct NodeBuilder {
     config: NodeConfig,
     release_spec: Option<ReleaseSpec>,
     disable_auth: bool,
+    clock: std::sync::Arc<dyn plexspaces_common::Clock>,
 }
 
 impl NodeBuilder {
@@ -87,6 +88,7 @@ impl NodeBuilder {
             config,
             release_spec: None,
             disable_auth: false,
+            clock: std::sync::Arc::new(plexspaces_common::SystemClock),
         }
     }
 
@@ -405,6 +407,14 @@ impl NodeBuilder {
         self
     }
 
+    /// Use `clock` as the node's time source (default: the system clock).
+    ///
+    /// Tests inject a `ManualClock` to move virtual actor idle time without waiting.
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn plexspaces_common::Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
     /// Build the node with the configured options
     ///
     /// ## Returns
@@ -435,7 +445,7 @@ impl NodeBuilder {
     /// ```
     pub async fn build(self) -> Node {
         let disable_auth = self.disable_auth;
-        let node = Node::new(self.node_id, self.config);
+        let node = Node::new_with_clock(self.node_id, self.config, self.clock);
 
         // Set release_spec if provided explicitly.
         // Test builds must remain independent from the caller's current working directory, so
@@ -473,9 +483,7 @@ impl NodeBuilder {
         // it here from `listen_addr` for tests and embedded nodes.
         if let Some(registry) = node.service_locator().actor_registry().await {
             registry
-                .set_local_listen_addr(plexspaces_common::dialable_node_address(
-                    node.config().listen_addr.trim(),
-                ))
+                .set_local_listen_addr(plexspaces_common::advertised_grpc_address(node.config()))
                 .await;
         }
 
@@ -484,14 +492,13 @@ impl NodeBuilder {
         // these; here we register the plain gRPC clients which are sufficient for tests
         // and embedded nodes that do not need WebSocket thin-client support.
         {
-            use plexspaces_actor::{
-                GrpcActorTransportClient, GrpcNodeTransportClient, InitializableServiceLocator,
-            };
+            use plexspaces_actor::InitializableServiceLocator;
 
             let sl = node.service_locator();
-            let sl_trait: std::sync::Arc<dyn plexspaces_actor::ServiceLocator> = sl.clone();
-            let grpc_actor = std::sync::Arc::new(GrpcActorTransportClient::new(sl_trait.clone()));
-            let grpc_node = std::sync::Arc::new(GrpcNodeTransportClient::new(sl_trait));
+            let (grpc_actor, grpc_node) = sl
+                .grpc_transport_clients()
+                .await
+                .expect("gRPC transport needs the services created by initialize_services");
             sl.register_actor_transport_client(
                 grpc_actor as std::sync::Arc<dyn plexspaces_service_traits::ActorTransportClient>,
             )
@@ -554,9 +561,15 @@ fn normalize_shared_db_connection_string(connection_string: String) -> String {
 mod tests {
     use super::*;
 
+    use plexspaces_test_utils::test_db::TestDb;
+
     #[tokio::test]
     async fn test_node_builder_with_defaults() {
-        let node = NodeBuilder::new(NodeId::new("test-node")).build().await;
+        let test_db = TestDb::new();
+        let node = NodeBuilder::new(NodeId::new("test-node"))
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await;
 
         assert_eq!(node.id().as_str(), "test-node");
         // Verify default config.  heartbeat_interval_ms is 0 until config_manager::initialize()
@@ -570,7 +583,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_builder_with_listen_addr() {
+        let test_db = TestDb::new();
         let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_listen_addr("127.0.0.1:8080")
             .build()
             .await;
@@ -580,7 +595,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_builder_with_max_connections() {
+        let test_db = TestDb::new();
         let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_max_connections(200)
             .build()
             .await;
@@ -590,7 +607,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_builder_with_heartbeat_interval() {
+        let test_db = TestDb::new();
         let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_heartbeat_interval_ms(10000)
             .build()
             .await;
@@ -600,7 +619,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_builder_with_clustering() {
+        let test_db = TestDb::new();
         let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_clustering_enabled(false)
             .build()
             .await;
@@ -610,7 +631,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_builder_with_metadata() {
+        let test_db = TestDb::new();
         let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_metadata("environment", "production")
             .with_metadata("region", "us-east-1")
             .build()
@@ -623,7 +646,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_builder_fluent_api() {
+        let test_db = TestDb::new();
         let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_listen_addr("0.0.0.0:8000")
             .with_max_connections(150)
             .with_heartbeat_interval_ms(7500)
@@ -642,8 +667,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_builder_with_node_id() {
+        let test_db = TestDb::new();
         let node_id = NodeId::new("custom-node-id");
-        let node = NodeBuilder::new(node_id).build().await;
+        let node = NodeBuilder::new(node_id)
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await;
 
         assert_eq!(node.id().as_str(), "custom-node-id");
     }
@@ -704,7 +733,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_builder_with_redis_backends() {
+        let test_db = TestDb::new();
         let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_redis_backends()
             .build()
             .await;
@@ -724,7 +755,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_builder_with_postgres_backends() {
+        let test_db = TestDb::new();
         let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_postgres_backends()
             .build()
             .await;
@@ -750,7 +783,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_node_builder_with_sqlite_journaling() {
+        let test_db = TestDb::new();
         let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
             .with_sqlite_journaling()
             .build()
             .await;

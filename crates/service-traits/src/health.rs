@@ -92,7 +92,6 @@ pub trait HealthReporter: Send + Sync {
     async fn get_service_status(&self, service_name: &str) -> ServingStatus;
     async fn get_all_service_statuses(&self) -> std::collections::HashMap<String, ServingStatus>;
     async fn is_shutting_down(&self) -> bool;
-    async fn update_in_flight_requests(&self, count: u64);
 
     /// Check if node is ready (readiness probe).
     async fn is_ready(&self) -> bool;

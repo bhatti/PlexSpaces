@@ -1,6 +1,4 @@
-name = "go-ws-chat-room"
 version = "1.0.0"
-tenant_id = "default"
 seed_nodes = []
 
 [supervisor]
@@ -30,4 +28,3 @@ facets = [
   { type = "reminder", priority = 80, config = {} }
 ]
 
-tenant_id = "default"

@@ -17,7 +17,7 @@ async fn actor_registry_tell_local_actor_not_found_returns_error() {
         .await;
     let service_locator: Arc<dyn ServiceLocator> = node.service_locator();
     let ctx = RequestContext::new_without_auth("test".to_string(), "default".to_string());
-    let message = plexspaces_mailbox::new_message(br#"{"op":"status"}"#.to_vec());
+    let message = plexspaces_channel::mailbox::new_message(br#"{"op":"status"}"#.to_vec());
     let target = actor_id("webhook", "test-node-1");
 
     let registry = service_locator.actor_registry().await.unwrap();

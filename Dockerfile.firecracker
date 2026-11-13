@@ -43,6 +43,9 @@ COPY sdks/ ./sdks/
 COPY crates/ ./crates/
 COPY wit/ ./wit/
 
+# Default release configuration, copied into the runtime image below.
+COPY config/release.yaml ./config/release.yaml
+
 # Build CLI with Firecracker feature
 # Use BuildKit cache mounts for Cargo registry, git cache, and target directory
 # This dramatically speeds up rebuilds by caching dependencies and incremental compilation
@@ -105,15 +108,10 @@ RUN mkdir -p /app/config /app/data /app/data/db /app/data/blob /app/certs && \
     chown -R plexspaces:plexspaces /app && \
     chmod -R 755 /app/data
 
-# Copy default release configuration (if exists)
-# Use shell to handle optional file copy
-RUN if [ -f config/release.yaml ]; then \
-        cp config/release.yaml /app/config/release.yaml && \
-        chown plexspaces:plexspaces /app/config/release.yaml; \
-    else \
-        echo "# Default release config" > /app/config/release.yaml && \
-        chown plexspaces:plexspaces /app/config/release.yaml; \
-    fi
+# Default release configuration from the builder stage (a missing file fails the build
+# instead of shipping an empty config that cannot load)
+COPY --from=builder /app/config/release.yaml /app/config/release.yaml
+RUN chown plexspaces:plexspaces /app/config/release.yaml
 
 # Switch to non-root user
 USER plexspaces
@@ -123,7 +121,7 @@ EXPOSE 8000
 
 # Default environment variables (matching docs/installation.md)
 # These can be overridden via docker-compose or Kubernetes
-ENV PLEXSPACES_RELEASE_CONFIG=/app/config/release.yaml
+ENV PLEXSPACES_RELEASE_CONFIG_PATH=/app/config/release.yaml
 ENV PLEXSPACES_NODE_ID=node1
 ENV PLEXSPACES_LISTEN_ADDR=0.0.0.0:8000
 ENV PLEXSPACES_BASE_DIR=/app/data
@@ -139,7 +137,17 @@ ENV PLEXSPACES_BASE_DIR=/app/data
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD grpc_health_probe -addr=:8000 -service=readiness || nc -z localhost 8000 || exit 1
 
-# Run the PlexSpaces node using CLI start command
-# Default command: start node (will be overridden by docker-compose)
-ENTRYPOINT ["plexspaces", "start"]
-CMD ["--node-id", "${PLEXSPACES_NODE_ID}", "--listen-addr", "${PLEXSPACES_LISTEN_ADDR}", "--release-config", "${PLEXSPACES_RELEASE_CONFIG}"]
+# Run the PlexSpaces node using CLI start command. The shell expands the variables at start
+# (an exec-form CMD never does, so the node would have been called "${PLEXSPACES_NODE_ID}"),
+# and `exec` keeps the node as PID 1 for signal handling. Change the node id, address or
+# config path with the PLEXSPACES_NODE_ID, PLEXSPACES_LISTEN_ADDR and
+# PLEXSPACES_RELEASE_CONFIG_PATH variables; arguments after the image name are appended, so
+# passing --node-id, --listen-addr or --release-config again duplicates the entrypoint's own
+# flag: set the variables instead.
+#
+# Authentication: unlike the main Dockerfile, this image does NOT turn authentication off, so a
+# node started from it refuses to run without a key. Mount an ES256 key and set
+# PLEXSPACES_JWT_PRIVATE_KEY_FILE (or PLEXSPACES_JWT_PRIVATE_KEY), or, for local development
+# only, set PLEXSPACES_DISABLE_AUTH=1 together with PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1
+# (see docker-compose.firecracker-test.yml and docs/installation.md).
+ENTRYPOINT ["/bin/sh", "-c", "exec plexspaces start --node-id \"${PLEXSPACES_NODE_ID}\" --listen-addr \"${PLEXSPACES_LISTEN_ADDR}\" --release-config \"${PLEXSPACES_RELEASE_CONFIG_PATH}\" \"$@\"", "plexspaces"]

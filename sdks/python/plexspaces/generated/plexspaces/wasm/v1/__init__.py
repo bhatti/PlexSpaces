@@ -362,141 +362,36 @@ class ResourceLimits(betterproto.Message):
 
 
 @dataclass(eq=False, repr=False)
-class WasmCapabilities(betterproto.Message):
-    """
-    WASI capabilities for WASM actors
-
-     ## Purpose
-     Defines what host resources a WASM actor can access. Based on WASI Preview 2
-     capability-based security model.
-
-     ## Why This Exists
-     - **Principle of Least Privilege**: Actors only get capabilities they need
-     - **Facets Pattern Revival**: JavaNow-inspired capability composition
-     - **Security**: Sandboxed actors cannot access unauthorized resources
-     - **Auditing**: Capabilities are explicit and logged
-
-     ## Design Notes
-     - Capabilities are granted at instantiation time (immutable per instance)
-     - WASI capabilities (filesystem, network, clocks) use WASI standard
-     - PlexSpaces capabilities (tuplespace, actors) are custom host functions
-     - Denied by default (opt-in model)
-    """
-
-    allow_filesystem: bool = betterproto.bool_field(1)
-    """
-    Allow filesystem access (WASI filesystem interface)
-    
-     If true, actor can use WASI file operations (open, read, write).
-     Paths are virtualized (actor cannot access arbitrary host paths).
-    """
-
-    filesystem_root: str = betterproto.string_field(2)
-    """
-    Filesystem root path (if filesystem access allowed)
-    
-     Actor's root is mapped to this host path (chroot-style).
-     Example: "/actors/{actor_id}/data"
-    """
-
-    allow_network: bool = betterproto.bool_field(3)
-    """
-    Allow network access (WASI sockets interface)
-    
-     If true, actor can make outbound network connections.
-     Inbound connections not supported (actors receive messages via mailbox).
-    """
-
-    allow_env: bool = betterproto.bool_field(4)
-    """
-    Allow environment variables (WASI environment interface)
-    
-     If true, actor can read environment variables.
-     Useful for configuration (but TupleSpace config preferred).
-    """
-
-    allow_random: bool = betterproto.bool_field(5)
-    """
-    Allow random number generation (WASI random interface)
-    
-     If true, actor can use cryptographically secure random.
-     Generally safe to allow.
-    """
-
-    allow_clocks: bool = betterproto.bool_field(6)
-    """
-    Allow clock access (WASI clocks interface)
-    
-     If true, actor can read monotonic and wall-clock time.
-     Required for timeouts, timestamps.
-    """
-
-    allow_tuplespace: bool = betterproto.bool_field(7)
-    """
-    Allow TupleSpace operations (PlexSpaces-specific)
-    
-     If true, actor can call host functions: tuplespace_write, tuplespace_read, etc.
-     Most actors need this for coordination.
-    """
-
-    allow_spawn_actors: bool = betterproto.bool_field(8)
-    """
-    Allow actor spawning (PlexSpaces-specific)
-    
-     If true, actor can spawn new actors via spawn_actor host function.
-     Useful for supervisor actors, not needed for leaf actors.
-    """
-
-    allow_send_messages: bool = betterproto.bool_field(9)
-    """
-    Allow message sending (PlexSpaces-specific)
-    
-     If true, actor can send messages to other actors via send_message host function.
-     Almost all actors need this (inter-actor communication).
-    """
-
-    allow_logging: bool = betterproto.bool_field(10)
-    """
-    Allow logging (PlexSpaces-specific)
-    
-     If true, actor can emit logs via log host function.
-     Useful for debugging, not required for production actors.
-    """
-
-
-@dataclass(eq=False, repr=False)
 class WasmConfig(betterproto.Message):
     """
     WASM actor configuration
 
      ## Purpose
-     Combines resource limits and capabilities into a complete configuration
+     Combines resource limits and runtime switches into a complete configuration
      for instantiating a WASM actor. Can be templated per actor type.
 
      ## Why This Exists
      - **Reusable Profiles**: Define once, apply to many actors
-     - **Security Policies**: Enforce organizational security requirements
      - **Resource Management**: Prevent resource exhaustion
 
      ## Design Notes
-     - Can create profiles: "untrusted" (minimal caps), "trusted" (full caps)
-     - Immutable after instantiation (cannot escalate privileges)
+     - Immutable after instantiation
+     - There is no capability allow-list: what a guest can call is the set of host
+       interfaces the host links, and HTTP links are limited to the ones the
+       application declares in required_service_links
     """
 
     limits: "ResourceLimits" = betterproto.message_field(1)
     """Resource limits for this actor"""
 
-    capabilities: "WasmCapabilities" = betterproto.message_field(2)
-    """Capabilities granted to this actor"""
-
-    profile_name: str = betterproto.string_field(3)
+    profile_name: str = betterproto.string_field(2)
     """
     Configuration name (e.g., "default", "untrusted", "compute-intensive")
     
      Allows reusing configurations across actors.
     """
 
-    enable_pooling: bool = betterproto.bool_field(4)
+    enable_pooling: bool = betterproto.bool_field(3)
     """
     Enable instance pooling for warm starts
     
@@ -504,7 +399,7 @@ class WasmConfig(betterproto.Message):
      Trade-off: Memory usage vs latency.
     """
 
-    enable_aot: bool = betterproto.bool_field(5)
+    enable_aot: bool = betterproto.bool_field(4)
     """
     Enable ahead-of-time (AOT) compilation
     
@@ -512,7 +407,7 @@ class WasmConfig(betterproto.Message):
      Trade-off: Deployment time vs execution speed.
     """
 
-    durability_enabled: bool = betterproto.bool_field(6)
+    durability_enabled: bool = betterproto.bool_field(5)
     """
     Enable checkpoint/restore durability (load on init, save on terminate).
     
@@ -520,7 +415,7 @@ class WasmConfig(betterproto.Message):
      journal on init and saved on terminate (Cloudflare Durable Objects pattern).
     """
 
-    use_instance_pool: bool = betterproto.bool_field(7)
+    use_instance_pool: bool = betterproto.bool_field(6)
     """
     Use pre-instantiated instance pool (InstancePool) when spawning actors.
     
@@ -530,7 +425,7 @@ class WasmConfig(betterproto.Message):
      is active for HTTP/deploy.
     """
 
-    max_concurrent_instantiations: int = betterproto.uint32_field(8)
+    max_concurrent_instantiations: int = betterproto.uint32_field(7)
     """
     Maximum concurrent instantiations (initial + re-instantiation) when pooling is enabled.
     
@@ -597,151 +492,6 @@ class DeployWasmModuleResponse(betterproto.Message):
      If deployment succeeded, this field is not set (code = OK).
      If deployment failed, code indicates failure reason.
     """
-
-
-@dataclass(eq=False, repr=False)
-class InstantiateActorRequest(betterproto.Message):
-    """
-    Instantiate WASM actor request
-
-     ## Purpose
-     Creates a new actor instance from a deployed WASM module. The instance
-     is initialized with provided state and configuration.
-
-     ## Why This Exists
-     - **Dynamic Actor Creation**: Spawn actors at runtime (like erlang:spawn)
-     - **State Initialization**: Restore actor from snapshot or start fresh
-     - **Configuration Flexibility**: Each actor can have custom config
-
-     ## Design Notes
-     - Module must be deployed first (or node will fetch on-demand)
-     - Initial state is opaque bytes (actor interprets based on module logic)
-     - Config can override module defaults (e.g., more memory for specific actor)
-    """
-
-    request_id: str = betterproto.string_field(1)
-    """
-    Module name or hash to instantiate
-    
-     Supports both:
-     - Name: "counter-actor@1.2.3" (fetches from registry)
-     - Hash: "a1b2c3d4..." (direct cache lookup)
-    """
-
-    module_ref: str = betterproto.string_field(2)
-    actor_id: str = betterproto.string_field(3)
-    """
-    Actor ID to assign to this instance
-    
-     Format: ULID for sortability (see CLAUDE.md Core Principle 0)
-    """
-
-    initial_state: bytes = betterproto.bytes_field(4)
-    """
-    Initial state bytes (opaque to runtime)
-    
-     Passed to WASM module's init() function.
-     Can be:
-     - Empty (new actor with default state)
-     - Snapshot (restoring actor from checkpoint)
-     - Migration state (actor moving to new node)
-    """
-
-    config: "WasmConfig" = betterproto.message_field(5)
-    """
-    Configuration overrides (optional)
-    
-     If not provided, uses module's default config or system defaults.
-    """
-
-    target_node_id: str = betterproto.string_field(6)
-    """
-    Node ID to instantiate on (optional)
-    
-     If not provided, scheduler chooses node based on load balancing.
-    """
-
-
-@dataclass(eq=False, repr=False)
-class InstantiateActorResponse(betterproto.Message):
-    """Instantiate WASM actor response"""
-
-    request_id: str = betterproto.string_field(1)
-    """Was instantiation successful?"""
-
-    success: bool = betterproto.bool_field(2)
-    actor_id: str = betterproto.string_field(3)
-    """Actor ID of instantiated actor"""
-
-    node_id: str = betterproto.string_field(4)
-    """Node ID where actor is running"""
-
-    created_at: datetime = betterproto.message_field(5)
-    """Instance creation time"""
-
-    error: "WasmError" = betterproto.message_field(6)
-    """
-    Error details if instantiation failed (replaces error_message)
-    
-     If instantiation succeeded, this field is not set (code = OK).
-     If instantiation failed, code indicates failure reason.
-    """
-
-
-@dataclass(eq=False, repr=False)
-class MigrateActorRequest(betterproto.Message):
-    """
-    Migrate WASM actor request
-
-     ## Purpose
-     Moves a running actor from one node to another. Only state migrates,
-     code (WASM module) is already cached on destination node.
-
-     ## Why This Exists
-     - **Load Balancing**: Move actors to less loaded nodes
-     - **Node Shutdown**: Drain actors before maintenance
-     - **Locality Optimization**: Move actor closer to data
-
-     ## Design Notes
-     - Explicit migration (user-initiated) - simplest approach (User Decision A8)
-     - Code cached everywhere - only state migrates (10ms vs 500ms)
-     - Atomic migration: Source actor paused until destination ready
-    """
-
-    request_id: str = betterproto.string_field(1)
-    """Actor ID to migrate"""
-
-    actor_id: str = betterproto.string_field(2)
-    source_node_id: str = betterproto.string_field(3)
-    """Source node ID (current location)"""
-
-    target_node_id: str = betterproto.string_field(4)
-    """Destination node ID (target location)"""
-
-    include_journal: bool = betterproto.bool_field(5)
-    """
-    Include journal entries (for durable actors)
-    
-     If true, migrate journal for replay on destination.
-    """
-
-
-@dataclass(eq=False, repr=False)
-class MigrateActorResponse(betterproto.Message):
-    """Migrate WASM actor response"""
-
-    request_id: str = betterproto.string_field(1)
-    """Was migration successful?"""
-
-    success: bool = betterproto.bool_field(2)
-    migration_time: timedelta = betterproto.message_field(3)
-    """Migration duration (should be < 10ms for state-only)"""
-
-    state_size_bytes: int = betterproto.uint64_field(4)
-    """Size of state transferred (bytes)"""
-
-    error: "WasmError" = betterproto.message_field(5)
-    """Error details if migration failed"""
 
 
 @dataclass(eq=False, repr=False)
@@ -831,56 +581,12 @@ class WasmRuntimeServiceStub(betterproto.ServiceStub):
             metadata=metadata,
         )
 
-    async def instantiate_actor(
-        self,
-        instantiate_actor_request: "InstantiateActorRequest",
-        *,
-        timeout: Optional[float] = None,
-        deadline: Optional["Deadline"] = None,
-        metadata: Optional["MetadataLike"] = None
-    ) -> "InstantiateActorResponse":
-        return await self._unary_unary(
-            "/plexspaces.wasm.v1.WasmRuntimeService/InstantiateActor",
-            instantiate_actor_request,
-            InstantiateActorResponse,
-            timeout=timeout,
-            deadline=deadline,
-            metadata=metadata,
-        )
-
-    async def migrate_actor(
-        self,
-        migrate_actor_request: "MigrateActorRequest",
-        *,
-        timeout: Optional[float] = None,
-        deadline: Optional["Deadline"] = None,
-        metadata: Optional["MetadataLike"] = None
-    ) -> "MigrateActorResponse":
-        return await self._unary_unary(
-            "/plexspaces.wasm.v1.WasmRuntimeService/MigrateActor",
-            migrate_actor_request,
-            MigrateActorResponse,
-            timeout=timeout,
-            deadline=deadline,
-            metadata=metadata,
-        )
-
 
 class WasmRuntimeServiceBase(ServiceBase):
 
     async def deploy_module(
         self, deploy_wasm_module_request: "DeployWasmModuleRequest"
     ) -> "DeployWasmModuleResponse":
-        raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
-
-    async def instantiate_actor(
-        self, instantiate_actor_request: "InstantiateActorRequest"
-    ) -> "InstantiateActorResponse":
-        raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
-
-    async def migrate_actor(
-        self, migrate_actor_request: "MigrateActorRequest"
-    ) -> "MigrateActorResponse":
         raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
 
     async def __rpc_deploy_module(
@@ -891,21 +597,6 @@ class WasmRuntimeServiceBase(ServiceBase):
         response = await self.deploy_module(request)
         await stream.send_message(response)
 
-    async def __rpc_instantiate_actor(
-        self,
-        stream: "grpclib.server.Stream[InstantiateActorRequest, InstantiateActorResponse]",
-    ) -> None:
-        request = await stream.recv_message()
-        response = await self.instantiate_actor(request)
-        await stream.send_message(response)
-
-    async def __rpc_migrate_actor(
-        self, stream: "grpclib.server.Stream[MigrateActorRequest, MigrateActorResponse]"
-    ) -> None:
-        request = await stream.recv_message()
-        response = await self.migrate_actor(request)
-        await stream.send_message(response)
-
     def __mapping__(self) -> Dict[str, grpclib.const.Handler]:
         return {
             "/plexspaces.wasm.v1.WasmRuntimeService/DeployModule": grpclib.const.Handler(
@@ -913,17 +604,5 @@ class WasmRuntimeServiceBase(ServiceBase):
                 grpclib.const.Cardinality.UNARY_UNARY,
                 DeployWasmModuleRequest,
                 DeployWasmModuleResponse,
-            ),
-            "/plexspaces.wasm.v1.WasmRuntimeService/InstantiateActor": grpclib.const.Handler(
-                self.__rpc_instantiate_actor,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                InstantiateActorRequest,
-                InstantiateActorResponse,
-            ),
-            "/plexspaces.wasm.v1.WasmRuntimeService/MigrateActor": grpclib.const.Handler(
-                self.__rpc_migrate_actor,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                MigrateActorRequest,
-                MigrateActorResponse,
             ),
         }

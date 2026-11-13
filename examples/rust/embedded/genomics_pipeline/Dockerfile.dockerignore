@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+#
+# Build-context filter for this example's Dockerfile (BuildKit prefers it over the repository's
+# root .dockerignore, which excludes examples/). Everything is excluded except what the Dockerfile
+# copies.
+
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src
+!db
+!crates
+!sdks
+!wit
+!examples/rust/embedded/genomics_pipeline
+
+**/target
+**/.git

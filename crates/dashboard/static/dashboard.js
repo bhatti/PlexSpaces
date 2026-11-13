@@ -90,6 +90,11 @@ function updatePagination(containerId, pageInfo) {
     const hasNext = pageInfo.has_next || false;
     const currentPage = Math.floor(offset / limit) + 1;
     const totalPages = Math.ceil(totalSize / limit);
+    // A listing that does not count its rows reports total_size_known=false: show how many rows
+    // are known to exist ("N+ shown"), not a total.
+    const summary = pageInfo.total_size_known === false
+        ? `Page ${currentPage} (${offset + limit}${hasNext ? '+' : ''} shown)`
+        : `Page ${currentPage} of ${totalPages || 1} (${totalSize} total)`;
 
     // Store current state
     if (!window.paginationState[containerId]) {
@@ -101,7 +106,7 @@ function updatePagination(containerId, pageInfo) {
             <button ${offset === 0 ? 'disabled' : ''} onclick="loadPage('${containerId}', ${Math.max(0, offset - limit)})">
                 Previous
             </button>
-            <span>Page ${currentPage} of ${totalPages || 1} (${totalSize} total)</span>
+            <span>${summary}</span>
             <button ${!hasNext ? 'disabled' : ''} onclick="loadPage('${containerId}', ${offset + limit})">
                 Next
             </button>

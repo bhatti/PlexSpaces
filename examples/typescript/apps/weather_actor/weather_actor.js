@@ -9,12 +9,13 @@
 //
 // Service Link Configuration
 // ---------------------------
-// The "weather-api" link must exist in RuntimeConfig.service_links (release.toml):
+// The "weather-api" link must exist in RuntimeConfig.service_links (release.yaml):
 //
-//   [[runtime.service_links]]
-//   name     = "weather-api"
-//   base_url = "https://api.open-meteo.com"
-//   transport = "HTTP"
+//   runtime:
+//     service_links:
+//       - name: weather-api
+//         base_url: "https://api.open-meteo.com"
+//         transport: HTTP
 import { ActorRouter, PlexSpacesActor, ServiceHttpClient, host } from "@plexspaces/sdk";
 const LINK_NAME = "weather-api";
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes

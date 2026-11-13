@@ -338,6 +338,14 @@ pub enum MailboxError {
     MailboxErrorStorage = 5,
     /// Serialization/deserialization failed
     MailboxErrorSerialization = 6,
+    /// Durable delivery was requested (a persistent channel provider or an injected channel) but
+    /// the backend cannot provide it: it is in-memory, best-effort, or lacks explicit ack and
+    /// redelivery. A configuration error returned at mailbox creation, never downgraded silently.
+    MailboxErrorPersistenceUnavailable = 7,
+    /// The mailbox no longer accepts data messages because its actor is draining for a graceful
+    /// stop. The refused message is handed back to the sender, which delivers it again to the
+    /// actor's next incarnation; control messages are never refused.
+    MailboxErrorClosed = 8,
 }
 impl MailboxError {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -353,6 +361,8 @@ impl MailboxError {
             MailboxError::MailboxErrorInvalidConfig => "MAILBOX_ERROR_INVALID_CONFIG",
             MailboxError::MailboxErrorStorage => "MAILBOX_ERROR_STORAGE",
             MailboxError::MailboxErrorSerialization => "MAILBOX_ERROR_SERIALIZATION",
+            MailboxError::MailboxErrorPersistenceUnavailable => "MAILBOX_ERROR_PERSISTENCE_UNAVAILABLE",
+            MailboxError::MailboxErrorClosed => "MAILBOX_ERROR_CLOSED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -365,6 +375,8 @@ impl MailboxError {
             "MAILBOX_ERROR_INVALID_CONFIG" => Some(Self::MailboxErrorInvalidConfig),
             "MAILBOX_ERROR_STORAGE" => Some(Self::MailboxErrorStorage),
             "MAILBOX_ERROR_SERIALIZATION" => Some(Self::MailboxErrorSerialization),
+            "MAILBOX_ERROR_PERSISTENCE_UNAVAILABLE" => Some(Self::MailboxErrorPersistenceUnavailable),
+            "MAILBOX_ERROR_CLOSED" => Some(Self::MailboxErrorClosed),
             _ => None,
         }
     }

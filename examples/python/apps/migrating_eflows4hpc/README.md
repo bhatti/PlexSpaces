@@ -57,6 +57,5 @@ See **`native/eflows4hpc_ref.md`**. This example uses PlexSpaces **host.ts** (tu
 
 ## References
 
-- [PLAN.md – migrating_eflows4hpc](../../../../PLAN.md)
 - [Python SDK – host.ts and process groups](../../../../sdks/python/README.md)
 - [EFlows4HPC](https://eflows4hpc.eu/)

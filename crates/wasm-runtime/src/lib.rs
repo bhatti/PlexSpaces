@@ -33,7 +33,8 @@
 //! - **WASM = Actor Implementation**: WASM modules specify actor business logic, not framework
 //! - **Code Caching**: WASM modules cached everywhere, only state migrates (10ms vs 500ms)
 //! - **Polyglot Support**: Rust, JavaScript (Javy), Go (TinyGo), Python (componentize-py)
-//! - **Capability-Based Security**: WASI + PlexSpaces facets for fine-grained control
+//! - **Sandboxing**: a guest can only call the host interfaces the host links, and
+//!   `host-http.http-fetch` only reaches the service links its application declares
 //! - **Resource Limits**: Memory, fuel (gas), CPU time, stack size
 //! - **32x Memory Efficiency**: 2MB per actor vs JavaNow's 64MB
 //!
@@ -46,13 +47,12 @@
 //! - [`WasmRuntime`]: Main runtime for loading and executing WASM modules
 //! - [`HostFunctions`]: Host functions provided to WASM actors (send, spawn, tuplespace, log)
 //! - [`ResourceLimits`]: Memory, fuel, CPU time limits for sandboxing
-//! - [`WasmCapabilities`]: WASI + PlexSpaces capability-based security
 //! - [`InstancePool`]: Pre-instantiated instances for warm starts (< 10ms)
 //! - [`ModuleCache`]: Content-addressed cache for WASM modules
 //!
 //! ## Dependencies
 //! This crate depends on:
-//! - [`plexspaces_core`]: Common types and errors
+//! - [`plexspaces_actor`]: Common types and errors
 //! - [`plexspaces_actor`]: Actor abstraction and behavior trait
 //! - [`plexspaces_tuplespace`]: TupleSpace for coordination
 //! - [`wasmtime`]: WebAssembly runtime (Component Model support)
@@ -67,7 +67,7 @@
 //!
 //! ### Basic Usage: Load and Execute WASM Module
 //! ```rust,no_run
-//! use plexspaces_wasm_runtime::{WasmRuntime, WasmConfig, ResourceLimits, WasmCapabilities};
+//! use plexspaces_wasm_runtime::{WasmRuntime, WasmConfig, ResourceLimits};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! // Create runtime with default config
@@ -84,19 +84,18 @@
 //!         max_fuel: 10_000_000_000,            // 10 billion fuel units
 //!         ..Default::default()
 //!     },
-//!     capabilities: WasmCapabilities {
-//!         allow_tuplespace: true,
-//!         allow_send_messages: true,
-//!         allow_logging: true,
-//!         ..Default::default()
-//!     },
 //!     ..Default::default()
 //! };
 //!
 //! // Instantiate actor
-//! let actor_id = "actor-001".to_string();
+//! let actor_id = plexspaces_actor::ActorId::new("actor-001", "counter", "default", "node-1")?;
 //! let initial_state = vec![]; // Empty state for new actor
-//! let instance = runtime.instantiate(module, actor_id, &initial_state, config, None, None, None, None, None).await?;
+//! let instance = runtime
+//!     .instantiate(
+//!         module, actor_id, &initial_state, config,
+//!         None, None, None, None, None, None, None, None, None, None, None,
+//!     )
+//!     .await?;
 //!
 //! // Call actor's handle_message function
 //! let from = "caller-actor";
@@ -135,36 +134,17 @@
 //! # }
 //! ```
 //!
-//! ### WASI Capabilities Example
-//! ```rust,no_run
-//! use plexspaces_wasm_runtime::{WasmConfig, WasmCapabilities};
+//! ### Declared HTTP links
+//! ```rust
+//! use plexspaces_wasm_runtime::WasmConfig;
 //!
-//! // Untrusted actor (minimal capabilities)
-//! let untrusted_config = WasmConfig {
-//!     capabilities: WasmCapabilities {
-//!         allow_filesystem: false,
-//!         allow_network: false,
-//!         allow_spawn_actors: false,
-//!         allow_send_messages: true,  // Can only send messages
-//!         allow_logging: true,
-//!         ..Default::default()
-//!     },
+//! // `host-http.http-fetch(link-name, ...)` only reaches the links the application
+//! // declares in `ApplicationSpec.required_service_links`; the default is none.
+//! let config = WasmConfig {
+//!     allowed_service_links: ["payments-api".to_string()].into_iter().collect(),
 //!     ..Default::default()
 //! };
-//!
-//! // Trusted supervisor actor (full capabilities)
-//! let trusted_config = WasmConfig {
-//!     capabilities: WasmCapabilities {
-//!         allow_filesystem: true,
-//!         allow_network: true,
-//!         allow_spawn_actors: true,  // Can spawn children
-//!         allow_send_messages: true,
-//!         allow_tuplespace: true,
-//!         allow_logging: true,
-//!         ..Default::default()
-//!     },
-//!     ..Default::default()
-//! };
+//! assert!(config.allowed_service_links.contains("payments-api"));
 //! ```
 //!
 //! ## Design Principles
@@ -176,7 +156,7 @@
 //!
 //! ### Static vs Dynamic
 //! - **Static**: wasmtime runtime, Component Model ABI (always present)
-//! - **Dynamic**: Capabilities, resource limits (configured per actor)
+//! - **Dynamic**: resource limits and declared HTTP links (configured per actor)
 //!
 //! ### Test-Driven Development
 //! - Module loading tests: Verify Component Model parsing
@@ -217,11 +197,13 @@
 //! - WASM actors run inside the framework (which may be in a Firecracker VM)
 //! - See `crates/firecracker/` for VM lifecycle management
 
+// Why: per-item docs are not enforced in this crate (the crate docs above describe the surface).
 #![allow(missing_docs)]
 #![warn(clippy::all)]
 
 // Module declarations
-pub mod capabilities;
+#[cfg(feature = "component-model")]
+pub(crate) mod channel_metrics;
 #[cfg(feature = "component-model")]
 pub mod component_host;
 pub mod deployment_service;
@@ -233,6 +215,7 @@ pub mod instance_pool;
 pub mod memory;
 pub mod module_cache;
 pub mod outbox_host;
+pub mod outbox_scopes;
 pub mod resource_limits;
 pub mod runtime;
 pub mod simple_component_host;
@@ -241,11 +224,10 @@ pub mod simple_component_host;
 pub use module_cache::ModuleCache;
 
 // Re-exports
-pub use capabilities::WasmCapabilities;
 pub use deployment_service::WasmDeploymentService;
 pub use error::{WasmError, WasmResult};
 pub use grpc_service::WasmRuntimeServiceImpl;
-pub use host_functions::{HostFunctions, MessageSender};
+pub use host_functions::{HostFunctions, MessageSender, ALARM};
 pub use instance::{InstanceContext, WasmInstance};
 pub use instance_pool::{InstancePool, PoolStats, PooledInstance};
 pub use resource_limits::ResourceLimits;
@@ -289,14 +271,11 @@ pub mod wasm_runtime_helpers {
     }
 }
 
-/// WASM actor configuration combining limits and capabilities
+/// WASM actor configuration: resource limits plus the deploy-time scope of the instance
 #[derive(Clone)]
 pub struct WasmConfig {
     /// Resource limits (memory, fuel, CPU time)
     pub limits: ResourceLimits,
-
-    /// Capabilities (WASI + PlexSpaces)
-    pub capabilities: WasmCapabilities,
 
     /// Configuration profile name (e.g., "default", "untrusted", "trusted")
     pub profile_name: String,
@@ -311,9 +290,10 @@ pub struct WasmConfig {
     /// Off by default for performance; enable when actor state must survive restarts.
     pub durability_enabled: bool,
 
-    /// Use pre-instantiated instance pool (InstancePool) when spawning actors.
-    /// On by default. When true, runtime may checkout from a per-module pool for faster spawn.
-    /// Deploy-path integration is planned; until then, only engine-level pooling is active.
+    /// Whether spawning is meant to check instances out of a per-module `InstancePool`.
+    /// On by default. The spawn path does not use the pool yet (see the TODO in
+    /// `instance_pool.rs` and `runtime.rs`): only the engine-level pooling allocator is active,
+    /// whatever this flag says.
     pub use_instance_pool: bool,
 
     /// Maximum concurrent instantiations (initial + re-instantiation) when pooling is enabled.
@@ -329,18 +309,31 @@ pub struct WasmConfig {
     pub shared_timer_pool:
         Option<std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>>,
 
-    /// Trusted tenant ID for this WASM application instance.
-    /// Comes from JWT at gRPC deploy time or from app-config.toml for file-copy deploys.
-    /// Injected into HostFunctions so WIT host calls never trust guest-supplied tenant_id.
+    /// Trusted tenant ID for this WASM application instance; required, instantiation fails
+    /// without it. Comes from JWT at gRPC deploy time or from app-config.toml for file-copy
+    /// deploys. Injected into HostFunctions so WIT host calls never trust guest-supplied tenant_id.
     pub tenant_id: String,
 
-    /// Default namespace for this WASM application instance.
-    /// Fallback when the guest WIT call does not supply a namespace.
+    /// Namespace for this WASM application instance. Host calls always run in it; the
+    /// namespace a guest names in a WIT context is ignored.
     pub default_namespace: String,
 
-    /// Node's own gRPC address (from NodeConfig). Auto-filled into object registry
-    /// registrations when the WASM guest omits grpc_address.
+    /// Service links the application declared in `ApplicationSpec.required_service_links`.
+    /// `host-http.http-fetch` rejects every other link, so an actor cannot use another
+    /// tenant's node-wide link credentials; the empty set (the default) allows no link.
+    pub allowed_service_links: std::collections::HashSet<String>,
+
+    /// Id of the node running the application (from NodeConfig). An application registration
+    /// of the guest is stored under it; empty outside a node, where such a registration fails.
+    pub node_id: String,
+
+    /// Address the node advertises (from NodeConfig). An application registration of the guest
+    /// is stored with it; empty outside a node, where such a registration fails.
     pub node_grpc_address: String,
+
+    /// Wake handle of the node's reminder service, raised when a guest stores an alarm.
+    /// `None` outside a node (alarms are then only picked up at the service's next poll).
+    pub reminder_wake: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 impl Default for WasmConfig {
@@ -354,17 +347,19 @@ impl Default for WasmConfig {
                 max_table_elements: 10_000,
                 max_pooled_instances: 10,
             },
-            capabilities: crate::capabilities::profiles::default(),
             profile_name: "default".to_string(),
             enable_pooling: true,                   // Warm starts by default
             enable_aot: false,                      // JIT by default (faster deployment)
             durability_enabled: false,              // Off by default for performance
-            use_instance_pool: true, // On by default; used when deploy-path integration is done
+            use_instance_pool: true, // On by default; the spawn path does not read it yet (see `WasmConfig`)
             max_concurrent_instantiations: Some(7), // Default: 7 permits (leaves headroom under Wasmtime's limit of 10)
             shared_timer_pool: None,
             tenant_id: String::new(),
             default_namespace: String::new(),
+            allowed_service_links: Default::default(),
+            node_id: String::new(),
             node_grpc_address: String::new(),
+            reminder_wake: None,
         }
     }
 }
@@ -375,7 +370,6 @@ impl From<plexspaces_proto::wasm::v1::WasmConfig> for WasmConfig {
         let default = WasmConfig::default();
         Self {
             limits: p.limits.unwrap_or(default.limits),
-            capabilities: p.capabilities.unwrap_or(default.capabilities),
             profile_name: if p.profile_name.is_empty() {
                 default.profile_name
             } else {
@@ -393,7 +387,10 @@ impl From<plexspaces_proto::wasm::v1::WasmConfig> for WasmConfig {
             shared_timer_pool: None,
             tenant_id: String::new(),
             default_namespace: String::new(),
+            allowed_service_links: Default::default(),
+            node_id: String::new(),
             node_grpc_address: String::new(),
+            reminder_wake: None,
         }
     }
 }
@@ -413,21 +410,9 @@ mod tests {
     }
 
     #[test]
-    fn test_untrusted_config() {
-        let config = WasmConfig {
-            capabilities: WasmCapabilities {
-                allow_filesystem: false,
-                allow_network: false,
-                allow_spawn_actors: false,
-                ..Default::default()
-            },
-            profile_name: "untrusted".to_string(),
-            ..Default::default()
-        };
-
-        assert_eq!(config.profile_name, "untrusted");
-        assert!(!config.capabilities.allow_filesystem);
-        assert!(!config.capabilities.allow_network);
-        assert!(!config.capabilities.allow_spawn_actors);
+    fn test_default_config_allows_no_service_links() {
+        assert!(WasmConfig::default().allowed_service_links.is_empty());
+        let from_proto = WasmConfig::from(plexspaces_proto::wasm::v1::WasmConfig::default());
+        assert!(from_proto.allowed_service_links.is_empty());
     }
 }

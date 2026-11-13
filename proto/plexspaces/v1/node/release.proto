@@ -86,7 +86,6 @@ message ReleaseSpec {
   repeated string system_applications = 6;
 
   // User applications (business logic)
-  // NOTE: ApplicationConfig has been merged into ApplicationSpec
   repeated plexspaces.application.v1.ApplicationSpec applications = 7;
 
   // Environment variables for all applications
@@ -573,6 +572,157 @@ message RuntimeConfig {
     (google.api.field_behavior) = OPTIONAL,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {description: "Static file directories to serve over HTTP."}
   ];
+
+  // Prometheus exposition settings. When unset, MetricsConfig defaults apply.
+  MetricsConfig metrics = 18 [(google.api.field_behavior) = OPTIONAL];
+
+  // TupleSpace storage provider configuration
+  //
+  // Supports: postgres, sqlite, redis, dynamodb (sqlite/postgres use the shared `db`).
+  // Unset means in-memory spaces. One storage is shared by all spaces; each space is scoped
+  // to a (tenant_id, namespace) pair.
+  plexspaces.storage.v1.StorageProviderConfig tuplespace_provider = 19 [(google.api.field_behavior) = OPTIONAL];
+
+  // Key-value storage provider configuration
+  //
+  // Supports: postgres, sqlite, redis, dynamodb (sqlite/postgres use the shared `db` unless the
+  // provider carries its own). Unset means the shared `db`.
+  plexspaces.storage.v1.StorageProviderConfig keyvalue_provider = 20 [(google.api.field_behavior) = OPTIONAL];
+
+  // Workflow storage provider configuration
+  //
+  // Supports: postgres, sqlite, dynamodb (sqlite/postgres use the shared `db` unless the
+  // provider carries its own, and are then migrated at startup; dynamodb needs a build with the
+  // `ddb-backend` feature and fails startup with a configuration error without it). Redis is
+  // refused: there is no Redis workflow backend. Unset means the shared `db`.
+  plexspaces.storage.v1.StorageProviderConfig workflow_provider = 21 [(google.api.field_behavior) = OPTIONAL];
+
+  // Settings of the node's workflow runner (heartbeats, crash recovery, graceful release of the
+  // workflow executions the node runs). The runner starts whenever the workflow storage opens at
+  // node start; unset means every default of WorkflowRunnerConfig.
+  WorkflowRunnerConfig workflow_runner = 22 [(google.api.field_behavior) = OPTIONAL];
+}
+
+// Settings of the node's workflow runner.
+//
+// ## Purpose
+// The runner owns the workflow executions a node runs: it creates them owned by the node, keeps
+// their heartbeat fresh, takes over the executions of nodes that died (stale scan) and releases
+// its own executions when the node shuts down. These values tune that.
+//
+// ## Defaults
+// Every field left at 0 takes its default, filled in by RunnerConfig::from_proto (the workflow
+// crate; the YAML/config layer passes the zeros through), not by proto3:
+// stale_threshold_seconds 300; scan_interval_seconds stale_threshold / 2; heartbeat_interval_seconds
+// stale_threshold / 3 capped at 30; max_concurrent_runs 256; max_concurrent_resumes 16;
+// drain_seconds 0 (abort the runs at once when the node stops); max_resume_attempts 5;
+// resume_backoff_initial_seconds stale_threshold; resume_backoff_max_seconds 3600, or the
+// initial wait when that is longer.
+//
+// ## Validation (at node start)
+// A heartbeat interval at or above the stale threshold (in whole seconds, as the storage compares
+// it) is refused (a live run would be claimed away from under itself). The check runs BEFORE the
+// workflow storage is opened, so a bad block refuses the start on a node without workflow storage
+// too. A threshold below 3 x the heartbeat interval is accepted with a
+// warning (one late or lost beat is then enough to get a live run claimed). A backoff initial
+// above an explicit backoff maximum is refused; an unset maximum is raised to the initial wait.
+//
+// ## Poison executions
+// Each takeover is counted in the execution row and delays the next one (the model of a queue's
+// maximum receive count plus visibility timeout). An execution taken over max_resume_attempts
+// times is marked FAILED with the reason in its error field, loses its owner (so the node that
+// last ran it stops at its next heartbeat) and is never recovered again. The
+// count is reset when a run outlives its backoff (a heartbeat after the wait) or the node
+// releases the execution on a graceful stop. Existing workflow databases and tables must be
+// recreated for the two new columns.
+message WorkflowRunnerConfig {
+  // An execution whose last heartbeat is older than this many seconds is stale and may be taken
+  // over by any node. Default 300. Must be longer than the longest pause of a node (GC, network).
+  uint32 stale_threshold_seconds = 1 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).uint32 = {lte: 86400}
+  ];
+
+  // Seconds between two stale scans (jittered). Default stale_threshold / 2.
+  uint32 scan_interval_seconds = 2 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).uint32 = {lte: 86400}
+  ];
+
+  // Seconds between the heartbeats of a running execution. Default stale_threshold / 3, at most
+  // 30. The executor clamps it to 100 ms .. 1 h.
+  uint32 heartbeat_interval_seconds = 3 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).uint32 = {lte: 3600}
+  ];
+
+  // Most executions this node runs at once that were started on it. Default 256.
+  uint32 max_concurrent_runs = 4 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).uint32 = {lte: 100000}
+  ];
+
+  // Most executions this node resumes at once after taking them over from a dead node. Counted
+  // apart from max_concurrent_runs so that recovery cannot starve new starts, and the other way
+  // round. The scan claims only as many executions as it has free capacity, so the rest stay
+  // stale for other nodes. Default 16.
+  uint32 max_concurrent_resumes = 5 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).uint32 = {lte: 10000}
+  ];
+
+  // Seconds the node lets its running executions finish when it shuts down, before it aborts
+  // them. Default 0: abort at once. It runs inside the shutdown grace period.
+  uint32 drain_seconds = 6 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).uint32 = {lte: 3600}
+  ];
+
+  // Times an execution is taken over before the runner fails it as exhausted (the poison
+  // execution limit; the count is stored with the execution, so a restart or another node does
+  // not forget it). Default 5.
+  uint32 max_resume_attempts = 7 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).uint32 = {lte: 1000}
+  ];
+
+  // Seconds an execution is left alone after its first takeover; doubles with every further
+  // takeover (jittered down by up to 20 %) up to resume_backoff_max_seconds. Default
+  // stale_threshold_seconds. Must not exceed an explicit resume_backoff_max_seconds.
+  uint32 resume_backoff_initial_seconds = 8 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).uint32 = {lte: 86400}
+  ];
+
+  // Longest such wait in seconds. Default 3600, raised to resume_backoff_initial_seconds when
+  // that is longer; an explicit value below the initial wait is refused.
+  uint32 resume_backoff_max_seconds = 9 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).uint32 = {lte: 86400}
+  ];
+}
+
+// Prometheus exposition settings for `metrics` histograms.
+//
+// ## Purpose
+// Histograms render as summaries; every quantile is a separate series per label set.
+// Defaults keep only p50 and p90; a wider set applies to all histograms.
+//
+// The recorder is process-global and installed once; the first installer's config wins.
+message MetricsConfig {
+  // Quantiles (0.0-1.0) emitted for all histograms. Empty means [0.5, 0.9].
+  repeated double quantiles = 1 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).repeated = {
+      max_items: 16
+      items: {
+        double: {
+          gte: 0.0
+          lte: 1.0
+        }
+      }
+    }
+  ];
 }
 
 // A single static file directory mount.
@@ -603,6 +753,51 @@ message GrpcConfig {
 
   // Middleware stack (order matters!)
   repeated MiddlewareConfig middleware = 5;
+
+  // Wire compression for node gRPC (server services and node-to-node clients).
+  // Unset means GRPC_COMPRESSION_MODE_OFF.
+  GrpcCompressionConfig compression = 6;
+
+  // Browser origins (for example "https://console.example.com") allowed to call the node's
+  // HTTP and gRPC-Web endpoints cross-origin. Empty (the default) sends no CORS headers, so
+  // browsers only allow same-origin pages. The single entry "*" allows any origin and is
+  // meant for local development only. Native gRPC clients are not subject to CORS.
+  repeated string cors_allowed_origins = 7;
+}
+
+// How a node uses gRPC message compression (tonic transport feature, negotiated per call
+// through `grpc-encoding` / `grpc-accept-encoding`).
+//
+// ## Rolling out
+// A tonic client cannot learn whether a server accepts compressed requests, so a node that
+// compresses requests to a peer without ACCEPT_ONLY/ENABLED fails those calls with
+// UNIMPLEMENTED. Roll a cluster out in two steps: ACCEPT_ONLY on every node, then ENABLED.
+enum GrpcCompressionMode {
+  // Same as OFF.
+  GRPC_COMPRESSION_MODE_UNSPECIFIED = 0;
+  // Neither accepts nor sends compressed messages.
+  GRPC_COMPRESSION_MODE_OFF = 1;
+  // Accepts compressed requests (gzip and zstd) and compresses responses to callers that
+  // advertise support; requests this node sends stay uncompressed.
+  GRPC_COMPRESSION_MODE_ACCEPT_ONLY = 2;
+  // ACCEPT_ONLY, and compresses the requests this node sends to peers. Every peer must
+  // already be in ACCEPT_ONLY or ENABLED.
+  GRPC_COMPRESSION_MODE_ENABLED = 3;
+}
+
+// Algorithm for the requests this node compresses in ENABLED mode. Every node accepts both;
+// a response uses the first encoding the caller advertises (gzip), as chosen by tonic.
+enum GrpcCompressionAlgorithm {
+  // Same as GZIP.
+  GRPC_COMPRESSION_ALGORITHM_UNSPECIFIED = 0;
+  GRPC_COMPRESSION_ALGORITHM_GZIP = 1;
+  GRPC_COMPRESSION_ALGORITHM_ZSTD = 2;
+}
+
+// Node gRPC compression settings.
+message GrpcCompressionConfig {
+  GrpcCompressionMode mode = 1;
+  GrpcCompressionAlgorithm algorithm = 2;
 }
 
 // Middleware configuration
@@ -649,7 +844,7 @@ message HealthConfig {
 // ## Design
 // - Service-to-service: mTLS with X.509 certificates
 // - Public APIs: JWT authentication
-// - Service credentials: API keys
+// - No static API keys: tokens are signed JWTs
 //
 // ## Security Best Practices
 // - Store secrets in environment variables or secret management systems
@@ -659,8 +854,10 @@ message HealthConfig {
 message SecurityConfig {
   // Service identity for this node (mTLS)
   //
-  // Used for service-to-service authentication.
-  // Each node should have its own service identity.
+  // Accepted and converted from the release YAML, but NOT read at runtime today. It is the
+  // placeholder for the per-node credentials design (per-node asymmetric keys with a replay
+  // cache, then tenant/method-bound tokens); until that lands, node-to-node calls
+  // authenticate with the cluster JWT key and outbound mTLS paths come from `mtls`.
   plexspaces.security.v1.ServiceIdentity service_identity = 1;
 
   // mTLS configuration
@@ -675,148 +872,61 @@ message SecurityConfig {
   // Required if JWT authentication is enabled in middleware.
   plexspaces.security.v1.JwtConfig jwt = 3;
 
-  // API keys for service authentication
-  //
-  // List of API keys this node can use for authentication.
-  // Keys are service-scoped (not user-scoped).
-  repeated plexspaces.security.v1.ApiKey api_keys = 4;
-
   // Disable authentication (default: false)
   //
   // Security: Only for integration tests and local development.
   // Can be enabled via PLEXSPACES_DISABLE_AUTH env variable or this config.
   // Never use in production - always keep auth enabled.
-  bool disable_auth = 5;
+  bool disable_auth = 4;
 
   // OIDC/OAuth2 configuration for dashboard UI login.
   //
   // Only active when disable_auth = false. In non-auth mode everyone is admin.
   // Supports any OIDC-compliant provider (Google, GitHub, Okta, Auth0, etc.)
   // Client secret should be set via PLEXSPACES_OIDC_CLIENT_SECRET env var.
-  plexspaces.security.v1.OidcConfig oidc = 6;
-}
+  plexspaces.security.v1.OidcConfig oidc = 5;
 
-// Application configuration (in release)
-//
-// ## Purpose
-// Defines which applications to load and their startup/shutdown behavior.
-//
-// ## Dependency Resolution
-// Applications with dependencies will start AFTER their dependencies.
-// Uses topological sort (Kahn's algorithm) to determine startup order.
-message ApplicationConfig {
-  // Application name (must match .app.toml)
-  string name = 1;
-
-  // Application version
-  string version = 2;
-
-  // Path to application config file (e.g., "apps/byzantine/byzantine.app.toml")
-  string config_path = 3;
-
-  // Enable this application
-  bool enabled = 4;
-
-  // Auto-start on node boot
-  bool auto_start = 5;
-
-  // Shutdown timeout (seconds)
-  // 0 = immediate (brutal_kill)
-  // >0 = graceful with timeout
-  // Special value -1 = infinity (wait forever)
-  int64 shutdown_timeout_seconds = 6;
-
-  // Shutdown strategy
-  ShutdownStrategy shutdown_strategy = 7;
-
-  // Dependencies (other application names)
-  // This application will start AFTER all dependencies have started.
-  // Used for topological sort during node startup.
+  // Allow the node token to be sent over plaintext node-to-node connections (default: false).
   //
-  // ## Examples
-  // - ["tuplespace-service"] - Requires TupleSpace to be running first
-  // - ["actor-registry", "node-registry"] - Requires both registries
-  repeated string dependencies = 8;
-}
+  // The node token authenticates this node to its peers. Without TLS (inter-node TLS enabled
+  // with mtls.enable_mtls and its certificate paths, or terminated by a proxy/mesh that the
+  // node dials as https://) anyone on the path can capture and replay it, so with
+  // authentication enabled the node refuses to start unless this is set. Only for development
+  // and isolated test clusters.
+  // With this set the token is attached only to peers named in cluster_seed_nodes.
+  bool allow_insecure_node_transport = 6;
 
-// Shutdown strategy (Erlang/OTP-inspired)
-enum ShutdownStrategy {
-  // Unspecified (default to graceful)
-  SHUTDOWN_STRATEGY_UNSPECIFIED = 0;
-
-  // Graceful shutdown with cleanup
-  // Equivalent to Erlang's `shutdown: Timeout`
-  SHUTDOWN_STRATEGY_GRACEFUL = 1;
-
-  // Immediate termination (no cleanup)
-  // Equivalent to Erlang's `shutdown: brutal_kill`
-  SHUTDOWN_STRATEGY_BRUTAL_KILL = 2;
-
-  // Wait indefinitely for graceful shutdown
-  // Equivalent to Erlang's `shutdown: infinity`
-  SHUTDOWN_STRATEGY_INFINITY = 3;
+  // Allow disabled authentication on a non-loopback bind (default: false).
+  //
+  // With disable_auth the node serves every caller as a tenant admin. A node bound to a
+  // loopback address is reachable only from its own host, so that is allowed; a node bound to
+  // any other address (0.0.0.0, a LAN or public address) refuses to start unless this is set.
+  // Setting it logs a prominent warning at startup. Only for isolated development networks.
+  bool allow_unauthenticated_public_bind = 7;
 }
 
 // Shutdown configuration (node-level)
 //
 // ## Purpose
-// Global shutdown settings for the entire node.
+// Time limits of a graceful node shutdown. The limits nest: global > grace and drain.
+// For every field 0 (or unset) means the default and the maximum is 3600 seconds. The release
+// loader rejects grace or drain above global; the node also warns at startup when grace is
+// below 10 seconds.
 message ShutdownConfig {
-  // Global shutdown timeout (seconds)
-  // If node shutdown exceeds this, force-kill all remaining processes
+  // Hard bound of the whole shutdown, in seconds (default 30). When it expires the node logs
+  // one summary naming the stage and the applications that did not finish, skips the remaining
+  // stages (the node is not unregistered) and returns an error; whatever is still running is
+  // abandoned, there is no force-kill.
   uint64 global_timeout_seconds = 1;
 
-  // Grace period after deregistration (seconds)
-  // Allows time for cluster to route work away from this node
+  // Budget for stopping the applications, in seconds (default 25), counted from the start of
+  // that stage and global. Applications stop one after another; each gets the smaller of its own
+  // ApplicationSpec.shutdown_timeout (when set and above 0) and what is left of the grace
+  // period, and an application that finishes early returns its time. Applications not reached
+  // when the grace period ends are not stopped and are reported as failures by name.
   uint64 grace_period_seconds = 2;
 
-  // gRPC drain timeout (seconds)
-  // How long to wait for in-flight gRPC requests to complete
+  // Cap, in seconds, on waiting for in-flight requests to finish after the node reports
+  // NOT_SERVING (default 10). The wait ends as soon as none are in flight.
   uint64 grpc_drain_timeout_seconds = 3;
-}
-
-// Release error types
-//
-// ## Purpose
-// Defines all error conditions that can occur during release
-// loading, dependency resolution, and application lifecycle.
-enum ReleaseErrorCode {
-  // Unknown error
-  RELEASE_ERROR_CODE_UNSPECIFIED = 0;
-
-  // IO error reading release file
-  RELEASE_ERROR_CODE_IO_ERROR = 1;
-
-  // TOML parsing error
-  RELEASE_ERROR_CODE_TOML_PARSE_ERROR = 2;
-
-  // Circular dependency detected in application dependencies
-  // e.g., app-a depends on app-b, app-b depends on app-a
-  RELEASE_ERROR_CODE_CIRCULAR_DEPENDENCY = 3;
-
-  // Missing dependency: application depends on another application
-  // that is not included in the release
-  RELEASE_ERROR_CODE_MISSING_DEPENDENCY = 4;
-
-  // Application not found in release
-  RELEASE_ERROR_CODE_APPLICATION_NOT_FOUND = 5;
-
-  // Invalid configuration (malformed or conflicting settings)
-  RELEASE_ERROR_CODE_INVALID_CONFIG = 6;
-}
-
-// Release error message
-//
-// ## Purpose
-// Structured error information for release operations.
-// Used in gRPC responses and internal error handling.
-message ReleaseError {
-  // Error code
-  ReleaseErrorCode code = 1;
-
-  // Human-readable error message
-  string message = 2;
-
-  // Additional context (e.g., application name, dependency name)
-  map<string, string> context = 3;
 }

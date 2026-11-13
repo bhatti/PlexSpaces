@@ -25,7 +25,7 @@ use plexspaces_actor::{
 };
 use tonic::Status;
 
-use super::ActorServiceImpl;
+use super::{effective_or, ActorServiceImpl};
 
 impl ActorServiceImpl {
     /// Spawn a new actor locally from an [`plexspaces_actor::ActorSpawnSpec`].
@@ -37,10 +37,65 @@ impl ActorServiceImpl {
         ctx: &plexspaces_actor::RequestContext,
         input_spec: &plexspaces_actor::ActorSpawnSpec,
     ) -> Result<ActorRefImpl, Box<dyn std::error::Error + Send + Sync>> {
-        use plexspaces_actor::ActorFactory;
         use plexspaces_actor::ActorSpawnSpec;
         use plexspaces_proto::common::v1::ActorIdentity;
 
+        let identity = Self::required_identity(input_spec)?;
+        // Authorized before anything is resolved or spawned; the in-process caller's grant (if
+        // any) travels on the derived context.
+        let routing_ctx = Self::spawn_context(ctx, &input_spec.namespace, &identity.name)
+            .map_err(|status| -> Box<dyn std::error::Error + Send + Sync> { Box::new(status) })?;
+        let effective_namespace = routing_ctx.namespace().to_string();
+
+        let (resolved_actor_type, role, init_args) = self
+            .resolve_type_role_and_args(&routing_ctx, input_spec, &identity.actor_type, &effective_namespace)
+            .await;
+
+        let local_actor_id = self.local_actor_id_for_spawn(
+            identity.name.as_str(),
+            &resolved_actor_type,
+            &effective_namespace,
+        )?;
+
+        let actor_factory = self.local_actor_factory(&local_actor_id).await?;
+
+        let facets_proto = input_spec.facets.clone();
+        let facet_boxes = self.facets_from_protos(&facets_proto, &local_actor_id).await;
+
+        let spawn_spec = ActorSpawnSpec {
+            identity: Some(ActorIdentity {
+                name: local_actor_id.name().to_string(),
+                actor_type: resolved_actor_type.clone(),
+            }),
+            role,
+            namespace: effective_namespace.clone(),
+            tenant_id: effective_or(&input_spec.tenant_id, ctx.tenant_id()),
+            args: init_args,
+            facets: facets_proto,
+            ..input_spec.clone()
+        };
+
+        // Spawned in the derived context (the spec's namespace, the caller's grant), the same
+        // one the actor reference below is built in.
+        actor_factory
+            .spawn_actor(&routing_ctx, &spawn_spec, facet_boxes)
+            .await?;
+
+        let registry = self.get_actor_registry().await;
+        Ok(Self::create_actor_ref_for_local_actor(
+            &routing_ctx,
+            &registry,
+            &local_actor_id,
+            &self.local_node_id,
+        )
+        .await)
+    }
+
+    /// The spec's identity, which must name an actor type.
+    fn required_identity(
+        input_spec: &plexspaces_actor::ActorSpawnSpec,
+    ) -> Result<&plexspaces_proto::common::v1::ActorIdentity, Box<dyn std::error::Error + Send + Sync>>
+    {
         let identity = input_spec.identity.as_ref().ok_or_else(
             || -> Box<dyn std::error::Error + Send + Sync> {
                 "spawn_actor_local_from_spec: spec.identity is required".into()
@@ -49,27 +104,49 @@ impl ActorServiceImpl {
         if identity.actor_type.is_empty() {
             return Err("spawn_actor_local_from_spec: spec.identity.actor_type is required".into());
         }
+        Ok(identity)
+    }
 
-        let effective_namespace = if input_spec.namespace.is_empty() {
-            ctx.namespace().to_string()
-        } else {
-            input_spec.namespace.clone()
-        };
+    /// The ActorFactory of this node; `local_actor_id` only names the actor in the error.
+    async fn local_actor_factory(
+        &self,
+        local_actor_id: &ActorId,
+    ) -> Result<Arc<dyn plexspaces_actor::ActorFactory>, Box<dyn std::error::Error + Send + Sync>>
+    {
+        self.service_locator.get_actor_factory().await.ok_or_else(
+            || -> Box<dyn std::error::Error + Send + Sync> {
+                format!(
+                    "ActorFactory not found in ServiceLocator. Ensure Node::start() has been called and ActorFactory is registered. Actor ID would be: {}",
+                    local_actor_id
+                )
+                .into()
+            },
+        )
+    }
 
-        let requested_actor_type = identity.actor_type.clone();
+    /// Resolves the concrete actor type through the virtual actor definitions, the role (the
+    /// requested type when it resolved to another one) and the init args (the role's
+    /// definition args when the spec carries none).
+    async fn resolve_type_role_and_args(
+        &self,
+        ctx: &plexspaces_actor::RequestContext,
+        input_spec: &plexspaces_actor::ActorSpawnSpec,
+        requested_actor_type: &str,
+        effective_namespace: &str,
+    ) -> (String, String, std::collections::HashMap<String, String>) {
         let resolved_actor_type =
             if let Some(manager) = self.service_locator.virtual_actor_manager().await {
                 manager
-                    .resolve_actor_type_for_name(&effective_namespace, &requested_actor_type)
+                    .resolve_actor_type_for_name(ctx, effective_namespace, requested_actor_type)
                     .await
             } else {
-                requested_actor_type.clone()
+                requested_actor_type.to_string()
             };
 
         let role = if !input_spec.role.is_empty() {
             input_spec.role.clone()
         } else if resolved_actor_type != requested_actor_type {
-            requested_actor_type.clone()
+            requested_actor_type.to_string()
         } else {
             String::new()
         };
@@ -78,84 +155,84 @@ impl ActorServiceImpl {
         if init_args.is_empty() && !role.is_empty() {
             if let Some(manager) = self.service_locator.virtual_actor_manager().await {
                 if let Some(definition) = manager
-                    .get_virtual_actor_definition(&effective_namespace, &role)
+                    .get_virtual_actor_definition(ctx, effective_namespace, &role)
                     .await
                 {
                     init_args = definition.spec.args;
                 }
             }
         }
+        (resolved_actor_type, role, init_args)
+    }
 
-        let name_for_id = identity.name.as_str();
-        let local_actor_id = if !name_for_id.is_empty() {
-            if let Ok(parsed) = ActorId::from_canonical(name_for_id) {
-                if parsed.node_id() != self.local_node_id {
-                    return Err(format!(
-                        "Cannot spawn actor on remote node '{}' via local ActorService. ActorService always creates actors locally. To spawn on '{}', call that node's ActorService directly.",
-                        parsed.node_id(), parsed.node_id()
-                    )
-                    .into());
-                }
-                self.build_canonical_actor_id(
-                    parsed.name(),
-                    &resolved_actor_type,
-                    if parsed.namespace().is_empty() {
-                        effective_namespace.as_str()
-                    } else {
-                        parsed.namespace()
-                    },
-                    &self.local_node_id,
-                )
-                .map_err(
-                    |e: Status| -> Box<dyn std::error::Error + Send + Sync> {
-                        e.to_string().into()
-                    },
-                )?
-            } else {
-                self.build_canonical_actor_id(
-                    name_for_id,
-                    &resolved_actor_type,
-                    &effective_namespace,
-                    &self.local_node_id,
-                )
-                .map_err(
-                    |e: Status| -> Box<dyn std::error::Error + Send + Sync> {
-                        e.to_string().into()
-                    },
-                )?
-            }
-        } else {
+    /// The canonical id of the actor to spawn here: the given name (canonical or bare) or a
+    /// generated one. A canonical name must already belong to this node.
+    fn local_actor_id_for_spawn(
+        &self,
+        name_for_id: &str,
+        resolved_actor_type: &str,
+        effective_namespace: &str,
+    ) -> Result<ActorId, Box<dyn std::error::Error + Send + Sync>> {
+        let to_boxed = |e: Status| -> Box<dyn std::error::Error + Send + Sync> {
+            e.to_string().into()
+        };
+        if name_for_id.is_empty() {
             use std::time::{SystemTime, UNIX_EPOCH};
             let timestamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
+            return self
+                .build_canonical_actor_id(
+                    &format!("actor-{}", timestamp),
+                    resolved_actor_type,
+                    effective_namespace,
+                    &self.local_node_id,
+                )
+                .map_err(to_boxed);
+        }
+        if let Ok(parsed) = ActorId::from_canonical(name_for_id) {
+            if parsed.node_id() != self.local_node_id {
+                return Err(format!(
+                    "Cannot spawn actor on remote node '{}' via local ActorService. ActorService always creates actors locally. To spawn on '{}', call that node's ActorService directly.",
+                    parsed.node_id(), parsed.node_id()
+                )
+                .into());
+            }
             self.build_canonical_actor_id(
-                &format!("actor-{}", timestamp),
-                &resolved_actor_type,
-                &effective_namespace,
+                parsed.name(),
+                resolved_actor_type,
+                if parsed.namespace().is_empty() {
+                    effective_namespace
+                } else {
+                    parsed.namespace()
+                },
                 &self.local_node_id,
             )
-            .map_err(|e: Status| -> Box<dyn std::error::Error + Send + Sync> {
-                e.to_string().into()
-            })?
-        };
+            .map_err(to_boxed)
+        } else {
+            self.build_canonical_actor_id(
+                name_for_id,
+                resolved_actor_type,
+                effective_namespace,
+                &self.local_node_id,
+            )
+            .map_err(to_boxed)
+        }
+    }
 
-        let actor_factory: Arc<dyn ActorFactory> = self.service_locator.get_actor_factory().await
-            .ok_or_else(|| -> Box<dyn std::error::Error + Send + Sync> {
-                format!(
-                    "ActorFactory not found in ServiceLocator. Ensure Node::start() has been called and ActorFactory is registered. Actor ID would be: {}",
-                    local_actor_id
-                )
-                .into()
-            })?;
-
-        let facets_proto = input_spec.facets.clone();
+    /// Builds the facets of a spawn spec; a facet that cannot be created is skipped with a
+    /// warning so the actor still spawns.
+    async fn facets_from_protos(
+        &self,
+        facets_proto: &[plexspaces_proto::common::v1::Facet],
+        local_actor_id: &ActorId,
+    ) -> Vec<Box<dyn plexspaces_facet::Facet>> {
         let mut facet_boxes: Vec<Box<dyn plexspaces_facet::Facet>> = Vec::new();
         if !facets_proto.is_empty() {
             if let Some(facet_registry_wrapper) = self.service_locator.get_facet_registry().await {
                 let facet_registry = facet_registry_wrapper.inner();
-                for proto_facet in &facets_proto {
+                for proto_facet in facets_proto {
                     match plexspaces_actor::create_facet_from_proto(proto_facet, facet_registry)
                         .await
                     {
@@ -172,48 +249,6 @@ impl ActorServiceImpl {
                 }
             }
         }
-
-        let effective_tenant = if input_spec.tenant_id.is_empty() {
-            ctx.tenant_id().to_string()
-        } else {
-            input_spec.tenant_id.clone()
-        };
-
-        let spawn_spec = ActorSpawnSpec {
-            identity: Some(ActorIdentity {
-                name: local_actor_id.name().to_string(),
-                actor_type: resolved_actor_type.clone(),
-            }),
-            role,
-            namespace: effective_namespace.clone(),
-            tenant_id: effective_tenant,
-            visibility: input_spec.visibility,
-            behavior_kind: input_spec.behavior_kind.clone(),
-            args: init_args,
-            facets: facets_proto,
-            config: input_spec.config.clone(),
-            labels: input_spec.labels.clone(),
-            register_in_object_registry: input_spec.register_in_object_registry,
-            enforce_unique_placement: input_spec.enforce_unique_placement,
-            placement_strategy: input_spec.placement_strategy,
-        };
-
-        actor_factory
-            .spawn_actor(ctx, &spawn_spec, facet_boxes)
-            .await?;
-
-        let registry = self.get_actor_registry().await;
-        let routing_ctx = plexspaces_actor::RequestContext::new_without_auth(
-            ctx.tenant_id().to_string(),
-            effective_namespace,
-        );
-        Ok(Self::create_actor_ref_for_local_actor(
-            &routing_ctx,
-            &registry,
-            &local_actor_id,
-            &self.local_node_id,
-            self.service_locator.clone(),
-        )
-        .await)
+        facet_boxes
     }
 }

@@ -48,48 +48,6 @@ class ApplicationType(betterproto.Enum):
     """
 
 
-class ShutdownStrategy(betterproto.Enum):
-    """
-    Shutdown strategy for application.
-
-     ## Purpose
-     Determines how application shutdown is handled.
-
-     ## Strategies
-     - GRACEFUL: Wait for in-flight work to complete (up to timeout)
-     - IMMEDIATE: Stop immediately without draining work
-
-     ## Design Notes
-     - Default is GRACEFUL for production safety
-     - IMMEDIATE useful for dev/test or when work is not critical
-    """
-
-    UNSPECIFIED = 0
-    """Unspecified (defaults to GRACEFUL)"""
-
-    GRACEFUL = 1
-    """
-    Wait for in-flight work to complete (up to shutdown_timeout)
-    
-     Shutdown sequence:
-     1. Stop accepting new work
-     2. Drain in-flight messages/tasks
-     3. Save durable state (if applicable)
-     4. Stop supervision tree and actors
-     5. Disconnect from external services
-    """
-
-    IMMEDIATE = 2
-    """
-    Stop immediately without draining work
-    
-     Shutdown sequence:
-     1. Stop supervision tree immediately
-     2. Terminate actors (may lose in-flight work)
-     3. Exit
-    """
-
-
 class HealthStatus(betterproto.Enum):
     """
     Health status for application.
@@ -239,21 +197,24 @@ class ApplicationSpec(betterproto.Message):
      - Dependency management (start in correct order)
      - Declarative supervision tree
      - Supports both library and active applications
-     - Unified configuration (ApplicationConfig has been merged into this message)
 
-     ## TOML Mapping Example
+     ## Configuration keys
+     The release YAML (`applications:` entries) reads name, version, description, enabled,
+     auto_start, dependencies, start_timeout_seconds, shutdown_timeout_seconds and
+     required_service_links. A WASM application's `app-config.toml` reads these top-level keys
+     and rejects any other key (docs/wasm-deployment.md lists every key of every table):
      ```toml
-     [[applications]]
-     name = "my-app"
      version = "1.0.0"
-     description = "My application"
-     type = "active"
-     dependencies = ["plexspaces-core"]
-     enabled = true
-     auto_start = true
-     shutdown_timeout_seconds = 60
-     shutdown_strategy = "graceful"
+     description = "Chat rooms"
+     seed_nodes = ["host:8000"]
+     dependencies = ["database"]   # registered applications of the same tenant, not libraries
+     start_timeout_seconds = 120   # limit for one start; unset or 0 means the default
+     shutdown_timeout_seconds = 30 # own limit for stopping at node shutdown
+     env = { LOG = "debug" }
      ```
+     plus the `[supervisor]`, `[static]` and `[[required_service_links]]` tables. A `tenant_id`
+     key is only valid in an apps-directory file (the directory loader's tenant check); API
+     deploys take the tenant from the token and reject the key.
     """
 
     name: str = betterproto.string_field(1)
@@ -266,7 +227,8 @@ class ApplicationSpec(betterproto.Message):
     tenant_id: str = betterproto.string_field(2)
     """
     Tenant ID for multi-tenancy isolation.
-     Extracted from JWT token during deployment; fallback from app-config.toml.
+     API deploys (gRPC, HTTP, CLI) take it from the JWT token and send it empty; only the
+     apps-directory loader reads it from the file, as a check against its tenant directory.
     """
 
     version: str = betterproto.string_field(3)
@@ -282,7 +244,15 @@ class ApplicationSpec(betterproto.Message):
     """Application type (library or active)"""
 
     dependencies: List[str] = betterproto.string_field(6)
-    """Dependencies (other applications that must start first)"""
+    """
+    Dependencies (other applications that must start first).
+     Names of applications of the same tenant, honoured by the node's ApplicationManager:
+     starting an application first starts its dependencies that are not running (dependencies
+     first), stopping one first stops the running applications that depend on it (dependents
+     first), and node shutdown stops in that order too. A dependency cycle or a name that is not
+     registered for the tenant fails the start before anything is started; a failed or timed-out
+     start rolls back the applications that start had started.
+    """
 
     env: Dict[str, str] = betterproto.map_field(
         7, betterproto.TYPE_STRING, betterproto.TYPE_STRING
@@ -303,25 +273,32 @@ class ApplicationSpec(betterproto.Message):
     """
 
     shutdown_timeout: timedelta = betterproto.message_field(11)
-    """Shutdown timeout (force kill if exceeded). Default: 60 seconds"""
+    """
+    Own limit for stopping this application during node shutdown. Unset or 0 means no own
+     limit: the application gets whatever is left of the node's ShutdownConfig.grace_period_seconds.
+     A value can only shorten that share, never extend it. An application that exceeds its limit
+     is abandoned and marked failed.
+    
+     Design decision: every application stop drains its actors' mailboxes (5 s per actor) and
+     then stops the supervision tree. There is no per-application shutdown strategy: it was
+     accepted but never read, and a "brutal kill" mode would contradict the drain-on-every-stop
+     guarantee actors rely on.
+    """
 
-    shutdown_strategy: "ShutdownStrategy" = betterproto.enum_field(12)
-    """Shutdown strategy (graceful or immediate). Default: GRACEFUL"""
-
-    metadata: "__common_v1__.Metadata" = betterproto.message_field(13)
+    metadata: "__common_v1__.Metadata" = betterproto.message_field(12)
     """Application metadata (tags, labels, annotations)"""
 
-    seed_nodes: List[str] = betterproto.string_field(14)
+    seed_nodes: List[str] = betterproto.string_field(13)
     """
     Seed nodes (gRPC addresses) to connect to when this application is deployed.
     """
 
     required_service_links: List["ApplicationServiceLinkRequirement"] = (
-        betterproto.message_field(15)
+        betterproto.message_field(14)
     )
     """External service links this application expects at deploy time."""
 
-    static_mount: str = betterproto.string_field(16)
+    static_mount: str = betterproto.string_field(15)
     """
     URL mount path for static files bundled in the app zip.
     
@@ -329,6 +306,15 @@ class ApplicationSpec(betterproto.Message):
      Example: "apps/chat" → files accessible at http://<node>/apps/chat/
      Defaults to "apps/<application_id>" when static files are present but mount is empty.
      Set in app-config.toml under [static] mount = "apps/chat"
+    """
+
+    start_timeout: timedelta = betterproto.message_field(16)
+    """
+    Limit for ONE start of this application (its `start()` returning). Unset or 0 means the
+     manager's default (60 s). Positive values up to 3600 s are accepted; a negative or larger
+     value is rejected when the application is registered. When it is exceeded the start is
+     abandoned, the application is stopped best-effort and marked failed. Applies to every
+     start: a plain start, a dependency started for another application, and a restart.
     """
 
 
@@ -359,7 +345,7 @@ class Application(betterproto.Message):
     """
 
     spec: "ApplicationSpec" = betterproto.message_field(1)
-    """Application specification (merged from ApplicationConfig)"""
+    """Application specification"""
 
     state: "ApplicationState" = betterproto.enum_field(2)
     """Current lifecycle state"""
@@ -509,6 +495,14 @@ class UndeployApplicationResponse(betterproto.Message):
     error: Optional[str] = betterproto.string_field(3, optional=True)
     """Error details (if success=false)"""
 
+    stopped_applications: List[str] = betterproto.string_field(4)
+    """
+    Applications the undeploy stopped, in the order they were stopped: the running applications
+     that depend on the undeployed one (dependents first), then the application itself. Only the
+     application itself is unregistered; the dependents stay registered and stopped. Empty when
+     nothing was running.
+    """
+
 
 @dataclass(eq=False, repr=False)
 class ListApplicationsRequest(betterproto.Message):
@@ -541,7 +535,9 @@ class ApplicationInfo(betterproto.Message):
 
     name: str = betterproto.string_field(2)
     """
-    Application name (also serves as the namespace for actors in this application)
+    Application name, unique within a tenant. It is not the authorization scope: that is
+     `namespace` (field 8), which the application service registers equal to the name but which
+     a reader must take from that field.
     """
 
     tenant_id: str = betterproto.string_field(3)
@@ -560,6 +556,14 @@ class ApplicationInfo(betterproto.Message):
         7, optional=True
     )
     """Application metrics (optional)"""
+
+    namespace: str = betterproto.string_field(8)
+    """
+    Namespace the application is registered and authorized under. The dashboard lists
+     applications by this value (a caller sees an application only when its grant covers it),
+     never by `name`, because the registered namespace need not equal the application name.
+     The application service reports the application name here (its authorization scope).
+    """
 
 
 @dataclass(eq=False, repr=False)

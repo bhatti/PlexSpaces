@@ -18,7 +18,7 @@ Long-running business processes with automatic recovery:
 - Time-travel debugging
 - Human-in-the-loop support
 
-**Example**: See [Order Processing](../examples/domains/order-processing/) example.
+**Example**: See [Order Processing](../examples/rust/embedded/order_processing/) example.
 
 ## Stateful Microservices
 
@@ -35,7 +35,7 @@ Services that maintain state across requests:
 - Fault tolerance
 - Horizontal scaling
 
-**Example**: See [WASM Calculator](../examples/simple/wasm_calculator/) example.
+**Example**: See [WASM Calculator](../examples/rust/apps/calculator/) example.
 
 ## Distributed ML Workloads
 
@@ -52,7 +52,7 @@ Machine learning training and inference:
 - Fault tolerance
 - Checkpointing and recovery
 
-**Examples**: [Parameter sweep (migrating_merlin)](../examples/python/apps/migrating_merlin/README.md) (Python, Go, TypeScript, Rust) — elastic pool + tuple space work queue; [Ray Comparison](../examples/comparison/ray/) for Ray-style patterns.
+**Examples**: [Parameter sweep (migrating_merlin)](../examples/python/apps/migrating_merlin/README.md) (Python, Go, TypeScript, Rust) — elastic pool + tuple space work queue; [Ray Comparison](../examples/python/apps/migrating_ray/) for Ray-style patterns.
 
 ## AI Agents and Workloads
 
@@ -127,7 +127,7 @@ Real-time stream processing with exactly-once semantics:
 - Backpressure handling
 - Scalable processing
 
-**Example**: See [GenEvent Behavior](../examples/simple/gen_event_example/) example.
+**Example**: See [GenEvent Behavior](../examples/python/apps/audit_log/) example.
 
 ## Game Servers
 
@@ -144,7 +144,7 @@ Stateful game sessions with automatic migration:
 - Fault tolerance (no lost progress)
 - Low latency messaging
 
-**Example**: See [Cloudflare Workers Comparison](../examples/comparison/cloudflare_workers/) example.
+**Example**: See [Cloudflare Workers Comparison](../examples/go/apps/migrating_cloudflare_workers/) example.
 
 ## Edge Computing
 
@@ -160,8 +160,6 @@ Deploy actors to edge locations with automatic synchronization:
 - Automatic synchronization
 - Conflict resolution
 - Low latency
-
-**Example**: See [Edge Computing](../examples/advanced/edge_computing/) example.
 
 ## Flow Control and Backpressure
 
@@ -181,7 +179,7 @@ Production flow control without shared infrastructure (no Kafka, no load balance
 - OVERWRITE conflict resolution — last-write-wins for transient data (heartbeats, status updates)
 - Dead letter queue — poison message quarantine after max retry attempts
 - `tell_reliable()` — store-and-forward: tries direct `tell()` first, falls back to outbox channel on failure (SDK: `plexspaces_sdk::tell_reliable()`)
-- `outbox_limiter()` / `default_outbox_limiter()` — SDK helpers for custom AIMD concurrency configs
+- `outbox_limiter(&ctx, &config)` / `default_outbox_limiter(&ctx)` — SDK helpers for per-tenant-scope AIMD limiters
 
 **Examples**:
 - [job_queue](../examples/rust/embedded/job_queue/README.md) — all 5 flow control use cases in Rust embedded (UC1-UC5)
@@ -229,7 +227,7 @@ Build serverless platforms with durable execution:
 - Pay-per-use
 - Multi-language support
 
-**Example**: See [Azure Durable Functions Comparison](../examples/comparison/azure_durable_functions/) example.
+**Example**: See [Azure Durable Functions Comparison](../examples/typescript/apps/migrating_azure_durable_functions/) example.
 
 ## Scientific Computing
 
@@ -246,7 +244,7 @@ HPC workflows and simulations:
 - Checkpointing
 - Fault tolerance
 
-**Example**: See [Merlin Comparison](../examples/comparison/merlin/) and [eFlows4HPC Comparison](../examples/comparison/eflows4hpc/) examples.
+**Example**: See [Merlin Comparison](../examples/python/apps/migrating_merlin/) and [eFlows4HPC Comparison](../examples/python/apps/migrating_eflows4hpc/) examples.
 
 ## Microservice Orchestration
 
@@ -263,7 +261,7 @@ Coordinate multiple microservices:
 - Load balancing
 - Health monitoring
 
-**Example**: See [Dapr Comparison](../examples/comparison/dapr/) example.
+**Example**: See [Dapr Comparison](../examples/go/apps/migrating_dapr/) example.
 
 ## Real-Time Systems
 
@@ -288,7 +286,7 @@ Low-latency real-time applications:
 - Message recovery on restart
 - UDP multicast for low-latency cluster messaging
 
-**Example**: See [Channel Examples](../examples/simple/channel_example/) example.
+**Example**: See [Channel Examples](../examples/rust/embedded/csp_channels/) example.
 
 ## Comparison with Other Solutions
 

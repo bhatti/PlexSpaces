@@ -47,19 +47,25 @@
 //! - `warn` — invalid input → log warning, continue to actor
 //! - `permissive` — always continue (schema is informational only)
 //!
-//! ## Schema registration at runtime
-//! Use the `Facet::configure` extension: not available on the base trait, but the factory
-//! accepts schemas in the config map at construction time.  For runtime additions, the
-//! `SchemaValidationFacet::register_schema` method is available when you hold a concrete
-//! reference (e.g., during testing or factory customisation).
+//! ## Schema registration
+//! Schemas come only from the config map and are compiled when the facet is created, so a
+//! bad schema fails deployment instead of the first message.
+//!
+//! ## Logging
+//! A rejection logs the method and the number of violations at `warn`. The violation text can
+//! echo the offending input value, so it is returned to the caller and logged at `debug` only.
 
 use async_trait::async_trait;
 use jsonschema::JSONSchema;
-use plexspaces_facet::{ErrorHandling, Facet, FacetError, InterceptResult};
+use plexspaces_facet::{
+    priority_from_config, Facet, FacetError, FacetFactory, FacetMetadata,
+    InterceptResult,
+};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::str::FromStr;
+
+use crate::tenant_scope::TenantScope;
 
 /// Default facet priority — after VirtualActorFacet (100), before DurabilityFacet (90).
 pub const SCHEMA_VALIDATION_FACET_DEFAULT_PRIORITY: i32 = 95;
@@ -75,28 +81,28 @@ pub enum ValidationMode {
     Permissive,
 }
 
-impl ValidationMode {
-    fn from_str(s: &str) -> Self {
+impl FromStr for ValidationMode {
+    type Err = FacetError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "warn" => ValidationMode::Warn,
-            "permissive" => ValidationMode::Permissive,
-            _ => ValidationMode::Strict,
+            "strict" => Ok(ValidationMode::Strict),
+            "warn" => Ok(ValidationMode::Warn),
+            "permissive" => Ok(ValidationMode::Permissive),
+            other => Err(FacetError::InvalidConfig(format!(
+                "schema_validation: unknown validation_mode '{other}' \
+                 (expected strict, warn or permissive)"
+            ))),
         }
     }
 }
 
-/// A compiled JSON Schema entry — the compiled validator plus the original source for display.
-struct CompiledSchema {
-    validator: JSONSchema,
-    source: Value,
-}
-
-impl std::fmt::Debug for CompiledSchema {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CompiledSchema")
-            .field("source", &self.source)
-            .finish()
-    }
+/// Why an input failed its schema.
+struct Violation {
+    /// Number of schema errors, or 1 when the input was not JSON at all.
+    error_count: usize,
+    /// Human-readable detail; may quote the offending value.
+    detail: String,
 }
 
 /// Schema validation facet.
@@ -114,12 +120,24 @@ pub struct SchemaValidationFacet {
     /// Validation mode.
     validation_mode: ValidationMode,
     /// Compiled schemas keyed by method name.
-    ///
-    /// `Arc<RwLock<…>>` only because `register_schema` needs `&self` (the `Facet`
-    /// trait takes `&self` on `before_method`).  The write lock is only acquired
-    /// during `register_schema`, never during `before_method` under normal operation
-    /// once all schemas are registered.
-    schemas: Arc<RwLock<HashMap<String, CompiledSchema>>>,
+    schemas: HashMap<String, JSONSchema>,
+    /// Rejection / warning counters, re-resolved with the tenant scope on `on_attach`.
+    counters: ValidationCounters,
+}
+
+/// Metric handles resolved once so rejecting a message does not allocate labels.
+struct ValidationCounters {
+    rejections: metrics::Counter,
+    warnings: metrics::Counter,
+}
+
+impl ValidationCounters {
+    fn new(scope: &TenantScope) -> Self {
+        Self {
+            rejections: scope.counter("plexspaces_journaling_schema_validation_rejections_total"),
+            warnings: scope.counter("plexspaces_journaling_schema_validation_warnings_total"),
+        }
+    }
 }
 
 impl std::fmt::Debug for SchemaValidationFacet {
@@ -144,13 +162,17 @@ impl SchemaValidationFacet {
     /// `method_schemas` is not valid JSON or cannot be compiled as JSON Schema.
     /// **Schema errors fail loudly — they are never silently swallowed.**
     pub fn new(config: Value, priority: i32) -> Result<Self, FacetError> {
-        let mode_str = config
-            .get("validation_mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("strict");
-        let validation_mode = ValidationMode::from_str(mode_str);
+        let validation_mode = match config.get("validation_mode") {
+            None | Some(Value::Null) => ValidationMode::Strict,
+            Some(Value::String(mode)) => mode.parse()?,
+            Some(other) => {
+                return Err(FacetError::InvalidConfig(format!(
+                    "schema_validation: validation_mode must be a string, got {other}"
+                )))
+            }
+        };
 
-        let mut compiled: HashMap<String, CompiledSchema> = HashMap::new();
+        let mut compiled: HashMap<String, JSONSchema> = HashMap::new();
 
         if let Some(schemas_obj) = config.get("method_schemas").and_then(|v| v.as_object()) {
             for (method, schema_val) in schemas_obj {
@@ -173,13 +195,7 @@ impl SchemaValidationFacet {
                     ))
                 })?;
 
-                compiled.insert(
-                    method.clone(),
-                    CompiledSchema {
-                        validator,
-                        source: schema_json,
-                    },
-                );
+                compiled.insert(method.clone(), validator);
             }
         }
 
@@ -188,70 +204,40 @@ impl SchemaValidationFacet {
             priority,
             actor_id: None,
             validation_mode,
-            schemas: Arc::new(RwLock::new(compiled)),
+            schemas: compiled,
+            counters: ValidationCounters::new(&TenantScope::default()),
         })
-    }
-
-    /// Register (or replace) a schema for a method at runtime.
-    ///
-    /// ## Errors
-    /// Returns `Err` if the schema string is not valid JSON or does not compile.
-    pub async fn register_schema(&self, method: &str, schema_json: &str) -> Result<(), FacetError> {
-        let schema_val: Value = serde_json::from_str(schema_json).map_err(|e| {
-            FacetError::InvalidConfig(format!(
-                "schema_validation: register_schema '{}': invalid JSON: {}",
-                method, e
-            ))
-        })?;
-
-        let validator = JSONSchema::compile(&schema_val).map_err(|e| {
-            FacetError::InvalidConfig(format!(
-                "schema_validation: register_schema '{}': schema failed to compile: {}",
-                method, e
-            ))
-        })?;
-
-        let mut guard = self.schemas.write().await;
-        guard.insert(
-            method.to_string(),
-            CompiledSchema {
-                validator,
-                source: schema_val,
-            },
-        );
-        Ok(())
     }
 
     /// Validate `input_bytes` against the schema registered for `method`.
     ///
-    /// Returns `Ok(())` if valid, no schema registered, or mode is permissive.
-    /// Returns `Err(String)` with a human-readable error list if validation fails.
-    async fn validate(&self, method: &str, input_bytes: &[u8]) -> Result<(), String> {
-        let guard = self.schemas.read().await;
-        let entry = match guard.get(method) {
-            Some(e) => e,
-            None => return Ok(()), // No schema registered for this method → allow
+    /// Returns `Ok(())` if valid or no schema is registered for the method.
+    fn validate(&self, method: &str, input_bytes: &[u8]) -> Result<(), Violation> {
+        let Some(validator) = self.schemas.get(method) else {
+            return Ok(());
         };
 
-        // Parse the incoming payload.
-        let instance: Value = serde_json::from_slice(input_bytes).map_err(|e| {
-            format!(
+        let instance: Value = serde_json::from_slice(input_bytes).map_err(|e| Violation {
+            error_count: 1,
+            detail: format!(
                 "schema_validation: method '{}' — input is not valid JSON: {}",
                 method, e
-            )
+            ),
         })?;
 
-        // Run the compiled JSON Schema validator (full draft-7).
-        if let Err(errors) = entry.validator.validate(&instance) {
+        if let Err(errors) = validator.validate(&instance) {
             let messages: Vec<String> = errors
                 .map(|e| format!("{} at {}", e, e.instance_path))
                 .collect();
-            return Err(format!(
-                "schema_validation: method '{}' failed ({} error(s)): {}",
-                method,
-                messages.len(),
-                messages.join("; ")
-            ));
+            return Err(Violation {
+                error_count: messages.len(),
+                detail: format!(
+                    "schema_validation: method '{}' failed ({} error(s)): {}",
+                    method,
+                    messages.len(),
+                    messages.join("; ")
+                ),
+            });
         }
 
         Ok(())
@@ -283,13 +269,16 @@ impl Facet for SchemaValidationFacet {
         self
     }
 
-    async fn on_attach(&mut self, actor_id: &str, _config: Value) -> Result<(), FacetError> {
+    async fn on_attach(&mut self, actor_id: &str, config: Value) -> Result<(), FacetError> {
+        self.counters = ValidationCounters::new(&TenantScope::from_attach_config(&config));
         self.actor_id = Some(actor_id.to_string());
-        tracing::debug!(
-            actor_id = actor_id,
-            mode = ?self.validation_mode,
-            "SchemaValidationFacet attached"
-        );
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                actor_id = actor_id,
+                mode = ?self.validation_mode,
+                "SchemaValidationFacet attached"
+            );
+        }
         Ok(())
     }
 
@@ -313,49 +302,39 @@ impl Facet for SchemaValidationFacet {
             return Ok(InterceptResult::Continue);
         }
 
-        match self.validate(method, args).await {
-            Ok(()) => Ok(InterceptResult::Continue),
-            Err(detail) => {
-                let actor_id = self.actor_id.as_deref().unwrap_or("<unknown>");
-                match self.validation_mode {
-                    ValidationMode::Strict => {
-                        tracing::warn!(
-                            actor_id,
-                            method,
-                            detail = %detail,
-                            "SchemaValidationFacet: rejecting invalid input"
-                        );
-                        metrics::counter!("schema_validation_rejections_total",
-                            "method" => method.to_string(),
-                            "actor_id" => actor_id.to_string()
-                        )
-                        .increment(1);
-                        Ok(InterceptResult::ShortCircuit(Self::rejection_bytes(
-                            method, &detail,
-                        )))
-                    }
-                    ValidationMode::Warn => {
-                        tracing::warn!(
-                            actor_id,
-                            method,
-                            detail = %detail,
-                            "SchemaValidationFacet: validation warning (warn mode — continuing)"
-                        );
-                        metrics::counter!("schema_validation_warnings_total",
-                            "method" => method.to_string(),
-                            "actor_id" => actor_id.to_string()
-                        )
-                        .increment(1);
-                        Ok(InterceptResult::Continue)
-                    }
-                    ValidationMode::Permissive => Ok(InterceptResult::Continue),
-                }
-            }
+        let Err(violation) = self.validate(method, args) else {
+            return Ok(InterceptResult::Continue);
+        };
+        let actor_id = self.actor_id.as_deref().unwrap_or("<unknown>");
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(actor_id, method, detail = %violation.detail, "Schema violation detail");
         }
-    }
-
-    async fn on_error(&self, _method: &str, _error: &str) -> Result<ErrorHandling, FacetError> {
-        Ok(ErrorHandling::Propagate)
+        match self.validation_mode {
+            ValidationMode::Strict => {
+                tracing::warn!(
+                    actor_id,
+                    method,
+                    errors = violation.error_count,
+                    "SchemaValidationFacet: rejecting invalid input"
+                );
+                self.counters.rejections.increment(1);
+                Ok(InterceptResult::ShortCircuit(Self::rejection_bytes(
+                    method,
+                    &violation.detail,
+                )))
+            }
+            ValidationMode::Warn => {
+                tracing::warn!(
+                    actor_id,
+                    method,
+                    errors = violation.error_count,
+                    "SchemaValidationFacet: validation warning (warn mode, continuing)"
+                );
+                self.counters.warnings.increment(1);
+                Ok(InterceptResult::Continue)
+            }
+            ValidationMode::Permissive => Ok(InterceptResult::Continue),
+        }
     }
 
     fn get_config(&self) -> Value {
@@ -367,429 +346,33 @@ impl Facet for SchemaValidationFacet {
     }
 }
 
-// ─── Tests ───────────────────────────────────────────────────────────────────
+/// Factory for creating `SchemaValidationFacet` instances.
+///
+/// ## Purpose
+/// Creates `SchemaValidationFacet` instances for method-keyed JSON Schema validation.
+/// No external runtime dependencies — schemas are compiled from config at construction
+/// time and fail loudly on invalid JSON or bad schema syntax.
+pub struct SchemaValidationFacetFactory;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use plexspaces_facet::InterceptResult;
-    use serde_json::json;
+#[async_trait]
+impl FacetFactory for SchemaValidationFacetFactory {
+    async fn create(&self, config: Value) -> Result<Box<dyn Facet>, FacetError> {
+        let priority = priority_from_config(&config, SCHEMA_VALIDATION_FACET_DEFAULT_PRIORITY)?;
 
-    fn make_facet(mode: &str, schemas: serde_json::Map<String, Value>) -> SchemaValidationFacet {
-        let config = json!({
-            "validation_mode": mode,
-            "method_schemas": schemas,
-        });
-        SchemaValidationFacet::new(config, SCHEMA_VALIDATION_FACET_DEFAULT_PRIORITY)
-            .expect("facet construction should succeed with valid schemas")
+        // SchemaValidationFacet::new fails on invalid schemas — surfaces at deploy time.
+        Ok(Box::new(SchemaValidationFacet::new(config, priority)?))
     }
 
-    fn args(v: Value) -> Vec<u8> {
-        serde_json::to_vec(&v).unwrap()
-    }
-
-    fn empty_headers() -> HashMap<String, String> {
-        HashMap::new()
-    }
-
-    // ── Construction ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_construction_default_priority() {
-        let facet = make_facet("strict", serde_json::Map::new());
-        assert_eq!(
-            facet.get_priority(),
-            SCHEMA_VALIDATION_FACET_DEFAULT_PRIORITY
-        );
-        assert_eq!(facet.facet_type(), "schema_validation");
-    }
-
-    #[test]
-    fn test_construction_invalid_schema_fails_loudly() {
-        let config = json!({
-            "method_schemas": { "transfer": "not-valid-json{{" }
-        });
-        let result = SchemaValidationFacet::new(config, 95);
-        assert!(
-            result.is_err(),
-            "invalid JSON schema must fail at construction"
-        );
-        let err = result.unwrap_err();
-        assert!(
-            format!("{:?}", err).contains("invalid JSON schema"),
-            "error should mention 'invalid JSON schema'"
-        );
-    }
-
-    #[test]
-    fn test_construction_schema_as_object() {
-        // Schema as inline JSON object (not a string) must also compile correctly
-        let config = json!({
-            "method_schemas": {
-                "transfer": {
-                    "type": "object",
-                    "required": ["amount"],
-                    "properties": {"amount": {"type": "number"}}
-                }
-            }
-        });
-        assert!(SchemaValidationFacet::new(config, 95).is_ok());
-    }
-
-    // ── Strict mode ───────────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_strict_valid_input_passes() {
-        let mut schemas = serde_json::Map::new();
-        schemas.insert(
-            "transfer".to_string(),
-            json!(r#"{"type":"object","required":["to","amount"],"properties":{"to":{"type":"string"},"amount":{"type":"number","minimum":0}}}"#),
-        );
-        let mut facet = make_facet("strict", schemas);
-        facet.on_attach("actor-1", json!({})).await.unwrap();
-
-        let input = args(json!({"to": "alice", "amount": 100.0}));
-        let result = facet
-            .before_method("transfer", &input, &empty_headers())
-            .await
-            .unwrap();
-        assert!(matches!(result, InterceptResult::Continue));
-    }
-
-    #[tokio::test]
-    async fn test_strict_missing_required_field_rejected() {
-        let mut schemas = serde_json::Map::new();
-        schemas.insert(
-            "transfer".to_string(),
-            json!(r#"{"type":"object","required":["to","amount"]}"#),
-        );
-        let mut facet = make_facet("strict", schemas);
-        facet.on_attach("actor-1", json!({})).await.unwrap();
-
-        // Missing "amount"
-        let input = args(json!({"to": "alice"}));
-        let result = facet
-            .before_method("transfer", &input, &empty_headers())
-            .await
-            .unwrap();
-        match result {
-            InterceptResult::ShortCircuit(bytes) => {
-                let v: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(v["code"], "schema_validation_failed");
-                assert_eq!(v["method"], "transfer");
-            }
-            other => panic!("expected ShortCircuit, got {:?}", other),
+    fn metadata(&self) -> FacetMetadata {
+        FacetMetadata {
+            facet_type: "schema_validation".to_string(),
+            attached_at: std::time::Instant::now(),
+            config: Value::Null,
+            priority: SCHEMA_VALIDATION_FACET_DEFAULT_PRIORITY,
         }
     }
-
-    #[tokio::test]
-    async fn test_strict_integer_type_correct() {
-        // A float must FAIL when schema says "integer"
-        let mut schemas = serde_json::Map::new();
-        schemas.insert(
-            "set_count".to_string(),
-            json!(r#"{"type":"object","properties":{"count":{"type":"integer"}}}"#),
-        );
-        let mut facet = make_facet("strict", schemas);
-        facet.on_attach("actor-1", json!({})).await.unwrap();
-
-        // 3.14 is NOT an integer
-        let input = args(json!({"count": 3.14}));
-        let result = facet
-            .before_method("set_count", &input, &empty_headers())
-            .await
-            .unwrap();
-        assert!(
-            matches!(result, InterceptResult::ShortCircuit(_)),
-            "float 3.14 must fail type:integer"
-        );
-
-        // 3 (integer) must pass
-        let input_int = args(json!({"count": 3}));
-        let result_int = facet
-            .before_method("set_count", &input_int, &empty_headers())
-            .await
-            .unwrap();
-        assert!(matches!(result_int, InterceptResult::Continue));
-    }
-
-    #[tokio::test]
-    async fn test_strict_min_length_enforced() {
-        let mut schemas = serde_json::Map::new();
-        schemas.insert(
-            "search".to_string(),
-            json!(r#"{"type":"object","properties":{"query":{"type":"string","minLength":1}}}"#),
-        );
-        let mut facet = make_facet("strict", schemas);
-        facet.on_attach("actor-1", json!({})).await.unwrap();
-
-        // Empty string → rejected
-        let input = args(json!({"query": ""}));
-        let result = facet
-            .before_method("search", &input, &empty_headers())
-            .await
-            .unwrap();
-        assert!(matches!(result, InterceptResult::ShortCircuit(_)));
-
-        // Non-empty → allowed
-        let input_ok = args(json!({"query": "hello"}));
-        let result_ok = facet
-            .before_method("search", &input_ok, &empty_headers())
-            .await
-            .unwrap();
-        assert!(matches!(result_ok, InterceptResult::Continue));
-    }
-
-    #[tokio::test]
-    async fn test_strict_enum_enforced() {
-        let mut schemas = serde_json::Map::new();
-        schemas.insert(
-            "set_mode".to_string(),
-            json!(r#"{"type":"object","properties":{"mode":{"enum":["fast","slow","off"]}}}"#),
-        );
-        let mut facet = make_facet("strict", schemas);
-        facet.on_attach("actor-1", json!({})).await.unwrap();
-
-        let bad = args(json!({"mode": "turbo"}));
-        assert!(matches!(
-            facet
-                .before_method("set_mode", &bad, &empty_headers())
-                .await
-                .unwrap(),
-            InterceptResult::ShortCircuit(_)
-        ));
-
-        let good = args(json!({"mode": "fast"}));
-        assert!(matches!(
-            facet
-                .before_method("set_mode", &good, &empty_headers())
-                .await
-                .unwrap(),
-            InterceptResult::Continue
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_strict_pattern_enforced() {
-        let mut schemas = serde_json::Map::new();
-        schemas.insert(
-            "set_code".to_string(),
-            json!(r#"{"type":"object","properties":{"code":{"type":"string","pattern":"^[A-Z]{3}-\\d{4}$"}}}"#),
-        );
-        let mut facet = make_facet("strict", schemas);
-        facet.on_attach("actor-1", json!({})).await.unwrap();
-
-        let bad = args(json!({"code": "abc-123"}));
-        assert!(matches!(
-            facet
-                .before_method("set_code", &bad, &empty_headers())
-                .await
-                .unwrap(),
-            InterceptResult::ShortCircuit(_)
-        ));
-
-        let good = args(json!({"code": "ABC-1234"}));
-        assert!(matches!(
-            facet
-                .before_method("set_code", &good, &empty_headers())
-                .await
-                .unwrap(),
-            InterceptResult::Continue
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_no_schema_for_method_passes() {
-        // No schema registered for "unknown_method" → always pass
-        let facet = make_facet("strict", serde_json::Map::new());
-        let input = args(json!({"anything": "goes"}));
-        let result = facet
-            .before_method("unknown_method", &input, &empty_headers())
-            .await
-            .unwrap();
-        assert!(matches!(result, InterceptResult::Continue));
-    }
-
-    // ── Warn mode ─────────────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_warn_invalid_still_continues() {
-        let mut schemas = serde_json::Map::new();
-        schemas.insert(
-            "transfer".to_string(),
-            json!(r#"{"type":"object","required":["amount"]}"#),
-        );
-        let mut facet = make_facet("warn", schemas);
-        facet.on_attach("actor-1", json!({})).await.unwrap();
-
-        // Missing "amount" — in warn mode this must still Continue
-        let input = args(json!({"irrelevant": true}));
-        let result = facet
-            .before_method("transfer", &input, &empty_headers())
-            .await
-            .unwrap();
-        assert!(matches!(result, InterceptResult::Continue));
-    }
-
-    // ── Permissive mode ───────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_permissive_always_continues() {
-        let mut schemas = serde_json::Map::new();
-        schemas.insert(
-            "transfer".to_string(),
-            json!(r#"{"type":"object","required":["amount"]}"#),
-        );
-        let facet = make_facet("permissive", schemas);
-
-        // Missing "amount" — permissive always passes
-        let input = args(json!({}));
-        let result = facet
-            .before_method("transfer", &input, &empty_headers())
-            .await
-            .unwrap();
-        assert!(matches!(result, InterceptResult::Continue));
-    }
-
-    // ── Runtime schema registration ───────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_register_schema_runtime() {
-        let facet = make_facet("strict", serde_json::Map::new());
-
-        // No schema yet → passes
-        let input = args(json!({"x": 1}));
-        assert!(matches!(
-            facet
-                .before_method("dynamic", &input, &empty_headers())
-                .await
-                .unwrap(),
-            InterceptResult::Continue
-        ));
-
-        // Register a schema that requires field "x" to be a string
-        facet
-            .register_schema(
-                "dynamic",
-                r#"{"type":"object","properties":{"x":{"type":"string"}}}"#,
-            )
-            .await
-            .unwrap();
-
-        // Integer 1 now fails
-        assert!(matches!(
-            facet
-                .before_method("dynamic", &input, &empty_headers())
-                .await
-                .unwrap(),
-            InterceptResult::ShortCircuit(_)
-        ));
-
-        // String passes
-        let input_str = args(json!({"x": "hello"}));
-        assert!(matches!(
-            facet
-                .before_method("dynamic", &input_str, &empty_headers())
-                .await
-                .unwrap(),
-            InterceptResult::Continue
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_register_schema_invalid_fails() {
-        let facet = make_facet("strict", serde_json::Map::new());
-        let result = facet.register_schema("method", "not-json{{").await;
-        assert!(result.is_err());
-    }
-
-    // ── Priority and config ───────────────────────────────────────────────────
-
-    #[test]
-    fn test_custom_priority() {
-        let config = json!({ "priority": 80 });
-        let facet = SchemaValidationFacet::new(config, 80).unwrap();
-        assert_eq!(facet.get_priority(), 80);
-    }
-
-    #[tokio::test]
-    async fn test_on_attach_sets_actor_id() {
-        let mut facet = make_facet("strict", serde_json::Map::new());
-        assert!(facet.actor_id.is_none());
-        facet.on_attach("my-actor", json!({})).await.unwrap();
-        assert_eq!(facet.actor_id.as_deref(), Some("my-actor"));
-        facet.on_detach("my-actor").await.unwrap();
-        assert!(facet.actor_id.is_none());
-    }
-
-    // ── Non-JSON input ────────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_non_json_input_rejected_in_strict() {
-        let mut schemas = serde_json::Map::new();
-        schemas.insert("m".to_string(), json!(r#"{"type":"object"}"#));
-        let mut facet = make_facet("strict", schemas);
-        facet.on_attach("actor-1", json!({})).await.unwrap();
-
-        let bad_bytes = b"not json at all {{";
-        let result = facet
-            .before_method("m", bad_bytes, &empty_headers())
-            .await
-            .unwrap();
-        assert!(matches!(result, InterceptResult::ShortCircuit(_)));
-    }
-
-    // ── Multiple schemas on same facet ────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_multiple_methods_independent_schemas() {
-        let mut schemas = serde_json::Map::new();
-        schemas.insert(
-            "deposit".to_string(),
-            json!(r#"{"type":"object","required":["amount"],"properties":{"amount":{"type":"number","minimum":0}}}"#),
-        );
-        schemas.insert(
-            "withdraw".to_string(),
-            json!(r#"{"type":"object","required":["amount"],"properties":{"amount":{"type":"number","maximum":10000}}}"#),
-        );
-        let mut facet = make_facet("strict", schemas);
-        facet.on_attach("bank", json!({})).await.unwrap();
-
-        // deposit: negative fails
-        assert!(matches!(
-            facet
-                .before_method("deposit", &args(json!({"amount": -1})), &empty_headers())
-                .await
-                .unwrap(),
-            InterceptResult::ShortCircuit(_)
-        ));
-        // deposit: positive passes
-        assert!(matches!(
-            facet
-                .before_method("deposit", &args(json!({"amount": 50})), &empty_headers())
-                .await
-                .unwrap(),
-            InterceptResult::Continue
-        ));
-        // withdraw: over max fails
-        assert!(matches!(
-            facet
-                .before_method(
-                    "withdraw",
-                    &args(json!({"amount": 99999})),
-                    &empty_headers()
-                )
-                .await
-                .unwrap(),
-            InterceptResult::ShortCircuit(_)
-        ));
-        // withdraw: valid passes
-        assert!(matches!(
-            facet
-                .before_method("withdraw", &args(json!({"amount": 500})), &empty_headers())
-                .await
-                .unwrap(),
-            InterceptResult::Continue
-        ));
-    }
 }
+
+#[cfg(test)]
+#[path = "schema_validation_facet_tests.rs"]
+mod tests;

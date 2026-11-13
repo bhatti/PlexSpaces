@@ -20,13 +20,13 @@
 //!
 //! ## Purpose
 //! Validates security configuration:
-//! - JWT secrets are provided when JWT auth is enabled
+//! - An ES256 private key is provided when JWT auth is enabled (HS256 secrets are rejected)
 //! - mTLS keys are available when mTLS is enabled
 //! - Supports environment variables for secrets
 //! - Supports auto-generation of mTLS keys for development
 //!
 //! ## Security Best Practices
-//! - Secrets must come from environment variables, never hardcoded
+//! - Key material must come from environment variables or key files, never hardcoded
 //! - Fatal errors if auth is enabled but keys are missing
 //! - Auto-generation only for development/testing
 //! - Production must use proper key management
@@ -37,15 +37,25 @@ use std::fs;
 use std::path::Path;
 
 use crate::config_manager::{
-    get_env, get_env_bool, ENV_DISABLE_AUTH, ENV_JWT_SECRET, ENV_MTLS_CERT_DIR,
+    config_then_env, get_env, get_env_bool, ENV_DISABLE_AUTH, ENV_JWT_PRIVATE_KEY,
+    ENV_JWT_PRIVATE_KEY_FILE, ENV_MTLS_CA_CERT, ENV_MTLS_CERT_DIR, ENV_MTLS_SERVER_CERT,
+    ENV_MTLS_SERVER_KEY,
 };
+
+/// Removed HS256 variable; named here only so a leftover value fails startup instead of being
+/// ignored.
+const REJECTED_ENV_JWT_SECRET: &str = "PLEXSPACES_JWT_SECRET";
 
 /// Security configuration validation errors
 #[derive(Debug, thiserror::Error)]
 pub enum SecurityValidationError {
-    /// JWT auth is enabled but no secret was provided.
-    #[error("JWT authentication is enabled but secret is missing. Required: Set PLEXSPACES_JWT_SECRET environment variable, or configure SecurityConfig.jwt.secret in release config")]
-    MissingJwtSecret,
+    /// JWT auth is enabled but no ES256 private key was provided.
+    #[error("JWT authentication is enabled but the ES256 private key is missing. Required: Set PLEXSPACES_JWT_PRIVATE_KEY_FILE (or PLEXSPACES_JWT_PRIVATE_KEY), or configure SecurityConfig.jwt.private_key_file / private_key_pem in release config")]
+    MissingJwtPrivateKey,
+
+    /// An HS256 shared secret was supplied, which is not supported.
+    #[error("HS256 is not supported: PLEXSPACES_JWT_SECRET must be unset. Use an ES256 key via PLEXSPACES_JWT_PRIVATE_KEY_FILE")]
+    UnsupportedJwtSecret,
 
     /// mTLS is enabled but the CA certificate path is missing or empty.
     #[error("mTLS is enabled but CA certificate is missing. Required: Set PLEXSPACES_MTLS_CA_CERT environment variable (file path), or configure SecurityConfig.mtls.ca_cert_path in release config. Current value: {0}")]
@@ -87,19 +97,19 @@ pub enum SecurityValidationError {
 ///
 /// ## Behavior
 /// - If auth is disabled (via PLEXSPACES_DISABLE_AUTH or disable_auth=true), validation is skipped
-/// - If JWT is enabled, JWT secret must be available (from env var or config)
+/// - With auth enabled, a leftover `PLEXSPACES_JWT_SECRET` is rejected whether or not JWT is
+///   enabled in the config
+/// - If JWT is enabled, an ES256 private key must be available (from env var or config). With
+///   `enable_jwt: false` and auth on, this check is skipped, but node startup still requires the
+///   key (`resolve_auth_snapshot`) because node-to-node tokens are signed with it as well.
 /// - If mTLS is enabled, certificate files must exist (or auto-generation must be enabled)
 pub async fn validate_security_config(
     config: &SecurityConfig,
 ) -> Result<(), SecurityValidationError> {
     // Check if auth is disabled via env variable (for testing)
+    // `debug!` is level-filtered by the subscriber; messages carry no interpolation.
     if get_env_bool(ENV_DISABLE_AUTH) {
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!(
-                "Auth disabled via {} - skipping security validation",
-                ENV_DISABLE_AUTH
-            );
-        }
+        tracing::debug!(env = ENV_DISABLE_AUTH, "Auth disabled via environment - skipping security validation");
         return Ok(());
     }
 
@@ -107,6 +117,15 @@ pub async fn validate_security_config(
     if config.disable_auth {
         tracing::debug!("Auth disabled in SecurityConfig - skipping security validation");
         return Ok(());
+    }
+
+    // Design decision: a leftover HS256 secret fails startup whenever auth is on, not only when
+    // `enable_jwt` is set. The node signs node-to-node tokens with the ES256 key regardless of
+    // `enable_jwt`, so an operator who still exports the secret expects it to matter; silently
+    // ignoring it would leave them believing HS256 tokens are accepted. A blank value is
+    // treated as unset because compose files commonly declare `VAR=` placeholders.
+    if is_set_and_not_blank(REJECTED_ENV_JWT_SECRET) {
+        return Err(SecurityValidationError::UnsupportedJwtSecret);
     }
 
     // Validate JWT config if enabled
@@ -137,39 +156,84 @@ pub async fn validate_security_config(
     Ok(())
 }
 
+fn is_set_and_not_blank(name: &str) -> bool {
+    get_env(name).is_some_and(|value| !value.trim().is_empty())
+}
+
+/// Resolve the JWT private key source as the node does at startup. Shared by config loading,
+/// startup validation, the auth snapshot and `JwtKeyPair::from_config`, so they cannot disagree
+/// on what counts as a configured key.
+///
+/// ## Precedence (design decisions)
+/// - If either config field is non-blank, the environment is not consulted at all: a key in
+///   the release config always wins over a stale `PLEXSPACES_JWT_PRIVATE_KEY(_FILE)`. Rejected
+///   alternative: merging per field, which let a leftover PEM variable silently replace the
+///   key file an operator had configured, or pair a config PEM with an env file path.
+/// - Otherwise `PLEXSPACES_JWT_PRIVATE_KEY` and `PLEXSPACES_JWT_PRIVATE_KEY_FILE` are read.
+/// - Blank (whitespace-only) values count as unset, and the file path is trimmed so a stray
+///   space can never name a file (the key file is created when missing).
+/// - When both an inline PEM and a file remain, the PEM wins and the file is dropped, so
+///   callers see exactly one source. Rejected alternative: failing on the conflict, which
+///   would break the documented `from_config` contract that the PEM comes first.
+/// - This function is silent: config conversion, validation and key loading all call it
+///   during one startup, and a warning here was logged two or three times. The one loader
+///   that builds the key, [`resolve_jwt_key_source_warning_on_conflict`], logs it once.
+///
+/// ## Returns
+/// `(pem, file)`; at most one is non-empty.
+pub fn resolve_jwt_key_source(private_key_pem: &str, private_key_file: &str) -> (String, String) {
+    let (pem, file, _) = select_jwt_key_source(private_key_pem, private_key_file);
+    (pem, file)
+}
+
+/// Like [`resolve_jwt_key_source`], and logs the conflict warning when both an inline PEM and
+/// a key file are set (the file is ignored). For the single place that loads the key.
+pub fn resolve_jwt_key_source_warning_on_conflict(
+    private_key_pem: &str,
+    private_key_file: &str,
+) -> (String, String) {
+    let (pem, file, conflict) = select_jwt_key_source(private_key_pem, private_key_file);
+    if conflict {
+        tracing::warn!("Both a JWT private key PEM and a key file are set; using the PEM");
+    }
+    (pem, file)
+}
+
+/// The shared selection; the flag is true when a PEM and a file were both set.
+fn select_jwt_key_source(private_key_pem: &str, private_key_file: &str) -> (String, String, bool) {
+    let configured = !private_key_pem.trim().is_empty() || !private_key_file.trim().is_empty();
+    let (pem, file) = if configured {
+        (private_key_pem.to_string(), private_key_file.to_string())
+    } else {
+        (
+            get_env(ENV_JWT_PRIVATE_KEY).unwrap_or_default(),
+            get_env(ENV_JWT_PRIVATE_KEY_FILE).unwrap_or_default(),
+        )
+    };
+    let pem = if pem.trim().is_empty() { String::new() } else { pem };
+    let file = file.trim().to_string();
+
+    if !pem.is_empty() && !file.is_empty() {
+        return (pem, String::new(), true);
+    }
+    (pem, file, false)
+}
+
 /// Validate JWT configuration
 ///
 /// ## Requirements
-/// - JWT secret must be available (from env var PLEXSPACES_JWT_SECRET or config.secret)
-/// - If using JWKS (RS256), jwks_url must be provided
+/// - A persistent ES256 private key (inline PEM or key file, from config or
+///   `PLEXSPACES_JWT_PRIVATE_KEY(_FILE)`); an ephemeral auto-generated key differs per node
+///   and per restart, so it does not satisfy this.
+///
+/// The caller has already rejected a leftover `PLEXSPACES_JWT_SECRET`.
 fn validate_jwt_config(jwt: &JwtConfig) -> Result<(), SecurityValidationError> {
-    // If JWT is disabled, no validation needed
-    if !jwt.enable_jwt {
-        tracing::debug!("JWT authentication is disabled - skipping validation");
-        return Ok(());
+    let (pem, file) = resolve_jwt_key_source(&jwt.private_key_pem, &jwt.private_key_file);
+    if pem.is_empty() && file.is_empty() {
+        return Err(SecurityValidationError::MissingJwtPrivateKey);
     }
 
-    // Check if using JWKS (RS256) - no secret needed
-    if !jwt.jwks_url.is_empty() {
-        tracing::debug!("JWT using JWKS (RS256) - no secret required");
-        return Ok(());
-    }
-
-    // For HS256, we need a secret
-    // Priority: 1. Env var PLEXSPACES_JWT_SECRET, 2. Config.secret
-    let secret = get_env(ENV_JWT_SECRET).or_else(|| {
-        if !jwt.secret.is_empty() {
-            Some(jwt.secret.clone())
-        } else {
-            None
-        }
-    });
-
-    if secret.is_none() || secret.as_ref().unwrap().is_empty() {
-        return Err(SecurityValidationError::MissingJwtSecret);
-    }
-
-    tracing::debug!("JWT secret validated (from env var or config)");
+    tracing::debug!("JWT ES256 private key source validated");
     Ok(())
 }
 
@@ -178,57 +242,30 @@ fn validate_jwt_config(jwt: &JwtConfig) -> Result<(), SecurityValidationError> {
 /// ## Requirements
 /// - If auto_generate is true, certificates will be generated
 /// - Otherwise, certificate files must exist at specified paths
-/// - Supports environment variables for paths (PLEXSPACES_MTLS_CA_CERT, etc.)
+/// - Paths come from the config first, then `PLEXSPACES_MTLS_CA_CERT` etc. (same rule as the
+///   JWT key, see [`config_then_env`])
+///
+/// The caller only invokes this when `enable_mtls` is set.
 async fn validate_mtls_config(mtls: &MtlsConfig) -> Result<(), SecurityValidationError> {
-    // If mTLS is disabled, no validation needed
-    if !mtls.enable_mtls {
-        tracing::debug!("mTLS authentication is disabled - skipping validation");
-        return Ok(());
-    }
-
     // If auto-generation is enabled, generate certificates
     if mtls.auto_generate {
         return generate_mtls_certificates(mtls).await;
     }
 
     // Otherwise, validate that certificate files exist
-    // Support env variables for paths
-    let ca_cert_path = resolve_path(&mtls.ca_certificate_path, "PLEXSPACES_MTLS_CA_CERT")?;
-    let server_cert_path =
-        resolve_path(&mtls.server_certificate_path, "PLEXSPACES_MTLS_SERVER_CERT")?;
-    let server_key_path = resolve_path(&mtls.server_key_path, "PLEXSPACES_MTLS_SERVER_KEY")?;
-
-    // Check CA certificate
-    if ca_cert_path.is_empty() {
-        return Err(SecurityValidationError::MissingCaCertificate(
-            "path is empty".to_string(),
-        ));
-    }
-    if !Path::new(&ca_cert_path).exists() {
-        return Err(SecurityValidationError::MissingCaCertificate(ca_cert_path));
-    }
-
-    // Check server certificate
-    if server_cert_path.is_empty() {
-        return Err(SecurityValidationError::MissingServerCertificate(
-            "path is empty".to_string(),
-        ));
-    }
-    if !Path::new(&server_cert_path).exists() {
-        return Err(SecurityValidationError::MissingServerCertificate(
-            server_cert_path,
-        ));
-    }
-
-    // Check server key
-    if server_key_path.is_empty() {
-        return Err(SecurityValidationError::MissingServerKey(
-            "path is empty".to_string(),
-        ));
-    }
-    if !Path::new(&server_key_path).exists() {
-        return Err(SecurityValidationError::MissingServerKey(server_key_path));
-    }
+    let paths = MtlsFilePaths::resolve(mtls);
+    let ca_cert_path = require_existing_file(
+        paths.ca_certificate,
+        SecurityValidationError::MissingCaCertificate,
+    )?;
+    let server_cert_path = require_existing_file(
+        paths.certificate,
+        SecurityValidationError::MissingServerCertificate,
+    )?;
+    let server_key_path = require_existing_file(
+        paths.private_key,
+        SecurityValidationError::MissingServerKey,
+    )?;
 
     tracing::debug!(
         ca_cert = %ca_cert_path,
@@ -240,18 +277,59 @@ async fn validate_mtls_config(mtls: &MtlsConfig) -> Result<(), SecurityValidatio
     Ok(())
 }
 
-/// Resolve certificate path (env var or config)
-fn resolve_path(config_path: &str, env_var: &str) -> Result<String, SecurityValidationError> {
-    // Priority: 1. Env var, 2. Config path
-    if let Some(env_path) = get_env(env_var) {
-        return Ok(env_path);
+/// The CA certificate, certificate and private key paths an mTLS config names, each resolved
+/// config first, then `PLEXSPACES_MTLS_{CA_CERT,SERVER_CERT,SERVER_KEY}` (the rule of
+/// [`config_then_env`]). The one resolution shared by startup validation and the node-to-node
+/// connection manager, so what is validated is what is loaded. A path is empty when neither
+/// source names one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtlsFilePaths {
+    /// CA certificate that signs the peers' certificates.
+    pub ca_certificate: String,
+    /// This node's certificate.
+    pub certificate: String,
+    /// This node's private key.
+    pub private_key: String,
+}
+
+impl MtlsFilePaths {
+    /// Resolves the paths of `mtls`.
+    pub fn resolve(mtls: &MtlsConfig) -> Self {
+        Self {
+            ca_certificate: config_then_env(&mtls.ca_certificate_path, ENV_MTLS_CA_CERT),
+            certificate: config_then_env(&mtls.server_certificate_path, ENV_MTLS_SERVER_CERT),
+            private_key: config_then_env(&mtls.server_key_path, ENV_MTLS_SERVER_KEY),
+        }
     }
 
-    if !config_path.is_empty() {
-        return Ok(config_path.to_string());
+    /// Whether at least one of the three paths is set.
+    pub fn any_named(&self) -> bool {
+        [&self.ca_certificate, &self.certificate, &self.private_key]
+            .iter()
+            .any(|path| !path.is_empty())
     }
 
-    Ok(String::new())
+    /// Whether all three paths are set and name existing files.
+    pub fn all_exist(&self) -> bool {
+        [&self.ca_certificate, &self.certificate, &self.private_key]
+            .iter()
+            .all(|path| !path.is_empty() && Path::new(path.as_str()).exists())
+    }
+}
+
+/// Returns `path` when it names an existing file, else the `missing` error carrying the path
+/// (or "path is empty").
+fn require_existing_file(
+    path: String,
+    missing: fn(String) -> SecurityValidationError,
+) -> Result<String, SecurityValidationError> {
+    if path.is_empty() {
+        return Err(missing("path is empty".to_string()));
+    }
+    if !Path::new(&path).exists() {
+        return Err(missing(path));
+    }
+    Ok(path)
 }
 
 /// Auto-generate mTLS certificates
@@ -259,43 +337,21 @@ fn resolve_path(config_path: &str, env_var: &str) -> Result<String, SecurityVali
 /// ## Purpose
 /// Generates self-signed certificates for development/testing.
 /// Production should use proper certificate management (cert-manager, Vault, etc.).
+/// Certificate rotation is not implemented (tracked in PROJECT_TRACKER.md).
 ///
 /// ## Implementation
 /// Uses rcgen to generate proper X.509 certificates.
-/// Saves them to cert_dir (default: /app/certs).
-///
-/// ## TODO: Certificate Rotation
-/// - [ ] Implement automatic certificate rotation based on
-///   `certificate_rotation_interval` in `MtlsConfig`
-/// - [ ] Add support for renewing certificates before expiration
-/// - [ ] Add background task to monitor certificate expiration
-/// - [ ] Implement graceful rotation (generate new cert, update config, restart connections)
-/// - [ ] Add metrics for certificate rotation events
+/// Saves them to cert_dir (config, then `PLEXSPACES_MTLS_CERT_DIR`, then /app/certs).
 async fn generate_mtls_certificates(mtls: &MtlsConfig) -> Result<(), SecurityValidationError> {
-    // Resolve cert_dir: Priority: 1. Env var PLEXSPACES_MTLS_CERT_DIR, 2. Config cert_dir, 3. Default
-    let cert_dir = get_env(ENV_MTLS_CERT_DIR).unwrap_or_else(|| {
-        if !mtls.cert_dir.is_empty() {
-            mtls.cert_dir.clone()
-        } else {
-            "/app/certs".to_string()
-        }
-    });
-
-    // Create cert directory if it doesn't exist
+    let cert_dir = match config_then_env(&mtls.cert_dir, ENV_MTLS_CERT_DIR) {
+        dir if dir.is_empty() => DEFAULT_CERT_DIR.to_string(),
+        dir => dir,
+    };
     fs::create_dir_all(&cert_dir)
         .map_err(|e| SecurityValidationError::CertificateDirError(cert_dir.clone(), e))?;
 
-    // Check if certificates already exist
-    let ca_cert_path = format!("{}/ca.crt", cert_dir);
-    let ca_key_path = format!("{}/ca.key", cert_dir);
-    let server_cert_path = format!("{}/server.crt", cert_dir);
-    let server_key_path = format!("{}/server.key", cert_dir);
-
-    if Path::new(&ca_cert_path).exists()
-        && Path::new(&ca_key_path).exists()
-        && Path::new(&server_cert_path).exists()
-        && Path::new(&server_key_path).exists()
-    {
+    let paths = CertPaths::in_dir(&cert_dir);
+    if paths.all_exist() {
         tracing::info!(
             cert_dir = %cert_dir,
             "mTLS certificates already exist, skipping auto-generation"
@@ -307,29 +363,56 @@ async fn generate_mtls_certificates(mtls: &MtlsConfig) -> Result<(), SecurityVal
         cert_dir = %cert_dir,
         "Auto-generating mTLS certificates (development mode)"
     );
-
-    // Generate CA certificate
-    let ca_cert = generate_ca_certificate()?;
-    fs::write(&ca_cert_path, ca_cert.cert_pem.as_bytes())
-        .map_err(|e| SecurityValidationError::CertificateReadError(ca_cert_path.clone(), e))?;
-    fs::write(&ca_key_path, ca_cert.key_pem.as_bytes())
-        .map_err(|e| SecurityValidationError::CertificateReadError(ca_key_path.clone(), e))?;
-
-    // Generate server certificate signed by CA
-    let server_cert = generate_server_certificate(&ca_cert)?;
-    fs::write(&server_cert_path, server_cert.cert_pem.as_bytes())
-        .map_err(|e| SecurityValidationError::CertificateReadError(server_cert_path.clone(), e))?;
-    fs::write(&server_key_path, server_cert.key_pem.as_bytes())
-        .map_err(|e| SecurityValidationError::CertificateReadError(server_key_path.clone(), e))?;
-
+    write_generated_certificates(&paths)?;
     tracing::info!(
         cert_dir = %cert_dir,
-        ca_cert = %ca_cert_path,
-        server_cert = %server_cert_path,
+        ca_cert = %paths.ca_cert,
+        server_cert = %paths.server_cert,
         "mTLS certificates generated successfully"
     );
-
     Ok(())
+}
+
+const DEFAULT_CERT_DIR: &str = "/app/certs";
+
+/// The four files a generated certificate set consists of.
+struct CertPaths {
+    ca_cert: String,
+    ca_key: String,
+    server_cert: String,
+    server_key: String,
+}
+
+impl CertPaths {
+    fn in_dir(dir: &str) -> Self {
+        Self {
+            ca_cert: format!("{dir}/ca.crt"),
+            ca_key: format!("{dir}/ca.key"),
+            server_cert: format!("{dir}/server.crt"),
+            server_key: format!("{dir}/server.key"),
+        }
+    }
+
+    fn all_exist(&self) -> bool {
+        [&self.ca_cert, &self.ca_key, &self.server_cert, &self.server_key]
+            .iter()
+            .all(|path| Path::new(path.as_str()).exists())
+    }
+}
+
+/// Generates a CA and a server certificate signed by it, and writes both pairs to `paths`.
+fn write_generated_certificates(paths: &CertPaths) -> Result<(), SecurityValidationError> {
+    let write = |path: &str, pem: &str| {
+        fs::write(path, pem.as_bytes())
+            .map_err(|e| SecurityValidationError::CertificateReadError(path.to_string(), e))
+    };
+    let ca_cert = generate_ca_certificate()?;
+    write(&paths.ca_cert, &ca_cert.cert_pem)?;
+    write(&paths.ca_key, &ca_cert.key_pem)?;
+
+    let server_cert = generate_server_certificate(&ca_cert)?;
+    write(&paths.server_cert, &server_cert.cert_pem)?;
+    write(&paths.server_key, &server_cert.key_pem)
 }
 
 /// CA certificate and key (PEM format)
@@ -394,26 +477,10 @@ fn generate_ca_certificate() -> Result<CertificatePair, SecurityValidationError>
     })
 }
 
-/// Generate server certificate signed by CA
-///
-/// ## Arguments
-/// * `ca_cert` - CA certificate pair
-///
-/// ## Returns
-/// CertificatePair with server certificate and key in PEM format
-fn generate_server_certificate(
-    ca_cert: &CertificatePair,
-) -> Result<CertificatePair, SecurityValidationError> {
-    use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+/// Subject, names and 90-day validity of the generated server certificate.
+fn server_certificate_params() -> Result<rcgen::CertificateParams, SecurityValidationError> {
+    use rcgen::{CertificateParams, DistinguishedName, DnType};
 
-    // Parse CA certificate and key from PEM
-    // Note: rcgen 0.13 uses Certificate::from_pem, but we need to verify the exact API
-    // For now, we'll regenerate the CA cert params from the PEM and extract the key
-    let ca_key_pair = KeyPair::from_pem(&ca_cert.key_pem).map_err(|e| {
-        SecurityValidationError::AutoGenerationFailed(format!("Failed to parse CA key: {}", e))
-    })?;
-
-    // Create server certificate parameters
     let mut params = CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
         .map_err(|e| {
             SecurityValidationError::AutoGenerationFailed(format!(
@@ -429,14 +496,28 @@ fn generate_server_certificate(
         .distinguished_name
         .push(DnType::OrganizationName, "PlexSpaces");
 
-    // Set validity (90 days for server cert)
-    // rcgen uses time crate, not chrono
-    use time::OffsetDateTime;
-    let now = OffsetDateTime::now_utc();
+    let now = time::OffsetDateTime::now_utc();
     params.not_before = now;
     params.not_after = now + time::Duration::days(90);
+    Ok(params)
+}
 
-    // Generate server key pair
+/// Generate server certificate signed by CA
+///
+/// ## Arguments
+/// * `ca_cert` - CA certificate pair
+///
+/// ## Returns
+/// CertificatePair with server certificate and key in PEM format
+fn generate_server_certificate(
+    ca_cert: &CertificatePair,
+) -> Result<CertificatePair, SecurityValidationError> {
+    use rcgen::KeyPair;
+
+    let ca_key_pair = KeyPair::from_pem(&ca_cert.key_pem).map_err(|e| {
+        SecurityValidationError::AutoGenerationFailed(format!("Failed to parse CA key: {}", e))
+    })?;
+    let params = server_certificate_params()?;
     let server_key_pair = KeyPair::generate().map_err(|e| {
         SecurityValidationError::AutoGenerationFailed(format!(
             "Failed to generate server key pair: {}",
@@ -444,14 +525,13 @@ fn generate_server_certificate(
         ))
     })?;
 
-    // Get CA certificate object (rcgen 0.13 doesn't support parsing from PEM)
+    // rcgen 0.13 cannot parse a certificate from PEM, so the signing certificate object is kept.
     let ca_cert_obj = ca_cert.cert.as_ref().ok_or_else(|| {
         SecurityValidationError::AutoGenerationFailed(
             "CA certificate object not available (cannot parse from PEM in rcgen 0.13)".to_string(),
         )
     })?;
 
-    // Generate certificate signed by CA
     let server_cert = params
         .signed_by(&server_key_pair, ca_cert_obj, &ca_key_pair)
         .map_err(|e| {
@@ -470,90 +550,335 @@ fn generate_server_certificate(
 
 #[cfg(test)]
 mod tests {
+    use serial_test::serial;
     use super::*;
     use plexspaces_proto::security::v1::{JwtConfig, MtlsConfig};
     use tempfile::TempDir;
 
-    #[tokio::test]
-    async fn test_validate_jwt_config_missing_secret() {
+    fn clear_jwt_env() {
+        std::env::remove_var("PLEXSPACES_JWT_SECRET");
+        std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY");
+        std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE");
+    }
+
+    fn jwt_with_key_file(path: &str) -> JwtConfig {
+        JwtConfig {
+            enable_jwt: true,
+            private_key_file: path.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_validate_jwt_config_missing_key() {
+        clear_jwt_env();
         let jwt = JwtConfig {
             enable_jwt: true,
-            secret: String::new(),
-            jwks_url: String::new(),
             ..Default::default()
         };
 
-        // Clear env var for test
-        std::env::remove_var("PLEXSPACES_JWT_SECRET");
-
-        let result = validate_jwt_config(&jwt);
-        assert!(result.is_err());
         assert!(matches!(
-            result.unwrap_err(),
-            SecurityValidationError::MissingJwtSecret
+            validate_jwt_config(&jwt).unwrap_err(),
+            SecurityValidationError::MissingJwtPrivateKey
         ));
     }
 
-    #[tokio::test]
-    async fn test_validate_jwt_config_from_env() {
+    #[test]
+    #[serial]
+    fn test_validate_jwt_config_accepts_a_configured_key_path_without_reading_it() {
+        clear_jwt_env();
+
+        assert!(validate_jwt_config(&jwt_with_key_file("/keys/does-not-exist.pem")).is_ok());
+    }
+
+    #[test]
+    #[serial]
+    fn test_validate_jwt_config_accepts_an_inline_pem_without_parsing_it() {
+        clear_jwt_env();
         let jwt = JwtConfig {
             enable_jwt: true,
-            secret: String::new(),
-            jwks_url: String::new(),
+            private_key_pem: "-----BEGIN PRIVATE KEY-----".to_string(),
             ..Default::default()
         };
 
-        std::env::set_var("PLEXSPACES_JWT_SECRET", "test-secret");
+        assert!(validate_jwt_config(&jwt).is_ok());
+    }
+
+    #[test]
+    #[serial]
+    fn test_validate_jwt_config_accepts_a_key_path_from_the_environment() {
+        clear_jwt_env();
+        let jwt = JwtConfig {
+            enable_jwt: true,
+            ..Default::default()
+        };
+
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE", "/keys/jwt-es256.pem");
         let result = validate_jwt_config(&jwt);
-        std::env::remove_var("PLEXSPACES_JWT_SECRET");
+        clear_jwt_env();
 
         assert!(result.is_ok());
     }
 
-    #[tokio::test]
-    async fn test_validate_jwt_config_from_config() {
+    #[test]
+    #[serial]
+    fn test_validate_jwt_config_accepts_a_pem_from_the_environment() {
+        clear_jwt_env();
         let jwt = JwtConfig {
             enable_jwt: true,
-            secret: "config-secret".to_string(),
-            jwks_url: String::new(),
             ..Default::default()
         };
 
-        std::env::remove_var("PLEXSPACES_JWT_SECRET");
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY", "-----BEGIN PRIVATE KEY-----");
         let result = validate_jwt_config(&jwt);
+        clear_jwt_env();
 
         assert!(result.is_ok());
     }
 
-    #[tokio::test]
-    async fn test_validate_jwt_config_jwks() {
+    #[test]
+    #[serial]
+    fn test_validate_jwt_config_jwks_url_is_not_a_substitute_for_a_key() {
+        clear_jwt_env();
         let jwt = JwtConfig {
             enable_jwt: true,
-            secret: String::new(),
             jwks_url: "https://auth.example.com/.well-known/jwks.json".to_string(),
             ..Default::default()
         };
 
-        std::env::remove_var("PLEXSPACES_JWT_SECRET");
-        let result = validate_jwt_config(&jwt);
-        assert!(result.is_ok());
+        assert!(matches!(
+            validate_jwt_config(&jwt).unwrap_err(),
+            SecurityValidationError::MissingJwtPrivateKey
+        ));
+    }
+
+    #[test]
+    #[serial]
+    fn test_validate_jwt_config_blank_env_key_is_missing() {
+        clear_jwt_env();
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY", "  \n");
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE", "   ");
+        let result = validate_jwt_config(&JwtConfig {
+            enable_jwt: true,
+            ..Default::default()
+        });
+        clear_jwt_env();
+
+        assert!(matches!(
+            result.unwrap_err(),
+            SecurityValidationError::MissingJwtPrivateKey
+        ));
+    }
+
+    #[test]
+    #[serial]
+    fn test_resolve_jwt_key_source_config_field_ignores_the_environment() {
+        clear_jwt_env();
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY", "env-pem");
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE", "/env/key.pem");
+
+        let from_file = resolve_jwt_key_source("", "/config/key.pem");
+        let from_pem = resolve_jwt_key_source("config-pem", "");
+        clear_jwt_env();
+
+        assert_eq!(from_file, (String::new(), "/config/key.pem".to_string()));
+        assert_eq!(from_pem, ("config-pem".to_string(), String::new()));
+    }
+
+    #[test]
+    #[serial]
+    fn test_resolve_jwt_key_source_reads_both_env_vars_only_when_config_is_blank() {
+        clear_jwt_env();
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE", "/env/key.pem");
+        let file_only = resolve_jwt_key_source("", "");
+        clear_jwt_env();
+
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY", "env-pem");
+        let pem_only = resolve_jwt_key_source("  ", "\t");
+        clear_jwt_env();
+
+        assert_eq!(file_only, (String::new(), "/env/key.pem".to_string()));
+        assert_eq!(pem_only, ("env-pem".to_string(), String::new()));
+    }
+
+    #[test]
+    #[serial]
+    fn test_resolve_jwt_key_source_prefers_the_pem_when_both_are_set() {
+        clear_jwt_env();
+        let in_config = resolve_jwt_key_source("config-pem", "/config/key.pem");
+
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY", "env-pem");
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE", "/env/key.pem");
+        let in_env = resolve_jwt_key_source("", "");
+        clear_jwt_env();
+
+        assert_eq!(in_config, ("config-pem".to_string(), String::new()));
+        assert_eq!(in_env, ("env-pem".to_string(), String::new()));
+    }
+
+    #[test]
+    #[serial]
+    fn test_select_jwt_key_source_flags_only_a_pem_and_file_conflict() {
+        clear_jwt_env();
+
+        assert!(select_jwt_key_source("pem", "/key.pem").2);
+        assert!(!select_jwt_key_source("pem", "").2);
+        assert!(!select_jwt_key_source("", "/key.pem").2);
+        assert!(!select_jwt_key_source("pem", "   ").2);
+    }
+
+    #[test]
+    #[serial]
+    fn test_resolve_jwt_key_source_trims_paths_and_treats_blank_as_unset() {
+        clear_jwt_env();
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE", "  /env/key.pem\n");
+        let trimmed_env = resolve_jwt_key_source("", "");
+        clear_jwt_env();
+
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE", "   ");
+        std::env::set_var("PLEXSPACES_JWT_PRIVATE_KEY", " \n ");
+        let blank_env = resolve_jwt_key_source("", "");
+        clear_jwt_env();
+
+        let trimmed_config = resolve_jwt_key_source("", "  /config/key.pem ");
+
+        assert_eq!(trimmed_env, (String::new(), "/env/key.pem".to_string()));
+        assert_eq!(blank_env, (String::new(), String::new()));
+        assert_eq!(trimmed_config, (String::new(), "/config/key.pem".to_string()));
     }
 
     #[tokio::test]
-    async fn test_validate_jwt_config_disabled() {
-        let jwt = JwtConfig {
-            enable_jwt: false,
-            secret: String::new(),
-            jwks_url: String::new(),
+    #[serial]
+    async fn test_validate_security_config_accepts_a_key_path_and_no_mtls_section() {
+        clear_jwt_env();
+        std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
+        let config = SecurityConfig {
+            jwt: Some(jwt_with_key_file("/keys/jwt-es256.pem")),
             ..Default::default()
         };
 
-        std::env::remove_var("PLEXSPACES_JWT_SECRET");
-        let result = validate_jwt_config(&jwt);
-        assert!(result.is_ok()); // Should pass when disabled
+        assert!(validate_security_config(&config).await.is_ok());
     }
 
     #[tokio::test]
+    #[serial]
+    async fn test_validate_security_config_enabled_jwt_without_key_fails() {
+        clear_jwt_env();
+        std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
+        let config = SecurityConfig {
+            jwt: Some(JwtConfig {
+                enable_jwt: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            validate_security_config(&config).await.unwrap_err(),
+            SecurityValidationError::MissingJwtPrivateKey
+        ));
+    }
+
+    /// Runs `validate_security_config` with `PLEXSPACES_JWT_SECRET` set to `secret` (or unset).
+    async fn validate_with_secret(
+        config: &SecurityConfig,
+        secret: Option<&str>,
+    ) -> Result<(), SecurityValidationError> {
+        clear_jwt_env();
+        std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
+        if let Some(secret) = secret {
+            std::env::set_var("PLEXSPACES_JWT_SECRET", secret);
+        }
+        let result = validate_security_config(config).await;
+        clear_jwt_env();
+        result
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_validate_security_config_rejects_env_secret_even_with_key() {
+        let config = SecurityConfig {
+            jwt: Some(jwt_with_key_file("/keys/jwt-es256.pem")),
+            ..Default::default()
+        };
+
+        let err = validate_with_secret(&config, Some("test-secret"))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, SecurityValidationError::UnsupportedJwtSecret));
+        assert!(err.to_string().contains("HS256 is not supported"));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_validate_security_config_rejects_env_secret_when_jwt_is_disabled_or_absent() {
+        let jwt_disabled = SecurityConfig {
+            jwt: Some(JwtConfig {
+                enable_jwt: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let no_jwt_section = SecurityConfig::default();
+
+        for config in [jwt_disabled, no_jwt_section] {
+            assert!(matches!(
+                validate_with_secret(&config, Some("test-secret"))
+                    .await
+                    .unwrap_err(),
+                SecurityValidationError::UnsupportedJwtSecret
+            ));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_validate_security_config_treats_an_empty_or_blank_secret_as_unset() {
+        let config = SecurityConfig {
+            jwt: Some(jwt_with_key_file("/keys/jwt-es256.pem")),
+            ..Default::default()
+        };
+
+        for blank in ["", "   ", "\n"] {
+            validate_with_secret(&config, Some(blank))
+                .await
+                .unwrap_or_else(|e| panic!("{blank:?} must count as unset: {e}"));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_validate_security_config_ignores_env_secret_when_auth_is_disabled() {
+        let config = SecurityConfig {
+            disable_auth: true,
+            ..Default::default()
+        };
+
+        assert!(validate_with_secret(&config, Some("test-secret"))
+            .await
+            .is_ok());
+    }
+
+    /// With `enable_jwt: false` and auth on, the validator does not ask for a key; node startup
+    /// still requires one (`resolve_auth_snapshot`), as documented on `validate_security_config`.
+    #[tokio::test]
+    #[serial]
+    async fn test_validate_security_config_jwt_disabled_needs_no_key_here() {
+        let config = SecurityConfig {
+            jwt: Some(JwtConfig {
+                enable_jwt: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert!(validate_with_secret(&config, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_validate_mtls_config_missing_files() {
         let mtls = MtlsConfig {
             enable_mtls: true,
@@ -568,17 +893,46 @@ mod tests {
         std::env::remove_var("PLEXSPACES_MTLS_SERVER_CERT");
         std::env::remove_var("PLEXSPACES_MTLS_SERVER_KEY");
 
-        let result = validate_mtls_config(&mtls).await;
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            SecurityValidationError::MissingCaCertificate(_) => {}
-            SecurityValidationError::MissingServerCertificate(_) => {}
-            SecurityValidationError::MissingServerKey(_) => {}
+        // The CA is checked first, and the error names the path that is missing.
+        match validate_mtls_config(&mtls).await.unwrap_err() {
+            SecurityValidationError::MissingCaCertificate(path) => {
+                assert_eq!(path, "/nonexistent/ca.crt")
+            }
             e => panic!("Unexpected error: {:?}", e),
         }
     }
 
+    /// A path in the release config wins over a stale environment variable, as for the JWT key.
     #[tokio::test]
+    #[serial]
+    async fn test_validate_mtls_config_prefers_config_paths_over_the_environment() {
+        let temp_dir = TempDir::new().unwrap();
+        let files = ["ca.crt", "server.crt", "server.key"].map(|name| {
+            let path = temp_dir.path().join(name);
+            std::fs::write(&path, "dummy").unwrap();
+            path.to_str().unwrap().to_string()
+        });
+        std::env::set_var("PLEXSPACES_MTLS_CA_CERT", "/env/missing-ca.crt");
+        std::env::set_var("PLEXSPACES_MTLS_SERVER_CERT", "/env/missing-server.crt");
+        std::env::set_var("PLEXSPACES_MTLS_SERVER_KEY", "/env/missing-server.key");
+
+        let mtls = MtlsConfig {
+            enable_mtls: true,
+            ca_certificate_path: files[0].clone(),
+            server_certificate_path: files[1].clone(),
+            server_key_path: files[2].clone(),
+            ..Default::default()
+        };
+        let result = validate_mtls_config(&mtls).await;
+
+        std::env::remove_var("PLEXSPACES_MTLS_CA_CERT");
+        std::env::remove_var("PLEXSPACES_MTLS_SERVER_CERT");
+        std::env::remove_var("PLEXSPACES_MTLS_SERVER_KEY");
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_validate_mtls_config_from_env() {
         let temp_dir = TempDir::new().unwrap();
         let ca_cert = temp_dir.path().join("ca.crt");
@@ -613,6 +967,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_validate_mtls_config_auto_generate() {
         let temp_dir = TempDir::new().unwrap();
         let cert_dir = temp_dir.path().to_str().unwrap();
@@ -653,25 +1008,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_validate_mtls_config_disabled() {
-        let mtls = MtlsConfig {
-            enable_mtls: false,
-            auto_generate: false,
+    #[serial]
+    async fn test_validate_security_config_skips_a_disabled_mtls_block() {
+        clear_jwt_env();
+        std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
+        let config = SecurityConfig {
+            mtls: Some(MtlsConfig {
+                enable_mtls: false,
+                ..Default::default()
+            }),
             ..Default::default()
         };
 
-        let result = validate_mtls_config(&mtls).await;
-        assert!(result.is_ok()); // Should pass when disabled
+        assert!(validate_security_config(&config).await.is_ok());
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_validate_security_config_disabled_via_env() {
         std::env::set_var("PLEXSPACES_DISABLE_AUTH", "1");
 
         let config = SecurityConfig {
             jwt: Some(JwtConfig {
                 enable_jwt: true,
-                secret: String::new(),
                 ..Default::default()
             }),
             mtls: Some(MtlsConfig {
@@ -689,13 +1048,13 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_validate_security_config_disabled_in_config() {
         let config = SecurityConfig {
             disable_auth: true,
             oidc: None,
             jwt: Some(JwtConfig {
                 enable_jwt: true,
-                secret: String::new(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -705,33 +1064,8 @@ mod tests {
         assert!(result.is_ok()); // Should pass when disabled in config
     }
 
-    #[tokio::test]
-    async fn test_resolve_path_env_var() {
-        std::env::set_var("TEST_ENV_VAR", "/test/path");
-        let result = resolve_path("", "TEST_ENV_VAR").unwrap();
-        std::env::remove_var("TEST_ENV_VAR");
-
-        assert_eq!(result, "/test/path");
-    }
-
-    #[tokio::test]
-    async fn test_resolve_path_config() {
-        std::env::remove_var("TEST_ENV_VAR");
-        let result = resolve_path("/config/path", "TEST_ENV_VAR").unwrap();
-
-        assert_eq!(result, "/config/path");
-    }
-
-    #[tokio::test]
-    async fn test_resolve_path_empty() {
-        std::env::remove_var("TEST_ENV_VAR");
-        let result = resolve_path("", "TEST_ENV_VAR").unwrap();
-
-        assert_eq!(result, "");
-    }
-
-    #[tokio::test]
-    async fn test_generate_ca_certificate() {
+    #[test]
+    fn test_generate_ca_certificate() {
         let result = generate_ca_certificate();
         assert!(result.is_ok());
 
@@ -741,8 +1075,109 @@ mod tests {
         assert!(cert_pair.key_pem.contains("BEGIN") && cert_pair.key_pem.contains("PRIVATE KEY"));
     }
 
-    #[tokio::test]
-    async fn test_generate_server_certificate() {
+    fn mtls_with_paths(ca: &str, cert: &str, key: &str) -> MtlsConfig {
+        MtlsConfig {
+            enable_mtls: true,
+            ca_certificate_path: ca.to_string(),
+            server_certificate_path: cert.to_string(),
+            server_key_path: key.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// The three mTLS path variables for the duration of a test: unset, or pointing into
+    /// `dir`. Removes them on drop, also when an assertion fails, so a failing test cannot leak
+    /// them into the other `#[serial]` tests. (`plexspaces-test-utils` depends on this crate,
+    /// so its `EnvGuard` is not available here.)
+    struct MtlsEnv;
+
+    impl MtlsEnv {
+        fn unset() -> Self {
+            Self::remove_all();
+            Self
+        }
+
+        fn in_dir(dir: &str) -> Self {
+            std::env::set_var(ENV_MTLS_CA_CERT, format!("{dir}/ca.crt"));
+            std::env::set_var(ENV_MTLS_SERVER_CERT, format!("{dir}/server.crt"));
+            std::env::set_var(ENV_MTLS_SERVER_KEY, format!("{dir}/server.key"));
+            Self
+        }
+
+        fn remove_all() {
+            for var in [ENV_MTLS_CA_CERT, ENV_MTLS_SERVER_CERT, ENV_MTLS_SERVER_KEY] {
+                std::env::remove_var(var);
+            }
+        }
+    }
+
+    impl Drop for MtlsEnv {
+        fn drop(&mut self) {
+            Self::remove_all();
+        }
+    }
+
+    fn paths(ca: &str, cert: &str, key: &str) -> MtlsFilePaths {
+        MtlsFilePaths {
+            ca_certificate: ca.to_string(),
+            certificate: cert.to_string(),
+            private_key: key.to_string(),
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn mtls_paths_come_from_the_config_alone() {
+        let _env = MtlsEnv::unset();
+
+        let resolved = MtlsFilePaths::resolve(&mtls_with_paths(" /c/ca.crt ", "/c/s.crt", "/c/s.key"));
+
+        assert_eq!(resolved, paths("/c/ca.crt", "/c/s.crt", "/c/s.key"));
+    }
+
+    #[test]
+    #[serial]
+    fn mtls_paths_come_from_the_environment_alone() {
+        let _env = MtlsEnv::in_dir("/env");
+
+        let resolved = MtlsFilePaths::resolve(&mtls_with_paths("", "  ", ""));
+
+        assert_eq!(resolved, paths("/env/ca.crt", "/env/server.crt", "/env/server.key"));
+    }
+
+    #[test]
+    #[serial]
+    fn mtls_config_paths_win_over_the_environment_per_path() {
+        let _env = MtlsEnv::in_dir("/env");
+
+        let resolved = MtlsFilePaths::resolve(&mtls_with_paths("/cfg/ca.crt", "", ""));
+
+        assert_eq!(resolved, paths("/cfg/ca.crt", "/env/server.crt", "/env/server.key"));
+    }
+
+    #[test]
+    #[serial]
+    fn mtls_paths_are_empty_when_nothing_names_them_and_do_not_exist() {
+        let _env = MtlsEnv::unset();
+        let dir = TempDir::new().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "x").unwrap();
+            path.to_str().unwrap().to_string()
+        };
+
+        let unset = MtlsFilePaths::resolve(&MtlsConfig::default());
+        assert_eq!(unset, paths("", "", ""));
+        assert!(!unset.all_exist());
+        assert!(!unset.any_named());
+        assert!(paths("", "/x", "").any_named());
+
+        assert!(paths(&file("a"), &file("b"), &file("c")).all_exist());
+        assert!(!paths(&file("d"), &file("e"), "/no/such/file").all_exist());
+    }
+
+    #[test]
+    fn test_generate_server_certificate() {
         let ca_cert = generate_ca_certificate().unwrap();
         let result = generate_server_certificate(&ca_cert);
 

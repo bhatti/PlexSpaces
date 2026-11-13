@@ -6,7 +6,6 @@
 
 # Application version (used by ApplicationSpec)
 version = "1.0.0"
-tenant_id = "default"
 
 # Namespace for multi-tenancy (if not specified, defaults to application_id)
 
@@ -44,4 +43,3 @@ shutdown_timeout_seconds = 5
 facets = [
   { type = "virtual_actor", priority = 100, config = { idle_timeout = "5m", activation_strategy = "lazy" } }
 ]
-tenant_id = "default"

@@ -36,5 +36,4 @@ cd examples/typescript/apps/migrating_azure_durable_functions
 
 ## References
 
-- [PLAN.md – migrating_azure_durable_functions](../../../../PLAN.md)
 - [Azure Durable Functions](https://learn.microsoft.com/en-us/azure/azure-functions/durable/)

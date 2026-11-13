@@ -145,7 +145,7 @@ class BenchmarkActor:
     def _find_service(self, service_type: str) -> str:
         """Discover service actor ID via object registry; falls back to peer ID on same node."""
         try:
-            regs = host.registry.discover(None, object_category=service_type, limit=1)
+            regs = host.registry.discover(None, object_category=service_type, page_size=1).registrations
             if regs:
                 return regs[0]["object_id"]
         except Exception:

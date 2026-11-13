@@ -60,7 +60,7 @@
 // for node registration and discovery.
 
 /*
-use plexspaces_object_registry::ObjectRegistry;
+use plexspaces_actor::object_registry::ObjectRegistryImpl;
 use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
 use std::collections::HashMap;
 use std::sync::Arc;

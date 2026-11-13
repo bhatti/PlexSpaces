@@ -118,12 +118,12 @@ impl Interceptor for TracingInterceptor {
         span.set_attribute(KeyValue::new("request.id", context.request_id.clone()));
 
         // Extract tenant_id from headers if present (from JWT middleware)
-        if let Some(tenant_id) = context.headers.get("x-tenant-id") {
+        if let Some(tenant_id) = context.headers.get(plexspaces_common::TENANT_HEADER) {
             span.set_attribute(KeyValue::new("tenant_id", tenant_id.clone()));
         }
 
         // Extract user_id from headers if present
-        if let Some(user_id) = context.headers.get("x-user-id") {
+        if let Some(user_id) = context.headers.get(plexspaces_common::USER_ID_HEADER) {
             span.set_attribute(KeyValue::new("user_id", user_id.clone()));
         }
 

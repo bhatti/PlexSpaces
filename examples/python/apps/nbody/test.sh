@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WASM_FILE="$SCRIPT_DIR/nbody_actor.wasm"
 CONFIG_FILE="$SCRIPT_DIR/app-config.toml"
 # HTTP gateway port - default is 8091
-HTTP_PORT="${1:-8091}"
+HTTP_PORT="${1:-${HTTP_PORT:-8091}}"
 
 # Colors
 GREEN='\033[0;32m'

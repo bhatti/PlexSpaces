@@ -18,36 +18,34 @@
 
 //! Linda-style tuplespace coordination
 //!
-//! Provides distributed shared memory abstraction with pattern matching.
+//! Distributed shared memory with pattern matching. A [`TupleSpaceFactory`] hands out one
+//! [`TupleSpace`] per `(tenant, namespace)`; spaces keep tuples in memory or in a scoped
+//! storage backend (SQL, Redis, DynamoDB). The [`crdt`] module holds the lattice CRDTs.
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
-// Main tuplespace module
-
+pub mod crdt;
+pub mod error;
+pub mod factory;
 pub mod lattice_space;
-pub mod r#mod;
-pub mod storage;
-
-// Configuration module
-pub mod config;
-
-// Provider abstraction and capability system
+pub mod lease;
+pub mod pattern;
 pub mod proto_conversion;
 pub mod provider;
+pub mod space;
+pub mod storage;
+pub mod tuple;
 
-// Redis backend (optional)
-#[cfg(feature = "redis-backend")]
-pub mod redis_space;
-
-// Re-export main types
+pub use error::TupleSpaceError;
+pub use factory::{create_tuplespace_factory_from_runtime, TupleSpaceFactory};
 pub use lattice_space::LatticeTupleSpace;
+pub use lease::Lease;
+pub use pattern::{FieldType, Pattern, PatternField};
 pub use proto_conversion::{
     proto_field_to_tuple_field, proto_template_to_pattern, proto_tuple_to_tuple,
     tuple_field_to_proto_field, tuple_to_proto_tuple, TupleProtoConversionError,
 };
 pub use provider::TupleSpaceProvider;
-pub use r#mod::*;
-
-#[cfg(feature = "redis-backend")]
-pub use redis_space::RedisTupleSpace;
+pub use space::{TupleSpace, TupleSpaceStats, WatchEvent};
+pub use tuple::{OrderedFloat, Tuple, TupleField};

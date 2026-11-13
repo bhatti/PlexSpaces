@@ -46,66 +46,47 @@ class OutboundTransport(betterproto.Enum):
     CHANNEL = 3
 
 
-class ShutdownStrategy(betterproto.Enum):
-    """Shutdown strategy (Erlang/OTP-inspired)"""
-
-    UNSPECIFIED = 0
-    """Unspecified (default to graceful)"""
-
-    GRACEFUL = 1
+class GrpcCompressionMode(betterproto.Enum):
     """
-    Graceful shutdown with cleanup
-     Equivalent to Erlang's `shutdown: Timeout`
-    """
+    How a node uses gRPC message compression (tonic transport feature, negotiated per call
+     through `grpc-encoding` / `grpc-accept-encoding`).
 
-    BRUTAL_KILL = 2
-    """
-    Immediate termination (no cleanup)
-     Equivalent to Erlang's `shutdown: brutal_kill`
-    """
-
-    INFINITY = 3
-    """
-    Wait indefinitely for graceful shutdown
-     Equivalent to Erlang's `shutdown: infinity`
-    """
-
-
-class ReleaseErrorCode(betterproto.Enum):
-    """
-    Release error types
-
-     ## Purpose
-     Defines all error conditions that can occur during release
-     loading, dependency resolution, and application lifecycle.
+     ## Rolling out
+     A tonic client cannot learn whether a server accepts compressed requests, so a node that
+     compresses requests to a peer without ACCEPT_ONLY/ENABLED fails those calls with
+     UNIMPLEMENTED. Roll a cluster out in two steps: ACCEPT_ONLY on every node, then ENABLED.
     """
 
     UNSPECIFIED = 0
-    """Unknown error"""
+    """Same as OFF."""
 
-    IO_ERROR = 1
-    """IO error reading release file"""
+    OFF = 1
+    """Neither accepts nor sends compressed messages."""
 
-    TOML_PARSE_ERROR = 2
-    """TOML parsing error"""
-
-    CIRCULAR_DEPENDENCY = 3
+    ACCEPT_ONLY = 2
     """
-    Circular dependency detected in application dependencies
-     e.g., app-a depends on app-b, app-b depends on app-a
+    Accepts compressed requests (gzip and zstd) and compresses responses to callers that
+     advertise support; requests this node sends stay uncompressed.
     """
 
-    MISSING_DEPENDENCY = 4
+    ENABLED = 3
     """
-    Missing dependency: application depends on another application
-     that is not included in the release
+    ACCEPT_ONLY, and compresses the requests this node sends to peers. Every peer must
+     already be in ACCEPT_ONLY or ENABLED.
     """
 
-    APPLICATION_NOT_FOUND = 5
-    """Application not found in release"""
 
-    INVALID_CONFIG = 6
-    """Invalid configuration (malformed or conflicting settings)"""
+class GrpcCompressionAlgorithm(betterproto.Enum):
+    """
+    Algorithm for the requests this node compresses in ENABLED mode. Every node accepts both;
+     a response uses the first encoding the caller advertises (gzip), as chosen by tonic.
+    """
+
+    UNSPECIFIED = 0
+    """Same as GZIP."""
+
+    GZIP = 1
+    ZSTD = 2
 
 
 class NodeType(betterproto.Enum):
@@ -159,20 +140,6 @@ class MemberState(betterproto.Enum):
     SUSPECT = 2
     DEAD = 3
     LEFT = 4
-
-
-class ShutdownErrorCode(betterproto.Enum):
-    """Shutdown coordinator error codes"""
-
-    SHUTDOWN_ERROR_UNSPECIFIED = 0
-    SHUTDOWN_ERROR_PHASE_FAILED = 1
-    """A shutdown phase failed (phase name + error in message)"""
-
-    SHUTDOWN_ERROR_TIMEOUT = 2
-    """Shutdown sequence timed out"""
-
-    SHUTDOWN_ERROR_OTHER = 3
-    """Other shutdown error"""
 
 
 class HealthCheckErrorCode(betterproto.Enum):
@@ -247,6 +214,9 @@ class TaskRouterErrorCode(betterproto.Enum):
     TASK_ROUTER_ERROR_INVALID_STRATEGY = 4
     """Routing strategy is not valid for this request"""
 
+    TASK_ROUTER_ERROR_MISSING_TENANT = 5
+    """The request context carries no tenant id"""
+
 
 @dataclass(eq=False, repr=False)
 class ClientTransportPolicy(betterproto.Message):
@@ -277,7 +247,11 @@ class ServiceLinkConfig(betterproto.Message):
 
     transport: "OutboundTransport" = betterproto.enum_field(2)
     base_url: str = betterproto.string_field(3)
-    """Base URL e.g. https://api.example.com (no trailing slash required)."""
+    """
+    Base URL e.g. https://api.example.com (no trailing slash required). Scheme must be http,
+     https, grpc or grpcs; userinfo, query and fragment are refused (INVALID_ARGUMENT). The
+     rule lives in plexspaces_common::service_link_url, the one parser every door uses.
+    """
 
     publish_to_registry: bool = betterproto.bool_field(4)
     default_headers: Dict[str, str] = betterproto.map_field(
@@ -287,6 +261,13 @@ class ServiceLinkConfig(betterproto.Message):
     api_key_env_var: Optional[str] = betterproto.string_field(7, optional=True)
     bearer_token_env_var: Optional[str] = betterproto.string_field(8, optional=True)
     policy_template: Optional[str] = betterproto.string_field(9, optional=True)
+    allowed_tenants: List[str] = betterproto.string_field(10)
+    """
+    Tenants whose applications may use this link. Empty means every tenant.
+    
+     Enforced when an application declares the link in required_service_links (deploy is
+     rejected for other tenants) and again on every http-fetch call.
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -367,10 +348,7 @@ class ReleaseSpec(betterproto.Message):
     applications: List["__application_v1__.ApplicationSpec"] = (
         betterproto.message_field(7)
     )
-    """
-    User applications (business logic)
-     NOTE: ApplicationConfig has been merged into ApplicationSpec
-    """
+    """User applications (business logic)"""
 
     env: Dict[str, str] = betterproto.map_field(
         8, betterproto.TYPE_STRING, betterproto.TYPE_STRING
@@ -820,6 +798,163 @@ class RuntimeConfig(betterproto.Message):
      Format: "<mount>:<path>[:<mount2>:<path2>...]"
     """
 
+    metrics: "MetricsConfig" = betterproto.message_field(18)
+    """
+    Prometheus exposition settings. When unset, MetricsConfig defaults apply.
+    """
+
+    tuplespace_provider: "__storage_v1__.StorageProviderConfig" = (
+        betterproto.message_field(19)
+    )
+    """
+    TupleSpace storage provider configuration
+    
+     Supports: postgres, sqlite, redis, dynamodb (sqlite/postgres use the shared `db`).
+     Unset means in-memory spaces. One storage is shared by all spaces; each space is scoped
+     to a (tenant_id, namespace) pair.
+    """
+
+    keyvalue_provider: "__storage_v1__.StorageProviderConfig" = (
+        betterproto.message_field(20)
+    )
+    """
+    Key-value storage provider configuration
+    
+     Supports: postgres, sqlite, redis, dynamodb (sqlite/postgres use the shared `db` unless the
+     provider carries its own). Unset means the shared `db`.
+    """
+
+    workflow_provider: "__storage_v1__.StorageProviderConfig" = (
+        betterproto.message_field(21)
+    )
+    """
+    Workflow storage provider configuration
+    
+     Supports: postgres, sqlite, dynamodb (sqlite/postgres use the shared `db` unless the
+     provider carries its own, and are then migrated at startup; dynamodb needs a build with the
+     `ddb-backend` feature and fails startup with a configuration error without it). Redis is
+     refused: there is no Redis workflow backend. Unset means the shared `db`.
+    """
+
+    workflow_runner: "WorkflowRunnerConfig" = betterproto.message_field(22)
+    """
+    Settings of the node's workflow runner (heartbeats, crash recovery, graceful release of the
+     workflow executions the node runs). The runner starts whenever the workflow storage opens at
+     node start; unset means every default of WorkflowRunnerConfig.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class WorkflowRunnerConfig(betterproto.Message):
+    """
+    Settings of the node's workflow runner.
+
+     ## Purpose
+     The runner owns the workflow executions a node runs: it creates them owned by the node, keeps
+     their heartbeat fresh, takes over the executions of nodes that died (stale scan) and releases
+     its own executions when the node shuts down. These values tune that.
+
+     ## Defaults
+     Every field left at 0 takes its default, filled in by RunnerConfig::from_proto (the workflow
+     crate; the YAML/config layer passes the zeros through), not by proto3:
+     stale_threshold_seconds 300; scan_interval_seconds stale_threshold / 2; heartbeat_interval_seconds
+     stale_threshold / 3 capped at 30; max_concurrent_runs 256; max_concurrent_resumes 16;
+     drain_seconds 0 (abort the runs at once when the node stops); max_resume_attempts 5;
+     resume_backoff_initial_seconds stale_threshold; resume_backoff_max_seconds 3600, or the
+     initial wait when that is longer.
+
+     ## Validation (at node start)
+     A heartbeat interval at or above the stale threshold (in whole seconds, as the storage compares
+     it) is refused (a live run would be claimed away from under itself). The check runs BEFORE the
+     workflow storage is opened, so a bad block refuses the start on a node without workflow storage
+     too. A threshold below 3 x the heartbeat interval is accepted with a
+     warning (one late or lost beat is then enough to get a live run claimed). A backoff initial
+     above an explicit backoff maximum is refused; an unset maximum is raised to the initial wait.
+
+     ## Poison executions
+     Each takeover is counted in the execution row and delays the next one (the model of a queue's
+     maximum receive count plus visibility timeout). An execution taken over max_resume_attempts
+     times is marked FAILED with the reason in its error field, loses its owner (so the node that
+     last ran it stops at its next heartbeat) and is never recovered again. The
+     count is reset when a run outlives its backoff (a heartbeat after the wait) or the node
+     releases the execution on a graceful stop. Existing workflow databases and tables must be
+     recreated for the two new columns.
+    """
+
+    stale_threshold_seconds: int = betterproto.uint32_field(1)
+    """
+    An execution whose last heartbeat is older than this many seconds is stale and may be taken
+     over by any node. Default 300. Must be longer than the longest pause of a node (GC, network).
+    """
+
+    scan_interval_seconds: int = betterproto.uint32_field(2)
+    """
+    Seconds between two stale scans (jittered). Default stale_threshold / 2.
+    """
+
+    heartbeat_interval_seconds: int = betterproto.uint32_field(3)
+    """
+    Seconds between the heartbeats of a running execution. Default stale_threshold / 3, at most
+     30. The executor clamps it to 100 ms .. 1 h.
+    """
+
+    max_concurrent_runs: int = betterproto.uint32_field(4)
+    """
+    Most executions this node runs at once that were started on it. Default 256.
+    """
+
+    max_concurrent_resumes: int = betterproto.uint32_field(5)
+    """
+    Most executions this node resumes at once after taking them over from a dead node. Counted
+     apart from max_concurrent_runs so that recovery cannot starve new starts, and the other way
+     round. The scan claims only as many executions as it has free capacity, so the rest stay
+     stale for other nodes. Default 16.
+    """
+
+    drain_seconds: int = betterproto.uint32_field(6)
+    """
+    Seconds the node lets its running executions finish when it shuts down, before it aborts
+     them. Default 0: abort at once. It runs inside the shutdown grace period.
+    """
+
+    max_resume_attempts: int = betterproto.uint32_field(7)
+    """
+    Times an execution is taken over before the runner fails it as exhausted (the poison
+     execution limit; the count is stored with the execution, so a restart or another node does
+     not forget it). Default 5.
+    """
+
+    resume_backoff_initial_seconds: int = betterproto.uint32_field(8)
+    """
+    Seconds an execution is left alone after its first takeover; doubles with every further
+     takeover (jittered down by up to 20 %) up to resume_backoff_max_seconds. Default
+     stale_threshold_seconds. Must not exceed an explicit resume_backoff_max_seconds.
+    """
+
+    resume_backoff_max_seconds: int = betterproto.uint32_field(9)
+    """
+    Longest such wait in seconds. Default 3600, raised to resume_backoff_initial_seconds when
+     that is longer; an explicit value below the initial wait is refused.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class MetricsConfig(betterproto.Message):
+    """
+    Prometheus exposition settings for `metrics` histograms.
+
+     ## Purpose
+     Histograms render as summaries; every quantile is a separate series per label set.
+     Defaults keep only p50 and p90; a wider set applies to all histograms.
+
+     The recorder is process-global and installed once; the first installer's config wins.
+    """
+
+    quantiles: List[float] = betterproto.double_field(1)
+    """
+    Quantiles (0.0-1.0) emitted for all histograms. Empty means [0.5, 0.9].
+    """
+
 
 @dataclass(eq=False, repr=False)
 class StaticDirMount(betterproto.Message):
@@ -855,6 +990,28 @@ class GrpcConfig(betterproto.Message):
 
     middleware: List["MiddlewareConfig"] = betterproto.message_field(5)
     """Middleware stack (order matters!)"""
+
+    compression: "GrpcCompressionConfig" = betterproto.message_field(6)
+    """
+    Wire compression for node gRPC (server services and node-to-node clients).
+     Unset means GRPC_COMPRESSION_MODE_OFF.
+    """
+
+    cors_allowed_origins: List[str] = betterproto.string_field(7)
+    """
+    Browser origins (for example "https://console.example.com") allowed to call the node's
+     HTTP and gRPC-Web endpoints cross-origin. Empty (the default) sends no CORS headers, so
+     browsers only allow same-origin pages. The single entry "*" allows any origin and is
+     meant for local development only. Native gRPC clients are not subject to CORS.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class GrpcCompressionConfig(betterproto.Message):
+    """Node gRPC compression settings."""
+
+    mode: "GrpcCompressionMode" = betterproto.enum_field(1)
+    algorithm: "GrpcCompressionAlgorithm" = betterproto.enum_field(2)
 
 
 @dataclass(eq=False, repr=False)
@@ -912,7 +1069,7 @@ class SecurityConfig(betterproto.Message):
      ## Design
      - Service-to-service: mTLS with X.509 certificates
      - Public APIs: JWT authentication
-     - Service credentials: API keys
+     - No static API keys: tokens are signed JWTs
 
      ## Security Best Practices
      - Store secrets in environment variables or secret management systems
@@ -925,8 +1082,10 @@ class SecurityConfig(betterproto.Message):
     """
     Service identity for this node (mTLS)
     
-     Used for service-to-service authentication.
-     Each node should have its own service identity.
+     Accepted and converted from the release YAML, but NOT read at runtime today. It is the
+     placeholder for the per-node credentials design (per-node asymmetric keys with a replay
+     cache, then tenant/method-bound tokens); until that lands, node-to-node calls
+     authenticate with the cluster JWT key and outbound mTLS paths come from `mtls`.
     """
 
     mtls: "__security_v1__.MtlsConfig" = betterproto.message_field(2)
@@ -945,15 +1104,7 @@ class SecurityConfig(betterproto.Message):
      Required if JWT authentication is enabled in middleware.
     """
 
-    api_keys: List["__security_v1__.ApiKey"] = betterproto.message_field(4)
-    """
-    API keys for service authentication
-    
-     List of API keys this node can use for authentication.
-     Keys are service-scoped (not user-scoped).
-    """
-
-    disable_auth: bool = betterproto.bool_field(5)
+    disable_auth: bool = betterproto.bool_field(4)
     """
     Disable authentication (default: false)
     
@@ -962,7 +1113,7 @@ class SecurityConfig(betterproto.Message):
      Never use in production - always keep auth enabled.
     """
 
-    oidc: "__security_v1__.OidcConfig" = betterproto.message_field(6)
+    oidc: "__security_v1__.OidcConfig" = betterproto.message_field(5)
     """
     OIDC/OAuth2 configuration for dashboard UI login.
     
@@ -971,57 +1122,26 @@ class SecurityConfig(betterproto.Message):
      Client secret should be set via PLEXSPACES_OIDC_CLIENT_SECRET env var.
     """
 
-
-@dataclass(eq=False, repr=False)
-class ApplicationConfig(betterproto.Message):
+    allow_insecure_node_transport: bool = betterproto.bool_field(6)
     """
-    Application configuration (in release)
-
-     ## Purpose
-     Defines which applications to load and their startup/shutdown behavior.
-
-     ## Dependency Resolution
-     Applications with dependencies will start AFTER their dependencies.
-     Uses topological sort (Kahn's algorithm) to determine startup order.
-    """
-
-    name: str = betterproto.string_field(1)
-    """Application name (must match .app.toml)"""
-
-    version: str = betterproto.string_field(2)
-    """Application version"""
-
-    config_path: str = betterproto.string_field(3)
-    """
-    Path to application config file (e.g., "apps/byzantine/byzantine.app.toml")
-    """
-
-    enabled: bool = betterproto.bool_field(4)
-    """Enable this application"""
-
-    auto_start: bool = betterproto.bool_field(5)
-    """Auto-start on node boot"""
-
-    shutdown_timeout_seconds: int = betterproto.int64_field(6)
-    """
-    Shutdown timeout (seconds)
-     0 = immediate (brutal_kill)
-     >0 = graceful with timeout
-     Special value -1 = infinity (wait forever)
-    """
-
-    shutdown_strategy: "ShutdownStrategy" = betterproto.enum_field(7)
-    """Shutdown strategy"""
-
-    dependencies: List[str] = betterproto.string_field(8)
-    """
-    Dependencies (other application names)
-     This application will start AFTER all dependencies have started.
-     Used for topological sort during node startup.
+    Allow the node token to be sent over plaintext node-to-node connections (default: false).
     
-     ## Examples
-     - ["tuplespace-service"] - Requires TupleSpace to be running first
-     - ["actor-registry", "node-registry"] - Requires both registries
+     The node token authenticates this node to its peers. Without TLS (inter-node TLS enabled
+     with mtls.enable_mtls and its certificate paths, or terminated by a proxy/mesh that the
+     node dials as https://) anyone on the path can capture and replay it, so with
+     authentication enabled the node refuses to start unless this is set. Only for development
+     and isolated test clusters.
+     With this set the token is attached only to peers named in cluster_seed_nodes.
+    """
+
+    allow_unauthenticated_public_bind: bool = betterproto.bool_field(7)
+    """
+    Allow disabled authentication on a non-loopback bind (default: false).
+    
+     With disable_auth the node serves every caller as a tenant admin. A node bound to a
+     loopback address is reachable only from its own host, so that is allowed; a node bound to
+     any other address (0.0.0.0, a LAN or public address) refuses to start unless this is set.
+     Setting it logs a prominent warning at startup. Only for isolated development networks.
     """
 
 
@@ -1031,48 +1151,34 @@ class ShutdownConfig(betterproto.Message):
     Shutdown configuration (node-level)
 
      ## Purpose
-     Global shutdown settings for the entire node.
+     Time limits of a graceful node shutdown. The limits nest: global > grace and drain.
+     For every field 0 (or unset) means the default and the maximum is 3600 seconds. The release
+     loader rejects grace or drain above global; the node also warns at startup when grace is
+     below 10 seconds.
     """
 
     global_timeout_seconds: int = betterproto.uint64_field(1)
     """
-    Global shutdown timeout (seconds)
-     If node shutdown exceeds this, force-kill all remaining processes
+    Hard bound of the whole shutdown, in seconds (default 30). When it expires the node logs
+     one summary naming the stage and the applications that did not finish, skips the remaining
+     stages (the node is not unregistered) and returns an error; whatever is still running is
+     abandoned, there is no force-kill.
     """
 
     grace_period_seconds: int = betterproto.uint64_field(2)
     """
-    Grace period after deregistration (seconds)
-     Allows time for cluster to route work away from this node
+    Budget for stopping the applications, in seconds (default 25), counted from the start of
+     that stage and global. Applications stop one after another; each gets the smaller of its own
+     ApplicationSpec.shutdown_timeout (when set and above 0) and what is left of the grace
+     period, and an application that finishes early returns its time. Applications not reached
+     when the grace period ends are not stopped and are reported as failures by name.
     """
 
     grpc_drain_timeout_seconds: int = betterproto.uint64_field(3)
     """
-    gRPC drain timeout (seconds)
-     How long to wait for in-flight gRPC requests to complete
+    Cap, in seconds, on waiting for in-flight requests to finish after the node reports
+     NOT_SERVING (default 10). The wait ends as soon as none are in flight.
     """
-
-
-@dataclass(eq=False, repr=False)
-class ReleaseError(betterproto.Message):
-    """
-    Release error message
-
-     ## Purpose
-     Structured error information for release operations.
-     Used in gRPC responses and internal error handling.
-    """
-
-    code: "ReleaseErrorCode" = betterproto.enum_field(1)
-    """Error code"""
-
-    message: str = betterproto.string_field(2)
-    """Human-readable error message"""
-
-    context: Dict[str, str] = betterproto.map_field(
-        3, betterproto.TYPE_STRING, betterproto.TYPE_STRING
-    )
-    """Additional context (e.g., application name, dependency name)"""
 
 
 @dataclass(eq=False, repr=False)
@@ -1682,9 +1788,6 @@ class SendHeartbeatRequest(betterproto.Message):
     request_id: str = betterproto.string_field(1)
     node_id: str = betterproto.string_field(2)
     capacity: "NodeCapacity" = betterproto.message_field(3)
-    metrics: Dict[str, float] = betterproto.map_field(
-        4, betterproto.TYPE_STRING, betterproto.TYPE_DOUBLE
-    )
 
 
 @dataclass(eq=False, repr=False)

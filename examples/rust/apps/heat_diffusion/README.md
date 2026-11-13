@@ -56,7 +56,7 @@ flowchart TD
 ## Build
 
 ```bash
-cd /Users/shahzadbhatti/workspace/myspaces/examples/rust/apps/heat_diffusion
+cd <repo>/examples/rust/apps/heat_diffusion
 ./build.sh
 ```
 

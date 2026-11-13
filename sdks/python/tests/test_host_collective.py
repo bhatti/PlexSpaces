@@ -4,6 +4,12 @@
 # Tests for collective / parallel shard-group host operations.
 
 from plexspaces.host import host
+from plexspaces.proto_wire import decode_barrier_shard_group_response
+from plexspaces.wire_primitives import (
+    _append_string_field,
+    _append_varint_field,
+    _encode_length_delimited,
+)
 from plexspaces.shard_types import (
     AllReduceShardGroupRequest,
     BarrierShardGroupRequest,
@@ -95,6 +101,30 @@ def test_barrier_shard_group_returns_stats():
     ))
     assert "shard_responses" in response
     assert "stats" in response
+    assert response["round"] == 1
+    assert response["missing_shard_ids"] == []
+
+
+def test_decode_barrier_response_reads_round_and_arrival_fields():
+    # BarrierShardGroupResponse: stats=3, round=4, arrived_shards=5, missing_shard_ids=6
+    stats = _append_varint_field(_append_varint_field(b"", 1, 3), 2, 2)
+    wire = _encode_length_delimited(3, stats)
+    wire = _append_varint_field(wire, 4, 7)
+    wire = _append_varint_field(wire, 5, 2)
+    wire = _append_string_field(wire, 6, "slow-shard@node-a")
+
+    response = decode_barrier_shard_group_response(wire)
+
+    assert response["round"] == 7
+    assert response["arrived_shards"] == 2
+    assert response["missing_shard_ids"] == ["slow-shard@node-a"]
+    assert response["stats"]["shards_queried"] == 3
+    assert response["stats"]["shards_responded"] == 2
+
+
+def test_decode_barrier_response_defaults_when_fields_are_absent():
+    response = decode_barrier_shard_group_response(b"")
+    assert (response["round"], response["arrived_shards"], response["missing_shard_ids"]) == (0, 0, [])
 
 
 def test_barrier_shard_group_accepts_minimal_request():

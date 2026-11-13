@@ -3,16 +3,18 @@
 //
 // Performance / benchmark tests for plexspaces-node.
 //
-// All tests are tagged #[ignore] so they do NOT run during normal `cargo test`.
-// Run explicitly with:
+// All tests are named `bench_*` and tagged `#[ignore = "benchmark"]`, so `cargo test` and
+// `make test-package` skip them. Run them with `make test-bench PACKAGE=plexspaces-node` or
 //   cargo test -p plexspaces-node --test performance_tests -- --include-ignored
 
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
+use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
     ActorBuilder, ActorContext, ActorId, BehaviorError, BehaviorType, Message, RequestContext,
     RequestContextExt,
 };
+use plexspaces_common::service_name_ext::ServiceNameExt;
 use plexspaces_node::NodeBuilder;
 use std::sync::Arc;
 use std::time::Instant;
@@ -76,30 +78,25 @@ async fn spawn_echo_actor(node: &plexspaces_node::Node, name: &str) -> plexspace
 
     let actor = ActorBuilder::new(Box::new(EchoActor))
         .with_name(name)
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .expect("ActorBuilder failed");
 
-    let actor_factory = node
-        .service_locator()
-        .get_actor_factory()
-        .await
-        .expect("ActorFactory not available");
-
     let ctx = RequestContext::new_without_auth("default".into(), "default".into());
 
-    let factory_impl = actor_factory
-        .as_any()
-        .downcast_ref::<ActorFactoryImpl>()
-        .expect("not ActorFactoryImpl");
+    let factory_impl: Arc<ActorFactoryImpl> = node
+        .service_locator()
+        .get_service_by_name(plexspaces_actor::ServiceName::ServiceNameActorFactoryImpl.as_str())
+        .await
+        .expect("ActorFactoryImpl not registered");
 
     factory_impl
         .spawn_built_actor_impl(
             &ctx,
             Arc::new(actor),
             "GenServer".to_string(),
-            vec![],
             std::collections::HashMap::new(),
+            vec![],
         )
         .await
         .expect("spawn_built_actor_impl failed")
@@ -112,11 +109,17 @@ async fn spawn_echo_actor(node: &plexspaces_node::Node, name: &str) -> plexspace
 /// Spawn one local actor and fire 1 000 `tell()` messages. Asserts completion
 /// in < 10 s and prints throughput.
 #[tokio::test]
-#[ignore]
-async fn perf_local_actor_routing_1k() {
+#[ignore = "benchmark"]
+async fn bench_local_actor_routing_1k() {
+    let test_db = TestDb::new();
     const N: u64 = 1_000;
 
-    let node = Arc::new(NodeBuilder::new("perf-node-routing").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("perf-node-routing")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let actor_ref = spawn_echo_actor(&node, "perf-echo").await;
 
     // Warm-up: one message before timing
@@ -145,7 +148,7 @@ async fn perf_local_actor_routing_1k() {
 
     let throughput = N as f64 / elapsed.as_secs_f64();
     println!(
-        "[perf_local_actor_routing_1k] {} messages in {:.3}s  ({:.0} msg/s)",
+        "[bench_local_actor_routing_1k] {} messages in {:.3}s  ({:.0} msg/s)",
         N,
         elapsed.as_secs_f64(),
         throughput,
@@ -165,11 +168,17 @@ async fn perf_local_actor_routing_1k() {
 /// Spawn 50 actors sequentially. Asserts completion in < 5 s and prints
 /// spawn/sec.
 #[tokio::test]
-#[ignore]
-async fn perf_actor_spawn_throughput_50() {
+#[ignore = "benchmark"]
+async fn bench_actor_spawn_throughput_50() {
+    let test_db = TestDb::new();
     const N: usize = 50;
 
-    let node = Arc::new(NodeBuilder::new("perf-node-spawn").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("perf-node-spawn")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
 
     let start = Instant::now();
     for i in 0..N {
@@ -180,7 +189,7 @@ async fn perf_actor_spawn_throughput_50() {
 
     let throughput = N as f64 / elapsed.as_secs_f64();
     println!(
-        "[perf_actor_spawn_throughput_50] {} spawns in {:.3}s  ({:.1} spawn/s)",
+        "[bench_actor_spawn_throughput_50] {} spawns in {:.3}s  ({:.1} spawn/s)",
         N,
         elapsed.as_secs_f64(),
         throughput,
@@ -200,13 +209,20 @@ async fn perf_actor_spawn_throughput_50() {
 /// 100 sequential ask/reply round-trips over local node routing.
 /// Asserts p95 < 50 ms and prints p95 / p99.
 #[tokio::test]
-#[ignore]
-async fn perf_ask_reply_latency_100() {
+#[ignore = "benchmark"]
+async fn bench_ask_reply_latency_100() {
     use std::time::Duration;
+
+    let test_db = TestDb::new();
 
     const N: usize = 100;
 
-    let node = Arc::new(NodeBuilder::new("perf-node-ask").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("perf-node-ask")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     let actor_ref = spawn_echo_actor(&node, "perf-ask-echo").await;
 
     let ctx = RequestContext::new_without_auth("default".into(), "default".into());
@@ -245,7 +261,7 @@ async fn perf_ask_reply_latency_100() {
     let p99 = latencies_us[(N as f64 * 0.99) as usize];
 
     println!(
-        "[perf_ask_reply_latency_100] {} round-trips  p95={:.3}ms  p99={:.3}ms",
+        "[bench_ask_reply_latency_100] {} round-trips  p95={:.3}ms  p99={:.3}ms",
         N,
         p95 as f64 / 1_000.0,
         p99 as f64 / 1_000.0,

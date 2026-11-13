@@ -19,8 +19,8 @@
 //! gRPC Service Implementation for WASM Runtime
 //!
 //! ## Purpose
-//! Implements the WasmRuntimeService gRPC interface defined in wasm.proto,
-//! wrapping the WasmDeploymentService for network-based deployment.
+//! Implements the WasmRuntimeService gRPC interface defined in wasm.proto
+//! (module deployment), wrapping the WasmDeploymentService.
 //!
 //! ## Architecture
 //! ```text
@@ -49,12 +49,10 @@
 //! ```
 
 use crate::deployment_service::WasmDeploymentService;
-use crate::{WasmConfig, WasmError};
-use plexspaces_proto::prost_types;
+use crate::WasmError;
 use plexspaces_proto::wasm::v1::{
     wasm_runtime_service_server::WasmRuntimeService, DeployWasmModuleRequest,
-    DeployWasmModuleResponse, InstantiateActorRequest, InstantiateActorResponse,
-    MigrateActorRequest, MigrateActorResponse, WasmError as ProtoWasmError, WasmErrorCode,
+    DeployWasmModuleResponse, WasmError as ProtoWasmError, WasmErrorCode,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -229,80 +227,6 @@ impl WasmRuntimeService for WasmRuntimeServiceImpl {
                 Ok(Response::new(response))
             }
         }
-    }
-
-    async fn instantiate_actor(
-        &self,
-        request: Request<InstantiateActorRequest>,
-    ) -> Result<Response<InstantiateActorResponse>, Status> {
-        let req = request.into_inner();
-
-        if req.module_ref.is_empty() {
-            return Err(Status::invalid_argument("module_ref cannot be empty"));
-        }
-        if req.actor_id.is_empty() {
-            return Err(Status::invalid_argument("actor_id cannot be empty"));
-        }
-
-        let config = req.config.map(WasmConfig::from);
-
-        match self
-            .deployment_service
-            .instantiate_actor(&req.module_ref, &req.actor_id, &req.initial_state, config)
-            .await
-        {
-            Ok(actor_id) => {
-                tracing::info!(
-                    module_ref = %req.module_ref,
-                    actor_id = %actor_id,
-                    "Actor instantiated via gRPC"
-                );
-
-                let response = InstantiateActorResponse {
-                    request_id: req.request_id.clone(),
-                    success: true,
-                    actor_id,
-                    node_id: "local".to_string(),
-                    created_at: Some(prost_types::Timestamp {
-                        seconds: chrono::Utc::now().timestamp(),
-                        nanos: 0,
-                    }),
-                    error: None,
-                };
-
-                Ok(Response::new(response))
-            }
-            Err(err) => {
-                let response = InstantiateActorResponse {
-                    request_id: req.request_id.clone(),
-                    success: false,
-                    actor_id: req.actor_id,
-                    node_id: String::new(),
-                    created_at: None,
-                    error: Some(Self::to_proto_error(err)),
-                };
-
-                Ok(Response::new(response))
-            }
-        }
-    }
-
-    async fn migrate_actor(
-        &self,
-        request: Request<MigrateActorRequest>,
-    ) -> Result<Response<MigrateActorResponse>, Status> {
-        let req = request.into_inner();
-
-        tracing::warn!(
-            actor_id = %req.actor_id,
-            source = %req.source_node_id,
-            target = %req.target_node_id,
-            "Migration requested but not implemented"
-        );
-
-        Err(Status::unimplemented(
-            "Actor migration not implemented - Phase 8",
-        ))
     }
 }
 

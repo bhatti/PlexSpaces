@@ -4,22 +4,25 @@
 // Integration tests for Link Semantics (Erlang link/1 pattern)
 
 use plexspaces_actor::ExitReason;
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
-use plexspaces_node::{Node, NodeConfig, NodeId};
+use plexspaces_test_utils::test_db::TestDb;
+use plexspaces_node::Node;
 use std::sync::Arc;
 
 use super::test_helpers::{find_actor_helper, unregister_actor_helper};
 
 /// Helper to create a test node
-async fn create_test_node() -> Node {
+async fn create_test_node() -> (TestDb, Node) {
     use plexspaces_node::NodeBuilder;
-    NodeBuilder::new("test-node")
+    let test_db = TestDb::new();
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
         .with_listen_addr("127.0.0.1:0")
         .with_max_connections(10)
         .with_heartbeat_interval_ms(1000)
         .with_clustering_enabled(false)
         .build()
-        .await
+        .await;
+    (test_db, node)
 }
 
 /// Helper to create a test actor ref
@@ -47,9 +50,9 @@ async fn create_test_actor_ref(node: &Node, actor_id: &str) -> plexspaces_actor:
     use super::test_helpers::spawn_actor_helper;
     use plexspaces_actor::ActorBuilder;
     let behavior = Box::new(TestBehavior);
-    let mut actor = ActorBuilder::new(behavior)
+    let actor = ActorBuilder::new(behavior)
         .with_name(actor_id)
-        .build()
+        .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
 
@@ -60,14 +63,14 @@ async fn create_test_actor_ref(node: &Node, actor_id: &str) -> plexspaces_actor:
 /// Test basic linking functionality: linking two actors and bidirectional link verification
 #[tokio::test]
 async fn test_link_basic() {
-    let node = create_test_node().await;
+    let (_db, node) = create_test_node().await;
 
     let actor1 = create_test_actor_ref(&node, "actor-1").await;
     let actor2 = create_test_actor_ref(&node, "actor-2").await;
 
     // Link actor1 to actor2 (use test context for tenant isolation)
     use plexspaces_actor::{RequestContext, RequestContextExt};
-    let ctx = RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
+    let ctx = RequestContext::new_without_auth("default".to_string(), "default".to_string());
     node.link(&ctx, actor1.id(), actor2.id()).await.unwrap();
 
     // Verify bidirectional linking: unlink should work from either direction
@@ -81,25 +84,25 @@ async fn test_link_basic() {
 
 #[tokio::test]
 async fn test_link_self_fails() {
-    let node = create_test_node().await;
+    let (_db, node) = create_test_node().await;
 
     let actor1 = create_test_actor_ref(&node, "actor-1").await;
 
     // Linking actor to itself should fail
     use plexspaces_actor::{RequestContext, RequestContextExt};
-    let ctx = RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
+    let ctx = RequestContext::new_without_auth("default".to_string(), "default".to_string());
     let result = node.link(&ctx, actor1.id(), actor1.id()).await;
     assert!(result.is_err());
 }
 
 #[tokio::test]
 async fn test_unlink_nonexistent() {
-    let node = create_test_node().await;
+    let (_db, node) = create_test_node().await;
 
     let actor1 = create_test_actor_ref(&node, "actor-1").await;
     let actor2 = create_test_actor_ref(&node, "actor-2").await;
     use plexspaces_actor::{RequestContext, RequestContextExt};
-    let ctx = RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
+    let ctx = RequestContext::new_without_auth("default".to_string(), "default".to_string());
 
     // Unlinking actors that aren't linked should succeed (idempotent)
     node.unlink(&ctx, actor1.id(), actor2.id()).await.unwrap();
@@ -115,9 +118,7 @@ async fn wait_for_actor_state(
 ) -> Result<(), String> {
     let actor_id_parsed = super::test_helpers::test_runtime_actor_id(actor_id, "test-node");
 
-    let max_iterations = (timeout_secs * 1000) / 10; // 10ms per iteration
     let check_complete = async {
-        let mut iterations = 0;
         loop {
             let result = find_actor_helper(node, &actor_id_parsed).await;
             let is_dead =
@@ -129,17 +130,7 @@ async fn wait_for_actor_state(
                 return Ok(());
             }
 
-            iterations += 1;
-            if iterations >= max_iterations {
-                return Err(format!(
-                    "Max iterations reached waiting for actor {} to be {}",
-                    actor_id,
-                    if should_be_dead { "dead" } else { "alive" }
-                ));
-            }
-
             tokio::task::yield_now().await;
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
         }
     };
 
@@ -169,7 +160,7 @@ async fn terminate_actor(node: &Node, actor_id: &str, reason: ExitReason) {
     use plexspaces_actor::ActorRegistry;
     let actor_registry: Arc<ActorRegistry> = node.service_locator().actor_registry().await.unwrap();
     actor_registry
-        .handle_actor_termination(&actor_id_parsed, reason)
+        .handle_actor_termination(&super::test_helpers::helper_ctx(&actor_id_parsed), &actor_id_parsed, reason)
         .await;
 }
 
@@ -177,7 +168,7 @@ async fn terminate_actor(node: &Node, actor_id: &str, reason: ExitReason) {
 /// Tests all exit conditions: error cascades, normal doesn't cascade, chain cascading, multiple links
 #[tokio::test]
 async fn test_exit_condition_cascading() {
-    let node = create_test_node().await;
+    let (_db, node) = create_test_node().await;
 
     // Test 1: Error exit cascades to linked actor
     {
@@ -186,7 +177,7 @@ async fn test_exit_condition_cascading() {
 
         use plexspaces_actor::{RequestContext, RequestContextExt};
         let ctx =
-            RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
+            RequestContext::new_without_auth("default".to_string(), "default".to_string());
         node.link(&ctx, actor1.id(), actor2.id()).await.unwrap();
         tokio::task::yield_now().await; // Give link time to register
 
@@ -221,7 +212,7 @@ async fn test_exit_condition_cascading() {
 
         use plexspaces_actor::{RequestContext, RequestContextExt};
         let ctx =
-            RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
+            RequestContext::new_without_auth("default".to_string(), "default".to_string());
         node.link(&ctx, actor1.id(), actor2.id()).await.unwrap();
         tokio::task::yield_now().await; // Give link time to register
 
@@ -239,9 +230,11 @@ async fn test_exit_condition_cascading() {
 
         terminate_actor(&node, "normal-test-1", ExitReason::Normal).await;
 
-        // Give termination time to process, then verify actor2 is still alive
-        tokio::task::yield_now().await;
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        // The terminated actor is gone once its termination was processed; only then can a
+        // cascade have reached actor2.
+        wait_for_actor_state(&node, "normal-test-1", true, 30)
+            .await
+            .expect("normal-test-1 should be gone after termination");
         wait_for_actor_state(&node, "normal-test-2", false, 1)
             .await
             .expect("Normal exit should NOT cascade to linked actor");
@@ -255,13 +248,9 @@ async fn test_exit_condition_cascading() {
 
         use plexspaces_actor::{RequestContext, RequestContextExt};
         let ctx =
-            RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
+            RequestContext::new_without_auth("default".to_string(), "default".to_string());
         node.link(&ctx, actor1.id(), actor2.id()).await.unwrap();
         node.link(&ctx, actor2.id(), actor3.id()).await.unwrap();
-
-        // Give links time to register
-        tokio::task::yield_now().await;
-        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
 
         // Verify all actors are alive before termination
         let result1_before = find_actor_helper(&node, actor1.id()).await;
@@ -306,7 +295,7 @@ async fn test_exit_condition_cascading() {
 
         use plexspaces_actor::{RequestContext, RequestContextExt};
         let ctx =
-            RequestContext::new_without_auth("test-tenant".to_string(), "default".to_string());
+            RequestContext::new_without_auth("default".to_string(), "default".to_string());
         node.link(&ctx, actor1.id(), actor2.id()).await.unwrap();
         node.link(&ctx, actor1.id(), actor3.id()).await.unwrap();
         node.unlink(&ctx, actor1.id(), actor2.id()).await.unwrap(); // Unlink actor2

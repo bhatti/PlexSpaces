@@ -40,7 +40,7 @@ See [SDK guide](sdk.md) and [AGENTS.md](../AGENTS.md) for conventions.
 
 Observability uses one Prometheus-oriented pipeline: process-local recording through the `metrics` crate with a single install path (`metrics_service::install_metrics_recorder`), export via `MetricsService`, and parsing/overlay for dashboard and node APIs (see [Metrics and Prometheus export](metrics.md) and [Actor System — Observability](actor-system.md#observability)). gRPC services that emit or route work must obtain `RequestContext` from metadata through the shared helper (`request_context_from_grpc_request`) so tenant isolation matches [Security — gRPC](security.md#grpc-middleware-plexspaces-grpc-middleware).
 
-For how workspace crates depend on each other (including dev-dependency edges in `cargo metadata`), see [Dependency graph](dependency-graph.md).
+For how workspace crates depend on each other (including dev-dependency edges), run `cargo metadata` or `cargo tree -p <crate>`; the crate list is under [Crate Authority](#crate-authority).
 
 ## Five Foundational Pillars
 
@@ -95,7 +95,7 @@ graph TB
     end
 
     subgraph Comms["📡 Communication"]
-        CM1["gRPC / Protobuf<br/>Proto-First"] ~~~ CM2["HTTP Gateway<br/>REST · Lambda URLs"] ~~~ CM3["WebSocket<br/>Thin Clients"] ~~~ CM4["Multi-Tenancy<br/>JWT · mTLS"]
+        CM1["gRPC / Protobuf<br/>Proto-First"] ~~~ CM2["HTTP Gateway<br/>REST · Lambda URLs"] ~~~ CM3["WebSocket<br/>Thin Clients"] ~~~ CM4["Multi-Tenancy<br/>JWT · node token"]
     end
 
     SDKs --> UseCases
@@ -282,6 +282,39 @@ Restate-inspired journaling for exactly-once semantics:
 
 For comprehensive documentation on durability, journaling, recovery, and channel-based mailboxes, see [Durability Documentation](durability.md).
 
+#### Workflow ownership and recovery
+
+Workflow executions are durable in the workflow storage (step history per execution), and each
+execution is owned by exactly one node at a time. Every node that opened workflow storage runs one
+`WorkflowRunner` (`plexspaces-workflow`, held by the `Node`):
+
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant A as Node A runner
+    participant S as Workflow storage
+    participant B as Node B runner
+    C->>A: start(definition)
+    A->>S: create execution owned by A
+    A-->>C: execution id (RUNNING)
+    loop while the run lives
+        A->>S: heartbeat (executor)
+    end
+    Note over A: A crashes: heartbeats stop
+    B->>S: stale scan (every tenant)
+    B->>S: claim_stale_execution (atomic, one node wins)
+    B->>S: resume: skip COMPLETED steps, re-run the rest
+    Note over A,B: A graceful stop instead: abort runs, join tasks, release_ownership, so B claims at once
+```
+
+Ownership moves only by an atomic claim of an execution whose heartbeat is older than the stale
+threshold, or by a release at graceful shutdown; a run that finds it no longer owns its execution
+stops. Recovery is at-least-once for the step that was in flight. Every claim is counted in the
+execution row and backs it off; an execution that was claimed too often (a poison execution) is
+failed with a reason. Details, limits (cross-node cancel) and the shutdown order are in
+[Detailed Design](detailed-design.md#the-node-level-workflow-runner); configuration in
+[Installation](installation.md#workflow-runner).
+
 ### 4. WASM Runtime
 
 ```mermaid
@@ -325,9 +358,9 @@ Portable, secure actors:
 graph TB
     subgraph Pillar5["Pillar 5: Firecracker"]
         FC["Firecracker<br/>(MicroVM)"]
-        VM1["VM 1<br/>(Actor 1)"]
-        VM2["VM 2<br/>(Actor 2)"]
-        VM3["VM 3<br/>(Actor 3)"]
+        VM1["VM 1<br/>(Application 1)"]
+        VM2["VM 2<br/>(Application 2)"]
+        VM3["VM 3<br/>(Application 3)"]
     end
     
     Node["PlexSpaces Node"] -->|"Spawn"| FC
@@ -347,12 +380,13 @@ graph TB
     style Node fill:#1e3a8a,stroke:#3b82f6,stroke-width:2px,color:#fff
 ```
 
-MicroVM-level isolation:
+MicroVM-level isolation (**partially implemented**; the diagram shows the intended model):
 
-- **Strong Isolation**: Each actor in its own microVM
-- **Fast Startup**: <125ms VM creation
-- **Resource Limits**: CPU, memory, I/O quotas
-- **Multi-Tenancy**: Secure multi-tenant deployments
+- **Unit of isolation**: one microVM per application (or tenant), not per actor
+- **Implemented**: VM lifecycle control (create, boot, pause, resume, stop, health checks, supervision, discovery) in `crates/firecracker/` and the `plexspaces vm` CLI (`start`, `stop`, `list`, `status`; cargo feature `firecracker`)
+- **Not implemented yet**: an in-VM PlexSpaces runtime, and a registered gRPC `FirecrackerVmService` (the service exists but is not served by the node; see [services](services.md#firecrackervmservice))
+- **Design targets (not measured)**: about 125ms VM boot, CPU, memory, and I/O quotas per VM
+- **Design and open questions**: Firecracker integration design (archived, not published)
 
 ## System Architecture
 
@@ -553,7 +587,7 @@ Composable capabilities that extend actor behavior at runtime:
 
 **Capability Facet Design**:
 - Facets intercept messages with specific types (e.g., `"acquire_lock"`, `"join_group"`, `"register_object"`)
-- Facets use real backend services from ServiceLocator (configured via node-config/runtimeconfig, not hardcoded)
+- Each facet factory is given its backend service (lock manager, object registry, process-group service) when the node registers it; the services are configured via node-config/runtimeconfig, not hardcoded
 - Works for both Rust and WASM actors via message interception
 - Actor's `handle()` method is never called for intercepted messages
 
@@ -597,19 +631,20 @@ See [Detailed Design - TupleSpace](detailed-design.md#tuplespace) for comprehens
 
 Queue and topic patterns for message passing between actors and services:
 
-- **Queue Pattern**: Load-balanced message delivery (one consumer per message)
+- **Queue Pattern**: Competing consumers: `receive` *claims* each message for a visibility timeout (`ChannelConfig.visibility_timeout`, default 30 s), so every message goes to one consumer at a time
 - **Topic Pattern**: Pub/sub messaging (all subscribers receive message)
 - **Durability**: Durable backends (Redis, Kafka, SQLite) persist messages
-- **ACK/NACK**: Acknowledge successful processing or requeue failed messages
+- **ACK/NACK**: `ack` deletes the message; `nack(requeue)` makes it visible again with `delivery_count + 1`; a claim that is neither acked nor nacked is redelivered when the timeout expires (at-least-once: consumers must be idempotent). See [Channel README](../crates/channel/README.md#queue-contract)
 - **Dead Letter Queue**: Automatic handling of poisonous messages
 - **Graceful Shutdown**: Stop accepting new messages but complete in-progress work
 - **Message Recovery**: Unacked messages automatically recovered on restart
 
 **Backends**:
 - **InMemory**: Fast, non-persistent (testing)
-- **Redis**: Distributed, durable (Redis Streams)
-- **Kafka**: High-throughput, durable (production)
-- **SQLite**: File-based, durable (single-node)
+- **Redis**: Distributed, durable (sorted-set leases + Lua, competing consumers)
+- **Kafka**: High-throughput, durable (one consumer per topic; redelivery on restart)
+- **SQLite / PostgreSQL**: Durable SQL queue, atomic claims (`FOR UPDATE SKIP LOCKED` on PostgreSQL)
+- **SQS**: Managed queue, native visibility timeout
 - **NATS**: Lightweight pub/sub (multi-node)
 - **UDP**: Low-latency multicast (best-effort, cluster-wide)
 
@@ -720,11 +755,11 @@ For high-fan-out scenarios (notifications to millions of actors, bulk upgrades) 
 SenderActor
   └─ outbox.dispatch() → OutboxRelay (AIMD concurrency, DB-backed channel)
                            ├─ Channel (SQLite/Postgres, existing ChannelConfig)
-                           │    └─ send_at column: deferred messages skipped until send_at ≤ now
+                           │    └─ visible_at column: claimed or delayed messages skipped until visible_at ≤ now
                            └─ drain loop → tell() → TargetActor (bounded mailbox)
                                                       MailboxFull → DeliveryError::Capacity
                                                         └─ AIMD on_rejection() → limit halves
-                                                             └─ Relay nacks with delay → send_at = now + backoff
+                                                             └─ Relay nacks with delay → visible_at = now + backoff
                                                                   └─ delivery_count persisted across restarts
 ```
 
@@ -734,7 +769,7 @@ SenderActor
 
 **Concurrency control** — `ConcurrencyLimiter` implements TCP-style AIMD: limit increases by 1 on success, halves on `RESOURCE_EXHAUSTED`. Bounded by configurable min/max. Also supports fixed-limit mode.
 
-**Deferred delivery** — On nack with retry, the relay sets `send_at = now + computed_backoff` on the channel message. The dequeue query filters `WHERE send_at ≤ now`, making backoff enforceable at the storage layer. The `delivery_count` column persists across relay restarts, preventing retry-count resets.
+**Deferred delivery** — On nack with retry, the relay sets `visible_at = now + computed_backoff` on the channel message. The claim query filters `WHERE visible_at ≤ now`, making backoff enforceable at the storage layer. The `delivery_count` column persists across relay restarts, preventing retry-count resets.
 
 **Shared retry** — All retry/backoff computation uses the canonical `RetryPolicy` (common.proto) and `compute_backoff()` (crates/common). Exponential backoff with configurable jitter ratio.
 
@@ -823,6 +858,32 @@ Actors are isolated:
 - Supervision trees handle recovery
 - "Let it crash" philosophy
 
+### 6. Every Stop Drains
+
+Stopping an application or an actor always drains: the mailbox closes to new messages, the
+messages already queued are handled (up to 5 s per actor), then the actor terminates.
+There is no per-application "graceful vs. immediate" shutdown strategy; the former
+`shutdown_strategy` setting was never honoured and was removed so that no configuration can
+promise a drop-on-stop mode the runtime does not have. Only a supervisor child spec's
+`BrutalKill` skips the drain, and crashes do not drain.
+
+Applications start and stop in dependency order. `ApplicationSpec.dependencies` names applications
+of the same tenant; the node's `ApplicationManager` starts an application's dependencies first
+(validating the whole order and rolling back a failed start) and stops its running dependents
+first, both for explicit calls and for node shutdown. Details:
+[Detailed Design: Application dependencies](detailed-design.md#application-dependencies).
+
+The drain is always bounded, and at node shutdown it runs within the node grace budget: the
+whole shutdown has a hard bound (`global_timeout_seconds`, 30 s by default), the applications
+share one stop budget inside it (`grace_period_seconds`, 25 s) and an application's own
+`shutdown_timeout` can only shorten its share. An application that does not finish in its share
+is abandoned and reported by name, never allowed to hold the node past its bound. Before the
+applications stop, the node waits (at most `grpc_drain_timeout_seconds`, 10 s) for the requests
+its server is handling: one layer on the single-port gRPC and HTTP server counts a request while
+its handler runs, so streams (`Health/Watch`, subscriptions, WebSocket sessions) never hold the
+wait. Details and the settings: [Detailed Design: Application shutdown](detailed-design.md#application-shutdown)
+and [In-flight requests and the drain](detailed-design.md#in-flight-requests-and-the-drain).
+
 ## Core Primitives
 
 ### ActorId
@@ -862,8 +923,9 @@ pub struct ActorRef {
 
 **Multi-tenancy**:
 ```rust
-// Get RequestContext with tenant from auth and namespace from ActorRef
-let ctx = actor_ref.get_request_context(tenant_id);
+// The caller's RequestContext (tenant from auth) is passed to every send; the ActorRef
+// refuses a caller from another tenant.
+actor_ref.tell(&ctx, message).await?;
 ```
 
 ### ActorContext
@@ -886,9 +948,9 @@ pub trait ActorContext {
 - **Topic-based Pub/Sub**: Fine-grained subscriptions within groups
 - **Multi-tenancy**: Groups scoped by tenant_id + namespace
 - **gRPC Service**: Full gRPC service for remote access
-- **ServiceLocator Integration**: Available via `service_locator.get_process_group_service()`
+- **Node wiring**: created during service initialization, registered by name (`ServiceName::ServiceNameProcessGroupService`) and injected into the `process_group` facet factory
 
-See [Process Groups README](../crates/process-groups/README.md) and [Channel ProcessGroup Backend](../crates/channel/README.md#5-process-group-backend-srcprocess_group_backendrs) for details.
+See the [process groups module](../crates/actor/src/process_groups.rs) and the [Channel ProcessGroup Backend](../crates/channel/src/process_group_backend.rs) for details.
 
 See [Detailed Design - APIs](detailed-design.md#apis-and-primitives) for complete API documentation.
 
@@ -996,18 +1058,34 @@ All data contracts in PlexSpaces are defined in Protocol Buffers first, then imp
 | Supervision types | `proto/plexspaces/v1/supervision/supervision.proto` | `plexspaces_actor` |
 | Application types | `proto/plexspaces/v1/application/application.proto` | `plexspaces_application` |
 | Workflow types | `proto/plexspaces/v1/workflow/workflow.proto` | `plexspaces_workflow` |
-| Config (AWS, SQS, node) | `proto/plexspaces/v1/config.proto` | `plexspaces_node` |
+| Config (AWS, SQS, node) | `proto/plexspaces/v1/config/config.proto` | `plexspaces_node` |
 | Request context | `proto/plexspaces/v1/common.proto` | `plexspaces_actor` (via `RequestContextExt`) |
 | Node/scheduler errors | `proto/plexspaces/v1/node/types.proto` | `plexspaces_node`, `plexspaces_scheduler` |
 | Service names | `proto/plexspaces/prv/services/services.proto` | `plexspaces_actor` |
 
 ### Crate Authority
 
-After the Phase 9 consolidation, `crates/core` has been merged into `crates/actor`. The `plexspaces_actor` crate is now the single authority for:
-- `ActorId`, `ActorContext`, `ActorRef`, `Actor` trait
-- `BehaviorError`, `ActorError`, `ActorIdError`
-- `ServiceLocator`, `RequestContext`, `RequestContextExt`
-- All service traits (`ChannelService`, `ProcessGroupService`, `ActorService`, etc.)
+The `plexspaces_actor` crate (`crates/actor`) is the single entry point for:
+- `ActorContext`, `ActorRef`, `Actor` trait, `BehaviorError`, the OTP-style behaviors (`behavior/`), supervision (`supervisor/`), the object registry (`object_registry/`), `GrpcConnectionManager`
+- `ServiceLocator` (trait)
+- Re-exports of `ActorId` and the service traits (`ChannelService`, `ProcessGroupService`, `ActorService`, ...), which are defined in `plexspaces_service_traits`, and of `RequestContext` / `RequestContextExt`, defined in `plexspaces_common`
+
+### Workspace Crates
+
+The repository has 23 crate directories under `crates/`, all named `plexspaces-<directory>`. Cargo workspace members are the root package `plexspaces`, `db` (`plexspaces-db`, unified SQL migrations and the SQL pool), 22 of the `crates/` directories, and the Rust SDK crates `sdks/rust/plexspaces-sdk` and `sdks/rust/plexspaces-sdk-macros`. `crates/blob` is not a workspace member: `node`, `services` and `wasm-runtime` depend on it by path. Regular dependencies point to lower layers (within a row, a crate may depend on one listed before it, for example `firecracker` on `wasm-runtime`); dev-dependencies close test loops.
+
+| Layer | Crates |
+|-------|--------|
+| Wire types | `proto` |
+| Shared primitives | `common`, `db` |
+| Storage and coordination | `keyvalue` (includes the `locks` module), `tuplespace` (includes the `crdt` module), `facet` |
+| Trait seam | `service-traits` (also `elastic-pool`, `test-utils`, which depend only on it and lower crates) |
+| Messaging and storage services | `channel` (includes the `mailbox` and `outbox` modules), `blob`, `journaling` (durability, reminders, timers, event-sourcing storage) |
+| Actor core | `actor` (actors, behaviors, supervision, object registry, virtual actors, connection manager) |
+| Engines and utilities built on actor | `workflow`, `scheduler`, `wasm-runtime`, `firecracker`, `grpc-middleware`, `http-client` |
+| Application lifecycle | `application` |
+| Services | `services` (gRPC service implementations, `ServiceLocatorImpl`) |
+| Node and tooling | `dashboard`, `node` (server binary and HTTP gateway), `cli` |
 
 ## Observability
 
@@ -1244,7 +1322,7 @@ Ready for AWS Lambda Function URLs:
 PlexSpaces implements **two-level tenant isolation**:
 
 1. **Tenant-id** (Primary isolation)
-   - **Source of Truth**: JWT token (HTTP) or mTLS certificate (gRPC)
+   - **Source of Truth**: the verified JWT (HTTP and gRPC); for node-to-node calls the node token. A client certificate is never a source of identity or tenant
    - **Purpose**: Tenant-level data isolation
    - **Storage**: Extracted from auth at request time, passed via `RequestContext`
    - **When empty**: Only allowed when auth is disabled
@@ -1263,7 +1341,7 @@ PlexSpaces implements **two-level tenant isolation**:
 
 **Data Flow:**
 ```
-Auth (JWT/mTLS) → tenant_id ─┐
+Auth (JWT) → tenant_id ───────┐
                               ├──→ RequestContext → Service → Repository → Database
 Application/Actor → namespace ┘
 ```
@@ -1358,6 +1436,9 @@ The `ObjectRegistry` provides unified service discovery for actors, services, no
 - `DEGRADED` → `DEAD` when failure count reaches `max_heartbeat_failures`
 - Successful heartbeat resets failure count and restores `HEALTHY`
 - NODE going `DEAD` cascades: all objects on that node are marked `DEAD`
+- Node death is detected by a stale scan on its own task per node (one scan per heartbeat interval over registrations silent for three intervals); one live node, the ring successor of the stale node in the sorted live node ids, records each interval's failure, so DEAD arrives after `max_heartbeat_failures` intervals whatever the number of nodes or clusters
+- The ring is read from the registry's node entries of every cluster (namespace) with a keyset cursor, only when a stale peer exists. A node is electable when it is `HEALTHY`, its last heartbeat is younger than 1.5 heartbeat intervals (a node that just died leaves the ring within about 1.5 intervals instead of 3), it is not a thin node (`ws://` address; no scan runs there) or an `_unknown_` placeholder, and it is not stale; the scanning node is always in its own ring unless stale (the freshness rule is applied to peers only). The miss is counted on the stale row in its own tenant and namespace. Decision: the scanning node always counts itself in its ring, whatever its own heartbeat age. A scanning node whose own heartbeat is 1.5 to 3 intervals old therefore still counts itself while its peers already leave it out, so for up to 1.5 intervals the rings differ and a stale node can receive one failure too many (never one too few). Rejected alternative: applying the freshness rule to self too, which would leave a single node, or a node registered late, without a recorder. The duplicate is harmless because the failure record is idempotent: `ObjectRegistry::record_stale_heartbeat_failure` takes a `StaleObservation` (the `last_heartbeat` the scanner read and the slot, `(now - observed heartbeat) / heartbeat interval`) and, in one atomic write per backend, counts the failure only while the stored `last_heartbeat` still equals the observed one and the stored `failure_slot` is empty or smaller than the slot, then stores the slot. A second recorder of the same interval, or one that raced a heartbeat, gets `HeartbeatFailureOutcome::AlreadyRecorded` and writes nothing (benign; counted by `plexspaces_node_stale_heartbeat_failures_total{outcome}`). SQLite and PostgreSQL do it in one `UPDATE ... WHERE ... RETURNING`; DynamoDB in its existing read-then-conditional-update cycle with the two guards added to the condition. A heartbeat or a re-registration clears `failure_slot`. The slot is internal (a column and an attribute, not a proto field) and the `object_registrations` table gains the column in its creating migration, so existing databases must be recreated. Rejected: a compare-and-set on the failure count (it does not stop a recorder that reads after the first one wrote). The unconditional `record_heartbeat_failure` remains for a node judging its own actors, where a single recorder exists by construction. Time: one `Clock` serves the whole path. The node registry stamps heartbeats from it, the object registry (and every backend: SQLite, PostgreSQL, DynamoDB) stamps `updated_at`, heartbeats and the staleness cut-off from it, and the scan judges electability with it; production injects the node's `SystemClock` (`ServiceLocator::clock()`), tests share one `ManualClock`. The repository owns the clock (constructor argument) and `ObjectRegistryImpl` reads time through `ObjectRegistryRepository::clock()`, so a registry and its repository cannot disagree about "now". The registry judges staleness strictly ("older than" three intervals) and the election's freshness strictly ("younger than" 1.5 intervals), both at whole-second resolution of the stored heartbeat. Remaining windows: ring disagreement for one interval while membership changes, and clock skew between nodes shifts the freshness bound and, across a slot boundary, can still let two recorders count one interval twice
+- A graceful shutdown unregisters only the shutting-down node
 - `HealthStatus` enum values: `UNKNOWN=0, HEALTHY=1, DEGRADED=2, DEAD=3, STARTING=4, STOPPING=5`
 
 **Unique Actor Placement** (Orleans grain directory pattern):
@@ -1480,16 +1561,12 @@ See [Multi-Tenancy Architecture](#multi-tenancy-architecture) and [Security Guid
 
 ### Authentication (JWT)
 
-PlexSpaces supports two JWT signing algorithms with automatic key management:
-
-- **ES256 (preferred)**: Asymmetric ECDSA P-256 signing. Private key signs tokens; public key verifies. Supports JWKS endpoint for external validation.
-- **HS256 (legacy fallback)**: Symmetric HMAC-SHA256. Single shared secret for signing and verification.
+PlexSpaces signs and verifies JWTs with **ES256** only (asymmetric ECDSA P-256). The private key signs tokens; the public key verifies them and is exposed on a JWKS endpoint so external services can verify PlexSpaces-issued tokens. HS256 shared secrets are rejected.
 
 **Key Resolution Order** (first match wins):
 1. `PLEXSPACES_JWT_PRIVATE_KEY` env var (inline PEM for Docker/K8s secrets)
-2. `PLEXSPACES_JWT_PRIVATE_KEY_FILE` env var or config (path to PEM file)
-3. Auto-generate ES256 key pair and save to file (if `auto_generate_key: true`)
-4. `PLEXSPACES_JWT_SECRET` env var (HS256 fallback)
+2. `PLEXSPACES_JWT_PRIVATE_KEY_FILE` env var or config (path to PEM file; generated and saved if the file is missing, but only on a node without seed nodes)
+3. An ephemeral in-memory ES256 key if `auto_generate_key: true`, honoured only when authentication is disabled. With authentication enabled and no persistent key the node refuses to start.
 
 **JWKS Endpoint**: `GET /.well-known/jwks.json` exposes the ES256 public key in JWK format for external services to verify PlexSpaces-issued tokens.
 
@@ -1497,14 +1574,13 @@ PlexSpaces supports two JWT signing algorithms with automatic key management:
 ```yaml
 security:
   jwt:
-    algorithm: "ES256"
-    auto_generate_key: true
+    auto_generate_key: true    # only honoured when auth is disabled
     private_key_file: ""   # reads PLEXSPACES_JWT_PRIVATE_KEY_FILE
 ```
 
 ### Network Security
 
-- mTLS for inter-node communication
+- Node-to-node calls carry a node token over TLS (outbound client certificates from `PLEXSPACES_MTLS_*`); inbound mTLS is not enforced (see [Security Guide](security.md#what-is-and-is-not-enforced))
 - Service mesh integration
 - Firewall rules
 
@@ -1549,6 +1625,10 @@ Set these environment variables before starting the node:
 PLEXSPACES_WORKER_THREADS=8 PLEXSPACES_MAX_BLOCKING_THREADS=64 plexspaces start
 ```
 
+### gRPC Compression
+
+Node-to-node traffic with large payloads can be compressed on the wire with `runtime.grpc.compression` (`off` default, `accept_only`, `enabled`; gzip or zstd). tonic compresses every message once enabled (no size threshold), so use it where bandwidth, not CPU, is the bottleneck. See [Installation: gRPC compression](installation.md#grpc-compression) for the two-step rollout.
+
 ### Mailbox Architecture (Sender/Receiver Split)
 
 `Mailbox::new()` returns `(Mailbox, MailboxReceiver)`:
@@ -1557,6 +1637,20 @@ PLEXSPACES_WORKER_THREADS=8 PLEXSPACES_MAX_BLOCKING_THREADS=64 plexspaces start
 - **`MailboxReceiver`** — consumer side, `!Clone !Sync`, owned exclusively by the actor task
 
 This eliminates two `tokio::sync::Mutex` acquisitions per dequeue that existed previously. The actor loop uses a single flat `tokio::select!` over ctrl and data channels — no nested select state machines.
+
+### Delivery Semantics
+
+| Path | Guarantee |
+|------|-----------|
+| In-memory mailbox | at most once; a crash loses queued messages |
+| Durable mailbox (persistent channel) | **at least once**: acked after the handler succeeded, nacked on failure, redelivered after the visibility timeout if neither happened |
+| Messages with an `idempotency_key` + idempotency store | processed once per key while the key is remembered; a redelivery of a completed key is acked and skipped |
+
+Durable handlers must be idempotent. Asking for a durable mailbox (`enable_persistence`, an injected
+channel, or a persistent `channel_provider`) from a backend that cannot persist and redeliver fails
+at actor creation with `MailboxError::PersistenceUnavailable`; mailboxes are never silently
+downgraded to memory. Details: [channel README](../crates/channel/README.md#mailbox-feature-mailbox) and
+[durability](durability.md#delivery-guarantee).
 
 ### Cooperative Scheduling Budget
 
@@ -1586,7 +1680,7 @@ See [Detailed Design](detailed-design.md#performance-internals) for implementati
 
 ## Outbox & Flow Control
 
-PlexSpaces provides sender-side and receiver-side flow control for high-fan-out messaging via the `plexspaces-outbox` crate.
+PlexSpaces provides sender-side and receiver-side flow control for high-fan-out messaging via the `outbox` feature of `plexspaces-channel` (`plexspaces_channel::outbox`).
 
 ### Components
 
@@ -1600,7 +1694,7 @@ PlexSpaces provides sender-side and receiver-side flow control for high-fan-out 
 
 ### Metrics
 
-All outbox components emit metrics via the `metrics` crate facade (same recorder as gRPC/actor metrics). Naming follows `plexspaces_outbox_*`:
+All outbox components emit metrics via the `metrics` crate facade (same recorder as gRPC/actor metrics). Naming follows `plexspaces_outbox_*`. Every series carries the bounded labels `tenant_id` and `namespace`: a limiter or relay is built for the scope of a `RequestContext` (`ConcurrencyLimiter::new(&ctx, &config)`, `OutboxRelay::new(&ctx, ...)`), so two scopes never share counters, limits or permits, and an empty tenant is rejected at construction.
 
 | Metric | Type | Description |
 |--------|------|-------------|
@@ -1614,14 +1708,7 @@ All outbox components emit metrics via the `metrics` crate facade (same recorder
 | `plexspaces_outbox_relay_backpressure_total` | counter | RESOURCE_EXHAUSTED responses from targets |
 | `plexspaces_outbox_relay_retries_total` | counter | Messages requeued for retry |
 | `plexspaces_outbox_relay_dead_lettered_total` | counter | Messages moved to dead letter after exhausting retries |
-| `plexspaces_outbox_relay_backoff_seconds` | histogram | Computed backoff duration passed to nack delay |
-| `plexspaces_outbox_relay_delivery_seconds` | histogram | End-to-end delivery latency per message |
 | `plexspaces_outbox_relay_pending` | gauge | Batch size of last dequeue |
-| `plexspaces_channel_nack_delayed_total` | counter | Channel nacks with send_at delay (deferred redelivery) |
-| `plexspaces_channel_nack_delay_seconds` | histogram | Delay duration set on deferred nack |
-| `plexspaces_outbox_admission_admitted_total` | counter | Messages admitted by the facet |
-| `plexspaces_outbox_admission_rejected_total` | counter | Messages rejected (actor at capacity) |
-| `plexspaces_outbox_admission_in_flight` | gauge | Current in-flight messages on the receiver |
 
 ### Partitioned Dispatch
 
@@ -1631,7 +1718,7 @@ When a single relay becomes a bottleneck (millions of target actors), `Partition
 
 **Scaling partition count**: Create a new relay with desired N, drain old relay to zero, switch. No rebalancing — channels are transient queues, not persistent logs.
 
-**Monitoring**: All partition relays emit to shared `plexspaces_outbox_*` metric names (counters aggregate automatically). For per-partition drill-down, call `status()` which returns `PartitionedDispatcherStatus` with per-partition delivered/failed/pending/in_flight/AIMD limit.
+**Monitoring**: All partition relays of a scope emit to the same `plexspaces_outbox_*` series (counters aggregate automatically; gauges are last-writer-wins). For per-partition drill-down, call `status()` which returns `PartitionedDispatcherStatus` with per-partition delivered/failed/pending/in_flight/AIMD limit.
 
 See [Detailed Design — PartitionedOutboxRelay](detailed-design.md) for configuration reference, state storage table, gotchas, and testing commands.
 

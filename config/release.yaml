@@ -3,11 +3,15 @@
 #
 # Default PlexSpaces Release Configuration
 #
-# This is a minimal release configuration for an empty node.
-# The node will start with a default application but no actors.
+# This is a minimal release configuration for an empty node (docker-compose.yml mounts it).
+# The node starts with no actors.
 #
-# Configuration can be overridden via environment variables.
-# See CONFIG_STREAMLINING_PLAN.md for environment variable mapping.
+# Every key must be a real option: the loader rejects unknown keys and names them, so a
+# misspelled or removed option fails startup instead of being ignored.
+#
+# Values can come from the environment with a dollar sign and braces around NAME (required) or
+# NAME:-default. The default must be non-empty and cannot contain another substitution.
+# Substitution also runs inside comments, so do not write the syntax in a comment.
 
 name: "plexspaces-default"
 version: "0.1.0"
@@ -25,100 +29,79 @@ runtime:
     max_connections: 1000
     keepalive_interval_seconds: 30
     middleware: []
-  
+
   health:
     heartbeat_interval_seconds: 30
     heartbeat_timeout_seconds: 60
     registry_url: ""
-  
+
   security:
-    # Authentication is enabled by default for production security
-    # Override via PLEXSPACES_DISABLE_AUTH=1 environment variable for testing
+    # Authentication is on unless PLEXSPACES_DISABLE_AUTH=1 (or disable_auth: true). With it on:
+    # - A persistent ES256 key is REQUIRED, from PLEXSPACES_JWT_PRIVATE_KEY_FILE (a missing file
+    #   is generated and saved, but only by a node without cluster_seed_nodes) or
+    #   PLEXSPACES_JWT_PRIVATE_KEY (inline PEM). This holds even
+    #   though enable_jwt is false below: enable_jwt only controls the startup key check, while
+    #   the node signs and verifies every token (including node-to-node tokens) with that key.
+    #   A node without one refuses to start. Use the same key on every node.
+    # - PLEXSPACES_JWT_SECRET (HS256) is rejected and must be unset.
     disable_auth: false
-    service_identity: {}
     mtls:
       enable_mtls: false
       auto_generate_certs: false
     jwt:
       enable_jwt: false
-      secret: ""
+      # issuer, jwks_url and allowed_audiences are accepted but not enforced.
       issuer: ""
       jwks_url: ""
       allowed_audiences: []
-      tenant_id_claim: "tenant_id"
-      user_id_claim: "sub"
-    api_keys: []
-  
+
+  # Object storage. Delete this block to read BLOB_BACKEND, BLOB_ENDPOINT, BLOB_ACCESS_KEY_ID,
+  # BLOB_SECRET_ACCESS_KEY and the other BLOB_* variables instead (S3-compatible stores that
+  # need credentials).
   blob:
     backend: "${BLOB_BACKEND:-local}"
     bucket: "${BLOB_BUCKET:-plexspaces}"
-    endpoint: "${BLOB_ENDPOINT:-}"
-    access_key_id: "${BLOB_ACCESS_KEY_ID:-}"
-    # secret_access_key should be set via PLEXSPACES_BLOB_SECRET_ACCESS_KEY env var
+    endpoint: "${BLOB_ENDPOINT:-http://localhost:9000}"
     use_ssl: false
-    prefix: "${BLOB_PREFIX:-${HOME}/plexspaces/blob}"
-  
-  # Shared relational database for scheduler, workflow, object-registry, journaling, blob
-  # Defaults to SQLite for easier local development, can be overridden to PostgreSQL
-  shared_database:
+    prefix: "${BLOB_PREFIX:-/app/data/blob}"
+
+  # Shared relational database for scheduler, workflow, object registry, journaling and blob
+  # metadata. SQLite by default; DATABASE_URL=postgres://... switches it to PostgreSQL.
+  db:
     connection_string: "${DATABASE_URL:-sqlite:///app/data/plexspaces.db}"
     pool_size: 10
     auto_migrate: true
     migration_paths: []
-  
-  # Locks backend (sqlite, sql/postgres, redis, dynamodb)
-  locks_backend:
-    backend_type: "${LOCKS_BACKEND:-sqlite}"
-    redis:
-      url: "${LOCKS_REDIS_URL:-redis://redis:6379/0}"
-      pool_size: 10
-      key_prefix: "plexspaces:locks:"
-      cluster_mode: false
-    sql:
-      connection_string: "${LOCKS_POSTGRES_URL:-${LOCKS_SQLITE_PATH:-${DATABASE_URL:-sqlite:///app/data/locks.db}}}"
+
+  # Locks. provider_type is sqlite or postgres; the connection string says where, and its scheme
+  # (sqlite:// or postgres://) picks the engine. For Redis or DynamoDB replace this block with
+  # `provider_type: redis` plus `redis: {url: ...}` (or `dynamodb: {region: ...}`).
+  locks_provider:
+    provider_type: "${LOCKS_BACKEND:-sqlite}"
+    postgres:
+      connection_string: "${LOCKS_DATABASE_URL:-sqlite:///app/data/locks.db}"
       pool_size: 10
       auto_migrate: true
-  
-  # Channel backend (in-memory, redis, kafka, sqlite, nats)
-  # Note: PostgreSQL support coming soon, using SQLite for now
-  channel_backend:
-    backend_type: "${CHANNEL_BACKEND:-sqlite}"
-    redis:
-      url: "${CHANNEL_REDIS_URL:-redis://redis:6379/0}"
-      pool_size: 10
-      key_prefix: "plexspaces:channel:"
-      cluster_mode: false
-    sqlite:
-      database_path: "${CHANNEL_SQLITE_PATH:-:memory:}"
-      wal_mode: true
-      cleanup_acked: true
-      cleanup_age_seconds: 3600
-  
-  # KeyValue backend (sqlite, sql/postgres, redis, dynamodb)
-  keyvalue_backend:
-    backend_type: "${KEYVALUE_BACKEND:-sqlite}"
-    sql:
-      connection_string: "${PLEXSPACES_KV_POSTGRES_URL:-${PLEXSPACES_KV_SQLITE_PATH:-${DATABASE_URL:-sqlite:///app/data/keyvalue.db}}}"
+
+  # Channel backend (in_memory, redis, kafka, nats, sqlite, postgres). Setting
+  # PLEXSPACES_REDIS_URL turns in_memory into redis.
+  channel_provider: "${CHANNEL_BACKEND:-in_memory}"
+
+  # Key-value store. Same shape as locks_provider.
+  keyvalue_provider:
+    provider_type: "${KEYVALUE_BACKEND:-sqlite}"
+    postgres:
+      connection_string: "${KEYVALUE_DATABASE_URL:-sqlite:///app/data/keyvalue.db}"
       pool_size: 10
       auto_migrate: true
-    redis:
-      url: "${KEYVALUE_REDIS_URL:-redis://redis:6379/0}"
-      pool_size: 10
-      key_prefix: "plexspaces:kv:"
-      cluster_mode: false
-  
-  # TupleSpace backend (sqlite, sql/postgres, redis, dynamodb)
-  tuplespace_backend:
-    backend_type: "${TUPLESPACE_BACKEND:-sqlite}"
-    sql:
-      connection_string: "${TUPLESPACE_POSTGRES_URL:-${TUPLESPACE_SQLITE_PATH:-${DATABASE_URL:-sqlite:///app/data/tuplespace.db}}}"
+
+  # TupleSpace storage. Same shape as locks_provider.
+  tuplespace_provider:
+    provider_type: "${TUPLESPACE_BACKEND:-sqlite}"
+    postgres:
+      connection_string: "${TUPLESPACE_DATABASE_URL:-sqlite:///app/data/tuplespace.db}"
       pool_size: 10
       auto_migrate: true
-    redis:
-      url: "${TUPLESPACE_REDIS_URL:-redis://redis:6379/0}"
-      pool_size: 10
-      key_prefix: "plexspaces:tuplespace:"
-      cluster_mode: false
 
 system_applications: []
 
@@ -126,22 +109,12 @@ applications: []
 
 env: {}
 
+# Limits nest: global_timeout_seconds bounds the whole shutdown; grace_period_seconds is the
+# budget for stopping the applications; grpc_drain_timeout_seconds caps the wait for in-flight
+# requests after NOT_SERVING. 0 or unset means the default (30 / 25 / 10); grace and drain must
+# not exceed global; the maximum is 3600. An application's own shutdown_timeout_seconds can only
+# shorten its share of the grace period.
 shutdown:
   global_timeout_seconds: 30
-  grace_period_seconds: 10
+  grace_period_seconds: 25
   grpc_drain_timeout_seconds: 10
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

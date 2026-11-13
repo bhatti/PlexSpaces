@@ -647,7 +647,8 @@ class BeginShutdownRequest(betterproto.Message):
      ## Kubernetes Behavior
      - Readiness probe fails immediately (removed from load balancer)
      - No new requests routed to this pod
-     - Pod has terminationGracePeriodSeconds (default 30s) before SIGKILL
+     - Pod has terminationGracePeriodSeconds before SIGKILL (Kubernetes default 30s; the shipped
+       manifests use 45s, above the node's 30s global shutdown bound)
     """
 
     request_id: str = betterproto.string_field(1)
@@ -887,17 +888,40 @@ class RestoreBackupResponse(betterproto.Message):
 
 @dataclass(eq=False, repr=False)
 class ShutdownRequest(betterproto.Message):
+    """
+    Asks the node to run its full shutdown sequence (SystemOnly).
+
+     The sequence always is the graceful one and its limits come from the node's release
+     configuration (`shutdown` section: global, grace and drain bounds). The request carries no
+     `graceful` flag and no `timeout`: the RPC ignored both, and a per-call timeout would be a
+     hidden way around the operator's budget. `BeginShutdown` is the drain-only call.
+
+     The request has only `request_id` (1) and `reason` (2); the proto carries no `reserved`
+     entries (pre-release rule), so clients are generated from this file.
+    """
+
     request_id: str = betterproto.string_field(1)
-    graceful: bool = betterproto.bool_field(2)
-    timeout: timedelta = betterproto.message_field(3)
-    reason: str = betterproto.string_field(4)
+    reason: str = betterproto.string_field(2)
 
 
 @dataclass(eq=False, repr=False)
 class ShutdownResponse(betterproto.Message):
+    """
+    Answer of `Shutdown`, sent before the shutdown has finished.
+
+     `accepted` says the shutdown was started or is already running or done; it says nothing about
+     the outcome.
+    """
+
     request_id: str = betterproto.string_field(1)
-    success: bool = betterproto.bool_field(2)
+    accepted: bool = betterproto.bool_field(2)
+    """
+    True when the shutdown sequence was started by this call or was already running or done.
+     It says nothing about the outcome: watch `GetShutdownStatus` or the health status.
+    """
+
     message: str = betterproto.string_field(3)
+    """Human-readable outcome of the request; not a stable contract."""
 
 
 @dataclass(eq=False, repr=False)

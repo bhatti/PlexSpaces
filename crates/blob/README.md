@@ -2,200 +2,250 @@
 
 ## Overview
 
-S3-compatible blob storage service with metadata management for PlexSpaces. Supports multiple backends: embedded object store (rustfs), S3, GCP Cloud Storage, Azure Blob Storage.
+S3-compatible blob storage with metadata management for PlexSpaces. Binary data lives in an
+object store (embedded `rustfs`, AWS S3, GCP Cloud Storage, Azure Blob Storage or the local
+filesystem); metadata lives in a SQL (SQLite/PostgreSQL) or DynamoDB repository.
+
+See the [architecture](../../docs/architecture.md) and
+[detailed design](../../docs/detailed-design.md) docs for how blob storage fits into the node.
 
 ## Proto-First Design
 
-This crate follows **proto-first design** as per CLAUDE.md:
-
-1. **Proto definitions**: `proto/plexspaces/v1/storage/blob.proto`
-2. **Generated types**: After running `buf generate`, types are available in `plexspaces_proto::storage::v1::*`
-3. **Implementation**: Uses generated proto types directly
+Data types come from `proto/plexspaces/v1/storage/blob.proto` and are used directly
+(`plexspaces_proto::storage::v1::{BlobConfig, BlobMetadata}`).
 
 ## Architecture
 
-- **Blob Storage**: Actual binary data stored in S3-compatible backend (via `object_store` crate)
-- **Metadata Storage**: BlobMetadata stored in SQL (SQLite/PostgreSQL) for querying
-- **Multi-tenancy**: Isolation via tenant_id and namespace
-- **Path Structure**: `/plexspaces/{tenant_id}/{namespace}/{blob_id}`
-- **Content Deduplication**: SHA256-based deduplication with stale metadata detection
-- **Auto Bucket Creation**: Automatically creates S3-compatible bucket if it doesn't exist (s3-backend feature)
+- **Blob Storage**: binary data in an S3-compatible backend (via the `object_store` crate).
+- **Metadata Storage**: `BlobMetadata` in SQL (`SqlBlobRepository`) or DynamoDB
+  (`DynamoDBBlobRepository`).
+- **Scoping**: every operation, in the service and in both repositories, is scoped to exactly one
+  `(tenant_id, namespace)` taken from the `RequestContext`. An **empty namespace is an ordinary
+  scope of its own**, not a tenant-wide wildcard; admin and internal contexts do not widen it.
+  An **empty tenant is refused** (`BlobError::Unauthenticated`) by every service call.
+- **Path structure**: `{prefix}/{tenant}/{namespace}/{blob_id}`, each segment encoded with
+  `plexspaces_common::key_segment` so a tenant or namespace containing `/` or `#` can never alias
+  another scope. An empty namespace contributes no segment. The prefix defaults to
+  `$HOME/plexspaces/blob` (`/tmp/plexspaces/blob` when `HOME` is unset).
+- **Names**: a blob is addressed by name within its scope, and a name is **unique per
+  `(tenant, namespace)`**. Uploading an existing name replaces that blob with the new content and
+  attributes (kind, group, content type, tags, metadata, expiry), even when the bytes are
+  identical; the replacement gets a new `blob_id`. The new object is stored first, then
+  `BlobRepository::save` swaps the metadata row and returns the replaced rows, whose objects are
+  then removed, so a failed upload never loses the old version. Empty content is a valid blob;
+  a name must be 1..=512 bytes.
+  - SQL: uniqueness is enforced by the unique index `idx_blob_metadata_scope_name` (created with
+    the table in migration `009_blob_metadata`). `save` replaces the row in
+    one transaction and retries when a concurrent upload of the same name wins the race, so
+    concurrent uploads always leave exactly one live blob. A unique violation is recognised by
+    its database code (PostgreSQL `23505`, SQLite `2067`/`1555`).
+  - SQL timestamps (`created_at`, `updated_at`, `expires_at`) are epoch milliseconds in integer
+    columns on both databases (`009_blob_metadata` declares them as `BIGINT` on PostgreSQL). Integer columns are read back as text and parsed because the sqlx Any
+    driver decodes SQLite integers as 32 bits.
+  - DynamoDB: a GSI cannot enforce uniqueness. `save` writes the new item, then deletes every
+    other blob of the name except the newest (greatest `(created_at_ms, blob_id)`, exact to the
+    millisecond). Two concurrent uploads that both miss each other (the GSI is eventually
+    consistent) leave both blobs until the next upload of that name removes all but the newest;
+    reads pick the newest meanwhile.
+  - If removing a replaced object fails it is logged and the object stays unreferenced in the
+    object store.
+- **Listing**: newest first (`created_at` then `blob_id`, descending), windowed by
+  `limit`/`offset` with an exact total. Filters: exact `name`, case-sensitive literal
+  `name_prefix` (`%` and `_` are not wildcards), `blob_group`, `kind`, `sha256`. `limit` must be
+  positive and `offset` non-negative.
+- **Expiry**: `expires_after` is recorded in `BlobMetadata.expires_at`; there is no automatic
+  sweeper, expired blobs are not removed or hidden. Client-supplied durations (expiry and
+  presigned-URL validity) are validated: negative, overflowing or beyond year 9999 is
+  `INVALID_ARGUMENT`, never a panic.
+- **Requests carry no scope**: the gRPC requests have no `tenant_id` / `namespace` fields; the
+  scope is always the verified caller (`x-tenant-id`, `x-namespace`). The dashboard, REST and gRPC
+  APIs resolve it identically.
 
-## Key Features
+## Layering
 
-### Stale Metadata Detection and Cleanup
+- Depends on `plexspaces-common` (`RequestContext`, `key_segment`), `plexspaces-service-traits`
+  (`BlobServiceTrait`) and `plexspaces-keyvalue` (the shared `build_object_store`). It does
+  **not** depend on the actor layer.
+- Node wiring (default config from `BLOB_*` variables, SQL repository, embedded store,
+  service-locator registration) lives in `crates/node/src/blob_startup.rs`; the authenticated REST
+  server lives in `crates/node/src/blob_http_router.rs`.
 
-When uploading content that matches an existing SHA256 hash (deduplication), the service verifies that the blob still exists in the object store before returning the cached metadata. This handles scenarios where:
+## Features
 
-1. The object store was cleared (e.g., embedded store restart) but the database metadata remains
-2. The blob was deleted from the object store but not from the database
-3. Storage backend was switched or migrated
+| Feature | Enables |
+|---------|---------|
+| `sql-backend` | `SqlBlobRepository` |
+| `ddb-backend` | `DynamoDBBlobRepository` |
+| `s3-backend` | automatic bucket creation and presigned URLs for the `s3` and `embedded` backends |
+| `server` | gRPC (`BlobServiceImpl`) and REST (`create_blob_router`) servers |
+| `all-backends` | `sql-backend` + `ddb-backend` + `s3-backend` |
 
-If stale metadata is detected, it's automatically cleaned up and a fresh upload proceeds. This ensures reliable blob operations even after storage infrastructure changes.
+## Security: authentication of the servers
 
-### Auto Bucket Creation
+Both servers take the caller's identity from the `x-tenant-id` / `x-user-id` headers (and the
+namespace from `x-namespace`) and **perform no authentication themselves**. A missing or empty
+`x-tenant-id` is rejected (gRPC `UNAUTHENTICATED`, HTTP 401). They must only be served behind a
+layer that deletes client-supplied copies of those headers and sets them from verified
+credentials:
 
-When using S3-compatible backends with the `s3-backend` feature enabled, the service automatically creates the configured bucket if it doesn't exist during initialization.
+- **gRPC**: the node's `AuthInterceptor` strips and re-sets the headers from the verified JWT.
+- **REST**: the node serves `create_blob_router` through `blob_http_router::blob_router`, which
+  runs the same JWT verification as the node's HTTP auth middleware (bearer header or session
+  cookie, API-token revocation) and **replaces** `x-tenant-id` / `x-user-id` with the verified
+  claims. An invalid credential gets 401 (503 if no JWT key is configured) before any blob handler
+  runs. Because browsers send the session cookie automatically, the cookie authenticates only the
+  safe methods (`GET`, `HEAD`, `OPTIONS`); uploads and any other state-changing request must carry
+  the `Authorization: Bearer` header (401 otherwise), which closes CSRF. With
+  `SecurityConfig.disable_auth` set, the client's headers are used as on gRPC (local
+  testing only).
 
-## Setup
+Never mount `create_blob_router` on a public listener without such a layer.
 
-1. **Generate proto code** (required first):
-   ```bash
-   buf generate
-   ```
+**Namespace authorization.** Besides the identity headers, both servers read the layer's
+`AuthLayerApplied` request extension (defined in `plexspaces_common`) and the trusted
+`x-allowed-namespaces` grant, and authorize the request's namespace at one chokepoint
+(`server::context::authorized_blob_context`) with the shared
+`RequestContextExt::authorize_namespace` rule. A request without the marker is `UNAUTHENTICATED` /
+401; a namespace outside the grant is `PERMISSION_DENIED` / 403; the empty namespace (no
+`x-namespace`) is a scope of its own that only a wildcard grant or an admin may name; with
+authentication off (the marker says so) the context is unrestricted. A downloaded file's
+`Content-Disposition` comes from `plexspaces_common::attachment_content_disposition` (RFC 6266). See
+[Security](../../docs/security.md).
 
-2. **Build**:
-   ```bash
-   cargo build -p plexspaces-blob
-   ```
+## REST API
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/api/v1/blobs/upload` | `multipart/form-data`; the `file` field must carry a filename (it becomes the blob name); optional `content_type`, `blob_group`, `kind` fields |
+| `GET` | `/api/v1/blobs/{blob_id}/download/raw` | streams the blob; `Content-Disposition` carries a sanitized `filename` and an RFC 6266 `filename*` |
+
+Uploads are buffered in memory and limited to the `max_upload_bytes` given to
+`create_blob_router` (413 above it); the node uses `DEFAULT_MAX_UPLOAD_BYTES` (100 MB). The gRPC
+limit is 5 MB per message.
+
+The REST server is started on `blob_http_port` (default: gRPC port + 100) for the `s3`, `gcp`,
+`azure` and `local` backends. **With the default `embedded` backend it is not started**: the
+embedded object store (`rustfs`) serves its own S3 API on that port.
+
+Errors: `BlobError::code()` returns the proto `BlobErrorCode`, and ONE table in this crate
+(`BlobError::transport`) maps each code to its gRPC and HTTP status for both surfaces:
+`NotFound` -> 404 / `NOT_FOUND`, `InvalidInput` -> 400 / `INVALID_ARGUMENT`,
+`Unauthenticated` -> 401 / `UNAUTHENTICATED`, `PermissionDenied` -> 403 / `PERMISSION_DENIED`
+(a namespace outside the caller's grant; its text is the one fixed refusal), `PayloadTooLarge` ->
+413 / `RESOURCE_EXHAUSTED`, every backend failure (configuration, storage, repository, SQL,
+object store, IO, serialization) -> `Internal` -> 500 / `INTERNAL`. The details of an internal
+error are logged at error level and the caller only sees a generic "Internal error".
+
+The table is local, not the shared gateway table of `http_status_of_code`, because that one maps
+`RESOURCE_EXHAUSTED` to 429 while an oversized payload is a 413. The backend failures share one
+code, so a caller cannot tell which backend failed. See
+[Error codes](../../docs/detailed-design.md#error-codes).
 
 ## Usage
 
 ```rust
-use plexspaces_blob::{BlobService, BlobConfig, BlobRepository};
-use plexspaces_proto::storage::v1::{BlobMetadata, BlobConfig};
+use std::sync::Arc;
+use chrono::Duration;
+use plexspaces_blob::repository::sql::SqlBlobRepository;
+use plexspaces_blob::{BlobConfig, BlobService, UploadBlobParams};
+use plexspaces_common::{RequestContext, RequestContextExt};
 
-// Create config from proto
+// SQLite pool for metadata (max_connections(1) for in-memory databases)
+sqlx::any::install_default_drivers();
+let pool = sqlx::any::AnyPoolOptions::new().connect("sqlite::memory:").await?;
+let repository = Arc::new(SqlBlobRepository::new(pool).await?);
+
 let config = BlobConfig {
-    backend: "embedded".to_string(),
-    bucket: "plexspaces".to_string(),
-    endpoint: Some("http://localhost:9000".to_string()),
-    // ... other fields
+    backend: "local".to_string(),
+    prefix: "/var/lib/plexspaces/blob".to_string(),
+    ..Default::default()
 };
-
-// Create repository (SQL-based)
-let repository = Arc::new(SqlBlobRepository::new(pool));
-
-// Create service
 let blob_service = BlobService::new(config, repository).await?;
 
-// Upload a blob
-let metadata = blob_service.upload_blob(
-    "tenant-1",
-    "namespace-1",
-    "my-file.txt",
-    b"file contents".to_vec(),
-    None, // content_type
-    None, // blob_group
-    None, // kind
-    std::collections::HashMap::new(), // metadata
-    std::collections::HashMap::new(), // tags
-    None, // expires_after
-).await?;
+// Every call is scoped to the context's tenant and namespace.
+let ctx = RequestContext::new_without_auth("tenant-1".into(), "namespace-1".into());
 
-// Download a blob
-let data = blob_service.download_blob(&metadata.blob_id).await?;
-
-// Generate presigned URL for direct client access
-use chrono::Duration;
-let presigned_url = blob_service
-    .generate_presigned_url(&metadata.blob_id, "GET", Duration::hours(1))
+let metadata = blob_service
+    .upload_blob(
+        &ctx,
+        UploadBlobParams {
+            name: "my-file.txt".to_string(),
+            data: b"file contents".to_vec().into(),
+            content_type: Some("text/plain".to_string()),
+            ..Default::default()
+        },
+    )
     .await?;
-// Client can now use this URL to download directly from storage
+
+let data = blob_service.download_blob(&ctx, &metadata.blob_id).await?;
+let by_name = blob_service.download_blob_by_name(&ctx, "my-file.txt").await?;
+
+// Streaming read without buffering the whole object
+let (metadata, object) = blob_service.open_blob(&ctx, &metadata.blob_id).await?;
+let chunks = object.into_stream();
+
+// Newest first; limit and offset are used directly
+let (blobs, total) = blob_service
+    .list_blobs(&ctx, &plexspaces_blob::ListFilters::default(), 50, 0)
+    .await?;
+
+blob_service.delete_blob(&ctx, &metadata.blob_id).await?;
 ```
 
 ## Presigned URLs
 
-Presigned URLs allow clients to access blobs directly from the storage backend (embedded object store, S3, GCP, Azure) without going through the PlexSpaces server. This is useful for:
-
-- **Direct Downloads**: Clients can download large files directly from storage
-- **Direct Uploads**: Clients can upload files directly to storage
-- **CDN Integration**: URLs can be used with CDNs for better performance
-- **Temporary Access**: URLs expire after a specified duration (1 second to 7 days)
-
-### Features
-
-- ✅ **GET Operations**: Generate presigned URLs for downloading blobs
-- ✅ **PUT Operations**: Generate presigned URLs for uploading/updating blobs
-- ✅ **Configurable Expiration**: Set expiration from 1 second to 7 days (AWS S3 limit)
-- ✅ **Embedded Store Support**: Works with the embedded object store (rustfs) and custom S3-compatible endpoints
-- ✅ **AWS S3 Support**: Works with AWS S3
-
-### Usage
+Presigned URLs let clients read or write an object directly on the storage backend. Only the
+`s3` and `embedded` backends support them (and only when built with `s3-backend`, which
+`plexspaces-node` enables); for every other backend `generate_presigned_url` returns `Ok(None)`
+and the gRPC RPC answers `FAILED_PRECONDITION`.
 
 ```rust
-use chrono::Duration;
-
-// Generate presigned URL for GET (download)
+// `Some(url)` on s3/embedded, `None` on backends without presigning.
 let download_url = blob_service
-    .generate_presigned_url(&blob_id, "GET", Duration::hours(1))
+    .generate_presigned_url(&ctx, &blob_id, "GET", Duration::hours(1))
     .await?;
-
-// Generate presigned URL for PUT (upload)
 let upload_url = blob_service
-    .generate_presigned_url(&blob_id, "PUT", Duration::minutes(30))
+    .generate_presigned_url(&ctx, &blob_id, "PUT", Duration::minutes(30))
     .await?;
 ```
 
-### API Endpoint
-
-Via gRPC-Gateway (HTTP):
-```bash
-POST /api/v1/blobs/{blob_id}/presigned-url
-Content-Type: application/json
-
-{
-  "blob_id": "01HZ...",
-  "operation": "GET",  # or "PUT"
-  "expires_after": {
-    "seconds": 3600
-  }
-}
-```
-
-Response:
-```json
-{
-  "url": "http://localhost:8001/plexspaces/...?X-Amz-Algorithm=...",
-  "expires_at": "2025-01-15T11:00:00Z"
-}
-```
-
-### Requirements
-
-- The `presigned-urls` feature must be enabled (enabled by default in `plexspaces-node`)
-- Access key ID and secret access key are optional for the embedded store; required for AWS S3 / GCP / Azure
-- For non-embedded backends: endpoint must be configured
+Operations are `GET` and `PUT`; the expiry must be between 1 second and 7 days. The gRPC entry
+point is `BlobService.GeneratePresignedUrl`. Credentials come from the config or the
+`BLOB_ACCESS_KEY_ID` / `BLOB_SECRET_ACCESS_KEY` (or `AWS_*`) variables; the embedded store
+needs an endpoint (set by the node when it starts the store).
 
 ## Configuration
 
-Configuration can be provided via:
-1. **Proto config** (from node config)
-2. **Environment variables**:
-   - `BLOB_BACKEND` (default: "embedded"; set to "s3", "gcp", or "azure" for cloud backends)
-   - `BLOB_BUCKET` (default: "plexspaces")
-   - `BLOB_ENDPOINT` (optional; for the embedded store the node auto-starts `rustfs` — override via `EMBEDDED_OBJECT_STORE_BIN`)
-   - `BLOB_ACCESS_KEY_ID` or `AWS_ACCESS_KEY_ID` (optional for embedded store)
-   - `BLOB_SECRET_ACCESS_KEY` or `AWS_SECRET_ACCESS_KEY` (optional for embedded store)
-   - `BLOB_PREFIX` (default: "/plexspaces")
+Configuration comes from the node's release spec (`runtime.blob`) or from environment variables
+(`plexspaces_blob::blob_config_from_env`):
+
+- `BLOB_BACKEND` (default `embedded`; `s3`, `gcp`, `azure` or `local`)
+- `BLOB_BUCKET` (default `plexspaces`)
+- `BLOB_ENDPOINT` (optional; for `embedded` the node auto-starts `rustfs`, override the binary
+  with `EMBEDDED_OBJECT_STORE_BIN`)
+- `BLOB_ACCESS_KEY_ID` or `AWS_ACCESS_KEY_ID`, `BLOB_SECRET_ACCESS_KEY` or `AWS_SECRET_ACCESS_KEY`
+- `BLOB_PREFIX` (default `$HOME/plexspaces/blob`, `/tmp/plexspaces/blob` without `HOME`)
 
 ## Testing
 
-### Integration Tests
-
-Integration tests require the embedded object store (or any S3-compatible endpoint) running at:
-- Endpoint: `http://localhost:8000` (or `8001` as fallback)
-
-When no external endpoint is configured the node auto-starts the embedded store (`rustfs` binary, configurable via `EMBEDDED_OBJECT_STORE_BIN`). The embedded store requires no credentials by default.
-
-Run integration tests:
 ```bash
-cargo test --package plexspaces-blob \
-    --features "sql-backend,presigned-urls" \
-    --test integration_tests
+cargo test -p plexspaces-blob --all-features
 ```
 
-Or use the test script:
+The `integration_tests` module needs an S3-compatible endpoint (`BLOB_ENDPOINT`, or `rustfs` on
+the `PATH` so the test starts the embedded store); it prints a warning and skips when neither is
+available. The DynamoDB tests likewise skip without DynamoDB Local.
+
+The SQL repository and `BlobService` scenarios (`tests/suite/repository_scenarios.rs`,
+`service_scenarios.rs`) run on SQLite by default and on PostgreSQL through ignored tests that
+apply the unified migrations to the database named by `PLEXSPACES_TEST_POSTGRES_URL`. They use a
+shared database (and truncate `blob_metadata`), so point them at a scratch database:
+
 ```bash
-./scripts/test-blob-integration.sh
+docker run -d --name blob-pg -e POSTGRES_PASSWORD=pw -p 55434:5432 postgres:16
+PLEXSPACES_TEST_POSTGRES_URL=postgres://postgres:pw@localhost:55434/postgres \
+  cargo test -p plexspaces-blob --all-features -- --include-ignored postgres
 ```
 
-Tests will print a warning and skip if the object store is unavailable.
-
-### API Testing
-
-See `scripts/BLOB_TESTING_GUIDE.md` for comprehensive testing instructions including:
-- HTTP API testing
-- gRPC-Gateway API testing
-- Presigned URL testing
-- End-to-end workflows
+This includes 16 concurrent uploads of one name over a multi-connection pool, which exercises the
+unique-violation retry in `SqlBlobRepository::save`.

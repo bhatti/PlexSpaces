@@ -18,39 +18,37 @@
 
 //! Distributed TupleSpace Integration Tests
 
+use plexspaces_common::NO_AUTH_TENANT_ID;
+use plexspaces_test_utils::test_db::TestDb;
 use std::sync::Arc;
-use std::time::Duration;
 
-use plexspaces_actor::{ServiceLocator, ServiceLocatorBase, TupleSpaceProvider};
+use plexspaces_actor::{ServiceLocator};
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::{tuplespace::v1::*, TupleSpaceServiceClient};
 use plexspaces_tuplespace::{Tuple as InternalTuple, TupleField as InternalTupleField};
 
-async fn create_test_node(node_id: &str, port: u16) -> Arc<Node> {
-    Arc::new(
+async fn create_test_node(node_id: &str, port: u16) -> (TestDb, Arc<Node>) {
+    let test_db = TestDb::new();
+    let node = Arc::new(
         NodeBuilder::new(node_id)
+            .with_shared_db_connection_string(test_db.url())
             .with_listen_addr(&format!("127.0.0.1:{}", port))
             .with_auth_disabled()
             .build()
             .await,
-    )
+    );
+    (test_db, node)
 }
 
 async fn wait_for_grpc(addr: &str) -> TupleSpaceServiceClient<tonic::transport::Channel> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match TupleSpaceServiceClient::connect(addr.to_string()).await {
-            Ok(client) => return client,
-            Err(_) => {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "gRPC server at {} did not become ready within 5s",
-                    addr
-                );
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    }
+    let host_port = addr.trim_start_matches("http://");
+    assert!(
+        plexspaces_test_utils::net::wait_until_listening(host_port, super::test_helpers::HANG_GUARD).await,
+        "gRPC server at {addr} never listened"
+    );
+    TupleSpaceServiceClient::connect(addr.to_string())
+        .await
+        .unwrap_or_else(|e| panic!("gRPC server at {addr} listens but refused the connection: {e}"))
 }
 
 fn proto_tuple(fields: Vec<tuple_field::Value>) -> Tuple {
@@ -82,8 +80,8 @@ fn read_req(pattern: Tuple, take: bool) -> ReadRequest {
 
 #[tokio::test]
 async fn test_distributed_tuplespace_write_read_across_nodes() {
-    let node1 = create_test_node("node1", 8000).await;
-    let node2 = create_test_node("node2", 8001).await;
+    let (_db1, node1) = create_test_node("node1", 8000).await;
+    let (_db2, node2) = create_test_node("node2", 8001).await;
 
     let h1 = tokio::spawn({
         let n = node1.clone();
@@ -118,11 +116,11 @@ async fn test_distributed_tuplespace_write_read_across_nodes() {
 
     // Write to node1 locally, read back via gRPC
     {
-        let ts = node1
-            .service_locator()
-            .get_tuplespace_provider()
-            .await
-            .expect("TupleSpaceProvider");
+        let ts: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node1.service_locator()
+        .get_tuplespace_factory()
+        .await
+        .expect("TupleSpaceProvider")
+        .space(NO_AUTH_TENANT_ID, "");
         let _: Result<(), _> = ts
             .write(InternalTuple::new(vec![
                 InternalTupleField::String("test".to_string()),
@@ -164,11 +162,11 @@ async fn test_distributed_tuplespace_write_read_across_nodes() {
             .expect("write");
         assert_eq!(resp.into_inner().tuple_ids.len(), 1);
 
-        let ts = node2
-            .service_locator()
-            .get_tuplespace_provider()
-            .await
-            .expect("TupleSpaceProvider");
+        let ts: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node2.service_locator()
+        .get_tuplespace_factory()
+        .await
+        .expect("TupleSpaceProvider")
+        .space(NO_AUTH_TENANT_ID, "");
         let pat = plexspaces_tuplespace::Pattern::new(vec![
             plexspaces_tuplespace::PatternField::Wildcard,
             plexspaces_tuplespace::PatternField::Wildcard,
@@ -204,8 +202,8 @@ async fn test_distributed_tuplespace_write_read_across_nodes() {
 
 #[tokio::test]
 async fn test_distributed_tuplespace_count_and_exists() {
-    let node1 = create_test_node("node1", 8002).await;
-    let node2 = create_test_node("node2", 8003).await;
+    let (_db1, node1) = create_test_node("node1", 8002).await;
+    let (_db2, node2) = create_test_node("node2", 8003).await;
 
     let h1 = tokio::spawn({
         let n = node1.clone();
@@ -218,11 +216,11 @@ async fn test_distributed_tuplespace_count_and_exists() {
 
     let mut client = wait_for_grpc("http://127.0.0.1:8002").await;
 
-    let ts = node1
-        .service_locator()
-        .get_tuplespace_provider()
+    let ts: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node1.service_locator()
+        .get_tuplespace_factory()
         .await
-        .expect("TupleSpaceProvider");
+        .expect("TupleSpaceProvider")
+        .space(NO_AUTH_TENANT_ID, "");
     for i in 0..5_i64 {
         let _: Result<(), _> = ts
             .write(InternalTuple::new(vec![
@@ -290,7 +288,7 @@ async fn test_distributed_tuplespace_count_and_exists() {
 
 #[tokio::test]
 async fn test_distributed_tuplespace_pattern_matching() {
-    let node = create_test_node("node1", 9005).await;
+    let (_db, node) = create_test_node("node1", 9005).await;
 
     let handle = tokio::spawn({
         let n = node.clone();
@@ -299,11 +297,11 @@ async fn test_distributed_tuplespace_pattern_matching() {
 
     let mut client = wait_for_grpc("http://127.0.0.1:9005").await;
 
-    let ts = node
-        .service_locator()
-        .get_tuplespace_provider()
+    let ts: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node.service_locator()
+        .get_tuplespace_factory()
         .await
-        .expect("TupleSpaceProvider");
+        .expect("TupleSpaceProvider")
+        .space(NO_AUTH_TENANT_ID, "");
 
     for (kind, id, action) in [
         ("user", 1i64, "login"),

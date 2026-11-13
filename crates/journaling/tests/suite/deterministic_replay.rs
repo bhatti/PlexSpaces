@@ -8,30 +8,19 @@
 //
 // Uses SQLite for integration testing to ensure persistence works correctly.
 
-#[cfg(any(feature = "sqlite-backend", feature = "postgres-backend"))]
+#[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
     use plexspaces_facet::Facet;
-    #[cfg(feature = "postgres-backend")]
-    use plexspaces_journaling::sql::PostgresJournalStorage;
-    #[cfg(feature = "sqlite-backend")]
+    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
     use std::sync::Arc;
     use std::time::SystemTime;
 
-    /// Helper to create a test storage (SQLite or PostgreSQL)
-    #[cfg(feature = "sqlite-backend")]
+    /// Helper to create a test storage (SQLite in-memory)
     async fn create_test_storage() -> Arc<dyn JournalStorage> {
         Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap())
-    }
-
-    #[cfg(all(feature = "postgres-backend", not(feature = "sqlite-backend")))]
-    async fn create_test_storage() -> Arc<dyn JournalStorage> {
-        let db_url = std::env::var("TEST_POSTGRES_URL").unwrap_or_else(|_| {
-            "postgresql://postgres:postgres@localhost/plexspaces_test".to_string()
-        });
-        Arc::new(PostgresJournalStorage::new(&db_url).await.unwrap())
     }
 
     /// Helper to convert DurabilityConfig to Value
@@ -66,6 +55,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
@@ -73,7 +63,7 @@ mod sqlite_tests {
 
         // Phase 1: Normal execution - process 3 messages
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -108,7 +98,7 @@ mod sqlite_tests {
         // Verify journal has 6 entries (3 MessageReceived + 3 MessageProcessed)
         // Note: message_sequence starts at 0, so first entry is sequence 1
         // Use replay_from(actor_id, 0) to get all entries (sequence >= 0)
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(entries.len(), 6, "Should have 6 journal entries");
 
         // Phase 2: Actor restart - detach and reattach
@@ -117,7 +107,7 @@ mod sqlite_tests {
         // Create new facet instance (simulating actor restart)
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -128,7 +118,7 @@ mod sqlite_tests {
 
         // Verify journal entries are still present
         // Use replay_from(actor_id, 0) to get all entries (sequence >= 0)
-        let entries_after = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries_after.len(),
             6,
@@ -154,13 +144,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "test-actor-2";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -195,7 +186,7 @@ mod sqlite_tests {
                     metadata: Default::default(),
                     state_schema_version: 1,
                 };
-                storage.save_checkpoint(&checkpoint).await.unwrap();
+                storage.save_checkpoint(&test_ctx(), &checkpoint).await.unwrap();
             }
         }
 
@@ -207,14 +198,14 @@ mod sqlite_tests {
         // The manual checkpoint was created at message 50 (sequence 100)
         // But automatic checkpointing at sequence 200 (checkpoint_interval=50) will create a new checkpoint
         // The latest checkpoint will be at sequence 200
-        let latest_checkpoint = storage.get_latest_checkpoint(actor_id).await.unwrap();
+        let latest_checkpoint = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
         assert!(
             latest_checkpoint.sequence >= 100,
             "Checkpoint should be at sequence >= 100"
         );
 
         // Verify all entries exist (200 entries total)
-        let all_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let all_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             all_entries.len(),
             200,
@@ -225,12 +216,12 @@ mod sqlite_tests {
         facet.on_detach(actor_id).await.unwrap();
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify entries still exist after restart
-        let entries_after_restart = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_restart = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries_after_restart.len(),
             200,
@@ -238,7 +229,7 @@ mod sqlite_tests {
         );
 
         // Verify checkpoint still exists
-        let checkpoint_after_restart = storage.get_latest_checkpoint(actor_id).await.unwrap();
+        let checkpoint_after_restart = storage.get_latest_checkpoint(&test_ctx(), actor_id).await.unwrap();
         assert_eq!(
             checkpoint_after_restart.sequence, latest_checkpoint.sequence,
             "Checkpoint should persist after restart"
@@ -263,13 +254,14 @@ mod sqlite_tests {
             cache_side_effects: true, // Enable side effect caching
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "test-actor-3";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -294,11 +286,11 @@ mod sqlite_tests {
                 ),
             ),
         };
-        storage.append_entry(&side_effect_entry).await.unwrap();
+        storage.append_entry(&test_ctx(), &side_effect_entry).await.unwrap();
         storage.flush().await.unwrap();
 
         // Verify side effect was journaled
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         let side_effect_entries: Vec<_> = entries
             .iter()
             .filter(|e| {
@@ -322,13 +314,13 @@ mod sqlite_tests {
         facet.on_detach(actor_id).await.unwrap();
         let mut new_facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // In replay mode, side effect should be cached (not re-executed)
         // Verify by checking that the side effect entry exists in journal
-        let entries_after = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         let side_effect_entries: Vec<_> = entries_after
             .iter()
             .filter(|e| {
@@ -366,6 +358,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
@@ -373,7 +366,7 @@ mod sqlite_tests {
 
         // Attach to new actor (no journal entries)
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -401,13 +394,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "test-actor-4";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -432,7 +426,7 @@ mod sqlite_tests {
         // Don't create checkpoint (simulating missing checkpoint)
         // Verify entries exist before restart
         // Use replay_from(actor_id, 0) to get all entries (sequence >= 0)
-        let entries_before = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_before = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries_before.len(),
             10,
@@ -451,19 +445,20 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
         let mut new_facet =
             DurabilityFacet::new(storage.clone(), config_to_value(&restart_config), 50);
 
         // Should succeed even without checkpoint (replay from beginning)
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         // Verify all entries are still in journal (they should persist)
         // Use replay_from(actor_id, 0) to get all entries (sequence >= 0)
-        let entries_after = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(
             entries_after.len(),
             10,

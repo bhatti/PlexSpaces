@@ -63,6 +63,74 @@ impl CertificatePaths {
     }
 }
 
+/// A file written next to its final path, waiting to be renamed into place.
+struct StagedFile {
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+}
+
+impl StagedFile {
+    /// Moves the staged file over its final path.
+    fn commit(self) -> Result<(), CertGenError> {
+        fs::rename(&self.tmp_path, &self.final_path)?;
+        Ok(())
+    }
+}
+
+/// Writes `contents` to a sibling temp file of `path` and fsyncs it. A `private` file (a key)
+/// is created with mode 0600 (set at creation, so there is no window with default
+/// permissions); renaming it over `path` later also replaces an older file that had looser
+/// permissions. Mirrors `JwtKeyPair::load_or_generate`.
+fn stage_file(path: &Path, contents: &[u8], private: bool) -> Result<StagedFile, CertGenError> {
+    use std::io::Write;
+
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_name);
+
+    // A stale temp file from a crashed run could carry looser permissions, and
+    // `create_new` below refuses to reuse it.
+    match fs::remove_file(&tmp_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut file = options.open(&tmp_path)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    Ok(StagedFile {
+        tmp_path,
+        final_path: path.to_path_buf(),
+    })
+}
+
+/// Replaces a set of files whose members only make sense together (a CA and the certificates
+/// it signed). Every file is staged first; then `last` is removed, the other files are renamed
+/// into place and `last` is renamed in. Until that final rename `last` does not exist, so
+/// [`CertificatePaths::all_exist`] is false and a crash cannot leave a set that looks complete
+/// but mixes old and new members.
+fn replace_set(others: Vec<StagedFile>, last: StagedFile) -> Result<(), CertGenError> {
+    match fs::remove_file(&last.final_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    for staged in others {
+        staged.commit()?;
+    }
+    last.commit()
+}
+
 /// Generates mTLS certificates using `rcgen`.
 #[derive(Debug)]
 pub struct CertificateGenerator {
@@ -104,8 +172,9 @@ impl CertificateGenerator {
         let days = validity_days.unwrap_or(365) as i64;
         let (cert_pem, key_pem) = Self::make_ca_pem(cn, days)?;
 
-        fs::write(&paths.ca_cert, cert_pem)?;
-        fs::write(&paths.ca_key, key_pem)?;
+        let key = stage_file(&paths.ca_key, key_pem.as_bytes(), true)?;
+        let cert = stage_file(&paths.ca_cert, cert_pem.as_bytes(), false)?;
+        replace_set(vec![key], cert)?;
         Ok(paths)
     }
 
@@ -126,10 +195,11 @@ impl CertificateGenerator {
         let (ca_cert_pem, ca_key_pem, server_cert_pem, server_key_pem) =
             Self::make_ca_and_server_pem(common_name, san_dns_names, days)?;
 
-        fs::write(&paths.ca_cert, ca_cert_pem)?;
-        fs::write(&paths.ca_key, ca_key_pem)?;
-        fs::write(&paths.server_cert, server_cert_pem)?;
-        fs::write(&paths.server_key, server_key_pem)?;
+        let ca_key = stage_file(&paths.ca_key, ca_key_pem.as_bytes(), true)?;
+        let ca_cert = stage_file(&paths.ca_cert, ca_cert_pem.as_bytes(), false)?;
+        let server_key = stage_file(&paths.server_key, server_key_pem.as_bytes(), true)?;
+        let server_cert = stage_file(&paths.server_cert, server_cert_pem.as_bytes(), false)?;
+        replace_set(vec![ca_key, ca_cert, server_key], server_cert)?;
         Ok(paths)
     }
 
@@ -331,6 +401,74 @@ mod tests {
         let paths2 = gen.generate_all("node-1", vec![]).unwrap();
         let cert2 = fs::read_to_string(&paths2.server_cert).unwrap();
         assert_eq!(cert1, cert2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_keys_are_written_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = TempDir::new().unwrap();
+        let gen = CertificateGenerator::new(temp_dir.path()).unwrap();
+        let paths = gen.generate_server_cert("svc", vec![], None).unwrap();
+        for key in [&paths.ca_key, &paths.server_key] {
+            let mode = fs::metadata(key).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} must be owner-only", key.display());
+        }
+        assert!(!temp_dir.path().join("server.key.tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generate_ca_key_is_mode_0600_and_replaces_loose_stale_temp() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = TempDir::new().unwrap();
+        let stale = temp_dir.path().join("ca.key.tmp");
+        fs::write(&stale, "stale").unwrap();
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
+        let gen = CertificateGenerator::new(temp_dir.path()).unwrap();
+        let paths = gen.generate_ca(None, None).unwrap();
+        let mode = fs::metadata(&paths.ca_key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(fs::read_to_string(&paths.ca_key).unwrap().contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn an_interrupted_replacement_never_leaves_a_set_that_looks_complete() {
+        let temp_dir = TempDir::new().unwrap();
+        let gen = CertificateGenerator::new(temp_dir.path()).unwrap();
+        let paths = gen.generate_server_cert("svc", vec![], None).unwrap();
+        assert!(paths.all_exist());
+        let old_ca_cert = fs::read_to_string(&paths.ca_cert).unwrap();
+
+        // Make the middle of the replacement fail: a directory cannot be renamed over.
+        fs::remove_file(&paths.server_key).unwrap();
+        fs::create_dir(&paths.server_key).unwrap();
+        let result = gen.generate_server_cert("svc", vec![], None);
+
+        assert!(result.is_err());
+        assert!(
+            !paths.all_exist(),
+            "the old server certificate must not pair with the new CA"
+        );
+        assert!(!paths.server_cert.exists());
+        assert_ne!(
+            old_ca_cert,
+            fs::read_to_string(&paths.ca_cert).unwrap(),
+            "the failure happened after the new CA was already in place"
+        );
+    }
+
+    #[test]
+    fn no_temp_files_remain_after_generation() {
+        let temp_dir = TempDir::new().unwrap();
+        let gen = CertificateGenerator::new(temp_dir.path()).unwrap();
+        gen.generate_all("svc", vec![]).unwrap();
+        let leftovers: Vec<_> = fs::read_dir(temp_dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

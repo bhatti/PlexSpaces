@@ -1,265 +1,129 @@
-# KeyValue Store - Multi-Purpose Key-Value Storage
+# KeyValue Store - Tenant-Scoped Key-Value Storage
 
-**Purpose**: Provides a multi-purpose key-value storage abstraction for the PlexSpaces framework, supporting persistent state management, configuration storage, service discovery, distributed locks, and more.
+**Purpose**: One key-value trait with SQL, Redis, DynamoDB and object-storage backends, plus the
+`locks` module for lease-based distributed locks. See the crate docs (`src/lib.rs`) for the API
+overview and example.
 
 ## Overview
 
-The KeyValue store is foundational infrastructure used throughout PlexSpaces:
+`plexspaces_common::KeyValueStore` is the only trait: `get`, `put`, `put_with_ttl`, `delete`,
+`exists`, `list_keys`/`list`, `cas`, `increment`, `get_ttl`, `multi_get`, `multi_put`. It lives in
+`common` so actors, facets and the WASM host can use a store without depending on a backend.
+Every operation takes a `RequestContext`; keys are scoped to its `(tenant_id, namespace)` in
+every backend, and nothing is visible across either boundary. An empty `tenant_id` is refused
+by every operation of every backend.
 
-- **ActorRegistry**: Maps ActorId → ActorRef for service discovery
-- **NodeRegistry**: Maps NodeId → NodeInfo for cluster membership
-- **Configuration**: Framework settings with hot reload via watch
-- **Feature Flags**: Runtime toggles for capabilities
-- **Leases**: Distributed locks with TTL
-- **Workflows**: Long-running process state
-- **Snapshots**: Actor state persistence
-- **Metrics**: Counters and observability data
-- **Sessions**: Stateful interactions with automatic expiry
+Used by the process-group registry, the object registry, WASM actor state (`host.kv_put`) and
+the node's service locator. Not a TupleSpace: reads are non-destructive and keys are exact.
 
-## kv_store table contents (SQLite / PostgreSQL)
+## Semantics (identical on every backend)
 
-The same `kv_store` table is used by:
+The shared suite `src/conformance.rs` runs against each backend and defines them:
 
-1. **Object registry** (node/application/service discovery): `tenant_id`, `namespace` like `application:<app>@<node>`, key like `ObjectType:object_id`. **Value = protobuf (binary)**. These rows show as binary/special chars in `SELECT value`.
-2. **WASM actor kv** (host.kv_put from Python/actors): `namespace` = actor_id (e.g. `AuditLog@my-node`), key = actor-chosen (e.g. `AUDIT_123`, `max_entries`). **Value = UTF-8 bytes**. These rows display as text in sqlite.
+- `list_keys` matches a **literal, case-sensitive prefix** (`%`, `_`, `*` are ordinary characters).
+- **TTL** has whole-second granularity, rounded up; a zero TTL is already expired. `put` clears a
+  TTL; `cas` and `increment` keep it.
+- `increment` stores an **8-byte big-endian `i64`**, creating the key at `delta`; it is atomic and
+  rejects values that are not counters.
+- `cas` is atomic; `expected = None` means "must not exist".
+- `multi_get` keeps the caller's order and returns `None` for missing keys; `multi_put` is not
+  atomic on DynamoDB and object storage.
 
-When inspecting `SELECT tenant_id, namespace, key, value FROM kv_store`, filter by `namespace`: actor namespaces (e.g. `AuditLog@my-node`) have UTF-8 values; `application:...` and `node:...` entries have protobuf.
+## Backends
 
-## Why KeyValue NOT TupleSpace?
+| Backend | Type | Feature | Layout |
+|---------|------|---------|--------|
+| SQLite / PostgreSQL | `sql::SqlKVStore` (`new_sqlite`, `new_postgres`) | `sql-backend` | shared `kv_store` table keyed `(tenant_id, namespace, key)`; migrations in `db/migrations` |
+| Redis | `redis::RedisKVStore` | `redis-backend` | value at `kv:{prefix}:{tenant}:{namespace}:{key}` plus a per-scope index set `kvidx:{prefix}:{tenant}:{namespace}` of encoded key names, each part percent-encoded; Lua for `cas`/`increment`/index pruning |
+| DynamoDB | `ddb::DynamoDBKVStore` | `ddb-backend` | `pk = {tenant}#{namespace}` (encoded), `sk = key`; conditional writes; table `{prefix}keyvalue` |
+| Object storage | `blob::BlobKVStore` | `blob-backend` | `{prefix}/keyvalue/t{tenant}/n{namespace}/k{key}`; expiry stored in the object body |
 
-TupleSpace is designed for coordination (dataflow patterns) with destructive `take()` operations. Registry and configuration need **non-destructive reads** with safe lookup semantics. Industry standard (Consul, etcd, Redis) uses key-value for persistent state.
+`create_keyvalue_store_from_runtime` picks the backend from `RuntimeConfig.keyvalue_provider`
+(falling back to `RuntimeConfig.db`); `create_keyvalue_store(BackendType)` builds one directly
+(`config.rs`).
 
-## Key Components
+Backend notes:
+- **SQL**: `list_keys` combines `LIKE … ESCAPE` (index) with an exact `substr` check, because
+  SQLite's `LIKE` ignores ASCII case. Expired rows are hidden on read. Every 32nd TTL write on a
+  store also deletes the caller's expired rows (one extra statement per 32 writes, so lease
+  renewals stay a single upsert); the sweep is best-effort: a failure is logged and the write still
+  succeeds. `increment` claims the row, then reads it `FOR UPDATE` (PostgreSQL).
+- **Redis**: `list_keys` reads only the scope's index set (`SSCAN`), never the whole keyspace.
+  Every write that creates a key (`put`, `put_with_ttl`, `cas`, `increment`, `multi_put`) adds it
+  to the index in the same `MULTI` block or Lua script, and `delete` removes it there. Keys that
+  lapse through a TTL leave a stale member; each `SSCAN` page is pruned by a script that drops
+  members whose key no longer exists, so listing stays correct and the index self-heals. A zero
+  TTL never creates an index entry. Keys written before the index existed are not listed until
+  they are written again.
+- **DynamoDB**: expired items (`ttl <= now`) are invisible before DynamoDB's lazy deletion;
+  `increment` is a conditional read-modify-write because `ADD` does not support binary.
+- **Object storage**: `cas`/`increment` use conditional puts where the store supports them;
+  `LocalFileSystem` does not, so atomicity there holds among writers sharing one `BlobKVStore`.
+  Uppercase letters are escaped in object names so case-insensitive filesystems cannot merge keys.
+  Expired objects are reclaimed by an amortized sweep: every 64th `put_with_ttl` on a store lists
+  the written key's scope (at most 1000 objects, 16 header reads in flight) and deletes the
+  expired ones under their path lock; best-effort, so a failure never fails the write.
+  `BLOB_PREFIX` defaults to `$HOME/plexspaces/blob`.
+- **Counter overflow** is reported by every backend as `SerializationError("counter overflow")`
+  (a precondition failure, `FAILED_PRECONDITION` over gRPC), never as a storage fault.
 
-- **KeyValueStore**: Main trait defining all operations
-- **InMemoryKVStore**: HashMap-based implementation for testing
-- **SqlKVStore**: SQLite/PostgreSQL implementation for persistence
-- **RedisKVStore**: Redis implementation for distributed storage
-- **BlobKVStore**: Object storage (embedded object store/S3/GCP/Azure) implementation using object_store directly
+## What the `kv_store` table holds (SQL)
 
-## Access Patterns
+1. **Object registry** (node/application/service discovery): namespace like
+   `application:<app>@<node>`, key like `ObjectType:object_id`, value = protobuf bytes.
+2. **WASM actor state** (`host.kv_put`): namespace = actor id (e.g. `AuditLog@my-node`), key chosen
+   by the actor, value = whatever the actor stored (often UTF-8).
 
-### ActorRegistry Access Patterns
+Filter by `namespace` when inspecting `SELECT tenant_id, namespace, key, value FROM kv_store`.
 
-**Primary Operations** (Hot Path):
-- `lookup(actor_id)` - **READ HEAVY** (95% of operations)
-- `register(actor_id, actor_ref)` - **WRITE** (4% of operations)
-- `list_all()` - **SCAN** (1% of operations)
+## Distributed Locks
 
-**Key Pattern**: `actor:{actor_id}` (e.g., `actor:payment-processor`)
+The `locks` module (`plexspaces_keyvalue::locks`) provides lease-based distributed locks with
+the same backends as the key-value store. `LockManager` has `try_acquire_lock` (one attempt),
+`acquire_lock` (waits per `additional_wait_time_ms` / `refresh_period_ms`), `renew_lock`,
+`release_lock` and `get_lock`. Every operation is scoped by the `RequestContext` tenant and
+namespace.
 
-**Performance Requirements**:
-- Lookup latency: < 1ms (99th percentile)
-- Register latency: < 5ms
-- List all: < 50ms for 10K actors
+| Backend | Type | Feature |
+|---------|------|---------|
+| In-memory | `MemoryLockManager` | always |
+| SQLite / PostgreSQL | `sql::SqlLockManager` (`new_sqlite`, `new_postgres`) | `sql-backend` |
+| Redis | `redis::RedisLockManager` (hash + Lua scripts) | `redis-backend` |
+| DynamoDB | `ddb::DynamoDBLockManager` (conditional writes) | `ddb-backend` |
 
-### NodeRegistry Access Patterns
+`create_lock_manager_from_runtime` builds the manager from `RuntimeConfig.locks_provider`.
 
-**Primary Operations**:
-- `lookup(node_id)` - **READ HEAVY** (90% of operations)
-- `register(node_id, node_info)` - **WRITE** (5% of operations)
-- `list_all()` - **SCAN** (5% of operations)
-- `refresh_ttl(node_id)` - **UPDATE** (every 10s per node)
+Semantics shared by every backend (enforced by `locks/conformance.rs`):
+- Acquire is atomic; the same holder re-acquiring a live lock gets it back unchanged.
+- Renew requires the holder and a live lock; `version` is not checked, so a stale version from
+  another task of the same holder still extends the lease. Metadata is replaced only when the
+  renewal supplies some.
+- Release requires holder and current version; `delete_lock = false` keeps the row unlocked.
+- A new holder starts with empty metadata.
 
-**Key Pattern**: `node:{node_id}` (e.g., `node:node-1`)
+Backend differences: Redis keys expire with the lease, so renewing an expired lock reports
+`LockNotFound` (others: `LockExpired`), and `get_lock` returns `None` once expired (others
+return the stale row with its expiry time). SQL and DynamoDB decide expiry from the client
+clock at one-second granularity; Redis uses a server-side TTL.
 
-**Performance Requirements**:
-- Lookup latency: < 1ms
-- TTL refresh: < 2ms (high frequency)
-- List all: < 100ms for 1K nodes
+Tests: `cargo test -p plexspaces-keyvalue --all-features --lib locks` runs memory and SQLite;
+PostgreSQL, Redis and DynamoDB run with `-- --ignored` and `PLEXSPACES_TEST_POSTGRES_URL`,
+`PLEXSPACES_TEST_REDIS_URL` or `PLEXSPACES_TEST_DYNAMODB_ENDPOINT`.
 
-## Performance Optimizations
+## Testing
 
-### Optimized Schema
-
-```sql
-CREATE TABLE kv_store (
-    key TEXT PRIMARY KEY,              -- Clustered index (fast point lookups)
-    value BLOB NOT NULL,
-    expires_at BIGINT,                 -- Changed to BIGINT for PostgreSQL compatibility
-    created_at BIGINT NOT NULL,
-    updated_at BIGINT NOT NULL
-);
-
--- Index 1: TTL cleanup (composite for efficiency)
-CREATE INDEX idx_kv_store_ttl_cleanup
-ON kv_store(expires_at, key)
-WHERE expires_at IS NOT NULL;          -- Partial index (PostgreSQL/SQLite 3.8+)
-
--- Index 2: Stats queries (covering index)
-CREATE INDEX idx_kv_store_stats
-ON kv_store(key, LENGTH(value))        -- Covering index for stats()
-WHERE expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP;
-
--- Index 3: Prefix queries (PostgreSQL)
-CREATE INDEX idx_kv_store_prefix_text
-ON kv_store(key text_pattern_ops);     -- PostgreSQL only
-
--- Index 4: Prefix queries (SQLite)
-CREATE INDEX idx_kv_store_actor_prefix
-ON kv_store(SUBSTR(key, 1, 6))         -- For 'actor:' prefix
-WHERE key LIKE 'actor:%';
-
-CREATE INDEX idx_kv_store_node_prefix
-ON kv_store(SUBSTR(key, 1, 5))         -- For 'node:' prefix
-WHERE key LIKE 'node:%';
-
-CREATE INDEX idx_kv_store_config_prefix
-ON kv_store(SUBSTR(key, 1, 7))         -- For 'config:' prefix
-WHERE key LIKE 'config:%';
+```bash
+cargo test -p plexspaces-keyvalue --all-features --lib          # SQLite, object storage (local files, in-memory), locks (memory, SQLite)
+# PostgreSQL / Redis / DynamoDB run with `-- --ignored` and an endpoint:
+PLEXSPACES_TEST_POSTGRES_URL=postgres://postgres:pw@localhost:5432/postgres \
+PLEXSPACES_TEST_REDIS_URL=redis://localhost:6379 \
+PLEXSPACES_TEST_DYNAMODB_ENDPOINT=http://localhost:8000 AWS_REGION=us-east-1 \
+  cargo test -p plexspaces-keyvalue --all-features --lib -- --ignored
 ```
-
-### Performance Targets
-
-| Operation | Current | Target | Improvement |
-|-----------|---------|--------|-------------|
-| **Point Lookup** | 1-2ms | < 1ms | 2x faster |
-| **Prefix Query (100 keys)** | 50ms | < 10ms | 5x faster |
-| **TTL Cleanup (1K expired)** | 100ms | < 5ms | 20x faster |
-| **Stats (100K keys)** | 200ms | < 50ms | 4x faster |
-| **Batch Insert (1K keys)** | 500ms | < 100ms | 5x faster |
-
-### SQLite Optimizations
-
-```sql
--- Enable Write-Ahead Logging for better concurrency
-PRAGMA journal_mode=WAL;
-
--- Increase cache size (10MB default → 100MB)
-PRAGMA cache_size=-100000;
-
--- Synchronous mode for performance (NORMAL is safe with WAL)
-PRAGMA synchronous=NORMAL;
-
--- Memory-mapped I/O for faster reads
-PRAGMA mmap_size=268435456;  -- 256MB
-
--- Analyze tables for query planner
-ANALYZE;
-```
-
-### PostgreSQL Optimizations
-
-```sql
--- Increase shared buffers (default 128MB → 256MB)
-shared_buffers = 256MB
-
--- Increase work_mem for sorting/hashing
-work_mem = 16MB
-
--- Enable parallel query execution
-max_parallel_workers_per_gather = 2
-
--- Vacuum regularly to reclaim space
-VACUUM ANALYZE kv_store;
-
--- Update statistics
-ANALYZE kv_store;
-```
-
-## Usage Examples
-
-### Basic Operations
-
-```rust
-use plexspaces_keyvalue::{KeyValueStore, SqlKVStore};
-
-let store = SqlKVStore::new("sqlite:kv.db").await?;
-
-// Put
-store.put("actor:counter", b"actor_ref_data".to_vec(), None).await?;
-
-// Get
-let value = store.get("actor:counter").await?;
-
-// List with prefix
-let actors = store.list("actor:").await?;
-
-// Delete
-store.delete("actor:counter").await?;
-```
-
-### TTL Support
-
-```rust
-// Put with TTL (expires in 60 seconds)
-store.put("session:user123", data, Some(Duration::from_secs(60))).await?;
-
-// TTL cleanup runs automatically in background
-```
-
-### Batch Operations
-
-```rust
-// Batch put
-let mut batch = vec![];
-batch.push(("key1".to_string(), b"value1".to_vec(), None));
-batch.push(("key2".to_string(), b"value2".to_vec(), None));
-store.batch_put(batch).await?;
-```
-
-## Backend Support
-
-### SQLite
-
-- **Use Case**: Single-node, embedded storage
-- **Performance**: Fast for small to medium datasets
-- **Limitations**: Not distributed, write concurrency limited
-
-### PostgreSQL
-
-- **Use Case**: Multi-node, distributed storage
-- **Performance**: Excellent for large datasets, high concurrency
-- **Features**: ACID transactions, replication, sharding
-
-### Redis
-
-- **Use Case**: High-performance caching, distributed storage
-- **Performance**: < 1ms latency, high throughput
-- **Features**: Pub/sub, TTL, clustering
-
-### Blob Storage (embedded object store/S3/GCP/Azure)
-
-- **Use Case**: Object storage-backed keyvalue store, cloud-native deployments
-- **Performance**: Scalable, durable, cloud-optimized
-- **Features**: 
-  - Uses `object_store` directly (no SQL database needed)
-  - Supports embedded object store (rustfs), AWS S3, GCP Cloud Storage, Azure Blob Storage
-  - Path-based storage: `{prefix}/keyvalue/{tenant}/{namespace}/{key}`
-  - No blob service or SQL dependencies
-  - Simple, reliable design
-- **Configuration**:
-  ```bash
-  configure `runtime.db` or a `StorageProviderConfig` with the blob-backed provider
-  export BLOB_BACKEND=embedded  # or s3, gcp, azure
-  export BLOB_BUCKET=plexspaces-test
-  export BLOB_ENDPOINT=http://localhost:9000  # optional; node auto-starts embedded store when unset
-  # BLOB_ACCESS_KEY_ID and BLOB_SECRET_ACCESS_KEY are optional for the embedded store
-  ```
-
-## Monitoring & Metrics
-
-```rust
-// Query latency histogram
-metrics::histogram!("kv_query_duration_ms",
-    "operation" => "get|put|list|delete",
-    "backend" => "sqlite|postgres"
-);
-
-// Slow query counter
-metrics::counter!("kv_slow_query_total",
-    "operation" => "get|put|list|delete",
-    "threshold_ms" => "10"
-);
-
-// Index hit ratio
-metrics::gauge!("kv_index_hit_ratio",
-    "index" => "pk|ttl|prefix"
-);
-```
+Benchmarks: `cargo bench -p plexspaces-keyvalue --features sql-backend` (see `benches/README.md`).
 
 ## References
 
-- Implementation: `crates/keyvalue/src/`
-- Performance Analysis: See performance benchmarks in code
-- Tests: `crates/keyvalue/src/` (unit tests)
+- [Architecture](../../docs/architecture.md), [Detailed design](../../docs/detailed-design.md)
+- Implementation: `crates/keyvalue/src/` (locks in `src/locks/`); trait: `crates/common/src/keyvalue_store.rs`
+- Shared conformance suites: `src/conformance.rs`, `src/locks/conformance.rs`

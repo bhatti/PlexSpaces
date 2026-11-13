@@ -16,7 +16,7 @@ use plexspaces_grpc_middleware::jwt::{
     sign_jwt_with_keypair, validate_bearer_token_with_keypair, validate_jwt_token_with_keypair,
     JwtClaims,
 };
-use plexspaces_grpc_middleware::jwt_keys::JwtKeyPair;
+use plexspaces_grpc_middleware::jwt_keys::{JwtKeyError, JwtKeyPair};
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -32,7 +32,7 @@ fn test_claims(tenant_id: &str, expires_in_secs: i64) -> JwtClaims {
         roles: vec!["user".to_string(), "admin".to_string()],
         groups: vec!["engineering".to_string()],
         is_admin: true,
-        jti: None,
+        ..Default::default()
     }
 }
 
@@ -40,7 +40,6 @@ fn test_claims(tenant_id: &str, expires_in_secs: i64) -> JwtClaims {
 fn test_es256_generate_sign_verify_roundtrip() {
     let kp = JwtKeyPair::generate_es256().expect("key generation should succeed");
 
-    assert!(kp.is_asymmetric());
     assert_eq!(kp.algorithm(), jsonwebtoken::Algorithm::ES256);
     assert!(kp.public_key_pem().is_some());
     assert!(!kp.kid().is_empty());
@@ -138,7 +137,7 @@ fn test_es256_load_or_generate_creates_new_file() {
 
     let kp = JwtKeyPair::load_or_generate(&key_path).expect("should generate and save");
     assert!(key_path.exists());
-    assert!(kp.is_asymmetric());
+    assert_eq!(kp.algorithm(), jsonwebtoken::Algorithm::ES256);
 
     // Token signed with generated key should verify
     let claims = test_claims("t1", 3600);
@@ -178,12 +177,11 @@ fn test_es256_from_config_file_path() {
     let kp = JwtKeyPair::from_config(
         "",                         // no inline PEM
         key_path.to_str().unwrap(), // file path
-        "",                         // no secret
         false,                      // no auto-generate
     )
     .expect("from_config with file path should work");
 
-    assert!(kp.is_asymmetric());
+    assert_eq!(kp.algorithm(), jsonwebtoken::Algorithm::ES256);
 
     let claims = test_claims("config-tenant", 3600);
     let token = sign_jwt_with_keypair(&kp, &claims).unwrap();
@@ -203,13 +201,7 @@ fn test_es256_from_config_inline_pem_takes_priority() {
     let inline_pem = std::fs::read_to_string(&inline_path).unwrap();
 
     // from_config with both: inline PEM should win over file path
-    let resolved = JwtKeyPair::from_config(
-        &inline_pem,
-        key_path.to_str().unwrap(),
-        "some-hs256-secret",
-        true,
-    )
-    .unwrap();
+    let resolved = JwtKeyPair::from_config(&inline_pem, key_path.to_str().unwrap(), true).unwrap();
 
     // Should use the inline key (same kid as inline_kp, different from file)
     assert_eq!(resolved.kid(), inline_kp.kid());
@@ -217,27 +209,19 @@ fn test_es256_from_config_inline_pem_takes_priority() {
 }
 
 #[test]
-fn test_es256_from_config_rejects_hs256_secret() {
-    let result = JwtKeyPair::from_config("", "", "my-hs256-secret", false);
-    assert!(result.is_err());
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("HS256 is not supported"));
-}
-
-#[test]
 fn test_es256_from_config_auto_generate_when_nothing_configured() {
-    let kp = JwtKeyPair::from_config("", "", "", true).unwrap();
+    let kp = JwtKeyPair::from_config("", "", true).unwrap();
 
-    assert!(kp.is_asymmetric());
     assert_eq!(kp.algorithm(), jsonwebtoken::Algorithm::ES256);
 }
 
 #[test]
 fn test_es256_from_config_fails_when_nothing_configured_and_no_auto_generate() {
-    let result = JwtKeyPair::from_config("", "", "", false);
-    assert!(result.is_err());
+    let err = JwtKeyPair::from_config("", "", false).unwrap_err();
+    assert!(
+        matches!(&err, JwtKeyError::InvalidKey(m) if m.contains("No JWT key configured")),
+        "{err}"
+    );
 }
 
 #[test]
@@ -249,7 +233,7 @@ fn test_es256_sec1_format_key_loads_correctly() {
     if fixture_path.exists() {
         let pem = std::fs::read_to_string(&fixture_path).unwrap();
         let kp = JwtKeyPair::from_ec_pem(&pem).expect("SEC1 key should load");
-        assert!(kp.is_asymmetric());
+        assert_eq!(kp.algorithm(), jsonwebtoken::Algorithm::ES256);
 
         let claims = test_claims("sec1-tenant", 3600);
         let token = sign_jwt_with_keypair(&kp, &claims).unwrap();

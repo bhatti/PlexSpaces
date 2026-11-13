@@ -9,7 +9,8 @@ Demonstrates **outbound HTTP via a named service link** with a deterministic tes
 | `host::http_fetch` | Protobuf `HttpFetchRequest` / `HttpFetchResponse` over the `"weather-api"` service link when `offline_mode=false` |
 | Deterministic test mode | `args.offline_mode = "true"` in `app-config.toml` removes the public internet dependency from `./test.sh` |
 | TTL expiry | Cached entries in actor state expire after 5 minutes (checked via `host::now_ms`) |
-| Service link config | `[[runtime.service_links]]` in `release.toml` |
+| Service link config | `runtime.service_links` in `release.yaml` |
+| Required link declaration | `[[required_service_links]]` (`link_name = "weather-api"`) in `app-config.toml`; `http-fetch` only reaches declared links and deploy is rejected if the link is not defined in the release config |
 | Example harness | `cargo test --lib` covers actor logic without a live node; `./test.sh` builds, deploys, and exercises the deterministic offline path end-to-end |
 
 ## Run the example
@@ -21,7 +22,7 @@ cd examples/rust/apps/weather_actor
 ./test.sh --contract-only
 ```
 
-To exercise the live outbound HTTP path, change `args.offline_mode` in [`app-config.toml`](/Users/shahzadbhatti/workspace/myspaces/examples/rust/apps/weather_actor/app-config.toml) to `"false"` and run against a node whose `weather-api` service link is configured.
+To exercise the live outbound HTTP path, change `args.offline_mode` in [`app-config.toml`](app-config.toml) to `"false"` and run against a node whose `weather-api` service link is configured.
 
 ## Message API
 
@@ -41,7 +42,7 @@ language SDK examples instead of scraping application-list output.
 
 ## Further reading
 
-- [Service links reference](../../../../../docs/services.md)
-- [Python weather actor](../../../../python/apps/weather_actor/)
-- [Go weather actor](../../../../go/apps/weather_actor/)
-- [TypeScript weather actor](../../../../typescript/apps/weather_actor/)
+- [Service links reference](../../../../docs/services.md)
+- [Python weather actor](../../../python/apps/weather_actor/)
+- [Go weather actor](../../../go/apps/weather_actor/)
+- [TypeScript weather actor](../../../typescript/apps/weather_actor/)

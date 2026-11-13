@@ -26,15 +26,14 @@
 //! - Observability/metrics for application lifecycle
 
 use async_trait::async_trait;
+use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
-    ActorId, ApplicationManager, InitializableServiceLocator, RequestContext, RequestContextExt,
-    ServiceLocator,
+    ApplicationManager, InitializableServiceLocator, RequestContext, RequestContextExt,
 };
-use plexspaces_application::{Application, ApplicationError, ApplicationNode};
+use plexspaces_application::{Application, ApplicationNode};
 use plexspaces_facet::{ExitReason, Facet, FacetError, FacetFactory, FacetMetadata};
 use plexspaces_node::{Node, NodeBuilder};
-use plexspaces_proto::application::v1::{ApplicationSpec, ShutdownStrategy};
-use plexspaces_proto::common::v1::ActorIdentity;
+use plexspaces_proto::application::v1::ApplicationSpec;
 use plexspaces_proto::common::v1::Facet as ProtoFacet;
 use plexspaces_proto::supervision::v1::{
     ChildSpec, RestartPolicy, SupervisionStrategy, SupervisorSpec,
@@ -42,12 +41,16 @@ use plexspaces_proto::supervision::v1::{
 use prost_types::Duration as ProstDuration;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
+use tokio::time::Duration;
 
 fn app_ctx(name: &str) -> RequestContext {
-    RequestContext::new_without_auth(String::new(), name.to_string())
+    RequestContext::new_without_auth("test-tenant".to_string(), name.to_string())
+}
+
+/// Context of the tenant the tests deploy under, for operations that only name an application.
+fn ctx() -> RequestContext {
+    app_ctx("ns")
 }
 
 /// Test facet that tracks lifecycle calls
@@ -155,8 +158,14 @@ impl FacetFactory for TestLifecycleFacetFactory {
 /// facets in ChildSpec, those facets are attached to actors during deployment.
 #[tokio::test]
 async fn test_application_deploy_with_facets() {
+    let test_db = TestDb::new();
     // ARRANGE: Create node with FacetRegistry registered
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     node.initialize_services()
         .await
         .expect("Failed to initialize services");
@@ -218,15 +227,12 @@ async fn test_application_deploy_with_facets() {
 
     // Start application
     app_manager
-        .start("test-app")
+        .start(&ctx(), "test-app")
         .await
         .expect("Failed to start application");
 
-    // Wait for application to start
-    sleep(Duration::from_millis(500)).await;
-
     // ASSERT: Verify application is running
-    let app_state = app_manager.get_state("test-app").await;
+    let app_state = app_manager.get_state(&ctx(), "test-app").await;
     assert!(app_state.is_some(), "Application should be registered");
 
     // Note: Full facet verification requires checking actors, which needs behavior factory
@@ -241,8 +247,14 @@ async fn test_application_deploy_with_facets() {
 /// detached and resources are cleaned up.
 #[tokio::test]
 async fn test_application_undeploy_with_facets() {
+    let test_db = TestDb::new();
     // ARRANGE: Create node with FacetRegistry registered
-    let node = Arc::new(NodeBuilder::new("test-node").build().await);
+    let node = Arc::new(
+        NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build()
+            .await,
+    );
     node.initialize_services()
         .await
         .expect("Failed to initialize services");
@@ -304,24 +316,18 @@ async fn test_application_undeploy_with_facets() {
 
     // Start application
     app_manager
-        .start("test-app-undeploy")
+        .start(&ctx(), "test-app-undeploy")
         .await
         .expect("Failed to start application");
 
-    // Wait for application to start
-    sleep(Duration::from_millis(500)).await;
-
     // ACT: Stop application (undeploy)
     app_manager
-        .stop("test-app-undeploy", Duration::from_secs(5))
+        .stop(&ctx(), "test-app-undeploy", Duration::from_secs(5))
         .await
         .expect("Failed to stop application");
 
-    // Wait for shutdown to complete
-    sleep(Duration::from_millis(500)).await;
-
     // ASSERT: Verify application is stopped
-    let app_state = app_manager.get_state("test-app-undeploy").await;
+    let app_state = app_manager.get_state(&ctx(), "test-app-undeploy").await;
     // Application may be removed or in stopped state
     assert!(
         app_state.is_none()
@@ -410,10 +416,10 @@ fn create_application_spec_with_facets(name: &str, version: &str) -> Application
             seconds: 60,
             nanos: 0,
         }),
-        shutdown_strategy: ShutdownStrategy::ShutdownStrategyGraceful.into(),
         seed_nodes: vec![],
         required_service_links: vec![],
         metadata: None,
         static_mount: String::new(),
+        start_timeout: None,
     }
 }

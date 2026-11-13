@@ -9,7 +9,6 @@ use plexspaces_proto::ActorServiceClient;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::Duration;
 use tonic::transport::Channel;
 
 /// Global atomic counter to assign unique base ports across concurrent tests.
@@ -111,26 +110,18 @@ impl TestHarness {
             .spawn()
             .map_err(|e| format!("Failed to spawn node_runner: {}", e))?;
 
-        // Poll until the gRPC server accepts connections (up to 5 s, 100 ms intervals).
         let addr = format!("http://127.0.0.1:{}", port);
-        let client = {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                match ActorServiceClient::connect(addr.clone()).await {
-                    Ok(c) => break c,
-                    Err(_) if std::time::Instant::now() < deadline => {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "Failed to connect to node {} at {} within 5s: {}",
-                            node_id, addr, e
-                        )
-                        .into());
-                    }
-                }
-            }
-        };
+        if !plexspaces_test_utils::net::wait_until_listening(
+            ("127.0.0.1", port),
+            plexspaces_test_utils::wait::HANG_GUARD,
+        )
+        .await
+        {
+            return Err(format!("Node {node_id} never listened on {addr}").into());
+        }
+        let client = ActorServiceClient::connect(addr.clone())
+            .await
+            .map_err(|e| format!("Failed to connect to node {node_id} at {addr}: {e}"))?;
 
         println!("Node {} ready at {}", node_id, addr);
 

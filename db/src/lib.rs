@@ -7,7 +7,14 @@
 // Migrations live under db/migrations/sqlite and db/migrations/postgres; the correct set
 // is chosen based on the connection string.
 
+mod sql_pool;
+pub use sql_pool::{
+    connect_sqlite_pool, is_in_memory, open_sqlite_pool, open_sqlite_pool_with, PoolError, SqlPool,
+    SQLITE_BUSY_TIMEOUT,
+};
+
 use std::fmt;
+use std::str::FromStr;
 
 /// Error returned when migrations fail.
 #[derive(Debug)]
@@ -63,22 +70,67 @@ pub async fn run_migrations(connection_string: &str) -> Result<(), MigrationErro
     }
 }
 
+/// Applies all pending SQLite migrations on `pool`.
+///
+/// For stores that open their own pool (embedded and test databases); an in-memory database only
+/// exists on the connection that created it, so it must be migrated through that pool.
+///
+/// sqlx takes no lock for SQLite, so nodes (or tests) opening the same database file at once race:
+/// the loser fails recording a version, or creating a table, that the winner just applied. Each
+/// lost race means the winner finished at least one more migration, so retrying once per
+/// migration (plus a final run) always converges.
+pub async fn migrate_sqlite(pool: &sqlx::SqlitePool) -> Result<(), MigrationError> {
+    let migrator = sqlx::migrate!("./migrations/sqlite");
+    let mut lost_races = 0u32;
+    loop {
+        match migrator.run(pool).await {
+            Ok(()) => return Ok(()),
+            Err(e) if (lost_races as usize) < migrator.migrations.len() && is_lost_migration_race(&e) => {
+                lost_races += 1;
+                tokio::time::sleep(LOST_RACE_BACKOFF * lost_races).await;
+            }
+            Err(e) => return Err(MigrationError(format!("SQLite migration failed: {e}"))),
+        }
+    }
+}
+
+/// Pause per lost race before re-running the migrator.
+const LOST_RACE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// SQLite extended result codes of a unique or primary-key violation.
+const SQLITE_CONSTRAINT_PRIMARYKEY: &str = "1555";
+const SQLITE_CONSTRAINT_UNIQUE: &str = "2067";
+/// Generic SQLite error; "already exists" is only distinguishable by message.
+const SQLITE_ERROR: &str = "1";
+
+/// Whether `error` is what the loser of a concurrent SQLite migration sees: recording a version
+/// the winner already recorded, or creating an object the winner already created.
+fn is_lost_migration_race(error: &sqlx::migrate::MigrateError) -> bool {
+    let sqlx::migrate::MigrateError::Execute(sqlx::Error::Database(db)) = error else {
+        return false;
+    };
+    match db.code().as_deref() {
+        Some(SQLITE_CONSTRAINT_PRIMARYKEY | SQLITE_CONSTRAINT_UNIQUE) => true,
+        Some(SQLITE_ERROR) => db.message().contains("already exists"),
+        _ => false,
+    }
+}
+
+/// Applies all pending PostgreSQL migrations on `pool`.
+pub async fn migrate_postgres(pool: &sqlx::PgPool) -> Result<(), MigrationError> {
+    sqlx::migrate!("./migrations/postgres")
+        .run(pool)
+        .await
+        .map_err(|e| MigrationError(format!("PostgreSQL migration failed: {e}")))
+}
+
 /// Runs SQLite migrations. Use `run_migrations()` to select SQLite vs PostgreSQL automatically.
 pub async fn run_sqlite_migrations(connection_string: &str) -> Result<(), MigrationError> {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect(connection_string)
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(connection_string)
+        .map_err(|e| MigrationError(format!("SQLite connection failed: {e}")))?;
+    let pool = open_sqlite_pool(options)
         .await
-        .map_err(|e| MigrationError(format!("SQLite connection failed: {}", e)))?;
-
-    let migrator = sqlx::migrate!("./migrations/sqlite");
-    migrator.run(&pool).await.map_err(|e| {
-        MigrationError(format!(
-            "SQLite migration failed: {}. Ensure db/migrations/sqlite exists.",
-            e
-        ))
-    })?;
-
+        .map_err(|e| MigrationError(format!("SQLite connection failed: {e}")))?;
     pool.close().await;
     tracing::info!("SQLite migrations completed");
     Ok(())
@@ -91,15 +143,7 @@ pub async fn run_postgres_migrations(connection_string: &str) -> Result<(), Migr
         .connect(connection_string)
         .await
         .map_err(|e| MigrationError(format!("PostgreSQL connection failed: {}", e)))?;
-
-    let migrator = sqlx::migrate!("./migrations/postgres");
-    migrator.run(&pool).await.map_err(|e| {
-        MigrationError(format!(
-            "PostgreSQL migration failed: {}. Ensure db/migrations/postgres exists.",
-            e
-        ))
-    })?;
-
+    migrate_postgres(&pool).await?;
     pool.close().await;
     tracing::info!("PostgreSQL migrations completed");
     Ok(())
@@ -132,6 +176,32 @@ mod tests {
         );
     }
 
+    /// Several nodes migrating one database file at the same instant must all end up migrated.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_sqlite_migrations_on_one_file_all_succeed() {
+        const NODES: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("race.db").display());
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(NODES));
+        let migrators: Vec<_> = (0..NODES)
+            .map(|_| {
+                let (url, start) = (url.clone(), start.clone());
+                tokio::spawn(async move {
+                    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                        .max_connections(1)
+                        .connect(&url)
+                        .await
+                        .unwrap();
+                    start.wait().await;
+                    migrate_sqlite(&pool).await
+                })
+            })
+            .collect();
+        for migrator in migrators {
+            migrator.await.unwrap().expect("lost races are retried");
+        }
+    }
+
     #[tokio::test]
     async fn test_sqlite_migrations_create_all_expected_tables() {
         let temp_file = NamedTempFile::new().unwrap();
@@ -162,8 +232,6 @@ mod tests {
             "step_executions",
             "signals",
             "tuples",
-            "barriers",
-            "watchers",
             "users",
             "tenants",
             "api_tokens",
@@ -196,17 +264,67 @@ mod tests {
             "expected tuples expiry index to exist"
         );
 
-        let watcher_index = sqlx::query(
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_watchers_pattern' LIMIT 1",
+        pool.close().await;
+    }
+    async fn insert_channel_row(
+        pool: &sqlx::SqlitePool,
+        tenant: &str,
+        namespace: &str,
+    ) -> Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO channel_messages (tenant_id, namespace, channel_name, id, payload, \
+             timestamp, created_at) VALUES (?, ?, 'q', 'm1', x'00', 0, 0)",
         )
-        .fetch_optional(&pool)
+        .bind(tenant)
+        .bind(namespace)
+        .execute(pool)
+        .await
+    }
+
+    #[tokio::test]
+    async fn sqlite_channel_messages_are_keyed_by_scope_and_id() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate_sqlite(&pool).await.unwrap();
+        for (tenant, namespace) in [("t1", "ns"), ("t2", "ns"), ("t1", "other")] {
+            insert_channel_row(&pool, tenant, namespace)
+                .await
+                .expect("the same message id may exist in another scope");
+        }
+        assert!(
+            insert_channel_row(&pool, "t1", "ns").await.is_err(),
+            "an id is unique within its channel"
+        );
+        let claim_columns: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_info('channel_messages') WHERE name IN ('visible_at', 'claim_token', 'delivery_count')",
+        )
+        .fetch_all(&pool)
         .await
         .unwrap();
-        assert!(
-            watcher_index.is_some(),
-            "expected watcher pattern index to exist"
-        );
+        assert_eq!(claim_columns.len(), 3);
+    }
 
-        pool.close().await;
+    /// Applies every migration to an empty PostgreSQL database, twice (idempotent), then checks
+    /// the channel key. Needs `PLEXSPACES_TEST_POSTGRES_URL`.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set PLEXSPACES_TEST_POSTGRES_URL"]
+    async fn postgres_migrations_apply_from_scratch_and_key_channels_by_scope() {
+        let url = std::env::var("PLEXSPACES_TEST_POSTGRES_URL")
+            .expect("PLEXSPACES_TEST_POSTGRES_URL must be set for this test");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        migrate_postgres(&pool).await.unwrap();
+        migrate_postgres(&pool).await.unwrap();
+        let key: Vec<String> = sqlx::query_scalar(
+            "SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid \
+             AND a.attnum = ANY(i.indkey) WHERE i.indrelid = 'channel_messages'::regclass \
+             AND i.indisprimary ORDER BY a.attname",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(key, ["channel_name", "id", "namespace", "tenant_id"]);
     }
 }

@@ -36,32 +36,41 @@
 //!
 //! ## Example
 //! ```rust,no_run
-//! use plexspaces_journaling::StateLoader;
-//! use plexspaces_journaling::JournalResult;
+//! use plexspaces_journaling::{JournalError, JournalResult, StateLoader};
 //! use serde_json::Value;
+//! use std::sync::atomic::{AtomicU64, Ordering};
 //!
 //! struct CounterActor {
-//!     count: u64,
+//!     count: AtomicU64,
 //! }
 //!
 //! #[async_trait::async_trait]
 //! impl StateLoader for CounterActor {
 //!     fn deserialize(&self, state_data: &[u8]) -> JournalResult<Value> {
-//!         // Deserialize from protobuf/JSON/etc.
-//!         let state: CounterState = bincode::deserialize(state_data)?;
-//!         Ok(serde_json::to_value(state)?)
+//!         serde_json::from_slice(state_data)
+//!             .map_err(|e| JournalError::Serialization(e.to_string()))
 //!     }
 //!
 //!     async fn restore_state(&self, state: &Value) -> JournalResult<()> {
-//!         let counter: CounterState = serde_json::from_value(state.clone())?;
-//!         self.count = counter.count;
+//!         let count = state["count"]
+//!             .as_u64()
+//!             .ok_or_else(|| JournalError::Serialization("missing count".to_string()))?;
+//!         self.count.store(count, Ordering::SeqCst);
 //!         Ok(())
 //!     }
 //!
 //!     fn schema_version(&self) -> u32 {
-//!         1  // Current schema version
+//!         1
 //!     }
 //! }
+//!
+//! # async fn example() -> JournalResult<()> {
+//! let actor = CounterActor { count: AtomicU64::new(0) };
+//! let state = actor.deserialize(br#"{"count": 3}"#)?;
+//! actor.restore_state(&state).await?;
+//! assert_eq!(actor.count.load(Ordering::SeqCst), 3);
+//! # Ok(())
+//! # }
 //! ```
 
 use crate::JournalResult;

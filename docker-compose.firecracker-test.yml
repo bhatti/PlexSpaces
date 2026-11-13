@@ -3,8 +3,12 @@
 #
 # Docker Compose for Firecracker integration testing
 # Runs PlexSpaces node with Firecracker support for gRPC API testing
-
-version: '3.8'
+#
+# LOCAL TESTING ONLY: authentication is OFF below, so anyone who can reach port 8000 is an
+# administrator of every tenant. The Firecracker image does not turn authentication off by
+# itself (a node without a key refuses to start), so this file says so explicitly. For
+# anything shared, set PLEXSPACES_DISABLE_AUTH=0 and mount an ES256 key read-only with
+# PLEXSPACES_JWT_PRIVATE_KEY_FILE instead (see docker-compose.yml).
 
 services:
   plexspaces-firecracker-test:
@@ -19,6 +23,10 @@ services:
       - PLEXSPACES_NODE_ID=firecracker-test-node
       - PLEXSPACES_LISTEN_ADDR=0.0.0.0:8000
       - PLEXSPACES_BASE_DIR=/app/data
+      # Local testing only (see the header): authentication off, plus the opt-in the node
+      # requires for that on the container's 0.0.0.0 bind.
+      - PLEXSPACES_DISABLE_AUTH=1
+      - PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1
       - RUST_LOG=info
     # Required capabilities for Firecracker
     cap_add:

@@ -154,7 +154,7 @@ Returns: `{ "room_id": "...", "member_count": 2, "messages": 5 }`
 
 ## Related
 
-- TypeScript version: [`examples/typescript/apps/ws_chat_room`](../../typescript/apps/ws_chat_room/)
+- TypeScript version: [`examples/typescript/apps/ws_chat_room`](../../../typescript/apps/ws_chat_room/)
 - Large-scale chat: [`examples/python/apps/chat_room`](../chat_room/)
 - [Architecture](../../../../docs/architecture.md)
 - [Getting Started](../../../../docs/getting-started.md)

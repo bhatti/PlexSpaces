@@ -22,7 +22,8 @@ class WsThinClientOptions:
     """JWT Bearer token. Appended as ?token=<jwt> if present."""
     node_id: Optional[str] = None
     """ULID preferred. Server assigns one if omitted or collision detected."""
-    tenant: str = "default"
+    tenant: Optional[str] = None
+    """Informational only: the node takes the tenant from the JWT, never from the client."""
     namespace: str = "default"
 
 

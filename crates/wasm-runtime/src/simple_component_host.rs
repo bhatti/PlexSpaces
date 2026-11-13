@@ -25,18 +25,21 @@
 //! - WIT (plexspaces:actor actor-world): `host.kv-get(key) -> result<payload, actor-error>`,
 //!   `host.kv-put(key, value) -> result<_, actor-error>`.
 //! - Full plexspaces-actor WIT uses `keyvalue.get(ctx, key) -> result<option<payload>, actor-error>`.
-//! - Simple host builds `RequestContext` with tenant_id="" and namespace=actor_id for key scoping.
+//! - Simple host builds `RequestContext` with the actor's deploy-time tenant and the application
+//!   namespace for key scoping, shared by all actors of the application as in the component host;
+//!   the guest cannot choose either. Without authentication the tenant is `NO_AUTH_TENANT_ID`.
 //! - Node must pass keyvalue_store when instantiating; otherwise kv-get/kv-put return an actor error.
 //!
 //! See: archived_docs/python-wasm-component-guide.md for details
 
 #[cfg(feature = "component-model")]
+use crate::channel_metrics::{self, ChannelOperation, ChannelOutcome, ACK_UNSUPPORTED, SUBSCRIBE_UNSUPPORTED};
 use crate::HostFunctions;
 use plexspaces_actor::{
     ActorId, LockManager, RequestContext, RequestContextExt, TupleSpaceProvider,
 };
 use plexspaces_blob::BlobService;
-use plexspaces_locks::{AcquireLockOptions, RenewLockOptions};
+use plexspaces_keyvalue::locks::{AcquireLockOptions, RenewLockOptions};
 use plexspaces_proto::actor::v1::{
     AllReduceShardGroupRequest, BarrierShardGroupRequest, BroadcastShardGroupRequest,
     BulkUpdateShardGroupRequest, CreateShardGroupRequest, MapShardGroupRequest,
@@ -69,6 +72,26 @@ wasmtime::component::bindgen!({
 // - plexspaces::actor::*: Interface types
 // ActorWorld is used via crate::simple_component_host::ActorWorld
 
+/// The text a guest sees for a failed process group call: the fixed client message of the
+/// error, the detail only in the log (docs/detailed-design.md, "Error codes").
+#[cfg(feature = "component-model")]
+pub(crate) fn guest_group_error(error: &plexspaces_actor::process_groups::ProcessGroupError) -> String {
+    tracing::warn!(%error, "process group call from a guest failed");
+    error.client_message()
+}
+
+#[cfg(all(test, feature = "component-model"))]
+mod guest_group_error_tests {
+    use super::guest_group_error;
+    use plexspaces_actor::process_groups::ProcessGroupError;
+
+    #[test]
+    fn a_guest_sees_the_fixed_message_not_the_storage_detail() {
+        let error = ProcessGroupError::StorageError("sqlite: /var/db/pg.db is locked".into());
+        assert_eq!(guest_group_error(&error), "process group storage failed");
+    }
+}
+
 /// Host implementation for `actor-world` WASM actors.
 ///
 /// Implements the WIT `host` interface for `plexspaces:actor/actor-world`.
@@ -88,8 +111,6 @@ pub struct SimpleHostImpl {
     pub lock_manager: Option<Arc<dyn LockManager + Send + Sync>>,
     /// Blob service for object storage
     pub blob_service: Option<Arc<BlobService>>,
-    /// AIMD concurrency limiter for outbox dispatch
-    pub outbox_limiter: Arc<plexspaces_outbox::concurrency_limiter::ConcurrencyLimiter>,
     /// Retry policy for outbox dispatch
     pub outbox_retry_policy: plexspaces_proto::common::v1::RetryPolicy,
 }
@@ -111,7 +132,6 @@ impl SimpleHostImpl {
             tuplespace_provider,
             lock_manager,
             blob_service,
-            outbox_limiter: crate::outbox_host::default_wasm_limiter(),
             outbox_retry_policy: plexspaces_common::retry::default_retry_policy(),
         }
     }
@@ -131,23 +151,17 @@ impl SimpleHostImpl {
             tuplespace_provider,
             lock_manager,
             blob_service,
-            outbox_limiter: crate::outbox_host::default_wasm_limiter(),
             outbox_retry_policy: plexspaces_common::retry::default_retry_policy(),
         }
     }
 
-    /// Build a RequestContext for process group operations.
-    /// The namespace comes directly from the validated structured actor ID.
-    fn pg_context(&self) -> RequestContext {
-        RequestContext::new_without_auth(
-            self.tenant_id.clone(),
-            self.actor_id.namespace().to_string(),
-        )
-    }
-
-    /// Build a RequestContext from the actor's runtime tenant/namespace context.
-    /// Used by host functions that previously accepted tenant-id/namespace as WIT params.
+    /// The context of every host call that touches tenant data (key-value, blob, locks, process
+    /// groups, journal): the deploy-time tenant (never guest-supplied) and the application
+    /// namespace from the validated actor id, shared by all actors of the application, exactly as
+    /// in the component host.
     fn make_context(&self) -> RequestContext {
+        // tenant-source: the deploy-time tenant and the application namespace (see the function
+        // doc), never guest values.
         RequestContext::new_without_auth(
             self.tenant_id.clone(),
             self.actor_id.namespace().to_string(),
@@ -488,6 +502,10 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
             );
             return Ok(suppressed_id);
         }
+        let timer_slot = self
+            .host_functions
+            .reserve_timer(delay_ms)
+            .map_err(|err| err.to_string())?;
         metrics::counter!("plexspaces_wasm_send_after_total").increment(1);
         let host_functions = self.host_functions.clone();
         let self_id = self.actor_id.to_string();
@@ -509,6 +527,8 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
         // so undeploy can bulk-cancel all pending timers for this actor.
         let timer_handles = self.host_functions.timer_handles.clone();
         let handle = tokio::task::spawn(async move {
+            // Held until the timer fires or the task is aborted, so it counts as pending.
+            let _timer_slot = timer_slot;
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             if let Err(e) = host_functions
                 .send_message(&from, &from, &msg_type, &payload_bytes)
@@ -542,7 +562,7 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
     /// Join a named process group (auto-creates the group if it doesn't exist, like Erlang pg:join/2)
     async fn pg_join(&mut self, group_name: String) -> Result<(), String> {
         let self_id = self.actor_id.clone();
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self.host_functions.process_group_registry() {
             Some(registry) => {
                 match registry
@@ -558,7 +578,7 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
                                 e,
                                 plexspaces_actor::process_groups::ProcessGroupError::GroupAlreadyExists(_)
                             ) {
-                                return Err(format!("Failed to create group: {}", e));
+                                return Err(guest_group_error(&e));
                             }
                         }
                         match registry
@@ -566,10 +586,10 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
                             .await
                         {
                             Ok(()) => Ok(()),
-                            Err(e) => Err(e.to_string()),
+                            Err(e) => Err(guest_group_error(&e)),
                         }
                     }
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => Err(guest_group_error(&e)),
                 }
             }
             None => Err("ProcessGroupRegistry not configured".to_string()),
@@ -579,11 +599,11 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
     /// Leave a named process group
     async fn pg_leave(&mut self, group_name: String) -> Result<(), String> {
         let self_id = self.actor_id.clone();
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self.host_functions.process_group_registry() {
             Some(registry) => match registry.leave_group(&ctx, &group_name, &self_id).await {
                 Ok(()) => Ok(()),
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(guest_group_error(&e)),
             },
             None => Err("ProcessGroupRegistry not configured".to_string()),
         }
@@ -591,14 +611,14 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
 
     /// List members of a process group
     async fn pg_members(&mut self, group_name: String) -> Result<Vec<String>, String> {
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self.host_functions.process_group_registry() {
             Some(registry) => match registry.get_members(&ctx, &group_name).await {
                 Ok(members) => {
                     let ids: Vec<String> = members.iter().map(|m| m.to_string()).collect();
                     Ok(ids)
                 }
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(guest_group_error(&e)),
             },
             None => Err("ProcessGroupRegistry not configured".to_string()),
         }
@@ -613,7 +633,7 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
         payload: Vec<u8>,
     ) -> Result<(), String> {
         let self_id = self.actor_id.to_string();
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         let registry = match self.host_functions.process_group_registry() {
             Some(r) => r,
             None => return Err("ProcessGroupRegistry not configured".to_string()),
@@ -626,7 +646,7 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
         let members = registry
             .get_members(&ctx, &group_name)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| guest_group_error(&e))?;
         for member in &members {
             let member_str = member.to_string();
             if member_str == self_id {
@@ -655,12 +675,12 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
 #[async_trait::async_trait]
 impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
     /// Key-value get (string-only). Returns value or empty if not found.
-    /// WIT: actor-world host.kv-get(key) -> string. Context uses tenant_id="", namespace=actor_id for key scoping.
+    /// WIT: actor-world host.kv-get(key) -> string. Context uses the deploy-time tenant and the shared application namespace.
     async fn kv_get(&mut self, key: String) -> Result<Vec<u8>, String> {
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(actor_id = %self.actor_id, key = %key, "wasm kv_get entry");
         }
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         match self.host_functions.get_keyvalue(&ctx, &key).await {
             Ok(Some(bytes)) => {
                 if tracing::enabled!(tracing::Level::TRACE) {
@@ -688,7 +708,7 @@ impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(actor_id = %self.actor_id, key = %key, value_len = value.len(), "wasm kv_put entry");
         }
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         match self.host_functions.put_keyvalue(&ctx, &key, value).await {
             Ok(()) => {
                 if tracing::enabled!(tracing::Level::TRACE) {
@@ -709,7 +729,7 @@ impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
 
     /// Key-value delete
     async fn kv_delete(&mut self, key: String) -> Result<(), String> {
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         match self.host_functions.delete_keyvalue(&ctx, &key).await {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -721,7 +741,7 @@ impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
 
     /// Key-value list keys with prefix
     async fn kv_list(&mut self, prefix: String) -> Result<Vec<String>, String> {
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         match self.host_functions.list_keyvalue(&ctx, &prefix).await {
             Ok(keys) => Ok(keys),
             Err(e) => {
@@ -737,13 +757,13 @@ impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
         value: Vec<u8>,
         ttl_seconds: u64,
     ) -> Result<(), String> {
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         self.host_functions.put_keyvalue_with_ttl(&ctx, &key, value, ttl_seconds).await
             .map_err(|e| { tracing::warn!(actor_id = %self.actor_id, key = %key, error = %e, "wasm kv_put_with_ttl failed"); e })
     }
 
     async fn kv_get_ttl(&mut self, key: String) -> Result<u64, String> {
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         self.host_functions.get_keyvalue_ttl(&ctx, &key).await
             .map_err(|e| { tracing::warn!(actor_id = %self.actor_id, key = %key, error = %e, "wasm kv_get_ttl failed"); e })
     }
@@ -755,7 +775,7 @@ impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
         expected: Vec<u8>,
         new_value: Vec<u8>,
     ) -> Result<bool, String> {
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         let expected_opt = if expected.is_empty() {
             None
         } else {
@@ -766,7 +786,7 @@ impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
     }
 
     async fn kv_increment(&mut self, key: String, delta: i64) -> Result<i64, String> {
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         self.host_functions.increment_keyvalue(&ctx, &key, delta).await
             .map_err(|e| { tracing::warn!(actor_id = %self.actor_id, key = %key, error = %e, "wasm kv_increment failed"); e })
     }
@@ -774,7 +794,7 @@ impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
     /// Batch read. keys-json payload is a JSON array of key strings.
     /// Returns a JSON array of base64-encoded values in the same order; null for missing keys.
     async fn kv_multi_get(&mut self, keys_json: Vec<u8>) -> Result<Vec<u8>, String> {
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         let keys: Vec<String> = serde_json::from_slice(&keys_json)
             .map_err(|e| format!("kv_multi_get: invalid keys JSON: {}", e))?;
         let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
@@ -798,7 +818,7 @@ impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
 
     /// Batch write. entries-json payload is a JSON object mapping key strings to base64-encoded values.
     async fn kv_multi_put(&mut self, entries_json: Vec<u8>) -> Result<(), String> {
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         let map: std::collections::HashMap<String, String> = serde_json::from_slice(&entries_json)
             .map_err(|e| format!("kv_multi_put: invalid entries JSON: {}", e))?;
         let pairs: Vec<(String, Vec<u8>)> = map
@@ -824,63 +844,18 @@ impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
     // ========================================================================
     // Durable Alarms (Cloudflare DO setAlarm equivalent)
     //
-    // Alarms are built on top of the existing two-layer mechanism:
-    // 1. JournalStorage::register_reminder (same storage used by ReminderFacet) for
-    //    persistence across actor deactivation/restart.
-    // 2. send_after (same in-process timer used by host.send-after) for immediate
-    //    scheduling within the current process lifetime.
-    //
-    // On actor re-activation the application layer re-arms the send_after from storage.
-    // WASM actors receive "__alarm__" as the message type (not "ReminderFired") so the
-    // SDK alarm handler is a simple case in the actor's handle() switch/dispatcher.
+    // An alarm is a one-shot reminder stored in JournalStorage under the actor's tenant. The
+    // node's ReminderService is the only deliverer: it claims the stored reminder with a lease
+    // and sends "__alarm__" (not "ReminderFired"; the application layer translates it) so the
+    // SDK alarm handler is a simple case in the actor's handle() switch. alarm_set wakes the
+    // service, so the alarm does not wait for the next poll tick, and a restart or deactivation
+    // loses nothing because the reminder is durable. Delivery is at-least-once.
     // ========================================================================
 
     async fn alarm_set(&mut self, timestamp_ms: u64) -> Result<(), String> {
-        let actor_id = self.actor_id.to_string();
-        // Persist to JournalStorage so the alarm survives actor deactivation/restart.
         self.host_functions
-            .alarm_set(&actor_id, timestamp_ms)
-            .await?;
-        // Also schedule an in-process send_after so the actor fires without waiting for
-        // a scanner (reuses the existing send_after infrastructure, no duplication).
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let delay_ms = timestamp_ms.saturating_sub(now_ms);
-        let host_functions = self.host_functions.clone();
-        let hf_alarm_id = actor_id.clone();
-        let timer_handles = self.host_functions.timer_handles.clone();
-        let handle = tokio::task::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            // CAS-delete: atomically remove the alarm only if it still matches our timestamp.
-            // Returns false if alarm was superseded by a newer alarm_set call.
-            match host_functions
-                .alarm_delete_if_matches(&hf_alarm_id, timestamp_ms)
-                .await
-            {
-                Ok(true) => { /* we own this alarm, proceed with delivery */ }
-                Ok(false) => {
-                    tracing::debug!(actor_id = %hf_alarm_id, timestamp_ms, "alarm superseded, skipping delivery");
-                    return;
-                }
-                Err(e) => {
-                    tracing::warn!(actor_id = %hf_alarm_id, error = %e, "alarm_delete_if_matches failed, skipping delivery");
-                    return;
-                }
-            }
-            if let Err(e) = host_functions
-                .send_message(&hf_alarm_id, &hf_alarm_id, "__alarm__", &[])
-                .await
-            {
-                tracing::warn!(actor_id = %hf_alarm_id, error = %e, "alarm delivery failed");
-            }
-        });
-        if let Ok(mut handles) = timer_handles.lock() {
-            handles.retain(|h| !h.is_finished());
-            handles.push(handle);
-        }
-        Ok(())
+            .alarm_set(&self.actor_id.to_string(), timestamp_ms)
+            .await
     }
 
     async fn alarm_get(&mut self) -> Result<u64, String> {
@@ -888,8 +863,7 @@ impl plexspaces::actor::host_kv::Host for SimpleHostImpl {
     }
 
     async fn alarm_delete(&mut self) -> Result<(), String> {
-        // Remove from JournalStorage. The in-flight send_after task checks alarm_get before
-        // firing, so the alarm will not be delivered after this call.
+        // The reminder service only delivers stored reminders, so removing it cancels the alarm.
         self.host_functions
             .alarm_delete(self.actor_id.as_ref())
             .await
@@ -1097,7 +1071,7 @@ impl plexspaces::actor::host_locks::Host for SimpleHostImpl {
         };
         metrics::counter!("plexspaces_wasm_lock_ops_total", "op" => "release").increment(1);
         let ctx = self.make_context();
-        let options = plexspaces_locks::ReleaseLockOptions {
+        let options = plexspaces_keyvalue::locks::ReleaseLockOptions {
             lock_key: lock_id,
             holder_id,
             version: lock_version,
@@ -1188,7 +1162,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
             }
         };
         metrics::counter!("plexspaces_wasm_blob_ops_total", "op" => "upload").increment(1);
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(actor_id = %self.actor_id, name = %blob_id, data_len = data.len(), content_type = %content_type, "blob_upload: starting");
         }
@@ -1197,7 +1171,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
                 &ctx,
                 plexspaces_blob::UploadBlobParams {
                     name: blob_id.clone(),
-                    data,
+                    data: data.into(),
                     content_type: Some(content_type.clone()),
                     ..Default::default()
                 },
@@ -1229,7 +1203,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
             }
         };
         metrics::counter!("plexspaces_wasm_blob_ops_total", "op" => "download").increment(1);
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(actor_id = %self.actor_id, blob_id = %blob_id, "blob_download: starting");
         }
@@ -1285,7 +1259,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
             }
         };
         metrics::counter!("plexspaces_wasm_blob_ops_total", "op" => "delete").increment(1);
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(actor_id = %self.actor_id, blob_id = %blob_id, "blob_delete: starting");
         }
@@ -1335,7 +1309,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
                 return Err("BlobService not available".to_string());
             }
         };
-        let ctx = RequestContext::new_without_auth(String::new(), self.actor_id.to_string());
+        let ctx = self.make_context();
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(actor_id = %self.actor_id, prefix = %prefix, "blob_list: starting");
         }
@@ -1343,7 +1317,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
             name_prefix: Some(prefix.clone()),
             ..Default::default()
         };
-        match blob_service.list_blobs(&ctx, &filters, 100, 1).await {
+        match blob_service.list_blobs(&ctx, &filters, 100, 0).await {
             Ok((blobs, _total)) => {
                 // Return names (paths) instead of blob_ids since WASM actors use paths
                 let names: Vec<String> = blobs.iter().map(|b| b.name.clone()).collect();
@@ -1455,7 +1429,7 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
             &request_data,
             "CreateShardGroupRequest",
         )?;
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self.host_functions.create_shard_group(&ctx, req).await {
             Ok(response) => Ok(Self::encode_proto(&response)),
             Err(err) => Err(err.to_string()),
@@ -1467,12 +1441,11 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
             &request_data,
             "BulkUpdateShardGroupRequest",
         )?;
+        let sender_id = self.actor_id.to_string();
         for update in req.updates.values_mut() {
-            if update.sender_id.is_empty() {
-                update.sender_id = self.actor_id.to_string();
-            }
+            update.sender_id = sender_id.clone();
         }
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self.host_functions.bulk_update_shard_group(&ctx, req).await {
             Ok(response) => Ok(Self::encode_proto(&response)),
             Err(err) => Err(err.to_string()),
@@ -1483,11 +1456,9 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
         let mut req =
             Self::decode_proto::<MapShardGroupRequest>(&request_data, "MapShardGroupRequest")?;
         if let Some(map_function) = req.map_function.as_mut() {
-            if map_function.sender_id.is_empty() {
-                map_function.sender_id = self.actor_id.to_string();
-            }
+            map_function.sender_id = self.actor_id.to_string();
         }
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self.host_functions.map_shard_group(&ctx, req).await {
             Ok(response) => Ok(Self::encode_proto(&response)),
             Err(err) => Err(err.to_string()),
@@ -1498,11 +1469,9 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
         let mut req =
             Self::decode_proto::<ScatterGatherRequest>(&request_data, "ScatterGatherRequest")?;
         if let Some(query) = req.query.as_mut() {
-            if query.sender_id.is_empty() {
-                query.sender_id = self.actor_id.to_string();
-            }
+            query.sender_id = self.actor_id.to_string();
         }
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self.host_functions.scatter_gather(&ctx, req).await {
             Ok(response) => Ok(Self::encode_proto(&response)),
             Err(err) => Err(err.to_string()),
@@ -1515,11 +1484,9 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
             "BroadcastShardGroupRequest",
         )?;
         if let Some(message) = req.message.as_mut() {
-            if message.sender_id.is_empty() {
-                message.sender_id = self.actor_id.to_string();
-            }
+            message.sender_id = self.actor_id.to_string();
         }
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self.host_functions.broadcast_shard_group(&ctx, req).await {
             Ok(response) => Ok(Self::encode_proto(&response)),
             Err(err) => Err(err.to_string()),
@@ -1532,11 +1499,9 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
             "ReduceShardGroupRequest",
         )?;
         if let Some(map_function) = req.map_function.as_mut() {
-            if map_function.sender_id.is_empty() {
-                map_function.sender_id = self.actor_id.to_string();
-            }
+            map_function.sender_id = self.actor_id.to_string();
         }
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self.host_functions.reduce_shard_group(&ctx, req).await {
             Ok(response) => Ok(Self::encode_proto(&response)),
             Err(err) => Err(err.to_string()),
@@ -1549,11 +1514,9 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
             "AllReduceShardGroupRequest",
         )?;
         if let Some(map_function) = req.map_function.as_mut() {
-            if map_function.sender_id.is_empty() {
-                map_function.sender_id = self.actor_id.to_string();
-            }
+            map_function.sender_id = self.actor_id.to_string();
         }
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self.host_functions.all_reduce_shard_group(&ctx, req).await {
             Ok(response) => Ok(Self::encode_proto(&response)),
             Err(err) => Err(err.to_string()),
@@ -1565,7 +1528,7 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
             &request_data,
             "BarrierShardGroupRequest",
         )?;
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self.host_functions.barrier_shard_group(&ctx, req).await {
             Ok(response) => Ok(Self::encode_proto(&response)),
             Err(err) => Err(err.to_string()),
@@ -1574,7 +1537,7 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
 
     async fn spawn_actors(&mut self, request_data: Vec<u8>) -> Result<Vec<u8>, String> {
         let req = Self::decode_proto::<SpawnActorsRequest>(&request_data, "SpawnActorsRequest")?;
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self.host_functions.spawn_actors(&ctx, req).await {
             Ok(response) => Ok(Self::encode_proto(&response)),
             Err(err) => Err(err.to_string()),
@@ -1587,7 +1550,7 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
         metrics: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
         let metrics = Self::decode_proto::<ApplicationMetrics>(&metrics, "ApplicationMetrics")?;
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self
             .host_functions
             .merge_application_metrics(&ctx, &application_id, metrics)
@@ -1603,7 +1566,7 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
         application_id: String,
         node_id: String,
     ) -> Result<Vec<u8>, String> {
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self
             .host_functions
             .get_application_metrics(&ctx, &application_id, &node_id)
@@ -1619,7 +1582,7 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
         application_id: String,
         node_id: String,
     ) -> Result<Vec<u8>, String> {
-        let ctx = self.pg_context();
+        let ctx = self.make_context();
         match self
             .host_functions
             .get_application_status(&ctx, &application_id, &node_id)
@@ -1645,7 +1608,8 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
 #[async_trait::async_trait]
 impl plexspaces::actor::host_http::Host for SimpleHostImpl {
     /// Execute outbound HTTP request via named service link.
-    /// Delegates to HostFunctions::http_fetch which calls the OutboundHttpClient.
+    /// Delegates to HostFunctions::http_fetch which refuses links the application did not
+    /// declare, then calls the OutboundHttpClient.
     async fn http_fetch(
         &mut self,
         link_name: String,
@@ -1657,7 +1621,8 @@ impl plexspaces::actor::host_http::Host for SimpleHostImpl {
         let response = self
             .host_functions
             .http_fetch(&link_name, &method, &path_and_query, request)
-            .await?;
+            .await
+            .map_err(|err| err.to_string())?;
         Ok(Self::encode_proto(&HttpFetchResponse {
             request_id: ulid::Ulid::new().to_string(),
             status: response.status,
@@ -1679,6 +1644,8 @@ impl plexspaces::actor::host_http::Host for SimpleHostImpl {
 #[cfg(feature = "component-model")]
 #[async_trait::async_trait]
 impl plexspaces::actor::channels::Host for SimpleHostImpl {
+    // The WIT `ctx` string is ignored: the tenant and namespace of every channel call come from
+    // the actor's `HostFunctions` (injected at deploy time), never from the guest.
     async fn channel_send(
         &mut self,
         _ctx: String,
@@ -1686,19 +1653,12 @@ impl plexspaces::actor::channels::Host for SimpleHostImpl {
         msg_type: String,
         payload: plexspaces::actor::types::Payload,
     ) -> Result<plexspaces::actor::types::MessageId, plexspaces::actor::types::ActorError> {
-        metrics::counter!("plexspaces_wasm_channel_send_total", "channel" => channel_name.clone())
-            .increment(1);
-        match self
+        let result = self
             .host_functions
             .send_to_queue(&channel_name, &msg_type, payload)
-            .await
-        {
-            Ok(message_id) => Ok(message_id),
-            Err(e) => {
-                metrics::counter!("plexspaces_wasm_channel_send_errors_total", "channel" => channel_name.clone()).increment(1);
-                Err(format!("internal: {}", e))
-            }
-        }
+            .await;
+        channel_metrics::record_result(&self.host_functions, ChannelOperation::Send, &result);
+        result.map_err(|e| format!("internal: {}", e))
     }
 
     async fn channel_send_with_options(
@@ -1724,60 +1684,52 @@ impl plexspaces::actor::channels::Host for SimpleHostImpl {
         Option<plexspaces::actor::channels::ChannelMessage>,
         plexspaces::actor::types::ActorError,
     > {
-        metrics::counter!("plexspaces_wasm_channel_receive_total", "channel" => channel_name.clone()).increment(1);
-        match self
+        let result = self
             .host_functions
             .receive_from_queue(&channel_name, timeout_ms)
-            .await
-        {
-            Ok(Some((msg_type, payload))) => {
-                let message_id = ulid::Ulid::new().to_string();
-                Ok(Some(plexspaces::actor::channels::ChannelMessage {
-                    id: message_id,
-                    msg_type,
-                    payload,
-                    timestamp: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64,
-                    delivery_count: 1,
-                    headers: vec![],
-                }))
-            }
+            .await;
+        let outcome = match &result {
+            Ok(Some(_)) => ChannelOutcome::Success,
+            Ok(None) => ChannelOutcome::Empty,
+            Err(_) => ChannelOutcome::Error,
+        };
+        channel_metrics::record(&self.host_functions, ChannelOperation::Receive, outcome);
+        match result {
+            Ok(Some((msg_type, payload))) => Ok(Some(plexspaces::actor::channels::ChannelMessage {
+                id: ulid::Ulid::new().to_string(),
+                msg_type,
+                payload,
+                timestamp: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+                delivery_count: 1,
+                headers: vec![],
+            })),
             Ok(None) => Ok(None),
-            Err(e) => {
-                metrics::counter!("plexspaces_wasm_channel_receive_errors_total", "channel" => channel_name.clone()).increment(1);
-                Err(format!("internal: {}", e))
-            }
+            Err(e) => Err(format!("internal: {}", e)),
         }
     }
 
     async fn channel_ack(
         &mut self,
         _ctx: String,
-        channel_name: String,
-        message_id: plexspaces::actor::types::MessageId,
+        _channel_name: String,
+        _message_id: plexspaces::actor::types::MessageId,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
-        metrics::counter!("plexspaces_wasm_channel_ack_total", "channel" => channel_name.clone())
-            .increment(1);
-        tracing::debug!(channel = %channel_name, message_id = %message_id, "channel_ack (actor-world)");
-        Ok(())
+        channel_metrics::record(&self.host_functions, ChannelOperation::Ack, ChannelOutcome::Unsupported);
+        Err(format!("not-supported: {ACK_UNSUPPORTED}"))
     }
 
     async fn channel_nack(
         &mut self,
         _ctx: String,
-        channel_name: String,
-        message_id: plexspaces::actor::types::MessageId,
-        requeue: bool,
+        _channel_name: String,
+        _message_id: plexspaces::actor::types::MessageId,
+        _requeue: bool,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
-        metrics::counter!("plexspaces_wasm_channel_nack_total",
-            "channel" => channel_name.clone(),
-            "requeue" => requeue.to_string()
-        )
-        .increment(1);
-        tracing::debug!(channel = %channel_name, message_id = %message_id, requeue, "channel_nack (actor-world)");
-        Ok(())
+        channel_metrics::record(&self.host_functions, ChannelOperation::Nack, ChannelOutcome::Unsupported);
+        Err(format!("not-supported: {ACK_UNSUPPORTED}"))
     }
 
     async fn channel_publish(
@@ -1787,44 +1739,30 @@ impl plexspaces::actor::channels::Host for SimpleHostImpl {
         msg_type: String,
         payload: plexspaces::actor::types::Payload,
     ) -> Result<plexspaces::actor::types::MessageId, plexspaces::actor::types::ActorError> {
-        metrics::counter!("plexspaces_wasm_channel_publish_total", "channel" => channel_name.clone()).increment(1);
-        match self
+        let result = self
             .host_functions
             .publish_to_topic(&channel_name, &msg_type, payload)
-            .await
-        {
-            Ok(message_id) => Ok(message_id),
-            Err(e) => {
-                metrics::counter!("plexspaces_wasm_channel_publish_errors_total", "channel" => channel_name.clone()).increment(1);
-                Err(format!("internal: {}", e))
-            }
-        }
+            .await;
+        channel_metrics::record_result(&self.host_functions, ChannelOperation::Publish, &result);
+        result.map_err(|e| format!("internal: {}", e))
     }
 
     async fn channel_subscribe(
         &mut self,
         _ctx: String,
-        channel_name: String,
+        _channel_name: String,
         _filter: String,
     ) -> Result<String, plexspaces::actor::types::ActorError> {
-        metrics::counter!("plexspaces_wasm_channel_subscribe_total", "channel" => channel_name.clone()).increment(1);
-        // Push-based pub/sub streaming is not supported for actor-world components.
-        // WASM actors receive channel messages via channel_receive (queue polling model).
-        Err(
-            "not-implemented: use channel_receive for message consumption in actor-world"
-                .to_string(),
-        )
+        channel_metrics::record(&self.host_functions, ChannelOperation::Subscribe, ChannelOutcome::Unsupported);
+        Err(format!("not-supported: {SUBSCRIBE_UNSUPPORTED}"))
     }
 
     async fn channel_unsubscribe(
         &mut self,
         _subscription_id: String,
     ) -> Result<(), plexspaces::actor::types::ActorError> {
-        metrics::counter!("plexspaces_wasm_channel_unsubscribe_total").increment(1);
-        Err(
-            "not-implemented: use channel_receive for message consumption in actor-world"
-                .to_string(),
-        )
+        channel_metrics::record(&self.host_functions, ChannelOperation::Unsubscribe, ChannelOutcome::Unsupported);
+        Err(format!("not-supported: {SUBSCRIBE_UNSUPPORTED}"))
     }
 
     async fn channel_create(
@@ -1867,9 +1805,10 @@ impl plexspaces::actor::outbox::Host for SimpleHostImpl {
         conflict_resolution: String,
     ) -> Result<String, plexspaces::actor::types::ActorError> {
         let actor_id = self.actor_id.to_string();
+        let outbox = self.host_functions.outbox_scope()?;
         crate::outbox_host::outbox_dispatch_impl(
             self.host_functions.as_ref(),
-            &self.outbox_limiter,
+            &outbox,
             &self.outbox_retry_policy,
             &actor_id,
             &target_actor_ids,
@@ -1886,7 +1825,8 @@ impl plexspaces::actor::outbox::Host for SimpleHostImpl {
         _ctx: String,
         dispatcher_id: String,
     ) -> Result<String, plexspaces::actor::types::ActorError> {
-        Ok(crate::outbox_host::outbox_status_impl(&dispatcher_id, &self.outbox_limiter))
+        let outbox = self.host_functions.outbox_scope()?;
+        Ok(crate::outbox_host::outbox_status_impl(&dispatcher_id, &outbox))
     }
 }
 
@@ -1918,7 +1858,6 @@ pub fn is_simple_actor_component(component: &wasmtime::component::Component) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simple_component_host::plexspaces::actor::host_actor::Host as HostActorTrait;
     use crate::simple_component_host::plexspaces::actor::host_http::Host as HostHttpTrait;
     use crate::simple_component_host::plexspaces::actor::host_shard::Host as HostShardTrait;
     use async_trait::async_trait;
@@ -2040,6 +1979,7 @@ mod tests {
                     created_at: None,
                     metadata: HashMap::new(),
                     rebalance_status: None,
+                    barrier_rounds: HashMap::new(),
                 }),
             })
         }
@@ -2193,10 +2133,13 @@ mod tests {
         async fn barrier_shard_group(
             &self,
             _ctx: &RequestContext,
-            _req: BarrierShardGroupRequest,
+            req: BarrierShardGroupRequest,
         ) -> Result<plexspaces_proto::actor::v1::BarrierShardGroupResponse, String> {
             Ok(plexspaces_proto::actor::v1::BarrierShardGroupResponse {
                 request_id: ulid::Ulid::new().to_string(),
+                round: req.round.max(1),
+                arrived_shards: 1,
+                missing_shard_ids: Vec::new(),
                 shard_responses: vec![ShardQueryResponse {
                     request_id: ulid::Ulid::new().to_string(),
                     shard_id: 0,
@@ -2296,6 +2239,7 @@ mod tests {
                     application_id: application_id.to_string(),
                     name: application_id.to_string(),
                     tenant_id: String::new(),
+                    namespace: String::new(),
                     version: "1.0.0".to_string(),
                     status: 2,
                     deployed_at: None,
@@ -2342,6 +2286,10 @@ mod tests {
                 ],
                 body: request.body,
             })
+        }
+
+        fn link_allows_tenant(&self, _link_name: &str, _tenant_id: &str) -> bool {
+            true
         }
     }
 
@@ -2658,39 +2606,72 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn http_fetch_serializes_response() {
-        let host_functions = Arc::new(HostFunctions::with_all_services(
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(Arc::new(MockOutboundHttpClient)),
-            None, // shared_timer_pool
-        ));
-        let mut host = SimpleHostImpl::new(
+    /// A simple host whose application declared `declared_links` and whose node has the mock
+    /// outbound client.
+    fn http_host(declared_links: &[&str]) -> SimpleHostImpl {
+        let host_functions = Arc::new(
+            HostFunctions::with_all_services(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Arc::new(MockOutboundHttpClient)),
+                None, // shared_timer_pool
+            )
+            .with_allowed_service_links(declared_links.iter().map(|l| l.to_string()).collect()),
+        );
+        SimpleHostImpl::new(
             ActorId::new("leader", "test", "default", "node-a").unwrap(),
             host_functions,
             None,
-        );
+        )
+    }
+
+    async fn fetch(host: &mut SimpleHostImpl, link: &str) -> Result<Vec<u8>, String> {
+        host.http_fetch(
+            link.to_string(),
+            "POST".to_string(),
+            "/v1/current".to_string(),
+            HttpFetchRequest {
+                request_id: ulid::Ulid::new().to_string(),
+                headers: HashMap::from([("x-test".to_string(), "1".to_string())]),
+                body: b"request-body".to_vec(),
+            }
+            .encode_to_vec(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn http_fetch_rejects_a_link_the_application_did_not_declare() {
+        let mut host = http_host(&["weather-api"]);
+
+        let err = fetch(&mut host, "payments-api").await.unwrap_err();
+
+        assert_eq!(err, "service link 'payments-api' is not declared by this application");
+        // The declared link is still usable.
+        assert!(fetch(&mut host, "weather-api").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn http_fetch_with_no_declared_links_rejects_every_link() {
+        let mut host = http_host(&[]);
+
+        let err = fetch(&mut host, "weather-api").await.unwrap_err();
+
+        assert!(err.contains("not declared"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn http_fetch_serializes_response() {
+        let mut host = http_host(&["weather-api"]);
         let response = decode_proto_response::<HttpFetchResponse>(
-            host.http_fetch(
-                "weather-api".to_string(),
-                "POST".to_string(),
-                "/v1/current".to_string(),
-                HttpFetchRequest {
-                    request_id: ulid::Ulid::new().to_string(),
-                    headers: HashMap::from([("x-test".to_string(), "1".to_string())]),
-                    body: b"request-body".to_vec(),
-                }
-                .encode_to_vec(),
-            )
-            .await,
+            fetch(&mut host, "weather-api").await,
         );
         assert_eq!(response.status, 200);
         assert_eq!(
@@ -2707,6 +2688,50 @@ mod tests {
     {
         M::decode(response.expect("host call should succeed").as_slice())
             .expect("response should be valid protobuf")
+    }
+
+    #[cfg(feature = "component-model")]
+    #[tokio::test]
+    async fn test_actor_world_channel_ack_nack_and_subscribe_are_refused() {
+        use plexspaces::actor::channels::Host;
+
+        let service = Arc::new(plexspaces_channel::ChannelServiceImpl::new());
+        let hf = Arc::new(
+            HostFunctions::with_channel_service(service)
+                .with_tenant("tenant-1".to_string(), "ns-1".to_string()),
+        );
+        let mut host = SimpleHostImpl::new(
+            ActorId::new("test-actor", "test-type", "test-ns", "node-1").unwrap(),
+            hf,
+            None,
+        );
+
+        host.channel_send(String::new(), "jobs".to_string(), "job".to_string(), vec![7])
+            .await
+            .unwrap();
+        // timeout-ms = 0 polls; the message is consumed by the receive.
+        let message = host
+            .channel_receive(String::new(), "jobs".to_string(), 0)
+            .await
+            .unwrap()
+            .expect("message");
+        assert!(host
+            .channel_receive(String::new(), "jobs".to_string(), 0)
+            .await
+            .unwrap()
+            .is_none());
+
+        for refused in [
+            host.channel_ack(String::new(), "jobs".to_string(), message.id.clone()).await,
+            host.channel_nack(String::new(), "jobs".to_string(), message.id, true).await,
+            host.channel_unsubscribe("any".to_string()).await,
+        ] {
+            assert!(refused.unwrap_err().starts_with("not-supported"));
+        }
+        let subscribe = host
+            .channel_subscribe(String::new(), "events".to_string(), String::new())
+            .await;
+        assert!(subscribe.unwrap_err().starts_with("not-supported"));
     }
 
     #[cfg(feature = "component-model")]
@@ -2804,5 +2829,261 @@ mod tests {
         // A timer handle should have been spawned
         let handles = hf.timer_handles.lock().unwrap();
         assert_eq!(handles.len(), 1, "One timer should be spawned");
+    }
+
+    fn timer_host() -> (SimpleHostImpl, Arc<HostFunctions>) {
+        let sender = Arc::new(MockMessageSender) as Arc<dyn crate::MessageSender>;
+        let hf = Arc::new(HostFunctions::with_message_sender(sender));
+        let host = SimpleHostImpl::new(
+            ActorId::new("test-actor", "test-type", "test-ns", "node-1").unwrap(),
+            hf.clone(),
+            None,
+        );
+        (host, hf)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_after_ids_are_unique_even_within_the_same_instant() {
+        use plexspaces::actor::host_actor::Host;
+        let (mut host, _hf) = timer_host();
+
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let id = host.send_after(1_000, "tick".to_string(), vec![]).await.unwrap();
+            assert!(ids.insert(id), "timer ids must not collide");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_after_rejects_a_delay_beyond_the_maximum() {
+        use plexspaces::actor::host_actor::Host;
+        let (mut host, hf) = timer_host();
+
+        let err = host
+            .send_after(crate::host_functions::MAX_TIMER_DELAY_MS + 1, "tick".to_string(), vec![])
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("exceeds the maximum"), "got: {err}");
+        assert_eq!(hf.timer_handles.lock().unwrap().len(), 0, "no task was spawned");
+        // The maximum itself is accepted.
+        assert!(host
+            .send_after(crate::host_functions::MAX_TIMER_DELAY_MS, "tick".to_string(), vec![])
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_after_bounds_pending_timers_and_frees_slots_when_they_fire() {
+        use plexspaces::actor::host_actor::Host;
+        let (mut host, hf) = timer_host();
+        let limit = crate::host_functions::MAX_PENDING_TIMERS_PER_ACTOR;
+
+        for _ in 0..limit {
+            host.send_after(60_000, "tick".to_string(), vec![]).await.unwrap();
+        }
+        let err = host
+            .send_after(60_000, "tick".to_string(), vec![])
+            .await
+            .unwrap_err();
+        assert!(err.contains("too many pending timers"), "got: {err}");
+
+        // Let every timer fire (virtual time) and wait for the tasks to finish.
+        tokio::time::advance(std::time::Duration::from_millis(60_000)).await;
+        let handles: Vec<_> = hf.timer_handles.lock().unwrap().drain(..).collect();
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        assert!(
+            host.send_after(60_000, "tick".to_string(), vec![]).await.is_ok(),
+            "fired timers release their slots"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_timers_release_their_slots() {
+        use plexspaces::actor::host_actor::Host;
+        let (mut host, hf) = timer_host();
+        let limit = crate::host_functions::MAX_PENDING_TIMERS_PER_ACTOR;
+        for _ in 0..limit {
+            host.send_after(60_000, "tick".to_string(), vec![]).await.unwrap();
+        }
+
+        hf.cancel_all_timers();
+        // An aborted task is dropped when the scheduler next polls it.
+        tokio::task::yield_now().await;
+
+        assert!(host.send_after(60_000, "tick".to_string(), vec![]).await.is_ok());
+    }
+
+    /// Records the `sender_id` of the message each shard-group call carries.
+    #[derive(Default)]
+    struct SenderRecorder {
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SenderRecorder {
+        fn record(&self, message: &Option<Message>) {
+            let sender = message.as_ref().map(|m| m.sender_id.clone()).unwrap_or_default();
+            self.seen.lock().unwrap().push(sender);
+        }
+    }
+
+    #[async_trait]
+    impl crate::MessageSender for SenderRecorder {
+        async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn ask(&self, _: &str, _: &str, _: &str, _: Vec<u8>, _: u64) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+
+        async fn spawn_actor(
+            &self,
+            _: &str,
+            _: &str,
+            _: String,
+            _: Vec<(String, String)>,
+            _: Option<String>,
+        ) -> Result<String, String> {
+            Err("not used".to_string())
+        }
+
+        async fn stop_actor(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+
+        async fn link_actor(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+
+        async fn unlink_actor(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+
+        async fn monitor_actor(&self, _: &str, _: &str) -> Result<u64, String> {
+            Err("not used".to_string())
+        }
+
+        async fn demonitor_actor(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
+            Err("not used".to_string())
+        }
+
+        async fn bulk_update_shard_group(
+            &self,
+            _ctx: &RequestContext,
+            req: plexspaces_proto::actor::v1::BulkUpdateShardGroupRequest,
+        ) -> Result<plexspaces_proto::actor::v1::BulkUpdateShardGroupResponse, String> {
+            for update in req.updates.values() {
+                self.record(&Some(update.clone()));
+            }
+            Ok(Default::default())
+        }
+
+        async fn map_shard_group(
+            &self,
+            _ctx: &RequestContext,
+            req: MapShardGroupRequest,
+        ) -> Result<MapShardGroupResponse, String> {
+            self.record(&req.map_function);
+            Ok(Default::default())
+        }
+
+        async fn scatter_gather(
+            &self,
+            _ctx: &RequestContext,
+            req: ScatterGatherRequest,
+        ) -> Result<ScatterGatherResponse, String> {
+            self.record(&req.query);
+            Ok(Default::default())
+        }
+
+        async fn broadcast_shard_group(
+            &self,
+            _ctx: &RequestContext,
+            req: BroadcastShardGroupRequest,
+        ) -> Result<plexspaces_proto::actor::v1::BroadcastShardGroupResponse, String> {
+            self.record(&req.message);
+            Ok(Default::default())
+        }
+
+        async fn reduce_shard_group(
+            &self,
+            _ctx: &RequestContext,
+            req: ReduceShardGroupRequest,
+        ) -> Result<plexspaces_proto::actor::v1::ReduceShardGroupResponse, String> {
+            self.record(&req.map_function);
+            Ok(Default::default())
+        }
+
+        async fn all_reduce_shard_group(
+            &self,
+            _ctx: &RequestContext,
+            req: plexspaces_proto::actor::v1::AllReduceShardGroupRequest,
+        ) -> Result<plexspaces_proto::actor::v1::AllReduceShardGroupResponse, String> {
+            self.record(&req.map_function);
+            Ok(Default::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn shard_group_calls_always_carry_the_actors_own_sender_id() {
+        use plexspaces_proto::actor::v1::{AllReduceShardGroupRequest, BulkUpdateShardGroupRequest};
+        let recorder = Arc::new(SenderRecorder::default());
+        let hf = Arc::new(HostFunctions::with_message_sender(
+            recorder.clone() as Arc<dyn crate::MessageSender>
+        ));
+        let actor_id = ActorId::new("leader", "test", "default", "node-a").unwrap();
+        let mut host = SimpleHostImpl::new(actor_id.clone(), hf, None);
+        let spoofed = || {
+            Some(Message {
+                sender_id: "victim//other::tenant-b-ns@node-b".to_string(),
+                ..Default::default()
+            })
+        };
+
+        host.map_shard_group(
+            MapShardGroupRequest { map_function: spoofed(), ..Default::default() }.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+        host.scatter_gather(
+            ScatterGatherRequest { query: spoofed(), ..Default::default() }.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+        host.broadcast_shard_group(
+            BroadcastShardGroupRequest { message: spoofed(), ..Default::default() }.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+        host.reduce_shard_group(
+            ReduceShardGroupRequest { map_function: spoofed(), ..Default::default() }.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+        host.all_reduce_shard_group(
+            AllReduceShardGroupRequest { map_function: spoofed(), ..Default::default() }
+                .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+        host.bulk_update_shard_group(
+            BulkUpdateShardGroupRequest {
+                updates: HashMap::from([("0".to_string(), spoofed().unwrap())]),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+        .await
+        .unwrap();
+
+        let seen = recorder.seen.lock().unwrap();
+        assert_eq!(seen.len(), 6, "every call reached the sender");
+        for sender_id in seen.iter() {
+            assert_eq!(sender_id, &actor_id.to_string());
+        }
     }
 }

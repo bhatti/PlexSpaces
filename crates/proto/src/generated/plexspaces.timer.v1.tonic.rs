@@ -240,8 +240,6 @@ pub mod timer_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /** List all reminders for an actor
-*/
         pub async fn list_reminders(
             &mut self,
             request: impl tonic::IntoRequest<super::ListRemindersRequest>,
@@ -323,8 +321,6 @@ pub mod timer_service_server {
             tonic::Response<super::ListTimersResponse>,
             tonic::Status,
         >;
-        /** List all reminders for an actor
-*/
         async fn list_reminders(
             &self,
             request: tonic::Request<super::ListRemindersRequest>,

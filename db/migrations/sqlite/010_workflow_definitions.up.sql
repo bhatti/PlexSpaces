@@ -10,8 +10,11 @@ CREATE TABLE IF NOT EXISTS workflow_definitions (
     definition_proto BLOB NOT NULL,
     created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
     updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
-    PRIMARY KEY (id, version)
+    PRIMARY KEY (tenant_id, namespace, id, version)
 );
 CREATE INDEX IF NOT EXISTS idx_workflow_definitions_name ON workflow_definitions(name);
 CREATE INDEX IF NOT EXISTS idx_workflow_definitions_created ON workflow_definitions(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_workflow_definitions_tenant ON workflow_definitions(tenant_id, namespace);
+-- Keyset paging of list_definitions (ORDER BY id, version within a scope) and
+-- list_definition_versions (ORDER BY version within one id) is served by the primary key
+-- (tenant_id, namespace, id, version): SQLite compares text in byte order, so no further index
+-- and no collation are needed. (PostgreSQL needs COLLATE "C" indexes; see its migration.)

@@ -30,9 +30,12 @@
 //! - Check existence
 //! - Error handling (invalid patterns, not found, etc.)
 
+use plexspaces_common::NO_AUTH_TENANT_ID;
+use plexspaces_actor::ServiceLocator;
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::{common::v1::Empty, tuplespace::v1::*, TupleSpaceService};
 use plexspaces_services::tuple_service::TupleSpaceServiceImpl;
+use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_tuplespace::{
     Pattern, PatternField, Tuple as InternalTuple, TupleField as InternalTupleField,
 };
@@ -96,9 +99,11 @@ fn create_exact_pattern(values: Vec<tuple_field::Value>) -> ProtoTuple {
 
 #[tokio::test]
 async fn test_write_tuple_via_grpc() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-1")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -128,20 +133,22 @@ async fn test_write_tuple_via_grpc() {
         PatternField::Exact(InternalTupleField::Integer(2)),
         PatternField::Exact(InternalTupleField::Integer(3)),
     ]);
-    let tuplespace = node
-        .service_locator()
-        .get_tuplespace_provider()
+    let tuplespace: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node.service_locator()
+        .get_tuplespace_factory()
         .await
-        .unwrap();
+        .unwrap()
+        .space(NO_AUTH_TENANT_ID, "");
     let found: Vec<InternalTuple> = tuplespace.read(&pattern).await.unwrap();
     assert!(!found.is_empty());
 }
 
 #[tokio::test]
 async fn test_read_tuple_via_grpc() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-2")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -152,11 +159,11 @@ async fn test_read_tuple_via_grpc() {
         InternalTupleField::Integer(10),
         InternalTupleField::String("test".to_string()),
     ]);
-    let tuplespace = node
-        .service_locator()
-        .get_tuplespace_provider()
+    let tuplespace: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node.service_locator()
+        .get_tuplespace_factory()
         .await
-        .unwrap();
+        .unwrap()
+        .space(NO_AUTH_TENANT_ID, "");
     let _: Result<(), _> = tuplespace.write(tuple).await;
 
     let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
@@ -192,20 +199,22 @@ async fn test_read_tuple_via_grpc() {
         PatternField::Exact(InternalTupleField::Integer(10)),
         PatternField::Wildcard,
     ]);
-    let tuplespace = node
-        .service_locator()
-        .get_tuplespace_provider()
+    let tuplespace: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node.service_locator()
+        .get_tuplespace_factory()
         .await
-        .unwrap();
+        .unwrap()
+        .space(NO_AUTH_TENANT_ID, "");
     let still_there: Vec<InternalTuple> = tuplespace.read(&verify_pattern).await.unwrap();
     assert!(!still_there.is_empty());
 }
 
 #[tokio::test]
 async fn test_take_tuple_via_grpc() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-3")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -215,11 +224,11 @@ async fn test_take_tuple_via_grpc() {
         InternalTupleField::Integer(20),
         InternalTupleField::String("remove-me".to_string()),
     ]);
-    let tuplespace = node
-        .service_locator()
-        .get_tuplespace_provider()
+    let tuplespace: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node.service_locator()
+        .get_tuplespace_factory()
         .await
-        .unwrap();
+        .unwrap()
+        .space(NO_AUTH_TENANT_ID, "");
     let _: Result<(), _> = tuplespace.write(tuple).await;
 
     let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
@@ -254,23 +263,25 @@ async fn test_take_tuple_via_grpc() {
         PatternField::Exact(InternalTupleField::Integer(20)),
         PatternField::Wildcard,
     ]);
-    let tuplespace = node
-        .service_locator()
-        .get_tuplespace_provider()
+    let tuplespace: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node.service_locator()
+        .get_tuplespace_factory()
         .await
-        .unwrap();
+        .unwrap()
+        .space(NO_AUTH_TENANT_ID, "");
     let remaining: Vec<InternalTuple> = tuplespace.read(&verify_pattern).await.unwrap();
     assert!(remaining.is_empty());
 }
 
 #[tokio::test]
 async fn test_tuplespace_service_does_not_use_internal_context() {
+    let test_db = TestDb::new();
     // Test that TupleSpace service methods do NOT fallback to RequestContext::internal()
     // Even when auth is disabled, we should use defaults from NodeConfig, not internal()
     // This ensures tenant isolation - operations must have valid tenant context
 
     let node = Arc::new(
         NodeBuilder::new("test-node-context")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -278,7 +289,7 @@ async fn test_tuplespace_service_does_not_use_internal_context() {
     let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
 
     // Create request with valid tenant context (using defaults when auth disabled)
-    let mut request = Request::new(WriteRequest {
+    let request = Request::new(WriteRequest {
         request_id: ulid::Ulid::new().to_string(),
         tuples: vec![create_int_tuple(vec![1, 2, 3])],
         transaction_id: String::new(),
@@ -305,11 +316,11 @@ async fn test_tuplespace_service_does_not_use_internal_context() {
         PatternField::Exact(InternalTupleField::Integer(2)),
         PatternField::Exact(InternalTupleField::Integer(3)),
     ]);
-    let tuplespace = node
-        .service_locator()
-        .get_tuplespace_provider()
+    let tuplespace: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node.service_locator()
+        .get_tuplespace_factory()
         .await
-        .unwrap();
+        .unwrap()
+        .space(NO_AUTH_TENANT_ID, "");
     let found: Vec<InternalTuple> = tuplespace.read(&pattern).await.unwrap();
     assert!(
         !found.is_empty(),
@@ -319,9 +330,11 @@ async fn test_tuplespace_service_does_not_use_internal_context() {
 
 #[tokio::test]
 async fn test_count_tuples_via_grpc() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-4")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -333,11 +346,11 @@ async fn test_count_tuples_via_grpc() {
             InternalTupleField::String("sensor".to_string()),
             InternalTupleField::Integer(i),
         ]);
-        let tuplespace = node
-            .service_locator()
-            .get_tuplespace_provider()
-            .await
-            .unwrap();
+        let tuplespace: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node.service_locator()
+        .get_tuplespace_factory()
+        .await
+        .unwrap()
+        .space(NO_AUTH_TENANT_ID, "");
         let _: Result<(), _> = tuplespace.write(tuple).await;
     }
 
@@ -367,9 +380,11 @@ async fn test_count_tuples_via_grpc() {
 
 #[tokio::test]
 async fn test_exists_tuples_via_grpc() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-5")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -380,11 +395,11 @@ async fn test_exists_tuples_via_grpc() {
         InternalTupleField::String("timeout".to_string()),
         InternalTupleField::Integer(30),
     ]);
-    let tuplespace = node
-        .service_locator()
-        .get_tuplespace_provider()
+    let tuplespace: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node.service_locator()
+        .get_tuplespace_factory()
         .await
-        .unwrap();
+        .unwrap()
+        .space(NO_AUTH_TENANT_ID, "");
     let _: Result<(), _> = tuplespace.write(tuple).await;
 
     let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
@@ -428,20 +443,22 @@ async fn test_exists_tuples_via_grpc() {
 
 #[tokio::test]
 async fn test_read_with_wildcard_pattern() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-6")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
     );
 
     // Write tuples
-    let tuplespace = node
-        .service_locator()
-        .get_tuplespace_provider()
+    let tuplespace: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node.service_locator()
+        .get_tuplespace_factory()
         .await
-        .unwrap();
+        .unwrap()
+        .space(NO_AUTH_TENANT_ID, "");
     let _: Result<(), _> = tuplespace
         .write(InternalTuple::new(vec![
             InternalTupleField::String("user".to_string()),
@@ -496,9 +513,11 @@ async fn test_read_with_wildcard_pattern() {
 
 #[tokio::test]
 async fn test_read_no_match() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-7")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -532,9 +551,11 @@ async fn test_read_no_match() {
 
 #[tokio::test]
 async fn test_write_multiple_tuples() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-8")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -569,9 +590,11 @@ async fn test_write_multiple_tuples() {
 
 #[tokio::test]
 async fn test_write_with_missing_template() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-9")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -603,9 +626,11 @@ async fn test_write_with_missing_template() {
 
 #[tokio::test]
 async fn test_take_with_missing_template() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-10a")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -637,9 +662,11 @@ async fn test_take_with_missing_template() {
 
 #[tokio::test]
 async fn test_count_with_missing_template() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-10b")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -667,9 +694,11 @@ async fn test_count_with_missing_template() {
 
 #[tokio::test]
 async fn test_exists_with_missing_template() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-10c")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
@@ -696,20 +725,22 @@ async fn test_exists_with_missing_template() {
 
 #[tokio::test]
 async fn test_clear_tuplespace() {
+    let test_db = TestDb::new();
     // Setup
     let node = Arc::new(
         NodeBuilder::new("test-node-10")
+            .with_shared_db_connection_string(test_db.url())
             .with_auth_disabled()
             .build()
             .await,
     );
 
     // Write tuples
-    let tuplespace = node
-        .service_locator()
-        .get_tuplespace_provider()
+    let tuplespace: std::sync::Arc<dyn plexspaces_tuplespace::TupleSpaceProvider> = node.service_locator()
+        .get_tuplespace_factory()
         .await
-        .unwrap();
+        .unwrap()
+        .space(NO_AUTH_TENANT_ID, "");
     for i in 0..3 {
         let _: Result<(), _> = tuplespace
             .write(InternalTuple::new(vec![InternalTupleField::Integer(i)]))
@@ -731,21 +762,86 @@ async fn test_clear_tuplespace() {
     assert!(remaining.is_empty());
 }
 
-/*
- * TODO: Barrier synchronization tests removed - barrier() gRPC RPC was intentionally removed
- *
- * These tests need to be reimplemented using TupleSpace primitives (write + count + watch)
- * instead of the removed barrier() gRPC RPC.
- *
- * See docs/BARRIER_RPC_REMOVAL.md for migration guide and rationale.
- *
- * The LOCAL TupleSpace already has barrier() helper at crates/tuplespace/src/mod.rs:812
- * that uses primitives internally.
- *
- * Tests that were commented out:
- * - test_barrier_wait_all_arrive()
- * - test_barrier_timeout()
- * - test_multi_barrier()
- * - test_barrier_validation()
- * - test_concurrent_barriers_same_name()
- */
+/// Tags a request with the caller's tenant and namespace, as the auth interceptor would.
+fn as_tenant<T>(mut request: Request<T>, tenant: &str, namespace: &str) -> Request<T> {
+    request
+        .metadata_mut()
+        .insert("x-tenant-id", tenant.parse().unwrap());
+    request
+        .metadata_mut()
+        .insert("x-namespace", namespace.parse().unwrap());
+    request
+}
+
+/// A node whose tuple spaces persist in a SQLite file shared through `RuntimeConfig.db`.
+async fn node_with_persistent_tuplespace(node_id: &str, db_path: &std::path::Path) -> Node {
+    use plexspaces_proto::node::v1::{ReleaseSpec, RuntimeConfig};
+    use plexspaces_proto::storage::v1::{
+        SharedDbConfig, StorageProvider, StorageProviderConfig,
+    };
+
+    NodeBuilder::new(node_id)
+        .with_auth_disabled()
+        .with_release_spec(ReleaseSpec {
+            runtime: Some(RuntimeConfig {
+                db: Some(SharedDbConfig {
+                    connection_string: format!("sqlite://{}?mode=rwc", db_path.display()),
+                    auto_migrate: true,
+                    ..Default::default()
+                }),
+                tuplespace_provider: Some(StorageProviderConfig {
+                    provider: StorageProvider::StorageProviderSqlite as i32,
+                    config: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .build()
+        .await
+}
+
+fn read_all_request() -> ReadRequest {
+    ReadRequest {
+        template: Some(create_exact_pattern(vec![tuple_field::Value::Wildcard(true)])),
+        timeout: None,
+        blocking: false,
+        take: false,
+        max_results: 10,
+        transaction_id: String::new(),
+        spatial_filter: None,
+        request_id: ulid::Ulid::new().to_string(),
+    }
+}
+
+#[tokio::test]
+async fn test_persistent_tuplespace_survives_restart_and_isolates_tenants() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("plexspaces.db");
+
+    let first = node_with_persistent_tuplespace("persist-node-1", &db_path).await;
+    let service = TupleSpaceServiceImpl::new(first.service_locator().clone());
+    service
+        .write(as_tenant(
+            Request::new(WriteRequest {
+                request_id: ulid::Ulid::new().to_string(),
+                tuples: vec![create_int_tuple(vec![7])],
+                transaction_id: String::new(),
+            }),
+            "tenant-a",
+            "ns",
+        ))
+        .await
+        .unwrap();
+    drop(service);
+    drop(first);
+
+    let second = node_with_persistent_tuplespace("persist-node-2", &db_path).await;
+    let service = TupleSpaceServiceImpl::new(second.service_locator().clone());
+    let read_as = |tenant: &'static str| {
+        service.read(as_tenant(Request::new(read_all_request()), tenant, "ns"))
+    };
+
+    assert_eq!(read_as("tenant-a").await.unwrap().into_inner().tuples.len(), 1);
+    assert!(read_as("tenant-b").await.unwrap().into_inner().tuples.is_empty());
+}

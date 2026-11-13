@@ -813,7 +813,6 @@ message SendHeartbeatRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   string node_id = 2 [(google.api.field_behavior) = REQUIRED];
   NodeCapacity capacity = 3;
-  map<string, double> metrics = 4;
 }
 
 // SendHeartbeat response

@@ -17,18 +17,15 @@
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
 //! Core actor types: Actor trait, BehaviorContext, BehaviorType, BehaviorError, ActorError.
-//!
-//! These were previously defined inline in `plexspaces_actor::lib.rs`. Moved here during
-//! Phase 9 (merge core into actor).
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::actor_context::ActorContext;
-use crate::actor_id::ActorId;
-use crate::exit_reason::{ExitAction, ExitReason};
-use crate::journal_storage::JournalError;
+use plexspaces_service_traits::ActorId;
+use crate::{ExitAction, ExitReason};
+use plexspaces_service_traits::JournalError;
 use plexspaces_proto::common::v1::Message;
 use plexspaces_service_traits::ActorRef;
 
@@ -66,7 +63,7 @@ pub trait Actor: Send + Sync {
         _from: &ActorId,
         _reason: &ExitReason,
     ) -> Result<ExitAction, ActorError> {
-        Ok(ExitAction::Propagate)
+        Ok(ExitAction::ExitActionPropagate)
     }
 
     /// Cleanup before actor stops
@@ -169,6 +166,11 @@ pub enum BehaviorError {
     /// Processing error
     #[error("Processing error: {0}")]
     ProcessingError(String),
+    /// The runtime instance behind the behavior can no longer run (for example a WASM component
+    /// instance that trapped). The actor terminates so a supervisor can restart it with a fresh
+    /// instance instead of feeding more messages to a dead one.
+    #[error("Instance poisoned: {0}")]
+    InstancePoisoned(String),
 }
 
 impl BehaviorError {
@@ -180,6 +182,7 @@ impl BehaviorError {
             BehaviorError::UnsupportedMessage => BehaviorErrorCode::BehaviorErrorUnsupportedMessage,
             BehaviorError::TransitionFailed(_) => BehaviorErrorCode::BehaviorErrorTransitionFailed,
             BehaviorError::ProcessingError(_) => BehaviorErrorCode::BehaviorErrorProcessingError,
+            BehaviorError::InstancePoisoned(_) => BehaviorErrorCode::BehaviorErrorInstancePoisoned,
         }
     }
 }
@@ -241,5 +244,25 @@ impl ActorError {
 impl From<JournalError> for ActorError {
     fn from(e: JournalError) -> Self {
         ActorError::JournalError(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plexspaces_proto::actor::v1::BehaviorErrorCode;
+
+    #[test]
+    fn every_behavior_error_maps_to_its_own_proto_code() {
+        let cases = [
+            (BehaviorError::HandlerNotFound("x".into()), BehaviorErrorCode::BehaviorErrorHandlerNotFound),
+            (BehaviorError::UnsupportedMessage, BehaviorErrorCode::BehaviorErrorUnsupportedMessage),
+            (BehaviorError::TransitionFailed("x".into()), BehaviorErrorCode::BehaviorErrorTransitionFailed),
+            (BehaviorError::ProcessingError("x".into()), BehaviorErrorCode::BehaviorErrorProcessingError),
+            (BehaviorError::InstancePoisoned("x".into()), BehaviorErrorCode::BehaviorErrorInstancePoisoned),
+        ];
+        for (error, code) in cases {
+            assert_eq!(error.code(), code, "{error}");
+        }
     }
 }

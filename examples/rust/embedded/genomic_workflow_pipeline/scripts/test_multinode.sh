@@ -2,7 +2,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
-# Test genomic-workflow-pipeline in multi-node Docker Compose cluster
+# test_multinode.sh - build the image, run the four-worker docker-compose cluster until a
+# container exits, then aggregate reads, variants and granularity ratio from the worker logs.
+#
+# Usage:   ./scripts/test_multinode.sh
+# Example: ./scripts/test_multinode.sh
+# Prerequisites: Docker with docker-compose, bc, and the example's docker-compose.yml. Deletes
+# and recreates the example's results/ directory; runs docker-compose down at the end.
 
 set -e
 

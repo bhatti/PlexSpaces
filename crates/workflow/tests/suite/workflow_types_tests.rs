@@ -29,10 +29,33 @@
 //!
 //! Total: 41 tests
 
+use super::paged::full_history;
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_workflow::*;
 use serde_json::json;
-use std::time::{Duration, Instant};
+use plexspaces_test_utils::wait::{run_in_virtual_time, wait_until, HANG_GUARD};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// Starts the execution of `definition_id` (version 1.0) and returns its id with how long it
+/// took. Branches and items are polled inside the execution's own future,
+/// so there are no tasks to count any more: the tests below bound the duration from BELOW only
+/// (a lower bound cannot be flaky: a delay lasts at least its length), and the runner tests
+/// (`runner/tests.rs`) prove the concurrency itself deterministically by parking the branches.
+async fn start_timed(
+    storage: &Arc<dyn WorkflowStorage>,
+    ctx: &RequestContext,
+    definition_id: &str,
+) -> Result<(String, Duration), Box<dyn std::error::Error>> {
+    let begun = Instant::now();
+    let execution_id = tokio::time::timeout(
+        HANG_GUARD,
+        WorkflowExecutor::start_execution(storage, ctx, definition_id, "1.0", json!({})),
+    )
+    .await??;
+    Ok((execution_id, begun.elapsed()))
+}
 
 // =============================================================================
 // SIGNAL WORKFLOW TESTS (from signal_workflow_test.rs - 7 tests)
@@ -40,7 +63,7 @@ use std::time::{Duration, Instant};
 
 #[tokio::test]
 async fn test_signal_immediate_resolution() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -56,7 +79,7 @@ async fn test_signal_immediate_resolution() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "wait-signal",
                 "Wait for Signal",
@@ -65,7 +88,7 @@ async fn test_signal_immediate_resolution() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "finish",
                 "Finish",
@@ -74,7 +97,7 @@ async fn test_signal_immediate_resolution() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -90,11 +113,11 @@ async fn test_signal_immediate_resolution() -> Result<(), Box<dyn std::error::Er
         .await?;
 
     storage
-        .send_signal(&execution_id, "approval", json!({"approved": true}))
+        .send_signal(&ctx, &execution_id, "approval", json!({"approved": true}))
         .await?;
 
     storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
     WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id).await?;
 
@@ -104,7 +127,7 @@ async fn test_signal_immediate_resolution() -> Result<(), Box<dyn std::error::Er
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let signal_exec = history
         .iter()
         .find(|s| s.step_id == "wait-signal")
@@ -121,7 +144,7 @@ async fn test_signal_immediate_resolution() -> Result<(), Box<dyn std::error::Er
 
 #[tokio::test]
 async fn test_signal_timeout() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -136,31 +159,29 @@ async fn test_signal_timeout() -> Result<(), Box<dyn std::error::Error>> {
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let start = std::time::Instant::now();
-    let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "signal-timeout", "1.0", json!({}))
-            .await?;
-    let elapsed = start.elapsed();
+    // The timeout elapses in virtual time
+    let start = Instant::now();
+    let execution_id = run_in_virtual_time(WorkflowExecutor::start_execution(
+        &storage,
+        &ctx,
+        "signal-timeout",
+        "1.0",
+        json!({}),
+    ))
+    .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
         execution.execution_status(),
         ExecutionStatus::ExecutionStatusFailed
     );
-
     assert!(
-        elapsed >= Duration::from_millis(90),
-        "Expected at least 90ms timeout, got {}ms",
-        elapsed.as_millis()
-    );
-    assert!(
-        elapsed < Duration::from_millis(200),
-        "Expected less than 200ms, got {}ms",
-        elapsed.as_millis()
+        start.elapsed() >= Duration::from_millis(100),
+        "the step failed before its timeout"
     );
 
     Ok(())
@@ -168,7 +189,7 @@ async fn test_signal_timeout() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_signal_delayed_resolution() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -179,11 +200,12 @@ async fn test_signal_delayed_resolution() -> Result<(), Box<dyn std::error::Erro
             "wait-signal",
             "Wait for Signal",
             StepType::StepTypeSignal,
-            json!({"signal_name": "payment-complete", "timeout_ms": 2000}),
+            // No timeout: the step ends with the signal, however long the test machine takes
+            json!({"signal_name": "payment-complete"}),
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -197,27 +219,38 @@ async fn test_signal_delayed_resolution() -> Result<(), Box<dyn std::error::Erro
         )
         .await?;
 
-    let storage_clone = storage.clone();
-    let exec_id_clone = execution_id.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let _ = storage_clone
+    storage
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
+        .await?;
+
+    // The signal is sent once the signal step has started, so it arrives while the step waits
+    let sender = async {
+        let started = wait_until(HANG_GUARD, || async {
+            full_history(&*storage, &ctx, &execution_id)
+                .await
+                .is_ok_and(|history| !history.is_empty())
+        })
+        .await;
+        assert!(started, "the signal step never started");
+        storage
             .send_signal(
-                &exec_id_clone,
+                &ctx,
+                &execution_id,
                 "payment-complete",
                 json!({"amount": 100, "status": "success"}),
             )
-            .await;
-    });
+            .await
+    };
+    // The step's poll delays elapse in virtual time, and the run is bounded by it
+    let (result, sent) = run_in_virtual_time(async {
+        tokio::join!(
+            WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id),
+            sender
+        )
+    })
+    .await;
 
-    let start = std::time::Instant::now();
-    storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusRunning)
-        .await?;
-
-    let result = WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id).await;
-    let elapsed = start.elapsed();
-
+    sent?;
     assert!(result.is_ok(), "Execution should succeed");
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -225,24 +258,16 @@ async fn test_signal_delayed_resolution() -> Result<(), Box<dyn std::error::Erro
         execution.execution_status(),
         ExecutionStatus::ExecutionStatusCompleted
     );
-
-    assert!(
-        elapsed >= Duration::from_millis(40),
-        "Expected at least 40ms wait, got {}ms",
-        elapsed.as_millis()
-    );
-    assert!(
-        elapsed < Duration::from_millis(150),
-        "Expected less than 150ms, got {}ms",
-        elapsed.as_millis()
-    );
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
+    let output = history[0].output_value().expect("the signal step has output");
+    assert_eq!(output.get("amount").and_then(|v| v.as_u64()), Some(100));
 
     Ok(())
 }
 
 #[tokio::test]
 async fn test_signal_with_payload() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -258,7 +283,7 @@ async fn test_signal_with_payload() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "process-approval",
                 "Process Approval",
@@ -267,7 +292,7 @@ async fn test_signal_with_payload() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -284,6 +309,7 @@ async fn test_signal_with_payload() -> Result<(), Box<dyn std::error::Error>> {
 
     storage
         .send_signal(
+            &ctx,
             &execution_id,
             "approval",
             json!({
@@ -295,7 +321,7 @@ async fn test_signal_with_payload() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
     WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id).await?;
 
@@ -305,7 +331,7 @@ async fn test_signal_with_payload() -> Result<(), Box<dyn std::error::Error>> {
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let signal_exec = history
         .iter()
         .find(|s| s.step_id == "wait-approval")
@@ -328,7 +354,7 @@ async fn test_signal_with_payload() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_multiple_signals_in_sequence() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -344,7 +370,7 @@ async fn test_multiple_signals_in_sequence() -> Result<(), Box<dyn std::error::E
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "wait-payment",
                 "Wait for Payment",
@@ -353,7 +379,7 @@ async fn test_multiple_signals_in_sequence() -> Result<(), Box<dyn std::error::E
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "finish",
                 "Finish",
@@ -362,7 +388,7 @@ async fn test_multiple_signals_in_sequence() -> Result<(), Box<dyn std::error::E
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -378,14 +404,14 @@ async fn test_multiple_signals_in_sequence() -> Result<(), Box<dyn std::error::E
         .await?;
 
     storage
-        .send_signal(&execution_id, "approval", json!({"approved": true}))
+        .send_signal(&ctx, &execution_id, "approval", json!({"approved": true}))
         .await?;
     storage
-        .send_signal(&execution_id, "payment", json!({"paid": true}))
+        .send_signal(&ctx, &execution_id, "payment", json!({"paid": true}))
         .await?;
 
     storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
     WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id).await?;
 
@@ -395,7 +421,7 @@ async fn test_multiple_signals_in_sequence() -> Result<(), Box<dyn std::error::E
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
     assert!(step_ids.contains(&"wait-approval".to_string()));
     assert!(step_ids.contains(&"wait-payment".to_string()));
@@ -406,7 +432,7 @@ async fn test_multiple_signals_in_sequence() -> Result<(), Box<dyn std::error::E
 
 #[tokio::test]
 async fn test_signal_no_timeout() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -421,7 +447,7 @@ async fn test_signal_no_timeout() -> Result<(), Box<dyn std::error::Error>> {
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -436,11 +462,11 @@ async fn test_signal_no_timeout() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     storage
-        .send_signal(&execution_id, "notification", json!({"message": "done"}))
+        .send_signal(&ctx, &execution_id, "notification", json!({"message": "done"}))
         .await?;
 
     storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
     WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id).await?;
 
@@ -455,7 +481,7 @@ async fn test_signal_no_timeout() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_signal_merges_input_with_payload() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -471,7 +497,7 @@ async fn test_signal_merges_input_with_payload() -> Result<(), Box<dyn std::erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "wait-signal",
                 "Wait for Signal",
@@ -480,7 +506,7 @@ async fn test_signal_merges_input_with_payload() -> Result<(), Box<dyn std::erro
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -497,6 +523,7 @@ async fn test_signal_merges_input_with_payload() -> Result<(), Box<dyn std::erro
 
     storage
         .send_signal(
+            &ctx,
             &execution_id,
             "update",
             json!({"status": "approved", "approved_by": "bob"}),
@@ -504,7 +531,7 @@ async fn test_signal_merges_input_with_payload() -> Result<(), Box<dyn std::erro
         .await?;
 
     storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
     WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id).await?;
 
@@ -514,7 +541,7 @@ async fn test_signal_merges_input_with_payload() -> Result<(), Box<dyn std::erro
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let signal_exec = history
         .iter()
         .find(|s| s.step_id == "wait-signal")
@@ -545,7 +572,7 @@ async fn test_signal_merges_input_with_payload() -> Result<(), Box<dyn std::erro
 
 #[tokio::test]
 async fn test_simple_single_step_workflow() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -560,7 +587,7 @@ async fn test_simple_single_step_workflow() -> Result<(), Box<dyn std::error::Er
             None,
             None,
             None,
-        )],
+        )?],
     );
 
     storage.save_definition(&ctx, &definition).await?;
@@ -590,7 +617,7 @@ async fn test_simple_single_step_workflow() -> Result<(), Box<dyn std::error::Er
 
 #[tokio::test]
 async fn test_workflow_definition_persistence() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
@@ -608,7 +635,7 @@ async fn test_workflow_definition_persistence() -> Result<(), Box<dyn std::error
 
 #[tokio::test]
 async fn test_execution_status_transitions() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("status-test", "Status Test", "1.0", vec![]);
@@ -631,7 +658,7 @@ async fn test_execution_status_transitions() -> Result<(), Box<dyn std::error::E
     );
 
     storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -640,7 +667,7 @@ async fn test_execution_status_transitions() -> Result<(), Box<dyn std::error::E
     );
 
     storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusCompleted)
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusCompleted)
         .await?;
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -653,7 +680,7 @@ async fn test_execution_status_transitions() -> Result<(), Box<dyn std::error::E
 
 #[tokio::test]
 async fn test_execution_labels() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("label-test", "Label Test", "1.0", vec![]);
@@ -678,7 +705,7 @@ async fn test_execution_labels() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_all_execution_statuses() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition =
@@ -696,7 +723,7 @@ async fn test_all_execution_statuses() -> Result<(), Box<dyn std::error::Error>>
         .await?;
 
     storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusCancelled)
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusCancelled)
         .await?;
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -716,7 +743,7 @@ async fn test_all_execution_statuses() -> Result<(), Box<dyn std::error::Error>>
         .await?;
 
     storage
-        .update_execution_status(&execution_id2, ExecutionStatus::ExecutionStatusTimedOut)
+        .update_execution_status(&ctx, &execution_id2, ExecutionStatus::ExecutionStatusTimedOut)
         .await?;
     let execution = storage.get_execution(&ctx, &execution_id2).await?;
     assert_eq!(
@@ -736,7 +763,7 @@ async fn test_all_execution_statuses() -> Result<(), Box<dyn std::error::Error>>
         .await?;
 
     storage
-        .update_execution_status(&execution_id3, ExecutionStatus::ExecutionStatusFailed)
+        .update_execution_status(&ctx, &execution_id3, ExecutionStatus::ExecutionStatusFailed)
         .await?;
     let execution = storage.get_execution(&ctx, &execution_id3).await?;
     assert_eq!(
@@ -749,7 +776,7 @@ async fn test_all_execution_statuses() -> Result<(), Box<dyn std::error::Error>>
 
 #[tokio::test]
 async fn test_error_cases() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let result = storage.get_definition(&ctx, "non-existent", "1.0").await;
@@ -769,7 +796,7 @@ async fn test_error_cases() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_map_over_array() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -784,7 +811,7 @@ async fn test_map_over_array() -> Result<(), Box<dyn std::error::Error>> {
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -797,7 +824,7 @@ async fn test_map_over_array() -> Result<(), Box<dyn std::error::Error>> {
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 4);
     assert_eq!(history[0].step_id, "map-step");
     assert_eq!(history[0].step_status(), StepStatus::StepStatusCompleted);
@@ -816,7 +843,7 @@ async fn test_map_over_array() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_map_empty_array() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -831,7 +858,7 @@ async fn test_map_empty_array() -> Result<(), Box<dyn std::error::Error>> {
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -844,7 +871,7 @@ async fn test_map_empty_array() -> Result<(), Box<dyn std::error::Error>> {
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 1);
 
     let output = history[0]
@@ -858,7 +885,7 @@ async fn test_map_empty_array() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_map_with_failure() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -873,7 +900,7 @@ async fn test_map_with_failure() -> Result<(), Box<dyn std::error::Error>> {
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -891,7 +918,7 @@ async fn test_map_with_failure() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_map_preserves_order() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -906,7 +933,7 @@ async fn test_map_preserves_order() -> Result<(), Box<dyn std::error::Error>> {
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -919,7 +946,7 @@ async fn test_map_preserves_order() -> Result<(), Box<dyn std::error::Error>> {
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let output = history[0]
         .output_value()
         .expect("Map step should have output");
@@ -937,7 +964,7 @@ async fn test_map_preserves_order() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_map_max_concurrency() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -952,34 +979,27 @@ async fn test_map_max_concurrency() -> Result<(), Box<dyn std::error::Error>> {
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let start = std::time::Instant::now();
-    let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "map-concurrency", "1.0", json!({}))
-            .await?;
-    let elapsed = start.elapsed();
+    let (execution_id, took) = start_timed(&storage, &ctx, "map-concurrency").await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
         execution.execution_status(),
         ExecutionStatus::ExecutionStatusCompleted
     );
-
-    assert!(
-        elapsed.as_millis() > 150,
-        "Expected batched execution ~200ms, got {}ms",
-        elapsed.as_millis()
-    );
+    // 10 items in batches of 3 are four waves of 50 ms: with no limit it would take one wave.
+    // (The peak of three at a time is proven by `a_map_step_runs_at_most_max_concurrency_items_at_once`.)
+    assert!(took >= Duration::from_millis(200), "10 items in batches of 3 took only {took:?}");
 
     Ok(())
 }
 
 #[tokio::test]
 async fn test_map_item_as_input() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -994,7 +1014,7 @@ async fn test_map_item_as_input() -> Result<(), Box<dyn std::error::Error>> {
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -1007,7 +1027,7 @@ async fn test_map_item_as_input() -> Result<(), Box<dyn std::error::Error>> {
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 4);
 
     Ok(())
@@ -1019,7 +1039,7 @@ async fn test_map_item_as_input() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_parallel_three_branches() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1034,7 +1054,7 @@ async fn test_parallel_three_branches() -> Result<(), Box<dyn std::error::Error>
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -1048,7 +1068,7 @@ async fn test_parallel_three_branches() -> Result<(), Box<dyn std::error::Error>
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 4);
     assert_eq!(history[0].step_id, "parallel-step");
     assert_eq!(history[0].step_status(), StepStatus::StepStatusCompleted);
@@ -1066,7 +1086,7 @@ async fn test_parallel_three_branches() -> Result<(), Box<dyn std::error::Error>
 
 #[tokio::test]
 async fn test_parallel_with_one_failure() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1081,7 +1101,7 @@ async fn test_parallel_with_one_failure() -> Result<(), Box<dyn std::error::Erro
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -1095,7 +1115,7 @@ async fn test_parallel_with_one_failure() -> Result<(), Box<dyn std::error::Erro
         ExecutionStatus::ExecutionStatusFailed
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert!(history.len() >= 3);
 
     Ok(())
@@ -1103,7 +1123,7 @@ async fn test_parallel_with_one_failure() -> Result<(), Box<dyn std::error::Erro
 
 #[tokio::test]
 async fn test_parallel_output_aggregation() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1119,7 +1139,7 @@ async fn test_parallel_output_aggregation() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "verify-output",
                 "Verify Output",
@@ -1128,7 +1148,7 @@ async fn test_parallel_output_aggregation() -> Result<(), Box<dyn std::error::Er
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -1143,7 +1163,7 @@ async fn test_parallel_output_aggregation() -> Result<(), Box<dyn std::error::Er
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let parallel_exec = history
         .iter()
         .find(|s| s.step_id == "parallel-step")
@@ -1158,7 +1178,7 @@ async fn test_parallel_output_aggregation() -> Result<(), Box<dyn std::error::Er
 
 #[tokio::test]
 async fn test_parallel_empty_branches() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1173,7 +1193,7 @@ async fn test_parallel_empty_branches() -> Result<(), Box<dyn std::error::Error>
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -1192,7 +1212,7 @@ async fn test_parallel_empty_branches() -> Result<(), Box<dyn std::error::Error>
 
 #[tokio::test]
 async fn test_parallel_concurrent_execution() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1207,27 +1227,20 @@ async fn test_parallel_concurrent_execution() -> Result<(), Box<dyn std::error::
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let start = std::time::Instant::now();
-    let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "parallel-timing", "1.0", json!({}))
-            .await?;
-    let elapsed = start.elapsed();
+    let (execution_id, took) = start_timed(&storage, &ctx, "parallel-timing").await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
         execution.execution_status(),
         ExecutionStatus::ExecutionStatusCompleted
     );
-
-    assert!(
-        elapsed.as_millis() < 250,
-        "Execution took {}ms, expected concurrent execution ~100ms",
-        elapsed.as_millis()
-    );
+    // Every branch waits its 100 ms before it writes. (That the three run AT THE SAME TIME is
+    // proven by `the_branches_of_a_parallel_step_are_in_flight_together`, which parks them.)
+    assert!(took >= Duration::from_millis(100), "the branches took only {took:?}");
 
     Ok(())
 }
@@ -1238,7 +1251,7 @@ async fn test_parallel_concurrent_execution() -> Result<(), Box<dyn std::error::
 
 #[tokio::test]
 async fn test_choice_simple_condition() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1254,7 +1267,7 @@ async fn test_choice_simple_condition() -> Result<(), Box<dyn std::error::Error>
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "choice-step",
                 "Check Status",
@@ -1263,7 +1276,7 @@ async fn test_choice_simple_condition() -> Result<(), Box<dyn std::error::Error>
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "approved-path",
                 "Approved Path",
@@ -1272,7 +1285,7 @@ async fn test_choice_simple_condition() -> Result<(), Box<dyn std::error::Error>
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "rejected-path",
                 "Rejected Path",
@@ -1281,7 +1294,7 @@ async fn test_choice_simple_condition() -> Result<(), Box<dyn std::error::Error>
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "default-path",
                 "Default Path",
@@ -1290,7 +1303,7 @@ async fn test_choice_simple_condition() -> Result<(), Box<dyn std::error::Error>
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -1305,7 +1318,7 @@ async fn test_choice_simple_condition() -> Result<(), Box<dyn std::error::Error>
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
     assert!(step_ids.contains(&"set-status".to_string()));
     assert!(step_ids.contains(&"choice-step".to_string()));
@@ -1318,7 +1331,7 @@ async fn test_choice_simple_condition() -> Result<(), Box<dyn std::error::Error>
 
 #[tokio::test]
 async fn test_choice_default_path() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1334,7 +1347,7 @@ async fn test_choice_default_path() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "choice-step",
                 "Check Status",
@@ -1343,7 +1356,7 @@ async fn test_choice_default_path() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "approved-path",
                 "Approved Path",
@@ -1352,7 +1365,7 @@ async fn test_choice_default_path() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "default-path",
                 "Default Path",
@@ -1361,7 +1374,7 @@ async fn test_choice_default_path() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -1376,7 +1389,7 @@ async fn test_choice_default_path() -> Result<(), Box<dyn std::error::Error>> {
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
     assert!(step_ids.contains(&"default-path".to_string()));
     assert!(!step_ids.contains(&"approved-path".to_string()));
@@ -1386,7 +1399,7 @@ async fn test_choice_default_path() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_choice_numeric_comparison() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1402,7 +1415,7 @@ async fn test_choice_numeric_comparison() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "choice-step",
                 "Check Amount",
@@ -1411,7 +1424,7 @@ async fn test_choice_numeric_comparison() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "high-amount",
                 "High Amount",
@@ -1420,7 +1433,7 @@ async fn test_choice_numeric_comparison() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "low-amount",
                 "Low Amount",
@@ -1429,7 +1442,7 @@ async fn test_choice_numeric_comparison() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "medium-amount",
                 "Medium Amount",
@@ -1438,7 +1451,7 @@ async fn test_choice_numeric_comparison() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -1453,7 +1466,7 @@ async fn test_choice_numeric_comparison() -> Result<(), Box<dyn std::error::Erro
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
     assert!(step_ids.contains(&"high-amount".to_string()));
     assert!(!step_ids.contains(&"low-amount".to_string()));
@@ -1464,7 +1477,7 @@ async fn test_choice_numeric_comparison() -> Result<(), Box<dyn std::error::Erro
 
 #[tokio::test]
 async fn test_choice_boolean() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1480,7 +1493,7 @@ async fn test_choice_boolean() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "choice-step",
                 "Check Flag",
@@ -1489,7 +1502,7 @@ async fn test_choice_boolean() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "valid-path",
                 "Valid Path",
@@ -1498,7 +1511,7 @@ async fn test_choice_boolean() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "invalid-path",
                 "Invalid Path",
@@ -1507,7 +1520,7 @@ async fn test_choice_boolean() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -1522,7 +1535,7 @@ async fn test_choice_boolean() -> Result<(), Box<dyn std::error::Error>> {
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
     assert!(step_ids.contains(&"valid-path".to_string()));
     assert!(!step_ids.contains(&"invalid-path".to_string()));
@@ -1532,7 +1545,7 @@ async fn test_choice_boolean() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_choice_no_matching_choice_no_default() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1548,7 +1561,7 @@ async fn test_choice_no_matching_choice_no_default() -> Result<(), Box<dyn std::
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "choice-step",
                 "Check Status",
@@ -1557,7 +1570,7 @@ async fn test_choice_no_matching_choice_no_default() -> Result<(), Box<dyn std::
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "approved-path",
                 "Approved Path",
@@ -1566,7 +1579,7 @@ async fn test_choice_no_matching_choice_no_default() -> Result<(), Box<dyn std::
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -1590,7 +1603,7 @@ async fn test_choice_no_matching_choice_no_default() -> Result<(), Box<dyn std::
 
 #[tokio::test]
 async fn test_wait_fixed_duration() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1606,7 +1619,7 @@ async fn test_wait_fixed_duration() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "wait-step",
                 "Wait 100ms",
@@ -1615,7 +1628,7 @@ async fn test_wait_fixed_duration() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "finish",
                 "Finish",
@@ -1624,15 +1637,21 @@ async fn test_wait_fixed_duration() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
 
+    // The wait elapses in virtual time
     let start = Instant::now();
-    let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "wait-duration", "1.0", json!({}))
-            .await?;
+    let execution_id = run_in_virtual_time(WorkflowExecutor::start_execution(
+        &storage,
+        &ctx,
+        "wait-duration",
+        "1.0",
+        json!({}),
+    ))
+    .await?;
     let elapsed = start.elapsed();
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -1647,7 +1666,7 @@ async fn test_wait_fixed_duration() -> Result<(), Box<dyn std::error::Error>> {
         elapsed.as_millis()
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
     assert!(step_ids.contains(&"start".to_string()));
     assert!(step_ids.contains(&"wait-step".to_string()));
@@ -1658,7 +1677,7 @@ async fn test_wait_fixed_duration() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_wait_duration_seconds() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1673,13 +1692,19 @@ async fn test_wait_duration_seconds() -> Result<(), Box<dyn std::error::Error>> 
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
     let start = Instant::now();
-    let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "wait-seconds", "1.0", json!({})).await?;
+    let execution_id = run_in_virtual_time(WorkflowExecutor::start_execution(
+        &storage,
+        &ctx,
+        "wait-seconds",
+        "1.0",
+        json!({}),
+    ))
+    .await?;
     let elapsed = start.elapsed();
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -1699,10 +1724,12 @@ async fn test_wait_duration_seconds() -> Result<(), Box<dyn std::error::Error>> 
 
 #[tokio::test]
 async fn test_wait_until_timestamp() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
-    let wait_until = chrono::Utc::now() + chrono::Duration::milliseconds(150);
+    // Far enough ahead that the real time passing before the step starts cannot matter; the
+    // wait elapses in virtual time
+    let wait_until = chrono::Utc::now() + chrono::Duration::seconds(10);
 
     let definition = make_workflow_definition(
         "wait-until",
@@ -1716,13 +1743,19 @@ async fn test_wait_until_timestamp() -> Result<(), Box<dyn std::error::Error>> {
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
     let start = Instant::now();
-    let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "wait-until", "1.0", json!({})).await?;
+    let execution_id = run_in_virtual_time(WorkflowExecutor::start_execution(
+        &storage,
+        &ctx,
+        "wait-until",
+        "1.0",
+        json!({}),
+    ))
+    .await?;
     let elapsed = start.elapsed();
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -1732,8 +1765,8 @@ async fn test_wait_until_timestamp() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     assert!(
-        elapsed >= Duration::from_millis(140),
-        "Expected at least 140ms, got {}ms",
+        elapsed >= Duration::from_secs(5),
+        "Expected to wait for the timestamp, got {}ms",
         elapsed.as_millis()
     );
 
@@ -1742,7 +1775,7 @@ async fn test_wait_until_timestamp() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_wait_until_past_timestamp() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let wait_until = chrono::Utc::now() - chrono::Duration::seconds(10);
@@ -1760,7 +1793,7 @@ async fn test_wait_until_past_timestamp() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "after-wait",
                 "After Wait",
@@ -1769,34 +1802,30 @@ async fn test_wait_until_past_timestamp() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let start = Instant::now();
+    // A timestamp in the past waits for nothing: the execution completes without any timer
+    // being involved (the zero wait itself is covered by the executor's unit tests)
     let execution_id =
         WorkflowExecutor::start_execution(&storage, &ctx, "wait-past", "1.0", json!({})).await?;
-    let elapsed = start.elapsed();
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
         execution.execution_status(),
         ExecutionStatus::ExecutionStatusCompleted
     );
-
-    assert!(
-        elapsed < Duration::from_millis(50),
-        "Expected quick completion, got {}ms",
-        elapsed.as_millis()
-    );
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
+    assert_eq!(history.len(), 2);
 
     Ok(())
 }
 
 #[tokio::test]
 async fn test_wait_zero_duration() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1811,33 +1840,27 @@ async fn test_wait_zero_duration() -> Result<(), Box<dyn std::error::Error>> {
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let start = Instant::now();
     let execution_id =
         WorkflowExecutor::start_execution(&storage, &ctx, "wait-zero", "1.0", json!({})).await?;
-    let elapsed = start.elapsed();
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
         execution.execution_status(),
         ExecutionStatus::ExecutionStatusCompleted
     );
-
-    assert!(
-        elapsed < Duration::from_millis(50),
-        "Expected quick completion, got {}ms",
-        elapsed.as_millis()
-    );
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
+    assert_eq!(history.len(), 1);
 
     Ok(())
 }
 
 #[tokio::test]
 async fn test_wait_passes_input_through() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1853,7 +1876,7 @@ async fn test_wait_passes_input_through() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "wait-step",
                 "Wait",
@@ -1862,7 +1885,7 @@ async fn test_wait_passes_input_through() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "verify",
                 "Verify Data",
@@ -1871,14 +1894,19 @@ async fn test_wait_passes_input_through() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "wait-passthrough", "1.0", json!({}))
-            .await?;
+    let execution_id = run_in_virtual_time(WorkflowExecutor::start_execution(
+        &storage,
+        &ctx,
+        "wait-passthrough",
+        "1.0",
+        json!({}),
+    ))
+    .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1886,7 +1914,7 @@ async fn test_wait_passes_input_through() -> Result<(), Box<dyn std::error::Erro
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let wait_exec = history
         .iter()
         .find(|s| s.step_id == "wait-step")
@@ -1920,7 +1948,7 @@ async fn test_wait_passes_input_through() -> Result<(), Box<dyn std::error::Erro
 
 #[tokio::test]
 async fn test_three_step_sequential_workflow() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -1936,7 +1964,7 @@ async fn test_three_step_sequential_workflow() -> Result<(), Box<dyn std::error:
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "step-2",
                 "Second Step",
@@ -1945,7 +1973,7 @@ async fn test_three_step_sequential_workflow() -> Result<(), Box<dyn std::error:
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "step-3",
                 "Third Step",
@@ -1954,7 +1982,7 @@ async fn test_three_step_sequential_workflow() -> Result<(), Box<dyn std::error:
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -1974,7 +2002,7 @@ async fn test_three_step_sequential_workflow() -> Result<(), Box<dyn std::error:
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 3);
     assert_eq!(history[0].step_id, "step-1");
     assert_eq!(history[1].step_id, "step-2");
@@ -1988,7 +2016,7 @@ async fn test_three_step_sequential_workflow() -> Result<(), Box<dyn std::error:
 
 #[tokio::test]
 async fn test_data_passing_between_steps() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -2004,7 +2032,7 @@ async fn test_data_passing_between_steps() -> Result<(), Box<dyn std::error::Err
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "transform",
                 "Transform Data",
@@ -2013,7 +2041,7 @@ async fn test_data_passing_between_steps() -> Result<(), Box<dyn std::error::Err
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -2021,7 +2049,7 @@ async fn test_data_passing_between_steps() -> Result<(), Box<dyn std::error::Err
     let execution_id =
         WorkflowExecutor::start_execution(&storage, &ctx, "data-flow", "1.0", json!({})).await?;
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 2);
     assert!(history[0].output_value().is_some());
     assert!(history[1].input_value().is_some());
@@ -2031,7 +2059,7 @@ async fn test_data_passing_between_steps() -> Result<(), Box<dyn std::error::Err
 
 #[tokio::test]
 async fn test_workflow_fails_when_step_fails() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -2047,7 +2075,7 @@ async fn test_workflow_fails_when_step_fails() -> Result<(), Box<dyn std::error:
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "step-2",
                 "Failing Step",
@@ -2056,7 +2084,7 @@ async fn test_workflow_fails_when_step_fails() -> Result<(), Box<dyn std::error:
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "step-3",
                 "Should Not Execute",
@@ -2065,7 +2093,7 @@ async fn test_workflow_fails_when_step_fails() -> Result<(), Box<dyn std::error:
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -2080,7 +2108,7 @@ async fn test_workflow_fails_when_step_fails() -> Result<(), Box<dyn std::error:
         ExecutionStatus::ExecutionStatusFailed
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].step_status(), StepStatus::StepStatusCompleted);
     assert_eq!(history[1].step_status(), StepStatus::StepStatusFailed);
@@ -2090,7 +2118,7 @@ async fn test_workflow_fails_when_step_fails() -> Result<(), Box<dyn std::error:
 
 #[tokio::test]
 async fn test_step_retry_on_failure() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let retry_config = RetryPolicy {
@@ -2114,7 +2142,7 @@ async fn test_step_retry_on_failure() -> Result<(), Box<dyn std::error::Error>> 
             None,
             None,
             Some(retry_config),
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -2128,7 +2156,7 @@ async fn test_step_retry_on_failure() -> Result<(), Box<dyn std::error::Error>> 
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert!(history.len() >= 2);
     assert_eq!(
         history.last().unwrap().step_status(),
@@ -2140,7 +2168,7 @@ async fn test_step_retry_on_failure() -> Result<(), Box<dyn std::error::Error>> 
 
 #[tokio::test]
 async fn test_empty_workflow() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("empty", "Empty Workflow", "1.0", vec![]);
@@ -2155,7 +2183,7 @@ async fn test_empty_workflow() -> Result<(), Box<dyn std::error::Error>> {
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 0);
 
     Ok(())
@@ -2163,7 +2191,7 @@ async fn test_empty_workflow() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn test_explicit_step_ordering() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -2179,7 +2207,7 @@ async fn test_explicit_step_ordering() -> Result<(), Box<dyn std::error::Error>>
                 Some("middle".to_string()),
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "middle",
                 "Middle",
@@ -2188,7 +2216,7 @@ async fn test_explicit_step_ordering() -> Result<(), Box<dyn std::error::Error>>
                 Some("end".to_string()),
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "end",
                 "End",
@@ -2197,7 +2225,7 @@ async fn test_explicit_step_ordering() -> Result<(), Box<dyn std::error::Error>>
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -2205,7 +2233,7 @@ async fn test_explicit_step_ordering() -> Result<(), Box<dyn std::error::Error>>
     let execution_id =
         WorkflowExecutor::start_execution(&storage, &ctx, "ordered", "1.0", json!({})).await?;
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 3);
     assert_eq!(history[0].step_id, "start");
     assert_eq!(history[1].step_id, "middle");

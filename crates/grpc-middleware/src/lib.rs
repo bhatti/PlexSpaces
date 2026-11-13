@@ -19,84 +19,31 @@
 //! # PlexSpaces gRPC Middleware
 //!
 //! ## Purpose
-//! Production-ready middleware (interceptors) for gRPC services with observability,
-//! security, and reliability features.
+//! The authentication building blocks shared by the node's HTTP and gRPC surfaces, and the
+//! single-port gRPC + HTTP server builder.
 //!
 //! ## Architecture Context
-//! This crate implements **Phase 3: gRPC Middleware** of PlexSpaces. It provides:
-//! - **Observability**: Metrics (Prometheus), tracing (OpenTelemetry), logging
-//! - **Security**: mTLS, authentication, authorization (RBAC)
-//! - **Reliability**: Rate limiting, circuit breaking, retries, compression
+//! - [`jwt`] / [`jwt_keys`]: user-token signing, validation and the one implementation that
+//!   stamps verified identity headers (`JwtClaims::stamp_identity_headers`).
+//! - [`node_token`]: the short-lived credential nodes present to each other.
+//! - [`service_locator_auth`]: resolves, once, whether auth is on and the persistent JWT key.
+//! - [`http_server`]: `GrpcHttpServerBuilder`, which serves tonic services and axum routes on
+//!   one port and can wrap all gRPC services in a layer. The node uses that to apply its
+//!   authentication and authorization layer (`plexspaces_node::grpc_auth`).
+//! - [`http_status`]: the one gRPC-code to HTTP-status table every HTTP surface uses.
+//! - [`cert_gen`], [`observability`]: certificate generation and the Prometheus endpoint.
 //!
-//! ## Integration with PlexSpaces
-//! - **PlexSpacesNode**: Loads middleware chain from `release.toml` configuration
-//! - **gRPC Services**: ActorService, TupleSpaceService, SupervisionService all use middleware
-//! - **Configuration**: Proto-first design with type-safe config
+//! - [`chain`] and the interceptors ([`auth`], [`metrics`], [`tracing_interceptor`],
+//!   [`rate_limit`], [`retry`], [`compression`]): a composable, proto-configured interceptor
+//!   chain. These are library building blocks; the node does NOT wire `InterceptorChain` or
+//!   `AuthInterceptor` into its gRPC servers.
 //!
-//! ## Design Principles
-//! 1. **Composable**: Chain multiple interceptors in any order
-//! 2. **Configurable**: Enable/disable via config (metrics always on)
-//! 3. **Proto-First**: All configuration defined in proto
-//! 4. **Zero-Cost When Disabled**: Feature flags prevent overhead
-//! 5. **Observable**: All interceptors emit metrics
+//! The node's production gRPC authentication is `plexspaces_node::grpc_auth` (a method policy
+//! table plus JWTs for users and node tokens for peers). Inbound mTLS is not enforced by the
+//! node; outbound inter-node TLS is on only when `security.mtls.enable_mtls` is set (paths from
+//! the config, else the `PLEXSPACES_MTLS_*` variables), or use a TLS-terminating proxy.
 //!
-//! ## Examples
-//!
-//! ### Basic Usage with Metrics (Always Enabled)
-//! ```rust
-//! use plexspaces_grpc_middleware::{InterceptorChain, MetricsInterceptor};
-//! use plexspaces_proto::grpc::v1::{MiddlewareConfig, MiddlewareSpec};
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Create interceptor chain with metrics (always enabled)
-//! let chain = InterceptorChain::from_config(&MiddlewareConfig::default())?;
-//!
-//! // Apply to gRPC service
-//! // Server::builder()
-//! //     .layer(chain)
-//! //     .add_service(ActorService::new(...))
-//! //     .serve(addr).await?;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! ### Full Middleware Stack
-//! ```rust
-//! use plexspaces_grpc_middleware::chain::InterceptorChain;
-//! use plexspaces_proto::grpc::v1::{MiddlewareConfig, MiddlewareSpec, MiddlewareType, AuthMethod, AuthMiddlewareConfig};
-//!
-//! # fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Load from release.toml configuration
-//! let config = MiddlewareConfig {
-//!     middleware: vec![
-//!         MiddlewareSpec {
-//!             middleware_type: MiddlewareType::MiddlewareTypeMetrics as i32,
-//!             enabled: true,  // Always enabled
-//!             priority: 10,   // First to see requests
-//!             config: None,
-//!         },
-//!         MiddlewareSpec {
-//!             middleware_type: MiddlewareType::MiddlewareTypeAuth as i32,
-//!             enabled: true,  // Enabled via config
-//!             priority: 30,
-//!             config: Some(plexspaces_proto::grpc::v1::middleware_spec::Config::Auth(
-//!                 AuthMiddlewareConfig {
-//!                     method: AuthMethod::AuthMethodJwt as i32,
-//!                     jwt_key: "my-secret".to_string(),
-//!                     rbac: None,
-//!                     allow_unauthenticated: true,
-//!                     mtls_ca_certificate: String::new(),
-//!                     mtls_trusted_services: vec![],
-//!                 }
-//!             )),
-//!         },
-//!     ],
-//! };
-//!
-//! let chain = InterceptorChain::from_config(&config)?;
-//! # Ok(())
-//! # }
-//! ```
+//! See [Security](../../docs/security.md) for the trust model.
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]
@@ -106,13 +53,15 @@ pub mod cert_gen;
 pub mod chain;
 pub mod compression;
 pub mod http_server;
+pub mod http_status;
 pub mod jwt;
 pub mod jwt_keys;
+pub mod method_labels;
 pub mod metrics;
+pub mod node_token;
 pub mod observability;
 pub mod rate_limit;
 pub mod retry;
-pub mod security_validation;
 pub mod service_locator_auth;
 pub mod tracing_interceptor;
 
@@ -122,17 +71,20 @@ pub use chain::{Interceptor, InterceptorChain, InterceptorError};
 pub use compression::CompressionInterceptor;
 pub use http_server::{GrpcHttpServerBuilder, MtlsServerConfig, ServerBuildError};
 pub use jwt::{
-    resolve_tenant_id, sign_jwt_with_keypair, validate_bearer_token,
-    validate_bearer_token_with_keypair, validate_jwt_token, validate_jwt_token_with_keypair,
-    JwtClaims, AUTH_REQUIRED_HINT,
+    cap_requested_namespaces, sign_jwt_with_keypair, validate_bearer_token_with_keypair,
+    validate_jwt_token_with_keypair, JwtClaims, NamespaceGrantDenied, AUTH_REQUIRED_HINT,
 };
 pub use jwt_keys::{JwtKeyError, JwtKeyPair};
+pub use method_labels::{MethodLabels, MAX_METRIC_LABELS};
 pub use metrics::MetricsInterceptor;
-pub use observability::{metrics_handler, LogLevel, ObservabilityError, ObservabilityManager};
+pub use node_token::{
+    peek_issuer, validate_node_token, NodeTokenMinter, NODE_TOKEN_AUDIENCE, NODE_TOKEN_ISSUER,
+    NODE_TOKEN_NBF_SKEW_SECS, NODE_TOKEN_TTL_SECS,
+};
+pub use observability::{metrics_handler, ObservabilityError, ObservabilityManager};
 pub use rate_limit::RateLimitInterceptor;
 pub use retry::RetryInterceptor;
-pub use security_validation::{SecurityValidationError, SecurityValidator};
-pub use service_locator_auth::http_jwt_auth_snapshot;
+pub use service_locator_auth::{cluster_seed_nodes, resolve_auth_snapshot};
 pub use tracing_interceptor::TracingInterceptor;
 
 /// Result type for interceptor operations

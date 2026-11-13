@@ -5,7 +5,7 @@
 
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_firecracker::{VmRegistry, VmRegistryEntry, VmState};
-use plexspaces_object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::object_registry::v1::ObjectType;
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use std::sync::Arc;
 async fn test_register_vm_in_object_registry() {
     // Test: Register VM in object registry
     let repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );
@@ -54,7 +54,7 @@ async fn test_register_vm_in_object_registry() {
 async fn test_discover_vms_from_object_registry() {
     // Test: Discover VMs using object registry
     let repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );
@@ -87,7 +87,7 @@ async fn test_discover_vms_from_object_registry() {
     let vms = object_registry
         .discover(
             &ctx,
-            plexspaces_object_registry::DiscoverOptions {
+            plexspaces_actor::DiscoverOptions {
                 object_type: Some(ObjectType::ObjectTypeVm),
                 limit: 100,
                 ..Default::default()
@@ -105,7 +105,7 @@ async fn test_discover_vms_from_object_registry() {
 async fn test_vm_health_status_mapping() {
     // Test: VM state correctly maps to health status
     let repo = Arc::new(
-        SqliteObjectRegistryRepository::new(":memory:")
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
             .unwrap(),
     );

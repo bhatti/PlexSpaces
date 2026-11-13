@@ -266,9 +266,16 @@ pub struct GetWorkflowsRequest {
     /// Filter by status (optional)
     #[prost(enumeration="super::super::workflow::v1::ExecutionStatus", tag="5")]
     pub status: i32,
-    /// Pagination
-    #[prost(message, optional, tag="6")]
-    pub page: ::core::option::Option<super::super::common::v1::PageRequest>,
+    /// Keyset paging as for workflow.v1.ListExecutionsRequest: `page_size` 0 = default, clamped to
+    /// the server maximum; `page_token` is empty for the first page. `definition_id` is a filter
+    /// of the storage query, so every page but the last is full and a token never accompanies an
+    /// empty page that the filter caused, except when the storage's per-call read cap is hit
+    /// (DynamoDB: the page is then short but carries a cursor). A `node_id` filter (field 2) lists
+    /// the executions that node currently owns in a non-final status only.
+    #[prost(int32, tag="6")]
+    pub page_size: i32,
+    #[prost(string, tag="7")]
+    pub page_token: ::prost::alloc::string::String,
 }
 /// Workflow info with view definition
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -289,8 +296,9 @@ pub struct GetWorkflowsResponse {
     pub request_id: ::prost::alloc::string::String,
     #[prost(message, repeated, tag="2")]
     pub workflows: ::prost::alloc::vec::Vec<WorkflowInfo>,
-    #[prost(message, optional, tag="3")]
-    pub page: ::core::option::Option<super::super::common::v1::PageResponse>,
+    /// Empty on the last page; there is no total count (a keyset page does not know it)
+    #[prost(string, tag="3")]
+    pub next_page_token: ::prost::alloc::string::String,
 }
 /// Get dependency health request
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -501,20 +509,17 @@ pub struct GetBlobsRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(string, tag="2")]
     pub node_id: ::prost::alloc::string::String,
-    /// Filter by tenant ID (optional, from auth context if not provided)
-    #[prost(string, tag="3")]
-    pub tenant_id: ::prost::alloc::string::String,
-    /// Filter by namespace (optional)
-    #[prost(string, tag="4")]
-    pub namespace: ::prost::alloc::string::String,
+    // Blobs are listed from the verified tenant and its current namespace (the `x-namespace`
+    // request metadata); the request carries neither.
+
     /// Filter by blob kind (optional)
-    #[prost(string, tag="5")]
+    #[prost(string, tag="3")]
     pub kind: ::prost::alloc::string::String,
     /// Filter by blob name prefix (optional)
-    #[prost(string, tag="6")]
+    #[prost(string, tag="4")]
     pub prefix: ::prost::alloc::string::String,
     /// Pagination
-    #[prost(message, optional, tag="7")]
+    #[prost(message, optional, tag="5")]
     pub page: ::core::option::Option<super::super::common::v1::PageRequest>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
@@ -539,12 +544,6 @@ pub struct GetBlobPresignedUrlRequest {
     /// Node ID where the blob lives (optional, empty = local node)
     #[prost(string, tag="3")]
     pub node_id: ::prost::alloc::string::String,
-    /// Tenant ID for authorization (optional, from auth context if not provided)
-    #[prost(string, tag="4")]
-    pub tenant_id: ::prost::alloc::string::String,
-    /// Namespace for authorization (optional)
-    #[prost(string, tag="5")]
-    pub namespace: ::prost::alloc::string::String,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -620,35 +619,6 @@ pub struct GetMetricsTableResponse {
     #[prost(message, repeated, tag="3")]
     pub definitions: ::prost::alloc::vec::Vec<super::super::metrics::v1::MetricDefinition>,
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.dashboard.v1.tonic.rs");
 // @@protoc_insertion_point(module)

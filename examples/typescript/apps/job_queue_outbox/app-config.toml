@@ -3,9 +3,7 @@
 # Leader-only config — workers created at runtime via CreateShardGroup.
 # The framework places workers across all available nodes automatically.
 
-name = "ts-job-queue-outbox"
 version = "1.0.0"
-tenant_id = "default"
 
 [supervisor]
 strategy = "one_for_one"

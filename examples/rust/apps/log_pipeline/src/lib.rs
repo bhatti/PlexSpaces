@@ -16,11 +16,13 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use plexspaces_proto::actor::v1::{
-    CreateShardGroupRequest, CreateShardGroupResponse, NodePlacement,
+    CreateShardGroupRequest, CreateShardGroupResponse, DataParallelConfig, NodePlacement,
     NodePlacementStrategy, PartitionStrategy, RebalancePolicy, ScatterGatherRequest,
-    ScatterGatherResponse,
+    ScatterGatherResponse, ShardGroupAggregationStrategy,
 };
+use plexspaces_proto::application::v1::ApplicationMetrics;
 use plexspaces_proto::common::v1::Message as ProtoMessage;
+use plexspaces_proto::prost_types;
 use prost::Message as ProstMessage;
 
 wit_bindgen::generate!({
@@ -30,8 +32,74 @@ wit_bindgen::generate!({
 
 use exports::plexspaces::actor::actor::Guest;
 use plexspaces::actor::host_logging::now_ms;
-use plexspaces::actor::host_shard::{create_shard_group, scatter_gather};
-use plexspaces::actor::host_metrics::application_metrics_add;
+use plexspaces::actor::host_shard::{application_metrics_add, create_shard_group, scatter_gather};
+
+const SCATTER_TIMEOUT_MS: u64 = 30_000;
+
+/// Add `value` to the application counter `name` through the host metrics surface.
+fn add_counter(application_id: &str, name: &str, value: u64) -> Result<(), String> {
+    let metrics = ApplicationMetrics {
+        counter_metrics: HashMap::from([(name.to_string(), value)]),
+        ..Default::default()
+    };
+    application_metrics_add(application_id, &metrics.encode_to_vec())
+        .map(|_| ())
+        .map_err(|err| format!("failed to record metric {name}: {err}"))
+}
+
+/// Create a hash-partitioned worker shard group placed through the node registry.
+fn create_worker_group(group_id: &str, worker_count: u32) -> Result<Vec<String>, String> {
+    let request = CreateShardGroupRequest {
+        request_id: String::new(),
+        config: Some(DataParallelConfig {
+            group_id: group_id.to_string(),
+            shard_count: worker_count,
+            partition_strategy: PartitionStrategy::PartitionStrategyHash as i32,
+            rebalance_policy: RebalancePolicy::RebalancePolicyNone as i32,
+            placement: Some(NodePlacement {
+                strategy: NodePlacementStrategy::NodePlacementStrategyFromRegistry as i32,
+                ..Default::default()
+            }),
+        }),
+        actor_type: "worker".to_string(),
+        shard_config: None,
+        initial_state: Vec::new(),
+        metadata: HashMap::new(),
+    };
+    let bytes = create_shard_group(&request.encode_to_vec())?;
+    let response = CreateShardGroupResponse::decode(bytes.as_slice())
+        .map_err(|err| format!("invalid CreateShardGroupResponse: {err}"))?;
+    Ok(response.group.map(|group| group.shard_actor_ids).unwrap_or_default())
+}
+
+/// Scatter `payload` to every shard of `group_id` and return each shard's JSON reply.
+fn scatter_batch(group_id: &str, payload: &Value) -> Result<Vec<Value>, String> {
+    let request = ScatterGatherRequest {
+        request_id: String::new(),
+        group_id: group_id.to_string(),
+        query: Some(ProtoMessage {
+            id: format!("req-{}", now_ms()),
+            message_type: "call".to_string(),
+            payload: payload.to_string().into_bytes(),
+            ..Default::default()
+        }),
+        timeout: Some(prost_types::Duration {
+            seconds: (SCATTER_TIMEOUT_MS / 1000) as i64,
+            nanos: 0,
+        }),
+        aggregation: ShardGroupAggregationStrategy::ShardGroupAggregationConcat as i32,
+        min_responses: 0,
+    };
+    let bytes = scatter_gather(&request.encode_to_vec())?;
+    let response = ScatterGatherResponse::decode(bytes.as_slice())
+        .map_err(|err| format!("invalid ScatterGatherResponse: {err}"))?;
+    Ok(response
+        .shard_responses
+        .into_iter()
+        .filter_map(|shard| shard.response)
+        .filter_map(|message| serde_json::from_slice::<Value>(&message.payload).ok())
+        .collect())
+}
 
 // ---------------------------------------------------------------------------
 // State
@@ -295,16 +363,22 @@ fn generate_events(count: usize, seed: u64) -> Vec<LogEvent> {
                 10 + (rng % 200), (rng >> 4) % 256, (rng >> 8) % 256, (rng >> 12) % 256,
                 20000 + (rng % 40000)
             ),
-            "app_json" => serde_json::to_string(&json!({
-                "level": severity,
-                "service": "api-gateway",
-                "trace_id": format!("trace-{}", rng % 100000),
-                "method": ["GET", "POST", "PUT", "DELETE"][(rng as usize) % 4],
-                "path": ["/api/v1/users", "/api/v1/orders", "/api/v1/products", "/health"][(rng as usize) % 4],
-                "duration_ms": rng % 500,
-                "status": [200, 201, 400, 500][(rng as usize) % 4],
-                "user": format!("user-{}@example.com", rng % 1000),
-            })).unwrap_or_default(),
+            "app_json" => {
+                let method = ["GET", "POST", "PUT", "DELETE"][(rng as usize) % 4];
+                let path = ["/api/v1/users", "/api/v1/orders", "/api/v1/products", "/health"][(rng as usize) % 4];
+                let status = [200, 201, 400, 500][(rng as usize) % 4];
+                serde_json::to_string(&json!({
+                    "level": severity,
+                    "service": "api-gateway",
+                    "trace_id": format!("trace-{}", rng % 100000),
+                    "method": method,
+                    "path": path,
+                    "duration_ms": rng % 500,
+                    "status": status,
+                    "user": format!("user-{}@example.com", rng % 1000),
+                }))
+                .unwrap_or_default()
+            }
             "security" => format!(
                 "{} AUTH {} user=admin-{} src={}.{}.{}.{} ssn={}-{}-{}",
                 ts, ["SUCCESS", "FAILURE", "LOCKOUT", "MFA_CHALLENGE"][((rng >> 4) as usize) % 4],
@@ -359,25 +433,11 @@ fn handle_run(payload: &Value) -> Value {
     let coord_start = now_ms();
     let group_id = format!("log-pipeline-rs-{}", now_ms());
 
-    let sg_req = CreateShardGroupRequest {
-        group_id: group_id.clone(),
-        actor_type: "worker".to_string(),
-        shard_count: worker_count,
-        partition_strategy: PartitionStrategy::Hash as i32,
-        rebalance_policy: RebalancePolicy::Manual as i32,
-        placement: Some(NodePlacement {
-            strategy: NodePlacementStrategy::FromRegistry as i32,
-            ..Default::default()
-        }),
-        ..Default::default()
+    let shard_actor_ids = match create_worker_group(&group_id, worker_count) {
+        Ok(ids) if !ids.is_empty() => ids,
+        Ok(_) => return json!({"status": "error", "error": "failed to create worker shard group"}),
+        Err(err) => return json!({"status": "error", "error": err}),
     };
-    let sg_bytes = sg_req.encode_to_vec();
-    let sg_resp_bytes = create_shard_group(&sg_bytes);
-    let sg_resp = CreateShardGroupResponse::decode(sg_resp_bytes.as_slice()).unwrap_or_default();
-    let shard_actor_ids: Vec<String> = sg_resp.shard_actor_ids.clone();
-    if shard_actor_ids.is_empty() {
-        return json!({"status": "error", "error": "failed to create worker shard group"});
-    }
     let coord_create = now_ms() - coord_start;
 
     let st = state().lock().unwrap();
@@ -406,21 +466,14 @@ fn handle_run(payload: &Value) -> Value {
             "sink_format": sink_format,
         });
 
-        let sg_scatter = ScatterGatherRequest {
-            group_id: group_id.clone(),
-            payload: serde_json::to_vec(&batch_payload).unwrap_or_default(),
-            timeout_ms: 30000,
-            ..Default::default()
-        };
         let sg_start = now_ms();
-        let sg_scatter_bytes = sg_scatter.encode_to_vec();
-        let sg_result_bytes = scatter_gather(&sg_scatter_bytes);
+        let shard_results = scatter_batch(&group_id, &batch_payload);
         let sg_elapsed = now_ms() - sg_start;
         total_coord_ms += sg_elapsed;
 
-        if let Ok(sg_result) = ScatterGatherResponse::decode(sg_result_bytes.as_slice()) {
-            for resp in &sg_result.responses {
-                if let Ok(result) = serde_json::from_slice::<Value>(&resp.payload) {
+        match shard_results {
+            Ok(results) => {
+                for result in results {
                     if result.get("error").is_some() {
                         error_count += 1;
                         continue;
@@ -440,16 +493,19 @@ fn handle_run(payload: &Value) -> Value {
                     }
                 }
             }
+            Err(_) => error_count += 1,
         }
     }
 
     let wall_time = total_compute_ms + total_coord_ms;
-    let total = total_compute_ms + total_coord_ms;
     let granularity = if total_coord_ms > 0 { (total_compute_ms as f64 / total_coord_ms as f64 * 10.0).round() / 10.0 } else { 0.0 };
     let events_per_sec = if wall_time > 0 { (event_count as u64 * 1000) / wall_time } else { 0 };
 
-    application_metrics_add(&app_id, "leader.compute", total_compute_ms);
-    application_metrics_add(&app_id, "leader.coordination", total_coord_ms);
+    if let Err(err) = add_counter(&app_id, "leader.compute", total_compute_ms)
+        .and_then(|_| add_counter(&app_id, "leader.coordination", total_coord_ms))
+    {
+        return json!({"status": "error", "error": err});
+    }
 
     let mut nodes: HashMap<String, Value> = HashMap::new();
     nodes.insert(leader_node_id.clone(), json!({"actors": 1, "leader_actors": 1, "worker_actors": 0}));
@@ -715,7 +771,9 @@ fn handle_process_batch(payload: &Value) -> Value {
     let app_id = st.application_id.clone();
     drop(st);
 
-    application_metrics_add(&app_id, "worker.compute", compute_ms);
+    if let Err(err) = add_counter(&app_id, "worker.compute", compute_ms) {
+        return json!({"error": err});
+    }
 
     json!({
         "events_in": events_in,
@@ -758,7 +816,7 @@ impl Guest for Component {
         Ok(())
     }
 
-    fn handle(_from: String, _msg_type: String, payload: Vec<u8>) -> Vec<u8> {
+    fn handle(_from: String, _msg_type: String, payload: Vec<u8>) -> Result<Vec<u8>, String> {
         let payload_str = String::from_utf8_lossy(&payload);
         let parsed: Value = serde_json::from_str(&payload_str).unwrap_or(json!({}));
         let op = parsed["op"].as_str().unwrap_or("");
@@ -783,19 +841,22 @@ impl Guest for Component {
             _ => json!({"error": format!("unknown role: {}", role)}),
         };
 
-        serde_json::to_vec(&result).unwrap_or_default()
+        serde_json::to_vec(&result).map_err(|err| format!("reply encode failed: {err}"))
     }
 
-    fn get_state() -> Vec<u8> {
+    fn get_state() -> Result<Vec<u8>, String> {
         let st = state().lock().unwrap();
-        serde_json::to_vec(&*st).unwrap_or_default()
+        serde_json::to_vec(&*st).map_err(|err| format!("state encode failed: {err}"))
     }
 
-    fn set_state(data: Vec<u8>) {
-        if let Ok(new_state) = serde_json::from_slice::<AppState>(&data) {
-            let mut st = state().lock().unwrap();
-            *st = new_state;
+    fn set_state(data: Vec<u8>) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
         }
+        let new_state = serde_json::from_slice::<AppState>(&data)
+            .map_err(|err| format!("invalid state JSON: {err}"))?;
+        *state().lock().unwrap() = new_state;
+        Ok(())
     }
 }
 

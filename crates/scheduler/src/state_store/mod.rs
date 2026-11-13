@@ -37,6 +37,23 @@ use plexspaces_proto::storage::v1::SharedDbConfig;
 use std::error::Error;
 use std::sync::Arc;
 
+/// `store_request` found a request with the same id in the same tenant and namespace.
+///
+/// Decision: a typed error (not backend error text) so the service answers `AlreadyExists`
+/// without leaking constraint or table names, and every backend reports a duplicate the same way.
+/// The id is unique per tenant and namespace; another tenant's request of the same id is not a
+/// duplicate and is never revealed. Rejected alternative: matching the message text in the service.
+#[derive(Debug)]
+pub struct RequestAlreadyExists(pub String);
+
+impl std::fmt::Display for RequestAlreadyExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Request {} already exists", self.0)
+    }
+}
+
+impl Error for RequestAlreadyExists {}
+
 /// Trait for scheduling state store.
 ///
 /// ## Purpose

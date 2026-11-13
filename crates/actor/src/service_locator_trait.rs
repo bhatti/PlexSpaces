@@ -28,20 +28,24 @@ use crate::ApplicationNode;
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use crate::actor_context::{ActorService, ChannelService, ObjectRegistry, TupleSpaceProvider};
+use crate::actor_context::{ActorService, ChannelService, ObjectRegistry};
+use plexspaces_tuplespace::TupleSpaceFactory;
 use crate::behavior_factory::BehaviorRegistry;
 use crate::facet_service_wrapper::{FacetManagerServiceWrapper, FacetRegistryServiceWrapper};
 use crate::grpc_connection_manager::GrpcConnectionManager;
 use crate::metrics_renderer::MetricsPrometheusRenderer;
 use crate::metrics_service_access::MetricsServiceAccess;
-use crate::monitoring::NodeConnectionInfo;
+use crate::process_groups::ProcessGroupRegistry;
 use crate::ActorFactory;
-use crate::JournalStorage;
-use crate::KeyValueStore;
+use plexspaces_service_traits::JournalStorage;
+use plexspaces_common::KeyValueStore;
 use crate::RequestContext;
 use crate::{ActorRegistry, Service, VirtualActorManager};
 
 /// Readonly service locator — runtime code depends only on this trait.
+///
+/// Every optional service getter defaults to `None` ("not provisioned"), so a locator only
+/// overrides what it actually serves.
 ///
 /// All `get_*`, `is_*`, `request_context_*`, and helper methods live here.
 /// Registration belongs in `InitializableServiceLocator` and is called exclusively
@@ -51,43 +55,115 @@ use crate::{ActorRegistry, Service, VirtualActorManager};
 /// Fully object-safe. Generic methods (`get_service`, `register_service`, etc.)
 /// are on `InitializableServiceLocator` with `where Self: Sized` bounds.
 #[async_trait]
-pub trait ServiceLocator: plexspaces_service_traits::ServiceLocatorBase {
+pub trait ServiceLocator: Send + Sync {
+    /// Get the actor messaging service.
+    async fn get_actor_service(&self) -> Option<Arc<dyn ActorService>> {
+        None
+    }
+
+    /// Get journal storage backend.
+    async fn get_journal_storage(&self) -> Option<Arc<dyn JournalStorage + Send + Sync>> {
+        None
+    }
+
+    /// Get key-value store.
+    async fn get_keyvalue_store(&self) -> Option<Arc<dyn KeyValueStore>> {
+        None
+    }
+
+    /// Get distributed lock manager.
+    async fn get_lock_manager(
+        &self,
+    ) -> Option<Arc<dyn plexspaces_keyvalue::locks::LockManager + Send + Sync>> {
+        None
+    }
+
+    /// Get actor factory for spawning and activating actors.
+    async fn get_actor_factory(&self) -> Option<Arc<dyn ActorFactory>> {
+        None
+    }
+
+    /// Wake handle of the node's reminder service, or `None` when the node runs none.
+    ///
+    /// Raising it makes the service poll now instead of at its next tick; WASM alarms use it so a
+    /// newly stored alarm is seen at once.
+    async fn get_reminder_wake_handle(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
+
+    /// Returns `true` if a node-level shutdown has been requested.
+    fn is_shutdown_requested(&self) -> bool;
+
+    /// Build a `RequestContext` for system-initiated operations (node heartbeat, etc.).
+    ///
+    /// The context is the cross-tenant admin system scope
+    /// ([`RequestContextExt::system_admin`](plexspaces_common::RequestContextExt::system_admin)).
+    async fn request_context_for_system_operations(&self) -> RequestContext;
+
+    /// Same as [`request_context_for_system_operations`](Self::request_context_for_system_operations)
+    /// but with an explicit namespace.
+    async fn request_context_for_system_operations_with_namespace(
+        &self,
+        namespace: String,
+    ) -> RequestContext;
+
     /// Get ActorRegistry
-    async fn actor_registry(&self) -> Option<Arc<ActorRegistry>>;
+    async fn actor_registry(&self) -> Option<Arc<ActorRegistry>> {
+        None
+    }
 
     /// Get VirtualActorManager
-    async fn virtual_actor_manager(&self) -> Option<Arc<VirtualActorManager>>;
+    async fn virtual_actor_manager(&self) -> Option<Arc<VirtualActorManager>> {
+        None
+    }
 
     /// Get ChannelService
-    async fn get_channel_service(&self) -> Option<Arc<dyn ChannelService>>;
+    async fn get_channel_service(&self) -> Option<Arc<dyn ChannelService>> {
+        None
+    }
 
-    /// Get TupleSpaceProvider
-    async fn get_tuplespace_provider(&self) -> Option<Arc<dyn TupleSpaceProvider>>;
+    /// Get the factory that hands out tuple spaces per tenant and namespace
+    async fn get_tuplespace_factory(&self) -> Option<Arc<TupleSpaceFactory>> {
+        None
+    }
 
     /// Get ObjectRegistry
-    async fn get_object_registry(&self) -> Option<Arc<dyn ObjectRegistry>>;
+    async fn get_object_registry(&self) -> Option<Arc<dyn ObjectRegistry>> {
+        None
+    }
 
     /// Prometheus text renderer for the in-process metrics recorder (optional).
     async fn get_metrics_prometheus_renderer(
         &self,
-    ) -> Option<Arc<dyn MetricsPrometheusRenderer + Send + Sync>>;
+    ) -> Option<Arc<dyn MetricsPrometheusRenderer + Send + Sync>> {
+        None
+    }
 
     /// In-process metrics service (same recorder as gRPC `MetricsService`).
     async fn get_metrics_service_access(
         &self,
-    ) -> Option<Arc<dyn MetricsServiceAccess + Send + Sync>>;
+    ) -> Option<Arc<dyn MetricsServiceAccess + Send + Sync>> {
+        None
+    }
 
     /// Get FacetManager
-    async fn get_facet_manager(&self) -> Option<Arc<FacetManagerServiceWrapper>>;
+    async fn get_facet_manager(&self) -> Option<Arc<FacetManagerServiceWrapper>> {
+        None
+    }
 
-    /// Returns the in-memory facet container for `actor_id`.
+    /// Returns the in-memory facet container for `actor_id` in the tenant and namespace of `ctx`.
     async fn facet_container_for_actor(
         &self,
-        actor_id: &str,
-    ) -> Option<Arc<tokio::sync::RwLock<plexspaces_facet::FacetContainer>>>;
+        _ctx: &RequestContext,
+        _actor_id: &str,
+    ) -> Option<Arc<tokio::sync::RwLock<plexspaces_facet::FacetContainer>>> {
+        None
+    }
 
     /// Get FacetRegistry
-    async fn get_facet_registry(&self) -> Option<Arc<FacetRegistryServiceWrapper>>;
+    async fn get_facet_registry(&self) -> Option<Arc<FacetRegistryServiceWrapper>> {
+        None
+    }
 
     /// Initialize default services in this ServiceLocator
     async fn initialize_services(
@@ -96,56 +172,69 @@ pub trait ServiceLocator: plexspaces_service_traits::ServiceLocatorBase {
     );
 
     /// Get node config
-    async fn get_node_config(&self) -> Option<plexspaces_proto::node::v1::NodeConfig>;
+    async fn get_node_config(&self) -> Option<plexspaces_proto::node::v1::NodeConfig> {
+        None
+    }
 
     /// Get security config
-    async fn get_security_config(&self) -> Option<plexspaces_proto::node::v1::SecurityConfig>;
+    async fn get_security_config(&self) -> Option<plexspaces_proto::node::v1::SecurityConfig> {
+        None
+    }
 
     /// Get RuntimeConfig
-    async fn get_runtime_config(&self) -> Option<plexspaces_proto::node::v1::RuntimeConfig>;
+    async fn get_runtime_config(&self) -> Option<plexspaces_proto::node::v1::RuntimeConfig> {
+        None
+    }
 
     /// Check if authentication is disabled
     async fn is_auth_disabled(&self) -> bool;
-
-    /// Get NodeConnectionInfo accessor
-    async fn get_node_connection_info(&self) -> Option<Arc<dyn NodeConnectionInfo + Send + Sync>>;
 
     /// Request shutdown
     fn request_shutdown(&self);
 
     /// Get ApplicationManager
-    async fn application_manager(&self) -> Option<Arc<dyn ApplicationManager>>;
+    async fn application_manager(&self) -> Option<Arc<dyn ApplicationManager>> {
+        None
+    }
 
     /// Get BehaviorRegistry
-    async fn get_behavior_registry(&self) -> Option<Arc<BehaviorRegistry>>;
+    async fn get_behavior_registry(&self) -> Option<Arc<BehaviorRegistry>> {
+        None
+    }
 
     /// Get GrpcConnectionManager
-    async fn get_grpc_connection_manager(&self) -> Option<Arc<GrpcConnectionManager>>;
+    async fn get_grpc_connection_manager(&self) -> Option<Arc<GrpcConnectionManager>> {
+        None
+    }
 
     /// Get ActorServiceClient channel for a remote node.
     async fn get_actor_service_client(
         &self,
         node_id: &str,
-    ) -> Result<tonic::transport::Channel, Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Result<crate::NodeChannel, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Get ApplicationService client channel for a remote node.
     async fn get_application_service_client(
         &self,
         node_id: &str,
-    ) -> Result<tonic::transport::Channel, Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Result<crate::NodeChannel, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Get WASM runtime
-    async fn get_wasm_runtime(&self) -> Option<std::sync::Arc<dyn WasmRuntimeTrait>>;
+    async fn get_wasm_runtime(&self) -> Option<std::sync::Arc<dyn WasmRuntimeTrait>> {
+        None
+    }
 
     /// Get ElasticPoolService
     async fn get_elastic_pool_service(
         &self,
-    ) -> Option<std::sync::Arc<dyn crate::ElasticPoolService>> {
+    ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>> {
         None
     }
 
     /// Get BlobService
-    async fn get_blob_service(&self) -> Option<std::sync::Arc<dyn BlobServiceTrait>>;
+    async fn get_blob_service(&self) -> Option<std::sync::Arc<dyn BlobServiceTrait>> {
+        None
+    }
 
     /// Get ServiceLinkAccess for live service link catalog
     async fn get_service_link_service(
@@ -155,20 +244,28 @@ pub trait ServiceLocator: plexspaces_service_traits::ServiceLocatorBase {
     }
 
     /// Get NodeRegistry
-    async fn get_node_registry(&self) -> Option<std::sync::Arc<dyn NodeRegistryTrait>>;
+    async fn get_node_registry(&self) -> Option<std::sync::Arc<dyn NodeRegistryTrait>> {
+        None
+    }
 
     /// Get the WebSocket session registry (populated by Node::start()).
-    async fn get_ws_registry(&self) -> Option<std::sync::Arc<dyn WsRegistryTrait>>;
+    async fn get_ws_registry(&self) -> Option<std::sync::Arc<dyn WsRegistryTrait>> {
+        None
+    }
 
     /// Get transport-agnostic actor client (WS-first with gRPC fallback when WsRegistry is registered).
     async fn get_actor_transport_client(
         &self,
-    ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::ActorTransportClient>>;
+    ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::ActorTransportClient>> {
+        None
+    }
 
     /// Get transport-agnostic node client (WS-first with gRPC fallback when WsRegistry is registered).
     async fn get_node_transport_client(
         &self,
-    ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::NodeTransportClient>>;
+    ) -> Option<std::sync::Arc<dyn plexspaces_service_traits::NodeTransportClient>> {
+        None
+    }
 
     /// Get resilient outbound HTTP client for runtime service links.
     async fn get_outbound_http_client(
@@ -177,10 +274,8 @@ pub trait ServiceLocator: plexspaces_service_traits::ServiceLocatorBase {
         None
     }
 
-    /// Get ProcessGroupRegistry (as Arc<dyn Any>)
-    async fn get_process_group_registry(
-        &self,
-    ) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+    /// Get the ProcessGroupRegistry backing pg join/leave/broadcast host functions.
+    async fn get_process_group_registry(&self) -> Option<Arc<ProcessGroupRegistry>> {
         None
     }
 
@@ -237,8 +332,8 @@ pub trait InitializableServiceLocator: ServiceLocator {
     async fn register_actor_service(&self, service: Arc<dyn ActorService>);
     /// Register ChannelService at node startup.
     async fn register_channel_service(&self, service: Arc<dyn ChannelService>);
-    /// Register TupleSpaceProvider at node startup.
-    async fn register_tuplespace_provider(&self, service: Arc<dyn TupleSpaceProvider>);
+    /// Register the TupleSpaceFactory at node startup.
+    async fn register_tuplespace_factory(&self, factory: Arc<TupleSpaceFactory>);
     /// Register ObjectRegistry at node startup.
     async fn register_object_registry(&self, service: Arc<dyn ObjectRegistry>);
     /// Register JournalStorage at node startup.
@@ -246,7 +341,7 @@ pub trait InitializableServiceLocator: ServiceLocator {
     /// Register LockManager at node startup.
     async fn register_lock_manager(
         &self,
-        service: Arc<dyn plexspaces_locks::LockManager + Send + Sync>,
+        service: Arc<dyn plexspaces_keyvalue::locks::LockManager + Send + Sync>,
     );
     /// Register Prometheus metrics renderer at node startup.
     async fn register_metrics_prometheus_renderer(
@@ -270,11 +365,6 @@ pub trait InitializableServiceLocator: ServiceLocator {
     async fn register_security_config(&self, config: plexspaces_proto::node::v1::SecurityConfig);
     /// Register RuntimeConfig at node startup.
     async fn register_runtime_config(&self, config: plexspaces_proto::node::v1::RuntimeConfig);
-    /// Register NodeConnectionInfo accessor at node startup.
-    async fn register_node_connection_info(
-        &self,
-        accessor: Arc<dyn NodeConnectionInfo + Send + Sync>,
-    );
     /// Register ApplicationManager at node startup.
     async fn register_application_manager(&self, manager: Arc<dyn ApplicationManager>);
     /// Register BehaviorRegistry at node startup.
@@ -283,15 +373,10 @@ pub trait InitializableServiceLocator: ServiceLocator {
     async fn register_grpc_connection_manager(&self, manager: Arc<GrpcConnectionManager>);
     /// Register WasmRuntime at node startup.
     async fn register_wasm_runtime(&self, runtime: std::sync::Arc<dyn WasmRuntimeTrait>);
-    /// Register ProcessGroupService at node startup.
-    async fn register_process_group_service(
-        &self,
-        service: std::sync::Arc<dyn crate::actor_context::ProcessGroupService>,
-    );
     /// Register ElasticPoolService at node startup.
     async fn register_elastic_pool_service(
         &self,
-        service: std::sync::Arc<dyn crate::ElasticPoolService>,
+        service: std::sync::Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>,
     );
     /// Register BlobService at node startup.
     async fn register_blob_service(&self, service: std::sync::Arc<dyn BlobServiceTrait>);
@@ -312,10 +397,7 @@ pub trait InitializableServiceLocator: ServiceLocator {
     /// Remove the registered outbound HTTP client.
     async fn unregister_outbound_http_client(&self);
     /// Register ProcessGroupRegistry at node startup.
-    async fn register_process_group_registry(
-        &self,
-        registry: std::sync::Arc<dyn std::any::Any + Send + Sync>,
-    );
+    async fn register_process_group_registry(&self, registry: Arc<ProcessGroupRegistry>);
 
     /// Register ActorTransportClient at node startup (replaces gRPC-only routing).
     async fn register_actor_transport_client(
@@ -345,30 +427,38 @@ pub trait InitializableServiceLocator: ServiceLocator {
 pub use plexspaces_service_traits::wasm_runtime::WasmRuntimeTrait;
 
 /// Lifecycle and introspection interface for deployed WASM applications.
+///
+/// Application names are unique per tenant, so every method that names an application takes the
+/// caller's `RequestContext` and only sees the applications of its tenant: another tenant's
+/// application reads as absent.
 #[async_trait]
 pub trait ApplicationManager: Send + Sync {
-    /// Get the current state of a named application.
+    /// Get the current state of a named application of the caller's tenant.
     async fn get_state(
         &self,
+        ctx: &RequestContext,
         name: &str,
     ) -> Option<plexspaces_proto::v1::application::ApplicationState>;
-    /// List all deployed application names.
-    async fn list_applications(&self) -> Vec<String>;
+    /// List the names of the applications deployed by the caller's tenant.
+    async fn list_applications(&self, ctx: &RequestContext) -> Vec<String>;
     /// Returns true if the node has been asked to shut down.
     async fn is_shutdown_requested(&self) -> bool;
-    /// Get detailed ApplicationInfo for a named application.
+    /// Get detailed ApplicationInfo for a named application of the caller's tenant.
     async fn get_application_info(
         &self,
+        ctx: &RequestContext,
         name: &str,
     ) -> Option<plexspaces_proto::application::v1::ApplicationInfo>;
-    /// Get runtime metrics for a named application.
+    /// Get runtime metrics for a named application of the caller's tenant.
     async fn get_application_metrics(
         &self,
+        ctx: &RequestContext,
         name: &str,
     ) -> Option<plexspaces_proto::application::v1::ApplicationMetrics>;
-    /// Merge (accumulate) metrics for a named application.
+    /// Merge (accumulate) metrics for a named application of the caller's tenant.
     async fn merge_application_metrics(
         &self,
+        ctx: &RequestContext,
         name: &str,
         metrics: plexspaces_proto::application::v1::ApplicationMetrics,
     ) -> Result<(), String>;

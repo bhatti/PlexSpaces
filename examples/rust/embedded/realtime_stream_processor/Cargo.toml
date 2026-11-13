@@ -17,7 +17,7 @@ path = "src/main.rs"
 plexspaces-sdk = { path = "../../../../sdks/rust/plexspaces-sdk", features = ["native"] }
 plexspaces-actor = { path = "../../../../crates/actor" }
 plexspaces-proto = { path = "../../../../crates/proto" }
-plexspaces-mailbox = { path = "../../../../crates/mailbox" }
+plexspaces-channel = { path = "../../../../crates/channel", features = ["mailbox"] }
 plexspaces-node = { path = "../../../../crates/node" }
 
 # Async runtime

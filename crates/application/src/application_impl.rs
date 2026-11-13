@@ -31,7 +31,7 @@
 
 use crate::{Application, ApplicationError, ApplicationNode};
 use async_trait::async_trait;
-use metrics;
+use crate::lifecycle_report::{LifecycleReport, PhaseOutcome};
 use plexspaces_proto::application::v1::ApplicationSpec;
 use plexspaces_proto::supervision::v1::SupervisorSpec;
 use plexspaces_proto::v1::application::HealthStatus;
@@ -54,6 +54,9 @@ use tracing::{debug, error, info, warn};
 pub struct SpecApplication {
     /// Application specification from proto
     spec: ApplicationSpec,
+    /// The tenant the application was registered under (see [`Self::bind_tenant`]); unset
+    /// until `ApplicationManager::register` ran. The spec's own tenant is never rewritten.
+    tenant: std::sync::OnceLock<String>,
     /// Whether the application is running
     is_running: Arc<RwLock<bool>>,
     /// Spawned actor IDs (for graceful shutdown)
@@ -67,6 +70,8 @@ pub struct SpecApplication {
     root_supervisor_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
     /// Root supervisor (for shutdown)
     root_supervisor: Arc<RwLock<Option<Arc<tokio::sync::RwLock<plexspaces_actor::Supervisor>>>>>,
+    /// Supervisor-tree outcomes awaiting pickup by the application manager
+    lifecycle_report: std::sync::Mutex<LifecycleReport>,
 }
 
 impl SpecApplication {
@@ -74,13 +79,66 @@ impl SpecApplication {
     pub fn new(spec: ApplicationSpec) -> Self {
         Self {
             spec,
+            tenant: std::sync::OnceLock::new(),
             is_running: Arc::new(RwLock::new(false)),
             spawned_actor_ids: Arc::new(RwLock::new(Vec::new())),
             node: Arc::new(RwLock::new(None)),
             behavior_factory: None,
             root_supervisor_handle: Arc::new(RwLock::new(None)),
             root_supervisor: Arc::new(RwLock::new(None)),
+            lifecycle_report: std::sync::Mutex::new(LifecycleReport::default()),
         }
+    }
+
+    /// Binds the application to the tenant that registers it.
+    ///
+    /// Decision: the registering tenant comes from the caller's verified
+    /// `RequestContext`. A spec that names no tenant takes it (the application's actors are
+    /// spawned in that tenant); a spec that names the SAME tenant is accepted; a spec that names
+    /// another tenant is REFUSED with `ConfigError`, never silently overridden (it would deploy
+    /// code a tenant wrote into a tenant it named) and never silently honoured (it would let a
+    /// caller deploy into a tenant it is not). The same rule as
+    /// `VirtualActorManager::register_virtual_actor`.
+    ///
+    /// # Errors
+    /// `ConfigError` for a different tenant in the spec, or when the application was bound to
+    /// another tenant before.
+    pub fn bind_tenant(&self, tenant_id: &str) -> Result<(), ApplicationError> {
+        let named = self.spec.tenant_id.as_str();
+        if !named.is_empty() && named != tenant_id {
+            return Err(ApplicationError::ConfigError(format!(
+                "application '{}' names tenant '{named}' but is registered by tenant '{tenant_id}'",
+                self.spec.name
+            )));
+        }
+        let bound = self.tenant.get_or_init(|| tenant_id.to_string());
+        if bound != tenant_id {
+            return Err(ApplicationError::ConfigError(format!(
+                "application '{}' is already bound to tenant '{bound}', not '{tenant_id}'",
+                self.spec.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// The tenant the application's actors belong to: the registering tenant once bound, else
+    /// the one the spec names (empty for an unregistered application with no tenant in its spec).
+    pub fn tenant_id(&self) -> &str {
+        self.tenant.get().map_or(self.spec.tenant_id.as_str(), String::as_str)
+    }
+
+    /// Takes the supervisor-tree outcomes recorded since the last call.
+    pub fn take_lifecycle_report(&self) -> LifecycleReport {
+        std::mem::take(&mut *self.lifecycle_report.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn record_tree_init(&self, outcome: PhaseOutcome) {
+        self.lifecycle_report.lock().unwrap_or_else(|e| e.into_inner()).tree_init = Some(outcome);
+    }
+
+    fn record_tree_shutdown(&self, outcome: PhaseOutcome) {
+        self.lifecycle_report.lock().unwrap_or_else(|e| e.into_inner()).tree_shutdown =
+            Some(outcome);
     }
 
     /// Create new application with behavior factory
@@ -95,12 +153,27 @@ impl SpecApplication {
     ///
     /// ## Example
     /// ```rust
+    /// # use plexspaces_actor::{Actor, ActorContext, BehaviorError, BehaviorType, Message};
+    /// # use plexspaces_application::application_impl::SpecApplication;
+    /// # use plexspaces_proto::v1::application::ApplicationSpec;
+    /// # use std::sync::Arc;
+    /// # struct Worker;
+    /// # #[async_trait::async_trait]
+    /// # impl Actor for Worker {
+    /// #     async fn handle_message(&mut self, _ctx: &ActorContext, _msg: Message) -> Result<(), BehaviorError> { Ok(()) }
+    /// #     fn behavior_type(&self) -> BehaviorType { BehaviorType::GenServer }
+    /// # }
     /// use plexspaces_actor::behavior_factory::BehaviorRegistry;
     ///
-    /// let mut registry = BehaviorRegistry::new();
-    /// registry.register_simple("my_app::Worker", || Worker::new());
+    /// # tokio_test::block_on(async {
+    /// let registry = BehaviorRegistry::new();
+    /// registry
+    ///     .register_simple("my_app::Worker", || async { Ok(Box::new(Worker) as Box<dyn Actor>) })
+    ///     .await;
     ///
-    /// let app = SpecApplication::with_behavior_factory(spec, Arc::new(registry));
+    /// let spec = ApplicationSpec { name: "my_app".to_string(), ..Default::default() };
+    /// let _app = SpecApplication::with_behavior_factory(spec, Arc::new(registry));
+    /// # });
     /// ```
     pub fn with_behavior_factory(
         spec: ApplicationSpec,
@@ -108,12 +181,14 @@ impl SpecApplication {
     ) -> Self {
         Self {
             spec,
+            tenant: std::sync::OnceLock::new(),
             is_running: Arc::new(RwLock::new(false)),
             spawned_actor_ids: Arc::new(RwLock::new(Vec::new())),
             node: Arc::new(RwLock::new(None)),
             behavior_factory: Some(behavior_factory),
             root_supervisor_handle: Arc::new(RwLock::new(None)),
             root_supervisor: Arc::new(RwLock::new(None)),
+            lifecycle_report: std::sync::Mutex::new(LifecycleReport::default()),
         }
     }
 
@@ -178,8 +253,10 @@ impl SpecApplication {
             let effective_namespace = self.spec.name.clone();
 
             use plexspaces_actor::{RequestContext, RequestContextExt};
-            let tenant_id = self.spec.tenant_id.clone();
+            let tenant_id = self.tenant_id().to_string();
             let namespace = effective_namespace.clone();
+            // tenant-source: the application's own tenant and name (an application id is a
+            // namespace); the application starts its own actors, no caller is involved.
             let ctx = RequestContext::new_without_auth(tenant_id, namespace);
             let actor_factory: Arc<dyn plexspaces_actor::ActorFactory> =
                 service_locator.get_actor_factory().await.ok_or_else(|| {
@@ -228,7 +305,7 @@ impl SpecApplication {
                     }),
                     role: child.role.clone(),
                     namespace: effective_namespace.clone(),
-                    tenant_id: self.spec.tenant_id.clone(),
+                    tenant_id: self.tenant_id().to_string(),
                     visibility: 0,
                     behavior_kind: String::new(),
                     args: child.args.clone(),
@@ -369,6 +446,18 @@ impl Application for SpecApplication {
         &self.spec.name
     }
 
+    fn take_lifecycle_report(&self) -> Option<LifecycleReport> {
+        Some(SpecApplication::take_lifecycle_report(self))
+    }
+
+    fn supervisor_spec(&self) -> Option<&plexspaces_proto::supervision::v1::SupervisorSpec> {
+        self.spec.supervisor.as_ref()
+    }
+
+    fn settings(&self) -> crate::ApplicationSettings<'_> {
+        crate::ApplicationSettings::from_spec(&self.spec)
+    }
+
     fn version(&self) -> &str {
         &self.spec.version
     }
@@ -413,12 +502,7 @@ impl Application for SpecApplication {
 
         // Initialize supervisor tree if specified — validates spec then spawns actors
         let actor_count = if let Some(ref supervisor_spec) = self.spec.supervisor {
-            // OBSERVABILITY: Record metrics for supervisor tree initialization
             let startup_start = std::time::Instant::now();
-            metrics::counter!("plexspaces_application_supervisor_tree_init_total",
-                "application" => self.spec.name.clone()
-            )
-            .increment(1);
 
             // Validate ApplicationSpec/ChildSpec before creating supervisor (Production-grade validation)
             Self::validate_supervisor_spec_static(
@@ -427,8 +511,6 @@ impl Application for SpecApplication {
                 self.behavior_factory.is_some(),
             )?;
 
-            // Use existing initialize_supervisor_tree which spawns actors
-            // This maintains backward compatibility while adding validation
             let actor_ids = self
                 .initialize_supervisor_tree(node.clone(), service_locator.clone(), supervisor_spec)
                 .await
@@ -438,11 +520,10 @@ impl Application for SpecApplication {
                         error = %e,
                         "Failed to initialize supervisor tree"
                     );
-                    metrics::counter!("plexspaces_application_supervisor_tree_init_errors_total",
-                        "application" => self.spec.name.clone(),
-                        "error_type" => format!("{:?}", e)
-                    )
-                    .increment(1);
+                    self.record_tree_init(PhaseOutcome {
+                        duration: startup_start.elapsed(),
+                        error_type: Some(e.code().as_str_name()),
+                    });
                     ApplicationError::StartupFailed(format!(
                         "Failed to initialize supervisor tree: {}",
                         e
@@ -451,16 +532,11 @@ impl Application for SpecApplication {
 
             let actor_count = actor_ids.len() as u32;
 
-            // OBSERVABILITY: Record metrics for successful startup
             let startup_duration = startup_start.elapsed();
-            metrics::histogram!("plexspaces_application_supervisor_tree_init_duration_seconds",
-                "application" => self.spec.name.clone()
-            )
-            .record(startup_duration.as_secs_f64());
-            metrics::counter!("plexspaces_application_supervisor_tree_init_success_total",
-                "application" => self.spec.name.clone()
-            )
-            .increment(1);
+            self.record_tree_init(PhaseOutcome {
+                duration: startup_duration,
+                error_type: None,
+            });
 
             info!(
                 application = %self.spec.name,
@@ -506,13 +582,6 @@ impl Application for SpecApplication {
             }
         }
 
-        // OBSERVABILITY: Record metrics for shutdown
-        let shutdown_start = std::time::Instant::now();
-        metrics::counter!("plexspaces_application_shutdown_total",
-            "application" => self.spec.name.clone()
-        )
-        .increment(1);
-
         info!(
             application = %self.spec.name,
             "Stopping application"
@@ -527,12 +596,7 @@ impl Application for SpecApplication {
         };
 
         if let Some(root_supervisor) = root_supervisor_arc {
-            // OBSERVABILITY: Record metrics for supervisor hierarchy shutdown
             let supervisor_shutdown_start = std::time::Instant::now();
-            metrics::counter!("plexspaces_application_supervisor_shutdown_total",
-                "application" => self.spec.name.clone()
-            )
-            .increment(1);
 
             // CRITICAL: Release application lock before supervisor shutdown to prevent deadlock
             let shutdown_result = {
@@ -546,17 +610,16 @@ impl Application for SpecApplication {
                     error = %e,
                     "Failed to shutdown supervisor hierarchy"
                 );
-                metrics::counter!("plexspaces_application_supervisor_shutdown_errors_total",
-                    "application" => self.spec.name.clone(),
-                    "error_type" => format!("{:?}", e)
-                )
-                .increment(1);
+                self.record_tree_shutdown(PhaseOutcome {
+                    duration: supervisor_shutdown_start.elapsed(),
+                    error_type: Some(e.code().as_str_name()),
+                });
             } else {
                 let supervisor_shutdown_duration = supervisor_shutdown_start.elapsed();
-                metrics::histogram!("plexspaces_application_supervisor_shutdown_duration_seconds",
-                    "application" => self.spec.name.clone()
-                )
-                .record(supervisor_shutdown_duration.as_secs_f64());
+                self.record_tree_shutdown(PhaseOutcome {
+                    duration: supervisor_shutdown_duration,
+                    error_type: None,
+                });
 
                 info!(
                     application = %self.spec.name,
@@ -605,10 +668,10 @@ impl Application for SpecApplication {
                     )
                 })?;
 
-                // Create RequestContext for shutdown using application's tenant_id.
-                // Namespace is always the application name.
+                // tenant-source: the application's own tenant and name (an application id is a
+                // namespace); the application stops its own actors, no caller is involved.
                 let ctx = RequestContext::new_without_auth(
-                    self.spec.tenant_id.clone(),
+                    self.tenant_id().to_string(),
                     self.spec.name.clone(),
                 );
 
@@ -653,17 +716,6 @@ impl Application for SpecApplication {
             let mut node_ref = self.node.write().await;
             *node_ref = None;
         }
-
-        // OBSERVABILITY: Record metrics for shutdown completion
-        let shutdown_duration = shutdown_start.elapsed();
-        metrics::histogram!("plexspaces_application_shutdown_duration_seconds",
-            "application" => self.spec.name.clone()
-        )
-        .record(shutdown_duration.as_secs_f64());
-        metrics::counter!("plexspaces_application_shutdown_success_total",
-            "application" => self.spec.name.clone()
-        )
-        .increment(1);
 
         // Mark as stopped
         {
@@ -885,11 +937,11 @@ mod tests {
                 seconds: 60,
                 nanos: 0,
             }),
-            shutdown_strategy: 0, // Default graceful
             metadata: None,
             seed_nodes: vec![],
             required_service_links: vec![],
             static_mount: String::new(),
+            start_timeout: None,
         }
     }
 
@@ -910,11 +962,11 @@ mod tests {
                 seconds: 60,
                 nanos: 0,
             }),
-            shutdown_strategy: 0,
             metadata: None,
             seed_nodes: vec![],
             required_service_links: vec![],
             static_mount: String::new(),
+            start_timeout: None,
         }
     }
 
@@ -926,6 +978,28 @@ mod tests {
 
         assert_eq!(app.name(), "test-app");
         assert_eq!(app.version(), "0.1.0");
+    }
+
+    #[test]
+    fn the_dependencies_of_the_spec_are_the_dependencies_of_the_application() {
+        let spec = ApplicationSpec {
+            dependencies: vec!["db".to_string(), "cache".to_string()],
+            ..create_test_spec_no_supervisor()
+        };
+
+        assert_eq!(SpecApplication::new(spec).settings().dependencies, ["db", "cache"]);
+        assert!(SpecApplication::new(create_test_spec_no_supervisor()).settings().dependencies.is_empty());
+    }
+
+    #[test]
+    fn the_start_timeout_of_the_spec_is_the_start_timeout_of_the_application() {
+        let spec = ApplicationSpec {
+            start_timeout: Some(ProtoDuration { seconds: 90, nanos: 0 }),
+            ..create_test_spec_no_supervisor()
+        };
+
+        assert_eq!(SpecApplication::new(spec).settings().start_timeout.map(|d| d.seconds), Some(90));
+        assert!(SpecApplication::new(create_test_spec_no_supervisor()).settings().start_timeout.is_none());
     }
 
     /// Test: Start application without supervisor spec

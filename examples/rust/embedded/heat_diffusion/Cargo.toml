@@ -14,7 +14,7 @@ path = "src/main.rs"
 # PlexSpaces SDK
 plexspaces-sdk = { path = "../../../../sdks/rust/plexspaces-sdk", features = ["native"] }
 plexspaces-actor = { path = "../../../../crates/actor" }
-plexspaces-mailbox = { path = "../../../../crates/mailbox" }
+plexspaces-channel = { path = "../../../../crates/channel", features = ["mailbox"] }
 plexspaces-tuplespace = { path = "../../../../crates/tuplespace" }
 
 # Node and core

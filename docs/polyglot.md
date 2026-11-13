@@ -165,12 +165,15 @@ Actor group management:
 **Use Cases**: Actor clustering, group messaging, sharding
 
 #### 9. **Registry** (`registry.wit`)
-Service discovery:
-- `register(ctx: context, name: string, address: string, metadata: map<string, string>)`
-- `lookup(ctx: context, name: string) -> option<registry-entry>`
-- `unregister(ctx: context, name: string)`
-- `discover(ctx: context, pattern: string) -> list<registry-entry>`
-- `heartbeat(ctx: context, name: string)`
+Unified registration and discovery of actors, tuple spaces, services and other objects. Every function takes and returns a protobuf-encoded `plexspaces.object_registry.v1` message as `payload` (`list<u8>`), not JSON and not individual parameters, and takes no `context` argument:
+- `register(request: payload) -> result<_, actor-error>` (`RegisterRequest` carrying an `ObjectRegistration`)
+- `unregister(request: payload) -> result<_, actor-error>` (`UnregisterRequest`)
+- `lookup(request: payload) -> result<payload, actor-error>` (`LookupRequest`; returns a `LookupResponse`, or an empty payload when not found)
+- `lookup-by-alias(alias: string) -> result<payload, actor-error>`
+- `discover(request: payload) -> result<payload, actor-error>` (`DiscoverRequest`; returns a paged `DiscoverResponse`)
+- `heartbeat(request: payload) -> result<_, actor-error>` (`HeartbeatRequest`)
+
+The host always uses the actor's deployed tenant and namespace; a namespace named in a request is ignored. `discover` pages results (`page_size` default 100, clamped to 1000; follow `next_page_token` while `has_more`), and `total_count` is the number of registrations in the page. The SDKs (`host.registry` in Python, `Registry` in Go and TypeScript) encode and decode these messages; see the [SDK guide](sdk.md) and `wit/plexspaces-actor/registry.wit` for the full field list.
 
 **Use Cases**: Service discovery, node registration, health checking
 
@@ -191,17 +194,18 @@ All WIT host functions require a `context` parameter as the first argument:
 
 ```wit
 record context {
-    /// Tenant ID for multi-tenancy (empty string for default/internal)
+    /// Ignored by the host: the actor's deploy-time tenant is always used
     tenant-id: string,
-    /// Namespace for resource isolation (empty string for default)
+    /// Ignored by the host: the actor's deploy-time namespace is always used
     namespace: string,
 }
 ```
 
 **Usage**:
-- Empty strings (`""`) use default/internal context
-- Non-empty values enable multi-tenant isolation
-- All operations are scoped to the provided context
+- The host **ignores** `tenant-id` and `namespace` for key-value, blob, lock, process-group, registry, channel and durability calls: every call runs in the tenant and namespace the actor was deployed under, so a guest cannot read or write another tenant's data by naming it. The fields remain in the WIT contract for compatibility and may be left empty.
+- The tenant and namespace are the application's, derived by the host (tenant from the deployment, namespace from the deployed application): registry requests that name another namespace are answered as if they named the deployed one, and a registration naming another namespace is refused. Locks, key-value entries and blobs are scoped to the application's namespace and shared by all actors of the application, not private to the calling actor; prefix keys to separate actors.
+- Messages always carry the calling actor's own id as the sender; a sender id supplied by the guest is overwritten.
+- `host-http.http-fetch` only reaches the service links the application declared in `required_service_links` (see [WASM deployment](wasm-deployment.md)).
 
 ## Core Functionality Patterns
 
@@ -258,7 +262,7 @@ export const actor = {
 
 **Note**: The SDK handles WIT interface details, iterative JSON serialization, and all boilerplate. Client code only needs to extend `PlexSpacesActor` and implement handlers.
 
-**See**: `examples/simple/wasm_calculator/actors/python/calculator_actor.py`
+**See**: `examples/python/apps/calculator/calculator_actor.py`
 
 ### 2. GenServer (Request-Reply Pattern)
 
@@ -294,7 +298,7 @@ def handle_request(from_actor: str, message_type: str, payload: bytes) -> bytes:
 
 **Key Difference**: `handle_request()` returns a value (GenServer), while `handle_message()` is fire-and-forget (Actor).
 
-**See**: `examples/simple/wasm_calculator/actors/python/calculator_actor.py` (lines 6-49)
+**See**: `examples/python/apps/calculator/calculator_actor.py`
 
 ### 3. Durable Actor (State Persistence)
 
@@ -350,7 +354,7 @@ def snapshot_state() -> tuple[bytes, str | None]:
 - `snapshot_state()` serializes state for persistence
 - State automatically journaled by framework
 
-**See**: `examples/simple/wasm_calculator/actors/python/durable_calculator_actor.py`
+**See**: `examples/python/apps/bank_account/account_actor.py` (durable actor using the Python SDK `@actor(facets=["durability"])`)
 
 ### 4. TupleSpace Coordination
 
@@ -393,7 +397,7 @@ def handle_request(from_actor: str, message_type: str, payload: bytes) -> tuple[
 
 **Use Cases**: Result sharing, distributed coordination, pattern matching
 
-**See**: `examples/simple/wasm_calculator/actors/python/tuplespace_calculator_actor.py`
+**See**: `examples/python/apps/migrating_merlin/sweep_actor.py` (tuple space work queue via `host.ts.write` and `host.ts.take`)
 
 ### 5. Workflow Orchestration
 
@@ -435,7 +439,7 @@ def handle_request(from_actor: str, message_type: str, payload: bytes) -> tuple[
 
 **Use Cases**: Multi-step processes, long-running tasks, state machines
 
-**See**: `examples/domains/genomics-pipeline/` for complete workflow example
+**See**: `examples/rust/apps/genomics_pipeline/` for complete workflow example
 
 ### 6. Service Pattern (Key-Value, Blob, Channels)
 
@@ -528,7 +532,7 @@ def handle_request(from_actor: str, message_type: str, payload: bytes) -> tuple[
         return json.dumps({'queue': queue, 'message': None}).encode('utf-8'), None
 ```
 
-**See**: `examples/wasm_showcase/` for comprehensive service examples
+**See**: [Examples](../examples/README.md) for service examples across Python, Go, TypeScript, and Rust
 
 ## Language-Specific Guides
 
@@ -550,7 +554,7 @@ pip install componentize-py
 # calculator_actor.py
 """
 Calculator Actor - Demonstrates GenServer behavior (request-reply pattern).
-See: examples/simple/wasm_calculator/actors/python/calculator_actor.py
+See: examples/python/apps/calculator/calculator_actor.py
 """
 
 def handle_request(from_actor: str, message_type: str, payload: bytes) -> bytes:
@@ -606,9 +610,9 @@ componentize-py calculator_actor.py \
 ```
 
 **See**: 
-- `examples/simple/wasm_calculator/actors/python/calculator_actor.py` - GenServer example
-- `examples/simple/wasm_calculator/actors/python/durable_calculator_actor.py` - Durable actor
-- `examples/simple/wasm_calculator/actors/python/tuplespace_calculator_actor.py` - TupleSpace coordination
+- `examples/python/apps/calculator/calculator_actor.py` - GenServer example
+- `examples/python/apps/bank_account/account_actor.py` - Durable actor
+- `examples/python/apps/migrating_merlin/sweep_actor.py` - TupleSpace coordination
 
 ### TypeScript/JavaScript
 
@@ -723,7 +727,7 @@ pub extern "C" fn snapshot_state() -> *const u8 {
 cargo build --target wasm32-wasip2 --release
 ```
 
-**See**: `examples/rust/embedded/nbody_wasm/wasm-actors/` for Rust WASM; [WASM Deployment](wasm-deployment.md) for deploy steps
+**See**: `examples/rust/apps/nbody/` for Rust WASM; [WASM Deployment](wasm-deployment.md) for deploy steps
 
 ### Go
 
@@ -889,11 +893,12 @@ type WASMStateful interface {
 For large WASM files (>5MB), use HTTP multipart upload:
 
 ```bash
+zip -j /tmp/calculator-app.zip calculator_actor.wasm app-config.toml
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -F "application_id=calculator-app" \
   -F "name=calculator" \
   -F "version=1.0.0" \
-  -F "wasm_file=@calculator_actor.wasm"
+  -F "app_file=@/tmp/calculator-app.zip"
 ```
 
 ### CLI Tool
@@ -935,7 +940,7 @@ ctx = {"tenant-id": "tenant-123", "namespace": "production"}
 
 ### Complete Examples
 
-1. **Python Calculator** (`examples/simple/wasm_calculator/`)
+1. **Python Calculator** (`examples/python/apps/calculator/`)
    - Python actors with durability and tuplespace
    - Demonstrates state persistence and coordination
 
@@ -944,9 +949,8 @@ ctx = {"tenant-id": "tenant-123", "namespace": "production"}
    - Full E2E: node, build, deploy, HTTP ops
    - **SDK Simplification**: WIT types auto-generated, iterative serializer, simple API
 
-3. **WASM Showcase** (`examples/wasm_showcase/`)
-   - Comprehensive WASM capabilities demonstration
-   - All WIT interfaces in action
+3. **Registry** (`examples/python/apps/registry/`)
+   - Python actor exposing the object registry operations (register, unregister, lookup, discover)
 
 4. **Parameter sweep (migrating_merlin)** (`examples/python/apps/migrating_merlin/`, and Go, TypeScript, Rust under `examples/{lang}/apps/migrating_merlin/`)
    - Elastic pool (checkout/checkin) + tuple space work queue; fallback to process group
@@ -956,20 +960,17 @@ ctx = {"tenant-id": "tenant-123", "namespace": "production"}
 
 ```bash
 # 1. Build Python actor
-cd examples/simple/wasm_calculator
-./scripts/build_python_actors.sh
+cd examples/python/apps/calculator
+./build.sh
 
-# 2. Start node
+# 2. Start node (from the repository root)
 cargo run --release --bin plexspaces -- start \
   --node-id test-node \
-  --listen-addr 0.0.0.0:8000
+  --listen-addr 0.0.0.0:8091
 
-# 3. Deploy actor
-curl -X POST http://localhost:8000/api/v1/applications/deploy \
-  -F "application_id=calculator-app" \
-  -F "name=calculator" \
-  -F "version=1.0.0" \
-  -F "wasm_file=@wasm-modules/calculator_actor.wasm"
+# 3. Deploy and exercise the actor (test.sh takes the HTTP port as its
+#    first argument and defaults to 8091)
+./test.sh
 ```
 
 ## Best Practices

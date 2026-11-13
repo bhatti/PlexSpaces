@@ -6,85 +6,12 @@
 // Integration tests for WASM runtime behavior-specific routing and channel functions
 //
 // NOTE: These tests are designed to run offline without network access or SSL.
-// All tests use MockChannelService (in-memory) and do not require external services.
+// All tests use the in-memory ChannelServiceImpl and do not require external services.
 
-use futures::StreamExt;
-use plexspaces_actor::{ActorId, ChannelService};
-use plexspaces_proto::common::v1::Message;
+use plexspaces_actor::ActorId;
+use plexspaces_channel::ChannelServiceImpl;
 use plexspaces_wasm_runtime::*;
-use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
-
-/// Mock ChannelService for testing
-struct MockChannelService {
-    queues: Arc<RwLock<HashMap<String, Vec<Message>>>>,
-    topics: Arc<RwLock<HashMap<String, Vec<Message>>>>,
-}
-
-impl MockChannelService {
-    fn new() -> Self {
-        Self {
-            queues: Arc::new(RwLock::new(HashMap::new())),
-            topics: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl ChannelService for MockChannelService {
-    async fn send_to_queue(
-        &self,
-        queue_name: &str,
-        message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let mut queues = self.queues.write().await;
-        queues
-            .entry(queue_name.to_string())
-            .or_insert_with(Vec::new)
-            .push(message);
-        Ok("msg-001".to_string())
-    }
-
-    async fn publish_to_topic(
-        &self,
-        topic_name: &str,
-        message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let mut topics = self.topics.write().await;
-        topics
-            .entry(topic_name.to_string())
-            .or_insert_with(Vec::new)
-            .push(message);
-        Ok("msg-001".to_string())
-    }
-
-    async fn subscribe_to_topic(
-        &self,
-        _topic_name: &str,
-    ) -> Result<
-        futures::stream::BoxStream<'static, Message>,
-        Box<dyn std::error::Error + Send + Sync>,
-    > {
-        // Return empty stream for testing
-        use futures::stream;
-        Ok(Box::pin(stream::empty()))
-    }
-
-    async fn receive_from_queue(
-        &self,
-        queue_name: &str,
-        _timeout: Option<std::time::Duration>,
-    ) -> Result<Option<Message>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut queues = self.queues.write().await;
-        if let Some(queue) = queues.get_mut(queue_name) {
-            if !queue.is_empty() {
-                return Ok(Some(queue.remove(0)));
-            }
-        }
-        Ok(None)
-    }
-}
 
 /// Test GenServer behavior (handle_request)
 #[tokio::test]
@@ -120,7 +47,7 @@ async fn test_genserver_handle_request() {
         module,
         ActorId::new("test-genserver", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -137,9 +64,12 @@ async fn test_genserver_handle_request() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -187,7 +117,7 @@ async fn test_genevent_handle_event() {
         module,
         ActorId::new("test-genevent", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -204,9 +134,12 @@ async fn test_genevent_handle_event() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -254,7 +187,7 @@ async fn test_genfsm_handle_transition() {
         module,
         ActorId::new("test-genfsm", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -271,9 +204,12 @@ async fn test_genfsm_handle_transition() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -320,7 +256,7 @@ async fn test_fallback_to_handle_message() {
         module,
         ActorId::new("test-fallback", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -337,9 +273,12 @@ async fn test_fallback_to_handle_message() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -358,8 +297,7 @@ async fn test_fallback_to_handle_message() {
 async fn test_channel_send_to_queue() {
     // Note: This test verifies the host function is registered
     // Full integration test would require calling from WASM
-    let channel_service = Arc::new(MockChannelService::new());
-    let channel_service_clone = channel_service.clone();
+    let channel_service = Arc::new(ChannelServiceImpl::new());
 
     // Create WASM module that calls send_to_queue
     let wat = r#"
@@ -399,7 +337,7 @@ async fn test_channel_send_to_queue() {
         module,
         ActorId::new("test-channel", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000,        // max_fuel
         Some(channel_service), // channel_service
@@ -416,9 +354,12 @@ async fn test_channel_send_to_queue() {
         false,                 // durability_enabled
         None,                  // global_reinstantiation_semaphore
         None,                  // shared_timer_pool
-        String::new(),         // tenant_id
+        "test-tenant".to_string(),         // tenant_id
         String::new(),         // default_namespace
-        String::new(),         // node_grpc_address
+        String::new(),         // node_id,
+        String::new(),         // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -430,7 +371,7 @@ async fn test_channel_send_to_queue() {
 /// Test channel host function publish_to_topic
 #[tokio::test]
 async fn test_channel_publish_to_topic() {
-    let channel_service = Arc::new(MockChannelService::new());
+    let channel_service = Arc::new(ChannelServiceImpl::new());
 
     let wasm_bytes = wat::parse_str(
         r#"
@@ -460,7 +401,7 @@ async fn test_channel_publish_to_topic() {
         module,
         ActorId::new("test-publish", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000,        // max_fuel
         Some(channel_service), // channel_service
@@ -477,9 +418,12 @@ async fn test_channel_publish_to_topic() {
         false,                 // durability_enabled
         None,                  // global_reinstantiation_semaphore
         None,                  // shared_timer_pool
-        String::new(),         // tenant_id
+        "test-tenant".to_string(),         // tenant_id
         String::new(),         // default_namespace
-        String::new(),         // node_grpc_address
+        String::new(),         // node_id,
+        String::new(),         // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -523,7 +467,7 @@ async fn test_channel_service_optional() {
         module,
         ActorId::new("test-optional", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -540,13 +484,58 @@ async fn test_channel_service_optional() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
 
     // Should still work
     assert_eq!(instance.actor_id(), "test-optional//wasm-actor::test@local");
+}
+
+
+/// An instance without a deploy-time tenant is refused when it is created, not at its first
+/// journal, channel or keyvalue call.
+#[tokio::test]
+async fn test_instantiation_without_a_tenant_is_refused() {
+    let wasm_bytes = wat::parse_str("(module (memory (export \"memory\") 1))").unwrap();
+    let runtime = WasmRuntime::new().await.unwrap();
+    let module = runtime
+        .load_module("no-tenant", "1.0.0", &wasm_bytes)
+        .await
+        .unwrap();
+    let limits = wasmtime::StoreLimitsBuilder::new().build();
+
+    let result = WasmInstance::new(
+        runtime.engine(),
+        module,
+        ActorId::new("no-tenant", "wasm-actor", "test", "local").unwrap(),
+        &[],
+        Default::default(), // allowed_service_links
+        limits,
+        10_000_000_000,
+        None, None, None, None, None, None, None, None, None, None, None,
+        false,
+        None,
+        None,
+        String::new(), // tenant_id
+        String::new(), // default_namespace
+        String::new(), // node_id
+        String::new(), // node_grpc_address
+        Default::default(),
+        None,
+    )
+    .await;
+
+    match result {
+        Err(plexspaces_wasm_runtime::WasmError::InstantiationError(message)) => {
+            assert!(message.contains("tenant"), "{message}")
+        }
+        other => panic!("expected an instantiation error, got {:?}", other.map(|_| ())),
+    }
 }

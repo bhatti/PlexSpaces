@@ -71,9 +71,31 @@ pub enum WasmError {
     WasmtimeError(#[from] anyhow::Error),
 }
 
+/// Text wasmtime reports when a component instance is entered after it trapped or while it is
+/// already entered; such an instance cannot serve further calls (wasmtime#8943).
+const CANNOT_ENTER_INSTANCE: &str = "cannot enter component instance";
+
+impl WasmError {
+    /// Whether the instance behind this error can no longer run and the actor must be restarted
+    /// with a fresh one. Matches only the one phrase wasmtime emits for an unusable instance, so
+    /// unrelated failures that merely mention a trap are not treated as fatal.
+    pub fn poisons_instance(&self) -> bool {
+        self.to_string().contains(CANNOT_ENTER_INSTANCE)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_cannot_enter_phrase_poisons_an_instance() {
+        let poisoned = WasmError::ActorFunctionError("handle() failed: cannot enter component instance".to_string());
+        assert!(poisoned.poisons_instance());
+        for text in ["bootstrap failed", "trapezoid out of range", "wasm trap: unreachable", ""] {
+            assert!(!WasmError::ActorFunctionError(text.to_string()).poisons_instance(), "{text}");
+        }
+    }
 
     #[test]
     fn test_compilation_error() {

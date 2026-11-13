@@ -17,7 +17,7 @@ This document provides detailed documentation for all PlexSpaces gRPC services a
    - [ProcessGroupService](#processgroupservice)
    - [ChannelService](#channelservice)
 7. [Workflow Services](#workflow-services)
-   - [WorkflowService](#workflowservice)
+   - [WorkflowService](#workflowservice) (implemented, not mounted on a node)
    - [JournalService](#journalservice)
    - [TimerService](#timerservice)
 8. [Infrastructure Services](#infrastructure-services)
@@ -28,10 +28,10 @@ This document provides detailed documentation for all PlexSpaces gRPC services a
    - [MetricsService](#metricsservice)
    - [DashboardService](#dashboardservice)
    - [SchedulingService](#schedulingservice)
-   - [SecurityService](#securityservice)
+   - [Security configuration messages](#security-configuration-messages)
 10. [Runtime Services](#runtime-services)
    - [WasmRuntimeService](#wasmruntimeservice)
-   - [FirecrackerVmService](#firecrackerervmservice)
+   - [FirecrackerVmService](#firecrackervmservice)
    - [PoolService](#poolservice)
 11. [API Access](#api-access)
 
@@ -127,9 +127,8 @@ The node registers factories such as:
 | `logging` | Structured logging facet |
 | `caching` | Caching facet |
 | `metrics` | Metrics facet |
-| `event_sourcing` | Event-sourcing facet |
 
-Registration happens during `ServiceLocator` / node bootstrap (see `crates/services/src/service_locator.rs` and `plexspaces_facet::FacetRegistry`). WASM and native apps **only reference** these names in configuration; they do not register builtins at runtime.
+Registration happens during `ServiceLocator` / node bootstrap (see `crates/services/src/service_locator/` and `plexspaces_facet::FacetRegistry`). WASM and native apps **only reference** these names in configuration; they do not register builtins at runtime.
 
 ### Declaring facets on actors (`app-config.toml`)
 
@@ -188,31 +187,38 @@ Polyglot actors call **host functions** defined in `wit/plexspaces-actor/world.w
 
 `ObjectRegistration.grpc_address` is the **primary URI** for the endpoint (HTTP(S) base URL today; gRPC transport enum exists for future channel support).
 
-### Operator configuration (`release.toml`)
+### Operator configuration (`release.yaml`)
 
-The release TOML parser (`plexspaces_common::release_parser`) supports:
+The node loads release YAML (`crates/node/src/config`); link entries map to `RuntimeConfig.service_links`:
 
-```toml
-[[runtime.service_links]]
-name = "httpbin-echo"
-transport = "HTTP"
-base_url = "https://httpbin.org"
-publish_to_registry = false
+```yaml
+runtime:
+  service_links:
+    - name: httpbin-echo
+      transport: HTTP        # HTTP | GRPC | CHANNEL
+      base_url: "https://httpbin.org"
+      publish_to_registry: false
+      # Optional: only these tenants' applications may declare and use the link.
+      # Empty or absent means every tenant.
+      allowed_tenants: [acme]
 
-[[applications]]
-name = "my-app"
-# ... other required application fields ...
-
-[[applications.required_service_links]]
-link_name = "httpbin-echo"
-# optional: policy_template = "fast"
+applications:
+  - name: my-app
+    # ... other required application fields ...
+    required_service_links:
+      - link_name: httpbin-echo
+        # optional: policy_template: fast
 ```
 
-Copy-ready fragment: [`examples/runtime-service-links.fragment.toml`](../examples/runtime-service-links.fragment.toml).
+A working example is in [`release.yaml`](../release.yaml) (`weather-api` link).
 
 ### Deploy-time validation
 
-When `ApplicationSpec.required_service_links` is non-empty, deploy merges the app spec with the node’s `RuntimeConfig` and runs `plexspaces_http_client::validate_application_service_links`: each `link_name` must exist in `service_links`, and any `policy_template` must exist in `outbound_policy_templates`.
+When `ApplicationSpec.required_service_links` is non-empty, deploy merges the app spec with the node’s `RuntimeConfig` and runs `plexspaces_http_client::validate_application_service_links(runtime, tenant_id, required)`: each `link_name` must exist in `service_links`, the application's tenant must be allowed by the link's `allowed_tenants` (empty list = every tenant), and any `policy_template` must exist in `outbound_policy_templates`. A failure is `FAILED_PRECONDITION`.
+
+The declaration is also the **access rule**: a WASM actor's `host-http.http-fetch(link-name, ...)` is refused for any link its application did not declare (and for every link when none is declared). Links are node-wide and carry the operator's credentials, so an application must not be able to use another's. In an `app-config.toml` / `application-spec.toml` the declaration is a top-level `[[required_service_links]]` table with `link_name` (and optional `policy_template`; `name` is not accepted in place of `link_name`); in release YAML it is `required_service_links:` under the application, as above. An `app-config.toml` that does not parse (including a malformed `[[required_service_links]]`) is rejected with `400` by HTTP deploy rather than replaced by the default spec.
+
+`allowed_tenants` is enforced a second time on every `http-fetch` call, with the tenant the application runs under (`OutboundHttpClient::link_allows_tenant`), so restricting a link also cuts off applications that were deployed before the restriction. See [Security](security.md#wasm-guests-scope-sender-and-outbound-http) for the request validation the client applies (headers, paths, redirects, timeouts, circuit breaker) and the [`plexspaces-http-client` README](../crates/http-client/README.md).
 
 ### Runtime implementation (Rust)
 
@@ -239,6 +245,8 @@ Secrets must **not** be inlined in proto: use `api_key_env_var`, `bearer_token_e
 | `RemoveServiceLink` | `DELETE /v1/service-links/{name}` | Remove link by name; rebuilds OutboundHttpClient |
 | `GetServiceLink` | `GET /v1/service-links/{name}` | Retrieve a single link by name |
 | `ListServiceLinks` | `GET /v1/service-links` | Paginated list of all registered links |
+
+The proto contract of `ServiceLinkConfig.base_url` states the same rule (scheme http, https, grpc or grpcs; no userinfo, query or fragment), and `plexspaces_common::service_link_url` is the one parser behind every door. A link's `base_url` holds an origin and a path, never a secret: a userinfo (`user:password@`), a query or a fragment is refused with `InvalidArgument` by `AddServiceLink` and stops the node's configuration load. The rule parses the value with the same URL parser as the outbound HTTP client (so forms such as `https:/u:p@h` and `https:\\u:p@h` are caught), requires the scheme http, https, grpc or grpcs and a host, and stores the URL in its **canonical form** (trimmed, then rebuilt from the parsed parts: lower-case scheme and host, no default port, no trailing slash on a bare origin), at `AddServiceLink` and at configuration load, so the string readers see and the client dials is the one that was judged and readers need no second validation. Rejected alternative: storing the text as given and normalising it on each read. The userinfo and query are refused, not silently stripped, on entry (the operator would believe the credential is sent and requests would go out without it) and are stripped from the view a reader below the system scope gets, because tenant admins see the `base_url` (they need it to declare `required_service_links`). The rule uses the same parser as the client because a hand-written textual check disagrees with the parser on some forms, and what the client would connect to must be what the rule judged. `ListServiceLinks` returns at most `MAX_PAGE_SIZE` (1000) links a page; a `page_size` of zero, a negative one or one above the cap is the cap. A secret placed inside the PATH cannot be told from a path and is not detected: `base_url` is documented as holding no secret at all. Credentials belong in `default_headers` or the `*_env_var` fields. Every reader below the system scope (`GetServiceLink`, `ListServiceLinks` and the dashboard) sees a link only as its **allow-listed view**: `name`, `transport`, `base_url` (with any userinfo and query stripped), `publish_to_registry`, `policy_template` and `allowed_tenants` reduced to the caller's own tenant (empty stays empty); a link the caller's tenant may not use reads as absent. The system scope and a node without authentication see the stored link. The dashboard reads only the live catalog.
 
 #### Example
 
@@ -269,16 +277,16 @@ End-to-end examples demonstrating outbound HTTP via a named service link combine
 
 | Language | Location | Contract tests |
 |----------|----------|----------------|
-| Rust | `examples/rust/apps/weather_actor/` | `cargo test --lib` (5 tests) |
-| Python | `examples/python/apps/weather_actor/` | `python test_weather_actor.py` (5 tests) |
+| Rust | `examples/rust/apps/weather_actor/` | `cargo test --lib` (4 tests) |
+| Python | `examples/python/apps/weather_actor/` | `python test_weather_actor.py` (6 tests) |
 | TypeScript | `examples/typescript/apps/weather_actor/` | `node --test` (7 tests) |
 | Go | `examples/go/apps/weather_actor/` | `go test ./...` (8 tests) |
 
 All examples:
 - Call `http-fetch("weather-api", "GET", "/v1/forecast?...")` via the SDK `ServiceHttpClient`
 - Cache the result in KV with a 5-minute TTL (`kv_get` / `kv_put`)
-- Declare `[[applications.required_service_links]]` with `name = "weather-api"` in `app-config.toml`
-- Include `build.sh` and `test.sh` (with `--e2e` flag for live node integration)
+- Declare `[[required_service_links]]` with `link_name = "weather-api"` in `app-config.toml` (`http-fetch` refuses links the application did not declare)
+- Include `build.sh` and `test.sh` (live node run by default; `--contract-only` skips it)
 
 ### Outbound gRPC by link (planned)
 
@@ -378,7 +386,8 @@ Node management, cluster operations, and health monitoring.
 | `SendHeartbeat` | Heartbeat with capacity info | `SendHeartbeatRequest` | `SendHeartbeatResponse` |
 | `ConnectNodes` | Connect to remote nodes (Erlang-style net_adm:ping) | `ConnectNodesRequest` | `ConnectNodesResponse` |
 | `DisconnectNodes` | Disconnect from nodes | `DisconnectNodesRequest` | `DisconnectNodesResponse` |
-| `Ping` | SWIM protocol ping for failure detection | `PingRequest` | `PingResponse` |
+| `Ping` | SWIM protocol ping for failure detection (liveness, cluster name, address, resources; `incarnation` and `updates` are not yet tracked: 0 / empty) | `PingRequest` | `PingResponse` |
+| `PingReq`, `SyncMembership` | SWIM indirect probe and membership sync: answer gRPC `Unimplemented` until the SWIM engine is served over RPC (tracked in PROJECT_TRACKER.md). The failure detector treats a round of indirect probes that all answer `Unimplemented` as "no information": the failed direct ping stands alone and counts `plexspaces_swim_indirect_ping_unavailable` | `PingReqRequest`, `SyncMembershipRequest` | `PingReqResponse`, `SyncMembershipResponse` |
 
 #### Node connectivity and seed nodes
 
@@ -394,7 +403,11 @@ Node management, cluster operations, and health monitoring.
 - **Cluster labels**: node registrations persist cluster and placement labels in object metadata, and node-registry reconstructs `NodeRegistration.capabilities` from those metadata labels when it reads membership back from object-registry.
 - **Environment override**: `plexspaces_common::config_manager::initialize` sets `ReleaseSpec.node.cluster_name` from `PLEXSPACES_CLUSTER_NAME` when that variable is set and non-empty (same precedence as other `PLEXSPACES_*` overrides). Use the same value on every node in a multinode deployment so `ListConnectedNodes` and `from_registry` placement see a consistent cluster label.
 
-**Connect timeout**: For `connect_to_node_addresses` (and when the trait method is called with no timeout), the timeout is **1 second per address**, with a **minimum of 5 seconds** and **maximum of 5 minutes**. Explicit timeout on the gRPC `ConnectNodes` request is unchanged.
+**Connect timeout**: For `connect_to_node_addresses` (and when the trait method is called with no timeout), the timeout is **1 second per address**, with a **minimum of 5 seconds** and **maximum of 5 minutes**. An explicit timeout on the gRPC `ConnectNodes` request is used as given (rounded up to whole seconds, at most 5 minutes; an absent one means 5 seconds).
+
+**What the timeout bounds**: after the seed addresses are registered under placeholder ids, the node pings all of them at once (`NodeTransportClient::ping`), and each ping, connection setup included, must be answered within the timeout, so the whole call takes at most one timeout. A seed that answers is `connected` (and gets its SWIM reconcile probe). A seed that times out, answers with an error, or cannot be pinged because the node has no transport is reported in the response's `failed` map (`"timed out after 3s"`, `"probe failed: ..."`, `"NodeTransportClient not available"`) and counted in `plexspaces_node_connect_failures_total{reason}`. It is **not** unregistered: it keeps its placeholder registration, so the periodic SWIM probes keep trying a seed that is simply starting later. Registered nodes given by node id are adopted without a ping, as before.
+
+**Node-wide inputs**: `NodeServiceImpl::new` and `with_release_spec` take the node's start `tokio::time::Instant`, the node's `HostMetricsSampler` and its process sampler (`Arc<Mutex<ProcessResourceSampler>>`); `DashboardServiceImpl::with_health_reporter` takes the same three, so the node service, the dashboard and the HTTP `GET /api/v1/nodes` route (which shares the node's own `NodeServiceImpl`) report one uptime and read one set of samplers. There is no constructor that makes a sampler of its own.
 
 **Cluster matching**: NodeServiceImpl is constructed with a **local cluster name** (`local_cluster`): from `ReleaseSpec.node.cluster_name` when using `with_release_spec`, or empty when using `new()`. When connecting to an address by ping, the node is **registered only if** the remote node’s cluster (from the ping response) matches the effective local cluster (from release spec or `local_cluster`). If both are non-empty and different, the connection is rejected and not added to the registry.
 
@@ -442,8 +455,8 @@ Application lifecycle management and deployment.
 
 | Method | Description | Request | Response |
 |--------|-------------|---------|----------|
-| `DeployApplication` | Deploy application to node | `DeployApplicationRequest` | `DeployApplicationResponse` |
-| `UndeployApplication` | Remove application | `UndeployApplicationRequest` | `UndeployApplicationResponse` |
+| `DeployApplication` | Deploy and start an application. A failed start is `INVALID_ARGUMENT` (dependency cycle, missing dependency, invalid setting), `FAILED_PRECONDITION` (dependency not running, not restartable), `UNAVAILABLE` (node shutting down), `DEADLINE_EXCEEDED` (start timeout) or `INTERNAL`; `dependencies` (at most 64 valid names) and `start_timeout` are validated before the module is deployed ([status codes](detailed-design.md#deploy-status-codes-and-request-validation)) | `DeployApplicationRequest` | `DeployApplicationResponse` |
+| `UndeployApplication` | Remove application. Running applications that depend on it (`ApplicationSpec.dependencies`) are stopped first and stay registered; `UndeployApplicationResponse.stopped_applications` lists everything stopped, dependents first, then the application ([dependencies](detailed-design.md#application-dependencies)) | `UndeployApplicationRequest` | `UndeployApplicationResponse` |
 | `GetApplicationStatus` | Get deployment status | `GetApplicationStatusRequest` | `GetApplicationStatusResponse` |
 | `ListApplications` | List all applications | `ListApplicationsRequest` | `ListApplicationsResponse` |
 | `StartApplication` | Start stopped application | `StartApplicationRequest` | `StartApplicationResponse` |
@@ -452,6 +465,17 @@ Application lifecycle management and deployment.
 | `GetApplicationLogs` | Stream application logs | `GetApplicationLogsRequest` | `stream LogEntry` |
 
 **Listing from clients**: Use gRPC `ListApplications` (for example `plexspaces list --node <gRPC host:port> --json`). Proto `google.api.http` on this RPC feeds generated OpenAPI (`make proto-openapi` → `docs/openapi.json`) and gateway-style tooling; the embedded node’s Axum gateway wires deploy/undeploy (and related) HTTP routes, not a separate list handler—list flows go through gRPC or the CLI.
+
+### SystemService: shutdown
+
+**Proto**: `proto/plexspaces/v1/system/system.proto`
+
+| Method | Description | Caller | Response |
+|--------|-------------|--------|----------|
+| `BeginShutdown` | Publish NOT_SERVING and drain in-flight requests; the node and its applications keep running | system only | `BeginShutdownResponse` (`drain_completed`) |
+| `Shutdown` | Start the node's full shutdown sequence in the background and answer at once | system only | `ShutdownResponse` (`accepted`, `message`) |
+
+`Shutdown` returns before the shutdown has finished, as Envoy's `/quitquitquit` and Consul's `leave` do: the sequence closes the listener and the caller's connection, so no response could report its outcome. `accepted = true` means the sequence was started by this call or was already running or done; a repeated call is accepted and starts nothing. Follow progress with `GetShutdownStatus` or the health status (NOT_SERVING). The limits are the release config's `shutdown` section and the single source of limits: `ShutdownRequest` has only `request_id` and `reason` (field 2), so a caller cannot widen or shorten the operator's budget. `ShutdownResponse` carries `accepted` (field 2) and no success flag. Design and rejected alternatives: [Detailed design](detailed-design.md#in-flight-requests-and-the-drain).
 
 ---
 
@@ -500,6 +524,12 @@ OTP-style process groups for group communication.
 | `BroadcastToGroup` | Send to all members | `BroadcastToGroupRequest` | `BroadcastToGroupResponse` |
 | `ListGroups` | List all groups | `ListGroupsRequest` | `ListGroupsResponse` |
 
+**Group names.** A name is 1 to 255 characters, contains no control character (Unicode Cc), no format character (Unicode Cf: bidirectional overrides, zero-width characters, the byte order mark), no variation selector (including the Mongolian U+180B to U+180D), no Hangul filler (U+115F, U+1160, U+3164, U+FFA0), none of the invisible characters U+034F, U+17B4, U+17B5, U+2800 and U+FFFC, and no whitespace other than the plain space (so not U+2028, U+2029 or the no-break space) and has no `:member` segment (the substring `:member:`, or the name ending in `:member`); anything else is `InvalidArgument`. Storage keys are `tenant:{tenant_id}:group:{name}[:member:{actor_id}]`, so a name with a `:member` segment would address the member key of another group. A `:` anywhere else is allowed (`channel:general`). The registry's key builders apply the rule to every operation (join, leave, delete, get members, publish) on every entry point (gRPC, the WASM host, the channel backend, the facets), and the gRPC service checks it first for a clean `InvalidArgument`. The proto `pattern` of `group_name` is only a coarse first filter; the registry (`validate_group_name`) is the authority for the full rule, including the `:member` segment, which cannot be written as a pattern. Rejected alternatives: refusing every `:` (it breaks names such as `channel:general`), the pattern `^[a-z][a-z0-9_-]*$` (it excludes existing names with upper case, dots, spaces and colons), escaping the separator in the storage key (every stored key and every reader would change for names that are not an attack), and a general-category crate for the invisible-character list (a new dependency for one predicate; a hand-kept list pinned by a test is enough).
+
+**Errors.** The gRPC code and text come from the variant of the registry's `ProcessGroupError`, never from the wording of its message: `InvalidGroupName` is `INVALID_ARGUMENT` (naming the violated rule, never the name), `GroupNotFound` and `ActorNotInGroup` are `NOT_FOUND`, `GroupAlreadyExists` is `ALREADY_EXISTS`, `PermissionDenied` is `PERMISSION_DENIED`, `ShuttingDown` is `UNAVAILABLE`, and `StorageError` and `SerializationError` are `INTERNAL` with a fixed text (the detail goes to the log only). The texts are `group not found`, `actor is not a member of the group`, `group already exists`, `permission denied`, `service is shutting down`, `process group storage failed` and `process group serialization failed`. An error that is not a `ProcessGroupError` is `INTERNAL` with the text `process group operation failed`. The mapping has no wildcard arm, so a new variant must be given a code. Rejected alternative: matching message substrings (a storage error whose text contained "not found" became `NOT_FOUND`).
+
+**REST path.** A REST gateway reads the text after the last literal `:` of the last path segment as a custom verb. `POST /api/v1/process-groups/{group_name}:publish` is therefore unambiguous for a name that contains `:` (`.../channel:general:publish` publishes to `channel:general`). `DELETE /api/v1/process-groups/{group_name}` has no verb, so a name containing `:` must be sent percent-encoded there (`channel%3Ageneral`); the member routes (`.../{group_name}/members`) accept a literal `:`.
+
 ### ChannelService
 
 **Proto**: `proto/plexspaces/v1/channel/channel.proto`
@@ -516,6 +546,12 @@ Queue and topic messaging with multiple backends.
 | `Subscribe` | Subscribe to channel | `SubscribeRequest` | `stream ChannelMessage` |
 | `Acknowledge` | Acknowledge message | `AcknowledgeRequest` | `AcknowledgeResponse` |
 | `GetChannelStats` | Get channel statistics | `GetChannelStatsRequest` | `GetChannelStatsResponse` |
+
+Actors and WASM host functions use the in-process `ChannelService` trait, whose every method takes the caller's `RequestContext`: channels are scoped by tenant and namespace, so two tenants using the same channel name never share messages (see the [channel README](../crates/channel/README.md#channelservice-scoping-and-lifecycle)).
+The in-process service enforces per-scope and node-wide channel quotas and a maximum message
+size, treats `receive_from_queue(.., Some(Duration::ZERO))` as a non-blocking poll, consumes
+received messages (at-most-once; the WASM `channel-ack` / `channel-nack` /
+`channel-subscribe` calls return `not-supported`), and refuses every call after `shutdown`.
 
 #### Supported Backends
 
@@ -534,20 +570,131 @@ Queue and topic messaging with multiple backends.
 
 **Proto**: `proto/plexspaces/v1/workflow/workflow.proto`
 
-Temporal-style durable workflow orchestration.
+Temporal-style durable workflow orchestration. Implemented in `crates/services/src/workflow_service/`
+on top of the [workflow crate](../crates/workflow/README.md).
+
+> **Status: implemented but NOT mounted.** A node does not register `WorkflowService` on its gRPC
+> server today, so none of the RPCs below is reachable on a running node (the dashboard's
+> `GetWorkflows` reads the same storage directly). Decision: it stays unmounted until it has
+> authorization policy rows in the node's policy table, end-to-end tenant scoping tests and an
+> owner review; mounting it without policy rows would leave it either denied or unprotected.
+> The planned mount is tracked in `PROJECT_TRACKER.md`.
 
 #### RPCs
 
 | Method | Description | Request | Response |
 |--------|-------------|---------|----------|
-| `StartWorkflow` | Start new workflow | `StartWorkflowRequest` | `StartWorkflowResponse` |
-| `GetWorkflowStatus` | Get workflow state | `GetWorkflowStatusRequest` | `GetWorkflowStatusResponse` |
-| `CancelWorkflow` | Cancel running workflow | `CancelWorkflowRequest` | `CancelWorkflowResponse` |
-| `TerminateWorkflow` | Force terminate | `TerminateWorkflowRequest` | `TerminateWorkflowResponse` |
-| `SignalWorkflow` | Send signal to workflow | `SignalWorkflowRequest` | `SignalWorkflowResponse` |
-| `QueryWorkflow` | Query workflow state | `QueryWorkflowRequest` | `QueryWorkflowResponse` |
-| `ListWorkflows` | List workflows | `ListWorkflowsRequest` | `ListWorkflowsResponse` |
-| `GetWorkflowHistory` | Get execution history | `GetWorkflowHistoryRequest` | `GetWorkflowHistoryResponse` |
+| `CreateDefinition` | Create a versioned definition | `CreateDefinitionRequest` | `CreateDefinitionResponse` |
+| `GetDefinition` | Get a definition by id and version (an empty version is the highest version, see below) | `GetDefinitionRequest` | `GetDefinitionResponse` |
+| `ListDefinitions` | List the caller's definitions | `ListDefinitionsRequest` | `ListDefinitionsResponse` |
+| `UpdateDefinition` | Replace a definition | `UpdateDefinitionRequest` | `UpdateDefinitionResponse` |
+| `DeleteDefinition` | Delete a version (or all versions) | `DeleteDefinitionRequest` | `Empty` |
+| `StartExecution` | Start an execution of a definition (an empty version is the highest version, see below) | `StartExecutionRequest` | `StartExecutionResponse` |
+| `GetExecution` | Get an execution | `GetExecutionRequest` | `GetExecutionResponse` |
+| `ListExecutions` | List executions (by status, definition) | `ListExecutionsRequest` | `ListExecutionsResponse` |
+| `CancelExecution` | Mark an execution cancelled | `CancelExecutionRequest` | `Empty` |
+| `SignalExecution` | Send a named signal | `SignalExecutionRequest` | `Empty` |
+| `QueryExecution` | Query `status`, `current_step` or `context` | `QueryExecutionRequest` | `QueryExecutionResponse` |
+| `GetStepExecutions` | Get the step history | `GetStepExecutionsRequest` | `GetStepExecutionsResponse` |
+
+#### Paging of the list RPCs
+
+`ListDefinitions`, `ListExecutions` and `GetStepExecutions` (and the dashboard's `GetWorkflows`)
+page by keyset: the request carries `page_size` and `page_token`, the response `next_page_token`.
+`page_size` 0 is the default (100), a value above 1000 is clamped to 1000, a negative value is
+`INVALID_ARGUMENT`. The empty `page_token` is the first page; an empty `next_page_token` is the
+last page. The `definition_id` filter of `ListExecutions` and `GetWorkflows` runs inside the
+storage query, so every page but the last is full and a token never accompanies an empty page
+that the filter caused. The `node_id` filter of `GetWorkflows` lists the executions that node
+currently owns in a non-final status only (step 8a-4). A `definition_id` with a control
+character, space, `!`, `"` or `#` is `INVALID_ARGUMENT`. Still, **a page can hold fewer items than `page_size` while
+`next_page_token` is set** (a backend may stop a read early, for example DynamoDB at its
+per-call read cap): follow the token, never the page length. A token is bound to the caller's
+tenant and namespace ONLY, not to the list that issued it: it is validated for each query, and a
+token of another scope, a malformed one, or one whose key parts do not fit the query is
+`INVALID_ARGUMENT`. There is no total count. Definitions come in (id, version) order, executions
+oldest first by (creation time, id) across all statuses, steps in step-execution-id order; the
+same on every backend.
+
+**Wire format of the paged lists.** These messages page by token only: they carry no offset
+`page` field (`PageRequest`) and no `PageResponse` with `total_size`, and have no `reserved`
+entries. `ListDefinitionsRequest` is `request_id 1, label_filter 2, name_prefix 3, page_size 4,
+page_token 5`, `ListExecutionsRequest`
+`request_id 1, definition_id 2, status 3, label_filter 4, started_after 5, started_before 6,
+page_size 7, page_token 8`, `GetStepExecutionsRequest` `request_id 1, execution_id 2, page_size
+3, page_token 4`, `GetWorkflowsRequest` `... status 5, page_size 6, page_token 7`; each response
+has `next_page_token = 3`. A client uses the code generated from the current proto. No
+SDK in this repository hand-writes these messages (only the generated code, produced by
+`make proto`); `docs/openapi.json` is generated by `make proto-openapi`, which needs network.
+
+#### Request scope and errors
+
+Every RPC runs in the tenant and namespace of the request (`x-tenant-id`, `x-namespace`, stamped
+by the auth layer). A request without a tenant is `INVALID_ARGUMENT`; a request with a tenant
+but an empty namespace is `PERMISSION_DENIED` (workflow storage is never read across namespaces).
+An execution or definition of another tenant or namespace is `NOT_FOUND`, exactly like a missing one.
+
+#### Versions
+
+`GetDefinition` and `StartExecution` with an empty version use the highest version of the
+definition in the caller's tenant and namespace (`NOT_FOUND` if there is none). Versions are
+compared by their dot-separated segments: numeric segments by value (`1.10` is above `1.9`),
+other segments as text, a numeric segment below a text one, and a version that continues an
+equal prefix above it. `DeleteDefinition` with an empty version deletes every version.
+
+#### Storage
+
+The service holds the node's `WorkflowRunner`, whose `Arc<dyn WorkflowStorage>` is the storage
+contract of the workflow crate.
+Both backends implement it: `SqlWorkflowStorage` (SQLite or PostgreSQL) and
+`DynamoDBWorkflowStorage` (feature `ddb-backend`). Node configuration selects the backend with
+`runtime.workflow_provider` (`sqlite`, `postgres`, `dynamodb`; unset means the shared `runtime.db`;
+see [installation](installation.md#workflow-storage-provider)), resolved by
+`create_workflow_storage_from_runtime`, which the dashboard's `open_workflow_storage` calls. The
+`labels` of `StartExecutionRequest` are stored with the execution and returned by `GetExecution`
+on both backends. The schema is edited in place, so **a database or DynamoDB table must be
+created from the current schema** (see the
+[workflow crate README](../crates/workflow/README.md#recreating-existing-databases)).
+
+**`StartExecution` returns at once.** The service takes the node's
+`WorkflowRunner` by constructor; `StartExecution` creates the execution owned by the node, runs it
+detached and returns the execution id while the execution is RUNNING. It does not block until the
+workflow ended: read `GetExecution` (or `QueryExecution`) for the outcome. A runner that is shutting
+down answers `UNAVAILABLE`, one at its `max_concurrent_runs` limit `RESOURCE_EXHAUSTED`. `CancelExecution`
+goes through the runner as well: a run live on the node is aborted and awaited before the
+execution is marked CANCELLED; an execution that runs on another node is only marked CANCELLED and
+that node's run stops at its next version-checked write or heartbeat. The service is not mounted
+on the node yet; mounting it takes `Node::workflow_runner()`.
+
+Executions are recovered by RESUMING them: the executor replays the walk from the first step and
+skips the steps whose COMPLETED row is in the step history, so only unfinished steps run. The step
+that was in flight runs again as the next attempt (at-least-once: its side effects must be
+idempotent). The executor heartbeats an execution a node owns and stops it if the node loses
+the claim; a gracefully stopping node calls `release_ownership` so its executions are claimed at
+once. See [detailed design](detailed-design.md#workflow-storage-tenancy-and-recovery).
+
+The storage fences the final writes with compare-and-set on both backends: an execution that is
+already COMPLETED, FAILED, CANCELLED or TIMED_OUT is not written again, so **`CancelExecution` of a
+finished execution answers `FAILED_PRECONDITION`** (a lost race, not a server error), and a step
+execution that was already closed is not completed twice. A definition in which two steps would
+share an id (step, parallel branch and map item ids share one namespace) is refused with
+`INVALID_ARGUMENT` by `CreateDefinition` and when an execution starts. The `DynamoDbBackendConfig`
+credential fields (`access_key_id`, `secret_access_key`) are rejected in the workflow provider
+(standard AWS credential chain only).
+
+#### JSON values
+
+A step `config`, an execution `input`/`output`, a step execution `input`/`output`, signal `data` and
+query `result` are `google.protobuf.Value`, so any JSON value (object, array, string, number,
+boolean, null) is accepted, not only objects.
+
+- `StartExecution.input`: unset means `{}`; an explicit JSON `null` stays `null`.
+- Numbers are 64-bit floats on the wire, so integers beyond 2^53 lose precision in the client's
+  encoding before they reach the service. A whole number up to 2^53 is stored and read back as a
+  JSON integer (`3.0` is `3`). NaN and infinity read back as `null`. (The Rust storage API rejects
+  JSON integers beyond 2^53 with a serialization error instead of rounding them.)
+- `SignalExecution.data`: a string value that is itself valid JSON is stored parsed
+  (`"{\"a\":1}"` is signalled as the object `{"a": 1}`); any other string is stored as is.
 
 ### JournalService
 
@@ -595,13 +742,16 @@ Binary large object storage with streaming support.
 
 | Method | Description | Request | Response |
 |--------|-------------|---------|----------|
-| `Upload` | Upload blob | `UploadRequest` | `UploadResponse` |
-| `Download` | Download blob | `DownloadRequest` | `DownloadResponse` |
-| `Delete` | Delete blob | `DeleteRequest` | `DeleteResponse` |
-| `GetMetadata` | Get blob metadata | `GetMetadataRequest` | `GetMetadataResponse` |
+| `UploadBlob` | Upload (or replace by name) | `UploadBlobRequest` | `UploadBlobResponse` |
+| `DownloadBlob` | Download blob (streamed) | `DownloadBlobRequest` | `stream DownloadBlobResponse` |
+| `DeleteBlob` | Delete blob | `DeleteBlobRequest` | `DeleteBlobResponse` |
+| `GetBlobMetadata` | Get blob metadata | `GetBlobMetadataRequest` | `GetBlobMetadataResponse` |
 | `ListBlobs` | List blobs | `ListBlobsRequest` | `ListBlobsResponse` |
-| `StreamUpload` | Streaming upload | `stream UploadChunk` | `UploadResponse` |
-| `StreamDownload` | Streaming download | `DownloadRequest` | `stream DownloadChunk` |
+| `GeneratePresignedUrl` | Presigned GET/PUT URL (`s3`/`embedded` backends) | `GeneratePresignedUrlRequest` | `GeneratePresignedUrlResponse` |
+
+Requests carry no tenant or namespace: every RPC is scoped to the verified caller (`x-tenant-id`,
+`x-namespace`). A blob name is unique within that scope and re-uploading it replaces the blob. See
+the [blob crate README](../crates/blob/README.md).
 
 #### Supported Backends
 
@@ -618,11 +768,7 @@ Multi-backend key-value storage for actor state, configuration, registries, leas
 
 #### Architecture
 
-The KeyValueStore has a layered trait design:
-
-- **`plexspaces_common::KeyValueStore`**: Base trait for actors, facets, and WASM host (CRUD + TTL + CAS + increment). Defined in `common` crate to avoid circular dependencies.
-- **`plexspaces_keyvalue::KeyValueStore`**: Extended trait for backend implementations (adds watch, multi_get, stats). Defined in the `keyvalue` crate.
-- **`plexspaces_actor`** re-exports the base trait from `common` for convenience.
+One trait, `plexspaces_common::KeyValueStore` (CRUD, TTL, CAS, increment, batch reads/writes), defined in `common` so actors, facets and the WASM host need no backend dependency. The `keyvalue` crate implements it for each backend; `plexspaces_actor` re-exports it. The node builds the store from `RuntimeConfig.keyvalue_provider` (else `db`).
 
 Backends: SQLite (`:memory:` or file), PostgreSQL, Redis, DynamoDB, S3/Blob (all via feature flags).
 
@@ -639,7 +785,15 @@ Backends: SQLite (`:memory:` or file), PostgreSQL, Redis, DynamoDB, S3/Blob (all
 | `MultiPut` | Batch put | `MultiPutRequest` | `MultiPutResponse` |
 | `PutWithTtl` | Put with TTL | `PutWithTtlRequest` | `PutWithTtlResponse` |
 | `Cas` | Compare-and-swap | `CasRequest` | `CasResponse` |
+| `GetTtl` | Remaining TTL | `GetTtlRequest` | `GetTtlResponse` |
 | `Increment` | Atomic increment | `IncrementRequest` | `IncrementResponse` |
+| `Decrement` | Atomic decrement (an increment by `-delta`) | `DecrementRequest` | `DecrementResponse` |
+
+`KeyValueServiceImpl` (`crates/services/src/keyvalue_service.rs`) is a thin wrapper over the node's local `KeyValueStore`: the tenant comes from authentication, the namespace from `x-namespace` only (request bodies have no namespace field, so a caller can address only its own scope); a request without a tenant is `UNAUTHENTICATED`. The `buf.validate` limits in the proto are enforced at the boundary (`INVALID_ARGUMENT`): keys 1..=1024 bytes, `request_id` up to 40 characters, `MultiGet`/`MultiPut` 1..=1000 entries, `PutWithTtl` ttl 1 second to 30 days. `NotFound` → `NOT_FOUND`, CAS conflict → `ABORTED`, a non-counter increment or a counter overflow → `FAILED_PRECONDITION`; `Decrement` of `i64::MIN` is `INVALID_ARGUMENT`.
+
+Responses claim only what the store knows: `Delete` is idempotent and returns just the acknowledgement (no `deleted` flag), and `GetTtl` returns a `ttl` only for a key that exists and expires (unset otherwise; use `Exists` to tell a missing key from a permanent one).
+
+REST mapping: `Get`/`Put`/`Delete` use `/api/v1/keyvalue/{key=**}` (keys may contain `/`; percent-encode `:` as `%3A`); the other key-taking operations are `:verb` calls on the collection with the key in the query (`GET /api/v1/keyvalue:exists?key=…`, `:ttl`) or in the body (`POST …:putWithTtl`, `:cas`, `:increment`, `:decrement`), so a key can never collide with a verb.
 
 ### ObjectRegistry
 
@@ -665,7 +819,7 @@ Distributed object registry for **unified discovery**: actors, tuple spaces, app
 
 **Proto**: `proto/plexspaces/v1/metrics/metrics.proto`
 
-Unified Prometheus-oriented metrics: in-process `metrics` macros, export via `ExportPrometheus`, and typed R.E.D. recording RPCs. `plexspaces_services::metrics_service::install_metrics_recorder()` installs the process-wide Prometheus recorder and runs early during `ServiceLocator` initialization (see [Metrics and Prometheus export](metrics.md)).
+Unified Prometheus-oriented metrics: in-process `metrics` macros, export via `ExportPrometheus`, and typed R.E.D. recording RPCs. `plexspaces_services::metrics_service::install_metrics_recorder(&MetricsConfig)` installs the process-wide Prometheus recorder during `ServiceLocator` initialization, right after the runtime config is resolved (`runtime.metrics` sets the histogram quantiles) (see [Metrics and Prometheus export](metrics.md)).
 
 #### RPCs
 
@@ -685,7 +839,7 @@ Unified Prometheus-oriented metrics: in-process `metrics` macros, export via `Ex
 
 Dashboard and monitoring UI backend. All RPCs support local dispatch (via `ServiceLocator`) or
 remote dispatch (via gRPC to the target `node_id`). Tenant isolation is enforced through
-the `x-tenant-id` metadata header populated by the gRPC `AuthInterceptor`.
+the `x-tenant-id` metadata header stamped from the verified JWT by the node's gRPC auth layer (`node::grpc_auth`).
 
 #### RPCs
 
@@ -696,20 +850,39 @@ the `x-tenant-id` metadata header populated by the gRPC `AuthInterceptor`.
 | `GetNodeDashboard` | Full node detail including metrics | `GetNodeDashboardRequest` | `GetNodeDashboardResponse` |
 | `GetApplications` | List applications with pagination | `GetApplicationsRequest` | `GetApplicationsResponse` |
 | `GetActors` | List actors with filtering + pagination | `GetActorsRequest` | `GetActorsResponse` |
-| `GetWorkflows` | List workflow executions | `GetWorkflowsRequest` | `GetWorkflowsResponse` |
+| `GetWorkflows` | List workflow executions of the caller's tenant and namespace (no system scope: `PERMISSION_DENIED` without `x-tenant-id` and `x-namespace`, also on a node without authentication). Reads the one workflow storage opened at node startup (`runtime.workflow_provider`, else the shared `runtime.db`) and shared by the dashboard instances (`FAILED_PRECONDITION` if the node has neither); a storage failure answers a generic `INTERNAL` and the details go to the log. Paged by keyset (`page_size`, `page_token`, `next_page_token`; the offset `page` and `total_size` are gone, see "Paging of the list RPCs" under the workflow service; a page can be short while `next_page_token` is set only when a backend stops a read early) | `GetWorkflowsRequest` | `GetWorkflowsResponse` |
 | `GetDashboardMetrics` | In-process Prometheus metrics | `GetDashboardMetricsRequest` | `GetDashboardMetricsResponse` |
 | `GetDependencyHealth` | Dependency health checks | `GetDependencyHealthRequest` | `GetDependencyHealthResponse` |
-| `GetObjects` | Object registry entries (actors, services, VMs, etc.) | `GetObjectsRequest` | `GetObjectsResponse` |
+| `GetObjects` | Object registry entries (actors, services, VMs, etc.) of the caller's tenant in the requested or current namespace (every namespace the grant lists when none is current); metadata is never returned, and `node_id`/`grpc_address` only in the system scope. The page reports `total_size_known = false` (the registry is not counted); `has_next` is exact, also for a listing forwarded to a peer node | `GetObjectsRequest` | `GetObjectsResponse` |
 | `GetKeyValues` | Key/value store entries with prefix filter | `GetKeyValuesRequest` | `GetKeyValuesResponse` |
 | `GetTupleSpaces` | TupleSpace stats and sample tuples | `GetTupleSpacesRequest` | `GetTupleSpacesResponse` |
-| `GetBlobs` | Blob metadata listing | `GetBlobsRequest` | `GetBlobsResponse` |
+| `GetBlobs` | Blob metadata listing of the caller's exact `(tenant, namespace)` (the same scope as the presigned link and the HTTP download); the page reports `total_size_known = false` | `GetBlobsRequest` | `GetBlobsResponse` |
 | `GetBlobPresignedUrl` | Generate presigned download URL for a blob | `GetBlobPresignedUrlRequest` | `GetBlobPresignedUrlResponse` |
-| `GetServiceLinks` | Configured outbound service links | `GetServiceLinksRequest` | `GetServiceLinksResponse` |
+| `GetServiceLinks` | Outbound service links of the live catalog (the allow-listed view of `ListServiceLinks`); tenant administrators only (`PERMISSION_DENIED` for a member; every caller of a node without authentication is one) | `GetServiceLinksRequest` | `GetServiceLinksResponse` |
 | `GetMetricsTable` | Metrics with label filtering | `GetMetricsTableRequest` | `GetMetricsTableResponse` |
+
+#### Peer calls, node table and scan caps
+
+- **Identity forwarded to a peer:** a dashboard read forwarded to a peer is a delegated node-to-node call (an internal call for the system scope) carrying the tenant, namespace and user the caller was verified with; the inbound metadata is never forwarded as is. A delegated call carries the wildcard grant, so the dashboard authorizes the namespace BEFORE forwarding (a point read forwards a context from `point_ctx`), asks for one namespace at a time where the peer takes one (the object listing), and filters the rows of a tenant-wide answer AFTER it (metric samples). Rejected alternative: forwarding the caller's grant to the peer (the peer would have to trust a header sent by another node; the delegated call is deliberately the trusted channel).
+- **Deadline:** every RPC the dashboard sends to a peer node, and the setup of its channel, runs under its own deadline of 5 seconds (`PEER_CALL_TIMEOUT`); an expired RPC deadline is `DEADLINE_EXCEEDED` with a fixed text, and a channel that cannot be set up in time is the same "Node not found" as an unreachable node. Without a deadline one peer that accepts the connection and never answers would hold the request, and the tasks behind the page, for as long as the transport lets it. Rejected alternative: one deadline for the whole request (one slow peer would starve the rest of the read). The application status read adds a budget per node: the channel is obtained once per node, and the setup plus all the status calls for that node's rows on the page share one `PEER_CALL_TIMEOUT` (`within_node_budget`). Without it a slow peer answering each of 1,000 rows just inside the per-RPC deadline would hold the page for about 83 minutes. When the budget runs out the node is not asked again in the scan, the answers it gave stay, and its remaining rows keep their registry status, the same as for a node that fails.
+- **Peer errors:** the caller sees fixed text naming the operation, never the peer's message (it can carry addresses, storage details or another tenant's names; the log has it). The peer's status code is kept where the caller can act on it (`PermissionDenied`, `NotFound`, `Unavailable`, `DeadlineExceeded`, `ResourceExhausted`); every other code becomes `Internal`, because a peer's refusal to authenticate this node is not the caller's failure to log in. Rejected alternative: always `Internal` (a denied read looked like a server fault). A node the caller cannot target (unknown, not in its node table, or unreachable) is one `NOT_FOUND` "Node not found", so the answer does not reveal whether a hidden node exists.
+- **Page size:** one constant, `plexspaces_common::MAX_PAGE_SIZE` (1000), is the largest page of every list call, the node-table read, a peer `Discover` call and a peer `ListServiceLinks` call of the dashboard.
+- **Node table:** every node view reads the table in one page of at most `MAX_PAGE_SIZE` rows; a table with more rows is `RESOURCE_EXHAUSTED` ("the node table is too large to list"), never a silently truncated list. `GetNodes` sorts and pages the registry rows first, then asks peers for metrics only for the rows of the returned page, concurrently and at most 8 at a time (`PEER_CALL_CONCURRENCY`, a bounded stream, so a slow peer does not hold back the next one), from the same read of the table (the rows and the peer lookups share one read per `GetNodes` request). The cost of a page view is bounded by the page size, not by the number of registered nodes. Below the system scope `Node.cluster_name` is hidden in `GetNodes` and `GetNodeDashboard`, like the cluster fields of the node metrics. `local` and an empty `node_id` name the local node on every node-targeted view. A peer's node row and its metrics come from one lookup of the node table (`GetNodeDashboard`). Full nodes are cluster infrastructure with no tenant: they are the same for every tenant and in every authentication mode (`GetNodes` returns only the id, status, timestamps and, for a tenant, the process memory, CPU and uptime), and a node-targeted view dials a node only when it is REGISTERED in that table (`registered_node`), with the one "Node not found" text for any other. This keeps dialling limited to registered addresses; it is not tenant filtering. Thin nodes (ids `thin:<tenant>:<client>`) belong to a tenant: `GetNodes` and the summary count show a caller below the system scope only the thin nodes of its own tenant (`context_owns_node`), and a thin node is never dialled (it serves no gRPC), so `registered_node` and the peer-metrics lookup skip it. Rejected alternative: hiding full nodes per tenant (it needs a design for node rows, and operators would lose the cluster-wide view). The uptime of the local node is the time since the dashboard service was started by the node.
+- **Scan caps:** a listing that scans the registry (forwarded, or local with an `id_pattern`) is bounded twice: the rows the scan reads (10 pages of `MAX_PAGE_SIZE`, `MAX_SCANNED_ROWS` = 10,000, at most 10 pages per namespace, `MAX_SCANNED_PAGES`), beyond which the answer is `RESOURCE_EXHAUSTED` with a fixed text asking the caller to narrow the id pattern or the namespace, and the requested window (`offset + limit`, at most `MAX_SCAN_WINDOW` = 9,999, else `INVALID_ARGUMENT`). The cap is reached only by a row that really exists beyond it: a source that ends exactly at 10,000 rows, or that names a next-page token after its tenth page and has nothing more, is read to its end (one look-ahead page, `MAX_SCANNED_PAGES` + 1, tells which), so a caller sees "narrow the listing" only when more rows are there. The window is one below the row cap because the page plus its look-ahead row is read. With an id pattern the scan reads full pages, so a window that needs more matching rows than the first 10,000 rows hold still ends in `RESOURCE_EXHAUSTED` when the source has more rows. Such a listing cannot push the offset into the registry (a peer's answer is concatenated per namespace and a pattern is matched here), so it reads every row up to the end of the page; a window beyond the cap is refused instead of clamped (the UI would show a short last page as the end of the list). The row cap bounds what the scan has to READ (a pattern that matches little reads far more rows than it returns). A source that repeats a page token ends the read with `INTERNAL` (fixed text); a peer is another node's code, so its paging is checked, not trusted. The remote `GetServiceLinks` read follows the same cap and check. `GetApplications` and the application totals of the node dashboard read the registry under the same row cap (a registry with more application rows is `RESOURCE_EXHAUSTED`). Rejected alternative: returning the rows found so far (a short list would look like the whole answer).
+- **Application live status:** the owning peer is dialled at the address of its node in the cluster node table, never at the `grpc_address` of the application registration, because a tenant can write its own application registrations while the node table comes from the nodes themselves (see "Application registrations" in [Security](security.md)); a row naming a node outside the table keeps its registry status. The peers of a page are asked concurrently, one task per node (at most `PEER_CALL_CONCURRENCY`), the rows of one node in turn; a node that fails (or whose table cannot be read) is not asked again in the same scan, and the failure is logged once at debug level because the row keeps its registry status. Rejected alternative: keeping the registration's address and checking it against the table.
+- **Forwarded listings share the per-node budget:** the forwarded `GetObjects` and `GetServiceLinks` run the channel setup and all their calls to the node under one `within_node_budget` of `PEER_NODE_BUDGET` (10 seconds, room for a channel setup of up to `PEER_CALL_TIMEOUT` plus the calls), unlike the application status reads, whose budget is `PEER_CALL_TIMEOUT`. A forwarded `GetServiceLinks` answer is checked again on this node: a link that names other tenants only is dropped for a tenant caller (`links_for_caller`), while the system scope and a node without authentication read the links as the peer returns them, like the local listing. A forwarded object scan also makes at most `MAX_SCANNED_PAGES` plus one call per listed namespace in total, so pages with no rows but a token cost calls like any other. A local scan token that is not an offset is `INTERNAL` (the scan mints its own tokens). The node table reader accepts only rows of the system tenant, and an unreadable node table is noted once per application scan. Unset page limits are `DEFAULT_PAGE_SIZE` (100) in the dashboard window, capped at `MAX_PAGE_SIZE`.
+
+#### Scoping decisions
+
+(1) The dashboard builds ONE caller context per request (`dashboard_caller`) from the request metadata and the authentication layer's `AuthLayerApplied` marker, as every other service does, and derives everything else from it. Rejected: reading the node's authentication switch from the service locator (a second copy of what the layer did for this request) and building contexts with `new_without_auth` (unrestricted, so a check on them proves nothing). (2) On a node without authentication a point view (key/value, tuple space, blobs, workflows) belongs to the no-auth tenant `NO_AUTH_TENANT_ID`, the tenant every other store of that node uses for a request that names none; the system scope (empty tenant) cannot address a store keyed by an exact tenant. Rejected: failing the point views on an open node, and mapping the empty tenant to `default` in each store. (3) One row shape for the local and the forwarded object listing; below the system scope `node_id` and `grpc_address` are dropped from both. Rejected: stripping only the forwarded rows. (4) The pattern of an object listing is applied before the page is cut (rows are counted after filtering). Rejected: filtering the cut page (a pattern matching only rows beyond the first page would show an empty list). (5) A page cursor stops a source that repeats a token (`INTERNAL`) or has pages after the cap (`RESOURCE_EXHAUSTED`). Rejected: only the row cap (a source answering empty pages with ever-new tokens would never reach it). (6) `GetDependencyHealth` answers for this node only and reads no caller scope; another node is `INVALID_ARGUMENT`. Rejected: forwarding to the named peer (a peer call per page view for a figure no view depends on) and echoing the requested id (a mislabelled answer).
+#### Object listing decisions
+
+(1) `GetObjects` lists the caller's CURRENT namespace (the `x-namespace` header) when the request names none, because the registry browser is a per-namespace view of every object type; a caller without a current namespace gets every namespace it may list. `GetApplications` and `GetActors` list every namespace the grant covers instead. Rejected: making the three views list the same way (it would change what the registry browser shows by default for a caller working in one namespace). (2) The namespaces the grant lists go into the registry QUERY (`DiscoverOptions.namespaces`), so offsets, `has_next` and pages count only visible rows; an unrestricted caller passes `None`. Rejected: filtering rows after the read (short pages, offsets counting rows the caller may not see). (3) A forwarded listing asks the peer for one namespace at a time (a delegated call carries the wildcard grant), follows each answer's page token until `offset + limit + 1` matching rows are in hand and concatenates the answers in namespace order, the registry's own order; the page arithmetic is a pure function (`objects_page`) that checks the caller's tenant and namespace grant again, because a peer answers with the whole tenant. Rejected: one tenant-wide query filtered here (short pages), trusting the per-namespace queries alone (one wrong query would show a namespace or tenant the caller may not see) and a namespace-set field on `DiscoverRequest` (a proto change for one reader). (4) `GetServiceLinks` is for tenant administrators, local or forwarded: a link names an outbound endpoint and its policy, which is tenant configuration rather than data a member works with (`ListServiceLinks` applies its own visibility rule on top); a node without authentication gives every caller the admin role. Rejected: showing members the allow-list view (it discloses endpoints to every user of the tenant). (5) The local view reads the live catalog only, through the one visibility rule of `ServiceLinkAccess::list_links`; no service registered means no links. Rejected: falling back to the static `RuntimeConfig.service_links`, a second copy that carries the credential-bearing fields and every tenant's allow-list and bypasses that rule.
+- **Local store errors** reach the caller as fixed text (`<operation> failed`) with the detail only in the log, like peer errors.
 
 #### HTTP Routes
 
-All dashboard RPCs are also exposed as HTTP GET/POST endpoints under `/api/v1/dashboard/*`:
+The dashboard crate exposes the views as HTTP GET/POST endpoints under `/api/v1/dashboard/*` (`GetWorkflows` has no HTTP route; the HTML pages are served next to them):
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
@@ -717,12 +890,20 @@ All dashboard RPCs are also exposed as HTTP GET/POST endpoints under `/api/v1/da
 | `/api/v1/dashboard/nodes` | GET | Node list |
 | `/api/v1/dashboard/node/:node_id` | GET | Node details |
 | `/api/v1/dashboard/applications` | GET | Application list |
+| `/api/v1/dashboard/application/:name` | GET | Application detail |
+| `/api/v1/dashboard/tenants` | GET | Tenant list |
 | `/api/v1/dashboard/actors` | GET | Actor list |
+| `/api/v1/dashboard/actor/:actor_id` | GET | Actor detail |
+| `/api/v1/dashboard/actor/:actor_id/stop` | POST | Stop an actor |
+| `/api/v1/dashboard/dependencies` | GET | Dependency health |
+| `/api/v1/dashboard/system-info` | GET | Version, build date, git commit and security status |
+| `/api/v1/dashboard/local-recorder-summary` | GET | Chart aggregates of this process's Prometheus recorder (`GetDashboardMetrics` pipeline) |
 | `/api/v1/dashboard/objects` | GET | Object registry |
 | `/api/v1/dashboard/keyvalue` | GET | KV store entries |
 | `/api/v1/dashboard/tuplespace` | GET | TupleSpace stats |
 | `/api/v1/dashboard/blobs` | GET | Blob list |
 | `/api/v1/dashboard/blob/:id/presigned-url` | POST | Presigned download URL |
+| `/api/v1/dashboard/blob/:id/download` | GET | Blob download |
 | `/api/v1/dashboard/service-links` | GET | Service links |
 | `/api/v1/dashboard/metrics-table` | GET | Metrics table |
 
@@ -740,20 +921,11 @@ Resource-aware actor scheduling and placement.
 | `GetPlacement` | Get current placement | `GetPlacementRequest` | `GetPlacementResponse` |
 | `RebalanceCluster` | Trigger rebalancing | `RebalanceClusterRequest` | `RebalanceClusterResponse` |
 
-### SecurityService
+### Security configuration messages
 
 **Proto**: `proto/plexspaces/v1/security/security.proto`
 
-Security, authentication, and authorization.
-
-#### RPCs
-
-| Method | Description | Request | Response |
-|--------|-------------|---------|----------|
-| `ValidateToken` | Validate JWT token | `ValidateTokenRequest` | `ValidateTokenResponse` |
-| `RefreshToken` | Refresh token | `RefreshTokenRequest` | `RefreshTokenResponse` |
-| `GetPermissions` | Get user permissions | `GetPermissionsRequest` | `GetPermissionsResponse` |
-| `CheckPermission` | Check specific permission | `CheckPermissionRequest` | `CheckPermissionResponse` |
+There is no `SecurityService`: authentication and authorization are enforced by the tower layer in front of every gRPC and HTTP service (signed ES256 JWTs plus the per-method policy table, see [Security](security.md)). The proto file holds the configuration messages used by the release config (`MtlsConfig`, `JwtConfig`, `OidcConfig`, `ServiceIdentity`). The `AuditLogEntry` and `GetAuditLogs*` messages in the same file are planned, not served: no RPC serves them and nothing writes audit entries (see "Audit Logging" in [Security](security.md)). There are no `Authenticate*` messages, because tokens are signed JWTs validated by the tower layer and no authentication RPC exists or is planned. There are no static API keys: tokens are always signed JWTs.
 
 ---
 
@@ -763,34 +935,41 @@ Security, authentication, and authorization.
 
 **Proto**: `proto/plexspaces/v1/wasm/wasm.proto`
 
-WebAssembly module deployment and execution.
+WebAssembly module deployment. Actors are not created through this service: deploy an application (`ApplicationService.DeployApplication`, `plexspaces deploy`) and the node instantiates its actors.
 
 #### RPCs
 
 | Method | Description | Request | Response |
 |--------|-------------|---------|----------|
-| `LoadModule` | Load WASM module | `LoadModuleRequest` | `LoadModuleResponse` |
-| `UnloadModule` | Unload module | `UnloadModuleRequest` | `UnloadModuleResponse` |
-| `ListModules` | List loaded modules | `ListModulesRequest` | `ListModulesResponse` |
-| `GetModuleInfo` | Get module metadata | `GetModuleInfoRequest` | `GetModuleInfoResponse` |
-| `InvokeFunction` | Invoke WASM function | `InvokeFunctionRequest` | `InvokeFunctionResponse` |
+| `DeployModule` | Compile and cache a WASM module (tenant admin) | `DeployWasmModuleRequest` | `DeployWasmModuleResponse` |
 
 ### FirecrackerVmService
 
 **Proto**: `proto/plexspaces/v1/firecracker/firecracker.proto`
 
-Firecracker microVM management for strong isolation.
+Firecracker microVM lifecycle management. **Status**: the service is defined in the proto and implemented in `crates/services/src/firecracker_service/`, but a node does not register it on its gRPC server (it only constructs it when built with the opt-in `firecracker` feature), so these RPCs are not reachable on a running node. If a later change registers it, the node's policy table already denies every method to every caller (`SystemOnly`, no node access; see [Security](security.md)), because starting host processes and TAP devices needs a platform-operator role that does not exist yet.
+
+What the handlers do when reached:
+
+- `CreateVm` validates the id (`^[A-Za-z0-9_-]{1,64}$`), `vcpu_count` (1-32) and `mem_size_mib` (128-32768) and answers `INVALID_ARGUMENT` otherwise; a duplicate id is `ALREADY_EXISTS`. Kernel, root filesystem and boot arguments are host paths and are never taken from a request: a request that carries `boot_source`, `rootfs`, `drives`, `network_interfaces`, `limits`, `metadata`, `smt` or `track_dirty_pages` is refused with `INVALID_ARGUMENT`, and every VM uses the operator's defaults.
+- `BootVm` starts the Firecracker process if the VM was only created, then boots it (`FAILED_PRECONDITION` for a state error, `INTERNAL` with a category-only message for host failures; details are logged).
+- `DeployApplication` and `UndeployApplication` answer **`UNIMPLEMENTED`** ("VM application deployment is not implemented"): nothing runs inside a VM yet. `DeployApplication` never creates a VM for an unknown `vm_id`.
+
+There is no in-VM PlexSpaces runtime yet; the intended unit of isolation is one VM per application (see the Firecracker integration design, archived and not published). For lifecycle control from a shell, use the `plexspaces vm` CLI (see [CLI reference](cli.md#firecracker-vm-management)).
 
 #### RPCs
 
 | Method | Description | Request | Response |
 |--------|-------------|---------|----------|
-| `CreateVM` | Create microVM | `CreateVMRequest` | `CreateVMResponse` |
-| `StartVM` | Start VM | `StartVMRequest` | `StartVMResponse` |
-| `StopVM` | Stop VM | `StopVMRequest` | `StopVMResponse` |
-| `DestroyVM` | Destroy VM | `DestroyVMRequest` | `DestroyVMResponse` |
-| `GetVMStatus` | Get VM status | `GetVMStatusRequest` | `GetVMStatusResponse` |
-| `ListVMs` | List all VMs | `ListVMsRequest` | `ListVMsResponse` |
+| `CreateVm` | Create a microVM from a configuration | `CreateVmRequest` | `CreateVmResponse` |
+| `BootVm` | Boot an existing VM | `BootVmRequest` | `BootVmResponse` |
+| `PauseVm` | Pause VM execution (can be resumed) | `PauseVmRequest` | `PauseVmResponse` |
+| `ResumeVm` | Resume a paused VM | `ResumeVmRequest` | `ResumeVmResponse` |
+| `StopVm` | Stop the VM and release resources | `StopVmRequest` | `StopVmResponse` |
+| `GetVmState` | Get VM state and metadata | `GetVmStateRequest` | `GetVmStateResponse` |
+| `ListVms` | List all VMs on the node | `ListVmsRequest` | `ListVmsResponse` |
+| `DeployApplication` | Associate an application with a VM (currently a placeholder: it boots the VM and records intent, but does not start the application inside the VM) | `DeployApplicationRequest` | `DeployApplicationResponse` |
+| `UndeployApplication` | Remove an application from a VM (currently a placeholder that returns success) | `UndeployApplicationRequest` | `UndeployApplicationResponse` |
 
 ### PoolService
 

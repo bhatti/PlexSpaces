@@ -41,8 +41,8 @@ package plexspaces.outbox.v1;
 
 import "buf/validate/validate.proto";
 import "google/api/field_behavior.proto";
-import "plexspaces/v1/common.proto";
 import "plexspaces/v1/channel/channel.proto";
+import "plexspaces/v1/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
 option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/outbox;plexspaces_outbox_v1";
@@ -111,7 +111,10 @@ message DispatchRequest {
     min_items: 1
     max_items: 1000000
     items: {
-      string: {min_len: 1, max_len: 255}
+      string: {
+        min_len: 1
+        max_len: 255
+      }
     }
   }];
 
@@ -141,6 +144,20 @@ message DispatchResponse {
 
   // ID of the dispatcher actor that accepted the messages.
   string dispatcher_id = 3;
+}
+
+// Tenant scope of an outbox limiter or relay. The scope labels the component's metrics and
+// keeps one tenant's flow-control state from being shared with another; it is not part of
+// OutboxConfig because the same config is reused across tenants.
+message OutboxScope {
+  // Tenant the component acts for (required, non-empty).
+  string tenant_id = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 255
+  }];
+
+  // Namespace within the tenant (may be empty for tenant-wide components).
+  string namespace = 2 [(buf.validate.field).string = {max_len: 255}];
 }
 
 // Full configuration for an outbox relay.
@@ -194,7 +211,10 @@ message PartitionedOutboxConfig {
   };
 
   // Number of partitions (default 8). Each partition runs an independent relay.
-  uint32 num_partitions = 1 [(buf.validate.field).uint32 = {gte: 1, lte: 1024}];
+  uint32 num_partitions = 1 [(buf.validate.field).uint32 = {
+    gte: 1
+    lte: 1024
+  }];
 
   // Configuration applied to each partition's relay.
   OutboxConfig per_partition = 2 [(google.api.field_behavior) = REQUIRED];

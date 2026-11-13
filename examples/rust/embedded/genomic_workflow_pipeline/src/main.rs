@@ -17,10 +17,12 @@ use genomic_workflow_pipeline::config::GenomicPipelineConfig;
 use genomic_workflow_pipeline::processor;
 use genomic_workflow_pipeline::recovery::WorkflowRecoveryService;
 use genomic_workflow_pipeline::types::*;
+use plexspaces_sdk::{RequestContext, RequestContextExt};
 use plexspaces_node::{ConfigBootstrap, CoordinationComputeTracker, NodeBuilder};
 use plexspaces_workflow::*;
-use plexspaces_workflow::types::json_value_to_prost_struct;
+use plexspaces_workflow::types::json_value_to_prost_value;
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn, Level};
 use tracing_subscriber;
@@ -85,6 +87,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_started()
         .await;
 
+    // All workflow state is scoped to this tenant/namespace
+    let ctx = RequestContext::new_without_auth("genomics".to_string(), "pipeline".to_string());
+
     // Create metrics tracker
     let mut metrics_tracker = CoordinationComputeTracker::new("genomic-pipeline".to_string());
 
@@ -93,28 +98,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     
     // Create file-based SQLite storage (persists across restarts)
     // For recovery: use file-based storage; falls back to in-memory if file creation fails
-    let storage = match create_persistent_storage(&args.storage).await {
+    // The pipeline only needs the `WorkflowStorage` contract, so it holds a trait object
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(match create_persistent_storage(&args.storage).await {
         Ok(s) => {
             info!("✓ Persistent storage initialized: {}", args.storage);
             s
         }
         Err(e) => {
             warn!("⚠ Failed to create persistent storage ({}): {}. Using in-memory storage (no recovery).", args.storage, e);
-            WorkflowStorage::new_in_memory().await?
+            SqlWorkflowStorage::new_in_memory().await?
         }
-    };
+    });
 
     // Auto-recovery: Recover interrupted workflows on startup (if enabled)
+    let node_id = "local-node".to_string(); // TODO: Get from NodeConfig when available
+    // The recovery service holds the node's WorkflowRunner, which owns, heartbeats, recovers
+    // and releases the executions this process runs
+    let recovery_service = WorkflowRecoveryService::new(storage.clone(), ctx.clone(), node_id)?;
     if args.auto_recover {
-        let node_id = "local-node".to_string(); // TODO: Get from NodeConfig when available
-        let recovery_service = WorkflowRecoveryService::new(storage.clone(), node_id);
-        
         info!("🔄 Auto-recovery enabled: Checking for interrupted workflows...");
         match recovery_service.recover_on_startup().await {
             Ok(report) => {
                 if report.total > 0 {
-                    info!("✓ Auto-recovery complete: {}/{} workflows recovered, {} claimed, {} transferred, {} failed", 
-                        report.recovered, report.total, report.claimed, report.transferred, report.failed);
+                    info!("✓ Auto-recovery complete: {}/{} workflows recovered, {} claimed, {} exhausted, {} failed",
+                        report.recovered, report.total, report.claimed, report.exhausted, report.failed);
                     println!();
                 } else {
                     info!("✓ No interrupted workflows found");
@@ -136,11 +143,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 id: "qc".to_string(),
                 name: "Quality Control".to_string(),
                 r#type: StepType::StepTypeTask as i32,
-                config: json_value_to_prost_struct(&json!({
+                config: Some(json_value_to_prost_value(&json!({
                     "action": "succeed",
                     "processor": "qc",
                     "description": "Filter low-quality sequence reads"
-                })),
+                }))?),
                 depends_on: vec![],
                 on_error: String::new(),
                 retry: None,
@@ -150,11 +157,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 id: "alignment".to_string(),
                 name: "Genome Alignment".to_string(),
                 r#type: StepType::StepTypeTask as i32,
-                config: json_value_to_prost_struct(&json!({
+                config: Some(json_value_to_prost_value(&json!({
                     "action": "succeed",
                     "processor": "alignment",
                     "description": "Map reads to reference genome (hg38)"
-                })),
+                }))?),
                 depends_on: vec!["qc".to_string()],
                 on_error: String::new(),
                 retry: None,
@@ -164,11 +171,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 id: "variant-calling".to_string(),
                 name: "Variant Calling".to_string(),
                 r#type: StepType::StepTypeTask as i32,
-                config: json_value_to_prost_struct(&json!({
+                config: Some(json_value_to_prost_value(&json!({
                     "action": "succeed",
                     "processor": "variant-calling",
                     "description": "Identify genetic variations"
-                })),
+                }))?),
                 depends_on: vec!["alignment".to_string()],
                 on_error: String::new(),
                 retry: None,
@@ -182,7 +189,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         updated_at: None,
     };
 
-    storage.save_definition(&definition).await?;
+    storage.save_definition(&ctx, &definition).await?;
     metrics_tracker.end_coordinate();
     info!("✓ Workflow definition created with {} steps", definition.steps.len());
     println!();
@@ -193,7 +200,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("🔄 Resuming workflow execution: {}", exec_id);
         
         // Check if execution exists and is in a resumable state
-        match storage.get_execution(exec_id).await {
+        match storage.get_execution(&ctx, exec_id).await {
             Ok(execution) => {
                 let status = ExecutionStatus::try_from(execution.status).unwrap_or(ExecutionStatus::ExecutionStatusUnspecified);
                 match status {
@@ -202,7 +209,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         info!("   Resuming from last checkpoint...");
 
                         metrics_tracker.start_coordinate();
-                        WorkflowExecutor::execute_from_state(&storage, exec_id).await?;
+                        // The plain resume: this single-process CLI is the only caller (no
+                        // claim, no heartbeat). It is not safe next to another resume of the
+                        // same execution; `recovery.rs` shows the multi-node-safe variant.
+                        WorkflowExecutor::execute_from_state(&storage, &ctx, exec_id).await?;
                         metrics_tracker.end_coordinate();
 
                         info!("✓ Workflow resumed and completed");
@@ -214,26 +224,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     ExecutionStatus::ExecutionStatusFailed => {
                         warn!("⚠ Execution {} previously failed. Starting new execution...", exec_id);
-                        start_new_execution(&storage, &definition, args.num_reads, &mut metrics_tracker).await?
+                        start_new_execution(recovery_service.runner(), &ctx, &definition, args.num_reads, &mut metrics_tracker).await?
                     }
                     _ => {
                         warn!("⚠ Execution {} in non-resumable state: {:?}. Starting new execution...", exec_id, status);
-                        start_new_execution(&storage, &definition, args.num_reads, &mut metrics_tracker).await?
+                        start_new_execution(recovery_service.runner(), &ctx, &definition, args.num_reads, &mut metrics_tracker).await?
                     }
                 }
             }
             Err(_) => {
                 warn!("⚠ Execution {} not found. Starting new execution...", exec_id);
-                start_new_execution(&storage, &definition, args.num_reads, &mut metrics_tracker).await?
+                start_new_execution(recovery_service.runner(), &ctx, &definition, args.num_reads, &mut metrics_tracker).await?
             }
         }
     } else {
         // Normal mode: start new execution
-        start_new_execution(&storage, &definition, args.num_reads, &mut metrics_tracker).await?
+        start_new_execution(recovery_service.runner(), &ctx, &definition, args.num_reads, &mut metrics_tracker).await?
     };
 
     // Get final execution state
-    let execution = storage.get_execution(&execution_id).await?;
+    let execution = storage.get_execution(&ctx, &execution_id).await?;
     
     // Calculate results from execution output or run processing if needed
     let (qc_passed, variants_called) = if execution.output.is_some() {
@@ -349,23 +359,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("   cargo run -- --resume {}", execution_id);
     println!();
 
+    // Graceful shutdown: hand back the executions this node owns, so that another node (or
+    // the next run with --auto-recover) can claim and resume them at once
+    match recovery_service.release_on_shutdown().await {
+        Ok(released) => info!("✓ Released {} owned workflow(s)", released),
+        Err(e) => warn!("⚠ Could not release owned workflows: {}", e),
+    }
+
     Ok(())
 }
 
 /// Create persistent storage for workflow state
 /// Supports both SQLite (file path) and PostgreSQL (connection string)
-async fn create_persistent_storage(path: &str) -> Result<WorkflowStorage, Box<dyn std::error::Error>> {
+async fn create_persistent_storage(path: &str) -> Result<SqlWorkflowStorage, Box<dyn std::error::Error>> {
     // Detect database type from connection string
     if path.starts_with("postgresql://") || path.starts_with("postgres://") {
         // PostgreSQL connection string
         info!("Connecting to PostgreSQL database...");
-        WorkflowStorage::new_postgres(path)
+        SqlWorkflowStorage::new_postgres(path)
             .await
             .map_err(|e| format!("Failed to create PostgreSQL storage: {}", e).into())
     } else {
         // SQLite file path - pass as-is, new_file will handle path resolution
         info!("Using SQLite database: {}", path);
-        WorkflowStorage::new_file(path)
+        SqlWorkflowStorage::new_file(path)
             .await
             .map_err(|e| format!("Failed to create SQLite storage: {}", e).into())
     }
@@ -373,47 +390,49 @@ async fn create_persistent_storage(path: &str) -> Result<WorkflowStorage, Box<dy
 
 /// Start a new workflow execution
 async fn start_new_execution(
-    storage: &WorkflowStorage,
+    runner: &WorkflowRunner,
+    ctx: &RequestContext,
     definition: &WorkflowDefinition,
     num_reads: usize,
     metrics_tracker: &mut CoordinationComputeTracker,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    // Execute workflow using WorkflowExecutor
+    let storage = runner.storage();
     metrics_tracker.start_coordinate();
-    
+
     let workflow_input = json!({
         "num_reads": num_reads
     });
 
     info!("✓ Starting workflow execution...");
-    
-    // Start execution - this will execute the workflow steps synchronously
-    // For this example, we execute the workflow to completion to demonstrate the pipeline
-    let execution_id = WorkflowExecutor::start_execution(
-        storage,
-        &definition.id,
-        &definition.version,
-        workflow_input.clone(),
-    )
-    .await?;
-    
+
+    // The runner creates the execution owned by this node and runs it detached (heartbeating
+    // it while it runs); a one-shot tool then waits until the run has ended, to demonstrate
+    // the pipeline end to end
+    let execution_id = runner
+        .start(
+            ctx,
+            &definition.id,
+            &definition.version,
+            workflow_input.clone(),
+            Default::default(),
+        )
+        .await?;
+    runner.wait_until_idle().await;
+
     metrics_tracker.end_coordinate();
     
     info!("✓ Workflow execution completed: {}", execution_id);
     
-    // Update execution output with results for recovery demonstration
-    let execution = storage.get_execution(&execution_id).await?;
+    // The executor records the output of the last step as the output of the execution when it
+    // completes it. A COMPLETED execution is final and the storage refuses to write it again
+    // (compare-and-set), so the output cannot be added afterwards: a step has to produce it.
+    let execution = storage.get_execution(&ctx, &execution_id).await?;
     if execution.status == ExecutionStatus::ExecutionStatusCompleted as i32 && execution.output.is_none() {
-        // If workflow completed but has no output, add basic output for recovery demo
-        let output = json!({
-            "num_reads": num_reads,
-            "qc_passed": (num_reads as f64 * 0.95) as usize,
-            "variants_called": (num_reads as f64 * 0.85) as usize,
-        });
-        storage
-            .update_execution_output(&execution_id, output)
-            .await?;
+        warn!(
+            "⚠ Execution {} completed without an output; the last step of the workflow produced none ({} reads)",
+            execution_id, num_reads
+        );
     }
-    
+
     Ok(execution_id)
 }

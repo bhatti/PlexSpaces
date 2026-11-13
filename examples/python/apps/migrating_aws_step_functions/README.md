@@ -37,5 +37,4 @@ cd examples/python/apps/migrating_aws_step_functions
 
 ## References
 
-- [PLAN.md – migrating_aws_step_functions](../../../../PLAN.md)
 - [AWS Step Functions](https://docs.aws.amazon.com/step-functions/)

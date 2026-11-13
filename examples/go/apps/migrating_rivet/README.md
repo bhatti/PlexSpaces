@@ -83,7 +83,7 @@ This example demonstrates:
 
 1. **Start PlexSpaces Node**:
 ```bash
-PLEXSPACES_JWT_SECRET=test cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:8091
+PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:8091 --release-config release-auth.yaml
 ```
 
 2. **Build WASM Component**:
@@ -158,4 +158,4 @@ Granularity:         9.0x (compute/coordinate)
 
 - [Rivet Documentation](https://github.com/rivet-dev/rivet)
 - [PlexSpaces VirtualActorFacet](../../../../crates/journaling/src/virtual_actor_facet.rs)
-- [PlexSpaces DurabilityFacet](../../../../crates/journaling/src/durability_facet.rs)
+- [PlexSpaces DurabilityFacet](../../../../crates/journaling/src/durability_facet/mod.rs)

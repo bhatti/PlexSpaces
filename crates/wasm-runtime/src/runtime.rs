@@ -14,6 +14,66 @@ use wasmtime::{Engine, Module};
 #[cfg(feature = "component-model")]
 use wasmtime::component::Component;
 
+/// Largest module or component `load_module` accepts. Deployed bytes are copied and compiled
+/// in memory, so an unbounded upload would exhaust it. Real SDK components are 10-15 MB
+/// (the Python runtime is the largest).
+pub const MAX_MODULE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Most core instances one store may create. A component instantiates its core modules
+/// statically, so real ones need tens; the cap only stops a crafted component from creating
+/// thousands.
+pub const MAX_INSTANCES_PER_STORE: usize = 256;
+
+/// Most linear memories one store may hold (see [`MAX_INSTANCES_PER_STORE`]).
+pub const MAX_MEMORIES_PER_STORE: usize = 128;
+
+/// Most tables one store may hold (see [`MAX_INSTANCES_PER_STORE`]).
+pub const MAX_TABLES_PER_STORE: usize = 128;
+
+/// The store limits for an actor: the configured memory and table sizes plus the fixed caps
+/// on how many instances, memories and tables one store may create.
+pub(crate) fn store_limits(limits: &crate::ResourceLimits) -> wasmtime::StoreLimits {
+    wasmtime::StoreLimitsBuilder::new()
+        .memory_size(limits.max_memory_bytes as usize)
+        .table_elements(limits.max_table_elements)
+        .instances(MAX_INSTANCES_PER_STORE)
+        .memories(MAX_MEMORIES_PER_STORE)
+        .tables(MAX_TABLES_PER_STORE)
+        .build()
+}
+
+#[cfg(feature = "component-model")]
+type CompiledModule = WasmModuleInner;
+#[cfg(not(feature = "component-model"))]
+type CompiledModule = Arc<Module>;
+
+/// Whether `bytes` (already known to start with the wasm magic) is a component: the 2-byte
+/// layer field after the 2-byte version is 1 for components and 0 for core modules.
+#[cfg(feature = "component-model")]
+fn is_component_binary(bytes: &[u8]) -> bool {
+    bytes.get(6..8) == Some(&[1, 0])
+}
+
+/// Compiles `bytes` as a component or core module according to its header. Blocking: callers
+/// on an async runtime go through [`WasmRuntime::compile`].
+fn compile_module_bytes(engine: &Engine, bytes: &[u8]) -> WasmResult<CompiledModule> {
+    #[cfg(feature = "component-model")]
+    if is_component_binary(bytes) {
+        return Component::new(engine, bytes)
+            .map(|component| WasmModuleInner::Component(Arc::new(component)))
+            .map_err(|e| {
+                WasmError::CompilationError(format!("failed to compile WebAssembly component: {e}"))
+            });
+    }
+    let module = Module::new(engine, bytes).map_err(|e| {
+        WasmError::CompilationError(format!("failed to compile WebAssembly module: {e}"))
+    })?;
+    #[cfg(feature = "component-model")]
+    return Ok(WasmModuleInner::Module(Arc::new(module)));
+    #[cfg(not(feature = "component-model"))]
+    Ok(Arc::new(module))
+}
+
 /// Loaded WASM module or component with metadata
 #[derive(Clone)]
 pub struct WasmModule {
@@ -88,6 +148,11 @@ pub struct WasmRuntime {
     /// Module cache with LRU eviction (hash -> module)
     module_cache: Arc<RwLock<crate::module_cache::ModuleCache>>,
 
+    /// Compilation locks of the hashes being compiled right now (see `load_module`): loads of
+    /// the same bytes wait for the first compilation instead of repeating it.
+    compile_gates:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+
     /// When pooling is enabled, limits concurrent re-instantiations across all actors so we stay
     /// under Wasmtime's memory-stripe concurrent limit (default 10). Per-actor semaphore serializes
     /// per actor; this global cap prevents N actors from re-instantiating at once and hitting the limit.
@@ -104,6 +169,10 @@ pub struct WasmRuntime {
     /// - **Configurable**: Permit count is configurable via `WasmConfig.max_concurrent_instantiations` (default: 8).
     #[cfg(feature = "component-model")]
     global_reinstantiation_semaphore: Option<Arc<Semaphore>>,
+
+    /// Outbox state shared by all actors of a (tenant, namespace) scope; injected into every
+    /// instance's host functions.
+    outbox_scopes: Arc<crate::outbox_scopes::OutboxScopes>,
 }
 
 impl std::fmt::Debug for WasmRuntime {
@@ -200,9 +269,11 @@ impl WasmRuntime {
 
         Ok(Self {
             engine,
-            module_cache: Arc::new(RwLock::new(crate::module_cache::ModuleCache::new(1000))),
+            module_cache: Arc::new(RwLock::new(crate::module_cache::ModuleCache::default())),
+            compile_gates: Arc::default(),
             #[cfg(feature = "component-model")]
             global_reinstantiation_semaphore,
+            outbox_scopes: Arc::default(),
         })
     }
 
@@ -230,21 +301,88 @@ impl WasmRuntime {
         let start_time = std::time::Instant::now();
         metrics::counter!("plexspaces_wasm_module_load_attempts_total").increment(1);
 
+        if bytes.len() > MAX_MODULE_BYTES {
+            metrics::counter!("plexspaces_wasm_module_load_errors_total").increment(1);
+            return Err(WasmError::ResourceLimitExceeded(format!(
+                "WASM module is {} bytes, the maximum is {} bytes",
+                bytes.len(),
+                MAX_MODULE_BYTES
+            )));
+        }
+
         // Compute SHA-256 hash
         let hash = Self::compute_hash(bytes);
 
-        // Check cache first
-        {
-            let mut cache = self.module_cache.write().await;
-            if let Some(cached) = cache.get(&hash) {
-                let cache_hit_duration = start_time.elapsed();
-                metrics::histogram!("plexspaces_wasm_module_load_duration_seconds")
-                    .record(cache_hit_duration.as_secs_f64());
-                metrics::counter!("plexspaces_wasm_module_cache_hits_total").increment(1);
-                return Ok((*cached).clone());
-            }
+        // Check cache first (a hit only needs the read lock)
+        if let Some(hit) = self.cache_hit(&hash, name, version, start_time).await {
+            return Ok(hit);
         }
 
+        // One compilation per content hash: concurrent loads of the same bytes (several tenants
+        // deploying one module, or a redeploy storm) wait here and take the first one's result
+        // instead of each compiling and holding its own copy of the bytes.
+        let gate = self.compile_gate(&hash);
+        let _compiling = gate.lock().await;
+        if let Some(hit) = self.cache_hit(&hash, name, version, start_time).await {
+            self.release_compile_gate(&hash, &gate);
+            return Ok(hit);
+        }
+        let loaded = self.compile_and_cache(name, version, bytes, hash.clone(), start_time).await;
+        self.release_compile_gate(&hash, &gate);
+        loaded
+    }
+
+    /// The cached module for `hash`, labelled with the caller's `name` and `version`: a cache
+    /// hit is keyed by content, so the stored labels are those of whoever loaded the bytes first.
+    async fn cache_hit(
+        &self,
+        hash: &str,
+        name: &str,
+        version: &str,
+        start_time: std::time::Instant,
+    ) -> Option<WasmModule> {
+        let cached = self.module_cache.read().await.get(hash)?;
+        metrics::histogram!("plexspaces_wasm_module_load_duration_seconds")
+            .record(start_time.elapsed().as_secs_f64());
+        metrics::counter!("plexspaces_wasm_module_cache_hits_total").increment(1);
+        let mut module = (*cached).clone();
+        module.name = name.to_string();
+        module.version = version.to_string();
+        Some(module)
+    }
+
+    /// The lock serializing compilation of `hash`.
+    fn compile_gate(&self, hash: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.compile_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(hash.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Drops the gate of `hash` from the table once nobody else holds or waits on it, so the
+    /// table only holds hashes being compiled right now.
+    fn release_compile_gate(&self, hash: &str, gate: &Arc<tokio::sync::Mutex<()>>) {
+        let mut gates = self
+            .compile_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The table and this caller hold two references; any more are waiters.
+        if Arc::strong_count(gate) == 2 {
+            gates.remove(hash);
+        }
+    }
+
+    /// Compiles `bytes`, caches the result under `hash` and records the load metrics.
+    async fn compile_and_cache(
+        &self,
+        name: &str,
+        version: &str,
+        bytes: &[u8],
+        hash: String,
+        start_time: std::time::Instant,
+    ) -> WasmResult<WasmModule> {
         // Compile module
         let compile_start = std::time::Instant::now();
 
@@ -266,143 +404,66 @@ impl WasmRuntime {
             )));
         }
 
-        // Try to parse as standard module first
-        // If that fails and component-model is enabled, try as component
-        match Module::new(&self.engine, bytes) {
-            Ok(m) => {
-                // Successfully parsed as traditional module
-                // Use it as a module (not a component)
-                let compile_duration = compile_start.elapsed();
-                let wasm_module = WasmModule {
-                    name: name.to_string(),
-                    version: version.to_string(),
-                    hash: hash.clone(),
-                    #[cfg(not(feature = "component-model"))]
-                    module: Arc::new(m),
-                    #[cfg(feature = "component-model")]
-                    module: WasmModuleInner::Module(Arc::new(m)),
-                    size_bytes: bytes.len() as u64,
-                };
+        let compiled = self.compile(bytes).await.inspect_err(|err| {
+            metrics::counter!("plexspaces_wasm_module_load_errors_total").increment(1);
+            tracing::error!(
+                module_name = name,
+                module_version = version,
+                module_size = bytes.len(),
+                error = %err,
+                first_16_bytes = format!("{:02x?}", bytes.iter().take(16).collect::<Vec<_>>()),
+                "WASM module compilation failed"
+            );
+        })?;
+        let compile_duration = compile_start.elapsed();
 
-                // Cache module
-                {
-                    let mut cache = self.module_cache.write().await;
-                    cache.insert(hash.clone(), Arc::new(wasm_module.clone()));
-                }
+        let wasm_module = WasmModule {
+            name: name.to_string(),
+            version: version.to_string(),
+            hash: hash.clone(),
+            module: compiled,
+            size_bytes: bytes.len() as u64,
+        };
 
-                let total_duration = start_time.elapsed();
-                metrics::histogram!("plexspaces_wasm_module_load_duration_seconds")
-                    .record(total_duration.as_secs_f64());
-                metrics::histogram!("plexspaces_wasm_module_compile_duration_seconds")
-                    .record(compile_duration.as_secs_f64());
-                metrics::counter!("plexspaces_wasm_modules_loaded_total").increment(1);
+        // Cache module (evicts least recently used entries if over the limits)
+        self.module_cache
+            .write()
+            .await
+            .insert(hash.clone(), Arc::new(wasm_module.clone()));
 
-                tracing::info!(
-                    module_name = name,
-                    module_version = version,
-                    module_hash = %hash,
-                    module_size = bytes.len(),
-                    load_duration_ms = total_duration.as_millis(),
-                    "WASM module loaded successfully"
-                );
-
-                Ok(wasm_module)
-            }
-            Err(module_err) => {
-                // If component-model is enabled, try parsing as component
-                #[cfg(feature = "component-model")]
-                {
-                    use wasmtime::component::Component;
-                    match Component::new(&self.engine, bytes) {
-                        Ok(component) => {
-                            let compile_duration = compile_start.elapsed();
-                            if tracing::enabled!(tracing::Level::TRACE) {
-                                tracing::trace!(
-                                    module_name = name,
-                                    module_version = version,
-                                    "Successfully parsed as WASM component (WIT-based)"
-                                );
-                            }
-                            // Store component - we'll handle instantiation in WasmInstance
-                            let module_hash = hash.clone();
-                            let wasm_module = WasmModule {
-                                name: name.to_string(),
-                                version: version.to_string(),
-                                hash: module_hash.clone(),
-                                module: WasmModuleInner::Component(Arc::new(component)),
-                                size_bytes: bytes.len() as u64,
-                            };
-
-                            // Cache module (with LRU eviction if needed)
-                            {
-                                let mut cache = self.module_cache.write().await;
-                                cache.insert(module_hash.clone(), Arc::new(wasm_module.clone()));
-                            }
-
-                            let total_duration = start_time.elapsed();
-                            metrics::histogram!("plexspaces_wasm_module_load_duration_seconds")
-                                .record(total_duration.as_secs_f64());
-                            metrics::histogram!("plexspaces_wasm_module_compile_duration_seconds")
-                                .record(compile_duration.as_secs_f64());
-                            metrics::counter!("plexspaces_wasm_modules_loaded_total").increment(1);
-                            metrics::counter!("plexspaces_wasm_components_loaded_total")
-                                .increment(1);
-
-                            if tracing::enabled!(tracing::Level::TRACE) {
-                                tracing::trace!(
-                                    module_name = name,
-                                    module_version = version,
-                                    module_hash = %module_hash,
-                                    module_size = bytes.len(),
-                                    load_duration_ms = total_duration.as_millis(),
-                                    "WASM component loaded successfully"
-                                );
-                            }
-
-                            Ok(wasm_module)
-                        }
-                        Err(component_err) => {
-                            metrics::counter!("plexspaces_wasm_module_load_errors_total")
-                                .increment(1);
-                            tracing::error!(
-                                module_name = name,
-                                module_version = version,
-                                module_size = bytes.len(),
-                                module_error = %module_err,
-                                component_error = %component_err,
-                                first_16_bytes = format!("{:02x?}", bytes.iter().take(16).collect::<Vec<_>>()),
-                                "WASM file failed to parse as both module and component"
-                            );
-                            Err(WasmError::CompilationError(format!(
-                                "failed to parse WebAssembly file as module or component. \
-                                Module error: {}. Component error: {}",
-                                module_err, component_err
-                            )))
-                        }
-                    }
-                }
-                #[cfg(not(feature = "component-model"))]
-                {
-                    metrics::counter!("plexspaces_wasm_module_load_errors_total").increment(1);
-                    tracing::error!(
-                        module_name = name,
-                        module_version = version,
-                        module_size = bytes.len(),
-                        error = %module_err,
-                        first_16_bytes = format!("{:02x?}", bytes.iter().take(16).collect::<Vec<_>>()),
-                        "WASM module compilation failed. Note: component-model feature is disabled, \
-                        so WASM components (WIT-based) cannot be loaded. Enable component-model feature \
-                        to support components from componentize-py."
-                    );
-                    Err(WasmError::CompilationError(format!(
-                        "failed to parse WebAssembly module: {}. \
-                        Note: If this is a WASM component (WIT-based from componentize-py), \
-                        enable the component-model feature and use Component::new() instead of Module::new()",
-                        module_err
-                    )))
-                }
-            }
+        let total_duration = start_time.elapsed();
+        metrics::histogram!("plexspaces_wasm_module_load_duration_seconds")
+            .record(total_duration.as_secs_f64());
+        metrics::histogram!("plexspaces_wasm_module_compile_duration_seconds")
+            .record(compile_duration.as_secs_f64());
+        metrics::counter!("plexspaces_wasm_modules_loaded_total").increment(1);
+        #[cfg(feature = "component-model")]
+        if wasm_module.module.is_component() {
+            metrics::counter!("plexspaces_wasm_components_loaded_total").increment(1);
         }
+
+        tracing::info!(
+            module_name = name,
+            module_version = version,
+            module_hash = %hash,
+            module_size = bytes.len(),
+            load_duration_ms = total_duration.as_millis(),
+            "WASM module loaded successfully"
+        );
+
+        Ok(wasm_module)
+    }
+
+    /// Compiles `bytes` on a blocking thread: compiling a multi-megabyte component takes
+    /// hundreds of milliseconds to seconds and must not stall a tokio worker.
+    async fn compile(&self, bytes: &[u8]) -> WasmResult<CompiledModule> {
+        let engine = self.engine.clone();
+        let bytes = bytes.to_vec();
+        tokio::task::spawn_blocking(move || compile_module_bytes(&engine, &bytes))
+            .await
+            .map_err(|e| {
+                WasmError::CompilationError(format!("module compilation task failed: {e}"))
+            })?
     }
 
     /// Load WASM module from bytes with hash verification
@@ -442,7 +503,7 @@ impl WasmRuntime {
     /// # Returns
     /// Cached module if found, None otherwise
     pub async fn get_module(&self, hash: &str) -> Option<WasmModule> {
-        let mut cache = self.module_cache.write().await;
+        let cache = self.module_cache.read().await;
         cache.get(hash).map(|m| (*m).clone())
     }
 
@@ -486,7 +547,7 @@ impl WasmRuntime {
     /// - `module`: Compiled WASM module
     /// - `actor_id`: Unique actor identifier
     /// - `initial_state`: Initial state bytes (empty for new actors)
-    /// - `config`: WASM configuration (limits + capabilities)
+    /// - `config`: WASM configuration (limits, tenant scope, declared service links)
     ///
     /// # Returns
     /// Ready-to-execute WasmInstance
@@ -506,7 +567,7 @@ impl WasmRuntime {
         channel_service: Option<std::sync::Arc<dyn plexspaces_actor::ChannelService>>,
         message_sender: Option<std::sync::Arc<dyn crate::MessageSender>>,
         tuplespace_provider: Option<std::sync::Arc<dyn plexspaces_actor::TupleSpaceProvider>>,
-        keyvalue_store: Option<std::sync::Arc<dyn plexspaces_actor::KeyValueStore>>,
+        keyvalue_store: Option<std::sync::Arc<dyn plexspaces_common::KeyValueStore>>,
         process_group_registry: Option<
             std::sync::Arc<plexspaces_actor::process_groups::ProcessGroupRegistry>,
         >,
@@ -516,11 +577,9 @@ impl WasmRuntime {
         >,
         journal_storage: Option<std::sync::Arc<dyn plexspaces_journaling::JournalStorage>>,
         blob_service: Option<std::sync::Arc<plexspaces_blob::BlobService>>,
-        elastic_pool_service: Option<std::sync::Arc<dyn plexspaces_actor::ElasticPoolService>>,
+        elastic_pool_service: Option<std::sync::Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>>,
         outbound_http_client: Option<std::sync::Arc<dyn plexspaces_actor::OutboundHttpClient>>,
     ) -> WasmResult<crate::WasmInstance> {
-        use wasmtime::StoreLimitsBuilder;
-
         let _global_permit = if let Some(ref sem) = self.global_reinstantiation_semaphore {
             Some(sem.clone().acquire_owned().await.map_err(|_| {
                 WasmError::ActorFunctionError(format!(
@@ -534,16 +593,14 @@ impl WasmRuntime {
             None
         };
 
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(config.limits.max_memory_bytes as usize)
-            .build();
+        let limits = store_limits(&config.limits);
 
         crate::WasmInstance::new(
             &self.engine,
             module,
             actor_id,
             initial_state,
-            config.capabilities,
+            config.allowed_service_links,
             limits,
             config.limits.max_fuel,
             channel_service,
@@ -565,7 +622,10 @@ impl WasmRuntime {
             config.shared_timer_pool,
             config.tenant_id,
             config.default_namespace,
+            config.node_id,
             config.node_grpc_address,
+            Some(self.outbox_scopes.clone()),
+            config.reminder_wake,
         )
         .await
     }
@@ -578,7 +638,7 @@ impl WasmRuntime {
     /// # Returns
     /// true if module is in cache, false otherwise
     pub async fn contains_module(&self, hash: &str) -> bool {
-        let mut cache = self.module_cache.write().await;
+        let cache = self.module_cache.read().await;
         cache.get(hash).is_some()
     }
 
@@ -625,7 +685,7 @@ impl WasmRuntime {
     /// # }
     /// ```
     pub async fn resolve_module(&self, module_ref: &str) -> Option<WasmModule> {
-        let mut cache = self.module_cache.write().await;
+        let cache = self.module_cache.read().await;
 
         // Try direct hash lookup first
         if let Some(module) = cache.get(module_ref) {
@@ -712,19 +772,17 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
         channel_service: Option<std::sync::Arc<dyn plexspaces_actor::ChannelService>>,
         message_sender: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
         tuplespace_provider: Option<std::sync::Arc<dyn plexspaces_actor::TupleSpaceProvider>>,
-        keyvalue_store: Option<std::sync::Arc<dyn plexspaces_actor::KeyValueStore>>,
+        keyvalue_store: Option<std::sync::Arc<dyn plexspaces_common::KeyValueStore>>,
         process_group_registry: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
         lock_manager: Option<std::sync::Arc<dyn plexspaces_actor::LockManager + Send + Sync>>,
         object_registry: Option<std::sync::Arc<dyn plexspaces_actor::ObjectRegistry>>,
-        journal_storage: Option<std::sync::Arc<dyn plexspaces_actor::JournalStorage>>,
+        journal_storage: Option<std::sync::Arc<dyn plexspaces_service_traits::JournalStorage>>,
         blob_service: Option<std::sync::Arc<dyn plexspaces_actor::BlobServiceTrait>>,
         outbound_http_client: Option<std::sync::Arc<dyn plexspaces_actor::OutboundHttpClient>>,
     ) -> Result<
         std::sync::Arc<dyn std::any::Any + Send + Sync>,
         Box<dyn std::error::Error + Send + Sync>,
     > {
-        use wasmtime::StoreLimitsBuilder;
-
         // Gate all Wasmtime instantiations (initial + re-) so we stay under the memory-stripe limit.
         // Without this, initial activations (e.g. 10 virtual actors) + re-instantiations can exceed 10 concurrent.
         let _global_permit = if let Some(ref sem) = self.global_reinstantiation_semaphore {
@@ -753,14 +811,7 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
         // InstancePool and checkout instead of WasmInstance::new. Requires binding actor_id and
         // services on checkout. See PROJECT_TRACKER.md and instance_pool.rs.
 
-        // Convert config to capabilities (use default capabilities)
-        let capabilities = crate::capabilities::profiles::default();
-
-        // Create store limits from config
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(wasm_config.limits.max_memory_bytes as usize)
-            .table_elements(wasm_config.limits.max_table_elements)
-            .build();
+        let limits = store_limits(&wasm_config.limits);
 
         // Downcast process_group_registry if provided
         let pg_registry = process_group_registry.and_then(|pg| {
@@ -781,6 +832,9 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
                 result
             });
 
+        // TODO(wasm-runtime pass): replace this `Any` downcast. The hosts call BlobService methods
+        // that BlobServiceTrait lacks (upload with group/kind params, ListFilters, by-name ops);
+        // widen the trait and hand the hosts `Arc<dyn BlobServiceTrait>` so no downcast is needed.
         // Convert BlobServiceTrait to concrete BlobService via as_any + downcast
         let concrete_blob_service: Option<std::sync::Arc<plexspaces_blob::BlobService>> =
             blob_service
@@ -802,7 +856,7 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
             (*wasm_module).clone(),
             parsed_actor_id,
             initial_state,
-            capabilities,
+            wasm_config.allowed_service_links,
             limits,
             wasm_config.limits.max_fuel,
             channel_service,
@@ -816,7 +870,7 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
             concrete_blob_service,
             None, // elastic_pool_service - caller can add via create_instance when using pool
             outbound_http_client,
-            false, // durability_enabled - caller controls via config when using instantiate()
+            wasm_config.durability_enabled,
             #[cfg(feature = "component-model")]
             self.global_reinstantiation_semaphore.clone(),
             #[cfg(not(feature = "component-model"))]
@@ -824,7 +878,10 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
             wasm_config.shared_timer_pool,
             wasm_config.tenant_id,
             wasm_config.default_namespace,
+            wasm_config.node_id,
             wasm_config.node_grpc_address,
+            Some(self.outbox_scopes.clone()),
+            wasm_config.reminder_wake,
         )
         .await?;
 
@@ -943,6 +1000,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cache_hit_carries_the_callers_name_and_version() {
+        let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
+        runtime.load_module("first", "1.0.0", SIMPLE_WASM).await.unwrap();
+
+        let second = runtime.load_module("second", "2.5.0", SIMPLE_WASM).await.unwrap();
+
+        assert_eq!((second.name.as_str(), second.version.as_str()), ("second", "2.5.0"));
+        assert_eq!(runtime.module_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_loads_of_one_module_share_a_single_compilation() {
+        let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
+
+        let loads: Vec<_> = (0..8)
+            .map(|i| {
+                let runtime = runtime.clone();
+                tokio::spawn(async move {
+                    runtime
+                        .load_module(&format!("tenant-{i}"), "1.0.0", SIMPLE_WASM)
+                        .await
+                        .map(|module| module.name)
+                })
+            })
+            .collect();
+        for (i, load) in loads.into_iter().enumerate() {
+            assert_eq!(load.await.unwrap().unwrap(), format!("tenant-{i}"));
+        }
+
+        assert_eq!(runtime.module_count().await, 1);
+        assert!(
+            runtime.compile_gates.lock().unwrap().is_empty(),
+            "finished compilations leave no gate behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_compilation_releases_its_gate_and_can_be_retried() {
+        let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
+        // Valid magic, invalid body: passes the header check and fails in the compiler.
+        let broken = b"\0asm\x01\0\0\0\xff\xff";
+
+        assert!(runtime.load_module("broken", "1.0.0", broken).await.is_err());
+        assert!(runtime.load_module("broken", "1.0.0", broken).await.is_err());
+
+        assert!(runtime.compile_gates.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn test_get_module_by_hash() {
         let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
 
@@ -1024,6 +1130,81 @@ mod tests {
         runtime.clear_cache().await;
 
         assert_eq!(runtime.module_count().await, 0);
+    }
+
+    #[test]
+    fn test_component_header_is_detected_by_layer() {
+        assert!(is_component_binary(b"\0asm\x0d\x00\x01\x00"));
+        assert!(!is_component_binary(b"\0asm\x01\x00\x00\x00"));
+        assert!(!is_component_binary(b"\0asm"));
+        assert!(!is_component_binary(b""));
+    }
+
+    #[tokio::test]
+    async fn test_load_module_compiles_by_header_kind() {
+        let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
+
+        let core = runtime.load_module("core", "1.0.0", SIMPLE_WASM).await.unwrap();
+        assert!(!core.module.is_component());
+
+        let component_bytes = wat::parse_str("(component)").unwrap();
+        let component = runtime
+            .load_module("component", "1.0.0", &component_bytes)
+            .await
+            .unwrap();
+        assert!(component.module.is_component());
+    }
+
+    #[tokio::test]
+    async fn test_load_module_reports_the_failing_kind() {
+        let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
+
+        // A valid header followed by garbage fails as the kind the header announces.
+        let mut bad_component = b"\0asm\x0d\x00\x01\x00".to_vec();
+        bad_component.extend_from_slice(&[0xff; 8]);
+        let error = runtime.load_module("bad", "1.0.0", &bad_component).await.unwrap_err();
+        assert!(
+            matches!(&error, WasmError::CompilationError(msg) if msg.contains("component")),
+            "{error:?}"
+        );
+
+        let mut bad_module = b"\0asm\x01\x00\x00\x00".to_vec();
+        bad_module.extend_from_slice(&[0xff; 8]);
+        let error = runtime.load_module("bad", "1.0.0", &bad_module).await.unwrap_err();
+        assert!(
+            matches!(&error, WasmError::CompilationError(msg) if msg.contains("module")),
+            "{error:?}"
+        );
+        assert_eq!(runtime.module_count().await, 0, "nothing failed is cached");
+    }
+
+    #[tokio::test]
+    async fn test_load_module_refuses_oversized_input() {
+        let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
+        let mut oversized = vec![0u8; MAX_MODULE_BYTES + 1];
+        oversized[..4].copy_from_slice(b"\0asm");
+
+        let error = runtime.load_module("big", "1.0.0", &oversized).await.unwrap_err();
+
+        assert!(matches!(error, WasmError::ResourceLimitExceeded(_)), "{error:?}");
+        assert_eq!(runtime.module_count().await, 0);
+    }
+
+    #[test]
+    fn test_store_limits_cap_instances_memories_and_tables() {
+        use wasmtime::ResourceLimiter;
+        let mut limits = store_limits(&ResourceLimits {
+            max_memory_bytes: 1024 * 1024,
+            max_table_elements: 77,
+            ..Default::default()
+        });
+
+        assert_eq!(limits.instances(), MAX_INSTANCES_PER_STORE);
+        assert_eq!(limits.memories(), MAX_MEMORIES_PER_STORE);
+        assert_eq!(limits.tables(), MAX_TABLES_PER_STORE);
+        assert!(limits.memory_growing(0, 1024 * 1024, None).unwrap());
+        assert!(!limits.memory_growing(0, 1024 * 1024 + 1, None).unwrap());
+        assert!(!limits.table_growing(0, 78, None).unwrap());
     }
 
     #[tokio::test]

@@ -22,11 +22,10 @@
 //! Tests cover registration, unregistration, firing, and lifecycle.
 
 use async_trait::async_trait;
-use plexspaces_actor::{ActorId, ActorService, Message, ServiceLocator, ServiceTraitsActorRef};
+use plexspaces_actor::{ActorId, ActorService, Message, ServiceTraitsActorRef};
 use plexspaces_facet::Facet;
 use plexspaces_journaling::{TimerError, TimerFacet, TimerRegistration};
 use plexspaces_proto::prost_types;
-use plexspaces_services::ServiceLocatorImpl;
 use std::sync::Arc;
 
 /// Mock ActorService that tracks sent messages
@@ -63,21 +62,19 @@ impl ActorService for MockActorService {
     }
 }
 
-/// Helper to create a test ServiceLocator with ActorService registered
-async fn create_test_service_locator() -> (Arc<dyn ServiceLocator>, Arc<MockActorService>) {
-    let service_locator = Arc::new(ServiceLocatorImpl::new());
+/// Helper to create a mock ActorService and its trait-object handle
+fn create_test_actor_service() -> (Arc<dyn ActorService>, Arc<MockActorService>) {
     let mock_service = Arc::new(MockActorService::new());
     let actor_service: Arc<dyn ActorService> = mock_service.clone();
-    service_locator.register_actor_service(actor_service).await;
-    (service_locator, mock_service)
+    (actor_service, mock_service)
 }
 
 /// Helper to setup a timer facet with all required services
 async fn setup_facet_with_services(actor_id: &str) -> (TimerFacet, Arc<MockActorService>) {
-    let (service_locator, mock_service) = create_test_service_locator().await;
-    let mut facet = TimerFacet::new(serde_json::json!({}), 50, service_locator);
+    let (actor_service, mock_service) = create_test_actor_service();
+    let mut facet = TimerFacet::new(serde_json::json!({}), 50, actor_service);
     facet
-        .on_attach(actor_id, serde_json::json!({}))
+        .on_attach(actor_id, crate::suite::attach_config())
         .await
         .unwrap();
     (facet, mock_service)
@@ -113,27 +110,27 @@ fn timer_registration(
 
 #[tokio::test]
 async fn test_timer_facet_creation() {
-    let (service_locator, _mock_service) = create_test_service_locator().await;
-    let facet = TimerFacet::new(serde_json::json!({}), 75, service_locator);
+    let (actor_service, _mock_service) = create_test_actor_service();
+    let facet = TimerFacet::new(serde_json::json!({}), 75, actor_service);
     assert_eq!(facet.facet_type(), "timer");
 }
 
 #[tokio::test]
 async fn test_timer_facet_attach() {
-    let (service_locator, _mock_service) = create_test_service_locator().await;
-    let mut facet = TimerFacet::new(serde_json::json!({}), 50, service_locator);
+    let (actor_service, _mock_service) = create_test_actor_service();
+    let mut facet = TimerFacet::new(serde_json::json!({}), 50, actor_service);
     let result = facet
-        .on_attach(&timer_tests_actor_id(), serde_json::json!({}))
+        .on_attach(&timer_tests_actor_id(), crate::suite::attach_config())
         .await;
     assert!(result.is_ok());
 }
 
 #[tokio::test]
 async fn test_timer_facet_detach() {
-    let (service_locator, _mock_service) = create_test_service_locator().await;
-    let mut facet = TimerFacet::new(serde_json::json!({}), 50, service_locator);
+    let (actor_service, _mock_service) = create_test_actor_service();
+    let mut facet = TimerFacet::new(serde_json::json!({}), 50, actor_service);
     facet
-        .on_attach(&timer_tests_actor_id(), serde_json::json!({}))
+        .on_attach(&timer_tests_actor_id(), crate::suite::attach_config())
         .await
         .unwrap();
     let result = facet.on_detach(&timer_tests_actor_id()).await;
@@ -190,10 +187,10 @@ async fn test_unregister_timer() {
 
 #[tokio::test]
 async fn test_unregister_nonexistent_timer_fails() {
-    let (service_locator, _mock_service) = create_test_service_locator().await;
-    let mut facet = TimerFacet::new(serde_json::json!({}), 50, service_locator);
+    let (actor_service, _mock_service) = create_test_actor_service();
+    let mut facet = TimerFacet::new(serde_json::json!({}), 50, actor_service);
     facet
-        .on_attach(&timer_tests_actor_id(), serde_json::json!({}))
+        .on_attach(&timer_tests_actor_id(), crate::suite::attach_config())
         .await
         .unwrap();
 

@@ -22,14 +22,16 @@
 //! Tests error paths and edge cases to achieve 95%+ coverage.
 //! These tests target uncovered lines identified by tarpaulin.
 
+use super::paged::full_history;
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_workflow::*;
 use serde_json::json;
+use std::sync::Arc;
 
 /// Test Choice step with greater_than operator
 #[tokio::test]
 async fn test_choice_greater_than_operator() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -45,7 +47,7 @@ async fn test_choice_greater_than_operator() -> Result<(), Box<dyn std::error::E
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "check-value",
                 "Check Value",
@@ -54,7 +56,7 @@ async fn test_choice_greater_than_operator() -> Result<(), Box<dyn std::error::E
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "high-value",
                 "High Value",
@@ -63,7 +65,7 @@ async fn test_choice_greater_than_operator() -> Result<(), Box<dyn std::error::E
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "low-value",
                 "Low Value",
@@ -72,7 +74,7 @@ async fn test_choice_greater_than_operator() -> Result<(), Box<dyn std::error::E
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -87,7 +89,7 @@ async fn test_choice_greater_than_operator() -> Result<(), Box<dyn std::error::E
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
     assert!(step_ids.contains(&"high-value".to_string()));
     assert!(!step_ids.contains(&"low-value".to_string()));
@@ -98,7 +100,7 @@ async fn test_choice_greater_than_operator() -> Result<(), Box<dyn std::error::E
 /// Test Choice step with less_than operator
 #[tokio::test]
 async fn test_choice_less_than_operator() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -114,7 +116,7 @@ async fn test_choice_less_than_operator() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "check-value",
                 "Check Value",
@@ -123,7 +125,7 @@ async fn test_choice_less_than_operator() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "low-value",
                 "Low Value",
@@ -132,7 +134,7 @@ async fn test_choice_less_than_operator() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "high-value",
                 "High Value",
@@ -141,7 +143,7 @@ async fn test_choice_less_than_operator() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -156,7 +158,7 @@ async fn test_choice_less_than_operator() -> Result<(), Box<dyn std::error::Erro
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
     assert!(step_ids.contains(&"low-value".to_string()));
     assert!(!step_ids.contains(&"high-value".to_string()));
@@ -167,7 +169,7 @@ async fn test_choice_less_than_operator() -> Result<(), Box<dyn std::error::Erro
 /// Test Wait step with invalid timestamp format
 #[tokio::test]
 async fn test_wait_invalid_timestamp() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -182,7 +184,7 @@ async fn test_wait_invalid_timestamp() -> Result<(), Box<dyn std::error::Error>>
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -201,7 +203,7 @@ async fn test_wait_invalid_timestamp() -> Result<(), Box<dyn std::error::Error>>
         ExecutionStatus::ExecutionStatusFailed
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let wait_exec = history
         .iter()
         .find(|s| s.step_id == "wait-step")
@@ -217,7 +219,7 @@ async fn test_wait_invalid_timestamp() -> Result<(), Box<dyn std::error::Error>>
 /// Test Signal step with missing signal_name config
 #[tokio::test]
 async fn test_signal_missing_config() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -232,7 +234,7 @@ async fn test_signal_missing_config() -> Result<(), Box<dyn std::error::Error>> 
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -257,7 +259,7 @@ async fn test_signal_missing_config() -> Result<(), Box<dyn std::error::Error>> 
 /// Test Wait step with missing duration config
 #[tokio::test]
 async fn test_wait_missing_duration() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -272,7 +274,7 @@ async fn test_wait_missing_duration() -> Result<(), Box<dyn std::error::Error>> 
             None,
             None,
             None,
-        )],
+        )?],
     );
     storage.save_definition(&ctx, &definition).await?;
 
@@ -291,7 +293,7 @@ async fn test_wait_missing_duration() -> Result<(), Box<dyn std::error::Error>> 
         ExecutionStatus::ExecutionStatusFailed
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let wait_exec = history
         .iter()
         .find(|s| s.step_id == "wait-step")
@@ -307,7 +309,7 @@ async fn test_wait_missing_duration() -> Result<(), Box<dyn std::error::Error>> 
 /// Test Choice step with non-numeric values for numeric operators
 #[tokio::test]
 async fn test_choice_non_numeric_comparison() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -323,7 +325,7 @@ async fn test_choice_non_numeric_comparison() -> Result<(), Box<dyn std::error::
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "check-value",
                 "Check Value",
@@ -332,7 +334,7 @@ async fn test_choice_non_numeric_comparison() -> Result<(), Box<dyn std::error::
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "high-value",
                 "High Value",
@@ -341,7 +343,7 @@ async fn test_choice_non_numeric_comparison() -> Result<(), Box<dyn std::error::
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "low-value",
                 "Low Value",
@@ -350,7 +352,7 @@ async fn test_choice_non_numeric_comparison() -> Result<(), Box<dyn std::error::
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -365,7 +367,7 @@ async fn test_choice_non_numeric_comparison() -> Result<(), Box<dyn std::error::
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
     assert!(step_ids.contains(&"low-value".to_string()));
     assert!(!step_ids.contains(&"high-value".to_string()));
@@ -376,7 +378,7 @@ async fn test_choice_non_numeric_comparison() -> Result<(), Box<dyn std::error::
 /// Test Choice step with float comparison (greater_than)
 #[tokio::test]
 async fn test_choice_float_greater_than() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -392,7 +394,7 @@ async fn test_choice_float_greater_than() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "check-value",
                 "Check Value",
@@ -401,7 +403,7 @@ async fn test_choice_float_greater_than() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "high-value",
                 "High Value",
@@ -410,7 +412,7 @@ async fn test_choice_float_greater_than() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "low-value",
                 "Low Value",
@@ -419,7 +421,7 @@ async fn test_choice_float_greater_than() -> Result<(), Box<dyn std::error::Erro
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -434,7 +436,7 @@ async fn test_choice_float_greater_than() -> Result<(), Box<dyn std::error::Erro
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
     assert!(step_ids.contains(&"high-value".to_string()));
 
@@ -444,7 +446,7 @@ async fn test_choice_float_greater_than() -> Result<(), Box<dyn std::error::Erro
 /// Test Choice step with float comparison (less_than)
 #[tokio::test]
 async fn test_choice_float_less_than() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -460,7 +462,7 @@ async fn test_choice_float_less_than() -> Result<(), Box<dyn std::error::Error>>
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "check-value",
                 "Check Value",
@@ -469,7 +471,7 @@ async fn test_choice_float_less_than() -> Result<(), Box<dyn std::error::Error>>
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "low-value",
                 "Low Value",
@@ -478,7 +480,7 @@ async fn test_choice_float_less_than() -> Result<(), Box<dyn std::error::Error>>
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "high-value",
                 "High Value",
@@ -487,7 +489,7 @@ async fn test_choice_float_less_than() -> Result<(), Box<dyn std::error::Error>>
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -502,7 +504,7 @@ async fn test_choice_float_less_than() -> Result<(), Box<dyn std::error::Error>>
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
     assert!(step_ids.contains(&"low-value".to_string()));
 
@@ -512,7 +514,7 @@ async fn test_choice_float_less_than() -> Result<(), Box<dyn std::error::Error>>
 /// Test execute_from_state with empty workflow
 #[tokio::test]
 async fn test_execute_from_state_empty_workflow() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition("empty-workflow", "Empty Workflow", "1.0", vec![]);
@@ -529,7 +531,7 @@ async fn test_execute_from_state_empty_workflow() -> Result<(), Box<dyn std::err
         .await?;
 
     storage
-        .update_execution_status(&execution_id, ExecutionStatus::ExecutionStatusRunning)
+        .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
 
     WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id).await?;
@@ -546,7 +548,7 @@ async fn test_execute_from_state_empty_workflow() -> Result<(), Box<dyn std::err
 /// Test Choice step pointing to non-existent next step
 #[tokio::test]
 async fn test_choice_invalid_next_step() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -562,7 +564,7 @@ async fn test_choice_invalid_next_step() -> Result<(), Box<dyn std::error::Error
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "check-value",
                 "Check Value",
@@ -571,7 +573,7 @@ async fn test_choice_invalid_next_step() -> Result<(), Box<dyn std::error::Error
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -592,7 +594,7 @@ async fn test_choice_invalid_next_step() -> Result<(), Box<dyn std::error::Error
 /// Test Choice step with no matching choices and no default
 #[tokio::test]
 async fn test_choice_no_match_no_default() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -608,7 +610,7 @@ async fn test_choice_no_match_no_default() -> Result<(), Box<dyn std::error::Err
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "check-value",
                 "Check Value",
@@ -617,7 +619,7 @@ async fn test_choice_no_match_no_default() -> Result<(), Box<dyn std::error::Err
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "high-value",
                 "High Value",
@@ -626,7 +628,7 @@ async fn test_choice_no_match_no_default() -> Result<(), Box<dyn std::error::Err
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;
@@ -641,7 +643,7 @@ async fn test_choice_no_match_no_default() -> Result<(), Box<dyn std::error::Err
         ExecutionStatus::ExecutionStatusCompleted
     );
 
-    let history = storage.get_step_execution_history(&execution_id).await?;
+    let history = full_history(&*storage, &ctx, &execution_id).await?;
     let step_ids: Vec<String> = history.iter().map(|s| s.step_id.clone()).collect();
     assert!(!step_ids.contains(&"high-value".to_string()));
 
@@ -651,7 +653,7 @@ async fn test_choice_no_match_no_default() -> Result<(), Box<dyn std::error::Err
 /// Test choice-selected step with invalid next
 #[tokio::test]
 async fn test_choice_path_invalid_next() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = WorkflowStorage::new_in_memory().await?;
+    let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let definition = make_workflow_definition(
@@ -667,7 +669,7 @@ async fn test_choice_path_invalid_next() -> Result<(), Box<dyn std::error::Error
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "check-value",
                 "Check Value",
@@ -676,7 +678,7 @@ async fn test_choice_path_invalid_next() -> Result<(), Box<dyn std::error::Error
                 None,
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "high-value",
                 "High Value",
@@ -685,7 +687,7 @@ async fn test_choice_path_invalid_next() -> Result<(), Box<dyn std::error::Error
                 Some("non-existent-step".to_string()),
                 None,
                 None,
-            ),
+            )?,
             make_step(
                 "low-value",
                 "Low Value",
@@ -694,7 +696,7 @@ async fn test_choice_path_invalid_next() -> Result<(), Box<dyn std::error::Error
                 None,
                 None,
                 None,
-            ),
+            )?,
         ],
     );
     storage.save_definition(&ctx, &definition).await?;

@@ -23,8 +23,8 @@
 
 use plexspaces_actor::ActorId;
 use plexspaces_actor::ActorRef;
-use plexspaces_actor::{Message, RequestContextExt, ServiceLocator};
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_actor::{Message, RequestContextExt};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use std::sync::Arc;
 use std::time::Duration;
 use ulid::Ulid;
@@ -49,8 +49,15 @@ fn create_test_message_with_ttl(payload: Vec<u8>, ttl: Duration) -> Message {
     msg
 }
 
-/// Helper to check if a message is expired based on timestamp and TTL
-fn is_message_expired(message: &Message) -> bool {
+/// The creation time recorded in the message timestamp.
+fn created_at(message: &Message) -> std::time::SystemTime {
+    let timestamp = message.timestamp.as_ref().unwrap();
+    std::time::UNIX_EPOCH + Duration::new(timestamp.seconds as u64, timestamp.nanos as u32)
+}
+
+/// Helper to check if a message is expired at `now`, based on timestamp and TTL. The caller
+/// supplies the instant so tests need not wait for real time to pass.
+fn is_message_expired(message: &Message, now: std::time::SystemTime) -> bool {
     if message.ttl.is_none() || message.timestamp.is_none() {
         return false;
     }
@@ -63,7 +70,7 @@ fn is_message_expired(message: &Message) -> bool {
         std::time::UNIX_EPOCH + Duration::new(timestamp.seconds as u64, timestamp.nanos as u32);
     let expiry = created_at + ttl_duration;
 
-    std::time::SystemTime::now() > expiry
+    now > expiry
 }
 
 #[tokio::test]
@@ -71,11 +78,8 @@ async fn test_message_with_ttl_is_expired_after_ttl() {
     // Create a message with a very short TTL (10ms)
     let message = create_test_message_with_ttl(b"test".to_vec(), Duration::from_millis(10));
 
-    // Wait for TTL to expire
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    // Message should be expired
-    assert!(is_message_expired(&message));
+    // Message should be expired once the TTL has elapsed
+    assert!(is_message_expired(&message, created_at(&message) + Duration::from_millis(20)));
 }
 
 #[tokio::test]
@@ -84,7 +88,7 @@ async fn test_message_without_ttl_is_not_expired() {
     let message = create_test_message(b"test".to_vec());
 
     // Message should not be expired (no TTL means never expires)
-    assert!(!is_message_expired(&message));
+    assert!(!is_message_expired(&message, created_at(&message) + Duration::from_secs(3600)));
 }
 
 #[tokio::test]
@@ -92,11 +96,8 @@ async fn test_message_with_ttl_not_expired_before_ttl() {
     // Create a message with TTL (100ms)
     let message = create_test_message_with_ttl(b"test".to_vec(), Duration::from_millis(100));
 
-    // Wait less than TTL
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Message should not be expired yet
-    assert!(!is_message_expired(&message));
+    // Message should not be expired before the TTL has elapsed
+    assert!(!is_message_expired(&message, created_at(&message) + Duration::from_millis(50)));
 }
 
 #[tokio::test]
@@ -136,13 +137,13 @@ async fn test_actor_ref_tell_with_ttl_message() {
         "test".to_string(),
         "test".to_string(),
         Arc::clone(&mailbox),
-        service_locator.clone(),
+        service_locator.actor_registry().await.expect("actor registry"),
         plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
     );
 
     // Register actor before calling tell()
-    use plexspaces_actor::{ActorRegistrationParams, ActorRegistry, RequestContext};
-    let tell_ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
+    use plexspaces_actor::{ActorRegistrationParams, RequestContext};
+    let tell_ctx = RequestContext::new_without_auth("test".to_string(), "default".to_string());
     if let Some(registry) = service_locator.actor_registry().await {
         let actor_id = actor_ref.id().clone();
         let sender: Arc<dyn plexspaces_actor::MessageSender> = Arc::new(actor_ref.clone());
@@ -184,14 +185,11 @@ async fn test_expired_message_detected_by_helper() {
     // Create message with very short TTL
     let message = create_test_message_with_ttl(b"test".to_vec(), Duration::from_millis(1));
 
-    // Message should not be expired yet
-    assert!(!is_message_expired(&message));
+    // Message should not be expired at its creation time
+    assert!(!is_message_expired(&message, created_at(&message)));
 
-    // Wait for expiration
-    tokio::time::sleep(Duration::from_millis(10)).await;
-
-    // Message should now be expired
-    assert!(is_message_expired(&message));
+    // Message should be expired once the TTL has elapsed
+    assert!(is_message_expired(&message, created_at(&message) + Duration::from_millis(10)));
 }
 
 #[tokio::test]

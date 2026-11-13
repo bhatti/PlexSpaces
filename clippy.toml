@@ -1,0 +1,4 @@
+# Threshold for clippy::too_many_lines (a pedantic lint, so `make lint` is unaffected).
+# Run it explicitly via `scripts/hygiene-check.sh --clippy`. Keep in sync with the
+# 60-line function limit in the Definition of Done (plan item A).
+too-many-lines-threshold = 60

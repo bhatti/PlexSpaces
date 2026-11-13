@@ -37,8 +37,8 @@ service-traits (this crate — behavior contracts)
 | `ActorId` | `actor_id.rs` | Canonical actor identity (name, type, namespace, node). Wraps proto `ActorIdentity`. Use `ActorId::new()` / `ActorId::from_canonical()`. |
 | `ActorRef` | `actor_ref.rs` | Lightweight reference for sending messages to an actor. Not bound to a live mailbox. |
 | `MessageSender` | `message_sender.rs` | `tell()` / `ask()` abstractions over actor message delivery. |
-| `ActorService` | (re-exported from `actor_ref.rs`) | Spawn actors, send messages via gRPC or local dispatch. |
-| `ActorFactory` | (re-exported from `actor_ref.rs`) | Create actor instances with full spawn specs. |
+| `ActorService` | `actor_service.rs` | Spawn actors, send messages via gRPC or local dispatch, shard-group and link/monitor operations. |
+| `ActorFactory` | `actor_service.rs` | Spawn, activate and stop actors on the local node. |
 | `ActorStateHandle` | `actor_state_handle.rs` | Runtime handle to an actor's live state (used by facets). |
 | `ActorStateChecker` | `actor_state_checker.rs` | Query liveness of an actor without sending a message. |
 
@@ -46,8 +46,10 @@ service-traits (this crate — behavior contracts)
 
 | Trait / Type | File | Purpose |
 |---|---|---|
-| `ServiceLocatorBase` | `service_locator_base.rs` | Read-only accessor for registered services. All runtime code uses this — not the mutable `InitializableServiceLocator`. |
 | `ElasticPoolService` | `elastic_pool.rs` | Acquire / release actor instances from an elastic pool. Erlang-style worker pool. |
+| `DiscoverQuery`, `DiscoverPage`, `InvalidDiscoverRequest` | `discover_page.rs` | The one mapping of a `DiscoverRequest` to `DiscoverOptions` (`limit = page_size + 1`) and of the rows read back to a `DiscoverResponse` (`has_more`, `next_page_token`), shared by the gRPC object-registry service and the WASM `registry` host function. |
+| `DiscoverOptions` | `object_registry.rs` | Discover parameters. `namespaces: Option<Vec<String>>` restricts the query to those namespaces inside every backend (so keyset paging and counts stay exact): `None` filters nothing, `Some(empty)` matches no row and every backend answers it with an empty result without querying (fail closed by construction). |
+| `DiscoverCursor`, `ObjectKey`, `InvalidCursor` | `discover_cursor.rs` | Keyset position of an object-registry discover (`DiscoverOptions::cursor`), its opaque page token and tenant-scope check; `MAX_KEY_FIELD_LEN` / `MAX_TOKEN_LEN` bound the key and token sizes. |
 | `PoolServiceError` | `elastic_pool.rs` | Typed error for pool operations with `code() -> PoolServiceErrorCode`. |
 
 ### Infrastructure
@@ -59,13 +61,14 @@ service-traits (this crate — behavior contracts)
 | `HealthCheckContext` | `health.rs` | Context for a health check (component name, timeout, metadata). Re-exported from proto. |
 | `HealthCheckError` | `health.rs` | Typed error with `code() -> HealthCheckErrorCode`. |
 | `NodeConnectivity` | `node_connectivity.rs` | Connect nodes, list connected peers, disconnect. |
+| `NodeShutdown` | `node_shutdown.rs` | Start the node's single-flight shutdown in the background (`SystemService.Shutdown`). A trait because `plexspaces-services` is below `plexspaces-node`; rejected: injected closure, `ServiceLocator` accessor, `ApplicationNode` method. |
 | `MetricsServiceAccess` | `metrics.rs` | Expose Prometheus metrics from the actor runtime. |
 
 ### Storage & Persistence
 
 | Trait / Type | File | Purpose |
 |---|---|---|
-| `JournalStorage` | `journal_storage.rs` | Append-only event journal with snapshot support (Erlang-style persistent_term). |
+| `JournalStorage` | `journal_storage.rs` | Append-only event journal with snapshot support (Erlang-style persistent_term). Tenant-scoped: every data method takes `&RequestContext` first; only the dispatcher's `query_due_reminders` scan is scope-less. Reminder leasing is part of the trait: `claim_due_reminder` and `update_reminder_if_matches` (compare-and-set on the stored fire time in ms) next to `unregister_reminder_if_matches`. |
 | `ObjectRegistry` | `object_registry.rs` | Distributed object registration and lookup (key → value, with TTL). |
 | `BlobServiceTrait` | `blob_service.rs` | Upload, download, list, and delete binary blobs. |
 
@@ -73,7 +76,8 @@ service-traits (this crate — behavior contracts)
 
 | Trait / Type | File | Purpose |
 |---|---|---|
-| `ChannelService` | `channel_service.rs` | Create and manage named channels (queues/pub-sub). |
+| `ChannelService` | `channel_service.rs` | Named channels (queues/pub-sub); every call takes the caller's `RequestContext` and is scoped to its tenant/namespace. |
+| `ProcessGroupError` | `process_group_error.rs` | The error of a process group operation with its proto code (`code()`) and fixed client text (`client_message()`); `ProcessGroupService` implementations return it inside the boxed error and callers downcast to read the code (see [Error codes](../../docs/detailed-design.md#error-codes)). |
 | `TupleSpaceProvider` | `tuplespace_provider.rs` | Access the TupleSpace coordination primitive. |
 | `OutboundHttpClient` | `outbound_http.rs` | Make outbound HTTP calls (used by actors for external integrations). |
 
@@ -114,23 +118,25 @@ impl HealthChecker for DatabaseHealthChecker {
 
 ### Accepting a trait in a function (dependency injection)
 
+Take the narrow trait you need, not a service locator:
+
 ```rust
-use plexspaces_service_traits::service_locator_base::ServiceLocatorBase;
+use plexspaces_service_traits::ActorService;
 use std::sync::Arc;
 
-async fn start_worker(locator: Arc<dyn ServiceLocatorBase>) {
-    let channel = locator.get_channel_service().await
-        .expect("channel service must be registered");
-    // ...
-}
+fn new_timer(actor_service: Arc<dyn ActorService>) { /* ... */ }
 ```
 
 ## Crate Dependencies
 
-This crate intentionally has **minimal dependencies** — only `plexspaces-proto` (for proto-generated types in trait signatures) and standard async/error utilities:
+This crate intentionally has **minimal dependencies** — the workspace crates below (types that appear in trait signatures) and standard async/error utilities:
 
 ```
 plexspaces-proto     — proto-generated data types used in trait signatures
+plexspaces-common    — shared value types
+plexspaces-facet     — facet types
+plexspaces-keyvalue  — key-value types
+plexspaces-tuplespace — tuple-space types
 async-trait          — #[async_trait] macro for async trait methods
 thiserror            — error type derivation for HealthCheckError, PoolServiceError
 ```

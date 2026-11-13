@@ -20,7 +20,7 @@
 //!
 //! ## Purpose
 //! Provides an extensible channel/queue abstraction for microservices communication,
-//! supporting both in-process (Go-like channels) and inter-process (Redis Streams, Kafka)
+//! supporting both in-process (Go-like channels) and inter-process (Redis, SQL, SQS, Kafka)
 //! messaging patterns.
 //!
 //! ## Architecture Context
@@ -45,17 +45,20 @@
 //! │  ┌────────────────────────────────────────────────┐ │
 //! │  │           Channel Backends                     │ │
 //! │  ├────────────────────────────────────────────────┤ │
-//! │  │ InMemory  │  Redis Streams  │  Kafka  │  NATS │ │
+//! │  │ InMemory  │  Redis (leases) │  Kafka  │  NATS │ │
 //! │  │ (MPSC)    │  (Distributed)  │(Streaming)│(Pub/Sub)│ │
 //! │  └────────────────────────────────────────────────┘ │
 //! └─────────────────────────────────────────────────────┘
 //! ```
 //!
 //! ## Key Components
-//! - [`Channel`]: Core trait for channel operations (send, receive, subscribe)
+//! - [`Channel`]: Core trait for channel operations (send, receive, subscribe); see its
+//!   queue contract for claims, visibility timeout, ack/nack and redelivery
 //! - [`InMemoryChannel`]: Go-like MPSC channel for same-node communication
-//! - [`ChannelConfig`]: Configuration for channel creation
-//! - [`Message`]: Message envelope with metadata (from plexspaces_proto::common::v1)
+//! - `ChannelConfig`: Configuration for channel creation
+//! - [`mailbox`] (feature `mailbox`): actor mailboxes, optionally durable on top of a [`Channel`]
+//! - [`outbox`] (feature `outbox`): AIMD concurrency limiter and relays that drain a [`Channel`]
+//! - `Message`: Message envelope with metadata (from plexspaces_proto::common::v1)
 //!
 //! ## Dependencies
 //! This crate depends on:
@@ -88,7 +91,8 @@
 //!     ..Default::default()
 //! };
 //!
-//! let channel = InMemoryChannel::new(config).await?;
+//! let scope = ChannelScope::new("tenant", "ns");
+//! let channel = InMemoryChannel::new(&scope, config).await?;
 //!
 //! // Send message
 //! let msg = Message {
@@ -122,7 +126,8 @@
 //!     ..Default::default()
 //! };
 //!
-//! let channel = InMemoryChannel::new(config).await?;
+//! let scope = ChannelScope::new("tenant", "ns");
+//! let channel = InMemoryChannel::new(&scope, config).await?;
 //!
 //! // Subscribe to events
 //! let mut stream = channel.subscribe(None).await?;
@@ -153,10 +158,23 @@
 //! ### Extensibility
 //! Multiple backend implementations:
 //! - **InMemory**: Fast, same-node, Go-like MPSC channels
-//! - **Redis**: Distributed, persistent, Redis Streams with consumer groups
-//! - **Kafka**: High-throughput, partitioned, replicated streaming
-//! - **NATS**: Lightweight distributed pub/sub with queue groups
+//! - **SQL** (SQLite, PostgreSQL): Durable competing-consumer queue with visibility timeout,
+//!   ack, delayed redelivery and dead-lettering
+//! - **Redis**: Distributed queue (sorted sets + Lua leases) with visibility timeout, plus pub/sub
+//! - **Kafka**: High-throughput, partitioned, replicated streaming (one consumer per topic)
+//! - **SQS**: Managed queue with native visibility timeout and redrive
+//! - **NATS**: Lightweight distributed pub/sub with queue groups (core NATS, no ack)
 //! - **Custom**: User-provided implementations via `Channel` trait
+//!
+//! ### Tenant isolation
+//! Channels are created for a [`ChannelScope`] (tenant + namespace) taken from the caller's
+//! `RequestContext`. Backend names are derived with [`ChannelScope`]'s injective encodings, so
+//! scopes never share a Redis key, topic, subject, queue or SQL row.
+//!
+//! ### Capabilities
+//! [`capabilities`] states what each provider supports. [`create_channel`] rejects
+//! configurations a provider cannot honour and backends return
+//! [`ChannelError::NotSupported`] instead of silently ignoring calls.
 //!
 //! ### Static vs Dynamic
 //! - **Core**: Channel trait and message types (static, always present)
@@ -182,15 +200,20 @@
 //! - Kafka backend requires Kafka cluster (feature-gated)
 //! - NATS backend requires NATS server (feature-gated)
 //! - InMemory channel is not persistent (messages lost on restart)
-//! - Latency and throughput metrics not yet implemented (TODOs in code)
-//! - Dead Letter Queue (DLQ) not fully implemented across all backends
+//! - Dead-lettering exists only where [`ChannelCapabilities::dead_letter`] is true
+//! - Delivery is at-least-once: a claim that is not acked within the visibility timeout is
+//!   redelivered, so consumers must be idempotent
+//! - Kafka channels support one consumer per topic ([`ChannelCapabilities::competing_consumers`]
+//!   is false) and redeliver unacked records on restart, not on a timeout
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
 mod channel;
+mod clock;
 mod in_memory;
 mod observability;
+mod scope;
 
 #[cfg(feature = "redis-backend")]
 mod redis_backend;
@@ -201,9 +224,6 @@ mod kafka_backend;
 #[cfg(feature = "nats-backend")]
 mod nats_backend;
 
-#[cfg(feature = "sqlite-backend")]
-mod sqlite_backend;
-
 #[cfg(feature = "udp-backend")]
 mod udp_backend;
 
@@ -213,55 +233,54 @@ mod sqs_backend;
 #[cfg(feature = "process-group-backend")]
 mod process_group_backend;
 
-// ChannelServiceImpl — bridges ChannelService trait to Channel backends
-// Enabled when plexspaces-core is available (via process-group-backend or channel-service feature)
+// ChannelServiceImpl: bridges the ChannelService trait to Channel backends.
 #[cfg(any(feature = "channel-service", feature = "process-group-backend"))]
 pub mod channel_service;
 
 #[cfg(any(feature = "channel-service", feature = "process-group-backend"))]
 pub use channel_service::ChannelServiceImpl;
 
-// ChannelRepository — tenant-isolated channel cache backed by shared DB pool.
-// Trait lives in repository.rs; both SQLite and Postgres implementations live in sql.rs,
-// following the convention in plexspaces-keyvalue (sql.rs) and
-// plexspaces-object-registry (repository/sql.rs).
-#[cfg(feature = "repository")]
-pub mod repository;
+// SQL channel: one implementation over SQLite and PostgreSQL (`sql_exec` binds statement
+// arguments; the pool itself is `plexspaces_db::SqlPool`).
+#[cfg(feature = "sql-backend")]
+mod sql_exec;
 
-#[cfg(feature = "repository")]
-pub use repository::ChannelRepository;
-
-// sql.rs: SqliteChannelRepository + PostgresChannelRepository in one file
-#[cfg(any(
-    all(feature = "sqlite-backend", feature = "repository"),
-    all(feature = "postgres-backend", feature = "repository")
-))]
+#[cfg(feature = "sql-backend")]
 pub mod sql;
 
-#[cfg(all(feature = "sqlite-backend", feature = "repository"))]
-pub use sql::SqliteChannelRepository;
+#[cfg(feature = "sql-backend")]
+pub use sql::{SqlChannel, SqlChannelRepository};
 
-#[cfg(all(feature = "postgres-backend", feature = "repository"))]
-pub use sql::PostgresChannelRepository;
+// ChannelRepository: tenant-isolated channel cache backed by the shared DB pool.
+#[cfg(feature = "sql-backend")]
+pub mod repository;
 
-#[cfg(feature = "repository")]
+#[cfg(feature = "sql-backend")]
+pub use repository::ChannelRepository;
+
+#[cfg(feature = "sql-backend")]
 pub mod repo_config;
 
-#[cfg(feature = "repository")]
+#[cfg(feature = "sql-backend")]
 pub use repo_config::create_channel_repository_from_shared_db;
 
-// Mock backend for testing
-// Available when test-utils feature is enabled (required for integration tests)
-#[cfg(feature = "test-utils")]
-pub mod mock_backend;
+// Actor mailboxes (bounded ordered queues, optionally backed by a durable channel).
+#[cfg(feature = "mailbox")]
+pub mod mailbox;
 
-#[cfg(feature = "test-utils")]
-pub use mock_backend::MockChannel;
+// Flow-controlled outbox: AIMD concurrency limiter and relays draining a channel.
+#[cfg(feature = "outbox")]
+pub mod outbox;
 
-// Re-export all public items
+// Backend-agnostic conformance suite, shared by every backend's tests.
+#[cfg(test)]
+mod conformance;
+
 pub use channel::*;
+pub use clock::{Clock, ManualClock, SystemClock};
 pub use in_memory::*;
 pub use observability::*;
+pub use scope::ChannelScope;
 
 #[cfg(feature = "redis-backend")]
 pub use redis_backend::*;
@@ -271,9 +290,6 @@ pub use kafka_backend::*;
 
 #[cfg(feature = "nats-backend")]
 pub use nats_backend::*;
-
-#[cfg(feature = "sqlite-backend")]
-pub use sqlite_backend::*;
 
 #[cfg(feature = "udp-backend")]
 pub use udp_backend::*;

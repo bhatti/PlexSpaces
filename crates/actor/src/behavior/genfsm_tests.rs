@@ -23,7 +23,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use crate::core::{Actor, ActorContext, BehaviorContext, BehaviorError, BehaviorType};
+    use crate::{Actor, ActorContext, BehaviorError, BehaviorType};
     use async_trait::async_trait;
     use plexspaces_proto::common::v1::Message;
     use std::sync::{Arc, Mutex};
@@ -65,7 +65,7 @@ mod tests {
     impl StateHandler<TrafficLightState, TrafficLightEvent> for LoggingStateHandler {
         async fn handle(
             &mut self,
-            _ctx: &crate::core::ActorContext,
+            _ctx: &crate::ActorContext,
             state: &TrafficLightState,
             event: TrafficLightEvent,
         ) -> Result<Option<TrafficLightState>, BehaviorError> {
@@ -79,7 +79,7 @@ mod tests {
 
     // Helper to create test context and message (Go-style)
     fn create_test_context_and_message(message: Message) -> (Arc<ActorContext>, Message) {
-        let service_locator: Arc<dyn crate::core::ServiceLocator> =
+        let service_locator: Arc<dyn crate::ServiceLocator> =
             Arc::new(crate::TestServiceLocatorStub::new());
         let ctx = Arc::new(ActorContext::new(
             "test-node".to_string(),
@@ -298,7 +298,7 @@ mod tests {
         impl StateHandler<TrafficLightState, TrafficLightEvent> for FailingHandler {
             async fn handle(
                 &mut self,
-                _ctx: &crate::core::ActorContext,
+                _ctx: &crate::ActorContext,
                 _state: &TrafficLightState,
                 _event: TrafficLightEvent,
             ) -> Result<Option<TrafficLightState>, BehaviorError> {
@@ -336,7 +336,7 @@ mod tests {
         impl StateHandler<TrafficLightState, TrafficLightEvent> for OverrideHandler {
             async fn handle(
                 &mut self,
-                _ctx: &crate::core::ActorContext,
+                _ctx: &crate::ActorContext,
                 _state: &TrafficLightState,
                 _event: TrafficLightEvent,
             ) -> Result<Option<TrafficLightState>, BehaviorError> {
@@ -546,7 +546,7 @@ mod tests {
         impl StateHandler<TrafficLightState, TrafficLightEvent> for EntryExitHandler {
             async fn handle(
                 &mut self,
-                _ctx: &crate::core::ActorContext,
+                _ctx: &crate::ActorContext,
                 _state: &TrafficLightState,
                 _event: TrafficLightEvent,
             ) -> Result<Option<TrafficLightState>, BehaviorError> {

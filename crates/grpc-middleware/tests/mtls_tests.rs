@@ -26,6 +26,13 @@ mod tests {
     use plexspaces_proto::prost_types;
     use plexspaces_proto::security::v1::MtlsConfig;
 
+    fn cert_with_san(name: &str) -> String {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let key = rcgen::KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().pem()
+    }
+
     #[test]
     fn test_mtls_config_creation() {
         // Test that we can create mTLS config
@@ -69,7 +76,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_mtls_extract_service_identity_from_certificate() {
-        // Test extracting service identity from certificate CN or SAN
+        // Test extracting service identity from the certificate DNS SAN
         // This is a unit test - full integration requires real TLS setup
         let config = AuthMiddlewareConfig {
             method: AuthMethod::AuthMethodMtls as i32,
@@ -91,14 +98,15 @@ mod tests {
             remote_addr: "127.0.0.1:12345".to_string(),
             timestamp: None,
             request_id: ulid::Ulid::new().to_string(),
-            peer_certificate: "-----BEGIN CERTIFICATE-----\nCN=actor-service\n...".to_string(),
+            peer_certificate: cert_with_san("actor-service"),
             peer_service_id: "actor-service".to_string(),
         };
 
-        // For now, this should handle mTLS (implementation will be added)
-        let result = interceptor.before_request(&request).await;
-        // Implementation will validate certificate and check trusted services
-        assert!(result.is_ok() || result.is_err()); // Either is fine for now
+        let result = interceptor.before_request(&request).await.unwrap();
+        assert_eq!(
+            result.decision,
+            plexspaces_proto::grpc::v1::InterceptorDecision::InterceptorDecisionAllow as i32
+        );
     }
 
     #[tokio::test]
@@ -122,7 +130,7 @@ mod tests {
             remote_addr: "127.0.0.1:12345".to_string(),
             timestamp: None,
             request_id: ulid::Ulid::new().to_string(),
-            peer_certificate: "-----BEGIN CERTIFICATE-----\nCN=untrusted-service\n...".to_string(),
+            peer_certificate: cert_with_san("untrusted-service"),
             peer_service_id: "untrusted-service".to_string(),
         };
 
@@ -156,7 +164,7 @@ mod tests {
             remote_addr: "127.0.0.1:12345".to_string(),
             timestamp: None,
             request_id: ulid::Ulid::new().to_string(),
-            peer_certificate: "-----BEGIN CERTIFICATE-----\nCN=scheduler-service\n...".to_string(),
+            peer_certificate: cert_with_san("scheduler-service"),
             peer_service_id: "scheduler-service".to_string(),
         };
 
@@ -171,11 +179,6 @@ mod tests {
         );
     }
 
-    // Note: Full mTLS integration tests require:
-    // - TLS certificates (CA, server, client)
-    // - TLS server/client setup with Tonic
-    // - Certificate validation using rustls or native-tls
-    // - Service identity extraction from certificate CN/SAN
-    // - Integration with gRPC server TLS configuration
-    // These will be added as the implementation progresses.
+    // Chain verification is the TLS layer's job and is covered by the http_server mTLS tests;
+    // these tests cover how the interceptor derives identity from the verified certificate.
 }

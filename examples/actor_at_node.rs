@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use plexspaces_actor::{
     Actor, ActorContext, BehaviorError, BehaviorType, Message, RequestContextExt,
 };
-use plexspaces_node::{Node, NodeBuilder};
+use plexspaces_node::NodeBuilder;
 
 /// Helper to create a proto Message with payload
 fn create_message(payload: Vec<u8>) -> Message {

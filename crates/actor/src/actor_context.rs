@@ -24,31 +24,37 @@
 //! - `ObjectRegistry`: service discovery
 //! - `TupleSpaceProvider`: coordination
 //!
+//! ## Durable side effects
+//! `ActorContext::run` journals an external call when it first runs and returns the journaled
+//! result when the message is replayed after a crash. The recorder behind it is installed by
+//! the durability facet; actors without that facet simply run the call.
+//!
 //! ## send_reply routing
 //! `ActorContext::send_reply` routes through `ActorRegistry::tell`, which handles:
 //! - Local delivery (mailbox) and temporary-sender reply routing (PendingAsks oneshot channels)
 //! - Remote delivery (delegates to ActorService gRPC)
 //! - Virtual actor activation on first message
 
-use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 
 use crate::{ActorId, RequestContext, RequestContextExt, ServiceLocator};
 // self_ref uses the lightweight service-traits ActorRef (no mailbox required).
 use plexspaces_proto::common::v1::Message;
-use plexspaces_service_traits::ActorRef;
+use plexspaces_proto::v1::journaling::SideEffectType;
+use plexspaces_service_traits::{ActorRef, SideEffectError, SideEffectOpError, SideEffectRecorder};
 
 // ObjectRegistry, TupleSpaceProvider, ObjectRegistration live in service-traits.
 pub use plexspaces_service_traits::object_registry::{
-    DiscoverOptions, HealthStatus as ObjectRegistryHealthStatus, ObjectRegistration,
-    ObjectRegistry, RegisterResult,
+    DiscoverOptions, HealthStatus as ObjectRegistryHealthStatus, HeartbeatFailureOutcome,
+    ObjectRegistration, ObjectRegistry, RegisterResult, StaleObservation,
 };
-pub use plexspaces_service_traits::tuplespace_provider::TupleSpaceProvider;
+pub use plexspaces_service_traits::TupleSpaceProvider;
 
 // ChannelService is defined in plexspaces-service-traits to break the
 // actor → journaling → mailbox → channel → actor cycle.
-pub use plexspaces_service_traits::ChannelService;
+pub use plexspaces_service_traits::{ChannelService, MessageStream};
 
 /// Trait for process group operations (Erlang pg/pg2-style pub/sub)
 ///
@@ -79,90 +85,8 @@ pub use plexspaces_service_traits::ProcessGroupService;
 
 // ActorService is re-exported from plexspaces-service-traits.
 // The canonical definition lives there so that plexspaces-journaling can depend
-// on it without pulling in the full plexspaces-core crate.
+// on it without pulling in the full plexspaces-actor crate.
 pub use plexspaces_service_traits::ActorService;
-
-/// Trait for providing link semantics (bidirectional death propagation)
-///
-/// ## Purpose
-/// Allows components to link actors for cascading failure handling.
-/// ActorRegistry implements this trait to provide link/unlink functionality for local actors.
-///
-/// ## Erlang Philosophy
-/// Supervision uses links internally (Erlang/OTP pattern). When a supervisor
-/// adds a child, it links to the child so cascading failures work correctly.
-///
-/// ## Design
-/// - [`ActorRegistry`] routes `link`/`unlink` locally or via [`ActorService`] like messaging.
-/// - Follows Erlang/OTP link semantics (bidirectional death propagation)
-#[async_trait]
-pub trait LinkProvider: Send + Sync {
-    /// Link two actors (bidirectional death propagation)
-    ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext for tenant/namespace isolation
-    /// * `actor_id` - First actor in the link
-    /// * `linked_actor_id` - Second actor in the link
-    ///
-    /// ## Returns
-    /// Success or error
-    async fn link(
-        &self,
-        ctx: &RequestContext,
-        actor_id: &ActorId,
-        linked_actor_id: &ActorId,
-    ) -> Result<(), String>;
-
-    /// Unlink two actors
-    ///
-    /// ## Arguments
-    /// * `ctx` - RequestContext for tenant/namespace isolation
-    /// * `actor_id` - First actor in the link
-    /// * `linked_actor_id` - Second actor in the link
-    ///
-    /// ## Returns
-    /// Success or error
-    async fn unlink(
-        &self,
-        ctx: &RequestContext,
-        actor_id: &ActorId,
-        linked_actor_id: &ActorId,
-    ) -> Result<(), String>;
-}
-
-/// Trait for facet service operations (accessing facets from actors)
-///
-/// ## Purpose
-/// Provides unified interface for accessing facets attached to actors.
-/// Enables explicit facet access from ActorContext (Option B).
-///
-/// ## Design
-/// - Explicit facet access (A3: explicit)
-/// - Type-safe via generics
-/// - Works with local and remote actors (future)
-#[async_trait]
-pub trait FacetService: Send + Sync {
-    /// Get a facet from an actor
-    ///
-    /// ## Arguments
-    /// * `actor_id` - Actor ID
-    /// * `facet_type` - Facet type identifier (e.g., "timer", "reminder")
-    ///
-    /// ## Returns
-    /// Arc to the facet (if found and type matches) or error
-    ///
-    /// ## Note
-    /// This is a simplified version that returns Arc<dyn Facet>.
-    /// For type-safe access, use `get_facet_typed` (requires downcasting).
-    async fn get_facet(
-        &self,
-        actor_id: &ActorId,
-        facet_type: &str,
-    ) -> Result<
-        std::sync::Arc<tokio::sync::RwLock<Box<dyn plexspaces_facet::Facet>>>,
-        Box<dyn std::error::Error + Send + Sync>,
-    >;
-}
 
 /// Enhanced ActorContext with service locator access
 ///
@@ -193,10 +117,7 @@ pub trait FacetService: Send + Sync {
 ///             .await?;
 ///
 ///         // Get tuplespace
-///         let tuplespace: Arc<dyn TupleSpaceProvider> = ctx.service_locator
-///             .actor_registry()
-///             .await
-///             .ok_or("TupleSpaceProvider not registered")?;
+///         let tuplespace: Arc<dyn TupleSpaceProvider> = ctx.get_tuplespace().await?;
 ///         tuplespace.write(tuple).await?;
 ///
 ///         Ok(())
@@ -244,6 +165,12 @@ pub struct ActorContext {
     /// - Linking/monitoring other actors
     /// - Getting actor ID
     pub self_ref: Option<ActorRef>,
+
+    /// Recorder behind [`ActorContext::run`], installed by the durability facet.
+    ///
+    /// Shared by every clone of the context so installing it on the actor's context is seen
+    /// by the handlers that receive clones.
+    side_effect_recorder: Arc<StdRwLock<Option<Arc<dyn SideEffectRecorder>>>>,
 }
 
 impl ActorContext {
@@ -279,6 +206,91 @@ impl ActorContext {
             service_locator,
             trap_exit: false, // Default: linked actor death causes this actor to die
             self_ref: None,   // Set after actor is spawned
+            side_effect_recorder: Arc::new(StdRwLock::new(None)),
+        }
+    }
+
+    /// Installs the recorder that backs [`ActorContext::run`]. The durability facet's recorder
+    /// must be installed before the facet attaches so handlers replayed during activation
+    /// already receive journaled results.
+    pub fn install_side_effect_recorder(&self, recorder: Arc<dyn SideEffectRecorder>) {
+        *self
+            .side_effect_recorder
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(recorder);
+    }
+
+    /// The installed recorder, if any. The runtime reads it to restore the previous recorder
+    /// when a durability facet fails to attach.
+    pub(crate) fn side_effect_recorder(&self) -> Option<Arc<dyn SideEffectRecorder>> {
+        self.side_effect_recorder
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Removes the installed recorder; later [`ActorContext::run`] calls just run the call.
+    pub fn clear_side_effect_recorder(&self) {
+        *self
+            .side_effect_recorder
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Runs a side effect (HTTP call, random number, clock read) exactly once across crashes.
+    ///
+    /// ## Semantics
+    /// - First run: `op` executes and its outcome is journaled before `run` returns.
+    /// - Replay after a crash: the journaled outcome is returned and `op` is not run.
+    /// - Steps are identified by their order within the message, so `name` may repeat; on
+    ///   replay the name must match the journaled step or the handler is reported as
+    ///   non-deterministic ([`SideEffectError::Diverged`]).
+    /// - Without the durability facet, or with `cache_side_effects` disabled, `op` simply runs.
+    ///
+    /// Delivery is at-least-once for the message that was in flight at a crash and
+    /// effectively-once for each step that completed before it.
+    ///
+    /// ## Errors
+    /// [`SideEffectError::Failed`] when `op` fails (the failure is journaled and returned the
+    /// same way on replay); other variants for journaling failures and replay divergence.
+    ///
+    /// ## Example
+    /// ```rust,no_run
+    /// # use plexspaces_actor::ActorContext;
+    /// # use plexspaces_proto::v1::journaling::SideEffectType;
+    /// # async fn handler(ctx: &ActorContext) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    /// let price = ctx
+    ///     .run("fetch_price", SideEffectType::SideEffectTypeExternalCall, || async {
+    ///         Ok::<_, std::io::Error>(b"42".to_vec())
+    ///     })
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn run<F, Fut, E>(
+        &self,
+        name: &str,
+        effect_type: SideEffectType,
+        op: F,
+    ) -> Result<Vec<u8>, SideEffectError>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<Vec<u8>, E>> + Send,
+        E: Into<SideEffectOpError>,
+    {
+        // The future is lazy: a recorder that serves a journaled result drops it unpolled.
+        let op = Box::pin(async move { op().await.map_err(Into::into) });
+        let recorder = self
+            .side_effect_recorder
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match recorder {
+            Some(recorder) => recorder.run(name, effect_type, op).await,
+            None => op.await.map_err(|e| SideEffectError::Failed {
+                name: name.to_string(),
+                message: e.to_string(),
+            }),
         }
     }
 
@@ -368,6 +380,7 @@ impl ActorContext {
 
         let target = ActorId::from_canonical(sender_id)
             .map_err(|e| format!("Invalid sender_id '{}': {}", sender_id, e))?;
+        // tenant-source: the actor's own tenant and namespace; the reply is sent as the actor.
         let ctx = RequestContext::new_without_auth(self.tenant_id.clone(), self.namespace.clone());
 
         registry
@@ -407,36 +420,115 @@ impl ActorContext {
         self.service_locator.get_channel_service().await
     }
 
-    /// Get ObjectRegistry from ServiceLocator
-    ///
-    /// ## Note
-    /// See `get_actor_service()` for limitations and workarounds.
-    pub async fn get_object_registry(&self) -> Option<Arc<dyn ObjectRegistry>> {
-        None
-    }
-
-    /// Get TupleSpaceProvider from ServiceLocator
-    ///
-    /// ## Note
-    /// See `get_actor_service()` for limitations and workarounds.
+    /// Get the tuple space for this actor's tenant and namespace
     pub async fn get_tuplespace(&self) -> Option<Arc<dyn TupleSpaceProvider>> {
-        // Get TupleSpaceProvider from ServiceLocator (registered as trait object)
-        self.service_locator.get_tuplespace_provider().await
+        let factory = self.service_locator.get_tuplespace_factory().await?;
+        Some(factory.space(&self.tenant_id, &self.namespace))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plexspaces_service_traits::SideEffectOp;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+
+    const CALL: SideEffectType = SideEffectType::SideEffectTypeExternalCall;
+
+    fn context() -> ActorContext {
+        let service_locator: Arc<dyn ServiceLocator> = Arc::new(crate::TestServiceLocatorStub::new());
+        ActorContext::new(
+            "node".to_string(),
+            "tenant".to_string(),
+            "ns".to_string(),
+            service_locator,
+            None,
+        )
     }
 
-    /// Get ProcessGroupService from ServiceLocator
-    ///
-    /// ## Note
-    /// See `get_actor_service()` for limitations and workarounds.
-    pub async fn get_process_group_service(&self) -> Option<Arc<dyn ProcessGroupService>> {
-        None
+    /// Recorder that serves a fixed journaled value and never polls the operation, like a
+    /// durable recorder does on replay.
+    struct ReplayingRecorder {
+        names: Mutex<Vec<String>>,
     }
 
-    /// Get FacetService from ServiceLocator
-    ///
-    /// ## Note
-    /// See `get_actor_service()` for limitations and workarounds.
-    pub async fn get_facet_service(&self) -> Option<Arc<dyn FacetService>> {
-        None
+    #[async_trait::async_trait]
+    impl SideEffectRecorder for ReplayingRecorder {
+        async fn run<'a>(
+            &'a self,
+            name: &'a str,
+            _effect_type: SideEffectType,
+            _op: SideEffectOp<'a>,
+        ) -> Result<Vec<u8>, SideEffectError> {
+            self.names.lock().unwrap().push(name.to_string());
+            Ok(b"journaled".to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_recorder_the_operation_just_runs() {
+        let ctx = context();
+
+        let result = ctx
+            .run("call", CALL, || async { Ok::<_, std::io::Error>(b"live".to_vec()) })
+            .await
+            .unwrap();
+
+        assert_eq!(result, b"live");
+    }
+
+    #[tokio::test]
+    async fn without_a_recorder_a_failing_operation_reports_the_step_name() {
+        let ctx = context();
+
+        let err = ctx
+            .run("call", CALL, || async {
+                Err::<Vec<u8>, _>(std::io::Error::other("refused"))
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, SideEffectError::Failed { name, message } if name == "call" && message == "refused"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_installed_recorder_decides_whether_the_operation_runs() {
+        let ctx = context();
+        let recorder = Arc::new(ReplayingRecorder { names: Mutex::new(Vec::new()) });
+        // Handlers receive clones of the context; installing on the original reaches them.
+        let handler_view = ctx.clone();
+        ctx.install_side_effect_recorder(recorder.clone());
+        let runs = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&runs);
+
+        let result = handler_view
+            .run("call", CALL, move || async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(b"live".to_vec())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(result, b"journaled");
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "the recorder served the journaled value");
+        assert_eq!(*recorder.names.lock().unwrap(), ["call"]);
+    }
+
+    #[tokio::test]
+    async fn clearing_the_recorder_restores_plain_execution() {
+        let ctx = context();
+        ctx.install_side_effect_recorder(Arc::new(ReplayingRecorder { names: Mutex::new(Vec::new()) }));
+        ctx.clear_side_effect_recorder();
+
+        let result = ctx
+            .run("call", CALL, || async { Ok::<_, std::io::Error>(b"live".to_vec()) })
+            .await
+            .unwrap();
+
+        assert_eq!(result, b"live");
     }
 }

@@ -242,7 +242,8 @@ pub struct PageRequest {
     pub request_id: ::prost::alloc::string::String,
     #[prost(int32, tag="2")]
     pub offset: i32,
-    /// Limit/Page size (default: 50, max: 1000)
+    /// Limit/Page size: 0 (unset) or a negative value means the default of 100
+    /// (plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.
     #[prost(int32, tag="3")]
     pub limit: i32,
     /// Filter string (optional)
@@ -256,9 +257,11 @@ pub struct PageRequest {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PageResponse {
-    /// Total number of items (across all pages)
     #[prost(string, tag="1")]
     pub request_id: ::prost::alloc::string::String,
+    /// Total number of items across all pages. Meaningful only when `total_size_known` is true;
+    /// when it is false the value is 0 and must be ignored (a count that is not computed is not
+    /// the same as an empty list).
     #[prost(int32, tag="2")]
     pub total_size: i32,
     /// Current offset
@@ -267,9 +270,18 @@ pub struct PageResponse {
     /// Current limit/page size
     #[prost(int32, tag="4")]
     pub limit: i32,
-    /// Whether there are more pages (has_next = offset + limit < total_size)
+    /// Whether at least one more item exists after this page. Exact whether or not the total is
+    /// known: when the total is known it equals `offset + items_in_page < total_size`, and when it
+    /// is not known the producer looks one item ahead to decide it.
     #[prost(bool, tag="5")]
     pub has_next: bool,
+    /// Whether `total_size` is the real total. False for a listing that pages through a store
+    /// without counting it (for example a registry or blob store with a look-ahead page, or a
+    /// tenant-restricted view whose total would count rows the caller may not see); a client then
+    /// shows "N+" from `offset` and the page size and follows `has_next`. Rejected alternative: a
+    /// sentinel `total_size` of -1 (a client that ignores the convention shows a negative count).
+    #[prost(bool, tag="6")]
+    pub total_size_known: bool,
 }
 // ============================================================================
 // FACET SYSTEM - Core Extensibility Mechanism
@@ -591,9 +603,20 @@ pub struct RequestContext {
     ///
     /// When true, indicates authentication is enabled.
     /// If auth is enabled and tenant_id is empty, RequestContext creation will fail.
-    /// If auth is disabled, tenant_id can be empty.
+    /// If auth is disabled, requests without a tenant belong to the constant
+    /// NO_AUTH_TENANT_ID; the only empty-tenant context is the admin system scope.
     #[prost(bool, tag="10")]
     pub auth_enabled: bool,
+    /// Namespaces of tenant_id the caller may reach (from the JWT `namespaces` claim, stamped
+    /// by the auth layers as `x-allowed-namespaces`).
+    ///
+    /// Entries are validated namespace names or the single wildcard "*" (every namespace of
+    /// the tenant). Only meaningful when auth_enabled is true: without authentication, and in the
+    /// system scope, every namespace is reachable. With authentication an empty list reaches
+    /// nothing (fail closed) unless the context is admin (all namespaces of its own tenant).
+    /// See RequestContextExt::authorize_namespace.
+    #[prost(string, repeated, tag="12")]
+    pub allowed_namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 // ============================================================================
 // UNIFIED MESSAGE TYPE
@@ -947,6 +970,8 @@ pub enum RequestContextErrorCode {
     RequestContextErrorInvalidTenantId = 2,
     /// namespace exceeds max length
     RequestContextErrorInvalidNamespace = 3,
+    /// the caller's token does not reach the requested namespace (gRPC PERMISSION_DENIED, HTTP 403)
+    RequestContextErrorNamespaceNotAllowed = 4,
 }
 impl RequestContextErrorCode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -959,6 +984,7 @@ impl RequestContextErrorCode {
             RequestContextErrorCode::RequestContextErrorMissingTenantId => "REQUEST_CONTEXT_ERROR_MISSING_TENANT_ID",
             RequestContextErrorCode::RequestContextErrorInvalidTenantId => "REQUEST_CONTEXT_ERROR_INVALID_TENANT_ID",
             RequestContextErrorCode::RequestContextErrorInvalidNamespace => "REQUEST_CONTEXT_ERROR_INVALID_NAMESPACE",
+            RequestContextErrorCode::RequestContextErrorNamespaceNotAllowed => "REQUEST_CONTEXT_ERROR_NAMESPACE_NOT_ALLOWED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -968,6 +994,7 @@ impl RequestContextErrorCode {
             "REQUEST_CONTEXT_ERROR_MISSING_TENANT_ID" => Some(Self::RequestContextErrorMissingTenantId),
             "REQUEST_CONTEXT_ERROR_INVALID_TENANT_ID" => Some(Self::RequestContextErrorInvalidTenantId),
             "REQUEST_CONTEXT_ERROR_INVALID_NAMESPACE" => Some(Self::RequestContextErrorInvalidNamespace),
+            "REQUEST_CONTEXT_ERROR_NAMESPACE_NOT_ALLOWED" => Some(Self::RequestContextErrorNamespaceNotAllowed),
             _ => None,
         }
     }

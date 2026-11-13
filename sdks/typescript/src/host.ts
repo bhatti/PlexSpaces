@@ -49,8 +49,10 @@ import {
   encodeHeartbeatRequest,
   decodeLookupResponse,
   decodeDiscoverResponse,
+  collectDiscoverPages,
   ObjectType as RegistryObjectType,
 } from './wire/registry-proto-wire.js';
+import type { DiscoverOptions, DiscoverPage, ObjectRegistration } from './wire/registry-proto-wire.js';
 import { firstGroupMember, firstGroupMemberOrThrow } from './process_groups.js';
 
 // Virtual imports provided by jco componentize at runtime.
@@ -330,22 +332,8 @@ export class ProcessGroups {
  *   const response = host.ask('other-actor', 'get_balance', {}, 5000);
  *   const myId = host.selfId();
  */
-/** Object registration data from the registry. */
-export interface ObjectRegistration {
-  objectId: string;
-  objectType: string;
-  grpcAddress?: string;
-  objectCategory?: string;
-  tenantId?: string;
-  namespace?: string;
-  capabilities?: string[];
-  labels?: string[];
-  healthStatus?: string;
-  createdAt?: number;
-  updatedAt?: number;
-  lastHeartbeat?: number;
-  alias?: string;
-}
+/** Pages `Registry.discoverAll` fetches before it fails instead of looping on a runaway host. */
+const DEFAULT_MAX_DISCOVER_PAGES = 100;
 
 /**
  * Object Registry host functions for registration and discovery.
@@ -361,8 +349,12 @@ export interface ObjectRegistration {
  * // Look up by alias (Orleans grain directory pattern)
  * const reg = host.registry.lookupByAlias('Counter:my-counter:default:tenant1');
  *
- * // Discover all actors of a given category
- * const actors = host.registry.discover({ objectType: RegistryObjectType.ACTOR, objectCategory: 'GenServer' });
+ * // Discover every actor of a given category, following page tokens
+ * const actors = host.registry.discoverAll({ objectType: RegistryObjectType.ACTOR, objectCategory: 'GenServer' });
+ *
+ * // One page, with truncation visible
+ * const page = host.registry.discover({ objectType: RegistryObjectType.ACTOR, pageSize: 50 });
+ * if (page.hasMore) host.registry.discover({ objectType: RegistryObjectType.ACTOR, pageSize: 50, pageToken: page.nextPageToken });
  * ```
  */
 export class Registry {
@@ -391,7 +383,7 @@ export class Registry {
   /**
    * Look up an object by ID. Returns null if not found, throws on storage errors.
    */
-  lookup(objectId: string, objectType: number = 0, tenantId?: string, namespace?: string): ObjectRegistration | null {
+  lookup(objectId: string, objectType: number, tenantId?: string, namespace?: string): ObjectRegistration | null {
     const reqBytes = encodeLookupRequest(objectId, objectType, tenantId, namespace);
     const raw = safeCall(hostRegistryLookup, reqBytes);
     if (typeof raw === 'string' && raw.startsWith('ERROR:')) {
@@ -420,32 +412,34 @@ export class Registry {
   }
 
   /**
-   * Discover objects with optional filtering.
+   * Discover one page of objects with optional filtering. The host caps a page (100 by
+   * default, 1000 at most), so a page with `hasMore` set is incomplete: pass its
+   * `nextPageToken` as `pageToken` for the next page, or use `discoverAll`.
    */
-  discover(options: {
-    objectType?: number;
-    objectCategory?: string;
-    tenantId?: string;
-    namespace?: string;
-    capabilities?: string[];
-    labels?: string[];
-    pageSize?: number;
-  } = {}): ObjectRegistration[] {
+  discover(options: DiscoverOptions = {}): DiscoverPage {
     const reqBytes = encodeDiscoverRequest(options);
     const raw = safeCall(hostRegistryDiscover, reqBytes);
-    if (!raw) return [];
     if (typeof raw === 'string' && raw.startsWith('ERROR:')) {
       throw new Error(raw);
     }
     const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(0);
-    if (bytes.length === 0) return [];
     return decodeDiscoverResponse(bytes);
+  }
+
+  /**
+   * Collect every match by following `nextPageToken` until the host reports none.
+   * `options.pageSize` is the size of each page and `options.pageToken` must be unset.
+   * Throws rather than return a truncated list when more than `maxPages` pages remain,
+   * which bounds a runaway or looping host.
+   */
+  discoverAll(options: DiscoverOptions = {}, maxPages: number = DEFAULT_MAX_DISCOVER_PAGES): ObjectRegistration[] {
+    return collectDiscoverPages((o) => this.discover(o), options, maxPages);
   }
 
   /**
    * Update the heartbeat for a registered object.
    */
-  heartbeat(objectId: string, objectType: number = 0, tenantId?: string, namespace?: string): void {
+  heartbeat(objectId: string, objectType: number, tenantId?: string, namespace?: string): void {
     const reqBytes = encodeHeartbeatRequest(objectId, objectType, tenantId, namespace);
     const result = safeCall(hostRegistryHeartbeat, reqBytes) as string;
     if (typeof result === 'string' && result.startsWith('ERROR:')) {
@@ -455,6 +449,7 @@ export class Registry {
 }
 
 export { RegistryObjectType };
+export type { DiscoverOptions, DiscoverPage, ObjectRegistration };
 
 /**
  * KVStore provides namespaced KV operations.

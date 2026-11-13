@@ -24,10 +24,8 @@
 //! and `keyvalue` crates.
 //!
 //! ## Relationship to plexspaces-keyvalue
-//! The `plexspaces-keyvalue` crate defines a more comprehensive `KeyValueStore` trait
-//! with additional operations (watch, multi_get, batch, stats). That trait is for
-//! backend implementors (SQL, Redis, DynamoDB). This trait is the consumer-facing
-//! interface for actors and the WASM host runtime.
+//! `plexspaces-keyvalue` implements this trait for SQL, Redis, DynamoDB and object storage;
+//! there is no second, richer trait.
 
 use crate::RequestContext;
 use async_trait::async_trait;
@@ -83,9 +81,9 @@ pub type KeyValueStoreResult<T> = Result<T, KeyValueStoreError>;
 /// - `multi_put` is best-effort (non-atomic); implementations may differ
 /// - Implementations: in-memory (facets), SQL/Redis adapters (services layer)
 ///
-/// ## Relationship to plexspaces-keyvalue::KeyValueStore
-/// The `plexspaces-keyvalue` crate provides a richer trait for backend implementations
-/// (watch, multi_get, stats). This trait covers the subset needed by actors and WASM hosts.
+/// ## Backends
+/// Implemented by the `plexspaces-keyvalue` backends, which share one conformance suite; see
+/// its crate docs for the exact semantics (literal prefixes, whole-second TTLs, counters).
 #[async_trait]
 pub trait KeyValueStore: Send + Sync {
     /// Get value by key. Returns `None` if key does not exist.

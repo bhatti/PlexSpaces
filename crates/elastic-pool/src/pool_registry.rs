@@ -5,7 +5,7 @@
 // Holds named ElasticPool instances so the SDK can access them via ServiceLocator.
 
 use async_trait::async_trait;
-use plexspaces_actor::{ElasticPoolService, PoolServiceError};
+use plexspaces_service_traits::{ElasticPoolService, PoolServiceError};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,7 +71,8 @@ impl ElasticPoolService for PoolRegistry {
         config: plexspaces_proto::pool::v1::PoolConfig,
     ) -> Result<String, PoolServiceError> {
         let name = config.name.clone();
-        let pool = ElasticPool::new(config).await.map_err(map_error)?;
+        // The write lock spans the duplicate check and the insert so concurrent creates of the
+        // same name cannot both succeed; `ElasticPool::new` never touches the registry.
         let mut pools = self.pools.write().await;
         if pools.contains_key(&name) {
             return Err(PoolServiceError::InvalidConfig(format!(
@@ -79,6 +80,7 @@ impl ElasticPoolService for PoolRegistry {
                 name
             )));
         }
+        let pool = ElasticPool::new(config).await.map_err(map_error)?;
         pools.insert(name.clone(), pool);
         Ok(name)
     }
@@ -169,8 +171,10 @@ impl ElasticPoolService for PoolRegistry {
     }
 
     async fn delete_pool(&self, pool_name: &str, force: bool) -> Result<(), PoolServiceError> {
-        let mut pools = self.pools.write().await;
-        let pool = pools
+        let pool = self
+            .pools
+            .write()
+            .await
             .remove(pool_name)
             .ok_or_else(|| PoolServiceError::PoolNotFound(pool_name.to_string()))?;
         pool.delete(force).await.map_err(map_error)
@@ -199,7 +203,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn registry_create_pool_and_checkout_checkin() {
         let registry = PoolRegistry::new();
         let name = registry.create_pool(test_config("p1")).await.unwrap();
@@ -223,7 +227,34 @@ mod tests {
         assert_eq!(metrics.busy_actors, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn registry_duplicate_name_is_rejected_before_building_pool() {
+        let registry = PoolRegistry::new();
+        registry.create_pool(test_config("dup")).await.unwrap();
+
+        // An invalid config would fail in ElasticPool::new; seeing "already exists" proves the
+        // duplicate check runs first.
+        let mut invalid = test_config("dup");
+        invalid.min_size = 9;
+        match registry.create_pool(invalid).await.unwrap_err() {
+            PoolServiceError::InvalidConfig(m) => assert!(m.contains("already exists"), "{m}"),
+            e => panic!("unexpected error {e:?}"),
+        }
+        assert!(registry.get_metrics("dup").await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn registry_delete_pool_removes_it() {
+        let registry = PoolRegistry::new();
+        registry.create_pool(test_config("gone")).await.unwrap();
+        registry.delete_pool("gone", false).await.unwrap();
+        assert!(matches!(
+            registry.get_metrics("gone").await,
+            Err(PoolServiceError::PoolNotFound(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn registry_pool_not_found() {
         let registry = PoolRegistry::new();
         let err = registry

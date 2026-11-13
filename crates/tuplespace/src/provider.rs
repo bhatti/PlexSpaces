@@ -89,7 +89,6 @@ use crate::{Pattern, PatternField, Tuple, TupleSpaceError, TupleSpaceStats};
 /// - `"replication.factor"`: Number of replicas (e.g., "3")
 ///
 /// ### Feature Capabilities
-/// - `"barriers"`: "enabled" or "disabled" (N-actor synchronization)
 /// - `"leases"`: "enabled" or "disabled" (TTL-based expiration)
 /// - `"indexing"`: "none", "pattern", "spatial" (query optimization)
 /// - `"transactions"`: "enabled" or "disabled" (atomic multi-tuple ops)
@@ -109,7 +108,6 @@ use crate::{Pattern, PatternField, Tuple, TupleSpaceError, TupleSpaceStats};
 ///         caps.insert("storage.persistent".to_string(), "true".to_string());
 ///         caps.insert("storage.distributed".to_string(), "true".to_string());
 ///         caps.insert("replication".to_string(), "eventual".to_string());
-///         caps.insert("barriers".to_string(), "enabled".to_string());
 ///         caps.insert("leases".to_string(), "enabled".to_string());
 ///         caps
 ///     }
@@ -132,7 +130,7 @@ pub trait TupleSpaceProvider: Send + Sync {
     /// - Persistence (true/false)
     /// - Distribution (true/false)
     /// - Replication strategy (none, eventual, strong)
-    /// - Feature support (barriers, leases, indexing)
+    /// - Feature support (leases, indexing)
     fn capabilities(&self) -> HashMap<String, String>;
 
     /// Tenant this TupleSpace instance belongs to
@@ -173,24 +171,6 @@ pub trait TupleSpaceProvider: Send + Sync {
         // Default implementation using read
         let tuples = self.read(pattern).await?;
         Ok(tuples.len())
-    }
-
-    /// Distributed barrier (if supported)
-    ///
-    /// Blocks until `expected_count` actors have reached this barrier.
-    /// Only works if capabilities include `"barriers": "enabled"`.
-    ///
-    /// ## Errors
-    /// Returns error if barriers not supported by this provider.
-    async fn barrier(
-        &self,
-        barrier_id: &str,
-        expected_count: usize,
-    ) -> Result<(), TupleSpaceError> {
-        let _ = (barrier_id, expected_count);
-        Err(TupleSpaceError::NotSupported(
-            "Barriers not supported by this provider".to_string(),
-        ))
     }
 
     /// Clean up expired tuples (if leases supported)
@@ -238,11 +218,11 @@ impl CapabilityHelpers {
     /// # use plexspaces_tuplespace::provider::CapabilityHelpers;
     /// let caps = HashMap::from([
     ///     ("storage".to_string(), "redis".to_string()),
-    ///     ("barriers".to_string(), "enabled".to_string()),
+    ///     ("leases".to_string(), "enabled".to_string()),
     /// ]);
     ///
-    /// assert!(CapabilityHelpers::has_capability(&caps, "barriers", "enabled"));
-    /// assert!(!CapabilityHelpers::has_capability(&caps, "barriers", "disabled"));
+    /// assert!(CapabilityHelpers::has_capability(&caps, "leases", "enabled"));
+    /// assert!(!CapabilityHelpers::has_capability(&caps, "leases", "disabled"));
     /// ```
     pub fn has_capability(caps: &HashMap<String, String>, key: &str, value: &str) -> bool {
         caps.get(key).map(|v| v == value).unwrap_or(false)
@@ -256,11 +236,6 @@ impl CapabilityHelpers {
     /// Check if provider is distributed
     pub fn is_distributed(caps: &HashMap<String, String>) -> bool {
         Self::has_capability(caps, "storage.distributed", "true")
-    }
-
-    /// Check if provider supports barriers
-    pub fn supports_barriers(caps: &HashMap<String, String>) -> bool {
-        Self::has_capability(caps, "barriers", "enabled")
     }
 
     /// Check if provider supports leases (TTL)
@@ -296,13 +271,11 @@ mod tests {
             ("storage.persistent".to_string(), "true".to_string()),
             ("storage.distributed".to_string(), "true".to_string()),
             ("replication".to_string(), "eventual".to_string()),
-            ("barriers".to_string(), "enabled".to_string()),
             ("leases".to_string(), "enabled".to_string()),
         ]);
 
         assert!(CapabilityHelpers::is_persistent(&caps));
         assert!(CapabilityHelpers::is_distributed(&caps));
-        assert!(CapabilityHelpers::supports_barriers(&caps));
         assert!(CapabilityHelpers::supports_leases(&caps));
         assert_eq!(
             CapabilityHelpers::replication_strategy(&caps),
@@ -318,13 +291,11 @@ mod tests {
             ("storage.persistent".to_string(), "false".to_string()),
             ("storage.distributed".to_string(), "false".to_string()),
             ("replication".to_string(), "none".to_string()),
-            ("barriers".to_string(), "enabled".to_string()),
             ("leases".to_string(), "enabled".to_string()),
         ]);
 
         assert!(!CapabilityHelpers::is_persistent(&caps));
         assert!(!CapabilityHelpers::is_distributed(&caps));
-        assert!(CapabilityHelpers::supports_barriers(&caps));
         assert_eq!(CapabilityHelpers::replication_strategy(&caps), Some("none"));
         assert_eq!(CapabilityHelpers::storage_type(&caps), Some("memory"));
     }

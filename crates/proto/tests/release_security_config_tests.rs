@@ -22,7 +22,7 @@
 mod tests {
     use plexspaces_proto::node::v1::{ReleaseSpec, RuntimeConfig, SecurityConfig};
     use plexspaces_proto::prost_types;
-    use plexspaces_proto::security::v1::{ApiKey, JwtConfig, MtlsConfig, ServiceIdentity};
+    use plexspaces_proto::security::v1::{JwtConfig, MtlsConfig, ServiceIdentity};
 
     #[test]
     fn test_security_config_creation() {
@@ -53,53 +53,27 @@ mod tests {
 
         let jwt_config = JwtConfig {
             enable_jwt: true,
-            secret: "test-secret".to_string(),
             issuer: "https://auth.example.com".to_string(),
             jwks_url: "https://auth.example.com/.well-known/jwks.json".to_string(),
             allowed_audiences: vec!["plexspaces-api".to_string()],
-            token_ttl: Some(prost_types::Duration {
-                seconds: 3600,
-                nanos: 0,
-            }),
-            refresh_token_ttl: Some(prost_types::Duration {
-                seconds: 604800, // 7 days
-                nanos: 0,
-            }),
-            tenant_id_claim: "tenant_id".to_string(),
-            user_id_claim: "sub".to_string(),
-            algorithm: "ES256".to_string(),
             private_key_pem: String::new(),
             private_key_file: String::new(),
             auto_generate_key: true,
-        };
-
-        let api_key = ApiKey {
-            id: "key-123".to_string(),
-            name: "service-api-key".to_string(),
-            description: "API key for service authentication".to_string(),
-            key_hash: "sha256:...".to_string(),
-            scopes: vec!["read".to_string(), "write".to_string()],
-            expires_at: Some(prost_types::Timestamp {
-                seconds: 1735689600,
-                nanos: 0,
-            }),
-            last_used: None,
-            metadata: None,
         };
 
         let security_config = SecurityConfig {
             service_identity: Some(service_identity),
             mtls: Some(mtls_config),
             jwt: Some(jwt_config),
-            api_keys: vec![api_key],
             disable_auth: false,
             oidc: None,
+            allow_insecure_node_transport: false,
+            allow_unauthenticated_public_bind: false,
         };
 
         assert!(security_config.service_identity.is_some());
         assert!(security_config.mtls.is_some());
         assert!(security_config.jwt.is_some());
-        assert_eq!(security_config.api_keys.len(), 1);
     }
 
     #[test]
@@ -114,9 +88,10 @@ mod tests {
             }),
             mtls: None,
             jwt: None,
-            api_keys: vec![],
             disable_auth: false,
             oidc: None,
+            allow_insecure_node_transport: false,
+            allow_unauthenticated_public_bind: false,
         };
 
         let runtime_config = RuntimeConfig {
@@ -137,6 +112,11 @@ mod tests {
             default_outbound_client_policy: None,
             outbound_policy_templates: std::collections::HashMap::new(),
             static_dirs: vec![],
+            metrics: None,
+            tuplespace_provider: None,
+            keyvalue_provider: None,
+            workflow_provider: None,
+            workflow_runner: None,
         };
 
         assert!(runtime_config.security.is_some());
@@ -160,9 +140,10 @@ mod tests {
             }),
             mtls: None,
             jwt: None,
-            api_keys: vec![],
             disable_auth: false,
             oidc: None,
+            allow_insecure_node_transport: false,
+            allow_unauthenticated_public_bind: false,
         };
 
         let runtime_config = RuntimeConfig {
@@ -183,6 +164,11 @@ mod tests {
             default_outbound_client_policy: None,
             outbound_policy_templates: std::collections::HashMap::new(),
             static_dirs: vec![],
+            metrics: None,
+            tuplespace_provider: None,
+            keyvalue_provider: None,
+            workflow_provider: None,
+            workflow_runner: None,
         };
 
         let release_spec = ReleaseSpec {

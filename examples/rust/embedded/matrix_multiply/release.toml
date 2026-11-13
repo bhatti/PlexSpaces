@@ -37,7 +37,6 @@ config_path = "examples/matrix_multiply/config.toml"
 enabled = true
 auto_start = true
 shutdown_timeout_seconds = 30
-shutdown_strategy = "graceful"
 dependencies = []
 
 [env]

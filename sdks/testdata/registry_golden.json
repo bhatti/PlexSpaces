@@ -1,0 +1,161 @@
+{
+  "description": "Golden protobuf wire vectors for plexspaces.object_registry.v1 (proto/plexspaces/v1/registry/object_registry.proto). Hex is canonical protobuf: fields in ascending field-number order, default values omitted, repeated enums packed (the Rust host's prost encoder emits repeated enums unpacked; both forms decode identically, so Rust asserts decode equality for those vectors). Requests: encoding `fields` must produce `hex`. Responses: decoding `hex` must produce `fields`; keys absent from `fields` hold their proto default. `created_at_ms`, `updated_at_ms` and `last_heartbeat_ms` are the decoded google.protobuf.Timestamp fields as Unix epoch milliseconds (nanos truncated); an absent Timestamp leaves the key unset. Consumed by the Python, Go and TypeScript SDK tests.",
+  "vectors": [
+    {
+      "name": "register_request_full",
+      "message": "RegisterRequest",
+      "kind": "request",
+      "hex": "121e0a016118012a017432016e4201674a01635201705201716a016c9201017a",
+      "fields": {
+        "object_id": "a",
+        "object_type": "actor",
+        "tenant_id": "t",
+        "namespace": "n",
+        "grpc_address": "g",
+        "object_category": "c",
+        "capabilities": ["p", "q"],
+        "labels": ["l"],
+        "alias": "z"
+      }
+    },
+    {
+      "name": "unregister_request",
+      "message": "UnregisterRequest",
+      "kind": "request",
+      "hex": "12016118012201742a016e",
+      "fields": {"object_id": "a", "object_type": "actor", "tenant_id": "t", "namespace": "n"}
+    },
+    {
+      "name": "heartbeat_request",
+      "message": "HeartbeatRequest",
+      "kind": "request",
+      "hex": "12016118012201742a016e",
+      "fields": {"object_id": "a", "object_type": "actor", "tenant_id": "t", "namespace": "n"}
+    },
+    {
+      "name": "lookup_request_by_id",
+      "message": "LookupRequest",
+      "kind": "request",
+      "hex": "12016118032201742a016e32017a",
+      "fields": {"object_id": "a", "object_type": "service", "tenant_id": "t", "namespace": "n", "alias": "z"}
+    },
+    {
+      "name": "lookup_request_alias_only",
+      "message": "LookupRequest",
+      "kind": "request",
+      "hex": "32017a",
+      "fields": {"alias": "z"}
+    },
+    {
+      "name": "discover_request_empty",
+      "message": "DiscoverRequest",
+      "kind": "request",
+      "hex": "",
+      "fields": {}
+    },
+    {
+      "name": "discover_request_full",
+      "message": "DiscoverRequest",
+      "kind": "request",
+      "hex": "10011a01632a017432016e3a017042016c480158056203746f6b7a020200",
+      "fields": {
+        "object_type": "actor",
+        "object_category": "c",
+        "tenant_id": "t",
+        "namespace": "n",
+        "capabilities": ["p"],
+        "labels": ["l"],
+        "health_status": "healthy",
+        "page_size": 5,
+        "page_token": "tok",
+        "health_statuses": ["degraded", "unknown"]
+      }
+    },
+    {
+      "name": "discover_request_unknown_health_in_set",
+      "message": "DiscoverRequest",
+      "kind": "request",
+      "hex": "7a0100",
+      "fields": {"health_statuses": ["unknown"]}
+    },
+    {
+      "name": "lookup_response_found",
+      "message": "LookupResponse",
+      "kind": "response",
+      "hex": "0a0172121d0a016118012a017432016e4201674a016352017060016a016c9201017a1801",
+      "fields": {
+        "found": true,
+        "registration": {
+          "object_id": "a",
+          "object_type": "actor",
+          "tenant_id": "t",
+          "namespace": "n",
+          "grpc_address": "g",
+          "object_category": "c",
+          "capabilities": ["p"],
+          "labels": ["l"],
+          "health_status": "healthy",
+          "alias": "z"
+        }
+      }
+    },
+    {
+      "name": "lookup_response_with_timestamps",
+      "message": "LookupResponse",
+      "kind": "response",
+      "hex": "0a0172122f0a0161180142016760017a0b0880e2cfaa0610c0a9d33a8201060880e2cfaa068a010c0881e2cfaa0610ff93ebdc031801",
+      "fields": {
+        "found": true,
+        "registration": {
+          "object_id": "a",
+          "object_type": "actor",
+          "grpc_address": "g",
+          "health_status": "healthy",
+          "last_heartbeat_ms": 1700000000123,
+          "created_at_ms": 1700000000000,
+          "updated_at_ms": 1700000001999
+        }
+      }
+    },
+    {
+      "name": "lookup_response_not_found",
+      "message": "LookupResponse",
+      "kind": "response",
+      "hex": "0a0172",
+      "fields": {"found": false}
+    },
+    {
+      "name": "discover_response_first_page",
+      "message": "DiscoverResponse",
+      "kind": "response",
+      "hex": "0a0172121d0a016118012a017432016e4201674a016352017060016a016c9201017a12070a01621802600318022204746f6b322801",
+      "fields": {
+        "registrations": [
+          {
+            "object_id": "a",
+            "object_type": "actor",
+            "tenant_id": "t",
+            "namespace": "n",
+            "grpc_address": "g",
+            "object_category": "c",
+            "capabilities": ["p"],
+            "labels": ["l"],
+            "health_status": "healthy",
+            "alias": "z"
+          },
+          {"object_id": "b", "object_type": "tuplespace", "health_status": "dead"}
+        ],
+        "total_count": 2,
+        "next_page_token": "tok2",
+        "has_more": true
+      }
+    },
+    {
+      "name": "discover_response_last_page",
+      "message": "DiscoverResponse",
+      "kind": "response",
+      "hex": "",
+      "fields": {"registrations": [], "total_count": 0, "next_page_token": "", "has_more": false}
+    }
+  ]
+}

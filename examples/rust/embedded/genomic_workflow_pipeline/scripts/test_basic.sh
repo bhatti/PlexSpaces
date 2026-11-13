@@ -2,7 +2,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
-# Basic test to verify database creation and workflow execution
+# test_basic.sh - run a 10-read workflow with --storage workflow.db and check that an execution
+# id was saved and the database file exists.
+#
+# Usage:   ./scripts/test_basic.sh
+# Example: ./scripts/test_basic.sh
+# Prerequisites: a Rust toolchain; sqlite3 optional (prints the stored row). Deletes workflow.db*,
+# last_execution_id.txt and pipeline_results.json in the example directory first.
 
 set -e
 

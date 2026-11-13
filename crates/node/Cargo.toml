@@ -12,23 +12,21 @@ description = "Node management and Firecracker VM support"
 [dependencies]
 # Core types and dependencies
 plexspaces-journaling = { workspace = true }
-plexspaces-tuplespace = { workspace = true }
-plexspaces-mailbox = { workspace = true }
+plexspaces-tuplespace = { workspace = true, features = ["sql-backend"] }
 plexspaces-proto = { workspace = true }
 plexspaces-actor = { workspace = true }
-plexspaces-persistence = { workspace = true }
-plexspaces-keyvalue = { workspace = true, features = ["sql-backend"] }
-plexspaces-object-registry = { workspace = true }
-plexspaces-channel = { workspace = true }
+plexspaces-channel = { workspace = true, features = ["channel-service", "mailbox"] }
 plexspaces-facet = { workspace = true }
 plexspaces-application = { path = "../application" }
 plexspaces-services = { path = "../services" }
+plexspaces-db = { path = "../../db" }
 plexspaces-scheduler = { workspace = true, features = ["sqlite-backend"] }
-plexspaces-locks = { workspace = true }
 plexspaces-common = { path = "../common" }
 plexspaces-service-traits = { path = "../service-traits" }
+# The node holds the one WorkflowRunner of the process (owner decision 2026-11-04)
+plexspaces-workflow = { workspace = true }
 plexspaces-wasm-runtime = { workspace = true, features = ["component-model"] }
-plexspaces-blob = { path = "../blob", features = ["sql-backend", "server", "presigned-urls", "s3-backend"] }
+plexspaces-blob = { path = "../blob", features = ["sql-backend", "server", "s3-backend"] }
 plexspaces-firecracker = { workspace = true, optional = true }
 plexspaces-dashboard = { path = "../dashboard", optional = true }
 plexspaces-grpc-middleware = { path = "../grpc-middleware" }
@@ -47,7 +45,6 @@ serde_yaml = "0.9"
 config = "0.14"
 ulid = { workspace = true }
 chrono = { workspace = true }
-libc = "0.2"  # For signal handling in shutdown coordinator
 sysinfo = "0.30"  # For system resource metrics (CPU, memory, disk)
 dashmap = "5"  # Sharded concurrent map for WsRegistry (replaces single RwLock<HashMap>)
 rand = "0.8"
@@ -81,21 +78,32 @@ jsonwebtoken = "9.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [features]
-default = ["dashboard", "firecracker"]
+default = ["dashboard"]
+# Opt-in: builds the (unregistered) FirecrackerVmService and links the VM crate.
 firecracker = ["plexspaces-firecracker", "plexspaces-services/firecracker"]
 dashboard = ["plexspaces-dashboard"]
+# Builds the DynamoDB backends of the services (workflow storage today), so that a release
+# config can select `dynamodb` providers; forwarded by the root package's `ddb-backend`
+ddb-backend = ["plexspaces-services/ddb-backend"]
 
 [dev-dependencies]
+# Tests build actor contexts over TestServiceLocatorStub.
+plexspaces-actor = { path = "../actor", features = ["test-support"] }
 tokio-test = { version = "0.4" }
 pretty_assertions = { version = "1.4" }
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 prost = { workspace = true }
-plexspaces-persistence = { workspace = true }
 plexspaces-common = { path = "../common", features = ["test-helpers"] }
 plexspaces-test-utils = { path = "../test-utils" }
 futures = { workspace = true }
 tempfile = "3.10"
+# Serializes the config loader tests that set environment variables.
+serial_test = "3.0"
 wat = "1.0"
+# The namespace guard test (src/namespace_gate.rs) parses the service sources to find a handler
+# and the call that authorizes its namespace; substring matching would accept a comment or an
+# ignored result.
+syn = { version = "2", features = ["full", "visit"] }
 
 [lib]
 name = "plexspaces_node"

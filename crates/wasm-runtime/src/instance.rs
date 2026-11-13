@@ -5,7 +5,7 @@
 
 //! WASM instance management (wasmtime Store and Instance wrapper)
 
-use crate::{HostFunctions, WasmCapabilities, WasmError, WasmModule, WasmResult};
+use crate::{HostFunctions, WasmError, WasmModule, WasmResult};
 use hex;
 use plexspaces_actor::ActorId;
 use plexspaces_actor::ChannelService;
@@ -190,9 +190,6 @@ pub struct InstanceContext {
     /// Host functions available to WASM
     pub host_functions: Arc<HostFunctions>,
 
-    /// Capabilities (what WASM is allowed to do)
-    pub capabilities: WasmCapabilities,
-
     /// Resource limits tracker
     pub limits: StoreLimits,
 
@@ -256,7 +253,7 @@ impl WasmInstance {
     /// * `module` - Compiled WASM module
     /// * `actor_id` - Unique actor identifier
     /// * `initial_state` - Initial state bytes (empty for new actors)
-    /// * `capabilities` - Capabilities for this instance
+    /// * `allowed_service_links` - Service links `http-fetch` may reach (empty = none)
     /// * `limits` - Resource limits for this instance
     ///
     /// ## Returns
@@ -270,39 +267,48 @@ impl WasmInstance {
         module: WasmModule,
         actor_id: ActorId,
         initial_state: &[u8],
-        capabilities: WasmCapabilities,
+        allowed_service_links: std::collections::HashSet<String>,
         limits: StoreLimits,
         max_fuel: u64,
         channel_service: Option<Arc<dyn ChannelService>>,
         message_sender: Option<Arc<dyn crate::MessageSender>>,
         tuplespace_provider: Option<Arc<dyn plexspaces_actor::TupleSpaceProvider>>,
-        keyvalue_store: Option<Arc<dyn plexspaces_actor::KeyValueStore>>,
+        keyvalue_store: Option<Arc<dyn plexspaces_common::KeyValueStore>>,
         process_group_registry: Option<Arc<plexspaces_actor::process_groups::ProcessGroupRegistry>>,
         lock_manager: Option<Arc<dyn plexspaces_actor::LockManager + Send + Sync>>,
         object_registry: Option<Arc<dyn plexspaces_actor::actor_context::ObjectRegistry>>,
-        journal_storage: Option<Arc<dyn plexspaces_actor::JournalStorage>>,
+        journal_storage: Option<Arc<dyn plexspaces_service_traits::JournalStorage>>,
         blob_service: Option<Arc<plexspaces_blob::BlobService>>,
-        elastic_pool_service: Option<Arc<dyn plexspaces_actor::ElasticPoolService>>,
+        elastic_pool_service: Option<Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>>,
         outbound_http_client: Option<Arc<dyn plexspaces_actor::OutboundHttpClient>>,
         durability_enabled: bool,
         global_reinstantiation_semaphore: Option<Arc<Semaphore>>,
         shared_timer_pool: Option<Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>>,
         tenant_id: String,
         default_namespace: String,
+        node_id: String,
         node_grpc_address: String,
+        outbox_scopes: Option<Arc<crate::outbox_scopes::OutboxScopes>>,
+        reminder_wake: Option<Arc<tokio::sync::Notify>>,
     ) -> WasmResult<Self> {
+        // Every host call is scoped to this tenant; failing here beats failing at the first
+        // journal, channel or keyvalue call.
+        if tenant_id.is_empty() {
+            metrics::counter!("plexspaces_wasm_instance_creation_errors_total").increment(1);
+            return Err(WasmError::InstantiationError(
+                "actor instance requires a non-empty deploy-time tenant".to_string(),
+            ));
+        }
         let start_time = std::time::Instant::now();
         metrics::counter!("plexspaces_wasm_instance_creation_attempts_total").increment(1);
 
         // Clone values before they're moved (needed for component path and dummy instance)
-        let capabilities_clone1 = capabilities.clone();
         let limits_clone1 = limits.clone();
-        let capabilities_clone2 = capabilities.clone();
         let limits_clone2 = limits.clone();
         let max_fuel_clone = max_fuel;
 
         // Create host functions with all available services
-        let host_functions = HostFunctions::with_all_services(
+        let mut host_functions = HostFunctions::with_all_services(
             message_sender,
             channel_service,
             keyvalue_store,
@@ -316,7 +322,14 @@ impl WasmInstance {
             shared_timer_pool,
         )
         .with_tenant(tenant_id, default_namespace)
-        .with_node_grpc_address(node_grpc_address);
+        .with_allowed_service_links(allowed_service_links)
+        .with_node_id(node_id)
+        .with_node_grpc_address(node_grpc_address)
+        .with_reminder_wake(reminder_wake);
+        // Pooled instances get no scope registry and never dispatch outbox messages.
+        if let Some(scopes) = outbox_scopes {
+            host_functions = host_functions.with_outbox_scopes(scopes);
+        }
 
         // Store host_functions in Arc for sharing between traditional and component contexts
         let host_functions_arc = Arc::new(host_functions);
@@ -327,7 +340,6 @@ impl WasmInstance {
         let context = InstanceContext {
             actor_id: actor_id_str.clone(),
             host_functions: host_functions_arc.clone(),
-            capabilities,
             limits,
             max_fuel,
         };
@@ -392,7 +404,6 @@ impl WasmInstance {
                         let context_clone = InstanceContext {
                             actor_id: actor_id_str.clone(),
                             host_functions: host_functions_arc.clone(),
-                            capabilities: capabilities_clone1,
                             limits: limits_clone1,
                             max_fuel,
                         };
@@ -600,12 +611,10 @@ impl WasmInstance {
                             })?;
                         let dummy_linker = Linker::new(engine);
                         // Use the second clone for dummy context
-                        let dummy_capabilities = capabilities_clone2;
                         let dummy_limits = limits_clone2;
                         let dummy_context = InstanceContext {
                             actor_id: actor_id_str.clone(),
                             host_functions: context_clone.host_functions.clone(),
-                            capabilities: dummy_capabilities,
                             limits: dummy_limits,
                             max_fuel: max_fuel_clone,
                         };
@@ -1258,6 +1267,11 @@ impl WasmInstance {
     #[cfg(not(feature = "component-model"))]
     pub fn is_component_instance(&self) -> bool {
         false
+    }
+
+    /// Whether this instance checkpoints its state (`WasmConfig::durability_enabled`).
+    pub fn durability_enabled(&self) -> bool {
+        self.durability_enabled
     }
 
     /// Get module metadata
@@ -2367,8 +2381,8 @@ impl WasmInstance {
                         store: new_store,
                         bindings: new_bindings,
                     } = &mut *guard;
-                    if let ComponentBindings::SimpleActor(ref new_simple) = new_bindings {
-                        match new_simple
+                    if let ComponentBindings::SimpleActor(ref new_actor_bindings) = new_bindings {
+                        match new_actor_bindings
                             .plexspaces_actor_actor()
                             .call_set_state(new_store, state_bytes)
                             .await
@@ -2767,9 +2781,8 @@ impl WasmInstance {
 
         // Get journal storage from host functions
         let store = self.store.read().await;
-        let journal_storage = store
-            .data()
-            .host_functions
+        let host_functions = store.data().host_functions.clone();
+        let journal_storage = host_functions
             .journal_storage()
             .ok_or_else(|| {
                 WasmError::ActorFunctionError(
@@ -2780,7 +2793,7 @@ impl WasmInstance {
         drop(store); // Release lock before async operation
 
         // Create checkpoint using proper Checkpoint struct
-        use plexspaces_actor::journal_storage::Checkpoint;
+        use plexspaces_proto::v1::journaling::Checkpoint;
         let checkpoint = Checkpoint {
             actor_id: self.actor_id.to_string(),
             sequence: 0,     // Will be set by storage
@@ -2793,7 +2806,7 @@ impl WasmInstance {
 
         // Save checkpoint to journal storage
         journal_storage
-            .save_checkpoint(&checkpoint)
+            .save_checkpoint(host_functions.request_context(), &checkpoint)
             .await
             .map_err(|e| WasmError::ActorFunctionError(format!("Checkpoint save failed: {}", e)))?;
 
@@ -2843,7 +2856,8 @@ impl WasmInstance {
 
         // Get journal storage from host functions
         let store = self.store.read().await;
-        let journal_storage = match store.data().host_functions.journal_storage() {
+        let host_functions = store.data().host_functions.clone();
+        let journal_storage = match host_functions.journal_storage() {
             Some(js) => js.clone(),
             None => {
                 tracing::debug!(
@@ -2856,9 +2870,10 @@ impl WasmInstance {
         drop(store); // Release lock before async operation
 
         // Load latest checkpoint from journal storage
-        let checkpoint = match journal_storage.get_latest_checkpoint(&self.actor_id).await {
+        let checkpoint = match journal_storage
+            .get_latest_checkpoint(host_functions.request_context(), &self.actor_id).await {
             Ok(cp) => cp,
-            Err(plexspaces_actor::journal_storage::JournalError::CheckpointNotFound(_)) => {
+            Err(plexspaces_service_traits::JournalError::CheckpointNotFound(_)) => {
                 tracing::debug!(
                     actor_id = %self.actor_id,
                     "🆕 WASM checkpoint load: no checkpoint found, fresh start"

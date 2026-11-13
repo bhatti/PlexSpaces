@@ -60,7 +60,7 @@ sequenceDiagram
   Leader->>Workers: [framework] broadcast message_type="event", payload=global_sum
   Workers-->>Leader: shard_responses (ack "event" handler)
 
-  Leader->>Workers: BarrierShardGroup(barrier_id="barrier-round-r", round=r)
+  Leader->>Workers: BarrierShardGroup(barrier_id="round-barrier", round=0 /* next */)
   Workers-->>Leader: barrier acks
 
   note over Leader: round summary recorded
@@ -178,13 +178,15 @@ case "event":
 ### BarrierShardGroup → MPI_Barrier
 
 Synchronisation point: leader blocks until `min_acks` workers have
-acknowledged, then the next round begins.
+acknowledged, then the next round begins. Barrier rounds are sequential
+per `barrier_id`: reuse one id and pass `Round: 0` (the next round) on every
+call; a skipped or repeated round number is rejected.
 
 ```go
 _, err = host.BarrierShardGroup(plexspaces.BarrierShardGroupRequest{
     GroupID:   groupID,
-    BarrierID: fmt.Sprintf("barrier-round-%d", round),
-    Round:     uint64(round),
+    BarrierID: "round-barrier",
+    Round:     0,
     MinAcks:   workerCount,
     TimeoutMs: 30000,
 })

@@ -24,15 +24,16 @@
 //! - Facet lifecycle hooks during supervisor operations
 //! - Multiple facets per actor in supervisor context
 
+use plexspaces_actor::ServiceLocator as _;
 use super::test_actor_helpers::actor_with_default_service_locator;
 use async_trait::async_trait;
 use plexspaces_actor::child_spec::StartedChild;
 use plexspaces_actor::supervisor::{SupervisionStrategy, Supervisor, SupervisorEvent};
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, ActorError, ActorRef as CoreActorRef, BehaviorError, Message,
+    ActorContext, ActorError, BehaviorError, Message,
 };
 use plexspaces_actor::ChildSpec;
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use std::sync::Arc;
 
 fn test_actor_id(name: &str) -> plexspaces_actor::ActorId {
@@ -49,15 +50,7 @@ fn actor_id_from_legacy(id: &str) -> plexspaces_actor::ActorId {
 }
 
 /// Test actor for supervisor tests
-struct TestActor {
-    id: String,
-}
-
-impl TestActor {
-    fn new(id: String) -> Self {
-        Self { id }
-    }
-}
+struct TestActor;
 
 #[async_trait]
 impl plexspaces_actor::Actor for TestActor {
@@ -105,14 +98,10 @@ impl plexspaces_actor::Actor for InitObservingActor {
 async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    Supervisor::new(
-        test_actor_id("test-supervisor").to_string(),
-        SupervisionStrategy::OneForOne {
+    Supervisor::new(test_actor_id("test-supervisor").to_string(), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
-        },
-        service_locator,
-    )
+        }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone())
 }
 
 /// Test S-I-1: Supervisor start_child with facets from ChildSpec
@@ -136,15 +125,12 @@ async fn test_supervisor_start_child_with_facets() {
                 .unwrap();
                 let actor = actor_with_default_service_locator(
                     actor_id.clone(),
-                    Box::new(TestActor::new(actor_id.clone())),
+                    Box::new(TestActor),
                     mailbox_pair,
                     "tenant".to_string(),
-                    "namespace".to_string(),
-                )
+                    "namespace".to_string())
                 .await;
-                let actor_ref = CoreActorRef::new(actor_id_from_legacy(&actor_id))
-                    .map_err(|e| ActorError::InvalidState(e.to_string()))?;
-                Ok(StartedChild::Worker { actor, actor_ref })
+                Ok(StartedChild::Worker { actor: Box::new(actor) })
             })
         }),
     );
@@ -204,15 +190,12 @@ async fn test_supervisor_restart_preserves_facets() {
                     .unwrap();
                     let actor = actor_with_default_service_locator(
                         actor_id.clone(),
-                        Box::new(TestActor::new(actor_id.clone())),
+                        Box::new(TestActor),
                         mailbox_pair,
                         "tenant".to_string(),
-                        "namespace".to_string(),
-                    )
+                        "namespace".to_string())
                     .await;
-                    let actor_ref = CoreActorRef::new(actor_id_from_legacy(&actor_id))
-                        .map_err(|e| ActorError::InvalidState(e.to_string()))?;
-                    Ok(StartedChild::Worker { actor, actor_ref })
+                    Ok(StartedChild::Worker { actor: Box::new(actor) })
                 })
             }
         }),
@@ -302,16 +285,13 @@ async fn test_supervisor_restart_sets_self_ref_before_init() {
     let child_name = "self-ref-worker";
     let actor_id = test_actor_id(child_name);
     let actor_id_string = actor_id.to_string();
-    let actor_id_for_factory = actor_id.clone();
     let spec = ChildSpec::worker(
         actor_id.clone(),
         Arc::new({
             let observed_ids = observed_ids.clone();
-            let actor_id_for_factory = actor_id_for_factory.clone();
             move || {
                 let observed_ids = observed_ids.clone();
                 let actor_id_string = actor_id_string.clone();
-                let actor_id_for_factory = actor_id_for_factory.clone();
                 Box::pin(async move {
                     let mailbox_pair = Mailbox::new(
                         MailboxConfig::default(),
@@ -330,12 +310,9 @@ async fn test_supervisor_restart_sets_self_ref_before_init() {
                         }),
                         mailbox_pair,
                         "tenant".to_string(),
-                        "namespace".to_string(),
-                    )
+                        "namespace".to_string())
                     .await;
-                    let actor_ref = CoreActorRef::new(actor_id_for_factory.clone())
-                        .map_err(|e| ActorError::InvalidState(e.to_string()))?;
-                    Ok(StartedChild::Worker { actor, actor_ref })
+                    Ok(StartedChild::Worker { actor: Box::new(actor) })
                 })
             }
         }),

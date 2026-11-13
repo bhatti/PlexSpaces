@@ -20,8 +20,7 @@
 
 use tempfile::TempDir;
 
-#[path = "../src/security.rs"]
-mod security;
+use plexspaces_cli::security;
 
 #[tokio::test]
 async fn test_generate_mtls_certificates() {

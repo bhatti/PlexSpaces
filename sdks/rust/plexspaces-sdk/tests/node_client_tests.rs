@@ -9,7 +9,7 @@ use std::time::Duration;
 #[cfg(feature = "grpc")]
 mod grpc_tests {
     use super::*;
-    use plexspaces_sdk::NodeClient;
+    
 
     #[tokio::test]
     async fn test_health_check_config_default() {

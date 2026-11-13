@@ -19,36 +19,41 @@
 //! Journal storage backends
 //!
 //! ## Purpose
-//! Defines the `JournalStorage` trait and provides multiple backend implementations
-//! for persisting journal entries and checkpoints.
-//!
-//! ## Design Pattern
-//! Following the same pattern as TupleSpaceStorage, this module provides:
-//! - Trait abstraction for backend-agnostic journal operations
-//! - Multiple implementations (Memory, PostgreSQL, Redis, SQLite)
-//! - Feature-gated backends for minimal dependencies
+//! Re-exports the `JournalStorage` trait and the feature-gated backends that persist
+//! journal entries, checkpoints, actor events and reminders.
 //!
 //! ## Backends
-//! - [`SqliteJournalStorage`]: SQLite with WAL mode (use `:memory:` for in-memory)
-//! - [`PostgresJournalStorage`]: PostgreSQL with auto-migrations (production)
-//! - `RedisJournalStorage`: Redis (distributed, eventually consistent)
-//! - `DynamoDBJournalStorage`: DynamoDB (AWS managed)
+//! - [`SqliteJournalStorage`] (`sqlite-backend`, default): SQLite with WAL mode, schema applied on connect; use `:memory:` for tests
+//! - [`PostgresJournalStorage`] (`postgres-backend`): PostgreSQL, schema from `db/migrations/postgres`
+//! - `DynamoDBJournalStorage` (`ddb-backend`): DynamoDB, tables created on first use; see its module for key design and limits
+//!
+//! [`create_journal_storage_from_shared_db`] picks SQLite or PostgreSQL from the node's
+//! shared database config.
 
 use plexspaces_common::{resolve_shared_db_backend, SharedDbBackend};
 use plexspaces_proto::storage::v1::SharedDbConfig;
 use plexspaces_service_traits::{JournalError, JournalResult};
 use std::sync::Arc;
 
-// Re-export reminder types from proto
-pub use plexspaces_proto::timer::v1::{ReminderRegistration, ReminderState};
-
 // Re-export JournalStorage trait from service-traits
 pub use plexspaces_service_traits::JournalStorage;
 
-// The JournalStorage trait is now defined in plexspaces-core to avoid circular dependencies
-// All implementations in this crate implement the trait from core
+#[cfg(any(
+    feature = "sqlite-backend",
+    feature = "postgres-backend",
+    feature = "ddb-backend"
+))]
+pub(crate) mod support;
+#[cfg(all(
+    test,
+    any(
+        feature = "sqlite-backend",
+        feature = "postgres-backend",
+        feature = "ddb-backend"
+    )
+))]
+mod support_tests;
 
-// Backend implementations
 #[cfg(any(feature = "postgres-backend", feature = "sqlite-backend"))]
 pub mod sql;
 
@@ -58,11 +63,6 @@ pub use sql::SqliteJournalStorage;
 #[cfg(feature = "postgres-backend")]
 pub use sql::PostgresJournalStorage;
 
-#[cfg(feature = "redis-backend")]
-mod redis;
-#[cfg(feature = "redis-backend")]
-pub use redis::RedisJournalStorage;
-
 #[cfg(feature = "ddb-backend")]
 mod ddb;
 #[cfg(feature = "ddb-backend")]
@@ -71,113 +71,58 @@ pub use ddb::DynamoDBJournalStorage;
 /// Create journal storage from shared database config.
 ///
 /// This is the canonical construction path for journal storage in runtime
-/// initialization and application setup.
+/// initialization and application setup. An empty or unrecognised connection string is a
+/// configuration error, never a silent in-memory fallback.
 pub async fn create_journal_storage_from_shared_db(
     config: &SharedDbConfig,
 ) -> JournalResult<Arc<dyn JournalStorage>> {
     match resolve_shared_db_backend(config).map_err(JournalError::InvalidConfiguration)? {
         SharedDbBackend::Postgres { connection_string } => {
-            create_journal_storage_from_backend_url(&connection_string).await
+            postgres_storage(&connection_string, config.pool_size).await
         }
-        SharedDbBackend::Sqlite { database_path, .. } => {
-            create_journal_storage_from_backend_url(&database_path).await
-        }
+        SharedDbBackend::Sqlite { database_path, .. } => sqlite_storage(&database_path).await,
     }
 }
 
-async fn create_journal_storage_from_backend_url(
-    db_url: &str,
+#[cfg(feature = "postgres-backend")]
+async fn postgres_storage(
+    connection_string: &str,
+    pool_size: u32,
 ) -> JournalResult<Arc<dyn JournalStorage>> {
-    // Determine backend type from connection string or plain path
-    // Support both connection strings (sqlite:///path) and plain paths (/path/to/db or ~/path/to/db)
-    if db_url.starts_with("postgres://") || db_url.starts_with("postgresql://") {
-        #[cfg(feature = "postgres-backend")]
-        {
-            let storage = PostgresJournalStorage::new(db_url).await?;
-            Ok(Arc::new(storage))
-        }
-        #[cfg(not(feature = "postgres-backend"))]
-        {
-            Err(JournalError::InvalidConfiguration(
-                "PostgreSQL backend requires 'postgres-backend' feature".to_string(),
-            ))
-        }
-    } else if !db_url.is_empty() {
-        // SQLite (connection string or plain path)
-        #[cfg(feature = "sqlite-backend")]
-        {
-            // Extract path from SQLite connection string or use plain path
-            let path = if db_url == ":memory:" || db_url.contains(":memory:") {
-                ":memory:".to_string()
-            } else if db_url.starts_with("sqlite:///") {
-                // Format: "sqlite:///absolute/path" - preserve leading /
-                let extracted = db_url
-                    .strip_prefix("sqlite:///")
-                    .and_then(|s| s.split('?').next())
-                    .unwrap_or(db_url);
-                format!("/{}", extracted) // Restore leading /
-            } else if db_url.starts_with("sqlite://") {
-                db_url
-                    .strip_prefix("sqlite://")
-                    .and_then(|s| s.split('?').next())
-                    .unwrap_or(db_url)
-                    .to_string()
-            } else if db_url.starts_with("sqlite:") {
-                db_url
-                    .strip_prefix("sqlite:")
-                    .and_then(|s| s.split('?').next())
-                    .unwrap_or(db_url)
-                    .to_string()
-            } else {
-                // Plain file path (e.g., /path/to/db or ~/path/to/db)
-                // Expand ~ to home directory if needed
-                if db_url.starts_with("~/") {
-                    let home = std::env::var("HOME").unwrap_or_else(|_| "~".to_string());
-                    db_url.replacen("~/", &format!("{}/", home), 1)
-                } else {
-                    db_url.to_string()
-                }
-            };
+    Ok(Arc::new(
+        PostgresJournalStorage::new(connection_string, pool_size).await?,
+    ))
+}
 
-            // Ensure directory exists for file-based SQLite databases
-            if path != ":memory:" && !path.is_empty() {
-                if let Some(parent) = std::path::Path::new(&path).parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        JournalError::InvalidConfiguration(format!(
-                            "Failed to create database directory '{}': {}",
-                            parent.display(),
-                            e
-                        ))
-                    })?;
-                }
-            }
+#[cfg(not(feature = "postgres-backend"))]
+async fn postgres_storage(_: &str, _: u32) -> JournalResult<Arc<dyn JournalStorage>> {
+    Err(JournalError::InvalidConfiguration(
+        "PostgreSQL backend requires 'postgres-backend' feature".to_string(),
+    ))
+}
 
-            let storage = SqliteJournalStorage::new(&path).await?;
-            Ok(Arc::new(storage))
-        }
-        #[cfg(not(feature = "sqlite-backend"))]
+#[cfg(feature = "sqlite-backend")]
+async fn sqlite_storage(database_path: &str) -> JournalResult<Arc<dyn JournalStorage>> {
+    if database_path != ":memory:" {
+        if let Some(parent) = std::path::Path::new(database_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
         {
-            Err(JournalError::InvalidConfiguration(
-                "SQLite backend requires 'sqlite-backend' feature".to_string(),
-            ))
-        }
-    } else {
-        // Fallback to in-memory SQLite for empty/unsupported databases
-        tracing::warn!(
-            db_url = %db_url,
-            "Unsupported database type for journaling, using in-memory SQLite fallback"
-        );
-        #[cfg(feature = "sqlite-backend")]
-        {
-            let storage = SqliteJournalStorage::new(":memory:").await?;
-            Ok(Arc::new(storage))
-        }
-        #[cfg(not(feature = "sqlite-backend"))]
-        {
-            Err(JournalError::InvalidConfiguration(format!(
-                "Unsupported database URL: {} (and sqlite-backend not enabled)",
-                db_url
-            )))
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                JournalError::InvalidConfiguration(format!(
+                    "Failed to create database directory '{}': {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
         }
     }
+    Ok(Arc::new(SqliteJournalStorage::new(database_path).await?))
+}
+
+#[cfg(not(feature = "sqlite-backend"))]
+async fn sqlite_storage(_: &str) -> JournalResult<Arc<dyn JournalStorage>> {
+    Err(JournalError::InvalidConfiguration(
+        "SQLite backend requires 'sqlite-backend' feature".to_string(),
+    ))
 }

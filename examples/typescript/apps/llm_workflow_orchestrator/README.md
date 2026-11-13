@@ -114,4 +114,4 @@ The test script covers:
 - [PlexSpaces Architecture](../../../../docs/architecture.md)
 - [Detailed Design](../../../../docs/detailed-design.md)
 - [Getting Started](../../../../docs/getting-started.md)
-- [Examples Gallery](../../README.md)
+- [Examples Gallery](../../../README.md)

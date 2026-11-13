@@ -18,10 +18,10 @@
 
 //! Server implementations for blob service
 //!
-//! This module contains both gRPC and HTTP server implementations for blob storage.
+//! This module contains the gRPC and HTTP (axum) server implementations for blob storage.
+//! Both derive their [`RequestContext`](plexspaces_common::RequestContext) through
+//! [`context::authorized_blob_context`] and must be mounted behind the node's authentication layer.
 
+pub mod context;
 pub mod grpc;
-pub mod http;
-
-#[cfg(feature = "server")]
 pub mod http_axum;

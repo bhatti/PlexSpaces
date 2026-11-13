@@ -2,8 +2,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
-# Coverage baseline script for Phase 1 Foundation Audit
-# Uses cargo-llvm-cov (supports Rust edition 2024)
+# coverage-baseline.sh - run `cargo llvm-cov --lib` for a fixed list of crates, then for the
+# whole workspace, and write a summary plus HTML and LCOV reports (generated proto code excluded).
+# Slow: it compiles and tests the workspace repeatedly; run it alone, never during iteration.
+# The crate list is hard-coded in the script and must be kept in step with crates/.
+#
+# Usage:   scripts/coverage-baseline.sh             (any directory; it changes to the repo root)
+# Example: scripts/coverage-baseline.sh && open target/coverage/html/index.html
+# Prerequisites: `cargo install cargo-llvm-cov`.
+# Output:  target/coverage/coverage-summary.txt, target/coverage/html/, target/coverage/coverage.lcov
 
 set -e
 
@@ -43,7 +50,6 @@ CRATES=(
     "plexspaces-core"
     "plexspaces-actor"
     "plexspaces-behavior"
-    "plexspaces-mailbox"
     "plexspaces-facet"
     "plexspaces-node"
     "plexspaces-journaling"
@@ -52,7 +58,6 @@ CRATES=(
     "plexspaces-actor-service"
     "plexspaces-scheduler"
     "plexspaces-grpc-middleware"
-    "plexspaces-object-registry"
     "plexspaces-process-groups"
     "plexspaces-locks"
     "plexspaces-channel"
@@ -63,7 +68,6 @@ CRATES=(
     "plexspaces-workflow"
     "plexspaces-firecracker"
     "plexspaces-persistence"
-    "plexspaces-lattice"
     "plexspaces-tuplespace-service"
     "plexspaces-cli"
 )

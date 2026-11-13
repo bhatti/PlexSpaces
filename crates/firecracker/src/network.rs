@@ -19,409 +19,377 @@
 //! # TAP Device Networking
 //!
 //! ## Purpose
-//! Provides TAP (network tap) device management for Firecracker VM networking.
+//! Names, creates and deletes the TAP (layer 2) devices that connect Firecracker microVMs
+//! to the host.
 //!
-//! ## Architecture Context
-//! TAP devices are virtual network interfaces that allow Firecracker microVMs
-//! to communicate with the host and other VMs. This module manages the lifecycle
-//! of TAP devices using Linux ioctl operations.
-//!
-//! ## Why This Exists
-//! - Firecracker VMs need network connectivity
-//! - TAP devices provide layer 2 (Ethernet) networking
-//! - Enables VM-to-VM and VM-to-host communication
-//! - Required for distributed actor systems across VMs
+//! ## What this module does not do
+//! It creates and deletes TAP devices only. It does not create a bridge, assign addresses
+//! or set up NAT: connecting the TAP devices to a network (for example a bridge such as
+//! `br-firecracker` that the operator creates) is host configuration outside this crate.
 //!
 //! ## Design Decisions
-//! - TAP (not TUN) for Ethernet-level networking
-//! - 10.0.0.0/24 IP range for VM network
-//! - TAP names limited to 15 chars (Linux IFNAMSIZ)
-//! - Generated from first 8 chars of VM ID: "tap-{vm_id[..8]}"
+//! - Names are `tap-` plus 11 hex digits of a stable hash of the whole VM id and interface
+//!   index ([`tap_name_for`]): 15 characters (Linux `IFNAMSIZ` - 1), ASCII for any input,
+//!   and not shared by ids that merely start alike (ULIDs created in the same second do).
+//! - Two ids can still hash to one name. `RuntimeDir::claim_tap` records which VM owns a
+//!   name and refuses the second claim, so a collision is an error, not a shared device.
+//! - Device operations sit behind [`TapDevices`]: production uses [`IpTapDevices`]
+//!   (`ip tuntap`), tests use [`NoopTapDevices`] and need neither root nor Linux.
 //!
-//! ## Requirements
-//! - Linux kernel with TUN/TAP support
-//! - Root privileges or CAP_NET_ADMIN capability
-//! - `/dev/net/tun` device must exist
-//!
-//! ## Network Architecture
-//! ```text
-//! ┌─────────────────────────────────────────────┐
-//! │ Host (10.0.0.1)                             │
-//! │                                             │
-//! │  ┌──────────────────────────────────────┐  │
-//! │  │ br-firecracker (bridge)              │  │
-//! │  │ IP: 10.0.0.1/24                      │  │
-//! │  └────┬──────────────┬──────────────────┘  │
-//! │       │              │                      │
-//! │   ┌───▼────┐     ┌───▼────┐                │
-//! │   │tap-vm01│     │tap-vm02│                │
-//! │   └───┬────┘     └───┬────┘                │
-//! └───────┼──────────────┼─────────────────────┘
-//!         │              │
-//!    ┌────▼───┐     ┌────▼───┐
-//!    │ VM #1  │     │ VM #2  │
-//!    │10.0.0.2│     │10.0.0.3│
-//!    └────────┘     └────────┘
-//! ```
-//!
-//! ## Example
-//! ```rust,no_run
-//! use plexspaces_firecracker::network::{create_tap_device, delete_tap_device, generate_tap_name};
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Generate TAP name from VM ID
-//! let vm_id = "01HQXXXXXXXXXXXXXXXXXXXX"; // ULID
-//! let tap_name = generate_tap_name(vm_id);
-//! println!("TAP device: {}", tap_name); // "tap-01HQXXXX"
-//!
-//! // Create TAP device (requires root)
-//! create_tap_device(&tap_name).await?;
-//!
-//! // ... use TAP device with Firecracker VM ...
-//!
-//! // Cleanup
-//! delete_tap_device(&tap_name).await?;
-//! # Ok(())
-//! # }
-//! ```
+//! ## Requirements of [`IpTapDevices`]
+//! - Linux with TUN/TAP support and the `ip` command
+//! - Root or `CAP_NET_ADMIN`
+
+use async_trait::async_trait;
 
 use crate::error::{FirecrackerError, FirecrackerResult};
 
 /// Maximum length for Linux network interface names (IFNAMSIZ - 1)
 const MAX_IFNAME_LEN: usize = 15;
 
-/// Generate TAP device name from VM ID
+/// Prefix of every generated TAP name.
+const TAP_PREFIX: &str = "tap-";
+
+/// Hex digits of the hash that follow the prefix: 4 + 11 = 15 characters.
+const TAP_HASH_HEX_DIGITS: usize = MAX_IFNAME_LEN - TAP_PREFIX.len();
+
+/// FNV-1a over `bytes`, finished with a splitmix64 mix so the low bits depend on every byte.
 ///
-/// ## Purpose
-/// Creates a unique TAP device name from a VM ID following Linux naming constraints.
-///
-/// ## Arguments
-/// * `vm_id` - VM identifier (typically ULID, 26 characters)
-///
-/// ## Returns
-/// TAP device name in format "tap-{first8chars}"
+/// Written out instead of `std`'s `DefaultHasher` because the name must be the same in every
+/// process and release that touches the VM (the CLI stops a VM that another process started).
+fn stable_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^ (hash >> 31)
+}
+
+/// The TAP device name of interface `index` of `vm_id`.
 ///
 /// ## Constraints
-/// - Result is guaranteed to be <= 15 characters (Linux IFNAMSIZ limit)
-/// - Uses first 8 characters of VM ID for uniqueness
-/// - Prefix "tap-" is 4 chars, leaves 11 chars for ID (we use 8 for safety)
+/// The result is always `tap-` followed by 11 lowercase hex digits, 15 ASCII characters,
+/// whatever `vm_id` contains. It is a pure function of both arguments.
+///
+/// ## Example
+/// ```rust
+/// use plexspaces_firecracker::network::tap_name_for;
+///
+/// let a = tap_name_for("01HQXXXXXXXXXXXXXXXXXXXXAA", 0);
+/// let b = tap_name_for("01HQXXXXXXXXXXXXXXXXXXXXAB", 0);
+/// assert_eq!(a.len(), 15);
+/// assert_ne!(a, b);
+/// assert_ne!(a, tap_name_for("01HQXXXXXXXXXXXXXXXXXXXXAA", 1));
+/// ```
+pub fn tap_name_for(vm_id: &str, index: usize) -> String {
+    let hash = stable_hash(format!("{vm_id}/{index}").as_bytes());
+    let mask = (1u64 << (4 * TAP_HASH_HEX_DIGITS)) - 1;
+    format!("{TAP_PREFIX}{:0width$x}", hash & mask, width = TAP_HASH_HEX_DIGITS)
+}
+
+/// The TAP device name of the first interface of `vm_id`; see [`tap_name_for`].
 ///
 /// ## Example
 /// ```rust
 /// use plexspaces_firecracker::network::generate_tap_name;
 ///
-/// let vm_id = "01HQXXXXXXXXXXXXXXXXXXXX"; // 26-char ULID
-/// let tap_name = generate_tap_name(vm_id);
-/// assert_eq!(tap_name.to_lowercase(), "tap-01hqxxxx");
+/// let tap_name = generate_tap_name("01HQXXXXXXXXXXXXXXXXXXXX");
+/// assert!(tap_name.starts_with("tap-"));
 /// assert!(tap_name.len() <= 15);
+/// // Never panics, whatever the id holds.
+/// assert!(generate_tap_name("日本語-vm").is_ascii());
 /// ```
-///
-/// ## Design Notes
-/// - ULID first 8 chars provide ~1.2e14 combinations (collision-resistant)
-/// - Shorter than VM ID but still unique for practical purposes
-/// - Lowercase for consistency (some systems are case-insensitive)
 pub fn generate_tap_name(vm_id: &str) -> String {
-    // Take first 8 characters of VM ID (or less if shorter)
-    let id_suffix = if vm_id.len() >= 8 { &vm_id[..8] } else { vm_id };
-
-    // Format: "tap-{id}"
-    // Total length: 4 (tap-) + 8 (id) = 12 chars (well under 15 limit)
-    format!("tap-{}", id_suffix.to_lowercase())
+    tap_name_for(vm_id, 0)
 }
 
-/// Create TAP device for Firecracker VM networking
+/// Checks a TAP device name: 1-15 characters of `[A-Za-z0-9_-]`, not starting with `-` (it
+/// is passed to `ip` as an argument, where a leading dash would be an option).
+///
+/// # Errors
+/// [`FirecrackerError::ConfigurationError`].
+pub fn validate_tap_name(tap_name: &str) -> FirecrackerResult<()> {
+    let valid = !tap_name.is_empty()
+        && tap_name.len() <= MAX_IFNAME_LEN
+        && !tap_name.starts_with('-')
+        && tap_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(FirecrackerError::ConfigurationError(format!(
+            "TAP name {tap_name:?} must be 1-{MAX_IFNAME_LEN} characters of [A-Za-z0-9_-] \
+             and must not start with '-'"
+        )))
+    }
+}
+
+/// Creates and deletes TAP devices on the host.
 ///
 /// ## Purpose
-/// Creates a virtual network interface (TAP device) on the host for VM networking.
-///
-/// ## Arguments
-/// * `tap_name` - Name for the TAP device (max 15 chars)
-///
-/// ## Returns
-/// `Ok(())` on success
+/// Keeps the privileged, Linux-only part of VM networking behind an interface, so VM
+/// lifecycle code and its tests do not depend on `ip` or on root.
+#[async_trait]
+pub trait TapDevices: Send + Sync + std::fmt::Debug {
+    /// Creates the device `tap_name` and brings it up. Idempotent.
+    ///
+    /// # Errors
+    /// [`FirecrackerError::ConfigurationError`] for an invalid name,
+    /// [`FirecrackerError::NetworkSetupFailed`] when the device cannot be created.
+    async fn create(&self, tap_name: &str) -> FirecrackerResult<()>;
+
+    /// Deletes the device `tap_name`. Succeeds when it does not exist.
+    ///
+    /// # Errors
+    /// [`FirecrackerError::NetworkSetupFailed`] when an existing device cannot be deleted.
+    async fn delete(&self, tap_name: &str) -> FirecrackerResult<()>;
+}
+
+/// [`TapDevices`] that does nothing, for tests and platforms without TAP support.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopTapDevices;
+
+#[async_trait]
+impl TapDevices for NoopTapDevices {
+    async fn create(&self, tap_name: &str) -> FirecrackerResult<()> {
+        validate_tap_name(tap_name)
+    }
+
+    async fn delete(&self, _tap_name: &str) -> FirecrackerResult<()> {
+        Ok(())
+    }
+}
+
+/// [`TapDevices`] backed by the `ip tuntap` command (Linux only, needs `CAP_NET_ADMIN`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct IpTapDevices;
+
+#[async_trait]
+impl TapDevices for IpTapDevices {
+    async fn create(&self, tap_name: &str) -> FirecrackerResult<()> {
+        validate_tap_name(tap_name)?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let output = tokio::process::Command::new("ip")
+                .args(["tuntap", "add", "mode", "tap", "name", tap_name])
+                .output()
+                .await
+                .map_err(|e| {
+                    FirecrackerError::NetworkSetupFailed(format!(
+                        "Failed to execute 'ip tuntap add': {}",
+                        e
+                    ))
+                })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                // An existing device is fine: creation is idempotent.
+                if stderr.contains("File exists") {
+                    return Ok(());
+                }
+                return Err(FirecrackerError::NetworkSetupFailed(format!(
+                    "Failed to create TAP device '{}': {}",
+                    tap_name, stderr
+                )));
+            }
+
+            let output = tokio::process::Command::new("ip")
+                .args(["link", "set", tap_name, "up"])
+                .output()
+                .await
+                .map_err(|e| {
+                    FirecrackerError::NetworkSetupFailed(format!(
+                        "Failed to bring TAP device up: {}",
+                        e
+                    ))
+                })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                // Do not leave the half-configured device behind.
+                let _ = self.delete(tap_name).await;
+                return Err(FirecrackerError::NetworkSetupFailed(format!(
+                    "Failed to bring TAP device '{}' up: {}",
+                    tap_name, stderr
+                )));
+            }
+
+            Ok(())
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(FirecrackerError::NetworkSetupFailed(
+                "TAP devices are only supported on Linux".to_string(),
+            ))
+        }
+    }
+
+    async fn delete(&self, tap_name: &str) -> FirecrackerResult<()> {
+        validate_tap_name(tap_name)?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let output = tokio::process::Command::new("ip")
+                .args(["tuntap", "del", "mode", "tap", "name", tap_name])
+                .output()
+                .await
+                .map_err(|e| {
+                    FirecrackerError::NetworkSetupFailed(format!(
+                        "Failed to execute 'ip tuntap del': {}",
+                        e
+                    ))
+                })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("Cannot find device")
+                    || stderr.contains("does not exist")
+                    || stderr.contains("No such device")
+                {
+                    return Ok(());
+                }
+                return Err(FirecrackerError::NetworkSetupFailed(format!(
+                    "Failed to delete TAP device '{}': {}",
+                    tap_name, stderr
+                )));
+            }
+
+            Ok(())
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(FirecrackerError::NetworkSetupFailed(
+                "TAP devices are only supported on Linux".to_string(),
+            ))
+        }
+    }
+}
+
+/// Create a TAP device with [`IpTapDevices`]. Requires root or `CAP_NET_ADMIN`.
 ///
 /// ## Errors
-/// - [`FirecrackerError::NetworkSetupFailed`]: Device creation failed
-/// - [`FirecrackerError::ConfigurationError`]: Invalid tap_name (too long, invalid chars)
-/// - [`FirecrackerError::IoError`]: Cannot access /dev/net/tun
-///
-/// ## Requirements
-/// - **Root privileges** or CAP_NET_ADMIN capability
-/// - `/dev/net/tun` device must exist
-/// - Linux kernel with TUN/TAP support
-///
-/// ## Side Effects
-/// - Creates TAP device visible in `ip link show`
-/// - Device persists until explicitly deleted or system reboot
+/// - [`FirecrackerError::ConfigurationError`]: invalid `tap_name`
+/// - [`FirecrackerError::NetworkSetupFailed`]: the device could not be created
 ///
 /// ## Example
 /// ```rust,no_run
 /// # use plexspaces_firecracker::network::create_tap_device;
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// // Requires root privileges
-/// create_tap_device("tap-vm001").await?;
-///
-/// // Verify with: ip link show tap-vm001
+/// create_tap_device("tap-vm001").await?; // verify with: ip link show tap-vm001
 /// # Ok(())
 /// # }
 /// ```
-///
-/// ## Implementation Notes
-/// Uses Linux TUN/TAP driver via `/dev/net/tun` and ioctl `TUNSETIFF`.
-/// See `man 4 tun` for details.
 pub async fn create_tap_device(tap_name: &str) -> FirecrackerResult<()> {
-    // Validate TAP name length
-    if tap_name.len() > MAX_IFNAME_LEN {
-        return Err(FirecrackerError::ConfigurationError(format!(
-            "TAP name '{}' exceeds {} character limit",
-            tap_name, MAX_IFNAME_LEN
-        )));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if tap_name.is_empty() {
-            return Err(FirecrackerError::ConfigurationError(
-                "TAP name cannot be empty".to_string(),
-            ));
-        }
-
-        // Use `ip tuntap add` command to create TAP device
-        // This is simpler and more portable than using ioctl directly
-        let output = tokio::process::Command::new("ip")
-            .args(&["tuntap", "add", "mode", "tap", "name", tap_name])
-            .output()
-            .await
-            .map_err(|e| {
-                FirecrackerError::NetworkSetupFailed(format!(
-                    "Failed to execute 'ip tuntap add': {}",
-                    e
-                ))
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // If device already exists, that's OK (idempotent)
-            if stderr.contains("File exists") || stderr.contains("exists") {
-                return Ok(());
-            }
-            return Err(FirecrackerError::NetworkSetupFailed(format!(
-                "Failed to create TAP device '{}': {}",
-                tap_name, stderr
-            )));
-        }
-
-        // Bring interface up
-        let output = tokio::process::Command::new("ip")
-            .args(&["link", "set", tap_name, "up"])
-            .output()
-            .await
-            .map_err(|e| {
-                FirecrackerError::NetworkSetupFailed(format!(
-                    "Failed to bring TAP device up: {}",
-                    e
-                ))
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // Try to clean up the device we just created
-            let _ = tokio::process::Command::new("ip")
-                .args(&["tuntap", "del", "mode", "tap", "name", tap_name])
-                .output()
-                .await;
-            return Err(FirecrackerError::NetworkSetupFailed(format!(
-                "Failed to bring TAP device '{}' up: {}",
-                tap_name, stderr
-            )));
-        }
-
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err(FirecrackerError::NetworkSetupFailed(
-            "TAP devices are only supported on Linux".to_string(),
-        ))
-    }
+    IpTapDevices.create(tap_name).await
 }
 
-/// Delete TAP device
-///
-/// ## Purpose
-/// Removes a TAP device from the system.
-///
-/// ## Arguments
-/// * `tap_name` - Name of the TAP device to delete
-///
-/// ## Returns
-/// `Ok(())` on success or if device doesn't exist
+/// Delete a TAP device with [`IpTapDevices`]. Succeeds when the device does not exist.
 ///
 /// ## Errors
-/// - [`FirecrackerError::NetworkSetupFailed`]: Deletion failed for existing device
-///
-/// ## Requirements
-/// - **Root privileges** or CAP_NET_ADMIN capability (for existing devices)
-///
-/// ## Side Effects
-/// - Removes TAP device from system
-/// - Any packets in flight are dropped
-/// - Firecracker VMs using this device will lose connectivity
-///
-/// ## Design Notes
-/// - Safe to call on non-existent devices (returns Ok)
-/// - Should be called in VM cleanup (Drop impl)
+/// - [`FirecrackerError::NetworkSetupFailed`]: deletion of an existing device failed
 ///
 /// ## Example
 /// ```rust,no_run
 /// # use plexspaces_firecracker::network::delete_tap_device;
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// // Delete TAP device (requires root)
 /// delete_tap_device("tap-vm001").await?;
-///
-/// // Safe to call multiple times
-/// delete_tap_device("tap-vm001").await?; // Still Ok(())
 /// # Ok(())
 /// # }
 /// ```
-///
-/// ## Implementation Notes
-/// Uses `ip link delete <tap_name>` or equivalent ioctl.
 pub async fn delete_tap_device(tap_name: &str) -> FirecrackerResult<()> {
-    #[cfg(target_os = "linux")]
-    {
-        // Use `ip tuntap del` command to delete TAP device
-        // Safe to call on non-existent devices (idempotent)
-        let output = tokio::process::Command::new("ip")
-            .args(&["tuntap", "del", "mode", "tap", "name", tap_name])
-            .output()
-            .await
-            .map_err(|e| {
-                FirecrackerError::NetworkSetupFailed(format!(
-                    "Failed to execute 'ip tuntap del': {}",
-                    e
-                ))
-            })?;
-
-        // If device doesn't exist, that's OK (idempotent operation)
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // Ignore "Cannot find device" errors (idempotent)
-            if stderr.contains("Cannot find device")
-                || stderr.contains("does not exist")
-                || stderr.contains("No such device")
-            {
-                return Ok(());
-            }
-            // For other errors, return error (but don't fail if device already gone)
-            return Err(FirecrackerError::NetworkSetupFailed(format!(
-                "Failed to delete TAP device '{}': {}",
-                tap_name, stderr
-            )));
-        }
-
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = tap_name;
-        Err(FirecrackerError::NetworkSetupFailed(
-            "TAP devices are only supported on Linux".to_string(),
-        ))
-    }
+    IpTapDevices.delete(tap_name).await
 }
-
-// ============================================================================
-// Unit Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
-    fn test_generate_tap_name() {
-        // Standard ULID (26 chars)
-        let vm_id = "01HQXXXXXXXXXXXXXXXXXXXX";
-        let tap_name = generate_tap_name(vm_id);
-        assert_eq!(tap_name, "tap-01hqxxxx");
-        assert!(tap_name.len() <= MAX_IFNAME_LEN);
+    fn test_generated_name_is_15_ascii_chars_for_any_id() {
+        for id in [
+            "01HQXXXXXXXXXXXXXXXXXXXX",
+            "",
+            "a",
+            "日本語日本語日本語",
+            "é",
+            &"a".repeat(1000),
+            "../../etc",
+            "UPPER",
+        ] {
+            let name = generate_tap_name(id);
+            assert_eq!(name.len(), MAX_IFNAME_LEN, "{id:?}");
+            assert!(name.starts_with(TAP_PREFIX));
+            assert!(name.is_ascii());
+            assert!(validate_tap_name(&name).is_ok());
+        }
     }
 
     #[test]
-    fn test_tap_name_length_limit() {
-        // Very long VM ID
-        let long_id = "a".repeat(100);
-        let tap_name = generate_tap_name(&long_id);
-        assert!(tap_name.len() <= MAX_IFNAME_LEN);
-        assert_eq!(tap_name, "tap-aaaaaaaa");
+    fn test_generated_name_is_stable() {
+        // The CLI recomputes the name in another process, so the value is pinned.
+        assert_eq!(tap_name_for("vm-1", 0), tap_name_for("vm-1", 0));
+        assert_eq!(generate_tap_name("vm-1"), tap_name_for("vm-1", 0));
+        assert_eq!(stable_hash(b""), stable_hash(b""));
+        assert_eq!(tap_name_for("vm-1", 0), "tap-105246af236");
     }
 
     #[test]
-    fn test_tap_name_short_vm_id() {
-        // Short VM ID (less than 8 chars)
-        let short_id = "abc";
-        let tap_name = generate_tap_name(short_id);
-        assert_eq!(tap_name, "tap-abc");
-        assert!(tap_name.len() <= MAX_IFNAME_LEN);
+    fn test_ulids_created_together_get_distinct_names() {
+        // Ulids from the same millisecond share their first 10 characters; the old
+        // "first 8 characters" scheme gave all of them one name.
+        let ids: Vec<String> = (0..1000).map(|_| ulid::Ulid::new().to_string()).collect();
+        let names: HashSet<String> = ids.iter().map(|id| generate_tap_name(id)).collect();
+        assert_eq!(names.len(), ids.len());
     }
 
     #[test]
-    fn test_tap_name_empty_vm_id() {
-        let tap_name = generate_tap_name("");
-        assert_eq!(tap_name, "tap-");
-        assert!(tap_name.len() <= MAX_IFNAME_LEN);
+    fn test_names_are_distinct_for_ids_that_differ_late_or_by_interface() {
+        let mut names = HashSet::new();
+        for i in 0..1000 {
+            assert!(names.insert(generate_tap_name(&format!("{}{i}", "x".repeat(60)))));
+        }
+        assert_ne!(tap_name_for("vm", 0), tap_name_for("vm", 1));
     }
 
     #[test]
-    fn test_tap_name_lowercase() {
-        let vm_id = "UPPERCASE123";
-        let tap_name = generate_tap_name(vm_id);
-        assert_eq!(tap_name, "tap-uppercas");
-        assert!(tap_name.chars().all(|c| c.is_lowercase() || c == '-'));
+    fn test_validate_tap_name() {
+        for ok in ["tap0", "tap-test001", "a", "123456789012345"] {
+            assert!(validate_tap_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "-h", "1234567890123456", "tap 0", "tap/0", "tap\n", "tapé"] {
+            assert!(
+                matches!(validate_tap_name(bad), Err(FirecrackerError::ConfigurationError(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn test_create_tap_valid_name() {
-        // Valid name should succeed (even without root)
-        let result = create_tap_device("tap-test001").await;
-        // On Linux, this should return Ok (placeholder implementation)
-        // On non-Linux, should error
-        #[cfg(target_os = "linux")]
-        assert!(result.is_ok());
-
-        #[cfg(not(target_os = "linux"))]
-        assert!(result.is_err());
+    async fn test_noop_devices_validate_names_and_succeed_everywhere() {
+        NoopTapDevices.create("tap-ok").await.unwrap();
+        NoopTapDevices.delete("tap-ok").await.unwrap();
+        assert!(NoopTapDevices.create("").await.is_err());
     }
 
     #[tokio::test]
-    async fn test_create_tap_name_too_long() {
-        // Name > 15 chars should error
+    async fn test_ip_devices_refuse_invalid_names_before_running_anything() {
         let long_name = "tap-verylongname123456789";
-        let result = create_tap_device(long_name).await;
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            FirecrackerError::ConfigurationError(_)
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_create_tap_empty_name() {
-        let result = create_tap_device("").await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_delete_tap_nonexistent() {
-        // Should not error (safe to delete non-existent)
-        let result = delete_tap_device("tap-nosuch").await;
-        #[cfg(target_os = "linux")]
-        assert!(result.is_ok());
-
-        #[cfg(not(target_os = "linux"))]
-        assert!(result.is_err());
+        for name in ["", "-h", long_name] {
+            assert!(matches!(
+                IpTapDevices.create(name).await,
+                Err(FirecrackerError::ConfigurationError(_))
+            ));
+            assert!(IpTapDevices.delete(name).await.is_err());
+        }
     }
 }

@@ -29,7 +29,9 @@
 //! - Tracks dependency state transitions (healthy → degraded → unhealthy)
 //! - Provides metrics for dashboard monitoring
 
-use plexspaces_actor::{HealthCheckContext, HealthCheckError, HealthCheckResult, HealthChecker};
+use plexspaces_actor::{
+    check_within_timeout, HealthCheckContext, HealthCheckError, HealthCheckResult, HealthChecker,
+};
 use plexspaces_common::circuit_breaker::CircuitBreaker;
 use plexspaces_proto::circuitbreaker::prv::{
     CircuitBreakerConfig, CircuitBreakerMetrics, CircuitState, FailureStrategy,
@@ -200,8 +202,10 @@ impl HealthChecker for CircuitBreakerHealthChecker {
             )));
         }
 
-        // Circuit allows request - perform actual health check
-        let result = self.checker.check(ctx).await;
+        // The timeout is enforced here, inside the breaker: a caller that cut the future off
+        // from outside would drop it before the failure below is recorded, and a hung
+        // dependency would never open the circuit.
+        let result = check_within_timeout(self.checker.as_ref(), ctx).await;
 
         // Update circuit breaker based on result
         {
@@ -272,6 +276,41 @@ mod tests {
         // This test verifies the API works
         let is_degraded = cb_checker.is_degraded().await;
         assert!(!is_degraded); // PingChecker is non-critical but should succeed
+    }
+
+    /// A critical dependency that never answers.
+    struct HungChecker;
+
+    #[async_trait::async_trait]
+    impl HealthChecker for HungChecker {
+        fn name(&self) -> &str {
+            "hung"
+        }
+
+        fn is_critical(&self) -> bool {
+            true
+        }
+
+        async fn check(&self, _ctx: &HealthCheckContext) -> HealthCheckResult {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_dependency_times_out_inside_the_breaker_and_opens_the_circuit() {
+        let breaker = CircuitBreakerHealthChecker::with_defaults(Arc::new(HungChecker));
+        let ctx = HealthCheckContext::default();
+
+        // The default breaker opens after five consecutive failures.
+        for _ in 0..5 {
+            assert!(!breaker.is_circuit_open().await);
+            let result = breaker.check(&ctx).await;
+            assert!(matches!(result, Err(HealthCheckError::Timeout(_))), "{result:?}");
+        }
+
+        assert!(breaker.is_circuit_open().await, "the timeouts were recorded as failures");
+        let rejected = breaker.check(&ctx).await.unwrap_err();
+        assert!(rejected.to_string().contains("Circuit breaker open"), "{rejected}");
     }
 
     #[tokio::test]

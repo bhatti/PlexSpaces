@@ -14,48 +14,62 @@ This crate implements WASM as the **actor implementation layer** (like AWS Lambd
 - **WASM = Actor Implementation**: WASM modules specify actor business logic, not framework
 - **Code Caching**: WASM modules cached everywhere, only state migrates (10ms vs 500ms)
 - **Polyglot Support**: Rust, JavaScript (Javy), Go (TinyGo), Python (componentize-py)
-- **Capability-Based Security**: WASI + PlexSpaces facets for fine-grained control
-- **Resource Limits**: Memory, fuel (gas), CPU time, stack size
+- **Sandboxing**: a guest can only call the host interfaces the host links, in the tenant and
+  namespace it was deployed with, and `http-fetch` only reaches the service links its
+  application declared (there is no per-actor capability allow-list)
+- **Resource Limits**: Memory, fuel (gas), table size, stack size, and caps on instances,
+  memories and tables per store (see "Limits" below)
 - **32x Memory Efficiency**: 2MB per actor vs JavaNow's 64MB
 
 ## Key Components
 
 ### WasmRuntime
 
-Main runtime for loading and executing WASM modules:
+Main runtime for loading and instantiating WASM modules (`src/runtime.rs`; cheap to clone):
 
 ```rust
+#[derive(Clone)]
 pub struct WasmRuntime {
-    engine: Engine,
-    module_cache: ModuleCache,
-    instance_pool: InstancePool,
+    engine: Engine,                                       // shared wasmtime engine
+    module_cache: Arc<RwLock<ModuleCache>>,               // LRU cache of compiled modules, by hash
+    compile_gates: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>, // one compilation per hash at a time
+    global_reinstantiation_semaphore: Option<Arc<Semaphore>>, // component-model feature: caps concurrent (re)instantiations
+    outbox_scopes: Arc<OutboxScopes>,                     // outbox state per (tenant, namespace)
 }
 ```
 
+`InstancePool` is a separate type that callers can build; the runtime does not own one.
+
 ### HostFunctions
 
-Host functions provided to WASM actors:
+The state behind the host interfaces a guest can call (`src/host_functions.rs`). The identity
+fields are fixed at deploy time and a guest cannot override them; the services are optional
+handles injected at instantiation (a host without a handle answers that interface with an error):
 
 ```rust
 pub struct HostFunctions {
-    send_message: fn(actor_id: &str, message: Vec<u8>) -> Result<()>,
-    spawn_actor: fn(actor_id: &str, behavior: Vec<u8>) -> Result<()>,
-    tuplespace_write: fn(tuple: Vec<u8>) -> Result<()>,
-    tuplespace_read: fn(pattern: Vec<u8>) -> Result<Vec<u8>>,
-    log: fn(level: u32, message: &str) -> Result<()>,
+    pub tenant_id: String,         // from the ApplicationSpec; never taken from the guest
+    pub default_namespace: String,
+    pub node_id: String,           // from NodeConfig; pins a guest's application registrations
+    pub node_grpc_address: String, // the advertised address, from NodeConfig
+    // Optional handles, injected by `instantiate`: message sender, channel service, key-value
+    // store, process-group registry, lock manager, object registry, journal storage, blob
+    // service, elastic pool service, outbound HTTP client, allowed service links, timers.
 }
 ```
 
 ### ResourceLimits
 
-Memory, fuel, CPU time limits for sandboxing:
+Memory, fuel, table and stack limits for sandboxing (the proto message `ResourceLimits`):
 
 ```rust
 pub struct ResourceLimits {
-    pub max_memory_bytes: usize,
+    pub max_memory_bytes: u64,
+    pub max_stack_bytes: u64,
     pub max_fuel: u64,
-    pub max_cpu_time_ms: Option<u64>,
-    pub max_stack_size: usize,
+    pub max_execution_time: Option<Duration>, // not enforced; fuel bounds guest CPU
+    pub max_table_elements: u32,
+    pub max_pooled_instances: u32,            // only used by the unused InstancePool
 }
 ```
 
@@ -64,7 +78,7 @@ pub struct ResourceLimits {
 ### Basic Usage: Load and Execute WASM Module
 
 ```rust
-use plexspaces_wasm_runtime::{WasmRuntime, WasmConfig, ResourceLimits, WasmCapabilities};
+use plexspaces_wasm_runtime::{WasmRuntime, WasmConfig, ResourceLimits};
 
 // Create runtime with default config
 let runtime = WasmRuntime::new().await?;
@@ -80,20 +94,38 @@ let config = WasmConfig {
         max_fuel: 10_000_000_000,            // 10 billion fuel units
         ..Default::default()
     },
-    capabilities: WasmCapabilities {
-        allow_tuplespace: true,
-        allow_send_messages: true,
-        allow_logging: true,
-        ..Default::default()
-    },
+    // Links `host-http.http-fetch` may use: the ones the application declares in
+    // `required_service_links`. The default is none.
+    allowed_service_links: ["payments-api".to_string()].into_iter().collect(),
     ..Default::default()
 };
 
-// Instantiate actor
-let actor_id = "actor-001".to_string();
+// Instantiate actor. Every service handle is optional; a guest that calls an interface
+// whose handle is None gets an error from that call.
+let actor_id = plexspaces_actor::ActorId::new("actor-001", "counter", "my-namespace", "node-1")?;
 let initial_state = vec![]; // Empty state for new actor
-let instance = runtime.instantiate(module, actor_id, &initial_state, config, None).await?;
+let instance = runtime
+    .instantiate(
+        module,
+        actor_id,
+        &initial_state,
+        config, // `durability_enabled` here decides whether the instance checkpoints state
+        None, // channel_service
+        None, // message_sender
+        None, // tuplespace_provider
+        None, // keyvalue_store
+        None, // process_group_registry
+        None, // lock_manager
+        None, // object_registry
+        None, // journal_storage
+        None, // blob_service
+        None, // elastic_pool_service
+        None, // outbound_http_client
+    )
+    .await?;
 ```
+
+The same `WasmConfig` applies through `WasmRuntimeTrait::instantiate` (the ServiceLocator path).
 
 ### Polyglot Support
 
@@ -114,17 +146,131 @@ let py_module = runtime.load_module("py-actor", "1.0.0", &py_wasm_bytes).await?;
 ## Dependencies
 
 This crate depends on:
-- `plexspaces_core`: Common types and errors
-- `plexspaces_actor`: Actor abstraction and behavior trait
-- `plexspaces_tuplespace`: TupleSpace for coordination
+- `plexspaces_proto`, `plexspaces_common`: generated types and shared helpers
+- `plexspaces_actor`: actor abstraction, `ActorId`, and the service traits the host functions call
+- `plexspaces_service_traits`, `plexspaces_tuplespace`, `plexspaces_channel`,
+  `plexspaces_journaling`, `plexspaces_keyvalue`, `plexspaces_blob`: the services behind the host interfaces
 - `wasmtime`: WebAssembly runtime (Component Model support)
 - `wasmtime_wasi`: WASI preview 2 implementation
+
+Channel host calls go through `plexspaces_actor::ChannelService` (types such as `MessageStream`
+come from its re-export, so there is no direct `futures` dependency). They are scoped to the
+tenant/namespace injected at deploy time. Dev-dependencies only: `plexspaces-channel` (the
+tests use the real tenant-scoped `ChannelServiceImpl` rather than mocks that could bypass
+scoping) and `futures` (tests consume topic streams).
+
+Channel semantics for guests: `channel-receive` consumes the message (at-most-once) and
+`timeout-ms = 0` is a non-blocking poll. `channel-ack`, `channel-nack`, `channel-subscribe` and
+`channel-unsubscribe` return a `not-supported` error (counted with
+`outcome="unsupported"` in `plexspaces_wasm_channel_operations_total`) instead of pretending to
+succeed. Calls from a `HostFunctions` without a tenant are rejected by the channel service.
+The channel `RequestContext` and the metric counter handles are built once per actor.
+
+## Tenant scope of host calls
+
+A guest cannot choose its tenant or namespace. Key-value, blob, lock, process-group, registry,
+channel and durability host calls all run in the tenant and namespace injected at deploy time
+(`HostFunctions::request_context`); the `tenant-id` and `namespace` of the WIT `context` argument
+and of registry request messages are ignored, and an instance without a deploy-time tenant is not
+created (`WasmError::InstantiationError`).
+
+The namespace is the application's, shared by all actors of the application: the `host-kv`,
+`host-blob`, `host-locks` and process-group interfaces of the actor-world host use the
+application namespace of the actor id (`ActorId::namespace()`), so keys, blobs and locks are
+**not** private to one actor. An actor that needs private keys prefixes them itself.
+
+Registry calls (`register`, `unregister`, `lookup`, `discover`, `heartbeat`, `lookup-by-alias`)
+always run in the deployed namespace. A request that names another namespace is answered as if
+it named the deployed one (`lookup`, `discover`), and a `register` whose registration names a
+different namespace is refused by the registry; nothing can be read or written across
+namespaces. Messages a guest sends (`send`, `ask`, `forward`, timers, process-group broadcasts,
+shard-group calls) always carry the actor's own id as the sender: a sender id in a guest request
+is overwritten, and `forward`'s `original-sender` is not used as the sender.
+
+## Outbound HTTP (`host-http.http-fetch`)
+
+The guest names a service link, never a URL. Links are node-wide and carry the operator's
+credentials, so an actor may only use the links its application declares in
+`ApplicationSpec.required_service_links`; the application passes them in
+`WasmConfig::allowed_service_links`. An undeclared link, or any link when the application declares
+none, is refused with `service link '<name>' is not declared by this application` before any
+network call. The client (`plexspaces-http-client`) additionally refuses guest headers that the
+host controls (`Host`, `Authorization`, the link's own headers, `Connection`,
+`Transfer-Encoding`, `Content-Length`, other hop-by-hop headers, `X-Forwarded-*`), follows
+redirects only within the link's origin, caps request and response bodies at 16 MiB (the response
+is cut off while streaming, and `Content-Length` is checked first), and rejects a
+`path_and_query` that is longer than 8 KiB, has control characters or climbs out with `..`.
+
+## Limits
+
+| Limit | Value | Where |
+|---|---|---|
+| Module size | 128 MiB (`runtime::MAX_MODULE_BYTES`), `ResourceLimitExceeded` | `load_module` |
+| Module cache | 1000 modules and 1 GiB of source (`module_cache::DEFAULT_MAX_CACHE_BYTES`), least recently used evicted; a hit takes only the read lock | `ModuleCache` |
+| Instances / memories / tables per store | 256 / 128 / 128 (`runtime::MAX_*_PER_STORE`) | `store_limits` |
+| Pending `send_after` timers per actor | 1024 (`MAX_PENDING_TIMERS_PER_ACTOR`) | `HostFunctions::reserve_timer` |
+| `send_after` delay | 24 h (`MAX_TIMER_DELAY_MS`); longer waits use the durable alarm | `HostFunctions::reserve_timer` |
+| Native-world `sleep` / workflow `sleep` | clamped to 60 s (`MAX_GUEST_SLEEP_MS`) | `clamp_guest_sleep_ms` |
+
+Compilation runs on a blocking thread (`spawn_blocking`) and picks `Component::new` or
+`Module::new` from the binary's header instead of trying a module first.
+
+## Durable alarms
+
+`alarm-set` stores the alarm as the reserved reminder `__alarm__` (time validated with
+`plexspaces_journaling::validate_fire_time`) and wakes the node's `ReminderService`
+(`WasmConfig::reminder_wake`), which is the only deliverer: at-least-once, with no per-alarm
+timer task. `alarm-get` reports the lease expiry while a delivery is in flight.
+
+## Outbox (`outbox-dispatch`, `outbox-status`)
+
+Guest dispatches go through one AIMD concurrency limiter per tenant/namespace
+(`OutboxScopes`, owned by the `WasmRuntime`; at most 1024 scopes, least recently used idle scope
+evicted first). `RESOURCE_EXHAUSTED` from the target halves the limit and is retried with
+exponential backoff (`RetryPolicy`, default 3 retries); a saturated limiter is waited on with the
+same backoff; every other delivery error is permanent: the message is rejected without retry and
+without changing the limit. Pooled instances have no tenant and cannot dispatch.
+
+Metrics, all labelled with `tenant_id` and `namespace` only:
+
+| Metric | Meaning |
+|---|---|
+| `plexspaces_wasm_outbox_dispatch_total` | Dispatch requests |
+| `plexspaces_wasm_outbox_dispatch_success_total` | Messages delivered |
+| `plexspaces_wasm_outbox_limiter_wait_total` | Waits because the limiter was at capacity |
+| `plexspaces_wasm_outbox_backpressure_total` | `RESOURCE_EXHAUSTED` rejections from targets |
+| `plexspaces_wasm_outbox_status_total` | `outbox-status` calls |
+
+The limiter itself also emits the channel crate's `ConcurrencyLimiter` series (limit, in-flight,
+acquire rejections), scoped the same way.
+
+## Testing rules
+
+Tests follow the rules in [Testing](../../docs/testing.md#test-rules):
+
+- A missing precondition is a hard failure, never an early `return;`. The calculator component is
+  the checked-in `tests/fixtures/calculator_actor.wasm`
+  (`plexspaces_test_utils::fixtures::calculator_wasm_bytes()`), so
+  `tests/suite/{reinstantiation_lock_tests,reinstantiation_tests,wasm_reentrance_safety_tests,
+  wasm_component_integration}.rs` have no skip path: instantiation and message errors and
+  timeouts fail the test. The calculator reports metrics through the host, so those tests
+  install a test-local `MessageSender` that accepts `merge_application_metrics`.
+- Concurrency tests assert observable results (every request gets the sum of its own operands,
+  no Wasmtime concurrent-limit error), not elapsed time.
+- "Nothing woke the service" checks poll `Notify::notified()` once with `now_or_never`, not a 1 ms
+  timeout.
+- Servers bind port 0 (`grpc_integration.rs`); fixed-looking `http://host:8000` strings are
+  never-dialled address values.
+- Error assertions name the error kind or code instead of a bare `is_err()`.
 
 ## Dependents
 
 This crate is used by:
 - `plexspaces_node`: Node spawns WASM actors
-- `plexspaces`: Root crate re-exports WASM runtime
+- `plexspaces_application`: WASM applications
+- `plexspaces_services`: the WASM deployment service
+
+The root `plexspaces` crate does not re-export this runtime.
 
 ## References
 

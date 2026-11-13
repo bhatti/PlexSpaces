@@ -27,13 +27,11 @@
 
 use super::test_actor_helpers::actor_with_default_service_locator;
 use async_trait::async_trait;
-use plexspaces_actor::Actor;
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, ActorError, ActorId, BehaviorError, ExitReason, Message,
+    ActorContext, ActorError, BehaviorError, Message,
 };
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
 use ulid::Ulid;
 
 /// Test actor that fails in init()
@@ -63,28 +61,6 @@ impl plexspaces_actor::Actor for FailingInitActor {
         _msg: Message,
     ) -> Result<(), BehaviorError> {
         Ok(())
-    }
-
-    fn behavior_type(&self) -> plexspaces_actor::BehaviorType {
-        plexspaces_actor::BehaviorType::GenServer
-    }
-}
-
-/// Test actor that panics in message handling
-struct PanickingActor;
-
-#[async_trait]
-impl plexspaces_actor::Actor for PanickingActor {
-    async fn init(&mut self, _ctx: &ActorContext) -> Result<(), ActorError> {
-        Ok(())
-    }
-
-    async fn handle_message(
-        &mut self,
-        _ctx: &ActorContext,
-        _msg: Message,
-    ) -> Result<(), BehaviorError> {
-        panic!("Intentional panic for testing");
     }
 
     fn behavior_type(&self) -> plexspaces_actor::BehaviorType {
@@ -147,8 +123,7 @@ async fn test_registration_after_init_succeeds() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     // Start should succeed (init() succeeds)
@@ -157,9 +132,9 @@ async fn test_registration_after_init_succeeds() {
     // Actor should be in Active state (registration would have happened in ActorFactory)
     let state = actor.state().await;
     assert!(
-        state == plexspaces_actor::ActorState::Active
-            || state == plexspaces_actor::ActorState::Stopping
-            || state == plexspaces_actor::ActorState::Terminated
+        state == plexspaces_actor::ActorState::ActorStateActive
+            || state == plexspaces_actor::ActorState::ActorStateStopping
+            || state == plexspaces_actor::ActorState::ActorStateTerminated
     );
 
     // Cleanup
@@ -181,8 +156,7 @@ async fn test_no_registration_when_init_fails() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     // Start should fail (init() fails)
@@ -192,7 +166,7 @@ async fn test_no_registration_when_init_fails() {
     // Actor should be in Failed state
     let state = actor.state().await;
     assert!(
-        matches!(state, plexspaces_actor::ActorState::Failed(_)),
+        state == plexspaces_actor::ActorState::ActorStateFailed,
         "Actor should be in Failed state when init() fails"
     );
 
@@ -213,12 +187,10 @@ async fn test_unregister_on_stop() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
-    sleep(Duration::from_millis(100)).await;
 
     // Stop actor
     let _ = actor.stop().await;
@@ -226,8 +198,8 @@ async fn test_unregister_on_stop() {
     // Actor should be in Terminated state
     let state = actor.state().await;
     assert!(
-        state == plexspaces_actor::ActorState::Terminated
-            || state == plexspaces_actor::ActorState::Stopping
+        state == plexspaces_actor::ActorState::ActorStateTerminated
+            || state == plexspaces_actor::ActorState::ActorStateStopping
     );
 
     // In ActorFactory, watch_actor_termination() will call unregister_with_cleanup()
@@ -247,20 +219,14 @@ async fn test_unregister_on_natural_termination() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
-    sleep(Duration::from_millis(100)).await;
 
     // Stop actor (simulates natural termination)
-    let _ = actor.stop().await;
-
-    // In ActorFactory, watch_actor_termination() will call unregister_with_cleanup()
-    let result = handle.await;
-    // Result may be Ok (normal termination) or Err (cancelled)
-    // Either way, unregistration should happen
+    actor.stop().await.expect("Actor should stop");
+    handle.await.expect("Actor task should finish");
 }
 
 #[tokio::test]
@@ -276,12 +242,10 @@ async fn test_idempotent_unregistration() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
-    sleep(Duration::from_millis(100)).await;
 
     // Stop actor multiple times (should be idempotent)
     let _ = actor.stop().await;
@@ -291,8 +255,8 @@ async fn test_idempotent_unregistration() {
     // Should not panic or error
     let state = actor.state().await;
     assert!(
-        state == plexspaces_actor::ActorState::Terminated
-            || state == plexspaces_actor::ActorState::Stopping
+        state == plexspaces_actor::ActorState::ActorStateTerminated
+            || state == plexspaces_actor::ActorState::ActorStateStopping
     );
 
     let _ = handle.await;
@@ -312,8 +276,7 @@ async fn test_no_memory_leak_on_init_failure() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     // Start should fail
@@ -322,7 +285,7 @@ async fn test_no_memory_leak_on_init_failure() {
 
     // Actor should be in Failed state (not registered)
     let state = actor.state().await;
-    assert!(matches!(state, plexspaces_actor::ActorState::Failed(_)));
+    assert!(state == plexspaces_actor::ActorState::ActorStateFailed);
 
     // No cleanup needed - actor was never registered
 }

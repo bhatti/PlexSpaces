@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
+)
 
 func TestNormalizeWorkerPayloadUnwrapsNestedPayload(t *testing.T) {
 	payload := normalizeWorkerPayload(map[string]any{
@@ -20,17 +24,15 @@ func TestNormalizeWorkerPayloadUnwrapsNestedPayload(t *testing.T) {
 }
 
 func TestApplyMetricsDeltaAccumulatesCollectiveAndElementMetrics(t *testing.T) {
-	start := map[string]any{
-		"message_count": 0,
-		"error_count":   0,
-		"counter_metrics": map[string]any{
+	start := plexspaces.ApplicationMetrics{
+		CounterMetrics: map[string]uint64{
 			"leader_messages":              0,
 			"worker_messages":              0,
 			"leader_collective_operations": 0,
 			"worker_collective_operations": 0,
 			"worker_element_operations":    0,
 		},
-		"latency_totals_ms": map[string]any{
+		LatencyTotalsMs: map[string]uint64{
 			"leader":              0,
 			"leader.compute":      0,
 			"leader.coordination": 0,
@@ -38,26 +40,19 @@ func TestApplyMetricsDeltaAccumulatesCollectiveAndElementMetrics(t *testing.T) {
 			"worker.compute":      0,
 			"worker.coordination": 0,
 		},
-		"latency_max_ms": map[string]any{
-			"leader": 0,
-			"worker": 0,
-		},
-		"latency_samples": map[string]any{
-			"leader": 0,
-			"worker": 0,
-		},
+		LatencyMaxMs:   map[string]uint64{"leader": 0, "worker": 0},
+		LatencySamples: map[string]uint64{"leader": 0, "worker": 0},
 	}
-	end := map[string]any{
-		"message_count": 5,
-		"error_count":   0,
-		"counter_metrics": map[string]any{
+	end := plexspaces.ApplicationMetrics{
+		MessageCount: 5,
+		CounterMetrics: map[string]uint64{
 			"leader_messages":              2,
 			"worker_messages":              3,
 			"leader_collective_operations": 2,
 			"worker_collective_operations": 3,
 			"worker_element_operations":    99,
 		},
-		"latency_totals_ms": map[string]any{
+		LatencyTotalsMs: map[string]uint64{
 			"leader":              20,
 			"leader.compute":      7,
 			"leader.coordination": 13,
@@ -65,14 +60,8 @@ func TestApplyMetricsDeltaAccumulatesCollectiveAndElementMetrics(t *testing.T) {
 			"worker.compute":      35,
 			"worker.coordination": 5,
 		},
-		"latency_max_ms": map[string]any{
-			"leader": 20,
-			"worker": 40,
-		},
-		"latency_samples": map[string]any{
-			"leader": 1,
-			"worker": 3,
-		},
+		LatencyMaxMs:   map[string]uint64{"leader": 20, "worker": 40},
+		LatencySamples: map[string]uint64{"leader": 1, "worker": 3},
 	}
 
 	nodeMetrics := map[string]map[string]int{}

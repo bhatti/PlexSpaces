@@ -31,3 +31,58 @@ pub mod keyvalue;
 pub mod locks;
 pub mod process_groups;
 pub mod registry;
+
+use serde_json::Value;
+
+use crate::FacetError;
+
+/// Reads the actor's tenant and namespace from a capability facet's attach config.
+///
+/// `FacetContainer::attach_with_tenant_context` injects `_tenant_id` and `_namespace`. Every
+/// capability facet scopes its backend calls with them, so attaching without a tenant is
+/// rejected: `_tenant_id` must be present and non-empty, and `_namespace` must be present (the
+/// empty namespace is a valid namespace).
+///
+/// ## Errors
+/// [`FacetError::InvalidConfig`] naming `facet` and the missing key.
+pub(crate) fn attach_scope(facet: &str, config: &Value) -> Result<(String, String), FacetError> {
+    let key = |name: &str| {
+        config.get(name).and_then(Value::as_str).ok_or_else(|| {
+            FacetError::InvalidConfig(format!(
+                "{facet} needs {name} in its attach config (set by the actor)"
+            ))
+        })
+    };
+    let tenant_id = key("_tenant_id")?;
+    if tenant_id.is_empty() {
+        return Err(FacetError::InvalidConfig(format!(
+            "{facet} needs a non-empty _tenant_id in its attach config"
+        )));
+    }
+    Ok((tenant_id.to_string(), key("_namespace")?.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scope_requires_non_empty_tenant_and_present_namespace() {
+        let ok = attach_scope("F", &json!({"_tenant_id": "t", "_namespace": ""})).unwrap();
+        assert_eq!(ok, ("t".to_string(), String::new()));
+
+        for bad in [
+            json!({}),
+            json!({"_namespace": "ns"}),
+            json!({"_tenant_id": "", "_namespace": "ns"}),
+            json!({"_tenant_id": "t"}),
+            Value::Null,
+        ] {
+            assert!(
+                matches!(attach_scope("F", &bad), Err(FacetError::InvalidConfig(_))),
+                "{bad} must be rejected"
+            );
+        }
+    }
+}

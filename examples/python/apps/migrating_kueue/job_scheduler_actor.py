@@ -76,9 +76,6 @@ class JobSchedulerActor:
         if err and str(err).startswith("ERROR"):
             host.log("warn", f"scheduler KV save failed: {err}")
 
-    def _tenant_ns(self) -> tuple:
-        return ("default", "default")
-
     def _job_kv_key(self, job_id: str) -> str:
         return f"{KV_PREFIX}{job_id}"
 
@@ -115,9 +112,8 @@ class JobSchedulerActor:
         """Allocate next job by priority; use lock for critical section."""
         self._restore_scheduler_state()
         t0 = host.now_ms()
-        tenant, ns = self._tenant_ns()
         holder = host.self_id()
-        lock_res = host.lock_acquire(tenant, ns, holder, LOCK_NAME, 10, 5000)
+        lock_res = host.lock_acquire(holder, LOCK_NAME, 10, 5000)
         if lock_res.startswith("ERROR") or not lock_res:
             return {"ok": False, "error": "lock_acquire failed", "job_id": None}
         try:
@@ -138,16 +134,16 @@ class JobSchedulerActor:
                     self.peak_used_gpus = max(self.peak_used_gpus, self.used_gpus)
                     # Per-job KV must reflect allocated so complete() works after WASM re-instantiation
                     self._put_job_entry(j)
-                    host.lock_release(lock_id, tenant, ns, holder, lock_version)
+                    host.lock_release(lock_id, holder, lock_version)
                     elapsed = host.now_ms() - t0
                     self.total_coord_ms += max(0, elapsed - 5)
                     self.total_compute_ms += 5
                     self._save_scheduler_state()
                     return {"ok": True, "job_id": j["job_id"], "gpu_request": need, "priority": j["priority"]}
-            host.lock_release(lock_id, tenant, ns, holder, lock_version)
+            host.lock_release(lock_id, holder, lock_version)
         except Exception as e:
             try:
-                host.lock_release(LOCK_NAME, tenant, ns, holder, "")
+                host.lock_release(LOCK_NAME, holder, "")
             except Exception:
                 pass
             return {"ok": False, "error": str(e), "job_id": None}

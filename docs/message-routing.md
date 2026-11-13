@@ -26,7 +26,7 @@ This document describes the message routing design for the PlexSpaces actor syst
 
 ## `ActorVisibility` (tell / ask)
 
-Spawn-time `ActorVisibility` on `ActorSpawnSpec` constrains who may tell and ask via `ActorRef`. Call sites pass `RequestContext` into `ActorRef::tell` / `ask`; enforcement uses `enforce_visibility_for_actor_ref_messaging`. `ActorRegistry::tell` / `ask` do not duplicate visibility checks; local delivery goes through registered senders which enforce on send.
+Tenant isolation comes first and does not depend on visibility: a caller in another tenant is refused for every visibility, `PUBLIC` included; only internal contexts and the system scope (an admin context with no tenant, built by node-internal code, never from headers or claims) cross tenants; the admin flag of a tenant-bound caller does not. Spawn-time `ActorVisibility` on `ActorSpawnSpec` then narrows access inside the owner's tenant (`PRIVATE`: the actor's own namespace only; `PUBLIC` and `PROTECTED`: any namespace of the tenant), and constrains who may tell and ask via `ActorRef`. Call sites pass `RequestContext` into `ActorRef::tell` / `ask`; enforcement uses `enforce_visibility_for_actor_ref_messaging`. `ActorRegistry::tell` / `ask` do not duplicate visibility checks; every registry lookup is keyed by the caller's tenant, so another tenant's actor, virtual actor registration or queued message is never reachable, and local delivery goes through registered senders which enforce on send.
 
 ## tell() Pattern
 
@@ -121,14 +121,16 @@ No shared temporary actor object is created — each shard ask has its own onesh
 
 ```
 DashMap<correlation_id: String, PendingAskEntry {
+    tenant_id: String,
     tx: oneshot::Sender<Message>,
     expires_at: Instant,
 }>
 ```
 
 - 16 shards for concurrent writes under high load.
+- At most 10,000 asks per tenant may be in flight (`ActorRegistryError::TooManyAsksInFlight`, `RESOURCE_EXHAUSTED` over gRPC); replies, cancels and expiries free the slots.
 - Background GC task sweeps expired entries every 5 seconds.
-- Metrics: `plexspaces_pending_asks_inflight` (gauge), `plexspaces_pending_asks_expired_total` (counter), `plexspaces_ask_errors_total` labeled by reason (`dispatch`, `timeout`, `channel_closed`).
+- Metrics: `plexspaces_actor_pending_asks_inflight` (gauge), `plexspaces_actor_pending_asks_expired_total` (counter), `plexspaces_actor_ask_errors_total` labeled by `tenant_id`, `namespace` and reason (`dispatch`, `timeout`, `channel_closed`); see [Metrics](metrics.md#message-routing).
 - Configurable default timeout via `PLEXSPACES_ASK_TIMEOUT_MS` env var (default 30s).
 
 ## Temporary Sender ActorId
@@ -152,7 +154,7 @@ The temporary sender is a virtual routing identity — not a live actor. It is a
 
 ## ActorRegistry as Routing Authority
 
-All routing logic is centralized in `ActorRegistry` (`crates/actor/src/actor_registry.rs`):
+All routing logic is centralized in `ActorRegistry` (`crates/actor/src/actor_registry/`):
 
 - **`ActorRegistry::tell(ctx, actor_id, message)`**: Fire-and-forget; local or remote via ActorService gRPC.
 - **`ActorRegistry::ask(ctx, actor_id, message, timeout)`**: Request-reply; uses `PendingAsks` for local, gRPC AskReply for remote.
@@ -213,9 +215,9 @@ Node1                              Node2
 
 All ask() calls include:
 - `tracing::debug!` at dispatch and resolve points (gated).
-- `plexspaces_pending_asks_inflight` gauge: current in-flight asks.
-- `plexspaces_pending_asks_expired_total` counter: GC-swept entries.
-- `plexspaces_ask_errors_total{reason}` counter: errors by reason (dispatch, timeout, channel_closed).
+- `plexspaces_actor_pending_asks_inflight` gauge: current in-flight asks.
+- `plexspaces_actor_pending_asks_expired_total` counter: GC-swept entries.
+- `plexspaces_actor_ask_errors_total{tenant_id,namespace,reason}` counter: errors by reason (dispatch, timeout, channel_closed).
 
 ## References
 

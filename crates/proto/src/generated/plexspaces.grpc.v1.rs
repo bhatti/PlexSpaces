@@ -173,21 +173,22 @@ pub struct MtlsMiddlewareConfig {
 /// Compression middleware configuration
 ///
 /// ## Purpose
-/// Compresses gRPC payloads using gzip or brotli.
+/// Configuration of the `CompressionInterceptor` library placeholder.
 ///
 /// ## Design Notes
-/// - Only compresses if payload size exceeds threshold
-/// - Supports content negotiation (client can disable)
+/// - Interceptors only see request metadata and cannot compress message bodies, so the
+///    interceptor does not compress anything. Real gRPC compression is a transport setting:
+///    see `GrpcCompressionConfig` (`runtime.grpc.compression` in release.yaml).
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompressionMiddlewareConfig {
-    /// Compression algorithm
+    /// Compression algorithm. Not supported by the transport; ignored.
     #[prost(enumeration="CompressionAlgorithm", tag="1")]
     pub algorithm: i32,
-    /// Minimum payload size to compress (bytes)
+    /// Minimum payload size to compress (bytes). Not supported by the transport; ignored.
     #[prost(uint32, tag="2")]
     pub min_size_bytes: u32,
-    /// Compression level (1=fastest, 9=best compression)
+    /// Compression level (1=fastest, 9=best compression). Not supported by the transport; ignored.
     #[prost(int32, tag="3")]
     pub compression_level: i32,
 }
@@ -258,6 +259,10 @@ pub struct JwtClaims {
     /// Admin flag (elevated privileges; bypass namespace filtering when empty namespace)
     #[prost(bool, tag="10")]
     pub is_admin: bool,
+    /// Namespaces of the tenant the token may reach: names or "*" (all). Empty = none. At most 64
+    /// entries, each "*" or a namespace name (see User.allowed_namespaces).
+    #[prost(string, repeated, tag="11")]
+    pub namespaces: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// Authentication middleware configuration
 ///
@@ -273,7 +278,9 @@ pub struct AuthMiddlewareConfig {
     /// Authentication method
     #[prost(enumeration="AuthMethod", tag="1")]
     pub method: i32,
-    /// JWT secret or public key path (for JWT method)
+    /// ES256 (ECDSA P-256) public key used to verify tokens (for JWT method):
+    /// inline PEM (starts with "-----BEGIN") or the path of a PEM file.
+    /// Required for the JWT method; shared secrets are not supported.
     #[prost(string, tag="2")]
     pub jwt_key: ::prost::alloc::string::String,
     /// RBAC policy configuration

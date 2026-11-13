@@ -6,23 +6,29 @@ Comprehensive integration tests for the Dashboard Service that test all dashboar
 
 ## Test File
 
-- `dashboard_integration_tests.rs` - Full integration tests for all dashboard methods
-- `dashboard_service_tests.rs` - Unit tests for dashboard service
+- `suite/dashboard_integration_tests/` - Full integration tests for all dashboard methods, one module per concern:
+  `summary_tests`, `nodes_tests`, `applications_tests`, `actors_tests`, `workflows_tests`,
+  `tenant_scope_tests` (tenant isolation), `empty_node_tests`; shared fixtures in `support`
+- `suite/dashboard_wasm_deployment_with_actors_tests.rs` - WASM deployment with actors
+- `all_tests.rs` - the single test binary that includes `suite`
 
 ## Running Tests
 
 ```bash
-# Run all integration tests
-cargo test -p plexspaces-dashboard --test dashboard_integration_tests
+# Run all integration tests (one binary, `all_tests`)
+cargo test -p plexspaces-dashboard --test all_tests
+
+# Run the dashboard integration modules only (name filter)
+cargo test -p plexspaces-dashboard --test all_tests dashboard_integration_tests
 
 # Run specific test
-cargo test -p plexspaces-dashboard --test dashboard_integration_tests test_get_summary_with_single_node
+cargo test -p plexspaces-dashboard --test all_tests test_get_summary_with_single_node
 
 # Run with output
-cargo test -p plexspaces-dashboard --test dashboard_integration_tests -- --nocapture
+cargo test -p plexspaces-dashboard --test all_tests -- --nocapture
 
 # Run single-threaded (recommended to avoid port conflicts)
-cargo test -p plexspaces-dashboard --test dashboard_integration_tests -- --test-threads=1
+cargo test -p plexspaces-dashboard --test all_tests -- --test-threads=1
 ```
 
 ## Test Coverage
@@ -70,6 +76,24 @@ cargo test -p plexspaces-dashboard --test dashboard_integration_tests -- --test-
 - `create_test_node(node_id)` - Creates a test node with all services initialized
 - `create_dashboard_service(node)` - Creates dashboard service from a node
 - `register_application(node, name, version)` - Registers a mock application
+
+### WASM Deployment Tests
+
+`suite/dashboard_wasm_deployment_with_actors_tests.rs` has two tests, both
+`#[ignore = "expensive full WASM deployment integration test; run explicitly"]`; run them with
+`cargo test -p plexspaces-dashboard --test all_tests -- --ignored wasm_deployment_with`. Both
+together finished in about 19 s in the last run. The `zip` dev-dependency builds the deploy
+archive.
+
+- The node is built with `with_auth_disabled()` on its own `TestDb`, listens on a port from
+  `reserve_free_port()` (gRPC and HTTP share it) and is started with `Node::wait_ready`.
+- A failed deploy or request fails the test; there is no skip path.
+- `test_wasm_deployment_with_applicationspec_creates_actors` deploys an `ApplicationSpec` with
+  two `test_wasm_actor` workers over gRPC and asserts `actors_by_type["test_wasm_actor"] == 2` on
+  the home and node summaries, both workers in `GetActors`, and a clean `node.shutdown`.
+- `test_dashboard_wasm_deployment_flow` builds an `app_file` zip (`app.wasm`, no config) in the
+  test, deploys it over HTTP, then checks the dashboard application list, `actors_by_type`
+  (`calculator_wasm`) and the node and home summaries.
 
 ## Validation
 

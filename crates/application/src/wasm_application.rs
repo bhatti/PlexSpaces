@@ -41,7 +41,6 @@ use plexspaces_actor::{
     wasm_worker_actor_type_from_application_name, ActorError, ActorId, BehaviorError, BehaviorType,
     RequestContextExt,
 };
-use plexspaces_common::dialable_node_address;
 use plexspaces_proto::application::v1::ApplicationSpec;
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::supervision::v1::SupervisorSpec;
@@ -79,6 +78,16 @@ pub(crate) fn try_msg_type_from_payload(payload: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether `message` is the node's reminder dispatcher delivering a due durable alarm, which is
+/// stored as the reserved reminder [`plexspaces_wasm_runtime::ALARM`].
+fn is_alarm_fired(message: &Message) -> bool {
+    message.message_type == "ReminderFired"
+        && message
+            .headers
+            .get("reminder_name")
+            .is_some_and(|name| name == plexspaces_wasm_runtime::ALARM)
 }
 
 /// WASM actor behavior that wraps a WasmInstance
@@ -128,28 +137,37 @@ impl Actor for WasmActorBehavior {
             message.sender_id.as_str()
         };
 
+        // A due durable alarm is delivered by the node's reminder dispatcher as a `ReminderFired`
+        // for the reserved reminder; guests get the alarm message type with no payload, exactly
+        // as from the in-process alarm timer.
+        let is_alarm = is_alarm_fired(&message);
+
         // Determine message type for WASM dispatch (handler name or transport):
         // 1. Application msg_type from JSON payload (e.g. "ingest") so SDK can dispatch
         // 2. X-Message-Type header (from HTTP gateway)
         // 3. Envelope message_type ("cast"/"call") - POST=cast (tell), GET/ask=call
         // 4. Default "cast" so tell-style POST delivery remains fire-and-forget
-        let message_type: String = try_msg_type_from_payload(&message.payload)
-            .or_else(|| {
-                message
-                    .headers
-                    .get("x-message-type")
-                    .or_else(|| message.headers.get("X-Message-Type"))
-                    .cloned()
-            })
-            .unwrap_or_else(|| message.message_type.clone());
+        let message_type: String = if is_alarm {
+            plexspaces_wasm_runtime::ALARM.to_string()
+        } else {
+            try_msg_type_from_payload(&message.payload)
+                .or_else(|| {
+                    message
+                        .headers
+                        .get("x-message-type")
+                        .or_else(|| message.headers.get("X-Message-Type"))
+                        .cloned()
+                })
+                .unwrap_or_else(|| message.message_type.clone())
+        };
         let message_type = if message_type.is_empty() {
             "cast".to_string()
         } else {
             message_type
         };
 
-        // Use message payload directly
-        let payload = message.payload.clone();
+        // Use message payload directly (an alarm carries none)
+        let payload = if is_alarm { Vec::new() } else { message.payload.clone() };
 
         // Clone Arc before await to ensure Send
         let instance = self.instance.clone();
@@ -277,10 +295,11 @@ impl Actor for WasmActorBehavior {
                             .await;
                     }
                 }
-                Err(BehaviorError::ProcessingError(format!(
-                    "WASM handle_message failed: {}",
-                    e
-                )))
+                let failure = format!("WASM handle_message failed: {e}");
+                if e.poisons_instance() {
+                    return Err(BehaviorError::InstancePoisoned(failure));
+                }
+                Err(BehaviorError::ProcessingError(failure))
             }
         }
     }
@@ -414,6 +433,23 @@ impl WasmApplication {
         self.spec.as_ref()
     }
 
+    /// Names of the service links the application declared in `required_service_links`.
+    ///
+    /// ## Purpose
+    /// The only links its actors' `http-fetch` may use; an application without a spec, or one
+    /// that declares none, may use no link.
+    pub fn allowed_service_links(&self) -> std::collections::HashSet<String> {
+        self.spec
+            .as_ref()
+            .map(|spec| {
+                spec.required_service_links
+                    .iter()
+                    .map(|requirement| requirement.link_name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Get environment variables from application spec
     ///
     /// ## Purpose
@@ -434,9 +470,23 @@ impl WasmApplication {
     /// Called by ApplicationManager before start() to set tenant_id/namespace from API request.
     /// These values are used when spawning actors, which always receive canonical ActorIds.
     ///
+    /// ## Errors
+    /// `ConfigError` when `tenant_id` is empty: every deployment belongs to a tenant, so an
+    /// application without one never starts.
+    ///
     /// ## Panics
     /// Debug-asserts that namespace is non-empty (required for WASM deployment).
-    pub async fn set_tenant_namespace(&self, tenant_id: String, namespace: String) {
+    pub async fn set_tenant_namespace(
+        &self,
+        tenant_id: String,
+        namespace: String,
+    ) -> Result<(), ApplicationError> {
+        if tenant_id.is_empty() {
+            return Err(ApplicationError::ConfigError(format!(
+                "application '{}' needs a tenant to deploy under",
+                self.name
+            )));
+        }
         debug_assert!(
             !namespace.is_empty(),
             "namespace must not be empty for WASM deployment"
@@ -449,6 +499,23 @@ impl WasmApplication {
         }
         *self.tenant_id.write().await = tenant_id;
         *self.namespace.write().await = namespace;
+        Ok(())
+    }
+
+    /// The tenant and namespace set at registration.
+    ///
+    /// # Errors
+    /// `ConfigError` when no tenant was set, i.e. the application was started without being
+    /// registered under one.
+    async fn deploy_scope(&self) -> Result<(String, String), ApplicationError> {
+        let tenant_id = self.tenant_id.read().await.clone();
+        if tenant_id.is_empty() {
+            return Err(ApplicationError::ConfigError(format!(
+                "application '{}' has no tenant; register it with a request context first",
+                self.name
+            )));
+        }
+        Ok((tenant_id, self.namespace.read().await.clone()))
     }
 
     /// Create a WASM instance for behavior registration
@@ -470,6 +537,7 @@ impl WasmApplication {
         shared_timer_pool: Option<Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>>,
         tenant_id: String,
         default_namespace: String,
+        allowed_service_links: std::collections::HashSet<String>,
     ) -> Result<Arc<WasmInstance>, ApplicationError> {
         // Get ServiceLocator from node
         let service_locator = node
@@ -484,11 +552,17 @@ impl WasmApplication {
             .map_err(|e| ApplicationError::Other(format!("Failed to extract WasmModule: {}", e)))?;
 
         // Wire up all services (reused from build_wasm_actor)
-        use crate::service_wrappers::ChannelServiceWrapper;
-        use plexspaces_actor::ChannelService;
-        let channel_service: Arc<dyn ChannelService> = Arc::new(ChannelServiceWrapper::new());
+        // The node-wide channel service isolates channels by the tenant/namespace the WASM
+        // host functions pass with every call (the instance's injected tenant, never the guest's).
+        let channel_service = service_locator.get_channel_service().await.ok_or_else(|| {
+            ApplicationError::Other("ChannelService not registered on the node".to_string())
+        })?;
 
-        let tuplespace_provider = service_locator.get_tuplespace_provider().await;
+        let tuplespace_provider: Option<Arc<dyn plexspaces_actor::TupleSpaceProvider>> =
+            service_locator
+                .get_tuplespace_factory()
+                .await
+                .map(|factory| factory.space(&tenant_id, &default_namespace) as _);
         let object_registry = service_locator.get_object_registry().await;
         let lock_manager = service_locator.get_lock_manager().await;
 
@@ -522,37 +596,35 @@ impl WasmApplication {
         let blob_service = node.blob_service().await;
 
         // Get KeyValueStore from ServiceLocator (needed for kv_get/kv_put)
-        let keyvalue_store: Option<Arc<dyn plexspaces_actor::KeyValueStore>> =
+        let keyvalue_store: Option<Arc<dyn plexspaces_common::KeyValueStore>> =
             service_locator.get_keyvalue_store().await;
 
         // Get ProcessGroupRegistry from ServiceLocator (registered during node startup from shared KeyValueStore)
-        // Stored as Arc<dyn Any> to avoid cross-crate trait dependency; downcast by the runtime
-        let process_group_registry: Option<Arc<dyn std::any::Any + Send + Sync>> =
-            service_locator.get_process_group_registry().await;
+        // The runtime takes it type-erased and downcasts it (see wasm-runtime TODO).
+        let process_group_registry: Option<Arc<dyn std::any::Any + Send + Sync>> = service_locator
+            .get_process_group_registry()
+            .await
+            .map(|registry| registry as Arc<dyn std::any::Any + Send + Sync>);
 
         let module_any: Arc<dyn std::any::Any + Send + Sync> = module.clone();
 
-        let node_grpc_address = service_locator
+        // Without a node config both stay empty and a guest's application registration fails.
+        let (node_id, node_grpc_address) = service_locator
             .get_node_config()
             .await
-            .map(|c| {
-                if !c.grpc_address.is_empty() {
-                    dialable_node_address(&c.grpc_address)
-                } else if !c.listen_addr.is_empty() {
-                    dialable_node_address(&c.listen_addr)
-                } else {
-                    String::new()
-                }
-            })
+            .map(|c| (c.id.clone(), plexspaces_common::advertised_grpc_address(&c)))
             .unwrap_or_default();
 
         // Derive WasmConfig from spec.facets — durability enabled when spec carries a durability facet.
         let wasm_config = plexspaces_wasm_runtime::WasmConfig {
             durability_enabled: spec.facets.iter().any(|f| f.r#type == "durability"),
             shared_timer_pool,
-            tenant_id,
+            tenant_id: tenant_id.clone(),
             default_namespace,
+            allowed_service_links,
+            node_id,
             node_grpc_address,
+            reminder_wake: service_locator.get_reminder_wake_handle().await,
             ..Default::default()
         };
         let config_any: Arc<dyn std::any::Any + Send + Sync> = Arc::new(wasm_config);
@@ -564,6 +636,7 @@ impl WasmApplication {
                     Arc::new(crate::wasm_message_sender::ActorServiceMessageSender::new(
                         actor_service,
                         service_locator.clone(),
+                        tenant_id.clone(),
                     ));
                 Some(Arc::new(sender) as Arc<dyn std::any::Any + Send + Sync>)
             } else {
@@ -699,6 +772,7 @@ impl WasmApplication {
         let tenant_id = self.tenant_id.read().await.clone();
 
         let shared_timer_pool = self.shared_timer_pool.clone();
+        let allowed_service_links = self.allowed_service_links();
 
         // Convert each ChildSpec to an ActorSpawnSpec so the BehaviorRegistry closure
         // captures a single, self-contained spawn spec rather than raw ChildSpec entries.
@@ -764,9 +838,10 @@ impl WasmApplication {
                 config: None,
                 ..Default::default()
             };
-            let _ =
-                plexspaces_actor::register_virtual_actor_definition(&service_locator, spawn_spec)
+            if let Some(manager) = service_locator.virtual_actor_manager().await {
+                let _ = plexspaces_actor::register_virtual_actor_definition(&manager, spawn_spec)
                     .await;
+            }
         }
 
         for (behavior_class, behavior_spawn_specs) in spawn_specs_by_behavior_class {
@@ -777,6 +852,7 @@ impl WasmApplication {
             let shared_timer_pool_clone = shared_timer_pool.clone();
             let tenant_id_clone = tenant_id.clone();
             let namespace_clone = namespace.clone();
+            let allowed_service_links_clone = allowed_service_links.clone();
 
             // Register async behavior constructor (factory key == behavior class == ActorId.actor_type segment).
             let behavior_class_for_error = behavior_class.clone();
@@ -791,6 +867,7 @@ impl WasmApplication {
                     let timer_pool = shared_timer_pool_clone.clone();
                     let tenant_id_cap = tenant_id_clone.clone();
                     let namespace_cap = namespace_clone.clone();
+                    let allowed_service_links_cap = allowed_service_links_clone.clone();
 
                     Box::pin(async move {
                         // Dispatch to the right spec by matching role from the payload.
@@ -863,6 +940,7 @@ impl WasmApplication {
                             Some(timer_pool),
                             tenant_id_cap,
                             namespace_cap,
+                            allowed_service_links_cap,
                         )
                         .await
                         .map_err(|e| {
@@ -948,16 +1026,9 @@ impl WasmApplication {
             return Ok(vec![]);
         }
 
-        // Get tenant_id/namespace from stored values (set during registration)
-        let tenant_id = self.tenant_id.read().await.clone();
-        let namespace = self.namespace.read().await.clone();
-        // Tenant: may fall back to node config when empty. Namespace: must come from request; do not fall back to config.
-        let final_tenant_id = if tenant_id.is_empty() {
-            String::new() // Tenant comes from auth, not config
-        } else {
-            tenant_id
-        };
-        let final_namespace = namespace; // Must come from user request; never substitute with config
+        // Tenant and namespace come from the request that registered the application; neither
+        // falls back to node config.
+        let (final_tenant_id, final_namespace) = self.deploy_scope().await?;
 
         // Leaf worker: behavior class is a slug derived from the app name (not `*Supervisor`,
         // which is reserved for the auto-created root supervisor in `initialize_supervisor_tree`).
@@ -988,6 +1059,7 @@ impl WasmApplication {
             final_tenant_id,
             final_namespace,
             Some(self.shared_timer_pool.clone()),
+            self.allowed_service_links(),
         )
         .await
         {
@@ -1136,7 +1208,8 @@ impl WasmApplication {
         })?;
 
         // Convert proto supervision strategy to Rust enum
-        let strategy = Self::convert_supervision_strategy(supervisor_spec)?;
+        let strategy = SupervisionStrategy::try_from(supervisor_spec)
+            .map_err(|e| ApplicationError::ConfigError(e.to_string()))?;
         let supervisor_namespace = self.namespace.read().await.clone();
 
         // Create root supervisor using factory method
@@ -1158,8 +1231,17 @@ impl WasmApplication {
             ))
         })?
         .to_string();
+        let actor_registry = service_locator
+            .actor_registry()
+            .await
+            .ok_or_else(|| ApplicationError::Other("ActorRegistry not found".to_string()))?;
+        let facet_registry = service_locator
+            .get_facet_registry()
+            .await
+            .ok_or_else(|| ApplicationError::Other("FacetRegistry not found".to_string()))?
+            .inner_clone();
         let (supervisor, mut event_rx) =
-            Supervisor::new(supervisor_id.clone(), strategy, service_locator.clone());
+            Supervisor::new(supervisor_id.clone(), strategy, actor_registry, facet_registry);
 
         tracing::info!(
             application = %self.name,
@@ -1174,15 +1256,7 @@ impl WasmApplication {
             let identity = crate::child_spec_util::require_child_identity(child)?;
             {
                 {
-                    // Get tenant_id/namespace from stored values. Tenant comes from auth, not config.
-                    let tenant_id = self.tenant_id.read().await.clone();
-                    let namespace = self.namespace.read().await.clone();
-                    let final_tenant_id = if tenant_id.is_empty() {
-                        String::new() // Tenant comes from auth, not config
-                    } else {
-                        tenant_id
-                    };
-                    let final_namespace = namespace; // Must come from user request; never substitute with config
+                    let (final_tenant_id, final_namespace) = self.deploy_scope().await?;
 
                     // Create ChildSpec with factory function for WASM actor
                     let child_spec = Self::create_wasm_actor_child_spec(
@@ -1193,6 +1267,7 @@ impl WasmApplication {
                         final_tenant_id.clone(),
                         final_namespace.clone(),
                         Some(self.shared_timer_pool.clone()),
+                        self.allowed_service_links(),
                     )?;
 
                     // Add child to supervisor
@@ -1264,53 +1339,6 @@ impl WasmApplication {
         Ok(actor_ids)
     }
 
-    /// Convert proto SupervisionStrategy to Rust SupervisionStrategy
-    fn convert_supervision_strategy(
-        supervisor_spec: &SupervisorSpec,
-    ) -> Result<SupervisionStrategy, ApplicationError> {
-        use plexspaces_proto::supervision::v1::SupervisionStrategy as ProtoStrategy;
-
-        let max_restarts = supervisor_spec.max_restarts;
-        let within_seconds = supervisor_spec
-            .max_restart_window
-            .as_ref()
-            .map(|d| d.seconds as u64)
-            .unwrap_or(60);
-
-        match supervisor_spec.strategy() {
-            ProtoStrategy::SupervisionStrategyOneForOne
-            | ProtoStrategy::SupervisionStrategyUnspecified => Ok(SupervisionStrategy::OneForOne {
-                max_restarts,
-                within_seconds,
-            }),
-            ProtoStrategy::SupervisionStrategyOneForAll => Ok(SupervisionStrategy::OneForAll {
-                max_restarts,
-                within_seconds,
-            }),
-            ProtoStrategy::SupervisionStrategyRestForOne => Ok(SupervisionStrategy::RestForOne {
-                max_restarts,
-                within_seconds,
-            }),
-            ProtoStrategy::SupervisionStrategySimpleOneForOne => {
-                Ok(SupervisionStrategy::OneForOne {
-                    max_restarts,
-                    within_seconds,
-                })
-            }
-            ProtoStrategy::SupervisionStrategyAdaptive => Ok(SupervisionStrategy::Adaptive {
-                initial_strategy: Box::new(SupervisionStrategy::OneForOne {
-                    max_restarts,
-                    within_seconds,
-                }),
-                learning_rate: supervisor_spec
-                    .adaptive
-                    .as_ref()
-                    .map(|a| a.learning_rate)
-                    .unwrap_or(0.1),
-            }),
-        }
-    }
-
     /// Create a ChildSpec with factory function for WASM actor
     ///
     /// ## Purpose
@@ -1330,6 +1358,7 @@ impl WasmApplication {
         tenant_id: String,
         namespace: String,
         shared_timer_pool: Option<Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>>,
+        allowed_service_links: std::collections::HashSet<String>,
     ) -> Result<ActorChildSpec, ApplicationError> {
         let node_id = node.id().to_string();
         let identity = crate::child_spec_util::require_child_identity(proto_child_spec)?;
@@ -1362,10 +1391,11 @@ impl WasmApplication {
             let tenant_id = tenant_id_clone.clone();
             let namespace = namespace_clone.clone();
             let timer_pool = shared_timer_pool.clone();
+            let allowed_service_links = allowed_service_links.clone();
 
             Box::pin(async move {
                 // Use unified helper that builds Actor with all services
-                let (actor, actor_ref) = Self::build_wasm_actor(
+                let (actor, _) = Self::build_wasm_actor(
                     node,
                     &child_spec,
                     &module_hash,
@@ -1373,11 +1403,12 @@ impl WasmApplication {
                     tenant_id,
                     namespace,
                     timer_pool,
+                    allowed_service_links,
                 )
                 .await
                 .map_err(|e| ActorError::BehaviorError(format!("Factory failed: {}", e)))?;
 
-                Ok(StartedChild::Worker { actor, actor_ref })
+                Ok(StartedChild::Worker { actor: Box::new(actor) })
             })
         });
 
@@ -1436,6 +1467,7 @@ impl WasmApplication {
         tenant_id: String,
         namespace: String,
         shared_timer_pool: Option<Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>>,
+        allowed_service_links: std::collections::HashSet<String>,
     ) -> Result<(plexspaces_actor::ActorInstance, plexspaces_actor::ActorRef), ApplicationError>
     {
         use plexspaces_actor::actor_types::Actor as CoreActor;
@@ -1497,6 +1529,7 @@ impl WasmApplication {
             shared_timer_pool,
             tenant_id.clone(),
             namespace.clone(),
+            allowed_service_links,
         )
         .await?;
         let behavior_kind = parse_behavior_kind(child_spec.behavior_kind.as_deref());
@@ -1508,43 +1541,32 @@ impl WasmApplication {
             is_replaying,
         });
 
-        let mut actor = ActorBuilder::new(behavior)
-            .with_name(canonical_actor_id.name().to_string())
-            .with_namespace(canonical_actor_id.namespace().to_string())
-            .build()
-            .await
-            .map_err(|e| {
-                ApplicationError::ActorSpawnFailed(requested_actor_id.clone(), e.to_string())
-            })?;
-
-        // Get registry for node ID
         let registry = service_locator
             .actor_registry()
             .await
             .ok_or_else(|| ApplicationError::Other("ActorRegistry not found".to_string()))?;
         let local_node_id = registry.local_node_id();
 
-        let actor_id = canonical_actor_id
-            .with_node_id(local_node_id)
-            .map_err(|e| ApplicationError::Other(format!("Invalid actor ID format: {}", e)))?
-            .to_string();
-        let normalized_actor_id = ActorId::from_canonical(&actor_id)
-            .map_err(|e| ApplicationError::Other(format!("Invalid actor ID format: {}", e)))?;
-        actor = actor.with_normalized_id(normalized_actor_id);
-
-        // Update context with proper node ID and tenant_id/namespace from API request
-        // Use tenant_id/namespace from API request (passed as parameters), not "internal"
-        // Clone namespace before moving it (needed later for virtual actor type registration)
+        // Identity and scope come from the API request, not from builder defaults.
         let namespace_for_registration = namespace.clone();
         let tenant_id_for_registration = tenant_id.clone();
-        let actor_context = plexspaces_actor::ActorContext::new(
-            local_node_id.to_string(),
-            tenant_id,
+        let spawn_spec = plexspaces_proto::actor::v1::ActorSpawnSpec {
+            identity: Some(plexspaces_proto::common::v1::ActorIdentity {
+                name: canonical_actor_id.name().to_string(),
+                actor_type: canonical_actor_id.actor_type().to_string(),
+            }),
             namespace,
-            service_locator.clone(),
-            actor.context().config.clone(),
-        );
-        actor = actor.set_context(std::sync::Arc::new(actor_context));
+            tenant_id,
+            ..Default::default()
+        };
+        let actor = ActorBuilder::from_spec(behavior, &spawn_spec)
+            .build(service_locator.clone(), local_node_id)
+            .await
+            .map_err(|e| {
+                ApplicationError::ActorSpawnFailed(requested_actor_id.clone(), e.to_string())
+            })?;
+
+        let actor_id = actor.id().to_string();
 
         // Attach facets from ChildSpec (e.g., LockFacet, RegistryFacet, ProcessGroupFacet, VirtualActorFacet)
         // Facets are attached BEFORE actor.start() so lifecycle hooks work correctly
@@ -1614,26 +1636,29 @@ impl WasmApplication {
         let instance_name = identity.name.clone();
         let namespace_for_type = namespace_for_registration.clone();
         let config_for_type = actor.context().config.clone();
-        let _ = plexspaces_actor::register_virtual_actor_definition(
-            &service_locator,
-            plexspaces_proto::actor::v1::ActorSpawnSpec {
-                identity: Some(plexspaces_proto::common::v1::ActorIdentity {
-                    name: instance_name,
-                    actor_type: actor_type.clone(),
-                }),
-                role: child_spec.role.clone(),
-                namespace: namespace_for_type,
-                tenant_id: tenant_id_for_registration.clone(),
-                visibility: 0,
-                behavior_kind: child_spec.behavior_kind.clone().unwrap_or_default(),
-                args: child_spec.args.clone(),
-                facets: child_spec.facets.clone(),
-                labels: std::collections::HashMap::new(),
-                config: config_for_type,
-                ..Default::default()
-            },
-        )
-        .await;
+        let virtual_actor_manager = service_locator.virtual_actor_manager().await;
+        if let Some(manager) = &virtual_actor_manager {
+            let _ = plexspaces_actor::register_virtual_actor_definition(
+                manager,
+                plexspaces_proto::actor::v1::ActorSpawnSpec {
+                    identity: Some(plexspaces_proto::common::v1::ActorIdentity {
+                        name: instance_name,
+                        actor_type: actor_type.clone(),
+                    }),
+                    role: child_spec.role.clone(),
+                    namespace: namespace_for_type,
+                    tenant_id: tenant_id_for_registration.clone(),
+                    visibility: 0,
+                    behavior_kind: child_spec.behavior_kind.clone().unwrap_or_default(),
+                    args: child_spec.args.clone(),
+                    facets: child_spec.facets.clone(),
+                    labels: std::collections::HashMap::new(),
+                    config: config_for_type,
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
         let virtual_actor_registered = true;
 
         let attached_facet_list = if attached_facet_types.is_empty() {
@@ -1671,7 +1696,7 @@ impl WasmApplication {
         // The journal_storage passed to instantiate() enables WASM host function journaling,
         // which is separate from DurabilityFacet-based replay.
 
-        // Create ActorRef from actor's mailbox and service_locator
+        // Create ActorRef from actor's mailbox and the node's registry
         let normalized_id = actor.id().clone();
         let tenant = actor.context().tenant_id.clone();
         let ns = actor.context().namespace.clone();
@@ -1680,7 +1705,7 @@ impl WasmApplication {
             tenant,
             ns,
             actor.mailbox().clone(),
-            service_locator.clone(),
+            Arc::clone(&registry),
             plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
         );
 
@@ -1700,6 +1725,7 @@ impl WasmApplication {
         tenant_id: String,
         namespace: String,
         shared_timer_pool: Option<Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>>,
+        allowed_service_links: std::collections::HashSet<String>,
     ) -> Result<String, ApplicationError> {
         let (mut actor, _actor_ref) = Self::build_wasm_actor(
             node.clone(),
@@ -1709,6 +1735,7 @@ impl WasmApplication {
             tenant_id.clone(),
             namespace.clone(),
             shared_timer_pool,
+            allowed_service_links,
         )
         .await?;
 
@@ -1765,14 +1792,10 @@ impl WasmApplication {
         // Use default config with reasonable limits
         let config = WasmConfig::default();
 
-        // Create ChannelService for WASM instance
-        use crate::service_wrappers::ChannelServiceWrapper;
-        use plexspaces_actor::ChannelService;
-        let channel_service: Arc<dyn ChannelService> = Arc::new(ChannelServiceWrapper::new());
+        let namespace = self.namespace.read().await.clone();
 
         // Create instance using runtime's instantiate method (trait)
         // Build a valid canonical actor ID for the temporary supervisor-tree-loader instance.
-        let namespace = self.namespace.read().await.clone();
         let namespace = if namespace.is_empty() {
             "default".to_string()
         } else {
@@ -1801,7 +1824,7 @@ impl WasmApplication {
                 temp_actor_id,
                 &[], // No initial state needed
                 config_any,
-                Some(channel_service),
+                None, // No channel service for temporary instance
                 None, // No message sender for temporary instance
                 None, // No tuplespace provider for temporary instance
                 None, // No keyvalue store for temporary instance
@@ -1904,10 +1927,10 @@ impl WasmApplication {
                     )
                 })?;
 
-            // Create RequestContext for stop operation using application's tenant/namespace
-            // Application owns its actors, so it can stop them
             let tenant_id = self.tenant_id.read().await.clone();
             let namespace = self.namespace.read().await.clone();
+            // tenant-source: the application's own tenant and namespace; the application owns its
+            // actors and stops them itself, no caller is involved.
             let ctx = RequestContext::new_without_auth(tenant_id, namespace.clone());
 
             let actor_id_string = actor_id.to_string();
@@ -1987,6 +2010,14 @@ impl WasmApplication {
 impl Application for WasmApplication {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn supervisor_spec(&self) -> Option<&plexspaces_proto::supervision::v1::SupervisorSpec> {
+        self.spec().and_then(|spec| spec.supervisor.as_ref())
+    }
+
+    fn settings(&self) -> crate::ApplicationSettings<'_> {
+        self.spec().map(crate::ApplicationSettings::from_spec).unwrap_or_default()
     }
 
     fn version(&self) -> &str {
@@ -2272,9 +2303,13 @@ impl Application for WasmApplication {
         let service_locator = node
             .service_locator()
             .ok_or_else(|| ApplicationError::Other("ServiceLocator not available".to_string()))?;
-        let tenant_id = self.tenant_id.read().await.clone();
-        let namespace = self.namespace.read().await.clone();
+        let (tenant_id, namespace) = self.deploy_scope().await?;
+        // tenant-source: the application's deploy scope; cleanup of its own state, no caller.
         let ctx = plexspaces_actor::RequestContext::new_without_auth(tenant_id, namespace.clone());
+        // Every cleanup step runs even when an earlier one fails, so a failed journal purge
+        // does not leave registrations or shard groups of a dead application behind. The
+        // failures are reported together at the end.
+        let mut cleanup_errors: Vec<String> = Vec::new();
 
         let mut actor_ids = {
             let last_stopped = self.last_stopped_actor_ids.read().await;
@@ -2302,26 +2337,27 @@ impl Application for WasmApplication {
         if !live_actor_ids.is_empty() {
             use plexspaces_actor::ActorFactory;
 
-            let actor_factory: Arc<dyn ActorFactory> =
-                service_locator.get_actor_factory().await.ok_or_else(|| {
-                    ApplicationError::Other(
-                        "ActorFactory not available from ServiceLocator".to_string(),
-                    )
-                })?;
-
-            for actor_id in &live_actor_ids {
-                match actor_factory.stop_actor(&ctx, actor_id).await {
-                    Ok(()) => {
-                        stopped_live_actors += 1;
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            application = %self.name,
-                            namespace = %namespace,
-                            actor_id = %actor_id,
-                            error = %error,
-                            "Failed to stop live actor during undeploy cleanup"
-                        );
+            match service_locator.get_actor_factory().await {
+                None => cleanup_errors
+                    .push("ActorFactory not available from ServiceLocator".to_string()),
+                Some(actor_factory) => {
+                    let actor_factory: Arc<dyn ActorFactory> = actor_factory;
+                    for actor_id in &live_actor_ids {
+                        match actor_factory.stop_actor(&ctx, actor_id).await {
+                            Ok(()) => {
+                                stopped_live_actors += 1;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    application = %self.name,
+                                    namespace = %namespace,
+                                    actor_id = %actor_id,
+                                    error = %error,
+                                    "Failed to stop live actor during undeploy cleanup"
+                                );
+                                cleanup_errors.push(format!("stop actor {actor_id}: {error}"));
+                            }
+                        }
                     }
                 }
             }
@@ -2333,7 +2369,7 @@ impl Application for WasmApplication {
         );
 
         let virtual_cleanup = if let Some(manager) = service_locator.virtual_actor_manager().await {
-            manager.unregister_namespace(&namespace).await
+            manager.unregister_namespace(ctx.tenant_id(), &namespace).await
         } else {
             plexspaces_actor::virtual_actor_manager::VirtualActorNamespaceCleanup::default()
         };
@@ -2348,43 +2384,42 @@ impl Application for WasmApplication {
 
         let mut purged_records = 0_u64;
         if let Some(journal_storage) = service_locator.get_journal_storage().await {
-            for actor_id in &actor_ids {
-                purged_records += journal_storage
-                    .purge_actor(actor_id)
-                    .await
-                    .map_err(|e| ApplicationError::Other(e.to_string()))?;
+            // One scoped purge removes everything of the application's tenant and namespace.
+            // The namespace is the application name and the manager refuses to register a
+            // second application of that name, so no other live application shares it.
+            match journal_storage.purge_namespace(&ctx).await {
+                Ok(purged) => purged_records += purged,
+                Err(e) => cleanup_errors.push(format!("purge journal namespace: {e}")),
             }
-            purged_records += journal_storage
-                .purge_namespace(&namespace)
-                .await
-                .map_err(|e| ApplicationError::Other(e.to_string()))?;
         }
 
         let removed_registrations =
             if let Some(object_registry) = service_locator.get_object_registry().await {
-                object_registry
-                    .unregister_all(&ctx)
-                    .await
-                    .map_err(|e| ApplicationError::Other(e.to_string()))?
+                match object_registry.unregister_all(&ctx).await {
+                    Ok(removed) => removed,
+                    Err(e) => {
+                        cleanup_errors.push(format!("unregister object registry entries: {e}"));
+                        0
+                    }
+                }
             } else {
                 0
             };
 
         // Purge shard groups for this namespace so re-deployment starts with a clean slate.
-        // Shard actor IDs embed "::{namespace}@" in their canonical form, so we match on that.
+        // Groups are scoped to the (tenant, namespace) of `ctx`, so only this app's groups go.
         let purged_shard_groups =
             if let Some(actor_service) = service_locator.get_actor_service().await {
-                actor_service
+                match actor_service
                     .purge_shard_groups_for_namespace(&ctx, &namespace)
                     .await
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(
-                            namespace = %namespace,
-                            error = %e,
-                            "Failed to purge shard groups on undeploy (non-fatal)"
-                        );
+                {
+                    Ok(purged) => purged,
+                    Err(e) => {
+                        cleanup_errors.push(format!("purge shard groups: {e}"));
                         0
-                    })
+                    }
+                }
             } else {
                 0
             };
@@ -2398,10 +2433,20 @@ impl Application for WasmApplication {
             purged_records = purged_records,
             removed_registrations = removed_registrations,
             purged_shard_groups = purged_shard_groups,
+            failed_steps = cleanup_errors.len(),
             "Application undeploy cleanup completed"
         );
 
-        Ok(())
+        if cleanup_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ApplicationError::ShutdownFailed(format!(
+                "undeploy cleanup of application '{}' had {} failed step(s): {}",
+                self.name,
+                cleanup_errors.len(),
+                cleanup_errors.join("; ")
+            )))
+        }
     }
 }
 
@@ -2411,6 +2456,22 @@ mod tests {
     use crate::ApplicationNode;
     use plexspaces_wasm_runtime::WasmRuntime;
     use std::sync::Arc;
+
+    #[test]
+    fn only_the_reserved_reminder_is_an_alarm() {
+        let fired = |message_type: &str, reminder: &str| Message {
+            message_type: message_type.to_string(),
+            headers: std::collections::HashMap::from([(
+                "reminder_name".to_string(),
+                reminder.to_string(),
+            )]),
+            ..Default::default()
+        };
+        assert!(is_alarm_fired(&fired("ReminderFired", "__alarm__")));
+        assert!(!is_alarm_fired(&fired("ReminderFired", "billing")));
+        assert!(!is_alarm_fired(&fired("cast", "__alarm__")));
+        assert!(!is_alarm_fired(&Message::default()));
+    }
 
     #[test]
     fn test_try_msg_type_from_payload_message_type_canonical() {
@@ -2553,6 +2614,128 @@ mod tests {
         assert_eq!(app.version(), "1.0.0");
         assert!(app.spec().is_some());
         assert_eq!(app.spec().unwrap().name, "test-app");
+    }
+
+    #[tokio::test]
+    async fn the_dependencies_of_the_spec_are_the_dependencies_of_the_application() {
+        let runtime = create_test_runtime().await;
+        let app = |spec: Option<ApplicationSpec>| {
+            WasmApplication::new(
+                "app".to_string(),
+                "app".to_string(),
+                "1.0.0".to_string(),
+                "hash".to_string(),
+                runtime.clone(),
+                spec,
+            )
+        };
+        let with_dependencies = ApplicationSpec {
+            name: "app".to_string(),
+            dependencies: vec!["db".to_string(), "cache".to_string()],
+            ..Default::default()
+        };
+
+        assert_eq!(app(Some(with_dependencies)).settings().dependencies, ["db", "cache"]);
+        assert!(
+            app(None).settings().dependencies.is_empty(),
+            "an application without a spec depends on nothing"
+        );
+        assert!(app(None).settings().start_timeout.is_none());
+    }
+
+    #[tokio::test]
+    async fn guests_may_only_use_the_service_links_the_spec_declares() {
+        use plexspaces_proto::application::v1::ApplicationServiceLinkRequirement;
+        let runtime = create_test_runtime().await;
+        let app = |spec: Option<ApplicationSpec>| {
+            WasmApplication::new(
+                "app".to_string(),
+                "app".to_string(),
+                "1.0.0".to_string(),
+                "hash".to_string(),
+                runtime.clone(),
+                spec,
+            )
+        };
+        let declaring = ApplicationSpec {
+            required_service_links: vec![
+                ApplicationServiceLinkRequirement {
+                    link_name: "weather-api".to_string(),
+                    policy_template: None,
+                },
+                ApplicationServiceLinkRequirement {
+                    link_name: "payments-api".to_string(),
+                    policy_template: Some("strict".to_string()),
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            app(Some(declaring)).allowed_service_links(),
+            ["weather-api".to_string(), "payments-api".to_string()]
+                .into_iter()
+                .collect()
+        );
+        assert!(app(Some(ApplicationSpec::default())).allowed_service_links().is_empty());
+        assert!(app(None).allowed_service_links().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_application_needs_a_tenant_to_deploy_under() {
+        let runtime = create_test_runtime().await;
+        let app = WasmApplication::new(
+            "test-app".to_string(),
+            "test-app".to_string(),
+            "1.0.0".to_string(),
+            "hash".to_string(),
+            runtime,
+            None,
+        );
+
+        let error = app.deploy_scope().await.unwrap_err();
+        assert!(matches!(error, ApplicationError::ConfigError(_)), "{error:?}");
+        let error = app
+            .set_tenant_namespace(String::new(), "test-app".to_string())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ApplicationError::ConfigError(_)), "{error:?}");
+        assert!(app.deploy_scope().await.is_err(), "a rejected tenant is not recorded");
+
+        app.set_tenant_namespace("tenant-a".to_string(), "test-app".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            app.deploy_scope().await.unwrap(),
+            ("tenant-a".to_string(), "test-app".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_still_gives_a_wasm_application_the_callers_tenant() {
+        // The WASM branch of `register` is untouched by the native tenant binding
+        use plexspaces_actor::ApplicationManager as _;
+        let runtime = create_test_runtime().await;
+        let app = WasmApplication::new(
+            "wasm-app".to_string(),
+            "wasm-app".to_string(),
+            "1.0.0".to_string(),
+            "hash".to_string(),
+            runtime,
+            None,
+        );
+        let manager = crate::application_manager::ApplicationManagerImpl::new();
+        let ctx = plexspaces_common::RequestContext::new_without_auth(
+            "tenant-w".to_string(),
+            "wasm-app".to_string(),
+        );
+
+        manager.register(&ctx, Box::new(app)).await.unwrap();
+
+        assert_eq!(
+            manager.get_state(&ctx, "wasm-app").await,
+            Some(plexspaces_proto::v1::application::ApplicationState::ApplicationStateCreated)
+        );
     }
 
     #[tokio::test]

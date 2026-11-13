@@ -36,24 +36,28 @@ const DEFAULT_MAX_DELAY_MS: u64 = 30_000;
 const DEFAULT_BACKOFF_MULTIPLIER: f64 = 2.0;
 
 /// Convert a proto Duration to milliseconds.
-pub fn proto_duration_to_ms(d: &prost_types::Duration) -> u64 {
+pub(crate) fn proto_duration_to_ms(d: &prost_types::Duration) -> u64 {
     let s = d.seconds.max(0) as u64;
     let ns = d.nanos.max(0) as u64;
     s.saturating_mul(1000).saturating_add(ns / 1_000_000)
 }
 
 /// Create a proto Duration from milliseconds.
-pub fn ms_to_proto_duration(ms: u64) -> prost_types::Duration {
+pub(crate) fn ms_to_proto_duration(ms: u64) -> prost_types::Duration {
     prost_types::Duration {
         seconds: (ms / 1000) as i64,
         nanos: ((ms % 1000) * 1_000_000) as i32,
     }
 }
 
-/// Compute exponential backoff with full jitter for the given attempt.
+/// Compute exponential backoff with bounded downward jitter for the given attempt.
 ///
-/// Formula: `cap = min(initial * mult^(attempt-1), max_delay)`, then
-/// `sleep = random(0, cap)` when `jitter_ratio > 0`, else `sleep = cap`.
+/// Formula: `cap = min(initial * mult^(attempt-1), max_delay)`, then, with
+/// `ratio = jitter_ratio` clamped to `0..=1`, `sleep = random(cap * (1 - ratio), cap)` when
+/// `ratio > 0`, else `sleep = cap`. The delay never exceeds `cap` and never falls below the
+/// floor `cap * (1 - ratio)` (80 % of `cap` for a ratio of 0.2, not "full jitter" down to
+/// zero); callers may rely on that floor (the workflow runner's resume backoff does). Never
+/// below 1 ms.
 ///
 /// `attempt` is 1-indexed (first retry = 1).
 pub fn compute_backoff(policy: &RetryPolicy, attempt: u32, rng: &mut impl Rng) -> Duration {
@@ -92,32 +96,6 @@ pub fn compute_backoff(policy: &RetryPolicy, attempt: u32, rng: &mut impl Rng) -
         cap
     };
     Duration::from_millis(sleep_ms.max(1))
-}
-
-/// Compute exponential backoff without jitter (deterministic).
-pub fn compute_backoff_no_jitter(policy: &RetryPolicy, attempt: u32) -> Duration {
-    let initial_ms = policy
-        .initial_delay
-        .as_ref()
-        .map(|d| proto_duration_to_ms(d).max(1))
-        .unwrap_or(DEFAULT_INITIAL_DELAY_MS);
-
-    let max_ms = policy
-        .max_delay
-        .as_ref()
-        .map(|d| proto_duration_to_ms(d).max(initial_ms))
-        .unwrap_or(DEFAULT_MAX_DELAY_MS);
-
-    let mult = if policy.backoff_multiplier.is_finite() && policy.backoff_multiplier >= 1.0 {
-        policy.backoff_multiplier
-    } else {
-        DEFAULT_BACKOFF_MULTIPLIER
-    };
-
-    let exp = (attempt as f64).max(1.0);
-    let raw = (initial_ms as f64) * mult.powf(exp - 1.0);
-    let cap = (raw as u64).min(max_ms).max(1);
-    Duration::from_millis(cap)
 }
 
 /// Check whether a retry should be attempted for the given attempt and error.
@@ -171,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_backoff_no_jitter_exponential() {
+    fn test_compute_backoff_exponential_without_jitter() {
         let policy = policy_100ms_30s();
         let mut rng = StdRng::seed_from_u64(42);
         assert_eq!(compute_backoff(&policy, 1, &mut rng).as_millis(), 100);
@@ -208,11 +186,12 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_backoff_no_jitter_fn() {
+    fn test_compute_backoff_doubles_without_jitter() {
+        let mut rng = StdRng::seed_from_u64(42);
         let policy = policy_100ms_30s();
-        assert_eq!(compute_backoff_no_jitter(&policy, 1).as_millis(), 100);
-        assert_eq!(compute_backoff_no_jitter(&policy, 2).as_millis(), 200);
-        assert_eq!(compute_backoff_no_jitter(&policy, 3).as_millis(), 400);
+        assert_eq!(compute_backoff(&policy, 1, &mut rng).as_millis(), 100);
+        assert_eq!(compute_backoff(&policy, 2, &mut rng).as_millis(), 200);
+        assert_eq!(compute_backoff(&policy, 3, &mut rng).as_millis(), 400);
     }
 
     #[test]
@@ -315,7 +294,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_backoff_no_jitter_caps_at_max() {
+    fn test_compute_backoff_caps_at_max_delay() {
+        let mut rng = StdRng::seed_from_u64(42);
         let policy = RetryPolicy {
             max_attempts: 20,
             backoff_multiplier: 2.0,
@@ -323,13 +303,14 @@ mod tests {
             max_delay: Some(ProtoDuration { seconds: 5, nanos: 0 }),
             ..Default::default()
         };
-        assert_eq!(compute_backoff_no_jitter(&policy, 15).as_millis(), 5000);
+        assert_eq!(compute_backoff(&policy, 15, &mut rng).as_millis(), 5000);
     }
 
     #[test]
-    fn test_compute_backoff_no_jitter_defaults() {
+    fn test_compute_backoff_default_policy_is_100ms() {
+        let mut rng = StdRng::seed_from_u64(42);
         let policy = RetryPolicy::default();
-        let d = compute_backoff_no_jitter(&policy, 1);
+        let d = compute_backoff(&policy, 1, &mut rng);
         assert_eq!(d.as_millis(), 100);
     }
 }

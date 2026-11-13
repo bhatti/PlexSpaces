@@ -3,26 +3,11 @@
 //
 // Integration tests for simplified Firecracker deployment
 
-use plexspaces_firecracker::{FirecrackerVm, VmConfig, VmState};
-use std::path::Path;
-
-/// Check if Firecracker prerequisites are available
-fn check_prerequisites() -> bool {
-    Path::new("/usr/bin/firecracker").exists()
-        || std::process::Command::new("firecracker")
-            .arg("--version")
-            .output()
-            .is_ok()
-}
+use plexspaces_firecracker::{FirecrackerError, FirecrackerVm, VmConfig, VmState};
 
 #[tokio::test]
 async fn test_simplified_vm_start_empty() {
-    // Test: Start empty VM (framework only, no app)
-    if !check_prerequisites() {
-        eprintln!("Skipping: Firecracker not available");
-        return;
-    }
-
+    // Test: Create empty VM (framework only, no app); needs no Firecracker binary
     let vm_id = ulid::Ulid::new().to_string();
     let config = VmConfig {
         vm_id: vm_id.clone(),
@@ -31,19 +16,13 @@ async fn test_simplified_vm_start_empty() {
         ..Default::default()
     };
 
-    // Create VM (should succeed even without kernel/rootfs in test mode)
     let result = FirecrackerVm::create(config).await;
     assert!(result.is_ok(), "Should create VM successfully");
 }
 
 #[tokio::test]
 async fn test_simplified_vm_start_with_app() {
-    // Test: Start VM with bundled app (WASM)
-    if !check_prerequisites() {
-        eprintln!("Skipping: Firecracker not available");
-        return;
-    }
-
+    // Test: Create VM with bundled app (WASM) sizing; needs no Firecracker binary
     let vm_id = ulid::Ulid::new().to_string();
     let config = VmConfig {
         vm_id: vm_id.clone(),
@@ -57,13 +36,29 @@ async fn test_simplified_vm_start_with_app() {
 }
 
 #[tokio::test]
-async fn test_vm_lifecycle_simplified() {
-    // Test: Complete lifecycle (create -> boot -> stop)
-    if !check_prerequisites() {
-        eprintln!("Skipping: Firecracker not available");
-        return;
-    }
+async fn test_vm_boot_requires_start_firecracker_first() {
+    let config = VmConfig {
+        vm_id: ulid::Ulid::new().to_string(),
+        vcpu_count: 1,
+        mem_size_mib: 256,
+        ..Default::default()
+    };
 
+    let mut vm = FirecrackerVm::create(config).await.unwrap();
+    assert_eq!(vm.state(), VmState::Created);
+
+    // Booting a VM whose Firecracker process was never started is a state error
+    assert!(matches!(
+        vm.boot().await,
+        Err(FirecrackerError::VmOperationFailed(_))
+    ));
+    assert_eq!(vm.state(), VmState::Created);
+}
+
+#[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
+async fn test_vm_lifecycle_simplified() {
+    // Test: Complete lifecycle (create -> start -> boot -> stop)
     let vm_id = ulid::Ulid::new().to_string();
     let config = VmConfig {
         vm_id: vm_id.clone(),
@@ -73,35 +68,19 @@ async fn test_vm_lifecycle_simplified() {
     };
 
     let mut vm = FirecrackerVm::create(config).await.unwrap();
-
-    // Should be in Created state
     assert_eq!(vm.state(), VmState::Created);
 
-    // Boot VM (if kernel/rootfs available)
-    // Note: This will fail in test environment without actual images
-    // but should not panic
-    let boot_result = vm.boot().await;
-    // Allow failure if images not available
-    if boot_result.is_ok() {
-        // If boot succeeded, verify state
-        assert_eq!(vm.state(), VmState::Running);
+    vm.start_firecracker().await.unwrap();
+    vm.boot().await.unwrap();
+    assert_eq!(vm.state(), VmState::Running);
 
-        // Stop VM
-        let stop_result = vm.stop().await;
-        assert!(stop_result.is_ok(), "Should stop VM successfully");
-    }
+    vm.stop().await.unwrap();
+    assert_eq!(vm.state(), VmState::Stopped);
 }
 
 #[tokio::test]
 async fn test_vm_list_and_status() {
-    // Test: List VMs and get status via gRPC
-    // This tests the gRPC API integration
-    if !check_prerequisites() {
-        eprintln!("Skipping: Firecracker not available");
-        return;
-    }
-
-    // Create a VM
+    // Test: a created VM reports its state
     let vm_id = ulid::Ulid::new().to_string();
     let config = VmConfig {
         vm_id: vm_id.clone(),
@@ -110,21 +89,13 @@ async fn test_vm_list_and_status() {
 
     let vm = FirecrackerVm::create(config).await.unwrap();
 
-    // Verify VM exists (via state)
     assert_eq!(vm.state(), VmState::Created);
-
-    // TODO: Test gRPC ListVms and GetVmState calls
-    // This would require a running node with Firecracker service
 }
 
 #[tokio::test]
+#[ignore = "VM application deployment is not implemented (requires firecracker + /dev/kvm once it is)"]
 async fn test_deploy_app_to_vm() {
     // Test: Deploy WASM app to running VM
-    if !check_prerequisites() {
-        eprintln!("Skipping: Firecracker not available");
-        return;
-    }
-
     let vm_id = ulid::Ulid::new().to_string();
     let config = VmConfig {
         vm_id: vm_id.clone(),
@@ -132,13 +103,9 @@ async fn test_deploy_app_to_vm() {
     };
 
     let mut vm = FirecrackerVm::create(config).await.unwrap();
+    vm.start_firecracker().await.unwrap();
+    vm.boot().await.unwrap();
 
-    // Boot VM
-    let boot_result = vm.boot().await;
-    if boot_result.is_ok() {
-        // TODO: Test DeployApplication RPC
-        // This would deploy a WASM app to the VM
-        // For now, just verify VM is running
-        assert_eq!(vm.state(), VmState::Running);
-    }
+    // TODO: Test DeployApplication once a guest image and agent exist
+    assert_eq!(vm.state(), VmState::Running);
 }

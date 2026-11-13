@@ -173,11 +173,14 @@ class LLMGatewayActor:
             if tools:
                 body["tools"] = tools
 
-            resp = host.http_post(
-                url=f"{self.base_url}/api/chat",
-                body=json.dumps(body),
-                headers={"Content-Type": "application/json"},
-                timeout_ms=30000,
+            # The "ollama" service link (declared in app-config.toml, defined in the release
+            # config) supplies the base URL; only the path is given here.
+            resp = host.http_fetch(
+                "ollama",
+                "POST",
+                "/api/chat",
+                {"Content-Type": "application/json"},
+                json.dumps(body),
             )
 
             if resp.get("status") != 200:

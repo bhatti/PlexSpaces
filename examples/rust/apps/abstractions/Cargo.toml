@@ -29,6 +29,11 @@ serde_json = "1.0"
 tokio = { version = "1.47", features = ["macros", "rt-multi-thread"] }
 tracing = "0.1"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Tests build an ActorContext over TestServiceLocatorStub.
+plexspaces-actor = { path = "../../../../crates/actor", features = ["test-support"] }
+plexspaces-node = { path = "../../../../crates/node" }
+
 [profile.release]
 opt-level = "z"
 lto = true

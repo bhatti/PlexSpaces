@@ -7,6 +7,7 @@
 #[cfg(feature = "sqlite-backend")]
 mod sqlite_tests {
     use plexspaces_facet::Facet;
+    use crate::suite::test_ctx;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_journaling::*;
     use plexspaces_proto::prost_types;
@@ -44,13 +45,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "debug-loop";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -65,7 +67,7 @@ mod sqlite_tests {
                 .await
                 .unwrap();
 
-            let entries_after_before = storage.replay_from(actor_id, 0).await.unwrap();
+            let entries_after_before = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
             println!(
                 "  Entries after before_method: {}",
                 entries_after_before.len()
@@ -78,7 +80,7 @@ mod sqlite_tests {
                 .await
                 .unwrap();
 
-            let entries_after_after = storage.replay_from(actor_id, 0).await.unwrap();
+            let entries_after_after = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
             println!(
                 "  Entries after after_method: {}",
                 entries_after_after.len()
@@ -89,7 +91,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         println!("=== Final check ===");
-        let final_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let final_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Final entries: {}", final_entries.len());
 
         for (i, entry) in final_entries.iter().enumerate() {
@@ -110,13 +112,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "debug-loop-flush";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -136,11 +139,11 @@ mod sqlite_tests {
 
             storage.flush().await.unwrap();
 
-            let entries = storage.replay_from(actor_id, 0).await.unwrap();
+            let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
             println!("Entries after message {}: {}", i, entries.len());
         }
 
-        let final_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let final_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         assert_eq!(final_entries.len(), 10, "Should have 10 entries");
     }
 
@@ -155,13 +158,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "debug-batch";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -180,12 +184,12 @@ mod sqlite_tests {
                 .unwrap();
         }
 
-        let entries_before_flush = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_before_flush = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries before flush: {}", entries_before_flush.len());
 
         storage.flush().await.unwrap();
 
-        let entries_after_flush = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_flush = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after flush: {}", entries_after_flush.len());
 
         assert_eq!(entries_after_flush.len(), 10, "Should have 10 entries");
@@ -206,6 +210,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
@@ -213,11 +218,11 @@ mod sqlite_tests {
 
         println!("=== Step 1: Attach ===");
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
-        let entries_after_attach = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_attach = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after attach: {}", entries_after_attach.len());
 
         println!("=== Step 2: before_method ===");
@@ -226,7 +231,7 @@ mod sqlite_tests {
             .await;
         println!("before_method returned: {:?}", before_result);
 
-        let entries_after_before = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_before = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!(
             "Entries after before_method (before flush): {}",
             entries_after_before.len()
@@ -234,7 +239,7 @@ mod sqlite_tests {
 
         println!("=== Step 3: Flush after before_method ===");
         storage.flush().await.unwrap();
-        let entries_after_before_flush = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_before_flush = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!(
             "Entries after before_method (after flush): {}",
             entries_after_before_flush.len()
@@ -251,7 +256,7 @@ mod sqlite_tests {
             .await;
         println!("after_method returned: {:?}", after_result);
 
-        let entries_after_after = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_after = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!(
             "Entries after after_method (before flush): {}",
             entries_after_after.len()
@@ -259,7 +264,7 @@ mod sqlite_tests {
 
         println!("=== Step 5: Final flush ===");
         storage.flush().await.unwrap();
-        let final_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let final_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Final entries: {}", final_entries.len());
 
         assert_eq!(final_entries.len(), 2, "Should have 2 entries");
@@ -277,13 +282,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage1.clone(), config_to_value(&config), 50);
         let actor_id = "debug-instance";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
         facet
@@ -302,11 +308,11 @@ mod sqlite_tests {
 
         storage1.flush().await.unwrap();
 
-        let entries1 = storage1.replay_from(actor_id, 0).await.unwrap();
+        let entries1 = storage1.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries using storage1: {}", entries1.len());
 
         let storage2 = storage1.clone();
-        let entries2 = storage2.replay_from(actor_id, 0).await.unwrap();
+        let entries2 = storage2.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries using storage2 (clone): {}", entries2.len());
 
         assert_eq!(entries1.len(), 2, "storage1 should see entries");
@@ -324,13 +330,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "debug-transaction";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -339,12 +346,12 @@ mod sqlite_tests {
             .await
             .unwrap();
 
-        let entries_before_flush = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_before_flush = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries before flush: {}", entries_before_flush.len());
 
         storage.flush().await.unwrap();
 
-        let entries_after_flush = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_flush = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after flush: {}", entries_after_flush.len());
 
         facet
@@ -357,12 +364,12 @@ mod sqlite_tests {
             .await
             .unwrap();
 
-        let entries_before_flush2 = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_before_flush2 = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries before flush2: {}", entries_before_flush2.len());
 
         storage.flush().await.unwrap();
 
-        let final_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let final_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Final entries: {}", final_entries.len());
 
         assert_eq!(final_entries.len(), 2, "Should have 2 entries");
@@ -382,13 +389,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet1 = DurabilityFacet::new(storage1.clone(), config_to_value(&config1), 50);
         let actor_id1 = "debug-checkpoint-10";
 
         facet1
-            .on_attach(actor_id1, serde_json::json!({}))
+            .on_attach(actor_id1, crate::suite::attach_config())
             .await
             .unwrap();
         facet1
@@ -406,7 +414,7 @@ mod sqlite_tests {
             .unwrap();
         storage1.flush().await.unwrap();
 
-        let entries1 = storage1.replay_from(actor_id1, 0).await.unwrap();
+        let entries1 = storage1.replay_from(&test_ctx(), actor_id1, 0).await.unwrap();
         println!("Entries with checkpoint_interval=10: {}", entries1.len());
 
         println!("=== Test 2: checkpoint_interval=1000 ===");
@@ -417,13 +425,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet2 = DurabilityFacet::new(storage2.clone(), config_to_value(&config2), 50);
         let actor_id2 = "debug-checkpoint-1000";
 
         facet2
-            .on_attach(actor_id2, serde_json::json!({}))
+            .on_attach(actor_id2, crate::suite::attach_config())
             .await
             .unwrap();
         facet2
@@ -441,7 +450,7 @@ mod sqlite_tests {
             .unwrap();
         storage2.flush().await.unwrap();
 
-        let entries2 = storage2.replay_from(actor_id2, 0).await.unwrap();
+        let entries2 = storage2.replay_from(&test_ctx(), actor_id2, 0).await.unwrap();
         println!("Entries with checkpoint_interval=1000: {}", entries2.len());
 
         assert_eq!(entries1.len(), 2, "checkpoint_interval=10 should work");
@@ -463,6 +472,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         println!("=== Phase 1: Create first facet and write entries ===");
@@ -471,7 +481,7 @@ mod sqlite_tests {
 
         println!("Attaching facet...");
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -498,7 +508,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         println!("=== Phase 2: Verify entries before detach ===");
-        let entries_before = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_before = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries before detach: {}", entries_before.len());
 
         for (i, entry) in entries_before.iter().enumerate() {
@@ -518,7 +528,7 @@ mod sqlite_tests {
         println!("=== Phase 3: Detach ===");
         facet.on_detach(actor_id).await.unwrap();
 
-        let entries_after_detach = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_detach = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after detach: {}", entries_after_detach.len());
         assert_eq!(
             entries_after_detach.len(),
@@ -534,18 +544,19 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
         let mut new_facet =
             DurabilityFacet::new(storage.clone(), config_to_value(&restart_config), 50);
 
         println!("Reattaching facet...");
         new_facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         println!("=== Phase 5: Verify entries after reattach ===");
-        let entries_after = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after reattach: {}", entries_after.len());
 
         for (i, entry) in entries_after.iter().enumerate() {
@@ -590,10 +601,10 @@ mod sqlite_tests {
             ),
         };
 
-        storage1.append_entry(&entry).await.unwrap();
+        storage1.append_entry(&test_ctx(), &entry).await.unwrap();
         storage1.flush().await.unwrap();
 
-        let entries = storage2.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage2.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries from cloned storage: {}", entries.len());
         assert_eq!(entries.len(), 1, "Cloned storage should see entries");
     }
@@ -609,13 +620,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet1 = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "test-seq";
 
         facet1
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -641,7 +653,7 @@ mod sqlite_tests {
 
         storage.flush().await.unwrap();
 
-        let entries1 = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries1 = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after first write: {}", entries1.len());
         assert_eq!(entries1.len(), 6, "Should have 6 entries");
 
@@ -649,7 +661,7 @@ mod sqlite_tests {
 
         let mut facet2 = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         facet2
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -659,7 +671,7 @@ mod sqlite_tests {
             .unwrap();
         storage.flush().await.unwrap();
 
-        let entries2 = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries2 = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after reattach and new write: {}", entries2.len());
 
         if !entries2.is_empty() {
@@ -680,6 +692,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let actor_id = "test-multi";
@@ -689,7 +702,7 @@ mod sqlite_tests {
 
             let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
             facet
-                .on_attach(actor_id, serde_json::json!({}))
+                .on_attach(actor_id, crate::suite::attach_config())
                 .await
                 .unwrap();
 
@@ -713,13 +726,13 @@ mod sqlite_tests {
 
             storage.flush().await.unwrap();
 
-            let entries = storage.replay_from(actor_id, 0).await.unwrap();
+            let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
             println!("Entries after cycle {}: {}", cycle, entries.len());
 
             facet.on_detach(actor_id).await.unwrap();
         }
 
-        let final_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let final_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Final entries: {}", final_entries.len());
         assert_eq!(
             final_entries.len(),
@@ -743,17 +756,18 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "debug-minimal";
 
         println!("=== Step 1: Attach facet ===");
-        let attach_result = facet.on_attach(actor_id, serde_json::json!({})).await;
+        let attach_result = facet.on_attach(actor_id, crate::suite::attach_config()).await;
         println!("Attach result: {:?}", attach_result);
         assert!(attach_result.is_ok(), "Attach should succeed");
 
-        let entries_before = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_before = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries before writing: {}", entries_before.len());
 
         println!("=== Step 2: Write one entry ===");
@@ -767,7 +781,7 @@ mod sqlite_tests {
         println!("before_method result: {:?}", before_result);
         assert!(before_result.is_ok(), "before_method should succeed");
 
-        let entries_after_before = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_before = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!(
             "Entries after before_method: {}",
             entries_after_before.len()
@@ -783,7 +797,7 @@ mod sqlite_tests {
 
         storage.flush().await.unwrap();
 
-        let entries_after = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after after_method: {}", entries_after.len());
 
         for (i, entry) in entries_after.iter().enumerate() {
@@ -817,13 +831,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet1 = DurabilityFacet::new(storage1.clone(), config_to_value(&config1), 50);
         let actor_id1 = "debug-no-replay";
 
         facet1
-            .on_attach(actor_id1, serde_json::json!({}))
+            .on_attach(actor_id1, crate::suite::attach_config())
             .await
             .unwrap();
         facet1
@@ -841,7 +856,7 @@ mod sqlite_tests {
             .unwrap();
         storage1.flush().await.unwrap();
 
-        let entries1 = storage1.replay_from(actor_id1, 0).await.unwrap();
+        let entries1 = storage1.replay_from(&test_ctx(), actor_id1, 0).await.unwrap();
         println!(
             "Entries with replay_on_activation=false: {}",
             entries1.len()
@@ -856,13 +871,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet2 = DurabilityFacet::new(storage2.clone(), config_to_value(&config2), 50);
         let actor_id2 = "debug-with-replay";
 
         facet2
-            .on_attach(actor_id2, serde_json::json!({}))
+            .on_attach(actor_id2, crate::suite::attach_config())
             .await
             .unwrap();
         facet2
@@ -880,7 +896,7 @@ mod sqlite_tests {
             .unwrap();
         storage2.flush().await.unwrap();
 
-        let entries2 = storage2.replay_from(actor_id2, 0).await.unwrap();
+        let entries2 = storage2.replay_from(&test_ctx(), actor_id2, 0).await.unwrap();
         println!("Entries with replay_on_activation=true: {}", entries2.len());
         assert_eq!(entries2.len(), 2, "Should have 2 entries");
     }
@@ -896,22 +912,23 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "debug-sequence";
 
         println!("=== Before attach ===");
-        let entries_before_attach = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_before_attach = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries before attach: {}", entries_before_attach.len());
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
         println!("=== After attach, before write ===");
-        let entries_after_attach = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_attach = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after attach: {}", entries_after_attach.len());
 
         facet
@@ -920,7 +937,7 @@ mod sqlite_tests {
             .unwrap();
 
         println!("=== After before_method ===");
-        let entries_after_before = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_before = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!(
             "Entries after before_method: {}",
             entries_after_before.len()
@@ -941,7 +958,7 @@ mod sqlite_tests {
         storage.flush().await.unwrap();
 
         println!("=== After after_method ===");
-        let entries_after = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries after after_method: {}", entries_after.len());
         for entry in &entries_after {
             println!("Entry sequence: {}", entry.sequence);
@@ -974,11 +991,11 @@ mod sqlite_tests {
             ),
         };
 
-        let seq = storage.append_entry(&entry).await.unwrap();
+        let seq = storage.append_entry(&test_ctx(), &entry).await.unwrap();
         println!("Direct write sequence: {}", seq);
         storage.flush().await.unwrap();
 
-        let entries_direct = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_direct = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries from direct write: {}", entries_direct.len());
         assert_eq!(
             entries_direct.len(),
@@ -994,13 +1011,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id2 = "debug-facet";
 
         facet
-            .on_attach(actor_id2, serde_json::json!({}))
+            .on_attach(actor_id2, crate::suite::attach_config())
             .await
             .unwrap();
         facet
@@ -1018,7 +1036,7 @@ mod sqlite_tests {
             .unwrap();
         storage.flush().await.unwrap();
 
-        let entries_facet = storage.replay_from(actor_id2, 0).await.unwrap();
+        let entries_facet = storage.replay_from(&test_ctx(), actor_id2, 0).await.unwrap();
         println!("Entries from facet write: {}", entries_facet.len());
         assert_eq!(
             entries_facet.len(),
@@ -1038,13 +1056,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "debug-actor-id";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
         facet
@@ -1062,10 +1081,10 @@ mod sqlite_tests {
             .unwrap();
         storage.flush().await.unwrap();
 
-        let all_entries = storage.replay_from("", 0).await;
+        let all_entries = storage.replay_from(&test_ctx(), "", 0).await;
         println!("All entries query result: {:?}", all_entries);
 
-        let entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries for actor_id '{}': {}", actor_id, entries.len());
 
         for entry in &entries {
@@ -1087,13 +1106,14 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         let mut facet = DurabilityFacet::new(storage.clone(), config_to_value(&config), 50);
         let actor_id = "debug-query";
 
         facet
-            .on_attach(actor_id, serde_json::json!({}))
+            .on_attach(actor_id, crate::suite::attach_config())
             .await
             .unwrap();
 
@@ -1112,13 +1132,13 @@ mod sqlite_tests {
             .unwrap();
         storage.flush().await.unwrap();
 
-        let entries_0 = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_0 = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Entries with from_sequence=0: {}", entries_0.len());
 
-        let entries_1 = storage.replay_from(actor_id, 1).await.unwrap();
+        let entries_1 = storage.replay_from(&test_ctx(), actor_id, 1).await.unwrap();
         println!("Entries with from_sequence=1: {}", entries_1.len());
 
-        let stats = storage.get_stats(Some(actor_id)).await.unwrap();
+        let stats = storage.get_stats(&test_ctx(), Some(actor_id)).await.unwrap();
         println!("Stats for actor: total_entries={}", stats.total_entries);
     }
 
@@ -1133,6 +1153,7 @@ mod sqlite_tests {
             cache_side_effects: true,
             compression: CompressionType::CompressionTypeNone as i32,
             state_schema_version: 1,
+            ..Default::default()
         };
 
         println!("=== Creating facet ===");
@@ -1140,13 +1161,13 @@ mod sqlite_tests {
         let actor_id = "debug-step";
 
         println!("=== Step 1: on_attach ===");
-        let attach_result = facet.on_attach(actor_id, serde_json::json!({})).await;
+        let attach_result = facet.on_attach(actor_id, crate::suite::attach_config()).await;
         println!("Attach result: {:?}", attach_result);
 
-        let checkpoint_result = storage.get_latest_checkpoint(actor_id).await;
+        let checkpoint_result = storage.get_latest_checkpoint(&test_ctx(), actor_id).await;
         println!("Checkpoint result: {:?}", checkpoint_result);
 
-        let existing_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let existing_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Existing entries: {}", existing_entries.len());
 
         println!("=== Step 2: before_method ===");
@@ -1155,7 +1176,7 @@ mod sqlite_tests {
             .await;
         println!("Before result: {:?}", before_result);
 
-        let entries_after_before = storage.replay_from(actor_id, 0).await.unwrap();
+        let entries_after_before = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!(
             "Entries after before_method: {}",
             entries_after_before.len()
@@ -1177,7 +1198,7 @@ mod sqlite_tests {
         println!("Flush result: {:?}", flush_result);
 
         println!("=== Step 5: verify entries ===");
-        let final_entries = storage.replay_from(actor_id, 0).await.unwrap();
+        let final_entries = storage.replay_from(&test_ctx(), actor_id, 0).await.unwrap();
         println!("Final entries: {}", final_entries.len());
 
         for (i, entry) in final_entries.iter().enumerate() {

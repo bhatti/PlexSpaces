@@ -70,15 +70,15 @@ pub async fn create_and_register_health_service(
     Arc<PlexSpacesHealthReporter>,
     impl tonic::server::NamedService,
 ) {
-    // Create HealthService with ServiceLocator reference (cast to trait object for PlexSpacesHealthReporter)
+    // The health service is the source of truth for shutdown; its hook raises the locator's flag.
     let config = config.unwrap_or_default();
-    let service_locator: Arc<dyn plexspaces_actor::ServiceLocator> =
-        service_locator_impl.clone() as Arc<dyn plexspaces_actor::ServiceLocator>;
-    let (health_reporter, health_service) =
-        PlexSpacesHealthReporter::with_config_and_service_locator(
-            config,
-            Some(service_locator.clone()),
-        );
+    let locator_for_shutdown = service_locator_impl.clone();
+    let (health_reporter, health_service) = PlexSpacesHealthReporter::with_config_and_shutdown_hook(
+        config,
+        Some(Arc::new(move || {
+            plexspaces_actor::ServiceLocator::request_shutdown(locator_for_shutdown.as_ref())
+        })),
+    );
 
     let health_reporter = Arc::new(health_reporter);
 

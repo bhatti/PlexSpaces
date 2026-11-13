@@ -31,8 +31,9 @@
 //!
 //! ## Running Tests
 //! ```bash
-//! # Run all integration tests (tests will automatically skip if Firecracker is not available)
-//! cargo test -p plexspaces-firecracker --test-threads=1
+//! # These tests are #[ignore]d: they need Firecracker, /dev/kvm and (for TAP) root.
+//! # On a prepared Linux host run them explicitly:
+//! cargo test -p plexspaces-firecracker -- --ignored --test-threads=1
 //!
 //! # Run specific test
 //! cargo test -p plexspaces-firecracker test_vm_lifecycle --test-threads=1
@@ -60,19 +61,18 @@
 //! ```
 //!
 //! ## Design Notes
-//! - Tests automatically skip if Firecracker prerequisites are not available
+//! - Tests that need a real Firecracker are `#[ignore]`d with their requirement, so a run
+//!   reports them as ignored instead of passing without testing anything. Lifecycle logic
+//!   that needs no KVM is tested against the fake Firecracker (`fake_firecracker_tests.rs`)
 //! - Tests run with `--test-threads=1` to avoid socket/resource conflicts
 //! - Tests clean up resources (VMs, TAP devices, sockets) on completion
 //! - Timeout: 30 seconds per test (VMs should boot in < 200ms)
 
-use plexspaces_common::skip_if_unavailable;
-use plexspaces_common::test_helpers::{firecracker_available, firecracker_prerequisites_error};
 use plexspaces_firecracker::{
     create_tap_device, delete_tap_device, generate_tap_name, FirecrackerVm, VmConfig, VmState,
 };
 use std::path::Path;
 use std::time::Duration;
-use tokio::time::sleep;
 
 // ============================================================================
 // VM Lifecycle Tests
@@ -89,18 +89,12 @@ use tokio::time::sleep;
 ///
 /// ## Expected Behavior
 /// - VM transitions: Created → Ready
-/// - Socket file created at /tmp/firecracker-{vm_id}.sock
+/// - Socket file created in the VM's runtime directory (not /tmp)
 /// - Firecracker process running
 /// - Cleanup removes socket and kills process
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_vm_create_and_start_firecracker() {
-    if !firecracker_available() {
-        if let Some(err) = firecracker_prerequisites_error() {
-            eprintln!("Skipping test: {}", err);
-        }
-        return;
-    }
-
     let vm_id = ulid::Ulid::new().to_string();
     let config = VmConfig {
         vm_id: vm_id.clone(),
@@ -129,8 +123,10 @@ async fn test_vm_create_and_start_firecracker() {
         .expect("Failed to start Firecracker");
     assert_eq!(vm.state(), VmState::Ready);
 
-    // Verify socket exists
-    let socket_path = format!("/tmp/firecracker-{}.sock", vm_id);
+    // Verify socket exists, inside the runtime directory and not in /tmp
+    let socket_path = vm.config().socket_path.clone();
+    assert!(!socket_path.starts_with("/tmp/"), "{socket_path}");
+    assert!(socket_path.contains(&vm_id), "{socket_path}");
     assert!(
         Path::new(&socket_path).exists(),
         "Socket not created: {}",
@@ -164,14 +160,8 @@ async fn test_vm_create_and_start_firecracker() {
 /// Note: This tests basic lifecycle (4 states: Create → Start → Boot → Stop)
 /// For full lifecycle with pause/resume, see test_vm_full_lifecycle() in integration_comprehensive.rs
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_vm_basic_lifecycle() {
-    if !firecracker_available() {
-        if let Some(err) = firecracker_prerequisites_error() {
-            eprintln!("Skipping test: {}", err);
-        }
-        return;
-    }
-
     let config = VmConfig {
         vm_id: ulid::Ulid::new().to_string(),
         vcpu_count: 1,
@@ -214,9 +204,6 @@ async fn test_vm_basic_lifecycle() {
         boot_time
     );
 
-    // Let VM run for a moment
-    sleep(Duration::from_millis(100)).await;
-
     // Stop VM
     vm.stop().await.expect("Failed to stop VM");
     assert_eq!(vm.state(), VmState::Stopped);
@@ -234,14 +221,8 @@ async fn test_vm_basic_lifecycle() {
 /// - VM can be resumed from paused state
 /// - State transitions: Running → Paused → Running
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_vm_pause_resume() {
-    if !firecracker_available() {
-        if let Some(err) = firecracker_prerequisites_error() {
-            eprintln!("Skipping test: {}", err);
-        }
-        return;
-    }
-
     let config = VmConfig {
         vm_id: ulid::Ulid::new().to_string(),
         vcpu_count: 1,
@@ -287,14 +268,8 @@ async fn test_vm_pause_resume() {
 /// - VMs don't interfere with each other
 /// - All VMs can boot successfully
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_multiple_vms_concurrent() {
-    if !firecracker_available() {
-        if let Some(err) = firecracker_prerequisites_error() {
-            eprintln!("Skipping test: {}", err);
-        }
-        return;
-    }
-
     let mut vms = Vec::new();
 
     // Create and start 3 VMs
@@ -351,40 +326,26 @@ async fn test_multiple_vms_concurrent() {
 /// ## Requirements
 /// - Root privileges or CAP_NET_ADMIN
 #[tokio::test]
+#[ignore = "requires Linux, `ip`, and root or CAP_NET_ADMIN"]
 async fn test_tap_device_lifecycle() {
-    // This test requires root privileges - skip if not running as root
-    // Check by trying to access a root-only file
-    if std::fs::metadata("/proc/1/root").is_err() && std::env::var("CI").is_err() {
-        eprintln!("Skipping test: requires root privileges");
-        return;
-    }
-    // Generate TAP name
     let vm_id = ulid::Ulid::new().to_string();
     let tap_name = generate_tap_name(&vm_id);
 
-    println!("Creating TAP device: {}", tap_name);
+    create_tap_device(&tap_name)
+        .await
+        .expect("Failed to create TAP device");
+    // Creating twice is idempotent.
+    create_tap_device(&tap_name)
+        .await
+        .expect("Failed to re-create TAP device");
 
-    // Create TAP device
-    match create_tap_device(&tap_name).await {
-        Ok(_) => {
-            println!("TAP device created successfully");
-
-            // TODO: Verify device exists with `ip link show {tap_name}`
-            // (requires implementing actual ioctl in network.rs)
-
-            // Delete TAP device
-            delete_tap_device(&tap_name)
-                .await
-                .expect("Failed to delete TAP device");
-            println!("TAP device deleted successfully");
-
-            // TODO: Verify device doesn't exist
-        }
-        Err(e) => {
-            eprintln!("TAP creation skipped (likely not root): {}", e);
-            // This is expected if not running as root
-        }
-    }
+    delete_tap_device(&tap_name)
+        .await
+        .expect("Failed to delete TAP device");
+    // Deleting twice is idempotent.
+    delete_tap_device(&tap_name)
+        .await
+        .expect("Failed to re-delete TAP device");
 }
 
 /// Test: Delete non-existent TAP device (should not error)
@@ -396,22 +357,12 @@ async fn test_tap_device_lifecycle() {
 /// ## Expected Behavior
 /// - No error when deleting non-existent device
 #[tokio::test]
+#[ignore = "requires Linux, `ip`, and root or CAP_NET_ADMIN"]
 async fn test_tap_device_delete_nonexistent() {
-    // This test requires root privileges - skip if not running as root
-    if std::fs::metadata("/proc/1/root").is_err() && std::env::var("CI").is_err() {
-        eprintln!("Skipping test: requires root privileges");
-        return;
-    }
-    let result = delete_tap_device("tap-nosuch123").await;
-
     // Should succeed even if device doesn't exist
-    match result {
-        Ok(_) => println!("TAP deletion succeeded (idempotent)"),
-        Err(e) => {
-            // May fail if not root, which is acceptable for this test
-            eprintln!("TAP deletion skipped: {}", e);
-        }
-    }
+    delete_tap_device("tap-nosuch123")
+        .await
+        .expect("deleting a missing TAP device is not an error");
 }
 
 // ============================================================================
@@ -487,14 +438,8 @@ async fn test_vm_boot_requires_ready_state() {
 /// - VM boots in < 2 seconds (including all setup)
 /// - Reports actual boot time for monitoring
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_vm_boot_performance() {
-    if !firecracker_available() {
-        if let Some(err) = firecracker_prerequisites_error() {
-            eprintln!("Skipping test: {}", err);
-        }
-        return;
-    }
-
     let config = VmConfig {
         vm_id: ulid::Ulid::new().to_string(),
         vcpu_count: 1,
@@ -562,9 +507,6 @@ fn create_test_config(vm_id: &str) -> VmConfig {
 /// Helper: Cleanup test resources
 #[allow(dead_code)]
 async fn cleanup_test_resources(vm_id: &str) {
-    let socket_path = format!("/tmp/firecracker-{}.sock", vm_id);
-    let _ = tokio::fs::remove_file(socket_path).await;
-
     let tap_name = generate_tap_name(vm_id);
     let _ = delete_tap_device(&tap_name).await;
 }

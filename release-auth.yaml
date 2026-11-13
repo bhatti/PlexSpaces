@@ -1,10 +1,13 @@
-# PlexSpaces Release Configuration - Full Auth (OAuth/OIDC + JWT + mTLS + API Tokens)
+# PlexSpaces Release Configuration - Full Auth (OAuth/OIDC + ES256 JWT + node token over TLS + API Tokens)
 #
 # All secrets are read from environment variables. Never hardcode secrets here.
 # Empty string values in this file trigger env var fallback in the config loader.
 #
 # Required env vars:
-#   PLEXSPACES_JWT_PRIVATE_KEY_FILE - Path to ES256 PEM private key (auto-generated if missing)
+#   PLEXSPACES_JWT_PRIVATE_KEY_FILE - Path to ES256 PEM private key (the file is generated if it does not
+#                                     exist; use the same key on every node). With authentication on, a
+#                                     node with no persistent key (file or PLEXSPACES_JWT_PRIVATE_KEY)
+#                                     refuses to start.
 #   PLEXSPACES_OIDC_CLIENT_ID      - OAuth client ID from your OIDC provider
 #   PLEXSPACES_OIDC_CLIENT_SECRET  - OAuth client secret from your OIDC provider
 #   PLEXSPACES_OIDC_DISCOVERY_URL  - OIDC discovery endpoint (e.g. https://accounts.google.com/.well-known/openid-configuration)
@@ -15,10 +18,13 @@
 #   PLEXSPACES_LISTEN_ADDR         - Listen address (overrides node.listen_addr below)
 #   PLEXSPACES_GRPC_ADDRESS        - gRPC address (overrides runtime.grpc.address below)
 #   PLEXSPACES_OIDC_REDIRECT_URI   - OAuth callback URL (default: /api/v1/auth/oidc/callback)
-#   PLEXSPACES_MTLS_CERT_DIR       - Certificate directory (default: ./certs)
-#   PLEXSPACES_MTLS_CA_CERT        - Path to CA certificate (production)
-#   PLEXSPACES_MTLS_SERVER_CERT    - Path to server certificate (production)
-#   PLEXSPACES_MTLS_SERVER_KEY     - Path to server private key (production)
+#   PLEXSPACES_MTLS_CERT_DIR       - Directory mtls.auto_generate_certs writes development certificates to
+#                                    (default: /app/certs); used only when mtls.cert_dir is blank
+#   PLEXSPACES_MTLS_CA_CERT        - CA certificate for outbound node-to-node TLS (production)
+#   PLEXSPACES_MTLS_SERVER_CERT    - Certificate presented to peers (production)
+#   PLEXSPACES_MTLS_SERVER_KEY     - Its private key (production)
+#                                    (the three paths above fill only what mtls leaves blank)
+# Inbound mTLS is not enforced: the node does not request client certificates.
 #
 # Usage:
 #   export PLEXSPACES_OIDC_CLIENT_ID="your-client-id"
@@ -29,21 +35,26 @@
 
 name: my-cluster
 version: 1.0.0
-description: "PlexSpaces release with full auth (OIDC + JWT + mTLS + API tokens)"
+description: "PlexSpaces release with full auth (OIDC + ES256 JWT + node token over TLS + API tokens)"
 
 node:
   id: my-node
   listen_addr: 0.0.0.0:8091
   cluster_seed_nodes: []
-  wasm_apps_directory: ""
 
 runtime:
+  # Directory of WASM applications to auto-deploy on startup (empty = use the default).
+  wasm_apps_directory: ""
+
   db:
     connection_string: ""
     pool_size: 10
     auto_migrate: true
 
   service_links:
+    # An application can only use the links it declares in [[required_service_links]]. Optional
+    # `allowed_tenants: [acme, globex]` restricts a link to those tenants (checked at deploy and on
+    # every call); empty or absent means every tenant.
     - name: weather-api
       transport: HTTP
       base_url: "https://api.open-meteo.com"
@@ -52,6 +63,16 @@ runtime:
       transport: HTTP
       base_url: "http://localhost:11434"
       publish_to_registry: false
+    # Anthropic API (chat_agent examples); the key is read from ANTHROPIC_API_KEY.
+    - name: llm-link
+      transport: HTTP
+      base_url: "https://api.anthropic.com"
+      publish_to_registry: false
+      api_key_header_name: x-api-key
+      api_key_env_var: ANTHROPIC_API_KEY
+      default_headers:
+        anthropic-version: "2023-06-01"
+        content-type: "application/json"
 
   grpc:
     enabled: true
@@ -59,6 +80,11 @@ runtime:
     max_connections: 100
     keepalive_interval_seconds: 30
     middleware: []
+    # Optional wire compression (default off). Roll out as accept_only on every node first,
+    # then enabled. See docs/installation.md#grpc-compression.
+    # compression:
+    #   mode: accept_only   # off | accept_only | enabled
+    #   algorithm: gzip     # gzip | zstd
 
   blob:
     backend: local
@@ -76,33 +102,49 @@ runtime:
     registry_url: ""
 
   security:
+    # Node-to-node calls carry a node token. It must travel over TLS: set the PLEXSPACES_MTLS_*
+    # variables above for production; without them a node with auth enabled AND cluster_seed_nodes
+    # refuses to start. (A single node with no seed nodes never sends a node token, so it needs
+    # neither TLS nor the opt-in below; calls to other peers are then refused, not sent bare.)
+    # This file is the local development / WASM example test configuration (CLAUDE.md starts a
+    # node with it), so the plaintext opt-in is ON: the node token is then sent to
+    # cluster_seed_nodes only. REMOVE this line for any real deployment and set the
+    # PLEXSPACES_MTLS_* variables instead.
+    allow_insecure_node_transport: true
+
     # ─── JWT (session tokens + validation) ─────────────────────────────
     # ES256 (asymmetric) is preferred. Set private key via env var:
     #   PLEXSPACES_JWT_PRIVATE_KEY       - inline PEM (for Docker/K8s secrets)
-    #   PLEXSPACES_JWT_PRIVATE_KEY_FILE  - path to PEM file (auto-generates if missing)
+    #   PLEXSPACES_JWT_PRIVATE_KEY_FILE  - path to PEM file (generated if missing, but only on a
+    #                                      node without cluster_seed_nodes)
     jwt:
       enable_jwt: true
-      algorithm: "ES256"
-      secret: ""
       private_key_pem: ""                    # → reads PLEXSPACES_JWT_PRIVATE_KEY env var
       private_key_file: ""                   # → reads PLEXSPACES_JWT_PRIVATE_KEY_FILE env var
-      auto_generate_key: true                # Auto-generate ES256 key on first start (dev mode)
-      issuer: "plexspaces"
-      jwks_url: ""                           # Set for external JWKS validation
-      allowed_audiences:
+      auto_generate_key: true                # Only honoured when auth is disabled (ephemeral in-memory key).
+                                             # With auth on, a persistent key (file or PEM above) is required;
+                                             # a missing key FILE is generated and saved by private_key_file
+                                             # only on a node without cluster_seed_nodes; with seed nodes
+                                             # a missing file stops startup (distribute one key instead).
+      issuer: "plexspaces"                   # Not enforced: iss is not checked on validation
+      jwks_url: ""                           # Not enforced: external JWKS validation is not implemented
+      allowed_audiences:                     # Not enforced: aud is not checked on validation
         - "plexspaces-api"
-      tenant_id_claim: "tenant_id"
-      user_id_claim: "sub"
+      # Claim names are fixed (tenant_id, sub); there are no tenant_id_claim/user_id_claim keys.
 
-    # ─── mTLS (node-to-node communication) ─────────────────────────────
+    # ─── mTLS startup check (development certificates) ─────────────────
+    # This block does NOT turn on inbound mTLS (the node never requests client certificates).
+    # enable_mtls: true is also the switch for OUTBOUND TLS, but only once the CA certificate,
+    # certificate and key are named (ca_certificate, client_certificate, client_private_key here,
+    # or the PLEXSPACES_MTLS_CA_CERT, PLEXSPACES_MTLS_SERVER_CERT and PLEXSPACES_MTLS_SERVER_KEY
+    # variables) and exist; with none named the node stays on plaintext. With enable_mtls: true
+    # the node exits at startup unless those files exist, or auto_generate_certs: true makes it
+    # write a development CA and server certificate (ca.crt, ca.key, server.crt, server.key)
+    # into cert_dir. Name them to use them. Use real certificates in production.
     mtls:
       enable_mtls: true
-      auto_generate_certs: true              # Auto-generate for dev; use real certs in prod
-      cert_dir: "./certs"
-      # Production: provide cert paths via env vars or config:
-      # ca_certificate_path: ""              # → reads PLEXSPACES_MTLS_CA_CERT
-      # server_certificate_path: ""          # → reads PLEXSPACES_MTLS_SERVER_CERT
-      # server_key_path: ""                  # → reads PLEXSPACES_MTLS_SERVER_KEY
+      auto_generate_certs: true
+      cert_dir: "./certs"                    # PLEXSPACES_MTLS_CERT_DIR is used only when this is blank
 
     # ─── OAuth/OIDC (browser-based dashboard login) ────────────────────
     # Users authenticate via OIDC provider → PlexSpaces issues a session JWT
@@ -132,8 +174,9 @@ runtime:
       # OIDC groups that grant admin privilege
       admin_groups:
         - "platform-admins"
-      # Fallback tenant when tenant_claim is absent from ID token
-      default_tenant_id: "default"
+      # Fallback tenant when tenant_claim is absent from ID token. Do not use "default": it is
+      # a reserved tenant name when authentication is enabled and is rejected.
+      default_tenant_id: "acme"
 
     # ─── API Tokens (programmatic access) ──────────────────────────────
     # No additional config needed. API tokens (psx_ prefix) are:
@@ -142,7 +185,9 @@ runtime:
     # - Scoped, expirable, revocable
     # - Stored as SHA-256 hash only (plaintext shown once at creation)
 
-    # Auth master switch - NEVER set to true in production
+    # Auth master switch - NEVER set to true in production. With it on, a node listening on a
+    # non-loopback address (this file listens on 0.0.0.0) refuses to start unless
+    # allow_unauthenticated_public_bind: true is also set (see release.yaml).
     disable_auth: false
 
 system_applications: []
@@ -151,6 +196,12 @@ applications: []
 
 env: {}
 
+# Limits nest: global_timeout_seconds bounds the whole shutdown; grace_period_seconds is the
+# budget for stopping the applications; grpc_drain_timeout_seconds caps the wait for in-flight
+# requests after NOT_SERVING. 0 or unset means the default (30 / 25 / 10); grace and drain must
+# not exceed global; the maximum is 3600. An application's own shutdown_timeout_seconds can only
+# shorten its share of the grace period.
 shutdown:
-  graceful_timeout_seconds: 30
-  force_timeout_seconds: 10
+  global_timeout_seconds: 30
+  grace_period_seconds: 25
+  grpc_drain_timeout_seconds: 10

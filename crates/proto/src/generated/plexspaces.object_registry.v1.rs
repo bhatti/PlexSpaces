@@ -269,7 +269,8 @@ pub struct DiscoverRequest {
     pub labels: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     // ==================== HEALTH FILTERING ====================
 
-    /// Filter by health status
+    /// Filter by health status. Equivalent to a one-element `health_statuses`; when both are
+    /// set, an object matches if its status is in the union.
     #[prost(enumeration="HealthStatus", tag="9")]
     pub health_status: i32,
     /// Filter by minimum health age (exclude stale objects)
@@ -280,21 +281,31 @@ pub struct DiscoverRequest {
     pub max_heartbeat_age: ::core::option::Option<::prost_types::Duration>,
     // ==================== PAGINATION ====================
 
-    /// Maximum results per page (default: 100, max: 1000)
+    /// Maximum results per page. 0 selects the default (100); values above 1000 are clamped to
+    /// 1000; a negative value is rejected with INVALID_ARGUMENT.
     #[prost(int32, tag="11")]
     pub page_size: i32,
-    /// Pagination token from previous response (opaque)
+    /// Pagination token from previous response (opaque position marker, not a credential: it
+    /// is checked against the caller's tenant and namespace). Longest token: "v1." plus the hex
+    /// of "<object_type>\0<tenant>\0<namespace>\0<object_id>" with an 11-digit type and three
+    /// 255-byte key fields, i.e. 3 + 2 * (11 + 3 + 3 * 255) = 1561.
     #[prost(string, tag="12")]
     pub page_token: ::prost::alloc::string::String,
     // ==================== SORTING ====================
 
-    /// Sort field (default: "created_at")
-    /// Options: "object_id", "created_at", "updated_at", "last_heartbeat"
+    /// Reserved for a future sort order. Results are always ordered by registry key
+    /// (tenant_id, namespace, object_type, object_id) ascending so that paging is stable; any
+    /// non-empty value is rejected with INVALID_ARGUMENT.
     #[prost(string, tag="13")]
     pub sort_by: ::prost::alloc::string::String,
-    /// Sort order (default: ascending)
+    /// Reserved for a future sort order; true is rejected with INVALID_ARGUMENT.
     #[prost(bool, tag="14")]
     pub descending: bool,
+    // ==================== HEALTH FILTERING (SET) ====================
+
+    /// Filter by any of these health statuses (see `health_status`).
+    #[prost(enumeration="HealthStatus", repeated, packed="false", tag="15")]
+    pub health_statuses: ::prost::alloc::vec::Vec<i32>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -304,10 +315,11 @@ pub struct DiscoverResponse {
     pub request_id: ::prost::alloc::string::String,
     #[prost(message, repeated, tag="2")]
     pub registrations: ::prost::alloc::vec::Vec<ObjectRegistration>,
-    /// Total count of matching objects (before pagination)
+    /// Number of registrations in this page (equals registrations.len()); it is not the number of
+    /// matches across all pages, which is not computed.
     #[prost(int64, tag="3")]
     pub total_count: i64,
-    /// Next page token (empty if no more results)
+    /// Next page token (empty if no more results); same bound as DiscoverRequest.page_token
     #[prost(string, tag="4")]
     pub next_page_token: ::prost::alloc::string::String,
     /// Whether there are more results
@@ -537,35 +549,6 @@ impl HealthStatus {
         }
     }
 }
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
-#[cfg(feature = "grpc")]
 #[cfg(feature = "grpc")]
 include!("plexspaces.object_registry.v1.tonic.rs");
 // @@protoc_insertion_point(module)

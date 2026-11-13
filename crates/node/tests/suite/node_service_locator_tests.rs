@@ -6,11 +6,16 @@
 use plexspaces_actor::ActorRegistry;
 use plexspaces_node::NodeBuilder;
 use std::sync::Arc;
+use plexspaces_test_utils::test_db::TestDb;
 
 #[tokio::test]
 async fn test_node_creates_service_locator() {
+    let test_db = TestDb::new();
     // Test: Node should create ServiceLocator in new()
-    let node = NodeBuilder::new("test-node").build().await;
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
 
     // Verify ServiceLocator exists and can retrieve services
     let service_locator = node.service_locator();
@@ -36,8 +41,12 @@ async fn test_node_creates_service_locator() {
 
 #[tokio::test]
 async fn test_node_registers_actor_registry() {
+    let test_db = TestDb::new();
     // Test: Node should register ActorRegistry in ServiceLocator
-    let node = NodeBuilder::new("test-node").build().await;
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
     let service_locator = node.service_locator();
 
     // Wait for async registration - poll until ActorRegistry is available
@@ -71,11 +80,15 @@ async fn test_node_registers_actor_registry() {
 #[cfg(feature = "firecracker")]
 #[tokio::test]
 async fn test_node_registers_firecracker_service() {
+    let test_db = TestDb::new();
     // Test: Node should register FirecrackerVmServiceWrapper in ServiceLocator when firecracker feature is enabled
     // Note: FirecrackerVmServiceWrapper is created but may not be registered in ServiceLocator
     // (it's used for gRPC server, not necessarily registered as a service)
     // This test verifies the service can be accessed if registered, but doesn't fail if it's not
-    let node = NodeBuilder::new("test-node").build().await;
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
     let service_locator = node.service_locator();
 
     // FIXME: ServiceLocator trait methods get_service and get_service_by_name have Sized bounds
@@ -93,8 +106,12 @@ async fn test_node_registers_firecracker_service() {
 
 #[tokio::test]
 async fn test_node_service_locator_shutdown() {
+    let test_db = TestDb::new();
     // Test: Node shutdown should shutdown ServiceLocator (close gRPC clients)
-    let node = NodeBuilder::new("test-node").build().await;
+    let node = NodeBuilder::new("test-node")
+        .with_shared_db_connection_string(test_db.url())
+        .build()
+        .await;
     let service_locator = node.service_locator();
 
     // Wait for async registration - poll until ActorRegistry is available

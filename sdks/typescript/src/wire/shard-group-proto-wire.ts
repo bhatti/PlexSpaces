@@ -13,6 +13,7 @@ import {
   readLengthDelimited,
   readVarint,
   skipField,
+  WireFormatError,
 } from './proto-wire-common.js';
 
 const enc = new TextDecoder('utf-8', { fatal: false });
@@ -93,7 +94,7 @@ function aggregationStrategyEnum(s: string | undefined): number {
 }
 
 // ---------------------------------------------------------------------------
-// NodePlacement encoder (DataParallelConfig.placement, field 6)
+// NodePlacement encoder (DataParallelConfig.placement, field 5)
 //
 // message NodePlacement {
 //   NodePlacementStrategy strategy = 1;  (varint)
@@ -120,15 +121,14 @@ function encodeNodePlacement(placement: Record<string, unknown>): Uint8Array {
 }
 
 // ---------------------------------------------------------------------------
-// DataParallelConfig encoder (CreateShardGroupRequest.config, field 1)
+// DataParallelConfig encoder (CreateShardGroupRequest.config, field 2)
 //
 // message DataParallelConfig {
 //   string group_id = 1;
 //   uint32 shard_count = 2;
-//   reserved 3;
-//   PartitionStrategy partition_strategy = 4;  (varint)
-//   RebalancePolicy rebalance_policy = 5;      (varint)
-//   NodePlacement placement = 6;               (embedded)
+//   PartitionStrategy partition_strategy = 3;  (varint)
+//   RebalancePolicy rebalance_policy = 4;      (varint)
+//   NodePlacement placement = 5;               (embedded)
 // }
 // ---------------------------------------------------------------------------
 
@@ -138,14 +138,14 @@ function encodeDataParallelConfig(cfg: Record<string, unknown>): Uint8Array {
   const shardCount = Number(cfg.shard_count ?? 0) >>> 0;
   if (shardCount > 0) buf = appendUint32(buf, 2, shardCount);
   const ps = partitionStrategyEnum(cfg.partition_strategy as string);
-  if (ps !== 0) buf = appendUint32(buf, 4, ps);
+  if (ps !== 0) buf = appendUint32(buf, 3, ps);
   const rp = rebalancePolicyEnum(cfg.rebalance_policy as string);
-  if (rp !== 0) buf = appendUint32(buf, 5, rp);
+  if (rp !== 0) buf = appendUint32(buf, 4, rp);
   const placement = cfg.placement as Record<string, unknown> | undefined;
   if (placement && typeof placement === 'object') {
     const placementBytes = encodeNodePlacement(placement);
     if (placementBytes.length > 0) {
-      buf = appendLengthDelimited(buf, 6, placementBytes);
+      buf = appendLengthDelimited(buf, 5, placementBytes);
     }
   }
   return buf;
@@ -371,11 +371,11 @@ function decodeDataParallelConfig(data: Uint8Array): Record<string, unknown> {
       const { value, nextPos } = readUint32(data, pos);
       pos = nextPos;
       result.shard_count = value;
-    } else if (fn === 4 && wt === 0) {
+    } else if (fn === 3 && wt === 0) {
       const { value, nextPos } = readUint32(data, pos);
       pos = nextPos;
       result.partition_strategy = value;
-    } else if (fn === 5 && wt === 0) {
+    } else if (fn === 4 && wt === 0) {
       const { value, nextPos } = readUint32(data, pos);
       pos = nextPos;
       result.rebalance_policy = value;
@@ -575,17 +575,22 @@ function decodeBroadcastLikeResponse(data: Uint8Array): Record<string, unknown> 
 // GetApplicationStatusResponse decoder
 //
 // message GetApplicationStatusResponse {
-//   optional ApplicationInfo application = 1;
-//   optional ApplicationRuntimeState state = 2;
-//   optional string error = 3;
-//   string node_id = 4;
-//   string node_address = 5;
+//   string request_id = 1;
+//   optional ApplicationInfo application = 2;
+//   optional ApplicationRuntimeState state = 3;
+//   optional string error = 4;
+//   string node_id = 5;
+//   string node_address = 6;
 // }
 // message ApplicationInfo {
 //   string application_id = 1;
 //   string name = 2;
-//   ...
-//   optional ApplicationMetrics metrics = 8;
+//   string tenant_id = 3;
+//   string version = 4;
+//   ApplicationStatus status = 5;
+//   Timestamp deployed_at = 6;
+//   optional ApplicationMetrics metrics = 7;
+//   string namespace = 8;
 // }
 // message ApplicationMetrics {
 //   map<string, uint64> actor_counts = 1;
@@ -630,6 +635,23 @@ function decodeUint64Map(entries: Uint8Array[]): Record<string, number> {
   return result;
 }
 
+/**
+ * Runs a decode loop and keeps what it gathered if the bytes end in the middle of a field.
+ *
+ * Decision: a truncated field ends the decode with everything before it kept and nothing after
+ * it, and never throws. This is the result Go and Python give, and the golden file
+ * `sdks/testdata/application_status_golden.json` pins it for every SDK. Rejected alternative:
+ * throwing (the status of a running application would be lost for one bad trailing field).
+ * Only `WireFormatError` is absorbed; any other error is a bug and propagates.
+ */
+function keepPrefixOnTruncation(loop: () => void): void {
+  try {
+    loop();
+  } catch (error) {
+    if (!(error instanceof WireFormatError)) throw error;
+  }
+}
+
 export function decodeApplicationMetrics(data: Uint8Array): Record<string, unknown> {
   const actorCountEntries: Uint8Array[] = [];
   const counterMetricEntries: Uint8Array[] = [];
@@ -637,52 +659,60 @@ export function decodeApplicationMetrics(data: Uint8Array): Record<string, unkno
   const latencyMaxEntries: Uint8Array[] = [];
   const latencySamplesEntries: Uint8Array[] = [];
   let pos = 0;
+  let supervisorCount = 0;
   let messageCount = 0;
   let errorCount = 0;
   let uptimeSeconds = 0;
-  while (pos < data.length) {
-    const { value: tag, n: tn } = readVarint(data, pos);
-    pos += tn;
-    const fn = Number(tag >> 3n);
-    const wt = Number(tag & 7n);
-    if (fn === 1 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      actorCountEntries.push(slice);
-    } else if (fn === 3 && wt === 0) {
-      const { value, nextPos } = readUint32(data, pos);
-      pos = nextPos;
-      uptimeSeconds = value;
-    } else if (fn === 4 && wt === 0) {
-      const { value: v, n: m } = readVarint(data, pos);
-      pos += m;
-      messageCount = Number(v);
-    } else if (fn === 5 && wt === 0) {
-      const { value: v, n: m } = readVarint(data, pos);
-      pos += m;
-      errorCount = Number(v);
-    } else if (fn === 6 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      counterMetricEntries.push(slice);
-    } else if (fn === 7 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      latencyTotalsEntries.push(slice);
-    } else if (fn === 8 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      latencyMaxEntries.push(slice);
-    } else if (fn === 9 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      latencySamplesEntries.push(slice);
-    } else {
-      pos = skipField(data, pos, wt);
+  keepPrefixOnTruncation(() => {
+    while (pos < data.length) {
+      const { value: tag, n: tn } = readVarint(data, pos);
+      pos += tn;
+      const fn = Number(tag >> 3n);
+      const wt = Number(tag & 7n);
+      if (fn === 1 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        actorCountEntries.push(slice);
+      } else if (fn === 2 && wt === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        pos = nextPos;
+        supervisorCount = value;
+      } else if (fn === 3 && wt === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        pos = nextPos;
+        uptimeSeconds = value;
+      } else if (fn === 4 && wt === 0) {
+        const { value: v, n: m } = readVarint(data, pos);
+        pos += m;
+        messageCount = Number(v);
+      } else if (fn === 5 && wt === 0) {
+        const { value: v, n: m } = readVarint(data, pos);
+        pos += m;
+        errorCount = Number(v);
+      } else if (fn === 6 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        counterMetricEntries.push(slice);
+      } else if (fn === 7 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        latencyTotalsEntries.push(slice);
+      } else if (fn === 8 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        latencyMaxEntries.push(slice);
+      } else if (fn === 9 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        latencySamplesEntries.push(slice);
+      } else {
+        pos = skipField(data, pos, wt);
+      }
     }
-  }
+  });
   return {
     actor_counts: decodeUint64Map(actorCountEntries),
+    supervisor_count: supervisorCount,
     uptime_seconds: uptimeSeconds,
     message_count: messageCount,
     error_count: errorCount,
@@ -693,37 +723,80 @@ export function decodeApplicationMetrics(data: Uint8Array): Record<string, unkno
   };
 }
 
+const APPLICATION_STATUS_NAMES = [
+  'APPLICATION_STATUS_UNSPECIFIED',
+  'APPLICATION_STATUS_LOADING',
+  'APPLICATION_STATUS_STARTING',
+  'APPLICATION_STATUS_RUNNING',
+  'APPLICATION_STATUS_STOPPING',
+  'APPLICATION_STATUS_STOPPED',
+  'APPLICATION_STATUS_FAILED',
+];
+
+/** The enum name of an `ApplicationStatus` value (`APPLICATION_STATUS_<n>` for an unknown one). */
+function applicationStatusName(value: number): string {
+  return APPLICATION_STATUS_NAMES[value] ?? `APPLICATION_STATUS_${value}`;
+}
+
 function decodeApplicationInfo(data: Uint8Array): Record<string, unknown> {
   const result: Record<string, unknown> = {
     application_id: '',
     name: '',
+    tenant_id: '',
+    version: '',
+    status: applicationStatusName(0),
+    namespace: '',
     metrics: null,
   };
   let pos = 0;
-  while (pos < data.length) {
-    const { value: tag, n: tn } = readVarint(data, pos);
-    pos += tn;
-    const fn = Number(tag >> 3n);
-    const wt = Number(tag & 7n);
-    if (fn === 1 && wt === 2) {
-      const { value, nextPos } = readString(data, pos);
-      pos = nextPos;
-      result.application_id = value;
-    } else if (fn === 2 && wt === 2) {
-      const { value, nextPos } = readString(data, pos);
-      pos = nextPos;
-      result.name = value;
-    } else if (fn === 8 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      result.metrics = decodeApplicationMetrics(slice);
-    } else {
-      pos = skipField(data, pos, wt);
+  keepPrefixOnTruncation(() => {
+    while (pos < data.length) {
+      const { value: tag, n: tn } = readVarint(data, pos);
+      pos += tn;
+      const fn = Number(tag >> 3n);
+      const wt = Number(tag & 7n);
+      if (fn === 1 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.application_id = value;
+      } else if (fn === 2 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.name = value;
+      } else if (fn === 3 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.tenant_id = value;
+      } else if (fn === 4 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.version = value;
+      } else if (fn === 5 && wt === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        pos = nextPos;
+        result.status = applicationStatusName(value);
+      } else if (fn === 8 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.namespace = value;
+      } else if (fn === 7 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        result.metrics = decodeApplicationMetrics(slice);
+      } else {
+        pos = skipField(data, pos, wt);
+      }
     }
-  }
+  });
   return result;
 }
 
+/**
+ * Decodes a `GetApplicationStatusResponse`: `application` (null when absent; id, name,
+ * tenant_id, version, status as the enum name, namespace, metrics including supervisor_count),
+ * `error` (null when absent), `node_id` and `node_address`. `request_id`, `state` and
+ * `deployed_at` are skipped. A truncated field ends the decode with the fields before it kept.
+ */
 export function decodeGetApplicationStatusResponse(data: Uint8Array): Record<string, unknown> {
   const result: Record<string, unknown> = {
     application: null,
@@ -732,31 +805,33 @@ export function decodeGetApplicationStatusResponse(data: Uint8Array): Record<str
     error: null,
   };
   let pos = 0;
-  while (pos < data.length) {
-    const { value: tag, n: tn } = readVarint(data, pos);
-    pos += tn;
-    const fn = Number(tag >> 3n);
-    const wt = Number(tag & 7n);
-    if (fn === 1 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      result.application = decodeApplicationInfo(slice);
-    } else if (fn === 3 && wt === 2) {
-      const { value, nextPos } = readString(data, pos);
-      pos = nextPos;
-      result.error = value;
-    } else if (fn === 4 && wt === 2) {
-      const { value, nextPos } = readString(data, pos);
-      pos = nextPos;
-      result.node_id = value;
-    } else if (fn === 5 && wt === 2) {
-      const { value, nextPos } = readString(data, pos);
-      pos = nextPos;
-      result.node_address = value;
-    } else {
-      pos = skipField(data, pos, wt);
+  keepPrefixOnTruncation(() => {
+    while (pos < data.length) {
+      const { value: tag, n: tn } = readVarint(data, pos);
+      pos += tn;
+      const fn = Number(tag >> 3n);
+      const wt = Number(tag & 7n);
+      if (fn === 2 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        result.application = decodeApplicationInfo(slice);
+      } else if (fn === 4 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.error = value;
+      } else if (fn === 5 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.node_id = value;
+      } else if (fn === 6 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.node_address = value;
+      } else {
+        pos = skipField(data, pos, wt);
+      }
     }
-  }
+  });
   return result;
 }
 
@@ -1151,11 +1226,37 @@ export function decodeAllReduceShardGroupResponse(data: Uint8Array): Record<stri
 //   string request_id = 1;
 //   repeated ShardQueryResponse shard_responses = 2;
 //   ScatterGatherStats stats = 3;
+//   uint64 round = 4;
+//   uint32 arrived_shards = 5;
+//   repeated string missing_shard_ids = 6;
 // }
 // ---------------------------------------------------------------------------
 
 export function decodeBarrierShardGroupResponse(data: Uint8Array): Record<string, unknown> {
-  return decodeBroadcastLikeResponse(data);
+  const out = decodeBroadcastLikeResponse(data);
+  let round = 0;
+  let arrivedShards = 0;
+  const missingShardIds: string[] = [];
+  let pos = 0;
+  while (pos < data.length) {
+    const { value: tag, n: tn } = readVarint(data, pos);
+    pos += tn;
+    const fn = Number(tag >> 3n);
+    const wt = Number(tag & 7n);
+    if ((fn === 4 || fn === 5) && wt === 0) {
+      const { value, n } = readVarint(data, pos);
+      pos += n;
+      if (fn === 4) round = Number(value);
+      else arrivedShards = Number(value);
+    } else if (fn === 6 && wt === 2) {
+      const { value, nextPos } = readString(data, pos);
+      pos = nextPos;
+      missingShardIds.push(value);
+    } else {
+      pos = skipField(data, pos, wt);
+    }
+  }
+  return { ...out, round, arrived_shards: arrivedShards, missing_shard_ids: missingShardIds };
 }
 
 // ---------------------------------------------------------------------------

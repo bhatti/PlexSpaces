@@ -2,8 +2,6 @@
 
 MiniPi demonstrates how to build production-grade agent harness and eval infrastructure on PlexSpaces — without touching model code. It implements the full eval pipeline (Scenario → Run → Trace → Score → Diagnose → Rerun) using PlexSpaces actor primitives.
 
-Read the companion blog post: [The Other Half of Your AI Agent](../../../../docs/blog-agent-harness.md)
-
 WASM binary: 47M. Most readable actor code — all 12 actors in separate `.py` files with Python SDK decorators.
 
 ---
@@ -53,7 +51,7 @@ Service discovery uses `host.registry.discover` first, with fallback to same-nod
 ```python
 def _find_service(self, service_type: str) -> str:
     try:
-        regs = host.registry.discover(None, object_category=service_type, limit=1)
+        regs = host.registry.discover(None, object_category=service_type, page_size=1).registrations
         if regs:
             return regs[0]["object_id"]
     except Exception:
@@ -134,7 +132,7 @@ User / CLI
 - PlexSpaces node running on `localhost:8091`
 - Python 3.11+ with `componentize-py` (`pip install componentize-py`)
 - PlexSpaces Python SDK (`pip install -e ../../../../sdks/python`)
-- Ollama with `llama3.2` for real LLM calls (optional — mock fallback included)
+- Ollama with `llama3.2` for real LLM calls (optional — mock fallback included). The app declares the `ollama` service link in `[[required_service_links]]`; the node's release config (`release.yaml` / `release-auth.yaml`) must define `ollama` under `runtime.service_links` or deploy is rejected
 
 ---
 

@@ -23,52 +23,32 @@
 //! semantics, deterministic replay, and time-travel debugging through RESTATE-inspired journaling.
 //!
 //! ## Architecture Context
-//! This crate implements **Pillar 3: Durability** (Restate-inspired) of the PlexSpaces architecture.
-//! It is **100% optional** via the DurabilityFacet pattern (Static vs Dynamic design principle).
+//! Durability is optional per actor: actors without a `DurabilityFacet` pay no journaling
+//! cost. Facets journal through the [`JournalStorage`] trait (defined in
+//! `plexspaces-service-traits`), implemented by feature-gated backends.
 //!
-//! ### Component Diagram
 //! ```text
-//! ┌─────────────────────────────────────────────────────────────────┐
-//! │ Actor (plexspaces-actor)                                        │
-//! │   └─ DurabilityFacet ──┐                                        │
-//! └─────────────────────────│────────────────────────────────────────┘
-//!                           │
-//!                           v
-//! ┌─────────────────────────────────────────────────────────────────┐
-//! │ JournalStorage Trait (this crate)                              │
-//! │   ├─ SqliteJournalStorage   (use :memory: for in-memory tests) │
-//! │   ├─ PostgresJournalStorage (production)                       │
-//! │   ├─ RedisJournalStorage    (distributed)                      │
-//! │   └─ DynamoDBJournalStorage (AWS managed)                      │
-//! └─────────────────────────────────────────────────────────────────┘
-//!                           │
-//!                           v
-//! ┌─────────────────────────────────────────────────────────────────┐
-//! │ Journal Table (PostgreSQL/SQLite) or Redis                     │
-//! │   ├─ journal_entries   (append-only)                           │
-//! │   └─ checkpoints       (periodic snapshots)                    │
-//! └─────────────────────────────────────────────────────────────────┘
+//! Actor ── DurabilityFacet / ReminderFacet / TimerFacet ...
+//!                  │
+//!                  v
+//!          JournalStorage trait
+//!            ├─ SqliteJournalStorage     (sqlite-backend, default; ":memory:" for tests)
+//!            ├─ PostgresJournalStorage   (postgres-backend)
+//!            └─ DynamoDBJournalStorage   (ddb-backend)
 //! ```
 //!
 //! ## Key Components
-//! - [`JournalStorage`]: Trait for pluggable journal backends
-//! - [`ExecutionContext`]: Tracks replay mode and caches side effects
-//! - [`CheckpointManager`]: Periodic snapshots for fast recovery (90%+ faster)
-//! - [`DurabilityFacet`]: Optional actor capability for durable execution
+//! - [`JournalStorage`]: pluggable backend for entries, checkpoints, events and reminders
+//! - `ctx.run` side effects: journaled per step and served from the journal on replay (see
+//!   [`DurabilityFacet::side_effect_recorder`])
+//! - [`CheckpointManager`]: periodic snapshots for fast recovery
+//! - [`DurabilityFacet`]: actor capability for durable execution
+//! - [`ReminderFacet`], [`TimerFacet`], [`VirtualActorFacet`], [`SchemaValidationFacet`],
+//!   [`ExecutionTraceFacet`]
 //!
-//! ## Dependencies
-//! This crate depends on:
-//! - [`plexspaces_core`]: Common types (ActorId, ActorContext, errors)
-//! - [`plexspaces_proto`]: Protocol buffer definitions for journal entry types
-//! - [`plexspaces_mailbox`]: Message types for journaling
-//! - [`sqlx`]: PostgreSQL and SQLite backends (optional, feature-gated)
-//! - [`redis`]: Redis backend (optional, feature-gated)
-//! - [`zstd`]: Checkpoint compression (optional, feature-gated)
-//!
-//! ## Dependents
-//! This crate is used by:
-//! - [`plexspaces_actor`]: Via DurabilityFacet for optional durability
-//! - [`plexspaces_supervisor`]: For crash recovery and replay
+//! ## Cargo features
+//! `sqlite-backend` (default), `postgres-backend`, `ddb-backend`, `all-backends`,
+//! `compression-zstd`, `compression-snappy`, `all-compression`, `full`.
 //!
 //! ## Examples
 //!
@@ -77,10 +57,14 @@
 //! use plexspaces_journaling::*;
 //! use plexspaces_journaling::journal_entry;
 //! use plexspaces_proto::prost_types;
+//! use plexspaces_common::{RequestContext, RequestContextExt};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! // Create in-memory SQLite journal (for testing)
 //! let storage = SqliteJournalStorage::new(":memory:").await?;
+//!
+//! // Every journal call is scoped to the tenant and namespace of its request context
+//! let ctx = RequestContext::new_without_auth("tenant".to_string(), "namespace".to_string());
 //!
 //! // Create journal entry with MessageReceived
 //! let entry = JournalEntry {
@@ -97,10 +81,10 @@
 //!         metadata: Default::default(),
 //!     })),
 //! };
-//! storage.append_entry(&entry).await?;
+//! storage.append_entry(&ctx, &entry).await?;
 //!
 //! // Replay from sequence
-//! let entries = storage.replay_from("actor-123", 0).await?;
+//! let entries = storage.replay_from(&ctx, "actor-123", 0).await?;
 //! for entry in entries {
 //!     // Process entry for deterministic replay
 //! }
@@ -108,62 +92,22 @@
 //! # }
 //! ```
 //!
-//! ### Production Usage (SQLite Backend)
-//! ```rust,no_run
-//! use plexspaces_journaling::*;
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Create SQLite journal for production (persistent storage)
-//! let storage = SqliteJournalStorage::new("/var/lib/plexspaces/journal.db").await?;
-//!
-//! // Configure durability with checkpointing
-//! // Uses shared database from RuntimeConfig.db (no backend config needed)
-//! let config = DurabilityConfig {
-//!     checkpoint_interval: 1000,  // Checkpoint every 1000 messages
-//!     checkpoint_timeout: None,
-//!     replay_on_activation: true,
-//!     cache_side_effects: true,
-//!     compression: CompressionType::CompressionTypeZstd as i32,  // Enable compression
-//!     state_schema_version: 1,
-//! };
-//!
-//! let config_value = serde_json::json!({
-//!     "checkpoint_interval": config.checkpoint_interval,
-//!     "replay_on_activation": config.replay_on_activation,
-//! });
-//! let facet = DurabilityFacet::new(storage, config_value, 50);
-//! // Attach to actor for durable execution
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! ### Attaching Durability to Actor
+//! ### Attaching Durability to an Actor
 //! ```rust,no_run
 //! use plexspaces_journaling::*;
 //! use plexspaces_facet::Facet;
+//! use std::sync::Arc;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Create storage backend
-//! let storage = SqliteJournalStorage::new(":memory:").await?;
+//! let storage: Arc<dyn JournalStorage> =
+//!     Arc::new(SqliteJournalStorage::new("/var/lib/plexspaces/journal.db").await?);
 //!
-//! // Configure durability
-//! // Uses shared database from RuntimeConfig.db (no backend config needed)
-//! let config = DurabilityConfig {
-//!     checkpoint_interval: 100,  // Checkpoint every 100 messages
-//!     checkpoint_timeout: None,
-//!     replay_on_activation: true,  // Replay journal on restart
-//!     cache_side_effects: true,    // Cache external calls during replay
-//!     compression: CompressionType::CompressionTypeNone as i32,
-//!     state_schema_version: 1,
-//! };
-//!
-//! // Create durability facet
-//! let mut facet = DurabilityFacet::new(storage, config);
-//!
-//! // Attach to actor (via Facet trait)
+//! let config = serde_json::json!({
+//!     "checkpoint_interval": 1000,
+//!     "replay_on_activation": true,
+//! });
+//! let mut facet = DurabilityFacet::new(storage, config, 50);
 //! facet.on_attach("actor-123", serde_json::json!({})).await?;
-//!
-//! // Actor is now durable - all operations journaled
 //! # Ok(())
 //! # }
 //! ```
@@ -171,70 +115,20 @@
 //! ## Design Principles
 //!
 //! ### Proto-First
-//! All journal entry types are defined in `proto/plexspaces/v1/journaling.proto`:
-//! - `JournalEntry` with 8 entry type variants (MessageReceived, MessageProcessed, etc.)
-//! - `Checkpoint` for periodic snapshots
-//! - `DurabilityConfig` for backend configuration
-//! - `JournalService` gRPC service for distributed journaling
-//!
-//! ### Static vs Dynamic
-//! Durability is **100% dynamic** (optional facet, not core):
-//! - Actors without DurabilityFacet have zero journaling overhead
-//! - Facet can be attached/detached at runtime
-//! - Different actors can use different backends (memory, postgres, redis, sqlite)
-//!
-//! ### Test-Driven
-//! - 90%+ test coverage target
-//! - Integration tests for each backend
-//! - Byzantine Generals example validates full system with replay
-//! - Property-based tests for deterministic replay
+//! Journal entry, checkpoint and event types live in
+//! `proto/plexspaces/v1/journaling/journaling.proto`.
 //!
 //! ## Testing
 //! ```bash
-//! # Run all tests (memory backend only)
-//! cargo test -p plexspaces-journaling
-//!
-//! # Test with PostgreSQL backend
-//! cargo test -p plexspaces-journaling --features postgres-backend
-//!
-//! # Test with all backends
-//! cargo test -p plexspaces-journaling --all-features
-//!
-//! # Check coverage
-//! cargo tarpaulin -p plexspaces-journaling --all-features
+//! cargo test -p plexspaces-journaling --lib
+//! cargo test -p plexspaces-journaling --test integration_tests
+//! # PostgreSQL / DynamoDB tests are #[ignore]d and need a live service; see the README.
 //! ```
 //!
-//! ## Performance Characteristics
-//!
-//! ### Write Performance
-//! - **Batch Writes**: 1000 entries buffered before flush (configurable)
-//! - **Flush Interval**: Max 1s latency before forced flush
-//! - **Throughput**: 100K+ writes/sec with batching (PostgreSQL)
-//! - **Compression**: 3-5x size reduction with zstd (checkpoints)
-//!
-//! ### Read Performance (Replay)
-//! - **With Checkpoints**: 90%+ faster recovery (load checkpoint, replay delta)
-//! - **Sequential Scan**: Optimized for time-ordered replay
-//! - **Streaming**: Replay uses streaming to avoid loading full journal in memory
-//!
-//! ### Storage
-//! - **JSONB Columns**: Extensible without schema changes (PostgreSQL)
-//! - **Immutable Entries**: Append-only, never UPDATE or DELETE
-//! - **Auto-Cleanup**: Truncate old entries after checkpoint (configurable)
-//!
 //! ## Known Limitations
-//!
-//! ### Current Implementation
-//! - Redis backend: Eventually consistent (not ACID like PostgreSQL/SQLite)
-//! - Side effect caching: Requires deterministic external APIs
-//! - Time-travel debugging: Not yet implemented (planned)
-//! - Distributed journaling: gRPC service not yet implemented (planned)
-//!
-//! ### Future Improvements
-//! - Distributed consensus for multi-node journaling
-//! - Compression for journal entries (currently only checkpoints)
-//! - Incremental checkpoints (currently full-state snapshots)
-//! - Schema versioning for journal entry evolution
+//! - DynamoDB keeps one (latest) checkpoint per actor, has no global stats, caps items at 400 KB
+//!   and batches at 100 rows (see the README).
+//! - Side effect caching requires deterministic external APIs.
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]
@@ -252,14 +146,10 @@ pub use plexspaces_proto::journaling::v1::{
     AppendResponse,
     Checkpoint,
     CheckpointConfig,
-    // Phase 3: Checkpoint Manager
+    // Checkpoint Manager
     CheckpointManagerStats,
     CompressionType,
     DurabilityConfig,
-    EventSourcingConfig,
-    // Phase 2: Execution Context (RESTATE-inspired deterministic replay)
-    ExecutionContext,
-    ExecutionMode,
     GetLatestCheckpointRequest,
     GetStatsRequest,
     JournalEntry,
@@ -272,7 +162,6 @@ pub use plexspaces_proto::journaling::v1::{
     ReplayFromRequest,
     SaveCheckpointRequest,
     SaveCheckpointResponse,
-    SideEffectEntry,
     SideEffectExecuted,
     SideEffectType,
     StateChanged,
@@ -287,76 +176,95 @@ pub use plexspaces_proto::timer::v1::{ReminderRegistration, ReminderState, Timer
 
 // Core modules
 mod storage;
-pub use storage::*;
-// Re-export factory helpers for convenience
 pub use storage::create_journal_storage_from_shared_db;
+#[cfg(any(feature = "sqlite-backend", feature = "postgres-backend"))]
+pub use storage::sql;
+#[cfg(feature = "ddb-backend")]
+pub use storage::DynamoDBJournalStorage;
+#[cfg(feature = "postgres-backend")]
+pub use storage::PostgresJournalStorage;
+#[cfg(feature = "sqlite-backend")]
+pub use storage::SqliteJournalStorage;
 // Re-export JournalStorage trait from service-traits
 pub use plexspaces_service_traits::{JournalError, JournalResult, JournalStorage};
 
-// Phase 2: Execution context for deterministic replay
+// Journal writer and `ctx.run` side-effect recorder used by the durability facet
 mod execution_context;
-pub use execution_context::ExecutionContextImpl;
 
-// Phase 3: Checkpoint manager for periodic snapshots
+// Checkpoint manager for periodic snapshots
 mod checkpoint_manager;
 pub use checkpoint_manager::CheckpointManager;
 
-// Phase 4: Durability facet for optional actor durability
+// Durability facet for optional actor durability
 mod durability_facet;
 pub use durability_facet::DurabilityFacet;
+mod durability_facet_factory;
+pub use durability_facet_factory::DurabilityFacetFactory;
 
-// Phase 9.1: Replay handler for deterministic replay
+// Replay handler for deterministic replay
 mod replay_handler;
 pub use replay_handler::ReplayHandler;
 
-// Phase 9.1: State loader for automatic checkpoint loading
+// State loader for automatic checkpoint loading
 mod state_loader;
 pub use state_loader::{CheckpointStateAdapter, StateLoader};
 
-// Phase 8.5: Virtual Actor facet for Orleans-style lifecycle
+// Virtual Actor facet for Orleans-style lifecycle
 mod virtual_actor_facet;
 pub use plexspaces_common::{to_config_str, ActivationStrategy};
 pub use virtual_actor_facet::{
-    virtual_actor_facet_to_lifecycle_facet, VirtualActorFacet, VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY,
+    virtual_actor_facet_to_lifecycle_facet, VirtualActorFacet, VirtualActorFacetFactory,
+    VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY,
 };
 
-// Phase 8.5: Event Sourcing facet for Temporal-inspired event sourcing
-mod event_sourcing_facet;
-pub use event_sourcing_facet::EventSourcingFacet;
-
-// Phase 8.5: Timer facet for Orleans-style non-durable timers
+// Timer facet for Orleans-style non-durable timers
 mod timer_facet;
-pub use timer_facet::{TimerError, TimerFacet};
+pub use timer_facet::{TimerError, TimerFacet, TimerFacetFactory, TIMER_FACET_DEFAULT_PRIORITY};
+mod proto_time;
+
+// Fire-time validation shared by the reminder facet, storage backends and alarm callers
+mod fire_time;
+pub use fire_time::{validate_fire_time, MAX_FIRE_TIME_SECONDS};
 // TimerRegistration is re-exported from proto (above in timer module re-exports)
 
-// Phase 8.5: Reminder facet for Orleans-style durable reminders
+// Reminder facet for Orleans-style durable reminders
 mod reminder_facet;
-pub use reminder_facet::{ReminderError, ReminderFacet, REMINDER_FACET_DEFAULT_PRIORITY};
-
-// Memoize facet
-mod memoize_facet;
-pub use memoize_facet::{MemoizeFacet, MEMOIZE_FACET_DEFAULT_PRIORITY};
+mod reminder_service;
+pub use reminder_facet::{
+    ReminderError, ReminderFacet, ReminderFacetFactory, REMINDER_FACET_DEFAULT_PRIORITY,
+};
+pub use reminder_service::ReminderService;
 
 // SchemaValidationFacet — method-keyed JSON Schema validation (full draft-7 via jsonschema crate)
 mod schema_validation_facet;
 pub use schema_validation_facet::{
-    SchemaValidationFacet, ValidationMode, SCHEMA_VALIDATION_FACET_DEFAULT_PRIORITY,
+    SchemaValidationFacet, SchemaValidationFacetFactory, ValidationMode,
+    SCHEMA_VALIDATION_FACET_DEFAULT_PRIORITY,
 };
 
-// TraceExporter trait + KvTraceExporter + NoopTraceExporter + ExecutionTrace/TraceStep types
+// TraceExporter trait + KvTraceExporter + ExecutionTrace/TraceStep types
 mod trace_exporter;
 pub use trace_exporter::{
-    ExecutionTrace, KvTraceExporter, NoopTraceExporter, TraceExporter, TraceStep,
+    ExecutionTrace, KvTraceExporter, TraceExporter, TraceStep,
 };
 
 // ExecutionTraceFacet — ordered method-call trace capture for any actor lifecycle
 mod execution_trace_facet;
-pub use execution_trace_facet::{ExecutionTraceFacet, EXECUTION_TRACE_FACET_DEFAULT_PRIORITY};
-
-// Facet factories for journaling-related facets
-pub mod facet_factories;
-pub use facet_factories::{
-    DurabilityFacetFactory, EventSourcingFacetFactory, ExecutionTraceFacetFactory,
-    MemoizeFacetFactory, ReminderFacetFactory, SchemaValidationFacetFactory, TimerFacetFactory,
-    VirtualActorFacetFactory,
+pub use execution_trace_facet::{
+    ExecutionTraceFacet, ExecutionTraceFacetFactory, EXECUTION_TRACE_FACET_DEFAULT_PRIORITY,
 };
+
+// Tenant/namespace scope read from the facet attach config
+mod tenant_scope;
+
+// Channel-backed ActorService double for delivery tests
+#[cfg(test)]
+mod channel_actor_service;
+
+// Shared unit-test doubles for narrow-injected service traits
+#[cfg(test)]
+mod test_mocks;
+
+// In-memory KeyValueStore shared by facet unit tests
+#[cfg(test)]
+mod test_kv;

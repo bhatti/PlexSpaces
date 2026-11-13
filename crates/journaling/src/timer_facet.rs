@@ -23,674 +23,43 @@
 //! deactivation, making them suitable for transient, high-frequency operations.
 //!
 //! ## Architecture Context
-//! Part of Phase 8.5: High Priority Missing Features. Implements Orleans-style
-//! timers as an opt-in facet (not default).
-//!
-//! ## Design Decision
-//! Timers are opt-in via facet to maintain simplicity:
+//! Implements Orleans-style timers as an opt-in facet (not default):
 //! - Regular actors: No timers (simple, predictable)
 //! - Actors with TimerFacet: Can register timers (for heartbeats, polling)
+//!
+//! Each registered timer is one tokio task owned by the facet. The task delivers a
+//! `TimerFired` message through the injected `ActorService` (which routes locally or
+//! remotely), in the tenant and namespace the facet was attached with. A one-shot task
+//! removes its own entry once it has fired, so its name can be registered again.
 //!
 //! ## How It Works
 //! ```text
 //! 1. Actor attaches TimerFacet
 //! 2. Actor registers timer via facet
-//! 3. Timer fires → TimerFired message sent to actor
-//! 4. Actor deactivates → All timers lost (not persisted)
+//! 3. Timer fires -> TimerFired message sent to actor
+//! 4. Actor deactivates -> All timers lost (not persisted)
 //! ```
 
+use crate::proto_time::{duration_from_proto, duration_to_proto};
+use crate::tenant_scope::TenantScope;
 use async_trait::async_trait;
-use plexspaces_common::RequestContextExt;
-use plexspaces_facet::{Facet, FacetError};
+use plexspaces_common::RequestContext;
+use plexspaces_facet::{
+    priority_from_config, ExitReason, Facet, FacetError, FacetFactory, FacetMetadata,
+};
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::prost_types;
-use plexspaces_service_traits::ServiceLocatorBase;
+use plexspaces_proto::timer::v1::{TimerFired, TimerRegistration};
+use plexspaces_service_traits::ActorService;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
-use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
-
-// Optional dependency for distributed locking
-#[cfg(feature = "locks")]
-use plexspaces_locks::{AcquireLockOptions, LockManager, ReleaseLockOptions};
-
-// Re-export timer types from proto (TimerRegistration is re-exported in lib.rs)
-use plexspaces_proto::timer::v1::TimerRegistration;
-// TimerFired is in timer.proto
-use plexspaces_proto::timer::v1::TimerFired;
-
-/// Timer Facet for non-durable, in-memory timers
-///
-/// ## Purpose
-/// Implements Orleans-inspired non-durable timers. Timers are in-memory only
-/// and lost on actor deactivation.
-///
-/// ## Multi-Node Support
-/// Optional distributed locking prevents duplicate timer execution across nodes.
-/// Use `register_with_lock()` or pass `lock_key` in config to enable.
-///
-/// ## Thread Safety
-/// Uses Arc<RwLock<>> for concurrent access to timer state.
-pub struct TimerFacet {
-    /// Facet configuration (immutable)
-    config: Value,
-
-    /// Facet priority (immutable)
-    priority: i32,
-
-    /// Actor ID this facet is attached to
-    actor_id: Arc<RwLock<Option<String>>>,
-
-    /// ServiceLocator for looking up ActorService when sending messages
-    service_locator: Arc<dyn ServiceLocatorBase>,
-
-    /// Active timers: timer_name -> TimerHandle
-    timers: Arc<RwLock<HashMap<String, TimerHandle>>>,
-
-    /// Optional LockManager for distributed locking (multi-node protection)
-    #[cfg(feature = "locks")]
-    lock_manager: Option<Arc<dyn LockManager>>,
-
-    /// Node ID for lock holder identification
-    node_id: Arc<RwLock<Option<String>>>,
-}
 
 /// Default priority for TimerFacet
 pub const TIMER_FACET_DEFAULT_PRIORITY: i32 = 50;
-
-/// Timer handle for managing timer lifecycle
-struct TimerHandle {
-    /// Timer registration
-    registration: TimerRegistration,
-
-    /// Tokio task handle (for cancellation)
-    handle: JoinHandle<()>,
-}
-
-impl TimerFacet {
-    /// Create a new timer facet
-    ///
-    /// ## Arguments
-    /// * `config` - Facet configuration (can be empty object `{}` for defaults)
-    /// * `priority` - Facet priority (default: 50)
-    /// * `service_locator` - ServiceLocator for looking up ActorService when sending messages
-    ///
-    /// ## Returns
-    /// New TimerFacet ready to attach to an actor
-    pub fn new(config: Value, priority: i32, service_locator: Arc<dyn ServiceLocatorBase>) -> Self {
-        TimerFacet {
-            config,
-            priority,
-            actor_id: Arc::new(RwLock::new(None)),
-            service_locator,
-            timers: Arc::new(RwLock::new(HashMap::new())),
-            #[cfg(feature = "locks")]
-            lock_manager: None,
-            node_id: Arc::new(RwLock::new(None)),
-        }
-    }
-
-    /// Create a new timer facet with LockManager (for multi-node protection)
-    ///
-    /// ## Arguments
-    /// * `lock_manager` - LockManager for distributed locking (Redis or SQL backend)
-    /// * `node_id` - Node ID for lock holder identification
-    /// * `config` - Facet configuration
-    /// * `priority` - Facet priority
-    /// * `service_locator` - ServiceLocator for looking up ActorService when sending messages
-    ///
-    /// ## Returns
-    /// New TimerFacet with distributed locking support
-    #[cfg(feature = "locks")]
-    pub fn with_lock_manager(
-        lock_manager: Arc<dyn LockManager>,
-        node_id: String,
-        config: Value,
-        priority: i32,
-        service_locator: Arc<dyn ServiceLocatorBase>,
-    ) -> Self {
-        TimerFacet {
-            config,
-            priority,
-            actor_id: Arc::new(RwLock::new(None)),
-            service_locator,
-            timers: Arc::new(RwLock::new(HashMap::new())),
-            lock_manager: Some(lock_manager),
-            node_id: Arc::new(RwLock::new(Some(node_id))),
-        }
-    }
-
-    /// Set node ID (called during attachment if not set)
-    pub async fn set_node_id(&self, node_id: String) {
-        let mut id_guard = self.node_id.write().await;
-        if id_guard.is_none() {
-            *id_guard = Some(node_id);
-        }
-    }
-
-    /// Register a timer
-    ///
-    /// ## Arguments
-    /// * `registration` - Timer registration details
-    ///
-    /// ## Returns
-    /// Timer ID (for unregistration) or error
-    pub async fn register_timer(
-        &self,
-        registration: TimerRegistration,
-    ) -> Result<String, TimerError> {
-        let actor_id = self
-            .actor_id
-            .read()
-            .await
-            .clone()
-            .ok_or(TimerError::NotAttached)?;
-
-        // Validate registration
-        if registration.timer_name.is_empty() {
-            return Err(TimerError::InvalidRegistration(
-                "timer_name cannot be empty".to_string(),
-            ));
-        }
-
-        // Check if timer already exists
-        let mut timers = self.timers.write().await;
-        if timers.contains_key(&registration.timer_name) {
-            return Err(TimerError::TimerExists(registration.timer_name.clone()));
-        }
-
-        // Convert proto Duration to std::time::Duration
-        let due_time = proto_duration_to_std(&registration.due_time)
-            .ok_or_else(|| TimerError::InvalidRegistration("invalid due_time".to_string()))?;
-
-        let interval = proto_duration_to_std(&registration.interval)
-            .ok_or_else(|| TimerError::InvalidRegistration("invalid interval".to_string()))?;
-
-        // Validate durations
-        if interval.is_zero() && registration.periodic {
-            return Err(TimerError::InvalidRegistration(
-                "periodic timer must have interval > 0".to_string(),
-            ));
-        }
-
-        // Get actor_id for sending messages
-        let actor_id_clone = actor_id.clone();
-
-        // Get lock manager and node ID for distributed locking (if enabled)
-        #[cfg(feature = "locks")]
-        let (lock_manager, node_id) = {
-            let lock_mgr = self.lock_manager.clone();
-            let node_id_val = self.node_id.read().await.clone();
-            (lock_mgr, node_id_val)
-        };
-
-        // Clone ServiceLocator for spawned task
-        let service_locator_clone = self.service_locator.clone();
-
-        // Create timer task
-        let timer_name_for_task = registration.timer_name.clone();
-        let timer_name_for_return = registration.timer_name.clone();
-        let callback_data = registration.callback_data.clone();
-        let periodic = registration.periodic;
-
-        let handle = tokio::spawn(async move {
-            #[cfg(feature = "locks")]
-            let mut current_lock: Option<plexspaces_locks::Lock> = None;
-
-            // Clone actor_id for lock operations (before it's moved into fire_timer)
-            #[cfg(feature = "locks")]
-            let actor_id_for_lock = actor_id_clone.clone();
-
-            // Helper function to fire timer (with lock check if enabled)
-            let fire_timer = async move |lock_held: bool| -> bool {
-                if !lock_held {
-                    return false; // Don't fire if lock not held
-                }
-
-                // Fire timer - send TimerFired message to actor
-                let timer_fired = TimerFired {
-                    actor_id: actor_id_clone.clone(),
-                    timer_name: timer_name_for_task.clone(),
-                    fired_at: Some(prost_types::Timestamp::from(SystemTime::now())),
-                    callback_data: callback_data.clone(),
-                };
-
-                // Encode TimerFired using prost
-                let payload = prost::Message::encode_to_vec(&timer_fired);
-
-                // Create message with timer type
-                let mut headers = std::collections::HashMap::new();
-                headers.insert("type".to_string(), "TimerFired".to_string());
-                headers.insert("timer_name".to_string(), timer_name_for_task.clone());
-                let message = Message {
-                    id: ulid::Ulid::new().to_string(),
-                    payload,
-                    message_type: "TimerFired".to_string(),
-                    headers,
-                    receiver_id: actor_id_clone.clone(), // Set receiver_id to target actor
-                    sender_id: String::new(),            // Timer messages don't have a sender
-                    ..Default::default()
-                };
-
-                // Get ActorService from ServiceLocator when needed
-                if let Some(actor_service) = service_locator_clone.get_actor_service().await {
-                    // Use ActorService to send message (handles local/remote routing)
-                    let ctx = plexspaces_common::RequestContext::new_without_auth(
-                        String::new(),
-                        String::new(),
-                    );
-                    if let Err(e) = actor_service.send(&ctx, &actor_id_clone, message).await {
-                        tracing::warn!("Failed to send timer message: {}", e);
-                    }
-                } else {
-                    tracing::warn!("ActorService not available, cannot send timer message");
-                }
-                true
-            };
-
-            // Note: TimerRegistration no longer has lock_key field, so locking is disabled
-            // Locking for timers would require adding lock_key back to proto or using a different mechanism
-            #[cfg(feature = "locks")]
-            let mut lock_held = if let (Some(ref lock_mgr), Some(node_id_val)) =
-                (lock_manager.as_ref(), node_id.as_ref())
-            {
-                // Use actor_id as lock key since lock_key was removed from proto
-                // Use empty tenant/namespace for timer locks (timers don't have access to actor context or ServiceLocator)
-                let ctx = plexspaces_common::RequestContext::new_without_auth(
-                    String::new(),
-                    String::new(),
-                );
-                // Calculate lease duration: for periodic timers, use 2x interval (min 1 second), for one-time use 60s
-                let lease_secs = if periodic {
-                    let interval_secs = interval.as_secs() as u32;
-                    if interval_secs == 0 {
-                        // For sub-second intervals, use at least 1 second lease
-                        std::cmp::max(1, (interval.as_millis() as u32 / 500).max(1))
-                    } else {
-                        interval_secs * 2
-                    }
-                } else {
-                    60
-                };
-                match lock_mgr
-                    .acquire_lock(
-                        &ctx,
-                        AcquireLockOptions {
-                            lock_key: format!("timer:{}", actor_id_for_lock),
-                            holder_id: node_id_val.clone(),
-                            lease_duration_secs: lease_secs,
-                            additional_wait_time_ms: 0,
-                            refresh_period_ms: 1000,
-                            metadata: Default::default(),
-                        },
-                    )
-                    .await
-                {
-                    Ok(lock) => {
-                        current_lock = Some(lock);
-                        true
-                    }
-                    Err(_) => {
-                        // Lock acquisition failed (held by another node)
-                        false
-                    }
-                }
-            } else {
-                true // No lock manager or node_id, fire anyway
-            };
-
-            #[cfg(not(feature = "locks"))]
-            let lock_held = true; // No locking support, always fire
-
-            // Wait for due_time
-            if !due_time.is_zero() {
-                tokio::time::sleep(due_time).await;
-            }
-
-            // Fire timer (if lock held)
-            if !fire_timer(lock_held).await {
-                return; // Lock not held, don't fire
-            }
-
-            // If periodic, continue firing
-            if periodic {
-                loop {
-                    tokio::time::sleep(interval).await;
-
-                    // Renew lock for periodic timers (if locking is enabled)
-                    #[cfg(feature = "locks")]
-                    if let (Some(ref lock_mgr), Some(node_id_val), Some(ref lock)) = (
-                        lock_manager.as_ref(),
-                        node_id.as_ref(),
-                        current_lock.as_ref(),
-                    ) {
-                        // Use empty tenant/namespace for timer locks (timers don't have access to actor context or ServiceLocator)
-                        let ctx = plexspaces_common::RequestContext::new_without_auth(
-                            String::new(),
-                            String::new(),
-                        );
-                        // Calculate lease duration: 2x interval (min 1 second for sub-second intervals)
-                        let lease_secs = {
-                            let interval_secs = interval.as_secs() as u32;
-                            if interval_secs == 0 {
-                                // For sub-second intervals, use at least 1 second lease
-                                std::cmp::max(1, (interval.as_millis() as u32 / 500).max(1))
-                            } else {
-                                interval_secs * 2
-                            }
-                        };
-                        match lock_mgr
-                            .renew_lock(
-                                &ctx,
-                                plexspaces_locks::RenewLockOptions {
-                                    lock_key: format!("timer:{}", actor_id_for_lock),
-                                    holder_id: node_id_val.clone(),
-                                    version: lock.version.clone(),
-                                    lease_duration_secs: lease_secs,
-                                    metadata: Default::default(),
-                                },
-                            )
-                            .await
-                        {
-                            Ok(renewed_lock) => {
-                                current_lock = Some(renewed_lock);
-                                lock_held = true;
-                            }
-                            Err(_) => {
-                                // Lock renewal failed (lost lock to another node)
-                                lock_held = false;
-                            }
-                        }
-                    }
-
-                    // Fire timer (if lock still held)
-                    if !fire_timer(lock_held).await {
-                        // Lost lock, stop firing
-                        break;
-                    }
-                }
-            }
-
-            // Release lock when timer task completes (if locking is enabled)
-            #[cfg(feature = "locks")]
-            if let (Some(ref lock_mgr), Some(node_id_val), Some(ref lock)) = (
-                lock_manager.as_ref(),
-                node_id.as_ref(),
-                current_lock.as_ref(),
-            ) {
-                // Use empty tenant/namespace for timer locks (timers don't have access to actor context or ServiceLocator)
-                let ctx = plexspaces_common::RequestContext::new_without_auth(
-                    String::new(),
-                    String::new(),
-                );
-                let _ = lock_mgr
-                    .release_lock(
-                        &ctx,
-                        ReleaseLockOptions {
-                            lock_key: format!("timer:{}", actor_id_for_lock),
-                            holder_id: node_id_val.clone(),
-                            version: lock.version.clone(),
-                            delete_lock: false,
-                        },
-                    )
-                    .await;
-            }
-        });
-
-        // Store timer
-        timers.insert(
-            timer_name_for_return.clone(),
-            TimerHandle {
-                registration,
-                handle,
-            },
-        );
-
-        Ok(timer_name_for_return)
-    }
-
-    /// Unregister a timer
-    ///
-    /// ## Arguments
-    /// * `timer_name` - Name of timer to unregister
-    ///
-    /// ## Returns
-    /// Success or error
-    pub async fn unregister_timer(&self, timer_name: &str) -> Result<(), TimerError> {
-        let mut timers = self.timers.write().await;
-
-        if let Some(timer_handle) = timers.remove(timer_name) {
-            // Cancel timer task
-            timer_handle.handle.abort();
-            Ok(())
-        } else {
-            Err(TimerError::TimerNotFound(timer_name.to_string()))
-        }
-    }
-
-    /// List all timers for this actor
-    ///
-    /// ## Returns
-    /// Vector of timer registrations
-    pub async fn list_timers(&self) -> Vec<TimerRegistration> {
-        let timers = self.timers.read().await;
-        timers
-            .values()
-            .map(|handle| handle.registration.clone())
-            .collect()
-    }
-
-    /// Register a timer with simplified API (convenience method)
-    ///
-    /// ## Purpose
-    /// Simplifies timer registration by using actor_id from facet state
-    /// and providing simpler parameters.
-    ///
-    /// ## Usage
-    /// ```rust
-    /// // After attaching facet explicitly (A3: explicit)
-    /// timer_facet.register_simple("heartbeat", Duration::from_secs(2), true).await?;
-    /// ```
-    ///
-    /// ## Arguments
-    /// * `name` - Timer name
-    /// * `interval` - Interval for periodic timers, or delay for one-time timers
-    /// * `periodic` - Whether timer is periodic
-    ///
-    /// ## Returns
-    /// Timer name (for unregistration) or error
-    pub async fn register_simple(
-        &self,
-        name: &str,
-        interval: std::time::Duration,
-        periodic: bool,
-    ) -> Result<String, TimerError> {
-        let actor_id = self
-            .actor_id
-            .read()
-            .await
-            .clone()
-            .ok_or(TimerError::NotAttached)?;
-
-        let registration = TimerRegistration {
-            actor_id,
-            timer_name: name.to_string(),
-            interval: Some(prost_types::Duration {
-                seconds: interval.as_secs() as i64,
-                nanos: interval.subsec_nanos() as i32,
-            }),
-            due_time: Some(prost_types::Duration {
-                seconds: 0,
-                nanos: 0,
-            }), // Fire immediately
-            callback_data: vec![],
-            periodic,
-        };
-
-        self.register_timer(registration).await
-    }
-
-    /// Register a one-time timer (convenience method)
-    ///
-    /// ## Usage
-    /// ```rust
-    /// timer_facet.register_once("cleanup", Duration::from_secs(5)).await?;
-    /// ```
-    pub async fn register_once(
-        &self,
-        name: &str,
-        delay: std::time::Duration,
-    ) -> Result<String, TimerError> {
-        self.register_simple(name, delay, false).await
-    }
-
-    /// Register a periodic timer (convenience method)
-    ///
-    /// ## Usage
-    /// ```rust
-    /// timer_facet.register_periodic("heartbeat", Duration::from_secs(2)).await?;
-    /// ```
-    pub async fn register_periodic(
-        &self,
-        name: &str,
-        interval: std::time::Duration,
-    ) -> Result<String, TimerError> {
-        self.register_simple(name, interval, true).await
-    }
-}
-
-#[async_trait]
-impl Facet for TimerFacet {
-    fn facet_type(&self) -> &str {
-        "timer"
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-
-    async fn on_attach(&mut self, actor_id: &str, _config: Value) -> Result<(), FacetError> {
-        // Store actor_id for message sending
-        let mut id = self.actor_id.write().await;
-        *id = Some(actor_id.to_string());
-        Ok(())
-    }
-
-    async fn on_detach(&mut self, _actor_id: &str) -> Result<(), FacetError> {
-        // Cancel all timers
-        let mut timers = self.timers.write().await;
-        for timer_handle in timers.values() {
-            timer_handle.handle.abort();
-        }
-        timers.clear();
-
-        // Clear actor ID
-        let mut id = self.actor_id.write().await;
-        *id = None;
-
-        Ok(())
-    }
-
-    /// Phase 4.3: Handle EXIT signal from linked actor
-    ///
-    /// ## Purpose
-    /// Cancels all timers when actor receives EXIT signal from linked actor.
-    /// This prevents timers from firing after the actor is about to terminate.
-    ///
-    /// ## When Called
-    /// - Only if `ActorContext.trap_exit = true`
-    /// - After `Actor::handle_exit()` is called
-    /// - Before actor terminates (if ExitAction::Propagate)
-    async fn on_exit(
-        &mut self,
-        actor_id: &str,
-        _from: &str,
-        _reason: &plexspaces_facet::ExitReason,
-    ) -> Result<(), FacetError> {
-        // Cancel all timers on EXIT
-        let mut timers = self.timers.write().await;
-        let timer_count = timers.len();
-        for (timer_name, handle) in timers.drain() {
-            handle.handle.abort();
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                tracing::debug!(
-                    actor_id = %actor_id,
-                    timer_name = %timer_name,
-                    "Cancelled timer on EXIT signal"
-                );
-            }
-        }
-
-        if timer_count > 0 {
-            metrics::counter!("plexspaces_timer_facet_exit_cancelled_total",
-                "actor_id" => actor_id.to_string(),
-                "timer_count" => timer_count.to_string()
-            )
-            .increment(timer_count as u64);
-            tracing::info!(
-                actor_id = %actor_id,
-                timer_count = timer_count,
-                "Cancelled all timers on EXIT signal"
-            );
-        }
-
-        Ok(())
-    }
-
-    /// Phase 4.3: Handle DOWN notification from monitored actor
-    ///
-    /// ## Purpose
-    /// Logs DOWN notification for observability. TimerFacet doesn't need to
-    /// take action on DOWN notifications (timers are actor-specific).
-    ///
-    /// ## When Called
-    /// - After actor receives DOWN notification
-    /// - Actor continues running (DOWN is informational, not fatal)
-    async fn on_down(
-        &mut self,
-        actor_id: &str,
-        monitored_id: &str,
-        reason: &plexspaces_facet::ExitReason,
-    ) -> Result<(), FacetError> {
-        // Log DOWN notification for observability
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!(
-                actor_id = %actor_id,
-                monitored_id = %monitored_id,
-                reason = ?reason,
-                "TimerFacet received DOWN notification (no action needed)"
-            );
-        }
-
-        metrics::counter!("plexspaces_timer_facet_down_total",
-            "actor_id" => actor_id.to_string(),
-            "monitored_id" => monitored_id.to_string()
-        )
-        .increment(1);
-
-        Ok(())
-    }
-
-    fn get_state(&self) -> Result<Value, FacetError> {
-        let _timers = self.timers.read();
-        // TODO: Serialize timer state for persistence (if needed)
-        Ok(Value::Null)
-    }
-
-    fn get_config(&self) -> Value {
-        self.config.clone()
-    }
-
-    fn get_priority(&self) -> i32 {
-        self.priority
-    }
-}
 
 /// Timer errors
 #[derive(Debug, thiserror::Error)]
@@ -712,215 +81,416 @@ pub enum TimerError {
     InvalidRegistration(String),
 }
 
-/// Convert proto Duration to std::time::Duration
-fn proto_duration_to_std(duration: &Option<prost_types::Duration>) -> Option<Duration> {
-    duration
-        .as_ref()
-        .map(|d| Duration::from_secs(d.seconds as u64) + Duration::from_nanos(d.nanos as u64))
+/// A registered timer; dropping it cancels the task.
+struct TimerHandle {
+    registration: TimerRegistration,
+    /// Distinguishes this registration from a later one under the same name, so a finishing
+    /// task never removes its successor.
+    generation: u64,
+    handle: JoinHandle<()>,
+}
+
+type TimerTable = Arc<Mutex<HashMap<String, TimerHandle>>>;
+
+fn lock_table(table: &Mutex<HashMap<String, TimerHandle>>) -> MutexGuard<'_, HashMap<String, TimerHandle>> {
+    table.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Drop for TimerHandle {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Counters resolved once per attach, so notification handlers never build labels.
+struct Counters {
+    exit_cancelled: metrics::Counter,
+    down: metrics::Counter,
+}
+
+impl Counters {
+    fn new(scope: &TenantScope) -> Self {
+        Self {
+            exit_cancelled: scope.counter("plexspaces_journaling_timer_exit_cancelled_total"),
+            down: scope.counter("plexspaces_journaling_timer_down_total"),
+        }
+    }
+}
+
+/// Validated timing of one registration.
+struct Schedule {
+    due_time: Duration,
+    interval: Duration,
+    periodic: bool,
+}
+
+impl Schedule {
+    fn from_registration(registration: &TimerRegistration) -> Result<Self, TimerError> {
+        if registration.timer_name.is_empty() {
+            return Err(TimerError::InvalidRegistration(
+                "timer_name cannot be empty".to_string(),
+            ));
+        }
+        let due_time = duration_from_proto(&registration.due_time)
+            .ok_or_else(|| TimerError::InvalidRegistration("invalid due_time".to_string()))?;
+        let interval = duration_from_proto(&registration.interval)
+            .ok_or_else(|| TimerError::InvalidRegistration("invalid interval".to_string()))?;
+        if interval.is_zero() && registration.periodic {
+            return Err(TimerError::InvalidRegistration(
+                "periodic timer must have interval > 0".to_string(),
+            ));
+        }
+        Ok(Self {
+            due_time,
+            interval,
+            periodic: registration.periodic,
+        })
+    }
+}
+
+/// The task behind one timer: waits, fires, and repeats while the timer is periodic.
+struct TimerTask {
+    actor_id: String,
+    timer_name: String,
+    callback_data: Vec<u8>,
+    schedule: Schedule,
+    actor_service: Arc<dyn ActorService>,
+    ctx: RequestContext,
+    table: TimerTable,
+    generation: u64,
+}
+
+impl TimerTask {
+    async fn run(self) {
+        if !self.schedule.due_time.is_zero() {
+            tokio::time::sleep(self.schedule.due_time).await;
+        }
+        self.fire().await;
+        while self.schedule.periodic {
+            tokio::time::sleep(self.schedule.interval).await;
+            self.fire().await;
+        }
+        self.remove_own_entry();
+    }
+
+    /// Drops this task's table entry once it has fired for the last time.
+    fn remove_own_entry(&self) {
+        let mut timers = lock_table(&self.table);
+        if timers
+            .get(&self.timer_name)
+            .is_some_and(|timer| timer.generation == self.generation)
+        {
+            timers.remove(&self.timer_name);
+        }
+    }
+
+    async fn fire(&self) {
+        let message = self.fired_message();
+        if let Err(error) = self
+            .actor_service
+            .send(&self.ctx, &self.actor_id, message)
+            .await
+        {
+            tracing::warn!(
+                actor_id = %self.actor_id,
+                timer_name = %self.timer_name,
+                %error,
+                "Failed to send timer message"
+            );
+        }
+    }
+
+    fn fired_message(&self) -> Message {
+        let fired = TimerFired {
+            actor_id: self.actor_id.clone(),
+            timer_name: self.timer_name.clone(),
+            fired_at: Some(prost_types::Timestamp::from(SystemTime::now())),
+            callback_data: self.callback_data.clone(),
+        };
+        let headers = HashMap::from([
+            ("type".to_string(), "TimerFired".to_string()),
+            ("timer_name".to_string(), self.timer_name.clone()),
+        ]);
+        Message {
+            id: ulid::Ulid::new().to_string(),
+            payload: prost::Message::encode_to_vec(&fired),
+            message_type: "TimerFired".to_string(),
+            headers,
+            receiver_id: self.actor_id.clone(),
+            sender_id: String::new(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Timer Facet for non-durable, in-memory timers
+///
+/// ## Purpose
+/// Implements Orleans-inspired non-durable timers. Timers are in-memory only
+/// and lost on actor deactivation.
+///
+/// ## Thread Safety
+/// The timer table sits behind a `std::sync::Mutex` that is never held across an `.await`.
+pub struct TimerFacet {
+    config: Value,
+    priority: i32,
+    actor_id: Option<String>,
+    scope: TenantScope,
+    actor_service: Arc<dyn ActorService>,
+    timers: TimerTable,
+    next_generation: AtomicU64,
+    counters: Counters,
+}
+
+impl TimerFacet {
+    /// Create a new timer facet
+    ///
+    /// ## Arguments
+    /// * `config` - Facet configuration (can be empty object `{}` for defaults)
+    /// * `priority` - Facet priority (default: 50)
+    /// * `actor_service` - ActorService used to deliver TimerFired messages
+    ///
+    /// ## Returns
+    /// New TimerFacet ready to attach to an actor
+    pub fn new(config: Value, priority: i32, actor_service: Arc<dyn ActorService>) -> Self {
+        let scope = TenantScope::default();
+        TimerFacet {
+            counters: Counters::new(&scope),
+            scope,
+            config,
+            priority,
+            actor_id: None,
+            actor_service,
+            timers: Arc::new(Mutex::new(HashMap::new())),
+            next_generation: AtomicU64::new(0),
+        }
+    }
+
+    fn timers(&self) -> MutexGuard<'_, HashMap<String, TimerHandle>> {
+        lock_table(&self.timers)
+    }
+
+    /// Register a timer
+    ///
+    /// ## Arguments
+    /// * `registration` - Timer registration details
+    ///
+    /// ## Returns
+    /// Timer name (for unregistration) or error. A name whose task has already ended
+    /// without cleaning up (for example after a panic) is replaced rather than rejected.
+    pub async fn register_timer(
+        &self,
+        registration: TimerRegistration,
+    ) -> Result<String, TimerError> {
+        let actor_id = self.actor_id.clone().ok_or(TimerError::NotAttached)?;
+        let schedule = Schedule::from_registration(&registration)?;
+
+        let mut timers = self.timers();
+        match timers.get(&registration.timer_name) {
+            Some(existing) if !existing.handle.is_finished() => {
+                return Err(TimerError::TimerExists(registration.timer_name));
+            }
+            Some(_) => tracing::warn!(
+                actor_id = %actor_id,
+                timer_name = %registration.timer_name,
+                "Replacing timer whose task ended without removing itself"
+            ),
+            None => {}
+        }
+
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let task = TimerTask {
+            actor_id,
+            timer_name: registration.timer_name.clone(),
+            callback_data: registration.callback_data.clone(),
+            schedule,
+            actor_service: self.actor_service.clone(),
+            ctx: self.scope.request_context(),
+            table: self.timers.clone(),
+            generation,
+        };
+        let handle = tokio::spawn(task.run());
+
+        let name = registration.timer_name.clone();
+        timers.insert(
+            name.clone(),
+            TimerHandle {
+                registration,
+                generation,
+                handle,
+            },
+        );
+        Ok(name)
+    }
+
+    /// Unregister a timer
+    ///
+    /// ## Arguments
+    /// * `timer_name` - Name of timer to unregister
+    pub async fn unregister_timer(&self, timer_name: &str) -> Result<(), TimerError> {
+        self.timers()
+            .remove(timer_name)
+            .map(drop)
+            .ok_or_else(|| TimerError::TimerNotFound(timer_name.to_string()))
+    }
+
+    /// List all timers for this actor
+    ///
+    /// ## Returns
+    /// Vector of timer registrations
+    pub async fn list_timers(&self) -> Vec<TimerRegistration> {
+        self.timers()
+            .values()
+            .map(|timer| timer.registration.clone())
+            .collect()
+    }
+
+    /// Register a one-time timer that fires once, `delay` after registration.
+    pub async fn register_once(&self, name: &str, delay: Duration) -> Result<String, TimerError> {
+        self.register_convenience(name, delay, Duration::ZERO, false)
+            .await
+    }
+
+    /// Register a periodic timer whose first firing is one `interval` after registration.
+    pub async fn register_periodic(
+        &self,
+        name: &str,
+        interval: Duration,
+    ) -> Result<String, TimerError> {
+        self.register_convenience(name, interval, interval, true)
+            .await
+    }
+
+    async fn register_convenience(
+        &self,
+        name: &str,
+        due_time: Duration,
+        interval: Duration,
+        periodic: bool,
+    ) -> Result<String, TimerError> {
+        let actor_id = self.actor_id.clone().ok_or(TimerError::NotAttached)?;
+        self.register_timer(TimerRegistration {
+            actor_id,
+            timer_name: name.to_string(),
+            interval: Some(duration_to_proto(interval)),
+            due_time: Some(duration_to_proto(due_time)),
+            callback_data: vec![],
+            periodic,
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl Facet for TimerFacet {
+    fn facet_type(&self) -> &str {
+        "timer"
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    async fn on_attach(&mut self, actor_id: &str, config: Value) -> Result<(), FacetError> {
+        self.actor_id = Some(actor_id.to_string());
+        self.scope = TenantScope::from_attach_config(&config);
+        self.counters = Counters::new(&self.scope);
+        Ok(())
+    }
+
+    async fn on_detach(&mut self, _actor_id: &str) -> Result<(), FacetError> {
+        self.timers().clear();
+        self.actor_id = None;
+        Ok(())
+    }
+
+    /// Cancels all timers when the actor receives an EXIT signal from a linked actor,
+    /// so none fires while the actor terminates. Only called when
+    /// `ActorContext.trap_exit = true`.
+    async fn on_exit(
+        &mut self,
+        actor_id: &str,
+        _from: &str,
+        _reason: &ExitReason,
+    ) -> Result<(), FacetError> {
+        let cancelled = {
+            let mut timers = self.timers();
+            let cancelled = timers.len();
+            timers.clear();
+            cancelled
+        };
+        if cancelled > 0 {
+            self.counters.exit_cancelled.increment(cancelled as u64);
+            tracing::info!(actor_id = %actor_id, cancelled, "Cancelled all timers on EXIT signal");
+        }
+        Ok(())
+    }
+
+    /// DOWN notifications are informational; timers are actor-specific, so only a
+    /// counter is recorded.
+    async fn on_down(
+        &mut self,
+        _actor_id: &str,
+        _monitored_id: &str,
+        _reason: &ExitReason,
+    ) -> Result<(), FacetError> {
+        self.counters.down.increment(1);
+        Ok(())
+    }
+
+    fn get_config(&self) -> Value {
+        self.config.clone()
+    }
+
+    fn get_priority(&self) -> i32 {
+        self.priority
+    }
+}
+
+/// Factory for creating TimerFacet instances
+///
+/// ## Purpose
+/// Creates TimerFacet instances that send TimerFired messages through the injected
+/// ActorService.
+pub struct TimerFacetFactory {
+    actor_service: Arc<dyn ActorService>,
+}
+
+impl TimerFacetFactory {
+    /// Create a new TimerFacetFactory
+    ///
+    /// ## Arguments
+    /// * `actor_service` - ActorService used by timers to deliver TimerFired messages
+    pub fn new(actor_service: Arc<dyn ActorService>) -> Self {
+        Self { actor_service }
+    }
+}
+
+#[async_trait]
+impl FacetFactory for TimerFacetFactory {
+    async fn create(&self, config: Value) -> Result<Box<dyn Facet>, FacetError> {
+        let priority = priority_from_config(&config, TIMER_FACET_DEFAULT_PRIORITY)?;
+        Ok(Box::new(TimerFacet::new(
+            config,
+            priority,
+            self.actor_service.clone(),
+        )))
+    }
+
+    fn metadata(&self) -> FacetMetadata {
+        FacetMetadata {
+            facet_type: "timer".to_string(),
+            attached_at: std::time::Instant::now(),
+            config: Value::Null,
+            priority: TIMER_FACET_DEFAULT_PRIORITY,
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use plexspaces_actor::ServiceLocator;
-    use plexspaces_service_traits::ActorService;
-    use plexspaces_services::ServiceLocatorImpl;
-    use prost_types;
-    use std::sync::Arc;
-
-    struct MockActorService;
-    #[async_trait::async_trait]
-    impl ActorService for MockActorService {
-        async fn spawn_actor(
-            &self,
-            _ctx: &plexspaces_common::RequestContext,
-            _spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
-        ) -> Result<plexspaces_service_traits::ActorRef, Box<dyn std::error::Error + Send + Sync>>
-        {
-            Err("Not implemented".into())
-        }
-        async fn send(
-            &self,
-            _ctx: &plexspaces_common::RequestContext,
-            _actor_id: &str,
-            _message: Message,
-        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-            Ok("msg-id".to_string())
-        }
-    }
-
-    async fn create_test_service_locator() -> Arc<dyn ServiceLocator> {
-        let service_locator = Arc::new(ServiceLocatorImpl::new());
-        service_locator
-            .register_actor_service(Arc::new(MockActorService))
-            .await;
-        service_locator
-    }
-
-    async fn create_test_facet() -> TimerFacet {
-        TimerFacet::new(
-            serde_json::json!({}),
-            75,
-            create_test_service_locator().await,
-        )
-    }
-
-    fn create_test_timer_registration(
-        timer_name: &str,
-        interval_secs: u64,
-        due_time_secs: u64,
-        periodic: bool,
-    ) -> TimerRegistration {
-        TimerRegistration {
-            actor_id: "test-actor".to_string(),
-            timer_name: timer_name.to_string(),
-            interval: Some(prost_types::Duration {
-                seconds: interval_secs as i64,
-                nanos: 0,
-            }),
-            due_time: Some(prost_types::Duration {
-                seconds: due_time_secs as i64,
-                nanos: 0,
-            }),
-            callback_data: vec![],
-            periodic,
-        }
-    }
-
-    #[tokio::test]
-    async fn test_timer_facet_creation() {
-        let facet = create_test_facet().await;
-        assert_eq!(facet.facet_type(), "timer");
-    }
-
-    #[tokio::test]
-    async fn test_timer_facet_attach() {
-        let mut facet = create_test_facet().await;
-        facet
-            .on_attach("actor-1", serde_json::json!({}))
-            .await
-            .unwrap();
-
-        let actor_id = facet.actor_id.read().await.clone();
-        assert_eq!(actor_id, Some("actor-1".to_string()));
-    }
-
-    #[tokio::test]
-    async fn test_register_timer_before_attach_fails() {
-        let facet = create_test_facet().await;
-
-        let registration = create_test_timer_registration("timer-1", 1, 0, false);
-        let result = facet.register_timer(registration).await;
-
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), TimerError::NotAttached));
-    }
-
-    #[tokio::test]
-    async fn test_register_timer_after_attach() {
-        let mut facet = create_test_facet().await;
-        facet
-            .on_attach("actor-1", serde_json::json!({}))
-            .await
-            .unwrap();
-
-        let registration = create_test_timer_registration("timer-1", 1, 0, false);
-        let timer_id = facet.register_timer(registration).await.unwrap();
-
-        assert_eq!(timer_id, "timer-1");
-
-        let timers = facet.list_timers().await;
-        assert_eq!(timers.len(), 1);
-        assert_eq!(timers[0].timer_name, "timer-1");
-    }
-
-    #[tokio::test]
-    async fn test_register_duplicate_timer_fails() {
-        let mut facet = create_test_facet().await;
-        facet
-            .on_attach("actor-1", serde_json::json!({}))
-            .await
-            .unwrap();
-
-        let registration1 = create_test_timer_registration("timer-1", 1, 0, false);
-        facet.register_timer(registration1).await.unwrap();
-
-        let registration2 = create_test_timer_registration("timer-1", 2, 0, false);
-        let result = facet.register_timer(registration2).await;
-
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), TimerError::TimerExists(_)));
-    }
-
-    #[tokio::test]
-    async fn test_unregister_timer() {
-        let mut facet = create_test_facet().await;
-        facet
-            .on_attach("actor-1", serde_json::json!({}))
-            .await
-            .unwrap();
-
-        let registration = create_test_timer_registration("timer-1", 1, 0, false);
-        facet.register_timer(registration).await.unwrap();
-
-        facet.unregister_timer("timer-1").await.unwrap();
-
-        let timers = facet.list_timers().await;
-        assert_eq!(timers.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_unregister_nonexistent_timer_fails() {
-        let mut facet = create_test_facet().await;
-        facet
-            .on_attach("actor-1", serde_json::json!({}))
-            .await
-            .unwrap();
-
-        let result = facet.unregister_timer("nonexistent").await;
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), TimerError::TimerNotFound(_)));
-    }
-
-    // Note: Timer firing tests require actual message delivery verification
-    // These will be implemented after we have a working message delivery mechanism
-    // For now, we test the registration/unregistration logic
-
-    #[tokio::test]
-    async fn test_periodic_timer_zero_interval_fails() {
-        let mut facet = create_test_facet().await;
-        facet
-            .on_attach("actor-1", serde_json::json!({}))
-            .await
-            .unwrap();
-
-        let registration = create_test_timer_registration("timer-1", 0, 0, true);
-        let result = facet.register_timer(registration).await;
-
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            TimerError::InvalidRegistration(_)
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_multiple_timers() {
-        let mut facet = create_test_facet().await;
-        facet
-            .on_attach("actor-1", serde_json::json!({}))
-            .await
-            .unwrap();
-
-        let registration1 = create_test_timer_registration("timer-1", 1, 0, false);
-        let registration2 = create_test_timer_registration("timer-2", 2, 0, false);
-        let registration3 = create_test_timer_registration("timer-3", 3, 0, false);
-
-        facet.register_timer(registration1).await.unwrap();
-        facet.register_timer(registration2).await.unwrap();
-        facet.register_timer(registration3).await.unwrap();
-
-        let timers = facet.list_timers().await;
-        assert_eq!(timers.len(), 3);
-    }
-}
+#[path = "timer_facet_tests.rs"]
+mod tests;

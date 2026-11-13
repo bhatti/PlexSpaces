@@ -24,78 +24,20 @@
 //! - publish_to_topic
 //! - receive_from_queue (placeholder for now)
 
-use async_trait::async_trait;
-use futures::stream::BoxStream;
-use plexspaces_actor::{ActorId, ChannelService};
-use plexspaces_proto::common::v1::Message;
+use futures::StreamExt;
+use plexspaces_actor::{ActorId, ChannelService, RequestContext, RequestContextExt};
+use plexspaces_channel::ChannelServiceImpl;
 use plexspaces_wasm_runtime::{WasmInstance, WasmRuntime};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
 use wasmtime::StoreLimitsBuilder;
 
-/// Mock ChannelService for testing
-struct MockChannelService {
-    queue_messages: Arc<RwLock<Vec<(String, Message)>>>,
-    topic_messages: Arc<RwLock<Vec<(String, Message)>>>,
-}
+const TENANT: &str = "tenant-1";
+const NAMESPACE: &str = "ns-1";
 
-impl MockChannelService {
-    fn new() -> Self {
-        Self {
-            queue_messages: Arc::new(RwLock::new(Vec::new())),
-            topic_messages: Arc::new(RwLock::new(Vec::new())),
-        }
-    }
-}
-
-#[async_trait]
-impl ChannelService for MockChannelService {
-    async fn send_to_queue(
-        &self,
-        queue_name: &str,
-        message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let mut messages = self.queue_messages.write().await;
-        messages.push((queue_name.to_string(), message));
-        Ok("msg-001".to_string())
-    }
-
-    async fn publish_to_topic(
-        &self,
-        topic_name: &str,
-        message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let mut messages = self.topic_messages.write().await;
-        messages.push((topic_name.to_string(), message));
-        Ok("msg-002".to_string())
-    }
-
-    async fn subscribe_to_topic(
-        &self,
-        _topic_name: &str,
-    ) -> Result<BoxStream<'static, Message>, Box<dyn std::error::Error + Send + Sync>> {
-        use futures::stream;
-        Ok(Box::pin(stream::empty()))
-    }
-
-    async fn receive_from_queue(
-        &self,
-        queue_name: &str,
-        timeout: Option<Duration>,
-    ) -> Result<Option<Message>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut messages = self.queue_messages.write().await;
-        if let Some(pos) = messages.iter().position(|(q, _)| q == queue_name) {
-            let (_, message) = messages.remove(pos);
-            Ok(Some(message))
-        } else {
-            // Simulate timeout
-            if let Some(timeout) = timeout {
-                tokio::time::sleep(timeout).await;
-            }
-            Ok(None)
-        }
-    }
+/// Request context of the tenant/namespace the instances under test are deployed for.
+fn actor_ctx() -> RequestContext {
+    RequestContext::new_without_auth(TENANT.to_string(), NAMESPACE.to_string())
 }
 
 /// Create a WASM module that calls send_to_queue host function
@@ -226,8 +168,8 @@ fn create_publish_to_topic_module() -> Vec<u8> {
 
 #[tokio::test]
 async fn test_send_to_queue_host_function() {
-    let channel_service = Arc::new(MockChannelService::new());
-    let queue_messages = channel_service.queue_messages.clone();
+    let channel_service = Arc::new(ChannelServiceImpl::new());
+    let observer = channel_service.clone();
 
     let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
     let wasm_bytes = create_send_to_queue_module();
@@ -245,7 +187,7 @@ async fn test_send_to_queue_host_function() {
         module,
         ActorId::new("queue-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         Some(channel_service),
@@ -262,9 +204,12 @@ async fn test_send_to_queue_host_function() {
         false,         // durability_enabled
         None,          // global_reinstantiation_semaphore
         None,          // shared_timer_pool
-        String::new(), // tenant_id
-        String::new(), // default_namespace
-        String::new(), // node_grpc_address
+        TENANT.to_string(),
+        NAMESPACE.to_string(),
+        String::new(), // node_id,
+        String::new(), // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -275,22 +220,25 @@ async fn test_send_to_queue_host_function() {
         .await
         .expect("Failed to handle message");
 
-    // Wait a bit for async task to complete
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Verify message was sent to queue
-    let messages = queue_messages.read().await;
-    assert_eq!(messages.len(), 1);
-    let (queue_name, message) = &messages[0];
-    assert_eq!(queue_name, "test-queue");
+    // The send runs on a spawned task; receive blocks until the message arrives.
+    let message = observer
+        .receive_from_queue(&actor_ctx(), "test-queue", Some(Duration::from_secs(30)))
+        .await
+        .expect("receive failed")
+        .expect("message was not sent to the actor's tenant scope");
     assert_eq!(message.payload.as_slice(), b"hello");
     assert_eq!(message.message_type.as_str(), "test");
 }
 
 #[tokio::test]
 async fn test_publish_to_topic_host_function() {
-    let channel_service = Arc::new(MockChannelService::new());
-    let topic_messages = channel_service.topic_messages.clone();
+    let channel_service = Arc::new(ChannelServiceImpl::new());
+    let observer = channel_service.clone();
+    // Subscribe before the actor publishes so the event is delivered to this stream.
+    let mut events = observer
+        .subscribe_to_topic(&actor_ctx(), "test-topic")
+        .await
+        .expect("Failed to subscribe");
 
     let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
     let wasm_bytes = create_publish_to_topic_module();
@@ -308,7 +256,7 @@ async fn test_publish_to_topic_host_function() {
         module,
         ActorId::new("topic-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         Some(channel_service),
@@ -325,9 +273,12 @@ async fn test_publish_to_topic_host_function() {
         false,         // durability_enabled
         None,          // global_reinstantiation_semaphore
         None,          // shared_timer_pool
-        String::new(), // tenant_id
-        String::new(), // default_namespace
-        String::new(), // node_grpc_address
+        TENANT.to_string(),
+        NAMESPACE.to_string(),
+        String::new(), // node_id,
+        String::new(), // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -338,14 +289,11 @@ async fn test_publish_to_topic_host_function() {
         .await
         .expect("Failed to handle message");
 
-    // Wait a bit for async task to complete
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Verify message was published to topic
-    let messages = topic_messages.read().await;
-    assert_eq!(messages.len(), 1);
-    let (topic_name, message) = &messages[0];
-    assert_eq!(topic_name, "test-topic");
+    // The publish runs on a spawned task; the subscribed stream yields once it lands.
+    let message = tokio::time::timeout(Duration::from_secs(30), events.next())
+        .await
+        .expect("no event published to the actor's tenant scope")
+        .expect("stream ended");
     assert_eq!(message.payload.as_slice(), b"data");
     assert_eq!(message.message_type.as_str(), "event");
 }
@@ -368,7 +316,7 @@ async fn test_send_to_queue_without_channel_service() {
         module,
         ActorId::new("queue-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -385,9 +333,12 @@ async fn test_send_to_queue_without_channel_service() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");

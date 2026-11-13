@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+#
+# run.sh - build and run the single-process (standalone) genomics pipeline on one sample.
+#
+# Usage:   ./scripts/run.sh [SAMPLE_ID FASTQ_PATH]
+# Example: ./scripts/run.sh SAMPLE001 test_data/sample001.fastq
+# With no arguments it runs SAMPLE001 on the bundled test_data/sample001.fastq.
+# The four-node cluster is started by ./scripts/multi_node_start.sh instead.
 
 set -e
 

@@ -26,17 +26,15 @@
 
 use super::test_actor_helpers::actor_with_default_service_locator;
 use async_trait::async_trait;
-use plexspaces_actor::Actor;
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorError, ActorId, BehaviorError, BehaviorType,
     ExitAction, ExitReason, Message,
 };
 use plexspaces_facet::{Facet, FacetError};
-use plexspaces_mailbox::{Mailbox, MailboxConfig};
+use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
 use ulid::Ulid;
 
 fn linked_actor_id(name: &str) -> ActorId {
@@ -115,7 +113,7 @@ impl plexspaces_actor::Actor for TestLifecycleActor {
         _reason: &ExitReason,
     ) -> Result<ExitAction, ActorError> {
         *self.handle_exit_called.lock().unwrap() = true;
-        let action = ExitAction::Handle;
+        let action = ExitAction::ExitActionHandle;
         *self.handle_exit_action.lock().unwrap() = Some(action.clone());
         Ok(action)
     }
@@ -280,12 +278,10 @@ async fn test_init_called_before_message_loop() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     assert!(
         *init_called.lock().unwrap(),
@@ -308,8 +304,7 @@ async fn test_init_failure_prevents_start() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let result = actor.start().await;
@@ -337,12 +332,10 @@ async fn test_terminate_called_on_stop() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     actor.stop().await.expect("Actor should stop");
 
@@ -384,7 +377,7 @@ async fn test_handle_exit_called_when_linked_actor_dies() {
     assert!(result.is_ok(), "handle_exit() should succeed");
     assert_eq!(
         result.unwrap(),
-        ExitAction::Handle,
+        ExitAction::ExitActionHandle,
         "handle_exit() should return Handle action"
     );
 
@@ -394,7 +387,7 @@ async fn test_handle_exit_called_when_linked_actor_dies() {
     );
     assert_eq!(
         handle_exit_action_test.lock().unwrap().as_ref(),
-        Some(&ExitAction::Handle),
+        Some(&ExitAction::ExitActionHandle),
         "handle_exit() should set action"
     );
 }
@@ -415,17 +408,15 @@ async fn test_metrics_emitted_on_init_success() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
-    sleep(Duration::from_millis(100)).await;
 
     assert!(
-        actor.state().await == plexspaces_actor::ActorState::Active
-            || actor.state().await == plexspaces_actor::ActorState::Stopping
-            || actor.state().await == plexspaces_actor::ActorState::Terminated
+        actor.state().await == plexspaces_actor::ActorState::ActorStateActive
+            || actor.state().await == plexspaces_actor::ActorState::ActorStateStopping
+            || actor.state().await == plexspaces_actor::ActorState::ActorStateTerminated
     );
 
     let _ = actor.stop().await;
@@ -442,8 +433,7 @@ async fn test_metrics_emitted_on_init_failure() {
         Box::new(FailingInitActor),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let result = actor.start().await;
@@ -451,7 +441,7 @@ async fn test_metrics_emitted_on_init_failure() {
 
     let state = actor.state().await;
     assert!(
-        matches!(state, plexspaces_actor::ActorState::Failed(_)),
+        state == plexspaces_actor::ActorState::ActorStateFailed,
         "Actor should be in Failed state"
     );
 }
@@ -468,19 +458,17 @@ async fn test_metrics_emitted_on_terminate() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
-    sleep(Duration::from_millis(100)).await;
 
     let _ = actor.stop().await;
 
     let state = actor.state().await;
     assert!(
-        state == plexspaces_actor::ActorState::Terminated
-            || state == plexspaces_actor::ActorState::Stopping
+        state == plexspaces_actor::ActorState::ActorStateTerminated
+            || state == plexspaces_actor::ActorState::ActorStateStopping
     );
 
     let _ = handle.await;
@@ -498,12 +486,10 @@ async fn test_logging_on_lifecycle_events() {
         Box::new(actor_impl),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     let handle = actor.start().await.expect("Actor should start");
-    sleep(Duration::from_millis(100)).await;
 
     let _ = actor.stop().await;
     let _ = handle.await;
@@ -576,8 +562,7 @@ async fn test_multiple_facets_attachment_order() {
         Box::new(SimpleActor),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     actor.attach_facet(Box::new(facet1)).await.unwrap();
@@ -587,7 +572,6 @@ async fn test_multiple_facets_attachment_order() {
     let handle_result = actor.start().await;
 
     if handle_result.is_ok() {
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         assert_eq!(
             facet1_attach.load(Ordering::SeqCst),
@@ -717,8 +701,7 @@ async fn test_multiple_facets_detachment_order() {
         }),
         mailbox_pair,
         "tenant".to_string(),
-        "namespace".to_string(),
-    )
+        "namespace".to_string())
     .await;
 
     actor.attach_facet(Box::new(facet1)).await.unwrap();
@@ -727,11 +710,7 @@ async fn test_multiple_facets_detachment_order() {
 
     let handle_result = actor.start().await;
     if handle_result.is_ok() {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
         actor.stop().await.unwrap();
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         assert_eq!(
             facet1_terminate_start.load(Ordering::SeqCst),
@@ -773,20 +752,3 @@ async fn test_multiple_facets_detachment_order() {
     }
 }
 
-/// Test S-I-1: Supervisor Restart with Facets
-#[tokio::test]
-async fn test_supervisor_restart_with_facets() {
-    // TODO: Implement when FacetRegistry is available via ServiceLocator
-}
-
-/// Test A-LC-1: Application Deploy with Facets
-#[tokio::test]
-async fn test_application_deploy_with_facets() {
-    // TODO: Implement when FacetRegistry is available via ServiceLocator
-}
-
-/// Test A-LC-2: Application Undeploy with Facets
-#[tokio::test]
-async fn test_application_undeploy_with_facets() {
-    // TODO: Implement when FacetRegistry is available via ServiceLocator
-}

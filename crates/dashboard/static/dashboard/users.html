@@ -117,6 +117,10 @@
             try {
                 var res = await fetch(url, { credentials: 'include' });
                 if (handleAuthRequired(res)) return;
+                if (res.status === 403) {
+                    tbody.innerHTML = '<tr><td colspan="6">Tenant admin only.</td></tr>';
+                    return;
+                }
                 if (!res.ok) throw new Error(res.statusText);
                 var data = await res.json();
                 document.getElementById('user-count').textContent = data.page ? data.page.total_size : data.users.length;
@@ -157,6 +161,10 @@
             try {
                 var res = await fetch(url, { credentials: 'include' });
                 if (handleAuthRequired(res)) return;
+                if (res.status === 403) {
+                    tbody.innerHTML = '<tr><td colspan="3">Tenant admin only.</td></tr>';
+                    return;
+                }
                 if (!res.ok) {
                     var errBody = await res.text();
                     throw new Error(res.status + ': ' + errBody);

@@ -59,7 +59,7 @@ flowchart TD
 ## Build
 
 ```bash
-cd /Users/shahzadbhatti/workspace/myspaces/examples/rust/apps/genomics_pipeline
+cd <repo>/examples/rust/apps/genomics_pipeline
 ./build.sh
 ```
 

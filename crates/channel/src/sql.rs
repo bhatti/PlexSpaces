@@ -16,851 +16,1297 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! SQL-backed `ChannelRepository` implementations.
+//! Durable competing-consumer queue on SQLite or PostgreSQL, implemented once.
 //!
-//! Both `SqliteChannelRepository` and `PostgresChannelRepository` live in this
-//! file so that all SQL/pool code is colocated, following the convention
-//! established by `plexspaces-keyvalue` (`sql.rs`) and
-//! `plexspaces-object-registry` (`repository/sql.rs`).
-//!
-//! The `ChannelRepository` trait itself lives in `repository.rs`; this file is
-//! implementation-only.
+//! ## Purpose
+//! The queue contract of [`Channel`] (claims with a visibility timeout, ack, nack, redelivery,
+//! dead-lettering, idempotent overwrite) on the node's `channel_messages` table. One
+//! implementation serves both databases; [`plexspaces_db::SqlPool`] supplies the few
+//! per-database fragments.
 //!
 //! ## Tenant isolation
-//! Every SQL statement is scoped by `(tenant_id, namespace, channel_name)`.
-//! No cross-tenant data leakage is possible at the query level.
+//! The table is keyed by `(tenant_id, namespace, channel_name, id)` and every statement is
+//! scoped by the first three, so two scopes can send the same message id without colliding.
 //!
-//! ## Feature flags
-//! - `sqlite-backend` + `repository` → enables `SqliteChannelRepository`
-//! - `postgres-backend` + `repository` → enables `PostgresChannelRepository`
+//! ## Delivery semantics
+//! - **Claim**: `receive` is one atomic statement, `WITH picked AS MATERIALIZED (SELECT ... LIMIT
+//!   n [FOR UPDATE SKIP LOCKED]) UPDATE ... WHERE id IN (SELECT id FROM picked) RETURNING ...`, that sets `visible_at = now + visibility timeout`
+//!   and a fresh `claim_token`. Concurrent consumers (threads, processes, nodes) therefore get
+//!   disjoint messages. It only picks rows with no claim (`claim_token = ''`): a row whose
+//!   claim merely expired is never re-claimed here, so it can never skip the
+//!   `delivery_count + 1` and the retry-budget check of the expiry sweep.
+//! - **Expiry**: claims whose `visible_at` passed are released with `delivery_count + 1`, or
+//!   dead-lettered/dropped once the retry budget ([`crate::max_retries_from_config`]) is spent.
+//!   The three sweep statements run at most once per sweep interval (a tenth of the
+//!   visibility timeout, between 100 ms and 5 s) per channel handle, not on every `receive`, so
+//!   a polling consumer on an idle queue costs one statement; an expired claim becomes visible
+//!   at most one interval after its timeout. `now` is bound from the injected [`Clock`], never
+//!   read from the database, so tests advance a fake clock instead of sleeping.
+//! - **Dead letters**: a dead-lettered row stays in `channel_messages` with
+//!   `dead_lettered = true`, off the live queue. The `<name>:dlq` in the config is nominal:
+//!   there is no second queue to receive from, and the Channel API only exposes the dead
+//!   count (`get_stats().backend_stats["dead_lettered"]`).
+//! - **Settle**: `ack` deletes the row; `nack` requeues (optionally after a delay), dead-letters
+//!   (`dead_lettered = true`, kept for inspection) or deletes it. Both require a live claim
+//!   (`claim_token <> ''` and `visible_at > now`) and fail with
+//!   [`ChannelError::MessageNotFound`] otherwise.
+//! - **Ordering**: claims walk `created_at` (strictly increasing per sending channel handle), so
+//!   a released message keeps its original position.
+//!
+//! ## Schema
+//! The `channel_messages` table of the unified migrations (sqlite 024 / postgres 025); no
+//! per-channel table names.
 
-// ─── SQLite repository ────────────────────────────────────────────────────────
+use crate::observability::{ChannelOperation, ChannelOutcome, ChannelTelemetry};
+use crate::repository::ChannelRepository;
+use crate::scope::ChannelScope;
+use crate::sql_exec::{execute, message_rows, pair, scalar, Arg, MessageRow};
+use crate::{
+    max_retries_from_config, visibility_timeout_from_config, Channel, ChannelError, ChannelResult,
+    Clock, SystemClock,
+};
+use async_trait::async_trait;
+use dashmap::mapref::entry::Entry;
+use dashmap::DashMap;
+use futures::stream::BoxStream;
+use plexspaces_common::RequestContext;
+use plexspaces_db::SqlPool;
+use plexspaces_proto::channel::v1::{
+    channel_config, ChannelConfig, ChannelProvider, ChannelStats, DeliveryGuarantee,
+    OrderingGuarantee,
+};
+use plexspaces_proto::common::v1::{ConflictResolutionPolicy, Message};
+use prost_types::Timestamp;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-#[cfg(all(feature = "sqlite-backend", feature = "repository"))]
-pub use sqlite_impl::SqliteChannelRepository;
+/// The only table the SQL channel uses.
+const TABLE: &str = "channel_messages";
 
-#[cfg(all(feature = "sqlite-backend", feature = "repository"))]
-mod sqlite_impl {
-    use crate::channel::Channel;
-    use crate::repository::ChannelRepository;
-    use crate::sqlite_backend::SqliteChannel;
-    use crate::ChannelResult;
-    use async_trait::async_trait;
-    use dashmap::DashMap;
-    use plexspaces_common::RequestContext;
-    use plexspaces_proto::channel::v1::{
-        channel_config, ChannelConfig, ChannelProvider, DeliveryGuarantee, OrderingGuarantee,
-        SqliteConfig,
-    };
-    use std::sync::Arc;
+/// Bounds of the expiry sweep interval (a tenth of the visibility timeout): short enough that a
+/// one second timeout still redelivers promptly, long enough that a 12 hour timeout does not
+/// leave expired claims waiting for 72 minutes.
+const MIN_SWEEP_INTERVAL_MS: i64 = 100;
+const MAX_SWEEP_INTERVAL_MS: i64 = 5_000;
 
-    /// SQLite-backed `ChannelRepository`.
-    ///
-    /// Holds a single `SqlitePool` shared across all tenants on the node. Each
-    /// distinct `(tenant_id, namespace, name)` triple maps to its own
-    /// `SqliteChannel` instance cached in memory. SQL queries in `SqliteChannel`
-    /// always include `tenant_id` and `namespace` predicates — rows from one
-    /// tenant are never visible to another.
-    ///
-    /// ## Lifecycle
-    /// Call `new(pool)` once at node startup. It runs `ensure_schema` so every
-    /// subsequent `get_or_create()` call can assume the table and indexes exist.
-    pub struct SqliteChannelRepository {
-        pool: sqlx::SqlitePool,
-        cache: DashMap<(String, String, String), Arc<dyn Channel>>,
-    }
+/// Repository cache size above which idle channels are evicted on the next insertion.
+const MAX_CACHED_CHANNELS: usize = 10_000;
 
-    impl SqliteChannelRepository {
-        /// Create a repository from an existing shared `SqlitePool`.
-        ///
-        /// Runs `ensure_schema` once so all `get_or_create()` calls can
-        /// assume `channel_messages` and its indexes are present.
-        /// Safe to call on production pools that already ran migration 008.
-        pub async fn new(pool: sqlx::SqlitePool) -> ChannelResult<Self> {
-            SqliteChannel::ensure_schema(&pool, "channel_messages").await?;
-            Ok(Self {
-                pool,
-                cache: DashMap::new(),
-            })
-        }
-    }
+fn timestamp_ms(ts: &Option<Timestamp>, clock: &dyn Clock) -> i64 {
+    ts.as_ref()
+        .map(|t| t.seconds * 1000 + i64::from(t.nanos / 1_000_000))
+        .unwrap_or_else(|| clock.now_ms())
+}
 
-    #[async_trait]
-    impl ChannelRepository for SqliteChannelRepository {
-        async fn get_or_create(
-            &self,
-            ctx: &RequestContext,
-            name: &str,
-        ) -> ChannelResult<Arc<dyn Channel>> {
-            use plexspaces_common::RequestContextExt;
-            let tenant_id = ctx.tenant_id().to_string();
-            let namespace = ctx.namespace().to_string();
-            let cache_key = (tenant_id.clone(), namespace.clone(), name.to_string());
+/// Every statement of a channel, built once with the pool's placeholder style and fragments.
+struct Statements {
+    insert: String,
+    overwrite: String,
+    claim: String,
+    release_expired: String,
+    dead_letter_expired: String,
+    drop_expired: String,
+    ack: String,
+    peek_claim: String,
+    requeue: String,
+    dead_letter: String,
+    drop: String,
+    count: String,
+}
 
-            if let Some(channel) = self.cache.get(&cache_key) {
-                return Ok(channel.clone());
-            }
-
-            let config = ChannelConfig {
-                name: name.to_string(),
-                provider: ChannelProvider::ChannelProviderSqlite as i32,
-                delivery: DeliveryGuarantee::DeliveryGuaranteeAtLeastOnce as i32,
-                ordering: OrderingGuarantee::OrderingGuaranteeFifo as i32,
-                backend_config: Some(channel_config::BackendConfig::Sqlite(SqliteConfig {
-                    database_path: "(shared)".to_string(),
-                    table_name: "channel_messages".to_string(),
-                    wal_mode: true,
-                    cleanup_acked: false,
-                    cleanup_age_seconds: 0,
-                })),
-                ..Default::default()
-            };
-
-            let channel = SqliteChannel::from_shared_pool(ctx, self.pool.clone(), config).await?;
-            let arc: Arc<dyn Channel> = Arc::new(channel);
-            self.cache.insert(cache_key, arc.clone());
-            Ok(arc)
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use plexspaces_common::RequestContextExt;
-        use sqlx::sqlite::SqlitePoolOptions;
-
-        async fn make_pool() -> sqlx::SqlitePool {
-            SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect(":memory:")
-                .await
-                .unwrap()
-        }
-
-        #[tokio::test]
-        async fn test_sqlite_get_or_create_same_key_returns_same_instance() {
-            let repo = SqliteChannelRepository::new(make_pool().await).await.unwrap();
-            let ctx = RequestContext::new_without_auth("tenant-1".to_string(), "ns-a".to_string());
-            let ch1 = repo.get_or_create(&ctx, "actor-1").await.unwrap();
-            let ch2 = repo.get_or_create(&ctx, "actor-1").await.unwrap();
-            assert!(Arc::ptr_eq(&ch1, &ch2));
-        }
-
-        #[tokio::test]
-        async fn test_sqlite_different_tenants_get_different_channels() {
-            let repo = SqliteChannelRepository::new(make_pool().await).await.unwrap();
-            let ctx_a = RequestContext::new_without_auth("tenant-a".to_string(), "ns".to_string());
-            let ctx_b = RequestContext::new_without_auth("tenant-b".to_string(), "ns".to_string());
-            let ch_a = repo.get_or_create(&ctx_a, "actor-1").await.unwrap();
-            let ch_b = repo.get_or_create(&ctx_b, "actor-1").await.unwrap();
-            assert!(!Arc::ptr_eq(&ch_a, &ch_b));
-        }
-
-        #[tokio::test]
-        async fn test_sqlite_different_namespaces_get_different_channels() {
-            let repo = SqliteChannelRepository::new(make_pool().await).await.unwrap();
-            let ctx_a =
-                RequestContext::new_without_auth("tenant-1".to_string(), "ns-x".to_string());
-            let ctx_b =
-                RequestContext::new_without_auth("tenant-1".to_string(), "ns-y".to_string());
-            let ch_a = repo.get_or_create(&ctx_a, "actor-1").await.unwrap();
-            let ch_b = repo.get_or_create(&ctx_b, "actor-1").await.unwrap();
-            assert!(!Arc::ptr_eq(&ch_a, &ch_b));
-        }
-
-        #[tokio::test]
-        async fn test_sqlite_send_receive_tenant_isolated() {
-            use plexspaces_proto::common::v1::Message;
-            let repo = SqliteChannelRepository::new(make_pool().await).await.unwrap();
-            let ctx_a = RequestContext::new_without_auth("t-a".to_string(), "ns".to_string());
-            let ctx_b = RequestContext::new_without_auth("t-b".to_string(), "ns".to_string());
-            let ch_a = repo.get_or_create(&ctx_a, "inbox").await.unwrap();
-            let ch_b = repo.get_or_create(&ctx_b, "inbox").await.unwrap();
-
-            ch_a.send(Message {
-                id: "msg-a".to_string(),
-                channel: "inbox".to_string(),
-                payload: b"hello from a".to_vec(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-            // tenant-b must not see tenant-a's message
-            let received_b = ch_b.receive(10).await.unwrap();
-            assert!(
-                received_b.is_empty(),
-                "tenant-b must not receive tenant-a's messages"
-            );
-
-            let received_a = ch_a.receive(10).await.unwrap();
-            assert_eq!(received_a.len(), 1);
-            assert_eq!(received_a[0].payload, b"hello from a");
-        }
-
-        #[tokio::test]
-        async fn test_sqlite_ack_removes_message() {
-            use plexspaces_proto::common::v1::Message;
-            let repo = SqliteChannelRepository::new(make_pool().await).await.unwrap();
-            let ctx = RequestContext::new_without_auth("t1".to_string(), "ns".to_string());
-            let ch = repo.get_or_create(&ctx, "q").await.unwrap();
-
-            ch.send(Message {
-                id: "m1".to_string(),
-                channel: "q".to_string(),
-                payload: b"data".to_vec(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-            let msgs = ch.receive(1).await.unwrap();
-            assert_eq!(msgs.len(), 1);
-            ch.ack(&msgs[0].id).await.unwrap();
-
-            let after_ack = ch.receive(1).await.unwrap();
-            assert!(after_ack.is_empty());
+impl Statements {
+    fn new(pool: &SqlPool) -> Self {
+        let (yes, no) = (pool.bool_lit(true), pool.bool_lit(false));
+        let scope = "tenant_id = ? AND namespace = ? AND channel_name = ?";
+        let live = format!("{scope} AND dead_lettered = {no}");
+        let claimed = format!("{live} AND claim_token <> '' AND visible_at <= ?");
+        let held = format!("{live} AND id = ? AND claim_token <> '' AND visible_at > ?");
+        let (ms_in, json_in) = (pool.ms_in(), pool.json_in());
+        let sql = |statement: String| pool.sql(&statement);
+        Self {
+            insert: sql(format!(
+                "INSERT INTO {TABLE} (tenant_id, namespace, channel_name, id, payload, \
+                 headers_json, idempotency_key, conflict_resolution, timestamp, created_at) \
+                 VALUES (?, ?, ?, ?, ?, {json_in}, ?, ?, {ms_in}, {ms_in})"
+            )),
+            overwrite: sql(format!(
+                "UPDATE {TABLE} SET payload = ?, headers_json = {json_in}, \
+                 conflict_resolution = ?, timestamp = {ms_in} WHERE {live} \
+                 AND idempotency_key = ? AND claim_token = ''"
+            )),
+            // The picked ids are materialized once: PostgreSQL may otherwise re-run a
+            // `LIMIT ... FOR UPDATE SKIP LOCKED` subquery per row and claim more than `LIMIT`.
+            claim: sql(format!(
+                "WITH picked AS MATERIALIZED (SELECT id FROM {TABLE} WHERE {live} \
+                 AND claim_token = '' AND visible_at <= ? ORDER BY created_at ASC LIMIT ?{}) \
+                 UPDATE {TABLE} SET visible_at = ?, claim_token = ? WHERE {live} \
+                 AND id IN (SELECT id FROM picked) \
+                 RETURNING id, payload, CAST(headers_json AS TEXT), {}, idempotency_key, \
+                 CAST(conflict_resolution AS INTEGER), delivery_count, {}",
+                pool.skip_locked(),
+                pool.ms_out("timestamp"),
+                pool.ms_out("created_at"),
+            )),
+            release_expired: sql(format!(
+                "UPDATE {TABLE} SET claim_token = '', delivery_count = delivery_count + 1 \
+                 WHERE {claimed} AND delivery_count < ?"
+            )),
+            dead_letter_expired: sql(format!(
+                "UPDATE {TABLE} SET claim_token = '', dead_lettered = {yes}, \
+                 delivery_count = delivery_count + 1 WHERE {claimed} AND delivery_count >= ?"
+            )),
+            drop_expired: sql(format!(
+                "DELETE FROM {TABLE} WHERE {claimed} AND delivery_count >= ?"
+            )),
+            ack: sql(format!("DELETE FROM {TABLE} WHERE {held}")),
+            peek_claim: sql(format!(
+                "SELECT CAST(delivery_count AS BIGINT), claim_token FROM {TABLE} WHERE {held}"
+            )),
+            requeue: sql(format!(
+                "UPDATE {TABLE} SET claim_token = '', delivery_count = delivery_count + 1, \
+                 visible_at = ? WHERE {live} AND id = ? AND claim_token = ?"
+            )),
+            dead_letter: sql(format!(
+                "UPDATE {TABLE} SET claim_token = '', dead_lettered = {yes}, \
+                 delivery_count = delivery_count + 1 WHERE {live} AND id = ? AND claim_token = ?"
+            )),
+            drop: sql(format!(
+                "DELETE FROM {TABLE} WHERE {live} AND id = ? AND claim_token = ?"
+            )),
+            count: sql(format!("SELECT COUNT(*) FROM {TABLE} WHERE {scope} AND dead_lettered = ?")),
         }
     }
 }
 
-// ─── PostgreSQL repository ────────────────────────────────────────────────────
+/// What happened to a claim that was nacked.
+#[derive(Clone, Copy)]
+enum Settlement {
+    Requeue,
+    DeadLetter,
+    Drop,
+}
 
-#[cfg(all(feature = "postgres-backend", feature = "repository"))]
-pub use postgres_impl::PostgresChannelRepository;
+/// Durable queue channel on SQLite or PostgreSQL.
+///
+/// ## Purpose
+/// Competing-consumer queue with visibility-timeout claims, ack/nack, delayed redelivery and
+/// dead-lettering that survives restarts.
+///
+/// ## Invariants
+/// - Rows are only read or written through the channel's `(tenant, namespace, name)` scope.
+/// - `created_at` is strictly increasing per channel handle, so send order is claim order.
+/// - A row is claimed by at most one consumer at a time (`claim_token <> ''` and
+///   `visible_at > now`).
+pub struct SqlChannel {
+    config: ChannelConfig,
+    scope: ChannelScope,
+    pool: SqlPool,
+    sql: Statements,
+    clock: Arc<dyn Clock>,
+    visibility_ms: i64,
+    /// Minimum time between two expiry sweeps of this handle.
+    sweep_interval_ms: i64,
+    /// Clock reading of the last sweep started by this handle; `i64::MIN` before the first, so
+    /// the first claim after a restart recovers claims the previous process left behind.
+    last_sweep_ms: AtomicI64,
+    max_retries: u32,
+    telemetry: ChannelTelemetry,
+    last_created_ms: AtomicI64,
+    closed: AtomicBool,
+}
 
-#[cfg(all(feature = "postgres-backend", feature = "repository"))]
-mod postgres_impl {
-    use crate::channel::{Channel, ChannelError, ChannelResult};
-    use crate::repository::ChannelRepository;
-    use async_trait::async_trait;
-    use dashmap::DashMap;
-    use futures::stream::BoxStream;
-    use plexspaces_common::RequestContext;
-    use plexspaces_proto::channel::v1::{ChannelConfig, ChannelProvider, ChannelStats};
-    use plexspaces_proto::common::v1::{ConflictResolutionPolicy, Message};
-    use prost_types::Timestamp;
-    use sqlx::{postgres::PgPoolOptions, PgPool, Row};
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use tokio::sync::RwLock;
-
-    const TABLE: &str = "channel_messages";
-
-    // ─── PostgresChannel ──────────────────────────────────────────────────────
-
-    /// Postgres-backed channel for a single `(tenant_id, namespace, channel_name)` triple.
+impl SqlChannel {
+    /// Opens the SQLite database named by the channel's `SqliteConfig` and creates the channel.
     ///
-    /// This is an implementation detail of `PostgresChannelRepository`; callers
-    /// interact with it through `Arc<dyn Channel>`.
-    #[derive(Clone)]
-    pub(crate) struct PostgresChannel {
+    /// `database_path` is `:memory:` (or empty), a `file:`/`sqlite:` URL, or a filesystem path
+    /// (parent directories are created). The unified migrations are applied.
+    ///
+    /// ## Errors
+    /// - [`ChannelError::InvalidConfiguration`]: wrong provider, missing `SqliteConfig`, a
+    ///   custom `table_name` (the schema is the unified migration's `channel_messages`) or an
+    ///   out-of-range `visibility_timeout`
+    /// - [`ChannelError::BackendError`]: the database cannot be opened or migrated
+    pub async fn open_sqlite(scope: &ChannelScope, config: ChannelConfig) -> ChannelResult<Self> {
+        if config.provider() != ChannelProvider::ChannelProviderSqlite {
+            return Err(ChannelError::InvalidConfiguration(format!(
+                "Invalid backend for SqlChannel::open_sqlite: {:?}",
+                config.provider()
+            )));
+        }
+        let Some(channel_config::BackendConfig::Sqlite(sqlite)) = config.backend_config.clone()
+        else {
+            return Err(ChannelError::InvalidConfiguration(
+                "SQLite backend requires SqliteConfig".to_string(),
+            ));
+        };
+        if !matches!(sqlite.table_name.as_str(), "" | TABLE) {
+            return Err(ChannelError::InvalidConfiguration(format!(
+                "custom table names are not supported; channels use `{TABLE}`"
+            )));
+        }
+        visibility_timeout_from_config(&config)?;
+        let options = sqlite_options(&sqlite.database_path).await?;
+        let pool = SqlPool::open_sqlite(options)
+            .await
+            .map_err(|e| ChannelError::BackendError(e.to_string()))?;
+        Self::from_pool(scope, pool, config)
+    }
+
+    /// Creates a channel over a pool whose schema is already migrated, on the system clock.
+    pub(crate) fn from_pool(
+        scope: &ChannelScope,
+        pool: SqlPool,
         config: ChannelConfig,
-        tenant_id: String,
-        namespace: String,
-        pool: PgPool,
-        messages_sent: Arc<AtomicU64>,
-        messages_received: Arc<AtomicU64>,
-        messages_failed: Arc<AtomicU64>,
-        closed: Arc<AtomicBool>,
-        pending_acks: Arc<RwLock<HashMap<String, Message>>>,
+    ) -> ChannelResult<Self> {
+        scope.validate()?;
+        let visibility_ms = visibility_timeout_from_config(&config)?.as_millis() as i64;
+        Ok(Self {
+            visibility_ms,
+            sweep_interval_ms: (visibility_ms / 10).clamp(MIN_SWEEP_INTERVAL_MS, MAX_SWEEP_INTERVAL_MS),
+            last_sweep_ms: AtomicI64::new(i64::MIN),
+            max_retries: max_retries_from_config(&config),
+            telemetry: ChannelTelemetry::new(config.provider(), scope, &config.name),
+            sql: Statements::new(&pool),
+            scope: scope.clone(),
+            config,
+            pool,
+            clock: Arc::new(SystemClock),
+            last_created_ms: AtomicI64::new(0),
+            closed: AtomicBool::new(false),
+        })
     }
 
-    impl PostgresChannel {
-        async fn new(
-            ctx: &RequestContext,
-            pool: PgPool,
-            config: ChannelConfig,
-        ) -> ChannelResult<Self> {
-            use plexspaces_common::RequestContextExt;
-            let tenant_id = ctx.tenant_id().to_string();
-            let namespace = ctx.namespace().to_string();
+    /// Replaces the time source; tests inject a clock they advance instead of sleeping.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
 
-            let ch = Self {
-                config,
-                tenant_id,
+    /// Scope arguments shared by every statement.
+    fn scope_args(&self) -> [Arg<'_>; 3] {
+        [
+            Arg::Str(self.scope.tenant_id()),
+            Arg::Str(self.scope.namespace()),
+            Arg::Str(&self.config.name),
+        ]
+    }
+
+    /// Strictly increasing creation time, so messages sent within one millisecond keep order.
+    fn next_created_ms(&self) -> i64 {
+        let now = self.clock.now_ms();
+        let mut previous = self.last_created_ms.load(Ordering::Relaxed);
+        loop {
+            let next = now.max(previous + 1);
+            match self.last_created_ms.compare_exchange(
+                previous,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => previous = actual,
+            }
+        }
+    }
+
+    fn to_message(&self, row: MessageRow) -> Message {
+        Message {
+            id: row.id,
+            channel: self.config.name.clone(),
+            payload: row.payload,
+            timestamp: Some(Timestamp {
+                seconds: row.timestamp_ms.div_euclid(1000),
+                nanos: (row.timestamp_ms.rem_euclid(1000) * 1_000_000) as i32,
+            }),
+            headers: serde_json::from_str(&row.headers_json).unwrap_or_default(),
+            idempotency_key: row.idempotency_key,
+            conflict_resolution: row.conflict_resolution,
+            delivery_count: row.delivery_count.max(0) as u32,
+            ..Default::default()
+        }
+    }
+
+    /// Replaces the queued, unclaimed message that carries the same idempotency key (last
+    /// write wins), keeping its queue position. Returns whether a message was updated.
+    async fn overwrite_queued(&self, message: &Message, headers_json: &str) -> ChannelResult<bool> {
+        let [tenant, namespace, name] = self.scope_args();
+        let updated = execute(
+            &self.pool,
+            "OVERWRITE update failed",
+            &self.sql.overwrite,
+            &[
+                Arg::Bytes(&message.payload),
+                Arg::Str(headers_json),
+                Arg::Int(message.conflict_resolution.into()),
+                Arg::Int(timestamp_ms(&message.timestamp, self.clock.as_ref())),
+                tenant,
                 namespace,
-                pool,
-                messages_sent: Arc::new(AtomicU64::new(0)),
-                messages_received: Arc::new(AtomicU64::new(0)),
-                messages_failed: Arc::new(AtomicU64::new(0)),
-                closed: Arc::new(AtomicBool::new(false)),
-                pending_acks: Arc::new(RwLock::new(HashMap::new())),
-            };
-            ch.recover_unacked_messages().await?;
-            Ok(ch)
+                name,
+                Arg::Str(&message.idempotency_key),
+            ],
+        )
+        .await?;
+        Ok(updated > 0)
+    }
+
+    async fn insert(&self, message: &Message, headers_json: &str) -> ChannelResult<()> {
+        let [tenant, namespace, name] = self.scope_args();
+        execute(
+            &self.pool,
+            "Failed to send message",
+            &self.sql.insert,
+            &[
+                tenant,
+                namespace,
+                name,
+                Arg::Str(&message.id),
+                Arg::Bytes(&message.payload),
+                Arg::Str(headers_json),
+                Arg::Str(&message.idempotency_key),
+                Arg::Int(message.conflict_resolution.into()),
+                Arg::Int(timestamp_ms(&message.timestamp, self.clock.as_ref())),
+                Arg::Int(self.next_created_ms()),
+            ],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn send_inner(&self, message: &Message) -> ChannelResult<()> {
+        let headers_json = serde_json::to_string(&message.headers)
+            .map_err(|e| ChannelError::SerializationError(e.to_string()))?;
+        let overwrite = message.conflict_resolution
+            == ConflictResolutionPolicy::ConflictResolutionPolicyOverwrite as i32
+            && !message.idempotency_key.is_empty();
+        if overwrite && self.overwrite_queued(message, &headers_json).await? {
+            return Ok(());
         }
+        self.insert(message, &headers_json).await
+    }
 
-        /// Idempotent schema bootstrap — safe on production pools that already
-        /// have the table created by migration.
-        pub(crate) async fn ensure_schema(pool: &PgPool) -> ChannelResult<()> {
-            sqlx::query(&format!(
-                r#"CREATE TABLE IF NOT EXISTS {TABLE} (
-                    id                  TEXT        PRIMARY KEY,
-                    tenant_id           TEXT        NOT NULL DEFAULT '',
-                    namespace           TEXT        NOT NULL DEFAULT '',
-                    channel_name        TEXT        NOT NULL,
-                    payload             BYTEA       NOT NULL,
-                    headers_json        TEXT        NOT NULL DEFAULT '{{}}',
-                    idempotency_key     TEXT        NOT NULL DEFAULT '',
-                    conflict_resolution INTEGER     NOT NULL DEFAULT 0,
-                    timestamp           BIGINT      NOT NULL,
-                    acked               INTEGER     NOT NULL DEFAULT 0,
-                    dead_lettered       INTEGER     NOT NULL DEFAULT 0,
-                    created_at          BIGINT      NOT NULL
-                )"#
-            ))
-            .execute(pool)
-            .await
-            .map_err(|e| ChannelError::BackendError(e.to_string()))?;
+    /// Runs one of the expiry statements, which share the arguments `(scope, now, budget)`.
+    async fn sweep(&self, what: &str, sql: &str, now: i64) -> ChannelResult<u64> {
+        let [tenant, namespace, name] = self.scope_args();
+        let budget = Arg::Int(self.max_retries.into());
+        execute(&self.pool, what, sql, &[tenant, namespace, name, Arg::Int(now), budget]).await
+    }
 
-            sqlx::query(&format!(
-                "CREATE INDEX IF NOT EXISTS idx_{TABLE}_unacked \
-                 ON {TABLE}(tenant_id, namespace, channel_name, created_at) \
-                 WHERE acked = 0 AND dead_lettered = 0"
-            ))
-            .execute(pool)
-            .await
-            .map_err(|e| ChannelError::BackendError(e.to_string()))?;
-
-            sqlx::query(&format!(
-                "CREATE INDEX IF NOT EXISTS idx_{TABLE}_idempotency \
-                 ON {TABLE}(tenant_id, namespace, channel_name, idempotency_key) \
-                 WHERE idempotency_key != '' AND acked = 0"
-            ))
-            .execute(pool)
-            .await
-            .map_err(|e| ChannelError::BackendError(e.to_string()))?;
-
-            Ok(())
+    /// Runs the expiry sweep if one is due. Exactly one caller wins each interval (the
+    /// compare-exchange), so concurrent receivers on one handle do not sweep in parallel; a
+    /// failed sweep gives the slot back so the next claim retries it.
+    async fn sweep_if_due(&self, now: i64) -> ChannelResult<()> {
+        let last = self.last_sweep_ms.load(Ordering::Acquire);
+        let due = last == i64::MIN || now.saturating_sub(last) >= self.sweep_interval_ms;
+        if !due
+            || self
+                .last_sweep_ms
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return Ok(());
         }
+        self.release_expired(now).await.inspect_err(|_| {
+            self.last_sweep_ms.store(last, Ordering::Release);
+        })
+    }
 
-        async fn recover_unacked_messages(&self) -> ChannelResult<()> {
-            let rows = sqlx::query(&format!(
-                "SELECT id, payload, headers_json, timestamp, idempotency_key, conflict_resolution \
-                 FROM {TABLE} \
-                 WHERE tenant_id = $1 AND namespace = $2 AND channel_name = $3 \
-                   AND acked = 0 AND dead_lettered = 0 \
-                 ORDER BY created_at ASC"
-            ))
-            .bind(&self.tenant_id)
-            .bind(&self.namespace)
-            .bind(&self.config.name)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| ChannelError::BackendError(format!("recover failed: {}", e)))?;
+    /// Releases the claims whose visibility timeout passed: back to the queue with
+    /// `delivery_count + 1` while the retry budget lasts, otherwise dead-lettered or dropped.
+    async fn release_expired(&self, now: i64) -> ChannelResult<()> {
+        let requeued = self
+            .sweep("Failed to release expired claims", &self.sql.release_expired, now)
+            .await?;
+        let exhausted = if self.config.dlq_enabled {
+            (self.sweep("Failed to dead-letter expired claims", &self.sql.dead_letter_expired, now).await?, 0)
+        } else {
+            (0, self.sweep("Failed to drop expired claims", &self.sql.drop_expired, now).await?)
+        };
+        self.telemetry.expired(requeued, exhausted.0, exhausted.1);
+        Ok(())
+    }
 
-            let mut pending_acks = self.pending_acks.write().await;
-            for row in rows {
-                let id: String = row.get(0);
-                let payload: Vec<u8> = row.get(1);
-                let headers_json: String = row.try_get(2).unwrap_or_else(|_| "{}".to_string());
-                let timestamp_ms: i64 = row.get(3);
-                let idempotency_key: String = row.try_get(4).unwrap_or_default();
-                let conflict_resolution: i32 = row.try_get(5).unwrap_or(0);
-                let headers: HashMap<String, String> =
-                    serde_json::from_str(&headers_json).unwrap_or_default();
+    /// Claims up to `max_messages` visible messages in send order.
+    async fn claim(&self, max_messages: u32) -> ChannelResult<Vec<Message>> {
+        if max_messages == 0 {
+            return Ok(Vec::new());
+        }
+        let now = self.clock.now_ms();
+        self.sweep_if_due(now).await?;
+        let token = ulid::Ulid::new().to_string();
+        let [tenant, namespace, name] = self.scope_args();
+        let mut rows = message_rows(
+            &self.pool,
+            "Failed to receive messages",
+            &self.sql.claim,
+            &[
+                tenant,
+                namespace,
+                name,
+                Arg::Int(now),
+                Arg::Int(max_messages.into()),
+                Arg::Int(now + self.visibility_ms),
+                Arg::Str(&token),
+                tenant,
+                namespace,
+                name,
+            ],
+        )
+        .await?;
+        // RETURNING does not promise the ORDER BY of the subquery.
+        rows.sort_by_key(|row| row.created_ms);
+        let messages: Vec<Message> = rows.into_iter().map(|row| self.to_message(row)).collect();
+        self.telemetry.received(messages.len());
+        self.telemetry
+            .redelivered(messages.iter().filter(|m| m.delivery_count > 0).count());
+        Ok(messages)
+    }
 
-                let message = Message {
-                    id: id.clone(),
-                    channel: self.config.name.clone(),
-                    payload,
-                    timestamp: Some(Timestamp {
-                        seconds: timestamp_ms / 1000,
-                        nanos: ((timestamp_ms % 1000) * 1_000_000) as i32,
-                    }),
-                    headers,
-                    idempotency_key,
-                    conflict_resolution,
-                    ..Default::default()
-                };
-                pending_acks.insert(id, message);
+    /// Arguments identifying the live claim of `message_id`: `(scope, id, now)`.
+    fn held_args<'a>(&'a self, message_id: &'a str, now: i64) -> [Arg<'a>; 5] {
+        let [tenant, namespace, name] = self.scope_args();
+        [tenant, namespace, name, Arg::Str(message_id), Arg::Int(now)]
+    }
+
+    async fn settle_ack(&self, message_id: &str) -> ChannelResult<()> {
+        let args = self.held_args(message_id, self.clock.now_ms());
+        match execute(&self.pool, "Failed to ack message", &self.sql.ack, &args).await? {
+            0 => Err(ChannelError::MessageNotFound(message_id.to_string())),
+            _ => Ok(()),
+        }
+    }
+
+    /// `(deliveries so far, claim token)` of the live claim of `message_id`.
+    async fn live_claim(&self, message_id: &str) -> ChannelResult<(u32, String)> {
+        let args = self.held_args(message_id, self.clock.now_ms());
+        pair(&self.pool, "Failed to read claim", &self.sql.peek_claim, &args)
+            .await?
+            .map(|(delivered, token)| (delivered.max(0) as u32, token))
+            .ok_or_else(|| ChannelError::MessageNotFound(message_id.to_string()))
+    }
+
+    /// Applies `settlement` to the claim identified by `token`; the token fences against the
+    /// claim having changed hands since it was read.
+    async fn settle_nack(
+        &self,
+        message_id: &str,
+        token: &str,
+        settlement: Settlement,
+        delay: Option<Duration>,
+    ) -> ChannelResult<()> {
+        let [tenant, namespace, name] = self.scope_args();
+        let visible_at = delay.map_or(0, |d| self.clock.now_ms() + d.as_millis() as i64);
+        let (sql, args): (&str, Vec<Arg<'_>>) = match settlement {
+            Settlement::Requeue => (
+                &self.sql.requeue,
+                vec![Arg::Int(visible_at), tenant, namespace, name, Arg::Str(message_id), Arg::Str(token)],
+            ),
+            Settlement::DeadLetter => (
+                &self.sql.dead_letter,
+                vec![tenant, namespace, name, Arg::Str(message_id), Arg::Str(token)],
+            ),
+            Settlement::Drop => (
+                &self.sql.drop,
+                vec![tenant, namespace, name, Arg::Str(message_id), Arg::Str(token)],
+            ),
+        };
+        match execute(&self.pool, "Failed to nack message", sql, &args).await? {
+            0 => Err(ChannelError::MessageNotFound(message_id.to_string())),
+            _ => Ok(()),
+        }
+    }
+
+    async fn count(&self, dead_lettered: bool) -> ChannelResult<u64> {
+        let [tenant, namespace, name] = self.scope_args();
+        let count = scalar(
+            &self.pool,
+            "Failed to count messages",
+            &self.sql.count,
+            &[tenant, namespace, name, Arg::Bool(dead_lettered)],
+        )
+        .await?;
+        Ok(count.unwrap_or(0).max(0) as u64)
+    }
+}
+
+/// Connection options for the `database_path` of a `SqliteConfig`.
+async fn sqlite_options(database_path: &str) -> ChannelResult<sqlx::sqlite::SqliteConnectOptions> {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use std::str::FromStr;
+    let invalid = |e: sqlx::Error| ChannelError::InvalidConfiguration(format!("invalid SQLite path: {e}"));
+    match database_path {
+        "" | ":memory:" => SqliteConnectOptions::from_str("sqlite::memory:").map_err(invalid),
+        url if url.starts_with("file:") || url.starts_with("sqlite:") => {
+            SqliteConnectOptions::from_str(url).map_err(invalid)
+        }
+        path => {
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                        ChannelError::BackendError(format!("Failed to create database directory: {e}"))
+                    })?;
+                }
             }
-            Ok(())
+            Ok(SqliteConnectOptions::new().filename(path))
         }
+    }
+}
 
-        fn now_ms() -> i64 {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64
+#[async_trait]
+impl Channel for SqlChannel {
+    async fn send(&self, message: Message) -> ChannelResult<String> {
+        if self.is_closed() {
+            return Err(ChannelError::ChannelClosed(self.config.name.clone()));
         }
-
-        fn proto_ts_to_ms(ts: &Option<Timestamp>) -> i64 {
-            match ts {
-                Some(t) => (t.seconds * 1000) + (t.nanos / 1_000_000) as i64,
-                None => Self::now_ms(),
+        let start = Instant::now();
+        match self.send_inner(&message).await {
+            Ok(()) => {
+                self.telemetry.sent(ChannelOperation::Send, start);
+                Ok(message.id)
             }
+            Err(e) => {
+                self.telemetry.failed(ChannelOperation::Send);
+                Err(e)
+            }
+        }
+    }
+
+    /// Claims up to `max_messages` visible messages; returns immediately, empty when none is
+    /// visible (SQL has no push notification, so callers poll).
+    async fn receive(&self, max_messages: u32) -> ChannelResult<Vec<Message>> {
+        self.claim(max_messages)
+            .await
+            .inspect_err(|_| self.telemetry.failed(ChannelOperation::Receive))
+    }
+
+    async fn try_receive(&self, max_messages: u32) -> ChannelResult<Vec<Message>> {
+        self.receive(max_messages).await
+    }
+
+    async fn subscribe(
+        &self,
+        _consumer_group: Option<String>,
+    ) -> ChannelResult<BoxStream<'static, Message>> {
+        Err(ChannelError::NotSupported(
+            "SQL channels have no push delivery; poll with receive".to_string(),
+        ))
+    }
+
+    /// Enqueues `message`; a queue has no subscribers, so the count is always zero.
+    async fn publish(&self, message: Message) -> ChannelResult<u32> {
+        self.send(message).await?;
+        Ok(0)
+    }
+
+    async fn ack(&self, message_id: &str) -> ChannelResult<()> {
+        self.settle_ack(message_id)
+            .await
+            .inspect_err(|_| self.telemetry.failed(ChannelOperation::Ack))?;
+        self.telemetry.acked(message_id);
+        Ok(())
+    }
+
+    async fn nack(&self, message_id: &str, requeue: bool, delay: Option<Duration>) -> ChannelResult<()> {
+        let (delivered, token) = self
+            .live_claim(message_id)
+            .await
+            .inspect_err(|_| self.telemetry.failed(ChannelOperation::Nack))?;
+        if requeue && delivered < self.max_retries {
+            self.settle_nack(message_id, &token, Settlement::Requeue, delay).await?;
+            self.telemetry
+                .nacked(message_id, ChannelOutcome::Requeued, delivered + 1);
+        } else if self.config.dlq_enabled {
+            self.settle_nack(message_id, &token, Settlement::DeadLetter, None).await?;
+            let reason = if requeue { "max_retries_exceeded" } else { "rejected" };
+            self.telemetry.dead_lettered(message_id, delivered + 1, reason);
+        } else {
+            self.settle_nack(message_id, &token, Settlement::Drop, None).await?;
+            self.telemetry
+                .nacked(message_id, ChannelOutcome::Dropped, delivered + 1);
+        }
+        Ok(())
+    }
+
+    async fn get_stats(&self) -> ChannelResult<ChannelStats> {
+        let mut stats = self.telemetry.snapshot(self.count(false).await?);
+        stats.backend_stats = HashMap::from([(
+            "dead_lettered".to_string(),
+            self.count(true).await?.to_string(),
+        )]);
+        Ok(stats)
+    }
+
+    async fn close(&self) -> ChannelResult<()> {
+        self.closed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    fn get_config(&self) -> &ChannelConfig {
+        &self.config
+    }
+}
+
+/// Tenant-isolated cache of SQL channels on the node's shared database pool.
+///
+/// ## Purpose
+/// The actor factory asks for a durable channel by `(RequestContext, name)`; this hands back
+/// the same [`SqlChannel`] for repeated requests of the same scope and name.
+///
+/// ## Architecture Context
+/// One pool serves every tenant on the node. The cache key is `(tenant_id, namespace, name)`
+/// and every statement of the channel is scoped the same way.
+pub struct SqlChannelRepository {
+    pool: SqlPool,
+    provider: i32,
+    /// One handle per live `(tenant, namespace, name)`. Closed handles are replaced on lookup
+    /// and idle ones (only the cache holds them) are evicted once the map passes
+    /// [`MAX_CACHED_CHANNELS`] (`max_cached`), so it is bounded by the channels in use plus that cap.
+    cache: DashMap<ChannelKey, Arc<dyn Channel>>,
+    max_cached: usize,
+}
+
+/// Cache key of a channel: `(tenant_id, namespace, name)`.
+type ChannelKey = (String, String, String);
+
+impl SqlChannelRepository {
+    /// Creates a repository on the node's SQLite pool, applying the unified migrations.
+    pub async fn from_sqlite_pool(pool: sqlx::SqlitePool) -> ChannelResult<Self> {
+        let pool = SqlPool::from_sqlite(pool)
+            .await
+            .map_err(|e| ChannelError::BackendError(e.to_string()))?;
+        Ok(Self::new(pool, ChannelProvider::ChannelProviderSqlite as i32))
+    }
+
+    /// Creates a repository on the node's PostgreSQL pool, applying the unified migrations.
+    pub async fn from_postgres_pool(pool: sqlx::PgPool) -> ChannelResult<Self> {
+        let pool = SqlPool::from_postgres(pool)
+            .await
+            .map_err(|e| ChannelError::BackendError(e.to_string()))?;
+        Ok(Self::new(pool, ChannelProvider::ChannelProviderPostgres as i32))
+    }
+
+    fn new(pool: SqlPool, provider: i32) -> Self {
+        Self {
+            pool,
+            provider,
+            cache: DashMap::new(),
+            max_cached: MAX_CACHED_CHANNELS,
+        }
+    }
+}
+
+#[async_trait]
+impl ChannelRepository for SqlChannelRepository {
+    async fn get_or_create(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+    ) -> ChannelResult<Arc<dyn Channel>> {
+        let scope = ChannelScope::from_context(ctx)?;
+        let key = (
+            scope.tenant_id().to_string(),
+            scope.namespace().to_string(),
+            name.to_string(),
+        );
+        // A closed handle (a mailbox shutting down closes the shared channel) must not be handed
+        // to the next owner of the same durable channel: it would fail every send.
+        if let Some(cached) = self.cache.get(&key).filter(|c| !c.is_closed()) {
+            return Ok(cached.clone());
+        }
+        if self.cache.len() >= self.max_cached {
+            // `strong_count == 1`: nobody but the cache uses the handle, so dropping it cannot
+            // split the per-handle send ordering between two live handles. The data lives in
+            // the database; a later lookup simply recreates the handle.
+            self.cache.retain(|_, c| Arc::strong_count(c) > 1 && !c.is_closed());
+        }
+        // Repository channels back persistent actor mailboxes. Without dead-lettering a message
+        // that keeps failing is silently dropped once its retry budget is spent; with it the
+        // message is kept (flagged, off the live queue) for inspection. `<name>:dlq` matches the
+        // name the mailbox gives channels it creates itself.
+        let config = ChannelConfig {
+            name: name.to_string(),
+            provider: self.provider,
+            delivery: DeliveryGuarantee::DeliveryGuaranteeAtLeastOnce as i32,
+            ordering: OrderingGuarantee::OrderingGuaranteeFifo as i32,
+            dlq_enabled: true,
+            dead_letter_queue: format!("{name}:dlq"),
+            ..Default::default()
+        };
+        let channel: Arc<dyn Channel> = Arc::new(SqlChannel::from_pool(&scope, self.pool.clone(), config)?);
+        match self.cache.entry(key) {
+            Entry::Occupied(mut slot) if slot.get().is_closed() => {
+                slot.insert(channel.clone());
+                Ok(channel)
+            }
+            Entry::Occupied(slot) => Ok(slot.get().clone()),
+            Entry::Vacant(slot) => Ok(slot.insert(channel).clone()),
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::conformance::{self, Fixture, Options};
+    use plexspaces_common::RequestContextExt;
+    use plexspaces_proto::channel::v1::SqliteConfig;
+    use plexspaces_proto::common::v1::RetryPolicy;
+    use prost_types::Duration as ProtoDuration;
+
+    fn scope() -> ChannelScope {
+        ChannelScope::new("tenant", "ns")
+    }
+
+    fn config(provider: ChannelProvider, name: &str, options: &Options) -> ChannelConfig {
+        ChannelConfig {
+            name: name.to_string(),
+            provider: provider as i32,
+            dlq_enabled: options.dead_letter_queue.is_some(),
+            dead_letter_queue: options.dead_letter_queue.clone().unwrap_or_default(),
+            retry_policy: options.max_retries.map(|max_attempts| RetryPolicy {
+                max_attempts,
+                ..Default::default()
+            }),
+            visibility_timeout: options
+                .visibility_timeout
+                .map(|t| ProtoDuration { seconds: t.as_secs() as i64, nanos: 0 }),
+            ..Default::default()
+        }
+    }
+
+    fn message(id: &str, payload: &str) -> Message {
+        Message {
+            id: id.to_string(),
+            payload: payload.as_bytes().to_vec(),
+            ..Default::default()
+        }
+    }
+
+    struct SqlFixture {
+        pool: SqlPool,
+        provider: ChannelProvider,
+        clock: Arc<ManualClock>,
+    }
+
+    impl SqlFixture {
+        fn new(pool: SqlPool, provider: ChannelProvider) -> Self {
+            Self { pool, provider, clock: Arc::new(ManualClock::new()) }
         }
     }
 
     #[async_trait]
-    impl Channel for PostgresChannel {
-        async fn send(&self, message: Message) -> ChannelResult<String> {
-            if self.closed.load(Ordering::Relaxed) {
-                return Err(ChannelError::ChannelClosed(self.config.name.clone()));
-            }
-
-            let msg_id = message.id.clone();
-            let timestamp_ms = Self::proto_ts_to_ms(&message.timestamp);
-            let created_at = Self::now_ms();
-            let headers_json =
-                serde_json::to_string(&message.headers).unwrap_or_else(|_| "{}".to_string());
-            let conflict_resolution = message.conflict_resolution;
-
-            // OVERWRITE (LWW): UPDATE in place if an unacked row with this key exists.
-            if conflict_resolution
-                == ConflictResolutionPolicy::ConflictResolutionPolicyOverwrite as i32
-                && !message.idempotency_key.is_empty()
-            {
-                let result = sqlx::query(&format!(
-                    "UPDATE {TABLE} \
-                     SET payload = $1, headers_json = $2, conflict_resolution = $3, timestamp = $4 \
-                     WHERE tenant_id = $5 AND namespace = $6 AND channel_name = $7 \
-                       AND idempotency_key = $8 AND acked = 0"
-                ))
-                .bind(&message.payload)
-                .bind(&headers_json)
-                .bind(conflict_resolution)
-                .bind(timestamp_ms)
-                .bind(&self.tenant_id)
-                .bind(&self.namespace)
-                .bind(&self.config.name)
-                .bind(&message.idempotency_key)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| {
-                    ChannelError::BackendError(format!("OVERWRITE update failed: {}", e))
-                })?;
-
-                if result.rows_affected() > 0 {
-                    self.messages_sent.fetch_add(1, Ordering::Relaxed);
-                    return Ok(msg_id);
-                }
-            }
-
-            sqlx::query(&format!(
-                "INSERT INTO {TABLE} \
-                 (id, tenant_id, namespace, channel_name, payload, headers_json, \
-                  idempotency_key, conflict_resolution, timestamp, acked, dead_lettered, created_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 0, $10)"
-            ))
-            .bind(&message.id)
-            .bind(&self.tenant_id)
-            .bind(&self.namespace)
-            .bind(&self.config.name)
-            .bind(&message.payload)
-            .bind(&headers_json)
-            .bind(&message.idempotency_key)
-            .bind(conflict_resolution)
-            .bind(timestamp_ms)
-            .bind(created_at)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| ChannelError::BackendError(format!("send INSERT failed: {}", e)))?;
-
-            self.messages_sent.fetch_add(1, Ordering::Relaxed);
-            Ok(msg_id)
+    impl Fixture for SqlFixture {
+        fn provider(&self) -> ChannelProvider {
+            self.provider.clone()
         }
 
-        async fn receive(&self, max_messages: u32) -> ChannelResult<Vec<Message>> {
-            let rows = sqlx::query(&format!(
-                "SELECT id, payload, headers_json, timestamp, idempotency_key \
-                 FROM {TABLE} \
-                 WHERE tenant_id = $1 AND namespace = $2 AND channel_name = $3 \
-                   AND acked = 0 AND dead_lettered = 0 \
-                 ORDER BY created_at ASC \
-                 LIMIT $4"
-            ))
-            .bind(&self.tenant_id)
-            .bind(&self.namespace)
-            .bind(&self.config.name)
-            .bind(max_messages as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| ChannelError::BackendError(format!("receive failed: {}", e)))?;
-
-            let mut messages = Vec::with_capacity(rows.len());
-            let mut pending_acks = self.pending_acks.write().await;
-            for row in rows {
-                let id: String = row.get(0);
-                let payload: Vec<u8> = row.get(1);
-                let headers_json: String = row.try_get(2).unwrap_or_else(|_| "{}".to_string());
-                let timestamp_ms: i64 = row.get(3);
-                let idempotency_key: String = row.try_get(4).unwrap_or_default();
-                let headers: HashMap<String, String> =
-                    serde_json::from_str(&headers_json).unwrap_or_default();
-
-                let msg = Message {
-                    id: id.clone(),
-                    channel: self.config.name.clone(),
-                    payload,
-                    timestamp: Some(Timestamp {
-                        seconds: timestamp_ms / 1000,
-                        nanos: ((timestamp_ms % 1000) * 1_000_000) as i32,
-                    }),
-                    headers,
-                    idempotency_key,
-                    ..Default::default()
-                };
-                pending_acks.insert(id, msg.clone());
-                messages.push(msg);
-            }
-            if !messages.is_empty() {
-                self.messages_received
-                    .fetch_add(messages.len() as u64, Ordering::Relaxed);
-            }
-            Ok(messages)
+        async fn open(&self, scope: &ChannelScope, name: &str, options: &Options) -> Arc<dyn Channel> {
+            let config = config(self.provider.clone(), name, options);
+            let channel = SqlChannel::from_pool(scope, self.pool.clone(), config).unwrap();
+            Arc::new(channel.with_clock(self.clock.clone()))
         }
 
-        async fn try_receive(&self, max_messages: u32) -> ChannelResult<Vec<Message>> {
-            self.receive(max_messages).await
+        async fn dead_lettered(&self, _scope: &ChannelScope, _name: &str, channel: &dyn Channel) -> usize {
+            let stats = channel.get_stats().await.unwrap();
+            stats.backend_stats["dead_lettered"].parse().unwrap()
         }
 
-        async fn subscribe(
-            &self,
-            _consumer_group: Option<String>,
-        ) -> ChannelResult<BoxStream<'static, Message>> {
-            Err(ChannelError::BackendError(
-                "PostgreSQL backend does not support subscribe (use receive instead)".to_string(),
-            ))
+        async fn advance(&self, by: Duration) -> bool {
+            self.clock.advance(by);
+            true
         }
 
-        async fn publish(&self, message: Message) -> ChannelResult<u32> {
-            self.send(message).await?;
-            Ok(0)
-        }
-
-        async fn ack(&self, message_id: &str) -> ChannelResult<()> {
-            let check: Option<i32> = sqlx::query_scalar(&format!(
-                "SELECT acked FROM {TABLE} \
-                 WHERE id = $1 AND tenant_id = $2 AND namespace = $3 AND channel_name = $4"
-            ))
-            .bind(message_id)
-            .bind(&self.tenant_id)
-            .bind(&self.namespace)
-            .bind(&self.config.name)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| ChannelError::BackendError(e.to_string()))?;
-
-            match check {
-                None | Some(1) => {
-                    return Err(ChannelError::MessageNotFound(message_id.to_string()))
-                }
-                _ => {}
-            }
-
-            let result = sqlx::query(&format!(
-                "UPDATE {TABLE} SET acked = 1 \
-                 WHERE id = $1 AND tenant_id = $2 AND namespace = $3 AND channel_name = $4 AND acked = 0"
-            ))
-            .bind(message_id)
-            .bind(&self.tenant_id)
-            .bind(&self.namespace)
-            .bind(&self.config.name)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| ChannelError::BackendError(e.to_string()))?;
-
-            if result.rows_affected() == 0 {
-                return Err(ChannelError::MessageNotFound(message_id.to_string()));
-            }
-
-            self.pending_acks.write().await.remove(message_id);
-            Ok(())
-        }
-
-        async fn nack(&self, message_id: &str, requeue: bool, _delay: Option<std::time::Duration>) -> ChannelResult<()> {
-            if requeue {
-                let result = sqlx::query(&format!(
-                    "UPDATE {TABLE} SET acked = 0 \
-                     WHERE id = $1 AND tenant_id = $2 AND namespace = $3 AND channel_name = $4"
-                ))
-                .bind(message_id)
-                .bind(&self.tenant_id)
-                .bind(&self.namespace)
-                .bind(&self.config.name)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| ChannelError::BackendError(e.to_string()))?;
-
-                if result.rows_affected() == 0 {
-                    return Err(ChannelError::MessageNotFound(message_id.to_string()));
-                }
-                self.pending_acks.write().await.remove(message_id);
-            } else {
-                self.ack(message_id).await?;
-            }
-            self.messages_failed.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-
-        async fn get_stats(&self) -> ChannelResult<ChannelStats> {
-            let pending_count: i64 = sqlx::query_scalar(&format!(
-                "SELECT COUNT(*) FROM {TABLE} \
-                 WHERE tenant_id = $1 AND namespace = $2 AND channel_name = $3 AND acked = 0"
-            ))
-            .bind(&self.tenant_id)
-            .bind(&self.namespace)
-            .bind(&self.config.name)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| ChannelError::BackendError(e.to_string()))?;
-
-            Ok(ChannelStats {
-                name: self.config.name.clone(),
-                provider: self.config.provider,
-                messages_sent: self.messages_sent.load(Ordering::Relaxed),
-                messages_received: self.messages_received.load(Ordering::Relaxed),
-                messages_pending: pending_count as u64,
-                messages_failed: self.messages_failed.load(Ordering::Relaxed),
-                avg_latency_us: 0,
-                throughput: 0.0,
-                backend_stats: HashMap::new(),
-            })
-        }
-
-        async fn close(&self) -> ChannelResult<()> {
-            self.closed.store(true, Ordering::Relaxed);
-            Ok(())
-        }
-
-        fn is_closed(&self) -> bool {
-            self.closed.load(Ordering::Relaxed)
-        }
-
-        fn get_config(&self) -> &ChannelConfig {
-            &self.config
+        fn supports_overwrite(&self) -> bool {
+            true
         }
     }
 
-    // ─── PostgresChannelRepository ────────────────────────────────────────────
-
-    /// PostgreSQL-backed `ChannelRepository`.
-    ///
-    /// Holds a single `PgPool` shared across all tenants on the node.
-    /// Tenant isolation is enforced per-query via `(tenant_id, namespace)`.
-    pub struct PostgresChannelRepository {
-        pool: PgPool,
-        cache: DashMap<(String, String, String), Arc<dyn Channel>>,
+    async fn memory_pool() -> SqlPool {
+        SqlPool::open_sqlite_url("sqlite::memory:").await.unwrap()
     }
 
-    impl PostgresChannelRepository {
-        /// Create a repository from a PostgreSQL connection string.
-        ///
-        /// Runs `ensure_schema` once so all `get_or_create()` calls can
-        /// assume `channel_messages` and its indexes exist.
-        pub async fn new(connection_string: &str) -> ChannelResult<Self> {
-            let db_host = connection_string
-                .split('@')
-                .next_back()
-                .unwrap_or("(hidden)")
-                .to_string();
+    /// A channel and the clock it runs on.
+    async fn sqlite_channel(name: &str, options: &Options) -> (SqlChannel, Arc<ManualClock>) {
+        let clock = Arc::new(ManualClock::new());
+        let config = config(ChannelProvider::ChannelProviderSqlite, name, options);
+        let channel = SqlChannel::from_pool(&scope(), memory_pool().await, config)
+            .unwrap()
+            .with_clock(clock.clone());
+        (channel, clock)
+    }
 
-            let pool = PgPoolOptions::new()
-                .max_connections(10)
-                .connect(connection_string)
+    #[tokio::test]
+    async fn sqlite_conforms_to_the_channel_contract() {
+        let fixture = SqlFixture::new(memory_pool().await, ChannelProvider::ChannelProviderSqlite);
+        conformance::run_all(&fixture).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set PLEXSPACES_TEST_POSTGRES_URL"]
+    async fn postgres_conforms_to_the_channel_contract() {
+        let url = std::env::var("PLEXSPACES_TEST_POSTGRES_URL")
+            .expect("PLEXSPACES_TEST_POSTGRES_URL must be set for this test");
+        let pg = sqlx::PgPool::connect(&url).await.unwrap();
+        let fixture = SqlFixture::new(
+            SqlPool::from_postgres(pg).await.unwrap(),
+            ChannelProvider::ChannelProviderPostgres,
+        );
+        conformance::run_all(&fixture).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set PLEXSPACES_TEST_POSTGRES_URL"]
+    async fn postgres_competing_consumers_on_separate_pools_never_share_a_message() {
+        let url = std::env::var("PLEXSPACES_TEST_POSTGRES_URL")
+            .expect("PLEXSPACES_TEST_POSTGRES_URL must be set for this test");
+        let name = format!("race-{}", ulid::Ulid::new());
+        let mut consumers = Vec::new();
+        for _ in 0..4 {
+            let pool = SqlPool::from_postgres(sqlx::PgPool::connect(&url).await.unwrap()).await.unwrap();
+            let config = config(ChannelProvider::ChannelProviderPostgres, &name, &Options::default());
+            consumers.push(Arc::new(SqlChannel::from_pool(&scope(), pool, config).unwrap()));
+        }
+        for i in 0..40 {
+            consumers[0].send(message(&format!("m{i}"), "x")).await.unwrap();
+        }
+        let handles: Vec<_> = consumers
+            .iter()
+            .map(|c| {
+                let c = c.clone();
+                tokio::spawn(async move {
+                    let mut got = Vec::new();
+                    loop {
+                        let batch = c.try_receive(3).await.unwrap();
+                        if batch.is_empty() {
+                            return got;
+                        }
+                        got.extend(batch.into_iter().map(|m| m.id));
+                    }
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for handle in handles {
+            all.extend(handle.await.unwrap());
+        }
+        all.sort();
+        let mut expected: Vec<_> = (0..40).map(|i| format!("m{i}")).collect();
+        expected.sort();
+        assert_eq!(all, expected, "every message claimed exactly once across four pools");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL: set PLEXSPACES_TEST_POSTGRES_URL"]
+    async fn postgres_repository_isolates_tenants() {
+        let url = std::env::var("PLEXSPACES_TEST_POSTGRES_URL")
+            .expect("PLEXSPACES_TEST_POSTGRES_URL must be set for this test");
+        let repo = SqlChannelRepository::from_postgres_pool(sqlx::PgPool::connect(&url).await.unwrap())
+            .await
+            .unwrap();
+        let name = format!("inbox-{}", ulid::Ulid::new());
+        let a = repo.get_or_create(&ctx("t-a", "ns"), &name).await.unwrap();
+        let b = repo.get_or_create(&ctx("t-b", "ns"), &name).await.unwrap();
+        a.send(message("m", "from a")).await.unwrap();
+        assert!(b.receive(10).await.unwrap().is_empty());
+        assert_eq!(a.receive(10).await.unwrap()[0].payload, b"from a");
+    }
+
+    fn sqlite_config(path: &str, table_name: &str) -> ChannelConfig {
+        ChannelConfig {
+            name: "q".to_string(),
+            provider: ChannelProvider::ChannelProviderSqlite as i32,
+            backend_config: Some(channel_config::BackendConfig::Sqlite(SqliteConfig {
+                database_path: path.to_string(),
+                table_name: table_name.to_string(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn open_sqlite_validates_its_configuration() {
+        let wrong_provider = ChannelConfig {
+            provider: ChannelProvider::ChannelProviderRedis as i32,
+            ..sqlite_config(":memory:", "")
+        };
+        let no_backend = ChannelConfig {
+            backend_config: None,
+            ..sqlite_config(":memory:", "")
+        };
+        let bad_timeout = ChannelConfig {
+            visibility_timeout: Some(ProtoDuration { seconds: 90_000, nanos: 0 }),
+            ..sqlite_config(":memory:", "")
+        };
+        for bad in [wrong_provider, no_backend, bad_timeout, sqlite_config(":memory:", "custom_table")] {
+            let err = SqlChannel::open_sqlite(&scope(), bad).await.err().unwrap();
+            assert!(matches!(err, ChannelError::InvalidConfiguration(_)), "{err:?}");
+        }
+        SqlChannel::open_sqlite(&scope(), sqlite_config("", "channel_messages")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_database_keeps_messages_and_retry_counts_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("channel.db");
+        let path = path.to_str().unwrap();
+
+        let first = SqlChannel::open_sqlite(&scope(), sqlite_config(path, "")).await.unwrap();
+        first.send(message("m1", "kept")).await.unwrap();
+        let delivered = first.receive(1).await.unwrap();
+        first.nack(&delivered[0].id, true, None).await.unwrap();
+        drop(first);
+
+        let reopened = SqlChannel::open_sqlite(&scope(), sqlite_config(path, "")).await.unwrap();
+        let recovered = reopened.receive(10).await.unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!((recovered[0].id.as_str(), recovered[0].delivery_count), ("m1", 1));
+        assert_eq!(recovered[0].payload, b"kept");
+    }
+
+    #[tokio::test]
+    async fn a_claim_survives_a_restart_and_expires_on_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("channel.db");
+        let path = path.to_str().unwrap();
+        let clock = Arc::new(ManualClock::new());
+        let open = || async {
+            SqlChannel::open_sqlite(&scope(), sqlite_config(path, ""))
                 .await
-                .map_err(|e| {
-                    ChannelError::BackendError(format!("PG connect failed: {}", e))
-                })?;
+                .unwrap()
+                .with_clock(clock.clone())
+        };
+        let first = open().await;
+        first.send(message("m1", "x")).await.unwrap();
+        assert_eq!(first.receive(1).await.unwrap().len(), 1);
+        drop(first);
 
-            PostgresChannel::ensure_schema(&pool).await?;
+        let restarted = open().await;
+        assert!(restarted.receive(1).await.unwrap().is_empty(), "the crashed consumer's claim holds");
+        clock.advance(Duration::from_secs(31));
+        let again = restarted.receive(1).await.unwrap();
+        assert_eq!((again[0].id.as_str(), again[0].delivery_count), ("m1", 1));
+    }
 
-            tracing::info!(
-                db_url = %db_host,
-                table = TABLE,
-                backend = "PostgreSQL",
-                "Channel repository initialized"
-            );
-
-            Ok(Self {
-                pool,
-                cache: DashMap::new(),
-            })
+    #[tokio::test]
+    async fn ack_and_nack_without_a_live_claim_are_not_found() {
+        let (channel, _) = sqlite_channel("q", &Options::default()).await;
+        channel.send(message("m1", "x")).await.unwrap();
+        for result in [channel.ack("m1").await, channel.nack("m1", true, None).await] {
+            assert!(matches!(result, Err(ChannelError::MessageNotFound(_))), "never claimed: {result:?}");
         }
-
-        /// Create from an existing shared pool (injected at node start).
-        ///
-        /// `ensure_schema` is called once so the table and indexes are present.
-        pub async fn from_shared_pool(pool: PgPool) -> ChannelResult<Self> {
-            PostgresChannel::ensure_schema(&pool).await?;
-            Ok(Self {
-                pool,
-                cache: DashMap::new(),
-            })
+        channel.receive(1).await.unwrap();
+        channel.ack("m1").await.unwrap();
+        for result in [
+            channel.ack("m1").await,
+            channel.ack("ghost").await,
+            channel.nack("m1", true, None).await,
+            channel.nack("ghost", false, None).await,
+        ] {
+            assert!(matches!(result, Err(ChannelError::MessageNotFound(_))), "{result:?}");
         }
     }
 
-    #[async_trait]
-    impl ChannelRepository for PostgresChannelRepository {
-        async fn get_or_create(
-            &self,
-            ctx: &RequestContext,
-            name: &str,
-        ) -> ChannelResult<Arc<dyn Channel>> {
-            use plexspaces_common::RequestContextExt;
-            let tenant_id = ctx.tenant_id().to_string();
-            let namespace = ctx.namespace().to_string();
-            let cache_key = (tenant_id.clone(), namespace.clone(), name.to_string());
+    #[tokio::test]
+    async fn delivery_count_grows_with_each_requeue() {
+        let (channel, _) = sqlite_channel("q", &Options::default()).await;
+        channel.send(message("m1", "x")).await.unwrap();
+        for expected in 0..3 {
+            let delivered = channel.receive(1).await.unwrap();
+            assert_eq!(delivered[0].delivery_count, expected);
+            channel.nack("m1", true, None).await.unwrap();
+        }
+        assert_eq!(channel.receive(1).await.unwrap()[0].delivery_count, 3);
+    }
 
-            if let Some(ch) = self.cache.get(&cache_key) {
-                return Ok(ch.clone());
+    #[tokio::test]
+    async fn nack_without_dead_lettering_drops_the_message() {
+        let (channel, _) = sqlite_channel("q", &Options::default()).await;
+        channel.send(message("m1", "x")).await.unwrap();
+        channel.receive(1).await.unwrap();
+        channel.nack("m1", false, None).await.unwrap();
+        assert!(channel.receive(1).await.unwrap().is_empty());
+        let stats = channel.get_stats().await.unwrap();
+        assert_eq!((stats.messages_pending, stats.messages_failed), (0, 1));
+        assert_eq!(stats.backend_stats["dead_lettered"], "0");
+    }
+
+    #[tokio::test]
+    async fn expired_claims_out_of_budget_are_dropped_without_a_dlq() {
+        let options = Options { max_retries: Some(1), ..Options::default() };
+        let (channel, clock) = sqlite_channel("q", &options).await;
+        channel.send(message("m1", "x")).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(channel.receive(1).await.unwrap().len(), 1);
+            clock.advance(Duration::from_secs(31));
+        }
+        assert!(channel.receive(1).await.unwrap().is_empty());
+        let stats = channel.get_stats().await.unwrap();
+        assert_eq!((stats.messages_pending, stats.backend_stats["dead_lettered"].as_str()), (0, "0"));
+        assert_eq!(stats.messages_failed, 2, "two expiries were counted");
+    }
+
+    #[tokio::test]
+    async fn dead_lettered_messages_are_not_pending() {
+        let options = Options {
+            dead_letter_queue: Some("dlq".to_string()),
+            ..Options::default()
+        };
+        let (channel, _) = sqlite_channel("q", &options).await;
+        channel.send(message("m1", "x")).await.unwrap();
+        channel.receive(1).await.unwrap();
+        channel.nack("m1", false, None).await.unwrap();
+        let stats = channel.get_stats().await.unwrap();
+        assert_eq!(stats.messages_pending, 0);
+        assert_eq!(stats.backend_stats["dead_lettered"], "1");
+    }
+
+    #[tokio::test]
+    async fn zero_delay_requeues_immediately() {
+        let (channel, _) = sqlite_channel("q", &Options::default()).await;
+        channel.send(message("m1", "x")).await.unwrap();
+        channel.receive(1).await.unwrap();
+        channel.nack("m1", true, Some(Duration::ZERO)).await.unwrap();
+        assert_eq!(channel.receive(1).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn overwrite_keeps_the_original_id_and_queue_position_but_skips_claimed_messages() {
+        let (channel, _) = sqlite_channel("q", &Options::default()).await;
+        let overwrite = |id: &str, payload: &str| Message {
+            idempotency_key: "key".to_string(),
+            conflict_resolution: ConflictResolutionPolicy::ConflictResolutionPolicyOverwrite as i32,
+            ..message(id, payload)
+        };
+        channel.send(overwrite("first", "old")).await.unwrap();
+        channel.send(message("other", "o")).await.unwrap();
+        channel.send(overwrite("second", "new")).await.unwrap();
+        let queued = channel.receive(1).await.unwrap();
+        assert_eq!((queued[0].id.as_str(), queued[0].payload.clone()), ("first", b"new".to_vec()));
+        channel.send(overwrite("third", "newest")).await.unwrap();
+        let rest: Vec<_> = channel.receive(10).await.unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(rest, ["other", "third"], "a claimed message is never overwritten");
+    }
+
+    #[tokio::test]
+    async fn keep_original_policy_queues_duplicates() {
+        let (channel, _) = sqlite_channel("q", &Options::default()).await;
+        for id in ["a", "b"] {
+            let mut m = message(id, "x");
+            m.idempotency_key = "same".to_string();
+            channel.send(m).await.unwrap();
+        }
+        assert_eq!(channel.receive(10).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn publish_enqueues_and_reports_no_subscribers() {
+        let (channel, _) = sqlite_channel("q", &Options::default()).await;
+        assert_eq!(channel.publish(message("m1", "x")).await.unwrap(), 0);
+        assert_eq!(channel.receive(1).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sending_a_duplicate_id_in_one_channel_fails_but_not_across_channels() {
+        let pool = memory_pool().await;
+        let handle = |name: &str| {
+            let config = config(ChannelProvider::ChannelProviderSqlite, name, &Options::default());
+            SqlChannel::from_pool(&scope(), pool.clone(), config).unwrap()
+        };
+        let (a, b) = (handle("a"), handle("b"));
+        a.send(message("m1", "x")).await.unwrap();
+        b.send(message("m1", "x")).await.unwrap();
+        assert!(matches!(a.send(message("m1", "y")).await, Err(ChannelError::BackendError(_))));
+        assert_eq!(a.get_stats().await.unwrap().messages_failed, 1);
+    }
+
+    #[tokio::test]
+    async fn closed_channel_still_drains_what_it_holds() {
+        let (channel, _) = sqlite_channel("q", &Options::default()).await;
+        channel.send(message("m1", "held")).await.unwrap();
+        channel.close().await.unwrap();
+        assert!(matches!(
+            channel.send(message("m2", "late")).await,
+            Err(ChannelError::ChannelClosed(_))
+        ));
+        assert_eq!(channel.receive(10).await.unwrap()[0].payload, b"held");
+        assert!(channel.receive(0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn repeated_restarts_resume_from_the_next_unacked_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("channel.db");
+        let path = path.to_str().unwrap();
+        let first = SqlChannel::open_sqlite(&scope(), sqlite_config(path, "")).await.unwrap();
+        for id in ["m1", "m2", "m3"] {
+            first.send(message(id, id)).await.unwrap();
+        }
+        drop(first);
+        for expected in ["m1", "m2", "m3"] {
+            let restarted = SqlChannel::open_sqlite(&scope(), sqlite_config(path, "")).await.unwrap();
+            let next = restarted.receive(1).await.unwrap();
+            assert_eq!(next[0].id, expected);
+            restarted.ack(&next[0].id).await.unwrap();
+        }
+    }
+
+    async fn repository() -> SqlChannelRepository {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        SqlChannelRepository::from_sqlite_pool(pool).await.unwrap()
+    }
+
+    fn ctx(tenant: &str, namespace: &str) -> RequestContext {
+        RequestContext::new_without_auth(tenant.to_string(), namespace.to_string())
+    }
+
+    #[tokio::test]
+    async fn repository_caches_per_tenant_namespace_and_name() {
+        let repo = repository().await;
+        let a = repo.get_or_create(&ctx("t1", "ns"), "q").await.unwrap();
+        let again = repo.get_or_create(&ctx("t1", "ns"), "q").await.unwrap();
+        assert!(Arc::ptr_eq(&a, &again));
+        for other in [ctx("t2", "ns"), ctx("t1", "other")] {
+            assert!(!Arc::ptr_eq(&a, &repo.get_or_create(&other, "q").await.unwrap()));
+        }
+        assert!(!Arc::ptr_eq(&a, &repo.get_or_create(&ctx("t1", "ns"), "q2").await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn repository_channels_share_the_pool_but_not_the_data() {
+        let repo = repository().await;
+        let a = repo.get_or_create(&ctx("t-a", "ns"), "inbox").await.unwrap();
+        let b = repo.get_or_create(&ctx("t-b", "ns"), "inbox").await.unwrap();
+        a.send(message("m", "from a")).await.unwrap();
+        b.send(message("m", "from b")).await.unwrap();
+        assert_eq!(a.receive(10).await.unwrap()[0].payload, b"from a");
+        assert_eq!(b.receive(10).await.unwrap()[0].payload, b"from b");
+    }
+
+    #[tokio::test]
+    async fn repository_replaces_a_closed_channel_instead_of_handing_it_out() {
+        let repo = repository().await;
+        let first = repo.get_or_create(&ctx("t", "ns"), "mailbox").await.unwrap();
+        first.send(message("m1", "kept")).await.unwrap();
+        // A mailbox graceful shutdown closes the shared channel; the respawned actor must get a
+        // working one over the same durable rows.
+        first.close().await.unwrap();
+        let second = repo.get_or_create(&ctx("t", "ns"), "mailbox").await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!second.is_closed());
+        second.send(message("m2", "after")).await.unwrap();
+        let ids: Vec<_> = second.receive(10).await.unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["m1", "m2"]);
+        assert!(Arc::ptr_eq(&second, &repo.get_or_create(&ctx("t", "ns"), "mailbox").await.unwrap()));
+        assert_eq!(repo.cache.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn repository_evicts_only_idle_or_closed_channels_past_its_cap() {
+        let mut repo = repository().await;
+        repo.max_cached = 3;
+        let held = repo.get_or_create(&ctx("t", "ns"), "held").await.unwrap();
+        let closed = repo.get_or_create(&ctx("t", "ns"), "closed").await.unwrap();
+        closed.close().await.unwrap();
+        drop(closed);
+        repo.get_or_create(&ctx("t", "ns"), "idle").await.unwrap();
+        assert_eq!(repo.cache.len(), 3);
+        repo.get_or_create(&ctx("t", "ns"), "fresh").await.unwrap();
+        // `held` is in use and `fresh` is new: the closed and idle handles were dropped.
+        assert_eq!(repo.cache.len(), 2);
+        assert!(Arc::ptr_eq(&held, &repo.get_or_create(&ctx("t", "ns"), "held").await.unwrap()));
+
+        // Everything in use: the map grows past the cap rather than splitting a live handle.
+        let live: Vec<_> = {
+            let mut live = Vec::new();
+            for name in ["a", "b", "c", "d"] {
+                live.push(repo.get_or_create(&ctx("t", "ns"), name).await.unwrap());
             }
-
-            let config = ChannelConfig {
-                name: name.to_string(),
-                provider: ChannelProvider::ChannelProviderPostgres as i32,
-                ..Default::default()
-            };
-
-            let channel = PostgresChannel::new(ctx, self.pool.clone(), config).await?;
-            let arc: Arc<dyn Channel> = Arc::new(channel);
-            self.cache.insert(cache_key, arc.clone());
-            Ok(arc)
-        }
+            live
+        };
+        assert!(repo.cache.len() >= live.len());
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use plexspaces_common::RequestContextExt;
-        use plexspaces_proto::common::v1::Message;
-        use sqlx::postgres::PgPoolOptions;
+    #[tokio::test]
+    async fn an_empty_tenant_cannot_own_a_channel() {
+        let repo = repository().await;
+        let err = repo.get_or_create(&ctx("", "ns"), "q").await.err().unwrap();
+        assert!(matches!(err, ChannelError::InvalidConfiguration(_)));
+        let config = config(ChannelProvider::ChannelProviderSqlite, "q", &Options::default());
+        let direct = SqlChannel::from_pool(&ChannelScope::new("", "ns"), memory_pool().await, config);
+        assert!(matches!(direct.err(), Some(ChannelError::InvalidConfiguration(_))));
+    }
 
-        /// Returns a Postgres pool using `POSTGRES_URL` env var, or `None` if
-        /// not set — allowing the tests to be skipped in environments without a
-        /// running Postgres instance (CI uses SQLite; integration environments
-        /// set `POSTGRES_URL`).
-        async fn try_pool() -> Option<PgPool> {
-            let url = std::env::var("POSTGRES_URL").ok()?;
-            PgPoolOptions::new()
-                .max_connections(5)
-                .connect(&url)
-                .await
-                .ok()
-        }
+    #[tokio::test]
+    async fn an_expired_claim_is_never_reclaimed_without_the_sweep_counting_the_redelivery() {
+        let options = Options { visibility_timeout: Some(Duration::from_secs(1)), ..Options::default() };
+        let clock = Arc::new(ManualClock::new());
+        let pool = memory_pool().await;
+        let handle = || {
+            let config = config(ChannelProvider::ChannelProviderSqlite, "q", &options);
+            SqlChannel::from_pool(&scope(), pool.clone(), config).unwrap().with_clock(clock.clone())
+        };
+        let (a, b) = (handle(), handle());
+        a.send(message("m", "x")).await.unwrap();
+        assert_eq!(b.receive(1).await.unwrap().len(), 1);
 
-        #[tokio::test]
-        async fn test_postgres_get_or_create_same_key_returns_same_instance() {
-            let Some(pool) = try_pool().await else {
-                return; // skip when POSTGRES_URL not set
-            };
-            let repo = PostgresChannelRepository::from_shared_pool(pool).await.unwrap();
-            let ctx = RequestContext::new_without_auth("pg-t1".to_string(), "ns".to_string());
-            let ch1 = repo.get_or_create(&ctx, "actor-pg").await.unwrap();
-            let ch2 = repo.get_or_create(&ctx, "actor-pg").await.unwrap();
-            assert!(Arc::ptr_eq(&ch1, &ch2));
-        }
+        // `a` sweeps (nothing is due yet) just before `b`'s claim expires, so its next sweep is
+        // not due when the expiry passes: it must wait for the sweep, not re-claim the row raw.
+        clock.advance(Duration::from_millis(960));
+        assert!(a.receive(1).await.unwrap().is_empty());
+        clock.advance(Duration::from_millis(50));
+        assert!(a.receive(1).await.unwrap().is_empty(), "expired but not yet released");
 
-        #[tokio::test]
-        async fn test_postgres_different_tenants_get_different_channels() {
-            let Some(pool) = try_pool().await else {
-                return;
-            };
-            let repo = PostgresChannelRepository::from_shared_pool(pool).await.unwrap();
-            let ctx_a = RequestContext::new_without_auth("pg-ta".to_string(), "ns".to_string());
-            let ctx_b = RequestContext::new_without_auth("pg-tb".to_string(), "ns".to_string());
-            let ch_a = repo.get_or_create(&ctx_a, "actor-1").await.unwrap();
-            let ch_b = repo.get_or_create(&ctx_b, "actor-1").await.unwrap();
-            assert!(!Arc::ptr_eq(&ch_a, &ch_b));
-        }
+        clock.advance(Duration::from_millis(100));
+        let again = a.receive(1).await.unwrap();
+        assert_eq!((again[0].id.as_str(), again[0].delivery_count), ("m", 1));
+    }
 
-        #[tokio::test]
-        async fn test_postgres_send_receive_tenant_isolated() {
-            let Some(pool) = try_pool().await else {
-                return;
-            };
-            let repo = PostgresChannelRepository::from_shared_pool(pool).await.unwrap();
-            let ctx_a = RequestContext::new_without_auth("pg-iso-a".to_string(), "ns".to_string());
-            let ctx_b = RequestContext::new_without_auth("pg-iso-b".to_string(), "ns".to_string());
-            let ch_a = repo.get_or_create(&ctx_a, "q").await.unwrap();
-            let ch_b = repo.get_or_create(&ctx_b, "q").await.unwrap();
+    #[tokio::test]
+    async fn the_expiry_sweep_interval_follows_the_visibility_timeout_within_bounds() {
+        let interval = |visibility: Option<Duration>| {
+            let options = Options { visibility_timeout: visibility, ..Options::default() };
+            let config = config(ChannelProvider::ChannelProviderSqlite, "q", &options);
+            let pool = SqlPool::Sqlite(sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap());
+            SqlChannel::from_pool(&scope(), pool, config).unwrap().sweep_interval_ms
+        };
+        assert_eq!(interval(Some(Duration::from_secs(1))), 100);
+        assert_eq!(interval(Some(Duration::from_secs(30))), 3_000);
+        assert_eq!(interval(None), 3_000);
+        assert_eq!(interval(Some(Duration::from_secs(12 * 3600))), 5_000);
+    }
 
-            ch_a.send(Message {
-                id: ulid::Ulid::new().to_string(),
-                channel: "q".to_string(),
-                payload: b"from-a".to_vec(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+    #[tokio::test]
+    async fn repository_reports_the_provider_of_its_pool() {
+        let repo = repository().await;
+        let channel = repo.get_or_create(&ctx("t", "ns"), "q").await.unwrap();
+        assert_eq!(channel.get_config().provider(), ChannelProvider::ChannelProviderSqlite);
+    }
 
-            let from_b = ch_b.receive(10).await.unwrap();
-            assert!(from_b.is_empty(), "tenant-b must not see tenant-a's messages");
+    #[tokio::test]
+    async fn repository_channels_dead_letter_instead_of_dropping() {
+        let repo = repository().await;
+        let channel = repo.get_or_create(&ctx("t", "ns"), "mailbox").await.unwrap();
+        assert!(channel.get_config().dlq_enabled);
+        assert_eq!(channel.get_config().dead_letter_queue, "mailbox:dlq");
 
-            let from_a = ch_a.receive(10).await.unwrap();
-            assert_eq!(from_a.len(), 1);
-            assert_eq!(from_a[0].payload, b"from-a");
-        }
+        channel.send(message("poison", "x")).await.unwrap();
+        channel.receive(1).await.unwrap();
+        channel.nack("poison", false, None).await.unwrap();
 
-        #[tokio::test]
-        async fn test_postgres_overwrite_updates_in_place() {
-            let Some(pool) = try_pool().await else {
-                return;
-            };
-            let repo = PostgresChannelRepository::from_shared_pool(pool).await.unwrap();
-            let ctx =
-                RequestContext::new_without_auth("pg-ow".to_string(), "ns".to_string());
-            let ch = repo.get_or_create(&ctx, "ow-q").await.unwrap();
-
-            let msg_id = ulid::Ulid::new().to_string();
-            ch.send(Message {
-                id: msg_id.clone(),
-                channel: "ow-q".to_string(),
-                payload: b"original".to_vec(),
-                idempotency_key: "k1".to_string(),
-                conflict_resolution: 1,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-            // OVERWRITE: second send with same key should update, not insert
-            ch.send(Message {
-                id: ulid::Ulid::new().to_string(),
-                channel: "ow-q".to_string(),
-                payload: b"updated".to_vec(),
-                idempotency_key: "k1".to_string(),
-                conflict_resolution: 1,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-            let msgs = ch.receive(10).await.unwrap();
-            assert_eq!(msgs.len(), 1, "OVERWRITE must not add a duplicate row");
-            assert_eq!(msgs[0].id, msg_id, "original queue position preserved");
-            assert_eq!(msgs[0].payload, b"updated");
-        }
-
-        #[tokio::test]
-        async fn test_postgres_ack_removes_message() {
-            let Some(pool) = try_pool().await else {
-                return;
-            };
-            let repo = PostgresChannelRepository::from_shared_pool(pool).await.unwrap();
-            let ctx = RequestContext::new_without_auth("pg-ack".to_string(), "ns".to_string());
-            let ch = repo.get_or_create(&ctx, "ack-q").await.unwrap();
-
-            ch.send(Message {
-                id: ulid::Ulid::new().to_string(),
-                channel: "ack-q".to_string(),
-                payload: b"data".to_vec(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-            let msgs = ch.receive(1).await.unwrap();
-            assert_eq!(msgs.len(), 1);
-            ch.ack(&msgs[0].id).await.unwrap();
-
-            let after = ch.receive(1).await.unwrap();
-            assert!(after.is_empty());
-        }
+        let stats = channel.get_stats().await.unwrap();
+        assert_eq!(stats.messages_pending, 0);
+        assert_eq!(stats.backend_stats["dead_lettered"], "1", "kept, not dropped");
     }
 }

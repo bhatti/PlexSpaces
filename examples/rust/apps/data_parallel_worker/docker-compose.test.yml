@@ -21,8 +21,9 @@ services:
       - PLEXSPACES_NODE_ID=node1
       - PLEXSPACES_NODE_LISTEN_ADDRESS=0.0.0.0:8000
       - PLEXSPACES_BASE_DIR=/app/data
-      - PLEXSPACES_RELEASE_CONFIG=/app/config/release.yaml
+      - PLEXSPACES_RELEASE_CONFIG_PATH=/app/config/release.yaml
       - PLEXSPACES_DISABLE_AUTH=true
+      - PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=true
       - PLEXSPACES_DATABASE_URL=sqlite:///app/data/db/plexspaces.db?mode=rwc
       - RUST_LOG=warn,plexspaces_actor=info,plexspaces_node=info,plexspaces_services=info,plexspaces_core=info
       - WASMTIME_BACKTRACE_DETAILS=1
@@ -53,8 +54,9 @@ services:
       - PLEXSPACES_NODE_ID=node2
       - PLEXSPACES_NODE_LISTEN_ADDRESS=0.0.0.0:8000
       - PLEXSPACES_BASE_DIR=/app/data
-      - PLEXSPACES_RELEASE_CONFIG=/app/config/release.yaml
+      - PLEXSPACES_RELEASE_CONFIG_PATH=/app/config/release.yaml
       - PLEXSPACES_DISABLE_AUTH=true
+      - PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=true
       - PLEXSPACES_DATABASE_URL=sqlite:///app/data/db/plexspaces.db?mode=rwc
       - RUST_LOG=warn,plexspaces_actor=info,plexspaces_node=info,plexspaces_services=info,plexspaces_core=info
       - WASMTIME_BACKTRACE_DETAILS=1
@@ -87,8 +89,9 @@ services:
       - PLEXSPACES_NODE_ID=node3
       - PLEXSPACES_NODE_LISTEN_ADDRESS=0.0.0.0:8000
       - PLEXSPACES_BASE_DIR=/app/data
-      - PLEXSPACES_RELEASE_CONFIG=/app/config/release.yaml
+      - PLEXSPACES_RELEASE_CONFIG_PATH=/app/config/release.yaml
       - PLEXSPACES_DISABLE_AUTH=true
+      - PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=true
       - PLEXSPACES_DATABASE_URL=sqlite:///app/data/db/plexspaces.db?mode=rwc
       - RUST_LOG=warn,plexspaces_actor=info,plexspaces_node=info,plexspaces_services=info,plexspaces_core=info
       - WASMTIME_BACKTRACE_DETAILS=1

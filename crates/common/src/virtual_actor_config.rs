@@ -31,7 +31,6 @@
 
 use crate::ActivationStrategy;
 use plexspaces_proto::node::v1::DefaultVirtualActorConfig;
-use prost_types::Duration as ProtoDuration;
 use std::time::Duration;
 
 /// Default idle timeout: 5 minutes
@@ -43,20 +42,6 @@ pub const DEFAULT_MAX_POOL_PER_ACTOR_TYPE: u32 = 100;
 /// Default activation strategy: LAZY
 pub const DEFAULT_ACTIVATION_STRATEGY: ActivationStrategy =
     ActivationStrategy::ActivationStrategyLazy;
-
-/// Get idle timeout from DefaultVirtualActorConfig, applying defaults
-///
-/// ## Arguments
-/// * `config` - Optional DefaultVirtualActorConfig from RuntimeConfig
-///
-/// ## Returns
-/// Duration for idle timeout (defaults to 5 minutes if not set)
-pub fn get_idle_timeout(config: Option<&DefaultVirtualActorConfig>) -> Duration {
-    config
-        .and_then(|c| c.idle_timeout.as_ref())
-        .map(|d| Duration::from_secs(d.seconds as u64) + Duration::from_nanos(d.nanos as u64))
-        .unwrap_or(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECONDS))
-}
 
 /// Get max pool size per actor type from DefaultVirtualActorConfig, applying defaults
 ///
@@ -91,14 +76,6 @@ pub fn get_activation_strategy(config: Option<&DefaultVirtualActorConfig>) -> Ac
         .unwrap_or(DEFAULT_ACTIVATION_STRATEGY)
 }
 
-/// Convert Duration to ProtoDuration
-pub fn duration_to_proto(d: Duration) -> ProtoDuration {
-    ProtoDuration {
-        seconds: d.as_secs() as i64,
-        nanos: (d.subsec_nanos() as i32),
-    }
-}
-
 /// Format Duration as string (e.g., "5m", "300s", "1h")
 ///
 /// ## Arguments
@@ -117,30 +94,60 @@ pub fn format_duration(d: Duration) -> String {
     }
 }
 
+/// Parses `"500ms"`, `"5s"`, `"2m"` or `"1h"`; the inverse of [`format_duration`] for whole
+/// units.
+///
+/// ## Errors
+/// A message naming the problem when the unit is missing or unknown, the number is not a whole
+/// number, or the duration does not fit in 64-bit milliseconds.
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(|| format!("'{text}' needs a unit (ms, s, m or h)"))?;
+    let (number, unit) = text.split_at(split);
+    let value: u64 = number
+        .parse()
+        .map_err(|_| format!("'{text}' does not start with a whole number"))?;
+    let millis_per_unit: u64 = match unit {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        _ => return Err(format!("unknown unit '{unit}' in '{text}' (use ms, s, m or h)")),
+    };
+    value
+        .checked_mul(millis_per_unit)
+        .map(Duration::from_millis)
+        .ok_or_else(|| format!("'{text}' is too large"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prost_types::Duration as ProtoDuration;
 
     #[test]
-    fn test_get_idle_timeout_with_config() {
-        let config = Some(DefaultVirtualActorConfig {
-            idle_timeout: Some(ProtoDuration {
-                seconds: 600, // 10 minutes
-                nanos: 0,
-            }),
-            max_pool_per_actor_type: 0,
-            activation_strategy: 0,
-        });
-
-        let timeout = get_idle_timeout(config.as_ref());
-        assert_eq!(timeout, Duration::from_secs(600));
+    fn parse_duration_accepts_all_units() {
+        assert_eq!(parse_duration("1500ms").unwrap(), Duration::from_millis(1500));
+        assert_eq!(parse_duration("5s").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_duration(" 2m ").unwrap(), Duration::from_secs(120));
+        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
     }
 
     #[test]
-    fn test_get_idle_timeout_default() {
-        let timeout = get_idle_timeout(None);
-        assert_eq!(timeout, Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECONDS));
+    fn parse_duration_rejects_bad_input() {
+        for bad in ["", "5", "s", "-5s", "1.5s", "5d", "5 s"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+        assert!(parse_duration("18446744073709551615h").is_err(), "overflow must not wrap");
+    }
+
+    #[test]
+    fn parse_duration_round_trips_format_duration() {
+        for secs in [30, 60, 300, 3600, 7200] {
+            let d = Duration::from_secs(secs);
+            assert_eq!(parse_duration(&format_duration(d)).unwrap(), d);
+        }
     }
 
     #[test]

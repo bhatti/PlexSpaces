@@ -51,6 +51,5 @@ See **`native/job_processor_dapr.go`** for a reference snippet and comments. Tha
 
 ## References
 
-- [PLAN.md – migrating_dapr](../../../../PLAN.md)
 - [Dapr State Management](https://docs.dapr.io/developing-applications/building-blocks/state-management/)
 - [Dapr Workflow](https://docs.dapr.io/developing-applications/building-blocks/workflow/)

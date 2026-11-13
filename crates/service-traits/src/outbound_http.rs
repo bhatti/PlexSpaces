@@ -62,4 +62,9 @@ pub trait OutboundHttpClient: Send + Sync {
         link_name: &str,
         request: OutboundHttpRequest,
     ) -> Result<OutboundHttpResponse, OutboundHttpClientError>;
+
+    /// Whether `tenant_id` may use `link_name`: the link's `allowed_tenants` list, where an
+    /// empty list allows every tenant. Callers check this before `execute` on behalf of a
+    /// tenant; an unknown link allows no one.
+    fn link_allows_tenant(&self, link_name: &str, tenant_id: &str) -> bool;
 }

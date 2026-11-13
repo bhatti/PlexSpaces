@@ -23,6 +23,7 @@
 //! knowledge of node-specific application types (SpecApplication, WasmApplication).
 
 use crate::ApplicationManager;
+use plexspaces_common::RequestContext;
 use plexspaces_proto::application::v1::ApplicationSpec;
 use std::sync::Arc;
 
@@ -40,15 +41,15 @@ pub trait ApplicationManagerExt {
     ///
     /// ## Returns
     /// ApplicationSpec if available, None otherwise
-    async fn get_application_spec(&self, name: &str) -> Option<ApplicationSpec>;
+    async fn get_application_spec(&self, ctx: &RequestContext, name: &str) -> Option<ApplicationSpec>;
 }
 
 impl ApplicationManagerExt for Arc<ApplicationManager> {
-    async fn get_application_spec(&self, name: &str) -> Option<ApplicationSpec> {
+    async fn get_application_spec(&self, ctx: &RequestContext, name: &str) -> Option<ApplicationSpec> {
         use crate::application_impl::SpecApplication;
         use crate::wasm_application::WasmApplication;
 
-        self.with_application(name, |app_any| {
+        self.with_application(ctx, name, |app_any| {
             // Try to downcast to SpecApplication
             if let Some(spec_app) = app_any.downcast_ref::<SpecApplication>() {
                 return Some(spec_app.spec().clone());

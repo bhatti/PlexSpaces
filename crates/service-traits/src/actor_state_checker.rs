@@ -18,25 +18,28 @@
 
 //! Thin actor liveness check trait.
 //!
-//! Allows `ServiceLocatorBase` to expose actor state queries without creating
-//! a dependency on the full `ActorRegistry` type from `plexspaces-core`.
+//! Allows the node's `ReminderService` to query actor liveness without creating
+//! a dependency on the full `ActorRegistry` type from `plexspaces-actor`.
 
 use async_trait::async_trait;
+
+use plexspaces_common::RequestContext;
 
 use crate::ActorId;
 
 /// Thin trait for checking whether a local actor is currently active.
 ///
 /// # Purpose
-/// `ReminderFacet` (in `plexspaces-journaling`) needs to check whether the
-/// target actor is running before firing a reminder. It previously depended on
-/// `ActorRegistry` directly, which would force `plexspaces-journaling` to pull
-/// in `plexspaces-core` (creating a cycle). This thin trait breaks the cycle:
-/// `plexspaces-core`'s `ActorRegistry` implements `ActorStateChecker`, and
-/// `ServiceLocatorBase::get_actor_state_checker()` returns it.
+/// `ReminderService` (in `plexspaces-journaling`) needs to check whether the
+/// target actor is running before firing a reminder. Depending on
+/// `ActorRegistry` directly would force `plexspaces-journaling` to pull
+/// in `plexspaces-actor` (creating a cycle). This thin trait breaks the cycle:
+/// `plexspaces-actor`'s `ActorRegistry` implements `ActorStateChecker`, and
+/// is injected into `ReminderService`.
 #[async_trait]
 pub trait ActorStateChecker: Send + Sync {
-    /// Returns `true` when the actor identified by `actor_id` is currently in
-    /// an active/running state on this node.
-    async fn is_actor_state_active(&self, actor_id: &ActorId) -> bool;
+    /// Returns `true` when the actor identified by `actor_id` in the tenant of `ctx` is
+    /// currently in an active/running state on this node. An actor of another tenant is
+    /// never reported active.
+    async fn is_actor_state_active(&self, ctx: &RequestContext, actor_id: &ActorId) -> bool;
 }

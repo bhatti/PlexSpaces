@@ -2,9 +2,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 #
-# Check for duplicate dependencies across crates
-# Helps identify opportunities to consolidate dependencies
-# Compatible with bash 3.x (macOS default)
+# check-duplicate-deps.sh - report third-party dependencies declared in 3 or more crates under
+# crates/ (candidates for [workspace.dependencies]). Read-only; writes only a temp file.
+# Compatible with bash 3.x (macOS default).
+#
+# Usage:   scripts/check-duplicate-deps.sh          (from the repository root)
+# Example: scripts/check-duplicate-deps.sh | head -40
+# Output:  one line per dependency with the crate count; always exits 0 (informational).
 
 set -e
 

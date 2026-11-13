@@ -18,9 +18,26 @@
 
 //! Helper functions for working with proto types
 
-use chrono::{DateTime, Utc};
+use crate::{BlobError, BlobResult};
+use chrono::{DateTime, Datelike, Duration, Utc};
+use object_store::path::Path as ObjectPath;
+use plexspaces_common::{key_segment, RequestContext, RequestContextExt};
 use plexspaces_proto::storage::v1::BlobMetadata;
 use prost_types::Timestamp;
+
+/// Every blob belongs to a tenant, so a call without one is refused before it reaches storage,
+/// where an empty tenant would share one key space with every other caller that forgot to set it.
+///
+/// # Errors
+/// [`BlobError::Unauthenticated`] when the context carries no tenant.
+pub(crate) fn require_tenant(ctx: &RequestContext) -> BlobResult<()> {
+    if ctx.tenant_id().is_empty() {
+        return Err(BlobError::Unauthenticated(
+            "blob access requires a tenant_id".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 /// Convert chrono DateTime to prost Timestamp
 pub fn datetime_to_timestamp(dt: DateTime<Utc>) -> Timestamp {
@@ -30,50 +47,112 @@ pub fn datetime_to_timestamp(dt: DateTime<Utc>) -> Timestamp {
     }
 }
 
+/// Instant `after` from `now`, for an expiry requested by a client.
+///
+/// # Errors
+/// [`BlobError::InvalidInput`] when `after` is negative or so large that the instant is not
+/// representable as a four-digit-year timestamp (the metadata stores RFC 3339 text). Client
+/// input can never make this panic.
+pub fn expiry_from(now: DateTime<Utc>, after: Duration) -> BlobResult<DateTime<Utc>> {
+    if after < Duration::zero() {
+        return Err(BlobError::InvalidInput(
+            "expiration must not be negative".to_string(),
+        ));
+    }
+    now.checked_add_signed(after)
+        .filter(|at| at.year() <= 9999)
+        .ok_or_else(|| BlobError::InvalidInput("expiration is too far in the future".to_string()))
+}
+
+/// Convert a client-supplied protobuf duration to a [`Duration`].
+///
+/// # Errors
+/// [`BlobError::InvalidInput`] when the duration is negative or out of range.
+pub fn duration_from_proto(d: &prost_types::Duration) -> BlobResult<Duration> {
+    let out_of_range = || BlobError::InvalidInput("duration is out of range".to_string());
+    if d.seconds < 0 || d.nanos < 0 {
+        return Err(BlobError::InvalidInput(
+            "duration must not be negative".to_string(),
+        ));
+    }
+    Duration::try_seconds(d.seconds)
+        .and_then(|secs| secs.checked_add(&Duration::nanoseconds(i64::from(d.nanos))))
+        .ok_or_else(out_of_range)
+}
+
 /// Convert prost Timestamp to chrono DateTime
 pub fn timestamp_to_datetime(ts: Option<Timestamp>) -> Option<DateTime<Utc>> {
     ts.map(|t| DateTime::from_timestamp(t.seconds, t.nanos as u32).unwrap_or_else(Utc::now))
 }
 
-/// Get storage path for blob
-/// Format: {prefix}/{tenant_id}/{namespace}/{blob_id}
-pub fn get_storage_path(metadata: &BlobMetadata, prefix: &str) -> String {
-    let normalized_prefix = prefix.trim_end_matches('/');
-    format!(
-        "{}/{}/{}/{}",
-        normalized_prefix, metadata.tenant_id, metadata.namespace, metadata.blob_id
-    )
+/// Object-store path of a blob: `{prefix}/{tenant}/{namespace}/{blob_id}`.
+///
+/// Tenant and namespace are encoded with [`key_segment`], so a value containing `/` (or `.`/`..`
+/// style traversal) can never alias another scope's path. An empty namespace is its own scope and
+/// contributes no segment; the resulting path is one segment shorter than any non-empty
+/// namespace's, so the two can never collide.
+pub fn get_storage_path(metadata: &BlobMetadata, prefix: &str) -> ObjectPath {
+    let mut path = String::from(prefix.trim_end_matches('/'));
+    path.push('/');
+    path.push_str(&key_segment(&metadata.tenant_id));
+    if !metadata.namespace.is_empty() {
+        path.push('/');
+        path.push_str(&key_segment(&metadata.namespace));
+    }
+    path.push('/');
+    path.push_str(&key_segment(&metadata.blob_id));
+    ObjectPath::from(path)
 }
 
-/// Check if blob is expired
-pub fn is_expired(metadata: &BlobMetadata) -> bool {
-    if let Some(expires_at) = &metadata.expires_at {
-        if let Some(expires_dt) = timestamp_to_datetime(Some(*expires_at)) {
-            return Utc::now() > expires_dt;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proto(seconds: i64, nanos: i32) -> prost_types::Duration {
+        prost_types::Duration { seconds, nanos }
+    }
+
+    #[test]
+    fn blob_access_requires_a_tenant() {
+        let without = RequestContext::new_without_auth(String::new(), "ns".to_string());
+        assert!(matches!(require_tenant(&without), Err(BlobError::Unauthenticated(_))));
+        let with = RequestContext::new_without_auth("acme".to_string(), String::new());
+        assert!(require_tenant(&with).is_ok());
+    }
+
+    #[test]
+    fn proto_duration_converts_seconds_and_nanos() {
+        let d = duration_from_proto(&proto(2, 500)).unwrap();
+        assert_eq!(d, Duration::seconds(2) + Duration::nanoseconds(500));
+    }
+
+    #[test]
+    fn proto_duration_rejects_out_of_range_and_negative_values() {
+        for d in [proto(i64::MAX, 0), proto(i64::MIN, 0), proto(-1, 0), proto(1, -1)] {
+            assert!(
+                matches!(duration_from_proto(&d), Err(BlobError::InvalidInput(_))),
+                "{d:?}"
+            );
         }
     }
-    false
-}
 
-/// Validate blob metadata
-pub fn validate_metadata(metadata: &BlobMetadata) -> Result<(), String> {
-    if metadata.blob_id.is_empty() {
-        return Err("blob_id is required".to_string());
+    #[test]
+    fn expiry_is_checked_against_overflow_and_negative_input() {
+        let now = Utc::now();
+        assert_eq!(
+            expiry_from(now, Duration::hours(1)).unwrap(),
+            now + Duration::hours(1)
+        );
+        assert_eq!(expiry_from(now, Duration::zero()).unwrap(), now);
+        for after in [
+            Duration::seconds(-1),
+            Duration::seconds(i64::MAX / 1000),
+            Duration::days(365 * 8000),
+        ] {
+            assert!(
+                matches!(expiry_from(now, after), Err(BlobError::InvalidInput(_))),
+                "{after:?}"
+            );
+        }
     }
-    if metadata.tenant_id.is_empty() {
-        return Err("tenant_id is required".to_string());
-    }
-    if metadata.namespace.is_empty() {
-        return Err("namespace is required".to_string());
-    }
-    if metadata.name.is_empty() {
-        return Err("name is required".to_string());
-    }
-    if metadata.sha256.len() != 64 {
-        return Err("sha256 must be 64 hex characters".to_string());
-    }
-    if metadata.content_length < 0 {
-        return Err("content_length must be non-negative".to_string());
-    }
-    Ok(())
 }

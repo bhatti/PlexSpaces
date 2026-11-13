@@ -19,84 +19,64 @@
 //! DynamoDB-based BlobRepository implementation.
 //!
 //! ## Purpose
-//! Provides a DynamoDB backend for blob metadata storage
-//! with proper tenant isolation, efficient queries, and comprehensive observability.
-//!
-//! ## Design
-//! - **Composite Partition Key**: `{tenant_id}#{namespace}#{blob_id}` for tenant isolation
-//! - **Auto-table creation**: Creates tables with proper schema on initialization
-//! - **GSI for queries**: Multiple GSIs for efficient querying by SHA256, name prefix, etc.
-//! - **Production-grade**: Full observability (metrics, tracing, structured logging)
+//! Provides a DynamoDB backend for blob metadata storage with the same semantics as the SQL
+//! repository: every operation is scoped to exactly one `(tenant_id, namespace)` and listings
+//! are ordered newest first with exact totals.
 //!
 //! ## Table Schema
-//!
-//! ### blob_metadata
+//! ```text
+//! Partition Key: pk = "{tenant}#{namespace}#{blob_id}"   (each segment encoded with key_segment)
+//! Sort Key:      sk = "METADATA"
+//! Attributes:    blob_id, tenant_id, namespace, name, sha256, content_type, content_length,
+//!                etag, blob_group, kind, metadata_json, tags_json, expires_at (epoch seconds),
+//!                created_at_ms, updated_at_ms (epoch milliseconds), tenant_namespace
+//! GSI name_index: tenant_namespace = "{tenant}#{namespace}" (hash), name (range)
 //! ```
-//! Partition Key: pk = "{tenant_id}#{namespace}#{blob_id}"
-//! Sort Key: sk = "METADATA"
-//! Attributes:
-//!   - blob_id: String
-//!   - tenant_id: String
-//!   - namespace: String
-//!   - name: String
-//!   - sha256: String
-//!   - content_type: String
-//!   - content_length: Number
-//!   - etag: String
-//!   - blob_group: String (optional)
-//!   - kind: String (optional)
-//!   - metadata_json: String (JSON object)
-//!   - tags_json: String (JSON object)
-//!   - expires_at: Number (UNIX timestamp, optional)
-//!   - created_at: Number (UNIX timestamp)
-//!   - updated_at: Number (UNIX timestamp)
-//! ```
+//! Segments are encoded with [`plexspaces_common::key_segment`], so `#` inside a tenant or
+//! namespace can never make two scopes share a key.
 //!
-//! ### GSI: sha256_index
-//! - Partition Key: `tenant_namespace` = "{tenant_id}#{namespace}"
-//! - Sort Key: `sha256` = "{sha256}"
-//! - Purpose: Query by SHA256 hash
+//! ## Names
+//! A blob name is unique within its scope, but DynamoDB cannot enforce that on a GSI. `save`
+//! writes the new item, queries `name_index` for the name and deletes every blob except the
+//! newest. Two uploads of one name that run concurrently may both miss each other (the GSI is
+//! eventually consistent); both blobs then stay live until the next upload of that name, which
+//! removes all but the newest. Meanwhile every read picks the newest, so the outcome never
+//! depends on timing: "newest" is the greatest `(created_at_ms, blob_id)` pair, exact to the
+//! millisecond with the ULID `blob_id` breaking ties.
 //!
-//! ### GSI: name_index
-//! - Partition Key: `tenant_namespace` = "{tenant_id}#{namespace}"
-//! - Sort Key: `name` = "{name}"
-//! - Purpose: Query by name prefix
-//!
-//! ### GSI: expires_at_index
-//! - Partition Key: `tenant_namespace` = "{tenant_id}#{namespace}"
-//! - Sort Key: `expires_at` = "{expires_at}"
-//! - Purpose: Query expired blobs
+//! ## Listing
+//! A listing queries `name_index` for the scope (narrowed by an exact name or name prefix when
+//! given), applies the remaining filters in memory, orders by `created_at` descending and then
+//! slices the requested window. The whole scope is read per call; DynamoDB cannot order or count
+//! a filtered GSI result any other way.
 
-use super::{BlobRepository, ListFilters};
+use super::ddb_schema;
+use super::{validate_page, BlobRepository, ListFilters};
 use crate::{BlobError, BlobResult};
 use async_trait::async_trait;
 use aws_sdk_dynamodb::{
-    error::ProvideErrorMetadata,
-    types::{
-        AttributeDefinition, AttributeValue, BillingMode, GlobalSecondaryIndex, KeySchemaElement,
-        KeyType, Projection, ProjectionType, ScalarAttributeType,
-    },
-    Client as DynamoDbClient,
+    error::DisplayErrorContext, types::AttributeValue, Client as DynamoDbClient,
 };
 use chrono::Utc;
-use plexspaces_actor::{RequestContext, RequestContextExt};
+use plexspaces_common::{key_segment, RequestContext, RequestContextExt};
 use plexspaces_proto::storage::v1::BlobMetadata;
 use prost_types::Timestamp;
 use std::collections::HashMap;
-use std::time::Duration;
-use tracing::{debug, error, instrument, warn};
+use tracing::{error, instrument, warn};
+
+type Item = HashMap<String, AttributeValue>;
+
+const SORT_KEY: &str = "METADATA";
 
 /// DynamoDB BlobRepository implementation.
 #[derive(Clone)]
 pub struct DynamoDBBlobRepository {
-    /// DynamoDB client
     client: DynamoDbClient,
-    /// Table name
     table_name: String,
 }
 
 impl DynamoDBBlobRepository {
-    /// Create a new DynamoDB BlobRepository.
+    /// Create a new DynamoDB BlobRepository, creating the table if it does not exist.
     ///
     /// ## Arguments
     /// * `region` - AWS region (e.g., "us-east-1")
@@ -108,809 +88,368 @@ impl DynamoDBBlobRepository {
         table_name: String,
         endpoint_url: Option<String>,
     ) -> BlobResult<Self> {
-        let start_time = std::time::Instant::now();
-
-        // Build AWS config
+        let start = std::time::Instant::now();
         let mut config_builder = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .region(aws_config::Region::new(region.clone()));
-
         if let Some(endpoint) = endpoint_url {
             config_builder = config_builder.endpoint_url(endpoint);
         }
-
-        let config = config_builder.load().await;
-        let client = DynamoDbClient::new(&config);
-
-        // Create table if it doesn't exist
-        Self::ensure_table_exists(&client, &table_name).await?;
-
-        let duration = start_time.elapsed();
-        metrics::histogram!(
-            "plexspaces_blob_ddb_init_duration_seconds",
-            "backend" => "dynamodb"
-        )
-        .record(duration.as_secs_f64());
+        let client = DynamoDbClient::new(&config_builder.load().await);
+        ddb_schema::ensure_table_exists(&client, &table_name).await?;
 
         tracing::info!(
             table = %table_name,
             region = %region,
-            backend = "DynamoDB",
-            duration_ms = duration.as_millis(),
+            duration_ms = start.elapsed().as_millis(),
             "Blob metadata repository initialized"
         );
-
         Ok(Self { client, table_name })
     }
 
-    /// Ensure table exists with GSIs.
-    #[instrument(skip(client), fields(table_name = %table_name))]
-    async fn ensure_table_exists(
-        client: &DynamoDbClient,
-        table_name: &str,
-    ) -> Result<(), BlobError> {
-        // Check if table exists
-        match client.describe_table().table_name(table_name).send().await {
-            Ok(_) => {
-                debug!(table_name = %table_name, "DynamoDB table already exists");
-                return Ok(());
-            }
-            Err(e) => {
-                // Table doesn't exist, create it
-                let error_msg = format!("{}", e);
-                let error_code = e
-                    .code()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-                let error_message = e
-                    .message()
-                    .map(|m| m.to_string())
-                    .unwrap_or_else(|| error_msg.clone());
+    /// Key of the `(tenant, namespace)` scope: the GSI hash key and the prefix of every `pk`.
+    fn scope_key(ctx: &RequestContext) -> String {
+        format!(
+            "{}#{}",
+            key_segment(ctx.tenant_id()),
+            key_segment(ctx.namespace())
+        )
+    }
 
-                if !error_msg.contains("ResourceNotFoundException")
-                    && error_code != "ResourceNotFoundException"
-                {
-                    error!(
-                        error = %e,
-                        error_code = %error_code,
-                        error_message = %error_message,
-                        "DynamoDB describe_table failed"
-                    );
-                    return Err(BlobError::StorageError(format!(
-                        "Failed to check table existence: {} (code: {})",
-                        error_message, error_code
-                    )));
-                }
-            }
-        }
+    fn primary_key(ctx: &RequestContext, blob_id: &str) -> String {
+        format!("{}#{}", Self::scope_key(ctx), key_segment(blob_id))
+    }
+}
 
-        debug!(table_name = %table_name, "Creating DynamoDB blob_metadata table with GSIs");
+/// Records duration and outcome of one repository operation.
+fn observe<T>(op: &'static str, start: std::time::Instant, result: &BlobResult<T>) {
+    metrics::histogram!("plexspaces_blob_ddb_duration_seconds", "op" => op)
+        .record(start.elapsed().as_secs_f64());
+    let outcome = if result.is_ok() { "success" } else { "error" };
+    metrics::counter!("plexspaces_blob_ddb_requests_total", "op" => op, "result" => outcome)
+        .increment(1);
+}
 
-        // Create table with GSIs
-        let pk_key_schema = KeySchemaElement::builder()
-            .attribute_name("pk")
-            .key_type(KeyType::Hash)
-            .build()
-            .map_err(|e| BlobError::StorageError(format!("Failed to build key schema: {}", e)))?;
+/// Maps a DynamoDB SDK failure of operation `op` to a [`BlobError`], logging it once.
+fn storage_error<E: std::error::Error + 'static>(op: &'static str) -> impl FnOnce(E) -> BlobError {
+    move |e| {
+        let message = format!("DynamoDB {op} failed: {}", DisplayErrorContext(&e));
+        error!(error = %message, "Blob metadata repository error");
+        BlobError::StorageError(message)
+    }
+}
 
-        let sk_key_schema = KeySchemaElement::builder()
-            .attribute_name("sk")
-            .key_type(KeyType::Range)
-            .build()
-            .map_err(|e| BlobError::StorageError(format!("Failed to build key schema: {}", e)))?;
+fn attr_s(item: &Item, name: &str) -> Option<String> {
+    item.get(name).and_then(|v| v.as_s().ok()).cloned()
+}
 
-        let pk_attr = AttributeDefinition::builder()
-            .attribute_name("pk")
-            .attribute_type(ScalarAttributeType::S)
-            .build()
-            .map_err(|e| {
-                BlobError::StorageError(format!("Failed to build attribute definition: {}", e))
-            })?;
+fn attr_n(item: &Item, name: &str) -> Option<i64> {
+    item.get(name)
+        .and_then(|v| v.as_n().ok())
+        .and_then(|n| n.parse().ok())
+}
 
-        let sk_attr = AttributeDefinition::builder()
-            .attribute_name("sk")
-            .attribute_type(ScalarAttributeType::S)
-            .build()
-            .map_err(|e| {
-                BlobError::StorageError(format!("Failed to build attribute definition: {}", e))
-            })?;
+fn attr_json_map(item: &Item, name: &str) -> HashMap<String, String> {
+    attr_s(item, name)
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
 
-        let tenant_namespace_attr = AttributeDefinition::builder()
-            .attribute_name("tenant_namespace")
-            .attribute_type(ScalarAttributeType::S)
-            .build()
-            .map_err(|e| {
-                BlobError::StorageError(format!("Failed to build attribute definition: {}", e))
-            })?;
+fn timestamp(seconds: i64) -> Timestamp {
+    Timestamp { seconds, nanos: 0 }
+}
 
-        let sha256_attr = AttributeDefinition::builder()
-            .attribute_name("sha256")
-            .attribute_type(ScalarAttributeType::S)
-            .build()
-            .map_err(|e| {
-                BlobError::StorageError(format!("Failed to build attribute definition: {}", e))
-            })?;
+/// Epoch milliseconds of `ts`; sub-millisecond precision is dropped.
+fn timestamp_to_millis(ts: &Timestamp) -> i64 {
+    ts.seconds
+        .saturating_mul(1000)
+        .saturating_add(i64::from(ts.nanos / 1_000_000))
+}
 
-        let name_attr = AttributeDefinition::builder()
-            .attribute_name("name")
-            .attribute_type(ScalarAttributeType::S)
-            .build()
-            .map_err(|e| {
-                BlobError::StorageError(format!("Failed to build attribute definition: {}", e))
-            })?;
+fn timestamp_from_millis(millis: i64) -> Timestamp {
+    Timestamp {
+        seconds: millis.div_euclid(1000),
+        nanos: millis.rem_euclid(1000) as i32 * 1_000_000,
+    }
+}
 
-        let expires_at_attr = AttributeDefinition::builder()
-            .attribute_name("expires_at")
-            .attribute_type(ScalarAttributeType::N)
-            .build()
-            .map_err(|e| {
-                BlobError::StorageError(format!("Failed to build attribute definition: {}", e))
-            })?;
+fn item_to_metadata(item: &Item) -> BlobResult<BlobMetadata> {
+    let required = |name: &str| {
+        attr_s(item, name).ok_or_else(|| BlobError::StorageError(format!("Missing {name}")))
+    };
+    let now = Utc::now().timestamp_millis();
+    Ok(BlobMetadata {
+        blob_id: required("blob_id")?,
+        tenant_id: required("tenant_id")?,
+        namespace: required("namespace")?,
+        name: required("name")?,
+        sha256: required("sha256")?,
+        content_type: attr_s(item, "content_type").unwrap_or_default(),
+        content_length: attr_n(item, "content_length").unwrap_or(0),
+        etag: attr_s(item, "etag").unwrap_or_default(),
+        blob_group: attr_s(item, "blob_group").unwrap_or_default(),
+        kind: attr_s(item, "kind").unwrap_or_default(),
+        metadata: attr_json_map(item, "metadata_json"),
+        tags: attr_json_map(item, "tags_json"),
+        expires_at: attr_n(item, "expires_at").map(timestamp),
+        created_at: Some(timestamp_from_millis(
+            attr_n(item, "created_at_ms").unwrap_or(now),
+        )),
+        updated_at: Some(timestamp_from_millis(
+            attr_n(item, "updated_at_ms").unwrap_or(now),
+        )),
+    })
+}
 
-        // GSI: sha256_index
-        let sha256_gsi_pk = KeySchemaElement::builder()
-            .attribute_name("tenant_namespace")
-            .key_type(KeyType::Hash)
-            .build()
-            .map_err(|e| {
-                BlobError::StorageError(format!("Failed to build GSI key schema: {}", e))
-            })?;
+fn metadata_to_item(ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult<Item> {
+    let now = Utc::now().timestamp_millis();
+    let created_at = metadata.created_at.as_ref().map_or(now, timestamp_to_millis);
+    let updated_at = metadata.updated_at.as_ref().map_or(now, timestamp_to_millis);
+    let s = |value: &str| AttributeValue::S(value.to_string());
+    let n = |value: i64| AttributeValue::N(value.to_string());
 
-        let sha256_gsi_sk = KeySchemaElement::builder()
-            .attribute_name("sha256")
-            .key_type(KeyType::Range)
-            .build()
-            .map_err(|e| {
-                BlobError::StorageError(format!("Failed to build GSI key schema: {}", e))
-            })?;
+    let mut item = Item::from([
+        (
+            "pk".to_string(),
+            AttributeValue::S(DynamoDBBlobRepository::primary_key(ctx, &metadata.blob_id)),
+        ),
+        ("sk".to_string(), s(SORT_KEY)),
+        (
+            "tenant_namespace".to_string(),
+            AttributeValue::S(DynamoDBBlobRepository::scope_key(ctx)),
+        ),
+        ("blob_id".to_string(), s(&metadata.blob_id)),
+        ("tenant_id".to_string(), s(&metadata.tenant_id)),
+        ("namespace".to_string(), s(&metadata.namespace)),
+        ("name".to_string(), s(&metadata.name)),
+        ("sha256".to_string(), s(&metadata.sha256)),
+        ("content_type".to_string(), s(&metadata.content_type)),
+        ("content_length".to_string(), n(metadata.content_length)),
+        ("etag".to_string(), s(&metadata.etag)),
+        (
+            "metadata_json".to_string(),
+            AttributeValue::S(serde_json::to_string(&metadata.metadata)?),
+        ),
+        (
+            "tags_json".to_string(),
+            AttributeValue::S(serde_json::to_string(&metadata.tags)?),
+        ),
+        ("created_at_ms".to_string(), n(created_at)),
+        ("updated_at_ms".to_string(), n(updated_at)),
+    ]);
+    if !metadata.blob_group.is_empty() {
+        item.insert("blob_group".to_string(), s(&metadata.blob_group));
+    }
+    if !metadata.kind.is_empty() {
+        item.insert("kind".to_string(), s(&metadata.kind));
+    }
+    if let Some(expires_at) = &metadata.expires_at {
+        item.insert("expires_at".to_string(), n(expires_at.seconds));
+    }
+    Ok(item)
+}
 
-        let sha256_gsi_projection = Projection::builder()
-            .projection_type(ProjectionType::All)
-            .build();
+/// True when `metadata` satisfies every filter that is set.
+fn matches_filters(filters: &ListFilters, metadata: &BlobMetadata) -> bool {
+    filters.name.as_ref().map_or(true, |n| &metadata.name == n)
+        && filters
+            .name_prefix
+            .as_ref()
+            .map_or(true, |p| metadata.name.starts_with(p.as_str()))
+        && filters
+            .blob_group
+            .as_ref()
+            .map_or(true, |g| &metadata.blob_group == g)
+        && filters.kind.as_ref().map_or(true, |k| &metadata.kind == k)
+        && filters
+            .sha256
+            .as_ref()
+            .map_or(true, |h| &metadata.sha256 == h)
+}
 
-        let sha256_gsi = GlobalSecondaryIndex::builder()
-            .index_name("sha256_index")
-            .key_schema(sha256_gsi_pk)
-            .key_schema(sha256_gsi_sk)
-            .projection(sha256_gsi_projection)
-            .build()
-            .map_err(|e| BlobError::StorageError(format!("Failed to build GSI: {}", e)))?;
+/// Sorts `items` newest first: descending `created_at`, then descending `blob_id`.
+fn sort_newest_first(items: &mut [BlobMetadata]) {
+    let created = |m: &BlobMetadata| m.created_at.map_or((0, 0), |t| (t.seconds, t.nanos));
+    items.sort_by(|a, b| {
+        created(b)
+            .cmp(&created(a))
+            .then_with(|| b.blob_id.cmp(&a.blob_id))
+    });
+}
 
-        // GSI: name_index
-        let name_gsi_pk = KeySchemaElement::builder()
-            .attribute_name("tenant_namespace")
-            .key_type(KeyType::Hash)
-            .build()
-            .map_err(|e| {
-                BlobError::StorageError(format!("Failed to build GSI key schema: {}", e))
-            })?;
+/// The blobs of one name other than the newest, which is the one that stays live.
+fn superseded(mut same_name: Vec<BlobMetadata>) -> Vec<BlobMetadata> {
+    sort_newest_first(&mut same_name);
+    same_name.into_iter().skip(1).collect()
+}
 
-        let name_gsi_sk = KeySchemaElement::builder()
-            .attribute_name("name")
-            .key_type(KeyType::Range)
-            .build()
-            .map_err(|e| {
-                BlobError::StorageError(format!("Failed to build GSI key schema: {}", e))
-            })?;
+/// Orders `items` newest first (ties broken by descending `blob_id`, a ULID) and returns the
+/// requested window with the total number of items, exactly as the SQL repository does.
+fn newest_first_page(
+    mut items: Vec<BlobMetadata>,
+    page_size: i64,
+    offset: i64,
+) -> (Vec<BlobMetadata>, i64) {
+    sort_newest_first(&mut items);
+    let total = items.len() as i64;
+    let page = items
+        .into_iter()
+        .skip(offset as usize)
+        .take(page_size as usize)
+        .collect();
+    (page, total)
+}
 
-        let name_gsi_projection = Projection::builder()
-            .projection_type(ProjectionType::All)
-            .build();
-
-        let name_gsi = GlobalSecondaryIndex::builder()
-            .index_name("name_index")
-            .key_schema(name_gsi_pk)
-            .key_schema(name_gsi_sk)
-            .projection(name_gsi_projection)
-            .build()
-            .map_err(|e| BlobError::StorageError(format!("Failed to build GSI: {}", e)))?;
-
-        // GSI: expires_at_index
-        let expires_gsi_pk = KeySchemaElement::builder()
-            .attribute_name("tenant_namespace")
-            .key_type(KeyType::Hash)
-            .build()
-            .map_err(|e| {
-                BlobError::StorageError(format!("Failed to build GSI key schema: {}", e))
-            })?;
-
-        let expires_gsi_sk = KeySchemaElement::builder()
-            .attribute_name("expires_at")
-            .key_type(KeyType::Range)
-            .build()
-            .map_err(|e| {
-                BlobError::StorageError(format!("Failed to build GSI key schema: {}", e))
-            })?;
-
-        let expires_gsi_projection = Projection::builder()
-            .projection_type(ProjectionType::All)
-            .build();
-
-        let expires_gsi = GlobalSecondaryIndex::builder()
-            .index_name("expires_at_index")
-            .key_schema(expires_gsi_pk)
-            .key_schema(expires_gsi_sk)
-            .projection(expires_gsi_projection)
-            .build()
-            .map_err(|e| BlobError::StorageError(format!("Failed to build GSI: {}", e)))?;
-
-        let create_table_result = client
-            .create_table()
-            .table_name(table_name)
-            .billing_mode(BillingMode::PayPerRequest)
-            .key_schema(pk_key_schema)
-            .key_schema(sk_key_schema)
-            .attribute_definitions(pk_attr)
-            .attribute_definitions(sk_attr)
-            .attribute_definitions(tenant_namespace_attr)
-            .attribute_definitions(sha256_attr)
-            .attribute_definitions(name_attr)
-            .attribute_definitions(expires_at_attr)
-            .global_secondary_indexes(sha256_gsi)
-            .global_secondary_indexes(name_gsi)
-            .global_secondary_indexes(expires_gsi)
+impl DynamoDBBlobRepository {
+    async fn get_item(
+        &self,
+        ctx: &RequestContext,
+        blob_id: &str,
+    ) -> BlobResult<Option<BlobMetadata>> {
+        let output = self
+            .client
+            .get_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(Self::primary_key(ctx, blob_id)))
+            .key("sk", AttributeValue::S(SORT_KEY.to_string()))
             .send()
-            .await;
+            .await
+            .map_err(storage_error("get_item"))?;
+        output.item().map(item_to_metadata).transpose()
+    }
 
-        match create_table_result {
-            Ok(_) => {
-                debug!(table_name = %table_name, "DynamoDB table created successfully");
-                Self::wait_for_table_active(client, table_name).await?;
-                Ok(())
-            }
-            Err(e) => {
-                if e.to_string().contains("ResourceInUseException") {
-                    debug!(table_name = %table_name, "Table created concurrently, waiting for active");
-                    Self::wait_for_table_active(client, table_name).await?;
-                    Ok(())
-                } else {
-                    Err(BlobError::StorageError(format!(
-                        "Failed to create DynamoDB table: {}",
-                        e
-                    )))
-                }
-            }
+    async fn put_item(&self, ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult<()> {
+        if metadata.tenant_id != ctx.tenant_id() {
+            return Err(BlobError::InvalidInput(format!(
+                "Metadata tenant_id '{}' does not match context tenant_id '{}'",
+                metadata.tenant_id,
+                ctx.tenant_id()
+            )));
         }
-    }
-
-    /// Wait for table to become active.
-    #[instrument(skip(client), fields(table_name = %table_name))]
-    async fn wait_for_table_active(
-        client: &DynamoDbClient,
-        table_name: &str,
-    ) -> Result<(), BlobError> {
-        use aws_sdk_dynamodb::types::TableStatus;
-
-        let mut attempts = 0;
-        let max_attempts = 30;
-
-        loop {
-            let describe_result = client
-                .describe_table()
-                .table_name(table_name)
-                .send()
-                .await
-                .map_err(|e| BlobError::StorageError(format!("Failed to describe table: {}", e)))?;
-
-            if let Some(status) = describe_result.table().and_then(|t| t.table_status()) {
-                match status {
-                    TableStatus::Active => {
-                        debug!(table_name = %table_name, "Table is now active");
-                        return Ok(());
-                    }
-                    TableStatus::Creating => {
-                        attempts += 1;
-                        if attempts >= max_attempts {
-                            return Err(BlobError::StorageError(format!(
-                                "Table creation timeout after {} attempts",
-                                max_attempts
-                            )));
-                        }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
-                    }
-                    _ => {
-                        return Err(BlobError::StorageError(format!(
-                            "Table in unexpected status: {:?}",
-                            status
-                        )));
-                    }
-                }
-            } else {
-                return Err(BlobError::StorageError(
-                    "Table status not available".to_string(),
-                ));
-            }
+        if metadata.namespace != ctx.namespace() {
+            return Err(BlobError::InvalidInput(format!(
+                "Metadata namespace '{}' does not match context namespace '{}'",
+                metadata.namespace,
+                ctx.namespace()
+            )));
         }
+        self.client
+            .put_item()
+            .table_name(&self.table_name)
+            .set_item(Some(metadata_to_item(ctx, metadata)?))
+            .send()
+            .await
+            .map_err(storage_error("put_item"))?;
+        Ok(())
     }
 
-    /// Create composite partition key for tenant isolation.
-    fn composite_key(ctx: &RequestContext, blob_id: &str) -> String {
-        let tenant_id = ctx.tenant_id();
-        // For admin/internal contexts with empty namespace, skip namespace in key
-        if ctx.should_skip_namespace_filter() {
-            format!("{}#{}", tenant_id, blob_id)
-        } else {
-            format!("{}#{}#{}", tenant_id, ctx.namespace(), blob_id)
-        }
-    }
-
-    /// Create tenant_namespace key for GSI.
-    fn tenant_namespace_key(ctx: &RequestContext) -> String {
-        let tenant_id = ctx.tenant_id();
-        // For admin/internal contexts with empty namespace, use just tenant_id
-        if ctx.should_skip_namespace_filter() {
-            tenant_id.to_string()
-        } else {
-            format!("{}#{}", tenant_id, ctx.namespace())
-        }
-    }
-
-    /// Convert DDB item to BlobMetadata.
-    fn item_to_metadata(item: &HashMap<String, AttributeValue>) -> Result<BlobMetadata, BlobError> {
-        let blob_id = item
-            .get("blob_id")
-            .and_then(|v| v.as_s().ok())
-            .ok_or_else(|| BlobError::StorageError("Missing blob_id".to_string()))?
-            .clone();
-
-        let tenant_id = item
-            .get("tenant_id")
-            .and_then(|v| v.as_s().ok())
-            .ok_or_else(|| BlobError::StorageError("Missing tenant_id".to_string()))?
-            .clone();
-
-        let namespace = item
-            .get("namespace")
-            .and_then(|v| v.as_s().ok())
-            .ok_or_else(|| BlobError::StorageError("Missing namespace".to_string()))?
-            .clone();
-
-        let name = item
-            .get("name")
-            .and_then(|v| v.as_s().ok())
-            .ok_or_else(|| BlobError::StorageError("Missing name".to_string()))?
-            .clone();
-
-        let sha256 = item
-            .get("sha256")
-            .and_then(|v| v.as_s().ok())
-            .ok_or_else(|| BlobError::StorageError("Missing sha256".to_string()))?
-            .clone();
-
-        let content_type = item
-            .get("content_type")
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .unwrap_or_default();
-
-        let content_length = item
-            .get("content_length")
-            .and_then(|v| v.as_n().ok())
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-
-        let etag = item
-            .get("etag")
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .unwrap_or_default();
-
-        let blob_group = item
-            .get("blob_group")
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .unwrap_or_default();
-
-        let kind = item
-            .get("kind")
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .unwrap_or_default();
-
-        let metadata_json = item
-            .get("metadata_json")
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .unwrap_or_else(|| "{}".to_string());
-        let metadata: HashMap<String, String> =
-            serde_json::from_str(&metadata_json).unwrap_or_default();
-
-        let tags_json = item
-            .get("tags_json")
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .unwrap_or_else(|| "{}".to_string());
-        let tags: HashMap<String, String> = serde_json::from_str(&tags_json).unwrap_or_default();
-
-        let expires_at_secs = item
-            .get("expires_at")
-            .and_then(|v| v.as_n().ok())
-            .and_then(|s| s.parse::<i64>().ok());
-        let expires_at = expires_at_secs.map(|secs| Timestamp {
-            seconds: secs,
-            nanos: 0,
-        });
-
-        let created_at_secs = item
-            .get("created_at")
-            .and_then(|v| v.as_n().ok())
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(Utc::now().timestamp());
-        let created_at = Timestamp {
-            seconds: created_at_secs,
-            nanos: 0,
-        };
-
-        let updated_at_secs = item
-            .get("updated_at")
-            .and_then(|v| v.as_n().ok())
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(Utc::now().timestamp());
-        let updated_at = Timestamp {
-            seconds: updated_at_secs,
-            nanos: 0,
-        };
-
-        Ok(BlobMetadata {
-            blob_id,
-            tenant_id,
-            namespace,
-            name,
-            sha256,
-            content_type,
-            content_length,
-            etag,
-            blob_group,
-            kind,
-            metadata,
-            tags,
-            expires_at,
-            created_at: Some(created_at),
-            updated_at: Some(updated_at),
-        })
-    }
-
-    /// Convert BlobMetadata to DDB item.
-    fn metadata_to_item(
+    /// Stores `metadata` and deletes the other blobs of its name except the newest one.
+    ///
+    /// Returns the deleted blobs; that includes `metadata` itself when a newer blob of the
+    /// same name already exists, because the newer one then wins.
+    async fn put_replacing_name(
         &self,
         ctx: &RequestContext,
         metadata: &BlobMetadata,
-        now_secs: i64,
-    ) -> HashMap<String, AttributeValue> {
-        let pk = Self::composite_key(ctx, &metadata.blob_id);
-        let tenant_namespace = Self::tenant_namespace_key(ctx);
-
-        let metadata_json =
-            serde_json::to_string(&metadata.metadata).unwrap_or_else(|_| "{}".to_string());
-        let tags_json = serde_json::to_string(&metadata.tags).unwrap_or_else(|_| "{}".to_string());
-
-        let mut item = HashMap::new();
-        item.insert("pk".to_string(), AttributeValue::S(pk));
-        item.insert("sk".to_string(), AttributeValue::S("METADATA".to_string()));
-        item.insert(
-            "blob_id".to_string(),
-            AttributeValue::S(metadata.blob_id.clone()),
-        );
-        item.insert(
-            "tenant_id".to_string(),
-            AttributeValue::S(metadata.tenant_id.clone()),
-        );
-        item.insert(
-            "namespace".to_string(),
-            AttributeValue::S(metadata.namespace.clone()),
-        );
-        item.insert("name".to_string(), AttributeValue::S(metadata.name.clone()));
-        item.insert(
-            "sha256".to_string(),
-            AttributeValue::S(metadata.sha256.clone()),
-        );
-        item.insert(
-            "content_type".to_string(),
-            AttributeValue::S(metadata.content_type.clone()),
-        );
-        item.insert(
-            "content_length".to_string(),
-            AttributeValue::N(metadata.content_length.to_string()),
-        );
-        item.insert("etag".to_string(), AttributeValue::S(metadata.etag.clone()));
-        item.insert(
-            "metadata_json".to_string(),
-            AttributeValue::S(metadata_json),
-        );
-        item.insert("tags_json".to_string(), AttributeValue::S(tags_json));
-        item.insert(
-            "created_at".to_string(),
-            AttributeValue::N(now_secs.to_string()),
-        );
-        item.insert(
-            "updated_at".to_string(),
-            AttributeValue::N(now_secs.to_string()),
-        );
-        item.insert(
-            "tenant_namespace".to_string(),
-            AttributeValue::S(tenant_namespace),
-        );
-
-        if !metadata.blob_group.is_empty() {
-            item.insert(
-                "blob_group".to_string(),
-                AttributeValue::S(metadata.blob_group.clone()),
-            );
+    ) -> BlobResult<Vec<BlobMetadata>> {
+        self.put_item(ctx, metadata).await?;
+        let filters = ListFilters {
+            name: Some(metadata.name.clone()),
+            ..Default::default()
+        };
+        let stale = superseded(self.query_scope(ctx, &filters).await?);
+        for old in &stale {
+            self.delete_item(ctx, &old.blob_id).await?;
         }
+        Ok(stale)
+    }
 
-        if !metadata.kind.is_empty() {
-            item.insert("kind".to_string(), AttributeValue::S(metadata.kind.clone()));
+    async fn delete_item(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<()> {
+        self.client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(Self::primary_key(ctx, blob_id)))
+            .key("sk", AttributeValue::S(SORT_KEY.to_string()))
+            .send()
+            .await
+            .map_err(storage_error("delete_item"))?;
+        Ok(())
+    }
+
+    /// Every blob of the context's scope that matches `filters`, in no particular order.
+    async fn query_scope(
+        &self,
+        ctx: &RequestContext,
+        filters: &ListFilters,
+    ) -> BlobResult<Vec<BlobMetadata>> {
+        let mut condition = "tenant_namespace = :tn".to_string();
+        let mut query = self
+            .client
+            .query()
+            .table_name(&self.table_name)
+            .index_name(ddb_schema::NAME_INDEX)
+            .expression_attribute_values(":tn", AttributeValue::S(Self::scope_key(ctx)));
+        if let Some(name) = &filters.name {
+            condition.push_str(" AND #name = :name");
+            query = query
+                .expression_attribute_names("#name", "name")
+                .expression_attribute_values(":name", AttributeValue::S(name.clone()));
+        } else if let Some(prefix) = &filters.name_prefix {
+            condition.push_str(" AND begins_with(#name, :prefix)");
+            query = query
+                .expression_attribute_names("#name", "name")
+                .expression_attribute_values(":prefix", AttributeValue::S(prefix.clone()));
         }
+        let query = query.key_condition_expression(condition);
 
-        if let Some(expires_at) = &metadata.expires_at {
-            item.insert(
-                "expires_at".to_string(),
-                AttributeValue::N(expires_at.seconds.to_string()),
-            );
+        let mut matched = Vec::new();
+        let mut start_key = None;
+        loop {
+            let output = query
+                .clone()
+                .set_exclusive_start_key(start_key)
+                .send()
+                .await
+                .map_err(storage_error("query"))?;
+            for item in output.items() {
+                match item_to_metadata(item) {
+                    Ok(metadata) if matches_filters(filters, &metadata) => matched.push(metadata),
+                    Ok(_) => {}
+                    Err(e) => warn!(error = %e, "Failed to parse blob metadata, skipping"),
+                }
+            }
+            start_key = output.last_evaluated_key().cloned();
+            if start_key.is_none() {
+                return Ok(matched);
+            }
         }
-
-        item
     }
 }
 
 #[async_trait]
 impl BlobRepository for DynamoDBBlobRepository {
     async fn get(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<Option<BlobMetadata>> {
-        let start_time = std::time::Instant::now();
-        let pk = Self::composite_key(ctx, blob_id);
-
-        match self
-            .client
-            .get_item()
-            .table_name(&self.table_name)
-            .key("pk", AttributeValue::S(pk))
-            .key("sk", AttributeValue::S("METADATA".to_string()))
-            .send()
-            .await
-        {
-            Ok(result) => {
-                let duration = start_time.elapsed();
-                metrics::histogram!(
-                    "plexspaces_blob_ddb_get_duration_seconds",
-                    "backend" => "dynamodb"
-                )
-                .record(duration.as_secs_f64());
-
-                if let Some(item) = result.item().cloned() {
-                    match Self::item_to_metadata(&item) {
-                        Ok(metadata) => {
-                            metrics::counter!(
-                                "plexspaces_blob_ddb_get_total",
-                                "backend" => "dynamodb",
-                                "result" => "found"
-                            )
-                            .increment(1);
-                            Ok(Some(metadata))
-                        }
-                        Err(e) => {
-                            error!(error = %e, "Failed to parse metadata");
-                            Err(e)
-                        }
-                    }
-                } else {
-                    metrics::counter!(
-                        "plexspaces_blob_ddb_get_total",
-                        "backend" => "dynamodb",
-                        "result" => "not_found"
-                    )
-                    .increment(1);
-                    Ok(None)
-                }
-            }
-            Err(e) => {
-                error!(error = %e, blob_id = %blob_id, "Failed to get blob metadata");
-                metrics::counter!(
-                    "plexspaces_blob_ddb_get_errors_total",
-                    "backend" => "dynamodb"
-                )
-                .increment(1);
-                Err(BlobError::StorageError(format!(
-                    "DynamoDB get_item failed: {}",
-                    e
-                )))
-            }
-        }
+        let start = std::time::Instant::now();
+        let result = self.get_item(ctx, blob_id).await;
+        observe("get", start, &result);
+        result
     }
 
-    async fn get_by_sha256(
+    async fn save(
         &self,
         ctx: &RequestContext,
-        sha256: &str,
-    ) -> BlobResult<Option<BlobMetadata>> {
-        let start_time = std::time::Instant::now();
-        let tenant_namespace = Self::tenant_namespace_key(ctx);
-
-        // Query using sha256_index GSI
-        match self
-            .client
-            .query()
-            .table_name(&self.table_name)
-            .index_name("sha256_index")
-            .key_condition_expression("tenant_namespace = :tn AND sha256 = :sha256")
-            .expression_attribute_values(":tn", AttributeValue::S(tenant_namespace))
-            .expression_attribute_values(":sha256", AttributeValue::S(sha256.to_string()))
-            .limit(1)
-            .scan_index_forward(false) // Descending (most recent first)
-            .send()
-            .await
-        {
-            Ok(result) => {
-                let duration = start_time.elapsed();
-                metrics::histogram!(
-                    "plexspaces_blob_ddb_get_by_sha256_duration_seconds",
-                    "backend" => "dynamodb"
-                )
-                .record(duration.as_secs_f64());
-
-                if let Some(item) = result.items().first() {
-                    match Self::item_to_metadata(item) {
-                        Ok(metadata) => {
-                            metrics::counter!(
-                                "plexspaces_blob_ddb_get_by_sha256_total",
-                                "backend" => "dynamodb",
-                                "result" => "found"
-                            )
-                            .increment(1);
-                            return Ok(Some(metadata));
-                        }
-                        Err(e) => {
-                            error!(error = %e, "Failed to parse metadata");
-                            return Err(e);
-                        }
-                    }
-                }
-
-                metrics::counter!(
-                    "plexspaces_blob_ddb_get_by_sha256_total",
-                    "backend" => "dynamodb",
-                    "result" => "not_found"
-                )
-                .increment(1);
-                Ok(None)
-            }
-            Err(e) => {
-                error!(error = %e, sha256 = %sha256, "Failed to get blob by SHA256");
-                metrics::counter!(
-                    "plexspaces_blob_ddb_get_by_sha256_errors_total",
-                    "backend" => "dynamodb"
-                )
-                .increment(1);
-                Err(BlobError::StorageError(format!(
-                    "DynamoDB query failed: {}",
-                    e
-                )))
-            }
-        }
-    }
-
-    async fn save(&self, ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult<()> {
-        // Validate tenant_id and namespace match context
-        if metadata.tenant_id != ctx.tenant_id() {
-            return Err(BlobError::InvalidInput(format!(
-                "Metadata tenant_id '{}' does not match context tenant_id '{}'",
-                metadata.tenant_id,
-                ctx.tenant_id()
-            )));
-        }
-
-        if metadata.namespace != ctx.namespace() {
-            return Err(BlobError::InvalidInput(format!(
-                "Metadata namespace '{}' does not match context namespace '{}'",
-                metadata.namespace,
-                ctx.namespace()
-            )));
-        }
-
-        let start_time = std::time::Instant::now();
-        let now_secs = Utc::now().timestamp();
-        let item = self.metadata_to_item(ctx, metadata, now_secs);
-
-        match self
-            .client
-            .put_item()
-            .table_name(&self.table_name)
-            .set_item(Some(item))
-            .send()
-            .await
-        {
-            Ok(_) => {
-                let duration = start_time.elapsed();
-                metrics::histogram!(
-                    "plexspaces_blob_ddb_save_duration_seconds",
-                    "backend" => "dynamodb"
-                )
-                .record(duration.as_secs_f64());
-                metrics::counter!(
-                    "plexspaces_blob_ddb_save_total",
-                    "backend" => "dynamodb",
-                    "result" => "success"
-                )
-                .increment(1);
-                Ok(())
-            }
-            Err(e) => {
-                error!(error = %e, blob_id = %metadata.blob_id, "Failed to save blob metadata");
-                metrics::counter!(
-                    "plexspaces_blob_ddb_save_errors_total",
-                    "backend" => "dynamodb"
-                )
-                .increment(1);
-                Err(BlobError::StorageError(format!(
-                    "DynamoDB put_item failed: {}",
-                    e
-                )))
-            }
-        }
-    }
-
-    async fn update(&self, ctx: &RequestContext, metadata: &BlobMetadata) -> BlobResult<()> {
-        // Validate tenant_id and namespace match context
-        if metadata.tenant_id != ctx.tenant_id() {
-            return Err(BlobError::InvalidInput(format!(
-                "Metadata tenant_id '{}' does not match context tenant_id '{}'",
-                metadata.tenant_id,
-                ctx.tenant_id()
-            )));
-        }
-
-        if metadata.namespace != ctx.namespace() {
-            return Err(BlobError::InvalidInput(format!(
-                "Metadata namespace '{}' does not match context namespace '{}'",
-                metadata.namespace,
-                ctx.namespace()
-            )));
-        }
-
-        // Update is same as save (put_item overwrites)
-        self.save(ctx, metadata).await
+        metadata: &BlobMetadata,
+    ) -> BlobResult<Vec<BlobMetadata>> {
+        let start = std::time::Instant::now();
+        let result = self.put_replacing_name(ctx, metadata).await;
+        observe("save", start, &result);
+        result
     }
 
     async fn delete(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<()> {
-        let start_time = std::time::Instant::now();
-        let pk = Self::composite_key(ctx, blob_id);
-
-        match self
-            .client
-            .delete_item()
-            .table_name(&self.table_name)
-            .key("pk", AttributeValue::S(pk))
-            .key("sk", AttributeValue::S("METADATA".to_string()))
-            .send()
-            .await
-        {
-            Ok(_) => {
-                let duration = start_time.elapsed();
-                metrics::histogram!(
-                    "plexspaces_blob_ddb_delete_duration_seconds",
-                    "backend" => "dynamodb"
-                )
-                .record(duration.as_secs_f64());
-                metrics::counter!(
-                    "plexspaces_blob_ddb_delete_total",
-                    "backend" => "dynamodb",
-                    "result" => "success"
-                )
-                .increment(1);
-                Ok(())
-            }
-            Err(e) => {
-                error!(error = %e, blob_id = %blob_id, "Failed to delete blob metadata");
-                metrics::counter!(
-                    "plexspaces_blob_ddb_delete_errors_total",
-                    "backend" => "dynamodb"
-                )
-                .increment(1);
-                Err(BlobError::StorageError(format!(
-                    "DynamoDB delete_item failed: {}",
-                    e
-                )))
-            }
-        }
+        let start = std::time::Instant::now();
+        let result = self.delete_item(ctx, blob_id).await;
+        observe("delete", start, &result);
+        result
     }
 
     async fn list(
@@ -920,212 +459,167 @@ impl BlobRepository for DynamoDBBlobRepository {
         page_size: i64,
         offset: i64,
     ) -> BlobResult<(Vec<BlobMetadata>, i64)> {
-        let start_time = std::time::Instant::now();
-        let tenant_namespace = Self::tenant_namespace_key(ctx);
+        validate_page(page_size, offset)?;
+        let start = std::time::Instant::now();
+        let result = self
+            .query_scope(ctx, filters)
+            .await
+            .map(|items| newest_first_page(items, page_size, offset));
+        observe("list", start, &result);
+        result
+    }
+}
 
-        let mut results = Vec::new();
-        let mut last_evaluated_key = None;
-        let mut scanned_count = 0;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        // Always use name_index GSI to query by tenant_namespace
-        // This is efficient since tenant_namespace is the partition key of the GSI
-        loop {
-            let mut query = self
-                .client
-                .query()
-                .table_name(&self.table_name)
-                .index_name("name_index")
-                .key_condition_expression("tenant_namespace = :tn");
-
-            // If name_prefix filter is provided, add begins_with condition
-            if let Some(name_prefix) = &filters.name_prefix {
-                query = query
-                    .key_condition_expression(
-                        "tenant_namespace = :tn AND begins_with(#name, :name_prefix)",
-                    )
-                    .expression_attribute_names("#name", "name")
-                    .expression_attribute_values(
-                        ":name_prefix",
-                        AttributeValue::S(name_prefix.clone()),
-                    );
-            }
-
-            query = query
-                .expression_attribute_values(":tn", AttributeValue::S(tenant_namespace.clone()));
-
-            if let Some(lek) = last_evaluated_key {
-                query = query.set_exclusive_start_key(Some(lek));
-            }
-
-            match query.send().await {
-                Ok(result) => {
-                    scanned_count += result.count() as i64;
-
-                    for item in result.items() {
-                        // Apply filters
-                        if let Some(blob_group) = &filters.blob_group {
-                            if let Some(item_group) =
-                                item.get("blob_group").and_then(|v| v.as_s().ok())
-                            {
-                                if item_group != blob_group {
-                                    continue;
-                                }
-                            } else {
-                                continue; // Item has no blob_group but filter requires it
-                            }
-                        }
-
-                        if let Some(kind) = &filters.kind {
-                            if let Some(item_kind) = item.get("kind").and_then(|v| v.as_s().ok()) {
-                                if item_kind != kind {
-                                    continue;
-                                }
-                            } else {
-                                continue; // Item has no kind but filter requires it
-                            }
-                        }
-
-                        if let Some(sha256) = &filters.sha256 {
-                            if let Some(item_sha256) =
-                                item.get("sha256").and_then(|v| v.as_s().ok())
-                            {
-                                if item_sha256 != sha256 {
-                                    continue;
-                                }
-                            } else {
-                                continue;
-                            }
-                        }
-
-                        match Self::item_to_metadata(item) {
-                            Ok(metadata) => results.push(metadata),
-                            Err(e) => {
-                                warn!(error = %e, "Failed to parse metadata, skipping");
-                            }
-                        }
-
-                        // Stop if we have enough results (accounting for offset)
-                        if results.len() >= (page_size + offset) as usize {
-                            break;
-                        }
-                    }
-
-                    last_evaluated_key = result.last_evaluated_key().cloned();
-                    if last_evaluated_key.is_none()
-                        || results.len() >= (page_size + offset) as usize
-                    {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    error!(error = %e, "Failed to list blob metadata");
-                    return Err(BlobError::StorageError(format!(
-                        "DynamoDB query/scan failed: {}",
-                        e
-                    )));
-                }
-            }
+    fn blob(id: &str, name: &str, created: i64) -> BlobMetadata {
+        BlobMetadata {
+            blob_id: id.into(),
+            name: name.into(),
+            created_at: Some(timestamp(created)),
+            ..Default::default()
         }
-
-        // Apply pagination
-        let total_count = scanned_count; // Approximate total (DynamoDB doesn't provide exact count efficiently)
-        let start_idx = offset as usize;
-        let end_idx = (offset + page_size) as usize;
-        let paginated_results = if start_idx < results.len() {
-            results[start_idx..end_idx.min(results.len())].to_vec()
-        } else {
-            Vec::new()
-        };
-
-        let duration = start_time.elapsed();
-        metrics::histogram!(
-            "plexspaces_blob_ddb_list_duration_seconds",
-            "backend" => "dynamodb"
-        )
-        .record(duration.as_secs_f64());
-        metrics::counter!(
-            "plexspaces_blob_ddb_list_total",
-            "backend" => "dynamodb",
-            "result" => "success",
-            "count" => paginated_results.len().to_string()
-        )
-        .increment(1);
-
-        Ok((paginated_results, total_count))
     }
 
-    async fn find_expired(
-        &self,
-        ctx: &RequestContext,
-        limit: i64,
-    ) -> BlobResult<Vec<BlobMetadata>> {
-        let start_time = std::time::Instant::now();
-        let tenant_namespace = Self::tenant_namespace_key(ctx);
-        let now_secs = Utc::now().timestamp();
+    #[test]
+    fn keys_of_scopes_with_separators_in_their_ids_never_collide() {
+        let a = RequestContext::new_without_auth("a#b".into(), "c".into());
+        let b = RequestContext::new_without_auth("a".into(), "b#c".into());
+        assert_ne!(
+            DynamoDBBlobRepository::scope_key(&a),
+            DynamoDBBlobRepository::scope_key(&b)
+        );
+        assert_ne!(
+            DynamoDBBlobRepository::primary_key(&a, "x"),
+            DynamoDBBlobRepository::primary_key(&b, "x")
+        );
+    }
 
-        let mut expired = Vec::new();
-        let mut last_evaluated_key = None;
+    #[test]
+    fn empty_namespace_key_differs_from_a_named_namespace() {
+        let empty = RequestContext::new_without_auth("t".into(), String::new());
+        let named = RequestContext::new_without_auth("t".into(), "ns".into());
+        assert_ne!(
+            DynamoDBBlobRepository::primary_key(&empty, "x"),
+            DynamoDBBlobRepository::primary_key(&named, "x")
+        );
+    }
 
-        // Query using expires_at_index GSI
-        loop {
-            let mut query = self
-                .client
-                .query()
-                .table_name(&self.table_name)
-                .index_name("expires_at_index")
-                .key_condition_expression("tenant_namespace = :tn AND expires_at <= :now")
-                .expression_attribute_values(":tn", AttributeValue::S(tenant_namespace.clone()))
-                .expression_attribute_values(":now", AttributeValue::N(now_secs.to_string()))
-                .limit(limit as i32);
+    #[test]
+    fn page_is_newest_first_with_exact_total() {
+        let items = vec![blob("a", "x", 10), blob("c", "y", 30), blob("b", "z", 20)];
+        let (page, total) = newest_first_page(items, 2, 0);
+        assert_eq!(total, 3);
+        let ids: Vec<_> = page.iter().map(|m| m.blob_id.as_str()).collect();
+        assert_eq!(ids, ["c", "b"]);
+    }
 
-            if let Some(lek) = last_evaluated_key {
-                query = query.set_exclusive_start_key(Some(lek));
-            }
+    #[test]
+    fn page_offset_is_applied_before_the_limit() {
+        let items = vec![blob("a", "x", 10), blob("c", "y", 30), blob("b", "z", 20)];
+        let (page, total) = newest_first_page(items.clone(), 2, 1);
+        assert_eq!(total, 3);
+        let ids: Vec<_> = page.iter().map(|m| m.blob_id.as_str()).collect();
+        assert_eq!(ids, ["b", "a"]);
+        assert!(newest_first_page(items, 2, 5).0.is_empty());
+    }
 
-            match query.send().await {
-                Ok(result) => {
-                    for item in result.items() {
-                        match Self::item_to_metadata(item) {
-                            Ok(metadata) => expired.push(metadata),
-                            Err(e) => {
-                                warn!(error = %e, "Failed to parse metadata, skipping");
-                            }
-                        }
+    #[test]
+    fn equal_timestamps_order_by_descending_blob_id() {
+        let items = vec![blob("01", "x", 5), blob("02", "y", 5)];
+        let (page, _) = newest_first_page(items, 10, 0);
+        assert_eq!(page[0].blob_id, "02");
+    }
 
-                        if expired.len() >= limit as usize {
-                            break;
-                        }
-                    }
+    #[test]
+    fn millisecond_precision_decides_which_blob_is_newest() {
+        let ms = |millis: i64| BlobMetadata {
+            created_at: Some(timestamp_from_millis(millis)),
+            ..Default::default()
+        };
+        let mut a = ms(1_700_000_000_001);
+        a.blob_id = "a".into();
+        let mut b = ms(1_700_000_000_002);
+        b.blob_id = "0".into();
+        // Same second, one millisecond apart: the later one wins even with the smaller id.
+        let (page, _) = newest_first_page(vec![a.clone(), b.clone()], 10, 0);
+        assert_eq!(page[0].blob_id, "0");
+        let stale = superseded(vec![a, b]);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].blob_id, "a");
+    }
 
-                    last_evaluated_key = result.last_evaluated_key().cloned();
-                    if last_evaluated_key.is_none() || expired.len() >= limit as usize {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    error!(error = %e, "Failed to find expired blobs");
-                    return Err(BlobError::StorageError(format!(
-                        "DynamoDB query failed: {}",
-                        e
-                    )));
-                }
-            }
+    #[test]
+    fn superseded_ties_on_the_same_millisecond_keep_the_greatest_blob_id() {
+        let at = |id: &str| BlobMetadata {
+            blob_id: id.into(),
+            created_at: Some(timestamp_from_millis(5)),
+            ..Default::default()
+        };
+        let stale = superseded(vec![at("01"), at("03"), at("02")]);
+        let ids: Vec<_> = stale.iter().map(|m| m.blob_id.as_str()).collect();
+        assert_eq!(ids, ["02", "01"]);
+        assert!(superseded(vec![at("01")]).is_empty());
+        assert!(superseded(vec![]).is_empty());
+    }
+
+    #[test]
+    fn millis_round_trip_through_timestamps() {
+        for millis in [0, 1, 999, 1_000, 1_700_000_000_123] {
+            assert_eq!(
+                timestamp_to_millis(&timestamp_from_millis(millis)),
+                millis
+            );
         }
+        let sub_ms = Timestamp {
+            seconds: 7,
+            nanos: 123_999_999,
+        };
+        assert_eq!(timestamp_to_millis(&sub_ms), 7_123);
+    }
 
-        let duration = start_time.elapsed();
-        metrics::histogram!(
-            "plexspaces_blob_ddb_find_expired_duration_seconds",
-            "backend" => "dynamodb"
-        )
-        .record(duration.as_secs_f64());
-        metrics::counter!(
-            "plexspaces_blob_ddb_find_expired_total",
-            "backend" => "dynamodb",
-            "result" => "success",
-            "count" => expired.len().to_string()
-        )
-        .increment(1);
+    #[test]
+    fn filters_require_every_set_field_to_match() {
+        let mut m = blob("a", "reports/q1.csv", 1);
+        m.kind = "csv".into();
+        let filters = ListFilters {
+            name_prefix: Some("reports/".into()),
+            kind: Some("csv".into()),
+            ..Default::default()
+        };
+        assert!(matches_filters(&filters, &m));
+        assert!(!matches_filters(
+            &ListFilters {
+                name_prefix: Some("Reports/".into()),
+                ..Default::default()
+            },
+            &m
+        ));
+        assert!(!matches_filters(
+            &ListFilters {
+                name: Some("reports/".into()),
+                ..Default::default()
+            },
+            &m
+        ));
+    }
 
-        Ok(expired)
+    #[test]
+    fn item_round_trips_through_metadata() {
+        let ctx = RequestContext::new_without_auth("t".into(), "ns".into());
+        let mut m = blob("id1", "n", 42);
+        m.created_at = Some(timestamp_from_millis(42_123));
+        m.tenant_id = "t".into();
+        m.namespace = "ns".into();
+        m.sha256 = "h".repeat(64);
+        m.expires_at = Some(timestamp(99));
+        m.metadata.insert("k".into(), "v".into());
+        let back = item_to_metadata(&metadata_to_item(&ctx, &m).unwrap()).unwrap();
+        assert_eq!(back.blob_id, "id1");
+        assert_eq!(back.created_at, Some(timestamp_from_millis(42_123)));
+        assert_eq!(back.expires_at, Some(timestamp(99)));
+        assert_eq!(back.metadata.get("k").map(String::as_str), Some("v"));
     }
 }

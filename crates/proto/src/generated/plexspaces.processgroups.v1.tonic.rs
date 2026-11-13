@@ -143,6 +143,14 @@ pub mod process_group_service_client {
  - All memberships removed atomically
  - Published messages pending delivery may still be delivered
 
+ ## REST
+ The group name is the last path segment, and a REST gateway reads the text after the LAST
+ literal `:` of the last segment as a custom verb (`:publish`). A group name that contains
+ `:` ("channel:general") must therefore be sent with the colon percent-encoded
+ (`/api/v1/process-groups/channel%3Ageneral`); sent as `channel:general` it would be
+ read as the group `channel` and the verb `general`. Routes where the name is not the last
+ segment (`.../members`) accept a literal `:`.
+
  ## Example
  ```
  DeleteGroupRequest { group_name: "config-updates", tenant_id: "acme" }
@@ -424,6 +432,13 @@ pub mod process_group_service_client {
  - Messages batched per remote node for efficiency
  - Local delivery bypasses gRPC layer
 
+ ## REST
+ `POST /api/v1/process-groups/{group_name}:publish`: the verb is the text after the LAST
+ literal `:` of the last path segment, so a group name containing `:` is unambiguous here
+ (`/api/v1/process-groups/channel:general:publish` publishes to `channel:general`; the
+ percent-encoded form `channel%3Ageneral:publish` means the same). This is the one route
+ where a literal `:` in the name is safe; `DeleteGroup` needs the percent-encoded form.
+
  ## Example
  ```
  PublishToGroupRequest {
@@ -490,6 +505,14 @@ pub mod process_group_service_server {
  - Idempotent (deleting non-existent group succeeds)
  - All memberships removed atomically
  - Published messages pending delivery may still be delivered
+
+ ## REST
+ The group name is the last path segment, and a REST gateway reads the text after the LAST
+ literal `:` of the last segment as a custom verb (`:publish`). A group name that contains
+ `:` ("channel:general") must therefore be sent with the colon percent-encoded
+ (`/api/v1/process-groups/channel%3Ageneral`); sent as `channel:general` it would be
+ read as the group `channel` and the verb `general`. Routes where the name is not the last
+ segment (`.../members`) accept a literal `:`.
 
  ## Example
  ```
@@ -633,6 +656,13 @@ pub mod process_group_service_server {
  ## Performance
  - Messages batched per remote node for efficiency
  - Local delivery bypasses gRPC layer
+
+ ## REST
+ `POST /api/v1/process-groups/{group_name}:publish`: the verb is the text after the LAST
+ literal `:` of the last path segment, so a group name containing `:` is unambiguous here
+ (`/api/v1/process-groups/channel:general:publish` publishes to `channel:general`; the
+ percent-encoded form `channel%3Ageneral:publish` means the same). This is the one route
+ where a literal `:` in the name is safe; `DeleteGroup` needs the percent-encoded form.
 
  ## Example
  ```

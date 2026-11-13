@@ -19,184 +19,165 @@
 //! Axum HTTP handlers for blob file upload/download
 //!
 //! Provides simple HTTP endpoints for uploading and downloading files:
-//! - POST /api/v1/blobs/upload - Upload a file (multipart/form-data)
-//! - GET /api/v1/blobs/{blob_id}/download/raw - Download raw file data
+//! - POST /api/v1/blobs/upload - Upload a file (multipart/form-data, `file` field with a filename)
+//! - GET /api/v1/blobs/{blob_id}/download/raw - Stream the raw file
+//!
+//! ## Authentication
+//! This router performs **no authentication of its own**. It derives the caller's
+//! `RequestContext` from the `x-tenant-id` / `x-user-id` / `x-admin` / `x-allowed-namespaces`
+//! headers (and `x-namespace`) and the `AuthLayerApplied` request extension, exactly as the gRPC
+//! server does (see [`super::context`]), so it must only be served behind a layer that **deletes
+//! any client-supplied copy of those headers, sets them from verified credentials and inserts the
+//! marker**. The node mounts it behind its HTTP auth middleware, which validates the JWT (header
+//! or session cookie), checks token revocation, stamps the verified claims into the headers and
+//! marks the request; when auth is disabled (`SecurityConfig.disable_auth`) the client-supplied
+//! headers are used and the marker says so, as on gRPC. A request without the marker or with a
+//! missing or empty `x-tenant-id` is rejected with 401 so that an unauthenticated request can
+//! never run against a blank tenant. `x-namespace` is not part of the credentials: absent or
+//! empty it selects the empty namespace, a scope of its own that only a wildcard grant or an
+//! admin may name; a namespace outside the grant is 403.
+//!
+//! ## Limits
+//! Uploads are buffered in memory and limited to the `max_upload_bytes` passed to
+//! [`create_blob_router`] (413 above it).
 
-use crate::{BlobError, BlobService};
+use super::context::authorized_blob_context;
+use crate::{BlobError, BlobResult, BlobService, UploadBlobParams};
 use axum::{
-    extract::{Multipart, Path},
-    http::{header, HeaderMap, StatusCode},
+    body::Body,
+    extract::{multipart::MultipartError, DefaultBodyLimit, Multipart, Path, State},
+    http::{header, Extensions, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Router,
+    Json, Router,
 };
-use plexspaces_actor::{RequestContext, RequestContextExt};
+use bytes::Bytes;
+use plexspaces_common::attachment_content_disposition;
 use std::sync::Arc;
 
-/// Create Axum router for blob HTTP endpoints
-pub fn create_blob_router(blob_service: Arc<BlobService>) -> Router {
+/// Upload size limit suited to the node's HTTP gateway.
+pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 100 * 1024 * 1024;
+
+/// Create the Axum router for blob HTTP endpoints, accepting uploads up to `max_upload_bytes`.
+///
+/// The router must be served behind an authentication layer; see the module documentation.
+pub fn create_blob_router(blob_service: Arc<BlobService>, max_upload_bytes: usize) -> Router {
     Router::new()
         .route("/api/v1/blobs/upload", post(handle_upload))
         .route(
             "/api/v1/blobs/:blob_id/download/raw",
             get(handle_download_raw),
         )
+        .layer(DefaultBodyLimit::max(max_upload_bytes))
         .with_state(blob_service)
 }
 
-/// Extract RequestContext from HTTP headers
-fn extract_context_from_headers(headers: &HeaderMap) -> Result<RequestContext, BlobError> {
-    // Extract tenant_id from headers (set by JWT middleware)
-    let tenant_id = headers
-        .get("x-tenant-id")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| {
-            BlobError::InvalidInput(
-                "Missing x-tenant-id header. JWT authentication required.".to_string(),
-            )
-        })?;
+/// The parts of an upload form the handler needs.
+struct UploadForm {
+    file_name: String,
+    data: Bytes,
+    content_type: Option<String>,
+    blob_group: Option<String>,
+    kind: Option<String>,
+}
 
-    // namespace is REQUIRED - must be provided in header or use default from config
-    let namespace = headers
-        .get("x-namespace")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(""); // Default namespace (can be empty)
+fn multipart_error(what: &str, e: MultipartError) -> BlobError {
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        // Fixed text: the framework's own wording is not part of the contract.
+        BlobError::PayloadTooLarge("the upload exceeds the size limit".to_string())
+    } else {
+        BlobError::InvalidInput(format!("Failed to read {what}: {e}"))
+    }
+}
 
-    let user_id = headers.get("x-user-id").and_then(|v| v.to_str().ok());
+/// Read the upload form; the tenant is never taken from the body.
+async fn read_upload_form(mut multipart: Multipart) -> BlobResult<UploadForm> {
+    let mut file: Option<(String, Bytes)> = None;
+    let mut content_type: Option<String> = None;
+    let mut blob_group = None;
+    let mut kind = None;
 
-    let mut ctx = RequestContext::new_without_auth(tenant_id.to_string(), namespace.to_string());
-
-    if let Some(uid) = user_id {
-        ctx = ctx.with_user_id(uid.to_string());
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| multipart_error("multipart form", e))?
+    {
+        match field.name().unwrap_or_default() {
+            "file" => {
+                let file_name = field
+                    .file_name()
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        BlobError::InvalidInput("file field must have a filename".to_string())
+                    })?;
+                if let Some(ct) = field.content_type() {
+                    content_type.get_or_insert_with(|| ct.to_string());
+                }
+                let data = field
+                    .bytes()
+                    .await
+                    .map_err(|e| multipart_error("file data", e))?;
+                file = Some((file_name, data));
+            }
+            "content_type" => {
+                let value = field
+                    .text()
+                    .await
+                    .map_err(|e| multipart_error("content_type", e))?;
+                content_type.get_or_insert(value);
+            }
+            "blob_group" => {
+                blob_group = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|e| multipart_error("blob_group", e))?,
+                );
+            }
+            "kind" => {
+                kind = Some(field.text().await.map_err(|e| multipart_error("kind", e))?);
+            }
+            _ => {}
+        }
     }
 
-    Ok(ctx)
+    let (file_name, data) =
+        file.ok_or_else(|| BlobError::InvalidInput("Missing file field".to_string()))?;
+    Ok(UploadForm {
+        file_name,
+        data,
+        content_type,
+        blob_group,
+        kind,
+    })
 }
 
 /// Handle file upload (multipart/form-data)
 async fn handle_upload(
-    axum::extract::State(blob_service): axum::extract::State<Arc<BlobService>>,
+    State(blob_service): State<Arc<BlobService>>,
     headers: HeaderMap,
-    mut multipart: Multipart,
+    extensions: Extensions,
+    multipart: Multipart,
 ) -> Result<impl IntoResponse, BlobError> {
-    // Try to extract context from headers first (JWT middleware)
-    // Fallback to form fields if headers not available (for backward compatibility)
-    let ctx_opt = extract_context_from_headers(&headers).ok();
-    let mut file_data: Option<Vec<u8>> = None;
-    let mut file_name: Option<String> = None;
-    let mut tenant_id: Option<String> = None;
-    let mut namespace: Option<String> = None;
-    let mut content_type: Option<String> = None;
-    let mut blob_group: Option<String> = None;
-    let mut kind: Option<String> = None;
+    let ctx = authorized_blob_context(&headers, &extensions)?;
+    let form = read_upload_form(multipart).await?;
 
-    // Parse multipart form
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| BlobError::InternalError(format!("Failed to parse multipart: {}", e)))?
-    {
-        let field_name = field.name().unwrap_or("").to_string();
-
-        match field_name.as_str() {
-            "file" => {
-                // Get file name and content type from field
-                if let Some(name) = field.file_name() {
-                    file_name = Some(name.to_string());
-                }
-                if let Some(ct) = field.content_type() {
-                    if content_type.is_none() {
-                        content_type = Some(ct.to_string());
-                    }
-                }
-
-                // Read file data
-                let data = field.bytes().await.map_err(|e| {
-                    BlobError::InternalError(format!("Failed to read file data: {}", e))
-                })?;
-                file_data = Some(data.to_vec());
-            }
-            "tenant_id" => {
-                let value = field.text().await.map_err(|e| {
-                    BlobError::InternalError(format!("Failed to read tenant_id: {}", e))
-                })?;
-                tenant_id = Some(value);
-            }
-            "namespace" => {
-                let value = field.text().await.map_err(|e| {
-                    BlobError::InternalError(format!("Failed to read namespace: {}", e))
-                })?;
-                namespace = Some(value);
-            }
-            "content_type" => {
-                let value = field.text().await.map_err(|e| {
-                    BlobError::InternalError(format!("Failed to read content_type: {}", e))
-                })?;
-                if content_type.is_none() {
-                    content_type = Some(value);
-                }
-            }
-            "blob_group" => {
-                let value = field.text().await.map_err(|e| {
-                    BlobError::InternalError(format!("Failed to read blob_group: {}", e))
-                })?;
-                blob_group = Some(value);
-            }
-            "kind" => {
-                let value = field
-                    .text()
-                    .await
-                    .map_err(|e| BlobError::InternalError(format!("Failed to read kind: {}", e)))?;
-                kind = Some(value);
-            }
-            _ => {
-                // Ignore unknown fields
-            }
-        }
-    }
-
-    // Validate required fields
-    let file_data =
-        file_data.ok_or_else(|| BlobError::InvalidInput("Missing file field".to_string()))?;
-    let file_name = file_name.unwrap_or_else(|| "uploaded_file".to_string());
-
-    // Use context from headers if available, otherwise create from form fields
-    let ctx = if let Some(ctx) = ctx_opt {
-        ctx
-    } else {
-        // Fallback: extract from form fields (for backward compatibility)
-        let tenant_id = tenant_id.ok_or_else(|| {
-            BlobError::InvalidInput(
-                "Missing tenant_id (either in x-tenant-id header or form field)".to_string(),
-            )
-        })?;
-        let namespace = namespace.ok_or_else(|| {
-            // TODO: Get default_namespace from config
-            BlobError::InvalidInput(
-                "Missing namespace (either in x-namespace header or form field)".to_string(),
-            )
-        })?;
-        RequestContext::new_without_auth(tenant_id.to_string(), namespace.to_string())
-    };
-
-    // Upload blob (tenant_id and namespace from RequestContext)
     let metadata = blob_service
         .upload_blob(
             &ctx,
-            crate::UploadBlobParams {
-                name: file_name,
-                data: file_data,
-                content_type,
-                blob_group,
-                kind,
+            UploadBlobParams {
+                name: form.file_name,
+                data: form.data,
+                content_type: form.content_type,
+                blob_group: form.blob_group,
+                kind: form.kind,
                 ..Default::default()
             },
         )
         .await?;
 
-    // Return JSON response
-    let response = serde_json::json!({
+    Ok(Json(serde_json::json!({
         "blob_id": metadata.blob_id,
         "tenant_id": metadata.tenant_id,
         "namespace": metadata.namespace,
@@ -204,90 +185,43 @@ async fn handle_upload(
         "content_type": metadata.content_type,
         "content_length": metadata.content_length,
         "sha256": metadata.sha256,
-        "created_at": metadata.created_at.map(|ts| {
-            format!("{}.{:09}Z", ts.seconds, ts.nanos)
-        }),
-    });
-
-    Ok((
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        serde_json::to_string(&response).map_err(|e| {
-            BlobError::InternalError(format!("Failed to serialize response: {}", e))
-        })?,
-    ))
+        "created_at": metadata.created_at.map(|ts| format!("{}.{:09}Z", ts.seconds, ts.nanos)),
+    })))
 }
 
-/// Handle raw file download
+/// Handle raw file download, streaming the object without buffering it whole
 async fn handle_download_raw(
-    axum::extract::State(blob_service): axum::extract::State<Arc<BlobService>>,
+    State(blob_service): State<Arc<BlobService>>,
     headers: HeaderMap,
+    extensions: Extensions,
     Path(blob_id): Path<String>,
 ) -> Result<impl IntoResponse, BlobError> {
-    // Extract RequestContext from headers
-    let ctx = extract_context_from_headers(&headers)?;
+    let ctx = authorized_blob_context(&headers, &extensions)?;
+    let (metadata, object) = blob_service.open_blob(&ctx, &blob_id).await?;
 
-    // Get metadata (automatically filtered by tenant_id)
-    let metadata = blob_service.get_metadata(&ctx, &blob_id).await?;
-
-    // Download blob data (automatically filtered by tenant_id)
-    let data = blob_service.download_blob(&ctx, &blob_id).await?;
-
-    // Build response with appropriate headers
     let content_type = if metadata.content_type.is_empty() {
         "application/octet-stream".to_string()
     } else {
         metadata.content_type.clone()
     };
-
-    let content_disposition = format!(
-        "attachment; filename=\"{}\"",
-        if metadata.name.is_empty() {
-            "file"
-        } else {
-            &metadata.name
-        }
-    );
-
     Ok((
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, content_type),
-            (header::CONTENT_DISPOSITION, content_disposition),
-            (header::CONTENT_LENGTH, data.len().to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                attachment_content_disposition(&metadata.name),
+            ),
+            (header::CONTENT_LENGTH, metadata.content_length.to_string()),
         ],
-        data,
+        Body::from_stream(object.into_stream()),
     ))
 }
 
-/// Convert BlobError to HTTP response
+/// Convert BlobError to HTTP response; server-side failures do not leak their details.
 impl IntoResponse for BlobError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            BlobError::NotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
-            BlobError::InvalidInput(_) => (StatusCode::BAD_REQUEST, self.to_string()),
-            BlobError::ConfigError(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
-            BlobError::StorageError(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
-            BlobError::InternalError(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
-            BlobError::RepositoryError(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
-            BlobError::SqlError(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
-            BlobError::IoError(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
-            BlobError::ObjectStoreError(_) => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
-            BlobError::SerializationError(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, self.to_string())
-            }
-        };
-
-        let body = serde_json::json!({
-            "error": message,
-        });
-
-        (
-            status,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::to_string(&body)
-                .unwrap_or_else(|_| "{\"error\":\"Internal error\"}".to_string()),
-        )
-            .into_response()
+        let (_, status, message) = self.transport();
+        (status, Json(serde_json::json!({ "error": message }))).into_response()
     }
 }

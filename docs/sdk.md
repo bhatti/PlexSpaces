@@ -4,7 +4,7 @@ PlexSpaces provides language-specific SDKs for building actors with minimal boil
 
 ## SDK Architecture
 
-The SDK is a **thin decorator layer** over the core framework crates. Core functionality -- actor registry, message routing, supervision, and state management -- lives in the main crates (`crates/behavior`, `crates/services`, `crates/actor`). The SDK simplifies the developer experience by removing boilerplate: decorators like `@actor` and `@handler` generate the WIT interface glue, state serialization, and message dispatch that you would otherwise write by hand. This means the SDK adds no new runtime capabilities; it is purely a developer ergonomics layer that compiles down to the same WIT exports the framework already expects.
+The SDK is a **thin decorator layer** over the core framework crates. Core functionality -- actor registry, message routing, supervision, and state management -- lives in the main crates (`crates/actor`, which includes the behaviors, and `crates/services`). The SDK simplifies the developer experience by removing boilerplate: decorators like `@actor` and `@handler` generate the WIT interface glue, state serialization, and message dispatch that you would otherwise write by hand. This means the SDK adds no new runtime capabilities; it is purely a developer ergonomics layer that compiles down to the same WIT exports the framework already expects.
 
 **Design Principles**:
 - **Core Functionality**: All business logic and framework capabilities are in main crates
@@ -224,11 +224,11 @@ The `ctx` parameter is a JSON string that carries the tenant/namespace context f
 |-----------|--------|----|
 | Enqueue | `host.channel.send(ctx, name, msg_type, payload)` → `str` | `host.Ch().Send(ctx, name, msgType, payload)` → `(string, error)` |
 | Dequeue | `host.channel.receive(ctx, name, timeout_ms)` → `dict \| None` | `host.Ch().Receive(ctx, name, timeoutMs)` → `(map, bool, error)` |
-| Ack | `host.channel.ack(ctx, name, msg_id)` | `host.Ch().Ack(ctx, name, msgID)` |
-| Nack | `host.channel.nack(ctx, name, msg_id, requeue)` | `host.Ch().Nack(ctx, name, msgID, requeue)` |
+| Ack | `host.channel.ack(ctx, name, msg_id)` (unsupported: raises) | `host.Ch().Ack(ctx, name, msgID)` (unsupported: returns an error) |
+| Nack | `host.channel.nack(ctx, name, msg_id, requeue)` (unsupported: raises) | `host.Ch().Nack(ctx, name, msgID, requeue)` (unsupported: returns an error) |
 | Publish | `host.channel.publish(ctx, name, msg_type, payload)` → `str` | `host.Ch().Publish(ctx, name, msgType, payload)` → `(string, error)` |
-| Subscribe | `host.channel.subscribe(ctx, name, filter)` → `str` | `host.Ch().Subscribe(ctx, name, filter)` → `(string, error)` |
-| Unsubscribe | `host.channel.unsubscribe(subscription_id)` | `host.Ch().Unsubscribe(subscriptionID)` |
+| Subscribe | `host.channel.subscribe(ctx, name, filter)` (unsupported: raises) | `host.Ch().Subscribe(ctx, name, filter)` (unsupported: returns an error) |
+| Unsubscribe | `host.channel.unsubscribe(subscription_id)` (unsupported) | `host.Ch().Unsubscribe(subscriptionID)` (unsupported) |
 | Depth | `host.channel.depth(ctx, name)` → `int` | `host.Ch().Depth(ctx, name)` → `(uint64, error)` |
 
 ```go
@@ -241,11 +241,11 @@ msgID, err := host.Ch().Send(ctx, "tasks:analyze", "analyze", map[string]any{
     "model":  "summarizer",
 })
 
-// Consumer: dequeue, process, ack
+// Consumer: dequeue and process. Receive consumes the message (at-most-once); Ack and Nack
+// are not supported and return an error.
 msg, ok, err := host.Ch().Receive(ctx, "tasks:analyze", 5000)
 if ok {
     // process msg["payload"] …
-    _ = host.Ch().Ack(ctx, "tasks:analyze", msg["id"].(string))
 }
 ```
 
@@ -465,10 +465,14 @@ plexspaces-py build bank_account.py -o bank_account_actor.wasm
 **3. Deploy**
 
 ```bash
-curl -X POST http://localhost:8094/api/v1/deploy \
-  -F "namespace=default" \
-  -F "actor_type=bank_account" \
-  -F "wasm=@bank_account_actor.wasm"
+# The upload is a zip: the .wasm at the top level plus an optional app-config.toml.
+# With auth enabled add: -H "Authorization: Bearer $TOKEN"
+zip -j bank_account.zip bank_account_actor.wasm app-config.toml
+curl -X POST http://localhost:8094/api/v1/applications/deploy \
+  -F "application_id=bank-account" \
+  -F "name=bank-account" \
+  -F "version=1.0.0" \
+  -F "app_file=@bank_account.zip"
 ```
 
 ### Actor ID Format
@@ -742,12 +746,12 @@ class ChatRoom:
 | **Channel (queue + pub/sub)** | |
 | `host.channel.send(ctx, name, msg_type, payload)` | Enqueue (queue semantics). Returns message ID string. |
 | `host.channel.send_with_options(ctx, name, msg_type, payload, delay_ms, ttl_ms, headers)` | Enqueue with delay, TTL, and custom headers. |
-| `host.channel.receive(ctx, name, timeout_ms)` | Dequeue one message. Returns `dict` or `None` on timeout. |
-| `host.channel.ack(ctx, name, msg_id)` | Acknowledge successful processing; prevents redelivery. |
-| `host.channel.nack(ctx, name, msg_id, requeue)` | Negative-acknowledge; `requeue=True` retries, `False` dead-letters. |
+| `host.channel.receive(ctx, name, timeout_ms)` | Dequeue one message; the message is consumed (at-most-once). `timeout_ms = 0` polls without waiting. Returns `dict` or `None` on timeout. |
+| `host.channel.ack(ctx, name, msg_id)` | Not supported: raises a `not-supported` error (receive already consumed the message). |
+| `host.channel.nack(ctx, name, msg_id, requeue)` | Not supported: raises a `not-supported` error. |
 | `host.channel.publish(ctx, name, msg_type, payload)` | Publish (pub/sub — all subscribers). Returns message ID. |
-| `host.channel.subscribe(ctx, name, filter)` | Subscribe; empty filter matches all. Returns subscription ID. |
-| `host.channel.unsubscribe(subscription_id)` | Cancel a subscription. |
+| `host.channel.subscribe(ctx, name, filter)` | Not supported: the guest ABI has no push delivery; poll with `receive`. |
+| `host.channel.unsubscribe(subscription_id)` | Not supported (see `subscribe`). |
 | `host.channel.depth(ctx, name)` | Return count of pending (unacked) messages. |
 | **Elastic pool** | |
 | `host.pool_checkout(pool_name, timeout_ms)` (Python) / `host.PoolCheckout` (Go) / `host.poolCheckout` (TS) | Checkout an actor from a named pool. Returns the shared `ActorHandle` protobuf model. |
@@ -803,7 +807,7 @@ class TrainingWorker:
 
 #### Key-Value Storage (WASM)
 
-WASM actors can persist data via the full keyvalue API including TTL, CAS, atomic increment, and batch reads/writes. Keys are scoped per actor. The node provides an in-memory keyvalue store for WASM by default. See [WASM Deployment: Key-Value Storage](wasm-deployment.md#key-value-storage-wasm) and [Durable Alarms](wasm-deployment.md#durable-alarms-wasm).
+WASM actors can persist data via the full keyvalue API including TTL, CAS, atomic increment, and batch reads/writes. Keys are scoped per actor. The node provides the shared SQL keyvalue store (SQLite by default; `runtime.keyvalue_provider` selects Redis or DynamoDB). See [WASM Deployment: Key-Value Storage](wasm-deployment.md#key-value-storage-wasm) and [Durable Alarms](wasm-deployment.md#durable-alarms-wasm).
 
 #### TupleSpace (WASM)
 
@@ -878,7 +882,7 @@ class PaymentHandler:
 
 ### Local Blob Storage
 
-The checked-in `release.yaml` used by [`scripts/server.sh`](scripts/server.sh) now uses the built-in local blob backend, so SDK examples can exercise blob APIs without extra services:
+The checked-in `release.yaml` used by [`scripts/server.sh`](../scripts/server.sh) now uses the built-in local blob backend, so SDK examples can exercise blob APIs without extra services:
 
 ```yaml
 runtime:
@@ -1029,13 +1033,13 @@ When the WASM module is loaded, the runtime inspects `ACTOR_ROLES` to determine 
 When invoking actors via the HTTP API, you can specify a `timeout` query parameter for long-running operations. This is particularly useful for actors that perform expensive computation (e.g., ML training steps, data aggregation).
 
 ```bash
-# Default timeout: 5 seconds
-curl -X POST http://localhost:8094/api/v1/actors/my-actor:default/invoke \
+# Default timeout: 5 seconds (request-reply: /ask; add -H "Authorization: Bearer $TOKEN" when auth is enabled)
+curl -X POST http://localhost:8094/api/v1/actors/default/my-actor/ask \
   -H "Content-Type: application/json" \
   -d '{"msg_type": "train", "payload": {"epochs": 10}}'
 
 # Extended timeout: 30 seconds for long-running operations
-curl -X POST "http://localhost:8094/api/v1/actors/my-actor:default/invoke?timeout=30" \
+curl -X POST "http://localhost:8094/api/v1/actors/default/my-actor/ask?timeout=30" \
   -H "Content-Type: application/json" \
   -d '{"msg_type": "train", "payload": {"epochs": 10}}'
 ```
@@ -1349,15 +1353,40 @@ let (events, cursor) = state.audit_log.poll::<serde_json::Value>("audit:", "cons
 
 **Note**: For examples and production code, prefer using `Node` or SDK spawn helpers instead of calling `ActorFactory` directly. The SDK helpers delegate to the framework-owned actor spawn path and return canonical typed refs without exposing mailbox or registry internals to application code.
 
-### Workflow retry (all SDKs)
+### Durable side effects (Rust `ctx.run`)
 
-Retry behavior is defined by proto `RetryConfig` (plexspaces.workflow.v1). Single unified run with reasonable defaults and overrides.
+`ActorContext::run(name, effect_type, op)` runs an external call, a random number or a clock read exactly once across crashes. It is available on every `ActorContext`:
 
-- **Contract**: One run method/helper. `max_attempts` 0 or unset = 1 attempt; otherwise retry up to `max_attempts`. **Exponential backoff with jitter**: between attempts, delay = `min(initial_interval_ms * backoff_rate^(attempt-1), max_interval_ms)` with full jitter (multiply by random in (0, 1]). Defaults when unset: `initial_interval_ms` 100, `backoff_rate` 2, `max_interval_ms` 30000.
-- **Rust (crates/behavior)**: `ctx.run(name, retry, operation)` with `retry: Option<&RetryConfig>`. `None` or `default_retry_config()` = one attempt; `Some(&RetryConfig { max_attempts, initial_interval_ms, backoff_rate, max_interval_ms, .. })` for retries with exponential backoff and jitter. Exports: `ExecutionContext`, `default_retry_config`, `RetryConfig`.
-- **TypeScript**: `withRetry(fn, config?)` with `RetryConfig`. Immediate retries (no delay in WASM); full backoff+jitter in Rust `run()`. Omitted config = 3 attempts; `max_attempts: 1` = one attempt. `defaultRetryConfig()` returns single-attempt config.
-- **Python**: `with_retry(fn, retry_config=None)`. Immediate retries; full backoff+jitter in Rust `run()`. `default_retry_config()` returns single-attempt dict.
-- **Go**: `WithRetry(fn, config)`. Immediate retries; full backoff+jitter in Rust `run()`. `DefaultRetryConfig()` returns single-attempt config.
+```rust
+use plexspaces_journaling::SideEffectType;
+
+#[handler("charge")]
+async fn charge(&mut self, ctx: &ActorContext, _msg: &Message) -> Result<serde_json::Value, BehaviorError> {
+    let receipt: Vec<u8> = ctx
+        .run("payment", SideEffectType::SideEffectTypeExternalCall, || async {
+            payment_api.charge(self.order_id).await // Result<Vec<u8>, E: Into<Box<dyn Error + Send + Sync>>>
+        })
+        .await
+        .map_err(|e| BehaviorError::ProcessingError(e.to_string()))?;
+    Ok(json!({ "receipt": receipt.len() }))
+}
+```
+
+- **With the `durability` facet**: the result is journaled when the operation completes. If the message is replayed after a restart, `run` returns the journaled result and does not call the operation. Steps are identified by their order within the message (the first `run` is step 0), so names may repeat; a replayed handler that asks for a different step than was journaled fails with `SideEffectError::Diverged`. A failed operation is journaled and fails the same way on replay.
+- **Without the facet** (or with `cache_side_effects: false`): `run` just runs the operation.
+- **Semantics**: effectively-once for each step that completed before a crash; the one step (and message) in flight at the crash may run again, so pass idempotency keys. See [Durability](durability.md#delivery-semantics).
+- **Errors**: `SideEffectError::{Failed, Diverged, NotJournaled, OutsideMessage, Journal}`.
+
+The capability is the `SideEffectRecorder` trait in `plexspaces-service-traits`; the durability facet installs its implementation on the actor's context before it replays the journal.
+
+### Workflow retry (polyglot SDKs)
+
+Retry for WASM guests is defined by proto `RetryConfig` (plexspaces.workflow.v1) and applied by the language helper; the Rust SDK has no retry helper, so retry loops belong in the handler or the operation passed to `ctx.run`.
+
+- **Contract**: `max_attempts` 0 or unset = 1 attempt; otherwise retry up to `max_attempts`. Defaults when unset: `initial_interval_ms` 100, `backoff_rate` 2, `max_interval_ms` 30000.
+- **TypeScript**: `withRetry(fn, config?)` with `RetryConfig`. Immediate retries (no delay in WASM). Omitted config = 3 attempts; `max_attempts: 1` = one attempt. `defaultRetryConfig()` returns single-attempt config.
+- **Python**: `with_retry(fn, retry_config=None)`. Immediate retries. `default_retry_config()` returns single-attempt dict.
+- **Go**: `WithRetry(fn, config)`. Immediate retries. `DefaultRetryConfig()` returns single-attempt config.
 
 ### Message Creation Helpers
 
@@ -1548,7 +1577,7 @@ This is the primary lever for improving the granularity ratio (`Gran = compute_t
 See [Scaling Benchmarks](detailed-design.md#scaling-benchmarks-and-parallel-efficiency) for
 details on Gran, Eff%, and the strong vs. weak scaling model.
 
-See [Firecracker Multi-Tenant Example](../examples/rust/embedded/firecracker_multi_tenant/README.md) for a complete data-parallel actors demonstration.
+See [Data Parallel Worker Example](../examples/rust/apps/data_parallel_worker/README.md) for a complete data-parallel actors demonstration.
 
 ### Leader-worker (multi-node, one run)
 
@@ -1668,8 +1697,9 @@ impl SessionActor {
     }
 }
 
-// Spawn with TimerFacet using SDK helper
-let timer_facet = TimerFacet::new(json!({}), 50);
+// Spawn with TimerFacet using SDK helper (timers fire TimerFired messages via the node's ActorService)
+let actor_service = service_locator.get_actor_service().await?;
+let timer_facet = TimerFacet::new(json!({}), 50, actor_service);
 let actor_ref = spawn_with_facets(&ctx, sl, "user-123", "sessions", SessionActor::new("user-123"), vec![Box::new(timer_facet)]).await?;
 
 // Send fire-and-forget message using cast_message()
@@ -1823,32 +1853,49 @@ This production-grade approach ensures:
 - ✅ Detailed error reporting (why each node failed)
 - ✅ Partial success handling (some nodes may connect while others fail)
 - ✅ Better user experience (clear error messages for troubleshooting)
-
-See [Firecracker Multi-Tenant Example](../examples/rust/apps/firecracker_multi_tenant/README.md) for a complete demonstration of health-aware node connectivity.
-| `ReminderFacet` | **Durable** (persisted) | `Arc<dyn JournalStorage>` | `reminder_fired` | Billing, SLA, scheduled tasks |
+| `ReminderFacet` | **Durable** (persisted by the node) | Node journal storage | `ReminderFired` | Billing, SLA, scheduled tasks |
 
 **The naming convention IS the API contract:**
 - **Timer** = transient, fast, no persistence overhead, lost on crash
-- **Reminder** = durable, requires storage, survives crashes
+- **Reminder** = durable, stored by the node, survives crashes and deactivation
+
+Every reminder is durable: there is no per-reminder persistence flag. Reminders are owned by the
+**node**, not by the facet. One reminder dispatcher per node polls the journal storage for due
+reminders of every tenant, leases each one so that several nodes sharing a database never deliver
+it twice at the same time, sends `ReminderFired` under the reminder's own tenant and namespace
+(activating the virtual actor first if it is deactivated), and then reschedules or deletes it.
+Delivery is **at least once**: a failed send is retried after the 30 s lease expires, and a
+handler slower than the lease can see a duplicate, so keep `ReminderFired` handlers idempotent.
+Registering a reminder wakes the dispatcher, so near-term reminders do not wait for its 1 s poll.
+The facet only registers, lists and cancels; detaching it or exiting the actor leaves the
+reminders in place (cancel them with `unregister_reminder`).
 
 ```rust
-use plexspaces_journaling::{TimerFacet, ReminderFacet, SqliteJournalStorage};
-use plexspaces_actor::JournalStorage;
+use plexspaces_journaling::{ReminderRegistration, TimerFacet};
 
 // TimerFacet - TRANSIENT (no storage required)
-let timer_facet = TimerFacet::new(json!({}), 50);
+let actor_service = service_locator.get_actor_service().await?;
+let timer_facet = TimerFacet::new(json!({}), 50, actor_service.clone());
 
-// ReminderFacet - DURABLE (requires storage)
-let storage: Arc<dyn JournalStorage> = Arc::new(
-    SqliteJournalStorage::new(":memory:").await?
-);
-let reminder_facet = ReminderFacet::new(storage, json!({}), 50);
+// ReminderFacet - DURABLE: build it from the node's facet registry, which wires it to the
+// node's journal storage and reminder dispatcher
+let registry = service_locator.get_facet_registry().await?.inner_clone();
+let reminder_facet = registry.create_facet("reminder", json!({})).await?;
 
 // Spawn actor with both facets
 let actor_ref = spawn_with_facets(
     &ctx, sl, actor_id, "billing", BillingActor::new(),
-    vec![Box::new(timer_facet), Box::new(reminder_facet)]
+    vec![Box::new(timer_facet), reminder_facet]
 ).await?;
+
+// Later: register through the facet (actor, tenant and namespace are filled in; a registration
+// naming another actor, tenant or namespace is rejected). `interval` must be > 0 and at most
+// 315,576,000,000 s; `first_fire_time: None` fires at once.
+reminder_facet.register_reminder(ReminderRegistration {
+    reminder_name: "monthly_billing".into(),
+    interval: Some(Duration { seconds: 30 * 24 * 3600, nanos: 0 }),
+    ..Default::default()
+}).await?;
 ```
 
 **When to use Timer vs Reminder:**
@@ -1890,8 +1937,8 @@ impl PaymentWorkflow {
         self.amount = payload["amount"].as_i64().unwrap_or(0);
         self.status = "processing".to_string();
         
-        // Workflow execution with durable operations via ExecutionContext
-        // ctx.run(name, retry, || ...) with retry = None or Some(&RetryConfig), ctx.sleep(), ctx.promise(), etc.
+        // Wrap external calls in ctx.run(name, effect_type, || async { .. }) so they are journaled
+        // and not repeated when the workflow message is replayed after a crash.
         
         self.status = "completed".to_string();
         Ok(Message {
@@ -2067,10 +2114,14 @@ wasm-tools component new counter_embedded.wasm --adapt wasi_snapshot_preview1.re
 **3. Deploy**
 
 ```bash
-curl -X POST http://localhost:8094/api/v1/deploy \
-  -F "namespace=default" \
-  -F "actor_type=counter" \
-  -F "wasm=@counter.wasm"
+# The upload is a zip: the .wasm at the top level plus an optional app-config.toml.
+# With auth enabled add: -H "Authorization: Bearer $TOKEN"
+zip -j counter.zip counter.wasm app-config.toml
+curl -X POST http://localhost:8094/api/v1/applications/deploy \
+  -F "application_id=counter" \
+  -F "name=counter" \
+  -F "version=1.0.0" \
+  -F "app_file=@counter.zip"
 ```
 
 ### Actor Interface
@@ -2175,12 +2226,12 @@ Access PlexSpaces capabilities via the `Host` singleton:
 | **Channel (queue + pub/sub)** | |
 | `host.Ch().Send(ctx, name, msgType, payload)` | Enqueue a message (queue semantics — one consumer receives it). Returns message ID. |
 | `host.Ch().SendWithOptions(ctx, name, msgType, payload, delayMs, ttlMs, headers)` | Enqueue with delay, TTL, and custom headers. |
-| `host.Ch().Receive(ctx, name, timeoutMs)` | Dequeue one message (blocks up to `timeoutMs`). Returns `(msg, ok, err)`. |
-| `host.Ch().Ack(ctx, name, msgID)` | Acknowledge successful processing; prevents redelivery. |
-| `host.Ch().Nack(ctx, name, msgID, requeue)` | Negative-acknowledge; `requeue=true` retries, `false` dead-letters. |
+| `host.Ch().Receive(ctx, name, timeoutMs)` | Dequeue one message (waits up to `timeoutMs`; 0 polls); the message is consumed (at-most-once). Returns `(msg, ok, err)`. |
+| `host.Ch().Ack(ctx, name, msgID)` | Not supported: returns a `not-supported` error. |
+| `host.Ch().Nack(ctx, name, msgID, requeue)` | Not supported: returns a `not-supported` error. |
 | `host.Ch().Publish(ctx, name, msgType, payload)` | Publish (pub/sub — all subscribers receive it). Returns message ID. |
-| `host.Ch().Subscribe(ctx, name, filter)` | Subscribe; `filter` is a message-type pattern (empty = all). Returns subscription ID. |
-| `host.Ch().Unsubscribe(subscriptionID)` | Cancel a subscription. |
+| `host.Ch().Subscribe(ctx, name, filter)` | Not supported: the guest ABI has no push delivery; poll with `Receive`. |
+| `host.Ch().Unsubscribe(subscriptionID)` | Not supported (see `Subscribe`). |
 | `host.Ch().Create(ctx, name, maxSize, ttlMs)` | Create a channel (no-op if already exists). |
 | `host.Ch().Delete(ctx, name)` | Delete a channel and all pending messages. |
 | `host.Ch().Depth(ctx, name)` | Return number of pending (unacked) messages. |
@@ -2265,6 +2316,25 @@ service without duplicating reduction logic.
 | `MPI_Barrier` | `BarrierShardGroup` | Synchronise all shards at a named point |
 | `MPI_Comm_spawn` | `SpawnActors` | Batch actor creation (N replicas via `instances_count`) |
 
+### Barrier
+
+`BarrierShardGroup` drains the group's mailboxes: each shard acknowledges a framework barrier
+message in mailbox order, so every message sent to it earlier has been processed when it acks.
+It is a per-coordinator drain, not a rendezvous between coordinators.
+
+| Request field | Meaning |
+|---------------|---------|
+| `barrier_id` | Required, names the barrier; rounds are tracked per id |
+| `round` | `0` = next round; the next round or a repeat of the last completed one is accepted, anything else is `FAILED_PRECONDITION`. Coordinators passing the same explicit round all succeed. |
+| `min_acks` | Shards that must ack, `0` = all; the call returns at that quorum |
+| `timeout_ms` | Time each shard has to ack |
+
+The response (a dict in the Go/Python/TypeScript SDKs, the proto response in Rust) has `round`
+(the round that ran), `arrived_shards` and `missing_shard_ids` (actor ids of shards that had not
+acked at return, non-empty only when `min_acks` is below the shard count) next to
+`shard_responses` and `stats`. A failed barrier records no round, so retry with the same round.
+Groups are scoped to the caller's tenant and namespace; another scope's group is `NOT_FOUND`.
+
 ### Built-in Reductions
 
 `ReduceShardGroup` and `AllReduceShardGroup` accept these `reduction` strings:
@@ -2279,34 +2349,32 @@ sequence diagrams.
 **Go (WASM)**
 ```go
 // Phase 1: MPI_Bcast
-host.BroadcastShardGroup(map[string]any{
-    "group_id": groupID, "message_type": "apply_broadcast",
-    "message": map[string]any{"round": r, "scale": scale},
-    "min_acks": workerCount, "timeout_ms": 30000,
+host.BroadcastShardGroup(plexspaces.BroadcastShardGroupRequest{
+    GroupID: groupID,
+    Message: map[string]any{"round": r, "scale": scale},
+    MinAcks: workerCount, TimeoutMs: 30000,
 })
 
 // Phase 3: MPI_Reduce
-resp, _ := host.ReduceShardGroup(map[string]any{
-    "group_id": groupID, "message_type": "partial_reduce",
-    "map_function": map[string]any{"round": r},
-    "target": "partial_sum", "reduction": "sum",
-    "min_responses": workerCount, "timeout_ms": 30000,
+resp, _ := host.ReduceShardGroup(plexspaces.ReduceShardGroupRequest{
+    GroupID: groupID, MapFunction: map[string]any{"round": r},
+    Target: "partial_sum", Reduction: "sum",
+    MinResponses: workerCount, TimeoutMs: 30000,
 })
 total := resp["result"].(float64)
 
 // Phase 4: MPI_Allreduce (reduce + broadcast "event" to all workers)
-host.AllReduceShardGroup(map[string]any{
-    "group_id": groupID, "message_type": "partial_reduce",
-    "map_function": map[string]any{"round": r},
-    "target": "partial_sum", "reduction": "sum",
-    "min_responses": workerCount, "timeout_ms": 30000,
+host.AllReduceShardGroup(plexspaces.AllReduceShardGroupRequest{
+    GroupID: groupID, MapFunction: map[string]any{"round": r},
+    Target: "partial_sum", Reduction: "sum",
+    MinResponses: workerCount, TimeoutMs: 30000,
 })
 // Workers receive message_type="event" with payload=global_sum
 
-// Phase 5: MPI_Barrier
-host.BarrierShardGroup(map[string]any{
-    "group_id": groupID, "barrier_id": "barrier-round-0",
-    "round": uint64(r), "min_acks": workerCount, "timeout_ms": 30000,
+// Phase 5: MPI_Barrier (rounds are sequential per barrier_id; Round 0 = next)
+host.BarrierShardGroup(plexspaces.BarrierShardGroupRequest{
+    GroupID: groupID, BarrierID: "round-barrier",
+    Round: 0, MinAcks: workerCount, TimeoutMs: 30000,
 })
 ```
 
@@ -2453,5 +2521,5 @@ sdks/
 - [Getting Started](getting-started.md) - Quick start guide
 - [Examples](../examples/README.md) - Example gallery (including Rust SDK examples)
 - [Architecture](architecture.md) - System architecture
-- [Detailed Design](detailed-design.md) - Behaviors (crates/behavior), facets (BuiltInFacetType, impl locations)
-- [Behavior crate README](../crates/behavior/README.md) - All behaviors defined in mod.rs; call/cast and GenServer default
+- [Detailed Design](detailed-design.md) - Behaviors (crates/actor/src/behavior), facets (BuiltInFacetType, impl locations)
+- [Actor crate README](../crates/actor/README.md) - Actor crate; behaviors live in `crates/actor/src/behavior/` (call/cast and GenServer default)

@@ -18,99 +18,19 @@
 
 //! HPC Matrix-Vector Multiplication with MPI-style Collective Operations
 //!
-//! This library provides MPI-style collective operations (scatter, broadcast,
-//! gather, reduce, barrier) for parallel matrix-vector multiplication.
+//! Row-wise parallel matrix-vector product on a framework shard group. Data moves through the
+//! scoped TupleSpace (scatter, broadcast, gather) and the compute phase is closed by the
+//! framework shard-group barrier.
 
-pub mod mpi_ops;
-pub mod metrics;
-pub mod worker_actor;
 pub mod config;
+pub mod metrics;
+pub mod mpi_ops;
+pub mod problem;
+pub mod runner;
+pub mod worker_actor;
 
-pub use mpi_ops::*;
-pub use metrics::*;
-pub use worker_actor::WorkerActor;
 pub use config::MatrixVectorConfig;
-
-use std::sync::Arc;
-use plexspaces_tuplespace::TupleSpace;
-use plexspaces_proto::v1::tuplespace::TupleSpaceConfig;
-
-// ============================================================================
-// Configuration Helpers
-// ============================================================================
-//
-// These functions create configured TupleSpace instances for MPI operations
-
-/// Create a TupleSpace instance from runtime-oriented defaults
-///
-/// ## Purpose
-/// Provides a convenient way to create TupleSpace for MPI operations while
-/// keeping backend selection in the enclosing runtime configuration.
-///
-/// ## Returns
-/// Configured TupleSpace wrapped in Arc for sharing across workers
-///
-/// ## Examples
-/// ```rust
-/// # use matrix_vector_mpi::create_tuplespace;
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let space = create_tuplespace().await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn create_tuplespace() -> Result<Arc<TupleSpace>, Box<dyn std::error::Error>> {
-    let tuplespace = TupleSpace::from_config(TupleSpaceConfig::default()).await?;
-    Ok(Arc::new(tuplespace))
-}
-
-/// Create a TupleSpace instance from explicit configuration
-///
-/// ## Purpose
-/// Allows explicit tuple-space configuration while backend selection remains
-/// owned by runtime-configured services.
-///
-/// ## Arguments
-/// * `config` - TupleSpaceConfig protobuf message
-///
-/// ## Returns
-/// Configured TupleSpace wrapped in Arc
-///
-/// ## Examples
-/// ```rust
-/// # use matrix_vector_mpi::create_tuplespace_from_config;
-/// # use plexspaces_proto::tuplespace::v1::TupleSpaceConfig;
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let config = TupleSpaceConfig {
-///     default_ttl_seconds: 0,
-///     enable_indexing: false,
-/// };
-/// let space = create_tuplespace_from_config(config).await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn create_tuplespace_from_config(config: TupleSpaceConfig) -> Result<Arc<TupleSpace>, Box<dyn std::error::Error>> {
-    let tuplespace = TupleSpace::from_config(config).await?;
-    Ok(Arc::new(tuplespace))
-}
-
-/// Create an in-memory TupleSpace for single-process testing
-///
-/// ## Purpose
-/// Convenience function for creating in-memory TupleSpace.
-/// This is the default for unit tests and local development.
-///
-/// ## Returns
-/// In-memory TupleSpace wrapped in Arc
-///
-/// ## Examples
-/// ```rust
-/// # use matrix_vector_mpi::create_in_memory_tuplespace;
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let space = create_in_memory_tuplespace().await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn create_in_memory_tuplespace() -> Result<Arc<TupleSpace>, Box<dyn std::error::Error>> {
-    let tuplespace = TupleSpace::with_tenant_namespace("internal", "system");
-    Ok(Arc::new(tuplespace))
-}
+pub use metrics::ComputeMetrics;
+pub use problem::{create_test_matrix, create_test_vector, multiply_rows, print_matrix, print_vector};
+pub use runner::multiply;
+pub use worker_actor::WorkerActor;

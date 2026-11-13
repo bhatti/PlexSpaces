@@ -15,7 +15,7 @@ use crate::channel_service::ChannelService;
 use crate::journal_storage::JournalStorage;
 use crate::object_registry::ObjectRegistry;
 use crate::outbound_http::OutboundHttpClient;
-use crate::tuplespace_provider::TupleSpaceProvider;
+use plexspaces_tuplespace::TupleSpaceProvider;
 
 /// Allows ServiceLocator to return a WASM runtime without depending on `plexspaces-wasm-runtime`.
 #[async_trait]
@@ -36,6 +36,7 @@ pub trait WasmRuntimeTrait: Send + Sync {
     async fn contains_module(&self, hash: &str) -> bool;
     async fn list_modules(&self) -> Vec<(String, String, String)>;
     async fn evict_module(&self, hash: &str) -> bool;
+    // Why: the instantiate signature mirrors the runtime's instantiation inputs one for one.
     #[allow(clippy::too_many_arguments)]
     async fn instantiate(
         &self,
@@ -48,7 +49,7 @@ pub trait WasmRuntimeTrait: Send + Sync {
         tuplespace_provider: Option<Arc<dyn TupleSpaceProvider>>,
         keyvalue_store: Option<Arc<dyn KeyValueStore>>,
         process_group_registry: Option<Arc<dyn std::any::Any + Send + Sync>>,
-        lock_manager: Option<Arc<dyn plexspaces_locks::LockManager + Send + Sync>>,
+        lock_manager: Option<Arc<dyn plexspaces_keyvalue::locks::LockManager + Send + Sync>>,
         object_registry: Option<Arc<dyn ObjectRegistry>>,
         journal_storage: Option<Arc<dyn JournalStorage>>,
         blob_service: Option<Arc<dyn BlobServiceTrait>>,

@@ -464,12 +464,12 @@ dotnet publish
 ./build.sh  # tsc → esbuild bundle → jco componentize
 
 # Deploy WASM component via HTTP API
+zip -j /tmp/orleans-batch-predictor.zip batch_predictor_actor.wasm app-config.toml
 curl -X POST http://localhost:8091/api/v1/applications/deploy \
   -F "application_id=orleans-batch-predictor" \
   -F "name=orleans-batch-predictor" \
   -F "version=1.0.0" \
-  -F "wasm_file=@batch_predictor_actor.wasm" \
-  -F "config=@app-config.toml"
+  -F "app_file=@/tmp/orleans-batch-predictor.zip"
 ```
 
 **SDK Simplification**:

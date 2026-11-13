@@ -3,18 +3,13 @@
 //
 // Comprehensive integration tests for Firecracker with 95%+ coverage
 
-use plexspaces_common::skip_if_unavailable;
-use plexspaces_common::test_helpers::firecracker_available;
 use plexspaces_firecracker::{
     health::{HealthStatus, VmHealthMonitor},
-    supervisor::{RestartPolicy, VmSupervisor},
-    ApplicationDeployment, FirecrackerVm, VmConfig, VmRegistry, VmState,
+    ApplicationDeployment, FirecrackerVm, VmConfig, VmState,
 };
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
-use tokio::time::sleep;
 
 // ============================================================================
 // VM Lifecycle Tests
@@ -86,9 +81,8 @@ async fn test_vm_operations_invalid_state() {
 }
 
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_vm_full_lifecycle() {
-    skip_if_unavailable!(firecracker_available(), "Firecracker");
-
     let vm_id = ulid::Ulid::new().to_string();
     let config = VmConfig {
         vm_id: vm_id.clone(),
@@ -144,9 +138,8 @@ async fn test_application_deployment_requires_config() {
 }
 
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_application_deployment_full() {
-    skip_if_unavailable!(firecracker_available(), "Firecracker");
-
     let vm_id = ulid::Ulid::new().to_string();
     let config = VmConfig {
         vm_id: vm_id.clone(),
@@ -183,8 +176,10 @@ async fn test_vm_custom_socket_path() {
         ..Default::default()
     };
 
-    let _vm = FirecrackerVm::create(config).await.unwrap();
-    // Socket path should be preserved in config
+    // Creating keeps the value; starting refuses it unless it is the runtime-dir socket
+    // (see fake_firecracker_tests).
+    let vm = FirecrackerVm::create(config).await.unwrap();
+    assert_eq!(vm.config().socket_path, custom_socket);
 }
 
 #[tokio::test]
@@ -257,9 +252,8 @@ async fn test_multiple_vm_creation() {
 // ============================================================================
 
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_health_monitor_with_running_vm() {
-    skip_if_unavailable!(firecracker_available(), "Firecracker");
-
     let vm_id = ulid::Ulid::new().to_string();
     let config = VmConfig {
         vm_id: vm_id.clone(),
@@ -282,7 +276,7 @@ async fn test_health_monitor_with_running_vm() {
     let vm_arc = Arc::new(RwLock::new(vm));
 
     // Create health monitor
-    let mut monitor = VmHealthMonitor::with_threshold(vm_arc.clone(), Duration::from_secs(1), 3);
+    let monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(1));
 
     // Perform health check
     let status = monitor.check_health().await;
@@ -302,9 +296,8 @@ async fn test_health_monitor_with_running_vm() {
 }
 
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_health_monitor_detects_failure() {
-    skip_if_unavailable!(firecracker_available(), "Firecracker");
-
     let vm_id = ulid::Ulid::new().to_string();
     let config = VmConfig {
         vm_id: vm_id.clone(),
@@ -327,7 +320,7 @@ async fn test_health_monitor_detects_failure() {
     let vm_arc = Arc::new(RwLock::new(vm));
 
     // Create health monitor
-    let mut monitor = VmHealthMonitor::with_threshold(vm_arc.clone(), Duration::from_secs(1), 3);
+    let monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(1));
 
     // Initial health check should be healthy
     let status = monitor.check_health().await;
@@ -339,9 +332,6 @@ async fn test_health_monitor_detects_failure() {
         vm_guard.stop().await.unwrap();
     }
 
-    // Wait a bit for state to settle
-    sleep(Duration::from_millis(500)).await;
-
     // Health check should detect failure
     let status = monitor.check_health().await;
     assert!(
@@ -350,177 +340,3 @@ async fn test_health_monitor_detects_failure() {
     );
 }
 
-// ============================================================================
-// VM Supervision Integration Tests
-// ============================================================================
-
-#[tokio::test]
-async fn test_supervisor_with_running_vm() {
-    skip_if_unavailable!(firecracker_available(), "Firecracker");
-
-    let vm_id = ulid::Ulid::new().to_string();
-    let config = VmConfig {
-        vm_id: vm_id.clone(),
-        vcpu_count: 1,
-        mem_size_mib: 256,
-        kernel_image_path: "/var/lib/firecracker/vmlinux".to_string(),
-        rootfs: plexspaces_firecracker::config::DriveConfig {
-            drive_id: "rootfs".to_string(),
-            path_on_host: "/var/lib/firecracker/rootfs.ext4".to_string(),
-            is_root_device: true,
-            is_read_only: false,
-        },
-        ..Default::default()
-    };
-
-    let mut vm = FirecrackerVm::create(config).await.unwrap();
-    vm.start_firecracker().await.unwrap();
-    vm.boot().await.unwrap();
-
-    let vm_arc = Arc::new(RwLock::new(vm));
-
-    // Create supervisor
-    let mut supervisor = VmSupervisor::new();
-
-    // Add VM to supervisor with Always restart policy
-    supervisor
-        .supervise(vm_arc.clone(), RestartPolicy::Always)
-        .await
-        .unwrap();
-
-    assert_eq!(supervisor.supervised_vm_count().await, 1);
-
-    // Stop supervision
-    supervisor.stop_supervision(&vm_id).await.unwrap();
-    assert_eq!(supervisor.supervised_vm_count().await, 0);
-
-    // Clean up VM
-    let mut vm_guard = vm_arc.write().await;
-    vm_guard.stop().await.unwrap();
-}
-
-#[tokio::test]
-async fn test_supervisor_restart_on_failure() {
-    skip_if_unavailable!(firecracker_available(), "Firecracker");
-
-    let vm_id = ulid::Ulid::new().to_string();
-    let config = VmConfig {
-        vm_id: vm_id.clone(),
-        vcpu_count: 1,
-        mem_size_mib: 256,
-        kernel_image_path: "/var/lib/firecracker/vmlinux".to_string(),
-        rootfs: plexspaces_firecracker::config::DriveConfig {
-            drive_id: "rootfs".to_string(),
-            path_on_host: "/var/lib/firecracker/rootfs.ext4".to_string(),
-            is_root_device: true,
-            is_read_only: false,
-        },
-        ..Default::default()
-    };
-
-    let mut vm = FirecrackerVm::create(config).await.unwrap();
-    vm.start_firecracker().await.unwrap();
-    vm.boot().await.unwrap();
-
-    let vm_arc = Arc::new(RwLock::new(vm));
-
-    // Create supervisor with Always restart policy
-    let mut supervisor = VmSupervisor::new();
-    supervisor
-        .supervise(vm_arc.clone(), RestartPolicy::Always)
-        .await
-        .unwrap();
-
-    // Stop VM (simulate failure)
-    {
-        let mut vm_guard = vm_arc.write().await;
-        vm_guard.stop().await.unwrap();
-    }
-
-    // Wait a bit
-    sleep(Duration::from_millis(500)).await;
-
-    // Supervisor should handle failure (though restart may not work without actual process)
-    // The key is that supervisor doesn't panic and handles the failure gracefully
-    let count = supervisor.supervised_vm_count().await;
-    assert_eq!(count, 1, "VM should still be supervised");
-
-    // Clean up
-    supervisor.stop_supervision(&vm_id).await.unwrap();
-}
-
-#[tokio::test]
-async fn test_supervisor_multiple_vms() {
-    skip_if_unavailable!(firecracker_available(), "Firecracker");
-
-    let vm1_id = ulid::Ulid::new().to_string();
-    let vm2_id = ulid::Ulid::new().to_string();
-
-    let config1 = VmConfig {
-        vm_id: vm1_id.clone(),
-        vcpu_count: 1,
-        mem_size_mib: 256,
-        kernel_image_path: "/var/lib/firecracker/vmlinux".to_string(),
-        rootfs: plexspaces_firecracker::config::DriveConfig {
-            drive_id: "rootfs".to_string(),
-            path_on_host: "/var/lib/firecracker/rootfs.ext4".to_string(),
-            is_root_device: true,
-            is_read_only: false,
-        },
-        ..Default::default()
-    };
-
-    let config2 = VmConfig {
-        vm_id: vm2_id.clone(),
-        vcpu_count: 1,
-        mem_size_mib: 256,
-        kernel_image_path: "/var/lib/firecracker/vmlinux".to_string(),
-        rootfs: plexspaces_firecracker::config::DriveConfig {
-            drive_id: "rootfs".to_string(),
-            path_on_host: "/var/lib/firecracker/rootfs.ext4".to_string(),
-            is_root_device: true,
-            is_read_only: false,
-        },
-        ..Default::default()
-    };
-
-    let mut vm1 = FirecrackerVm::create(config1).await.unwrap();
-    vm1.start_firecracker().await.unwrap();
-    vm1.boot().await.unwrap();
-
-    let mut vm2 = FirecrackerVm::create(config2).await.unwrap();
-    vm2.start_firecracker().await.unwrap();
-    vm2.boot().await.unwrap();
-
-    let vm1_arc = Arc::new(RwLock::new(vm1));
-    let vm2_arc = Arc::new(RwLock::new(vm2));
-
-    // Create supervisor
-    let mut supervisor = VmSupervisor::new();
-
-    // Add both VMs with different policies
-    supervisor
-        .supervise(vm1_arc.clone(), RestartPolicy::Always)
-        .await
-        .unwrap();
-    supervisor
-        .supervise(vm2_arc.clone(), RestartPolicy::Never)
-        .await
-        .unwrap();
-
-    assert_eq!(supervisor.supervised_vm_count().await, 2);
-
-    // Stop supervision for one VM
-    supervisor.stop_supervision(&vm1_id).await.unwrap();
-    assert_eq!(supervisor.supervised_vm_count().await, 1);
-
-    // Clean up
-    supervisor.stop_supervision(&vm2_id).await.unwrap();
-
-    let mut vm1_guard = vm1_arc.write().await;
-    vm1_guard.stop().await.unwrap();
-    drop(vm1_guard);
-
-    let mut vm2_guard = vm2_arc.write().await;
-    vm2_guard.stop().await.unwrap();
-}

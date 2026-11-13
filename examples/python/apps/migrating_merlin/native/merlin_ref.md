@@ -22,4 +22,4 @@ This file describes how similar **parameter sweep** and **scientific simulation*
 ## References
 
 - [Merlin (LLNL)](https://github.com/LLNL/merlin)
-- [Python SDK – host.ts and process groups](../../../../sdks/python/README.md)
+- [Python SDK – host.ts and process groups](../../../../../sdks/python/README.md)

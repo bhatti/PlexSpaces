@@ -38,7 +38,7 @@ Goal: show that the framework can handle non-trivial data sizes with clear compu
 
 ### Coordination vs. Computation Metrics
 
-- **Coordination**: TupleSpace operations (write, read, barrier)
+- **Coordination**: TupleSpace operations (write, read, count of barrier tuples)
 - **Computation**: Stencil computation (actual work)
 - **Granularity Ratio**: compute_time / coordinate_time (target: >10x)
 
@@ -55,7 +55,7 @@ Goal: show that the framework can handle non-trivial data sizes with clear compu
 
 - **Write**: `tuplespace.write(tuple)` - Publish boundary values
 - **Read**: `tuplespace.read(pattern)` - Get neighbor boundaries
-- **Barrier**: `tuplespace.barrier(name, pattern, count)` - Synchronize iterations
+- **Barrier**: each region writes a `("barrier", iteration, region_id)` tuple after computing; the coordinator counts them with `tuplespace.count(pattern)` before the next iteration
 
 ## Quick Start
 
@@ -81,7 +81,7 @@ Multi-node parallelization means **one** simulation run with work **split across
 
 - **Single logical run**: One grid, one iteration loop; the driver sends **compute** to all region actors each iteration and collects results until convergence.
 - **Region actors**: The grid is split into **8 horizontal regions**. Each region is a **GridRegionActor** (GenServer). The driver spawns all 8 with the SDK `spawn()` and sends **compute** each iteration — so **one** run uses 8 actors doing stencil work in parallel.
-- **TupleSpace**: Neighbors exchange ghost cells via **TupleSpace** (`write` / `read` boundaries). **Barrier** synchronizes each iteration. APIs: `spawn()`, `GenServerRef.call()`, `ActorContext::get_tuplespace()`, `tuplespace.write()`, `tuplespace.read()`, `tuplespace.barrier()`, **CoordinationComputeTracker**.
+- **TupleSpace**: Neighbors exchange ghost cells via **TupleSpace** (`write` / `read` boundaries). **Barrier** synchronizes each iteration. APIs: `spawn()`, `GenServerRef.call()`, `ActorContext::get_tuplespace()`, `tuplespace.write()`, `tuplespace.read()`, `tuplespace.count()`, **CoordinationComputeTracker**.
 
 Today all 8 regions run on **one node**. True multi-node would be: **one** run, with regions **placed on different nodes** (e.g. regions 0–2 on node A, 3–5 on node B, 6–7 on node C). The driver (or a leader) would spawn region actors on the right nodes (via **remote spawn**: `ActorService.SpawnActor` on each node’s gRPC channel), then send compute to each region’s canonical actor ID such as `region-3//grid_region::heat@node-b`. TupleSpace would need shared backing across nodes (shared DB) or be replaced with direct message passing between neighbor regions.
 

@@ -46,7 +46,7 @@ Demonstrates **wasmCloud's capability-based security model** for distributed ses
 
 ```bash
 # Terminal 1: Start PlexSpaces node
-PLEXSPACES_JWT_SECRET=test cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:7992
+PLEXSPACES_JWT_PRIVATE_KEY_FILE=certs/jwt-es256.pem cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:7992 --release-config release-auth.yaml
 
 # Terminal 2: Build and run
 cd examples/python/apps/migrating_wasmcloud
@@ -296,6 +296,5 @@ Periodic cleanup (not on-demand) because:
 ## References
 
 - [wasmCloud Documentation](https://wasmcloud.dev/)
-- [PlexSpaces WASM Support](../../../../docs/WASM_INTEGRATION.md)
+- [PlexSpaces WASM Deployment](../../../../docs/wasm-deployment.md)
 - [PlexSpaces Python SDK](../../../../sdks/python/README.md)
-- [SDK Improvements](./TODO.md) - Future enhancements and TODOs

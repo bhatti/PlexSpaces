@@ -268,11 +268,8 @@ k6 run -e ACTOR_MODE=virtual -e PERF_MAX_VIRTUAL_POOL=10000 load-test/k6/scenari
 > **`max-actors` mode automatically sets `PERF_MAX_VIRTUAL_POOL=0`** (unlimited) so virtual actors accumulate without eviction. This is how 2000+ actors are observed. Regular `echo`/`kv` tests leave it at the default 100 to avoid runaway memory growth.
 
 **Prometheus metrics tracked**:
-- `plexspaces_node_active_actors` — total live actors on the node (gauge, updated on spawn/stop)
-- `plexspaces_actor_active` — per-namespace active count
-- `plexspaces_actor_active_total` — per-type, per-namespace breakdown
-- `plexspaces_actor_spawn_total` — lifetime spawn count
-- `plexspaces_node_actors_spawned_total` — per-node spawn counter
+- `plexspaces_actor_active{tenant_id,namespace}` — live actors per scope (gauge, moves when an actor registers or unregisters); the node total is the sum over its series
+- `plexspaces_actor_spawn_total{tenant_id,namespace}` — lifetime spawn count
 
 All readable via `/api/v1/dashboard/metrics-table` or `/api/v1/dashboard/nodes` (includes `active_actors` per node in heartbeat data).
 
@@ -284,7 +281,7 @@ All readable via `/api/v1/dashboard/metrics-table` or `/api/v1/dashboard/nodes` 
 
 **Report columns explained** (virtual mode):
 - `requested_total` — every POST attempt (even if evicted and re-activated)
-- `live_at_peak` — maximum `plexspaces_node_active_actors` seen from the server
+- `live_at_peak` — maximum live actor count (the sum of `plexspaces_actor_active`) seen from the server
 - `live_at_end` — final server-reported active count
 - `evictions_detected` — `requested_total - live_at_end` (clamped to 0 if live ≥ requested)
 

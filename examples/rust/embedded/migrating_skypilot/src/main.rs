@@ -6,7 +6,7 @@
 
 use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::{Actor, ActorContext, BehaviorError, BehaviorType, RequestContextExt};
-use plexspaces_mailbox::Message;
+use plexspaces_channel::mailbox::Message;
 use plexspaces_node::NodeBuilder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -393,7 +393,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_skypilot_scheduler() {
-        let node = NodeBuilder::new("test-node").build_started().await;
+        let test_db = plexspaces_test_utils::test_db::TestDb::new();
+        let node = NodeBuilder::new("test-node")
+            .with_shared_db_connection_string(test_db.url())
+            .build_started()
+            .await;
 
         let ctx = plexspaces_actor::RequestContext::new_without_auth(
             "skypilot".to_string(),

@@ -137,6 +137,7 @@ enum BehaviorErrorCode {
   BEHAVIOR_ERROR_UNSUPPORTED_MESSAGE = 2;
   BEHAVIOR_ERROR_TRANSITION_FAILED = 3;
   BEHAVIOR_ERROR_PROCESSING_ERROR = 4;
+  BEHAVIOR_ERROR_INSTANCE_POISONED = 5; // Runtime instance can no longer run; the actor must restart
 }
 
 enum ActorIdErrorCode {

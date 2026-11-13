@@ -95,4 +95,4 @@ The test script exercises 5 phases:
 - [Architecture](../../../../docs/architecture.md)
 - [Detailed Design: Supervision](../../../../docs/detailed-design.md)
 - [Getting Started](../../../../docs/getting-started.md)
-- [Other Go Examples](../../README.md)
+- [Examples Gallery](../../../README.md)

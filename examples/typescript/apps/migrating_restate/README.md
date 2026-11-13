@@ -43,5 +43,4 @@ Restate provides **durable execution** with journaling: each step is journaled s
 
 ## References
 
-- [PLAN.md – migrating_restate](../../../../PLAN.md)
 - [Restate](https://restate.dev)

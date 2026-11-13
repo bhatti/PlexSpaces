@@ -1,6 +1,4 @@
-name = "python-parameter-server"
 version = "1.0.0"
-tenant_id = "default"
 seed_nodes = ["localhost:8091", "localhost:8094"]
 
 [supervisor]
@@ -25,4 +23,3 @@ name = "worker"
 actor_type = "Worker"
 restart = "permanent"
 shutdown_timeout_seconds = 5
-tenant_id = "default"

@@ -25,10 +25,9 @@
 //! (in `plexspaces-node`) wrap these as gRPC fallback.
 //!
 //! # Architecture
-//! Both types hold a `GrpcConnectionManager` and a `ServiceLocator` reference for
-//! node-address resolution. They do NOT own the address resolution logic — they call
-//! the same helpers that `ServiceLocatorImpl::get_actor_service_client` uses, so the
-//! ObjectRegistry → NodeRegistry lookup chain is DRY.
+//! The actor client resolves a node id to a dialable address (ObjectRegistry first, then
+//! NodeRegistry) and borrows the channel from the shared `GrpcConnectionManager`; the node
+//! client is given the address by SWIM and only needs the connection manager.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,7 +44,73 @@ use plexspaces_proto::node::v1::{
 };
 use plexspaces_service_traits::{ActorTransportClient, NodeTransportClient};
 
-use crate::service_locator_trait::ServiceLocator;
+use crate::actor_context::ObjectRegistry;
+use crate::grpc_connection_manager::GrpcConnectionManager;
+use crate::service_locator_trait::NodeRegistryTrait;
+use plexspaces_common::{dialable_node_address, RequestContext, RequestContextExt};
+
+/// A request a node makes for itself (membership, metrics): marked internal so the peer runs
+/// it in the system scope, which it grants only to the node-internal methods.
+pub fn internal_request<T>(message: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    crate::NodeCallKind::Internal.apply(request.metadata_mut());
+    request
+}
+
+/// A request a node makes on behalf of the caller of `ctx`: the peer runs it in the tenant and
+/// namespace of `ctx` (delegated by this node), or in the system scope when `ctx` is the
+/// system scope.
+pub fn scoped_request<T>(ctx: &RequestContext, message: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    crate::apply_request_context_to_grpc_metadata(ctx, request.metadata_mut());
+    request
+}
+
+/// Pooled `ActorService` channel to `node_id`.
+///
+/// The address comes from the node's ObjectRegistry entry, falling back to the NodeRegistry
+/// for nodes that only gossip membership. Both registries are optional so a locator that
+/// provisions only one of them can share this resolution.
+pub async fn actor_service_channel(
+    object_registry: Option<&dyn ObjectRegistry>,
+    node_registry: Option<&dyn NodeRegistryTrait>,
+    connections: &GrpcConnectionManager,
+    node_id: &str,
+) -> Result<crate::NodeChannel, Box<dyn std::error::Error + Send + Sync>> {
+    use plexspaces_proto::object_registry::v1::ObjectType;
+
+    // system-scope: resolving a node's address is node discovery, no tenant data.
+    let ctx = RequestContext::system_admin();
+    let registered = match object_registry {
+        Some(registry) => registry
+            .lookup_full(&ctx, ObjectType::ObjectTypeNode, node_id)
+            .await
+            .ok()
+            .flatten()
+            // A NODE row of a tenant is not a node: its address is never dialed.
+            .filter(crate::object_registrations::is_system_node_row),
+        None => None,
+    };
+    let node_address = match registered {
+        Some(registration) => dialable_node_address(&registration.grpc_address),
+        None => {
+            let node_registry = node_registry.ok_or_else(|| {
+                format!("Node not found: {node_id} (no ObjectRegistry or NodeRegistry)")
+            })?;
+            let registration = node_registry
+                .lookup_node(&ctx, node_id)
+                .await
+                .map_err(|e| format!("NodeRegistry lookup failed: {}", e))?
+                .ok_or_else(|| format!("Node not found: {}", node_id))?;
+            dialable_node_address(registration.node_address.trim())
+        }
+    };
+
+    connections
+        .get_actor_service_connection(node_id, &node_address)
+        .await
+        .map_err(|e| format!("Connection failed: {}", e).into())
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GrpcActorTransportClient
@@ -62,13 +127,24 @@ use crate::service_locator_trait::ServiceLocator;
 /// Constructed at node startup and registered via
 /// `InitializableServiceLocator::register_actor_transport_client()`.
 pub struct GrpcActorTransportClient {
-    service_locator: Arc<dyn ServiceLocator>,
+    object_registry: Arc<dyn ObjectRegistry>,
+    node_registry: Arc<dyn NodeRegistryTrait>,
+    connections: Arc<GrpcConnectionManager>,
 }
 
 impl GrpcActorTransportClient {
-    /// Create a new client backed by the given `ServiceLocator`.
-    pub fn new(service_locator: Arc<dyn ServiceLocator>) -> Self {
-        Self { service_locator }
+    /// Create a client that resolves nodes through the two registries and dials through
+    /// `connections`.
+    pub fn new(
+        object_registry: Arc<dyn ObjectRegistry>,
+        node_registry: Arc<dyn NodeRegistryTrait>,
+        connections: Arc<GrpcConnectionManager>,
+    ) -> Self {
+        Self {
+            object_registry,
+            node_registry,
+            connections,
+        }
     }
 }
 
@@ -79,14 +155,17 @@ impl ActorTransportClient for GrpcActorTransportClient {
         node_id: &str,
         request: tonic::Request<SendMessageRequest>,
     ) -> Result<tonic::Response<SendMessageResponse>, tonic::Status> {
-        let channel = self
-            .service_locator
-            .get_actor_service_client(node_id)
-            .await
+        let channel = actor_service_channel(
+            Some(self.object_registry.as_ref()),
+            Some(self.node_registry.as_ref()),
+            &self.connections,
+            node_id,
+        )
+        .await
             .map_err(|e| {
                 tonic::Status::unavailable(format!("Cannot connect to node '{}': {}", node_id, e))
             })?;
-        ActorServiceClient::new(channel).send_message(request).await
+        crate::grpc_client!(ActorServiceClient, channel).send_message(request).await
     }
 
     async fn ask_reply(
@@ -94,14 +173,17 @@ impl ActorTransportClient for GrpcActorTransportClient {
         node_id: &str,
         request: tonic::Request<AskReplyRequest>,
     ) -> Result<tonic::Response<AskReplyResponse>, tonic::Status> {
-        let channel = self
-            .service_locator
-            .get_actor_service_client(node_id)
-            .await
+        let channel = actor_service_channel(
+            Some(self.object_registry.as_ref()),
+            Some(self.node_registry.as_ref()),
+            &self.connections,
+            node_id,
+        )
+        .await
             .map_err(|e| {
                 tonic::Status::unavailable(format!("Cannot connect to node '{}': {}", node_id, e))
             })?;
-        ActorServiceClient::new(channel).ask_reply(request).await
+        crate::grpc_client!(ActorServiceClient, channel).ask_reply(request).await
     }
 }
 
@@ -115,27 +197,22 @@ impl ActorTransportClient for GrpcActorTransportClient {
 /// Used by the SWIM protocol (`NodeRegistry::direct_ping`, `indirect_ping`) and
 /// `NodeService::notify_disconnect` when no WS session exists for the target node.
 pub struct GrpcNodeTransportClient {
-    service_locator: Arc<dyn ServiceLocator>,
+    connections: Arc<GrpcConnectionManager>,
 }
 
 impl GrpcNodeTransportClient {
-    /// Create a new client backed by the given `ServiceLocator`.
-    pub fn new(service_locator: Arc<dyn ServiceLocator>) -> Self {
-        Self { service_locator }
+    /// Create a client that dials through `connections`.
+    pub fn new(connections: Arc<GrpcConnectionManager>) -> Self {
+        Self { connections }
     }
 
     async fn node_channel(
         &self,
         node_id: &str,
         address: &str,
-    ) -> Result<tonic::transport::Channel, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<crate::NodeChannel, Box<dyn std::error::Error + Send + Sync>> {
         use crate::grpc_connection_manager::ServiceType;
-        let conn_manager = self
-            .service_locator
-            .get_grpc_connection_manager()
-            .await
-            .ok_or("GrpcConnectionManager not available")?;
-        conn_manager
+        self.connections
             .get_connection(ServiceType::ServiceNameNodeService, node_id, address)
             .await
             .map_err(|e| format!("Failed to get channel for node '{}': {}", node_id, e).into())
@@ -152,8 +229,8 @@ impl NodeTransportClient for GrpcNodeTransportClient {
         timeout: Duration,
     ) -> Result<PingResponse, Box<dyn std::error::Error + Send + Sync>> {
         let channel = self.node_channel(node_id, address).await?;
-        let mut client = NodeServiceClient::new(channel);
-        let response = tokio::time::timeout(timeout, client.ping(tonic::Request::new(request)))
+        let mut client = crate::grpc_client!(NodeServiceClient, channel);
+        let response = tokio::time::timeout(timeout, client.ping(internal_request(request)))
             .await
             .map_err(|_| "Ping timeout")?
             .map_err(|e| format!("Ping to '{}' failed: {}", node_id, e))?;
@@ -168,11 +245,15 @@ impl NodeTransportClient for GrpcNodeTransportClient {
         timeout: Duration,
     ) -> Result<PingReqResponse, Box<dyn std::error::Error + Send + Sync>> {
         let channel = self.node_channel(node_id, address).await?;
-        let mut client = NodeServiceClient::new(channel);
-        let response = tokio::time::timeout(timeout, client.ping_req(tonic::Request::new(request)))
+        let mut client = crate::grpc_client!(NodeServiceClient, channel);
+        let response = tokio::time::timeout(timeout, client.ping_req(internal_request(request)))
             .await
             .map_err(|_| "PingReq timeout")?
-            .map_err(|e| format!("PingReq to '{}' failed: {}", node_id, e))?;
+            // Keeps the gRPC code (as a `tonic::Status`) so the failure detector can tell an
+            // intermediary that cannot probe (`Unimplemented`) from one that failed.
+            .map_err(|e| {
+                tonic::Status::new(e.code(), format!("PingReq to '{}' failed: {}", node_id, e.message()))
+            })?;
         Ok(response.into_inner())
     }
 
@@ -184,10 +265,10 @@ impl NodeTransportClient for GrpcNodeTransportClient {
         timeout: Duration,
     ) -> Result<SyncMembershipResponse, Box<dyn std::error::Error + Send + Sync>> {
         let channel = self.node_channel(node_id, address).await?;
-        let mut client = NodeServiceClient::new(channel);
+        let mut client = crate::grpc_client!(NodeServiceClient, channel);
         let response = tokio::time::timeout(
             timeout,
-            client.sync_membership(tonic::Request::new(request)),
+            client.sync_membership(internal_request(request)),
         )
         .await
         .map_err(|_| "SyncMembership timeout")?

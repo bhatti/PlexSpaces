@@ -220,8 +220,8 @@ message Step {
   // Step ID to run on error (compensation/saga)
   string on_error = 7 [(buf.validate.field).string.max_len = 255];
 
-  // Type-specific configuration (JSON)
-  google.protobuf.Struct config = 8;
+  // Type-specific configuration (any JSON value)
+  google.protobuf.Value config = 8;
 }
 
 // Step types (simplified)
@@ -289,11 +289,11 @@ message WorkflowExecution {
     (buf.validate.field).string.max_len = 255
   ];
 
-  // Initial workflow input
-  google.protobuf.Struct input = 6;
+  // Initial workflow input (any JSON value; unset = no input)
+  google.protobuf.Value input = 6;
 
-  // Final workflow output (if completed)
-  google.protobuf.Struct output = 7 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Final workflow output (any JSON value, if completed)
+  google.protobuf.Value output = 7 [(google.api.field_behavior) = OUTPUT_ONLY];
 
   // Error message (if failed)
   string error = 8 [
@@ -324,6 +324,16 @@ message WorkflowExecution {
 
   // Last heartbeat timestamp (set by update_heartbeat, tracks node liveness)
   optional google.protobuf.Timestamp last_heartbeat = 15 [(google.api.field_behavior) = OUTPUT_ONLY];
+
+  // Times a node took this execution over from a dead or silent owner without the run living
+  // past its backoff since (the claim increments it; a heartbeat that arrives after
+  // `not_before`, or a graceful release, resets it). A runner fails the execution once the
+  // count reaches its `max_resume_attempts` (the reason is in `error`).
+  uint32 resume_attempts = 16 [(google.api.field_behavior) = OUTPUT_ONLY];
+
+  // Earliest time the execution may be claimed again (set by a claim: now + the retry delay).
+  // Unset when the execution is not backed off. Compared with the storage's own clock.
+  optional google.protobuf.Timestamp not_before = 17 [(google.api.field_behavior) = OUTPUT_ONLY];
 }
 
 // Execution status
@@ -360,11 +370,11 @@ message StepExecution {
   // Step status
   StepStatus status = 4;
 
-  // Step input
-  google.protobuf.Struct input = 5;
+  // Step input (any JSON value)
+  google.protobuf.Value input = 5;
 
-  // Step output
-  google.protobuf.Struct output = 6;
+  // Step output (any JSON value)
+  google.protobuf.Value output = 6;
 
   // Error message (if failed)
   string error = 7 [(buf.validate.field).string.max_len = 2048];
@@ -418,6 +428,9 @@ enum WorkflowError {
 
   // Concurrent update conflict (optimistic locking failure)
   WORKFLOW_ERROR_CONCURRENT_UPDATE = 6;
+
+  // Caller's tenant/namespace scope is missing, malformed or not allowed
+  WORKFLOW_ERROR_PERMISSION_DENIED = 7;
 }
 
 // ==================== gRPC Service with REST API ====================
@@ -595,17 +608,29 @@ message GetDefinitionResponse {
   WorkflowDefinition definition = 2;
 }
 
+// Keyset paging (owner decision 2026-11-04, same convention as object_registry.proto):
+// `page_size` 0 = server default, values above the server maximum are clamped, a negative
+// value is rejected; `page_token` is empty for the first page and otherwise the
+// `next_page_token` of the previous response. A response with an empty `next_page_token` is the
+// last page; a page can hold fewer items than `page_size` while `next_page_token` is set (a
+// backend may stop a read early), so a client follows the token, never the page length. A token
+// is bound to the caller's tenant and namespace ONLY (not to the list it came from): it is
+// validated for each query and a token that does not fit it, or names another scope, is
+// INVALID_ARGUMENT. The `max_len` of every token is the workflow storage
+// bound (`MAX_PAGE_TOKEN_LEN` in crates/workflow/src/storage/paging.rs). There is no total
+// count: a keyset page cannot know it without a second query.
 message ListDefinitionsRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  plexspaces.common.v1.PageRequest page = 2;
-  map<string, string> label_filter = 3;
-  string name_prefix = 4 [(buf.validate.field).string.max_len = 255];
+  map<string, string> label_filter = 2;
+  string name_prefix = 3 [(buf.validate.field).string.max_len = 255];
+  int32 page_size = 4 [(buf.validate.field).int32 = {gte: 0}];
+  string page_token = 5 [(buf.validate.field).string.max_len = 9193];
 }
 
 message ListDefinitionsResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   repeated WorkflowDefinition definitions = 2 [(buf.validate.field).repeated.max_items = 10000];
-  plexspaces.common.v1.PageResponse page = 3;
+  string next_page_token = 3 [(buf.validate.field).string.max_len = 9193];
 }
 
 message UpdateDefinitionRequest {
@@ -642,7 +667,7 @@ message StartExecutionRequest {
     }
   ];
   string definition_version = 3 [(buf.validate.field).string.max_len = 64]; // Empty = latest version
-  google.protobuf.Struct input = 4;
+  google.protobuf.Value input = 4; // Any JSON value; unset = {}
   string execution_id = 5 [(buf.validate.field).string.max_len = 255]; // Optional - auto-generate if empty
   map<string, string> labels = 6;
 }
@@ -668,20 +693,26 @@ message GetExecutionResponse {
   WorkflowExecution execution = 2;
 }
 
+// Paging as for ListDefinitionsRequest. `definition_id` is a filter of the storage query (not
+// applied to a page after it is read), so every page but the last is full and a token never
+// accompanies an empty page that the filter caused, except when the storage's per-call read
+// cap is hit (DynamoDB: the page is then short but carries a cursor). `definition_id` must
+// not contain a byte below '#' (control characters, space, '!', '"') or '#': INVALID_ARGUMENT.
 message ListExecutionsRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  plexspaces.common.v1.PageRequest page = 2;
-  string definition_id = 3 [(buf.validate.field).string.max_len = 255];
-  ExecutionStatus status = 4;
-  map<string, string> label_filter = 5;
-  google.protobuf.Timestamp started_after = 6;
-  google.protobuf.Timestamp started_before = 7;
+  string definition_id = 2 [(buf.validate.field).string.max_len = 255];
+  ExecutionStatus status = 3;
+  map<string, string> label_filter = 4;
+  google.protobuf.Timestamp started_after = 5;
+  google.protobuf.Timestamp started_before = 6;
+  int32 page_size = 7 [(buf.validate.field).int32 = {gte: 0}];
+  string page_token = 8 [(buf.validate.field).string.max_len = 9193];
 }
 
 message ListExecutionsResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   repeated WorkflowExecution executions = 2 [(buf.validate.field).repeated.max_items = 10000];
-  plexspaces.common.v1.PageResponse page = 3;
+  string next_page_token = 3 [(buf.validate.field).string.max_len = 9193];
 }
 
 message CancelExecutionRequest {
@@ -747,11 +778,13 @@ message GetStepExecutionsRequest {
       max_len: 255
     }
   ];
-  plexspaces.common.v1.PageRequest page = 3;
+  int32 page_size = 3 [(buf.validate.field).int32 = {gte: 0}];
+  string page_token = 4 [(buf.validate.field).string.max_len = 9193];
 }
 
+// Paging as for ListDefinitionsRequest; steps come oldest first.
 message GetStepExecutionsResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   repeated StepExecution step_executions = 2 [(buf.validate.field).repeated.max_items = 10000];
-  plexspaces.common.v1.PageResponse page = 3;
+  string next_page_token = 3 [(buf.validate.field).string.max_len = 9193];
 }

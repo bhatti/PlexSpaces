@@ -3,14 +3,11 @@
 //
 // Tests for VM Health Monitoring
 
-use plexspaces_common::skip_if_unavailable;
-use plexspaces_common::test_helpers::firecracker_available;
 use plexspaces_firecracker::health::{HealthStatus, VmHealthMonitor};
 use plexspaces_firecracker::{FirecrackerVm, VmConfig};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
-use tokio::time::sleep;
 
 #[tokio::test]
 async fn test_health_monitor_creation() {
@@ -26,8 +23,8 @@ async fn test_health_monitor_creation() {
     let vm_arc = Arc::new(RwLock::new(vm));
 
     let monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
-    assert_eq!(monitor.consecutive_failures().await, 0);
     assert_eq!(monitor.check_interval(), Duration::from_secs(5));
+    assert!(!monitor.is_monitoring().await);
 }
 
 #[tokio::test]
@@ -43,7 +40,7 @@ async fn test_health_check_healthy_vm() {
     let vm = FirecrackerVm::create(config).await.unwrap();
     let vm_arc = Arc::new(RwLock::new(vm));
 
-    let mut monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
+    let monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
 
     // VM in Created state (not running) should be unhealthy
     let status = monitor.check_health().await;
@@ -54,10 +51,9 @@ async fn test_health_check_healthy_vm() {
 }
 
 #[tokio::test]
+#[ignore = "requires firecracker + /dev/kvm"]
 async fn test_health_check_running_vm() {
-    skip_if_unavailable!(firecracker_available(), "Firecracker");
     // Test: Health check on running VM should return Healthy
-    // This test requires Firecracker binary
     let config = VmConfig {
         vm_id: ulid::Ulid::new().to_string(),
         vcpu_count: 1,
@@ -78,14 +74,10 @@ async fn test_health_check_running_vm() {
 
     let vm_arc = Arc::new(RwLock::new(vm));
 
-    let mut monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
+    let monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
 
     // Running VM should be healthy
-    let status = monitor.check_health().await;
-    // Note: This will only be Healthy if API is actually responsive
-    // In test environment without Firecracker, it may be Unhealthy
-    // That's OK - the test verifies the check runs without panicking
-    let _ = status;
+    assert_eq!(monitor.check_health().await, HealthStatus::Healthy);
 }
 
 #[tokio::test]
@@ -101,7 +93,7 @@ async fn test_health_check_process_dead() {
     let vm = FirecrackerVm::create(config).await.unwrap();
     let vm_arc = Arc::new(RwLock::new(vm));
 
-    let mut monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
+    let monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
 
     // Simulate process death (would need to actually kill process in real test)
     // For now, just test that monitor handles missing process
@@ -125,38 +117,12 @@ async fn test_health_check_api_unresponsive() {
     let vm = FirecrackerVm::create(config).await.unwrap();
     let vm_arc = Arc::new(RwLock::new(vm));
 
-    let mut monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
+    let monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
 
     // API should be unresponsive (socket doesn't exist)
     let status = monitor.check_health().await;
     // Should detect API is unresponsive
     assert!(matches!(status, HealthStatus::Unhealthy(_)));
-}
-
-#[tokio::test]
-async fn test_health_check_consecutive_failures() {
-    // Test: Monitor should track consecutive failures
-    let config = VmConfig {
-        vm_id: ulid::Ulid::new().to_string(),
-        vcpu_count: 1,
-        mem_size_mib: 256,
-        ..Default::default()
-    };
-
-    let vm = FirecrackerVm::create(config).await.unwrap();
-    let vm_arc = Arc::new(RwLock::new(vm));
-
-    let mut monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(5));
-
-    // Initial state
-    assert_eq!(monitor.consecutive_failures().await, 0);
-
-    // First check (VM not running - Created state doesn't increment counter)
-    monitor.check_health().await;
-    // Created state doesn't increment, so still 0
-
-    // Test that failures are tracked when API is unresponsive
-    // (would need actual failure scenario to test increment)
 }
 
 #[tokio::test]
@@ -173,13 +139,30 @@ async fn test_health_monitor_start_stop() {
     let vm_arc = Arc::new(RwLock::new(vm));
 
     let mut monitor = VmHealthMonitor::new(vm_arc.clone(), Duration::from_secs(1));
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    monitor
+        .set_health_event_callback(Arc::new(move |event| {
+            let events_tx = events_tx.clone();
+            Box::pin(async move {
+                let _ = events_tx.send(event);
+            })
+        }))
+        .await;
+
+    // Time is paused once the VM exists, so the monitor's interval elapses on virtual time.
+    tokio::time::pause();
 
     // Start monitoring (spawns background task)
     monitor.start_monitoring().await.unwrap();
     assert!(monitor.is_monitoring().await);
 
-    // Wait a bit for health checks to run
-    sleep(Duration::from_millis(1500)).await;
+    // The first check reports its status as a change from none: a check has run.
+    let first = tokio::time::timeout(Duration::from_secs(30), events_rx.recv())
+        .await
+        .expect("a health check runs within the hang guard")
+        .expect("the monitor is still running");
+    assert!(first.previous_status.is_none());
+    assert!(matches!(first.status, HealthStatus::Unhealthy(_)), "a VM that was never booted is not healthy");
 
     // Stop monitoring
     monitor.stop().await.unwrap();

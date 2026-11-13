@@ -74,27 +74,21 @@
 //! - [`ActorHandle`]: Handle for checked-out workers (returned to caller)
 //!
 //! ## Dependencies
-//! This crate depends on:
-//! - [`plexspaces_proto`]: Protocol buffer definitions (PoolConfig, PoolMetrics, etc.)
-//! - [`plexspaces_channel`]: MPSC channel for checkout queue
-//! - [`plexspaces_actor`]: Actor abstraction for workers
-//! - [`plexspaces_supervisor`]: Supervisor for worker lifecycle management
-//! - [`plexspaces_core`]: Common types and errors
-//! - [`tokio`]: Async runtime for background tasks
+//! - [`plexspaces_proto`]: `PoolConfig`, `PoolMetrics` and related messages
+//! - [`plexspaces_service_traits`]: the `ElasticPoolService` trait that `PoolRegistry` implements
+//! - [`tokio`]: async runtime for the auto-scaler task
 //!
 //! ## Dependents
-//! This crate is used by:
-//! - **Order-Processing Example**: Pool of payment service clients
-//! - **Database Pools**: Manage expensive DB connections
-//! - **HTTP Client Pools**: Reuse HTTP/2 connections
-//! - **gRPC Client Pools**: Maintain open gRPC channels
+//! `PoolRegistry` implements `ElasticPoolService`, the interface the WASM host's pool functions
+//! use. TODO(node pass): the node does not yet create a `PoolRegistry` and register it on the
+//! service locator, so no running node serves pools today.
 //!
 //! ## Examples
 //!
 //! ### Basic Usage (Database Connection Pool)
 //! ```rust,no_run
 //! # use plexspaces_elastic_pool::*;
-//! # use plexspaces_proto::pool::v1::*;
+//! # use plexspaces_proto::pool::v1::{PoolConfig, ScalingPolicy};
 //! # async fn example() -> Result<(), ElasticPoolError> {
 //! // Configure pool for database connections
 //! let config = PoolConfig {
@@ -125,7 +119,7 @@
 //! ### Auto-Scaling Behavior
 //! ```rust,no_run
 //! # use plexspaces_elastic_pool::*;
-//! # use plexspaces_proto::pool::v1::*;
+//! # use plexspaces_proto::pool::v1::{PoolConfig, ScalingPolicy};
 //! # use plexspaces_proto::pool::v1::scaling_policy::Strategy;
 //! # async fn example() -> Result<(), ElasticPoolError> {
 //! // Configure aggressive scaling
@@ -227,16 +221,25 @@
 //! - **Custom**: User-defined scaling function (advanced)
 //!
 //! ### Load Calculation
+//! ```text
+//! load = min(1.0, (busy_workers + waiting_requests) / total_workers)
 //! ```
-//! load = (busy_workers + waiting_requests) / total_workers
-//! ```
-//! - load > 0.8 → Scale up
-//! - load < 0.3 → Scale down
-//! - Smoothed over time windows (1m, 5m) to prevent thrashing
+//! `PoolMetrics.current_load` and both thresholds use this unitless `0.0..=1.0` ratio
+//! (not a percentage).
+//! - load > `scaling_threshold` (default 0.8, strict) → Scale up, never above `max_size`
+//! - load < `scale_down_threshold` (default 0.3, strict) → Scale down, never below `min_size`
 //!
 //! ### Cooldown Mechanism
-//! After scaling event, wait cooldown period before next scaling decision.
-//! This prevents rapid oscillation between scaling up/down.
+//! After a scaling event, no further event in the same direction happens until
+//! `ScalingPolicy.cooldown` (default 30s) has elapsed. This prevents rapid oscillation.
+//! `scaling_check_interval` (default 10s) and `cooldown` are protobuf durations converted
+//! with seconds and nanos; negative values are rejected with `InvalidConfig` and the
+//! interval is clamped to at least [`MIN_SCALING_INTERVAL`]. A `max_scale_step` of 0 means
+//! the default step limit of 10.
+//!
+//! ### Lifecycle
+//! [`ElasticPool`] is a cheap clonable handle. The auto-scaler task stops when the last
+//! handle is dropped or when [`ElasticPool::delete`] is awaited, never earlier.
 //!
 //! ## Testing
 //! ```bash
@@ -245,9 +248,6 @@
 //!
 //! # Check coverage
 //! cargo tarpaulin -p plexspaces-elastic-pool
-//!
-//! # Run examples
-//! cargo run --example db_pool
 //! ```
 //!
 //! ## Performance Characteristics

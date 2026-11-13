@@ -11,7 +11,8 @@
 #[cfg(feature = "component-model")]
 mod tests {
     use async_trait::async_trait;
-    use plexspaces_actor::{ActorId, ElasticPoolService, PoolServiceError};
+    use plexspaces_actor::{ActorId};
+    use plexspaces_service_traits::elastic_pool::{ElasticPoolService, PoolServiceError};
     use plexspaces_proto::pool::v1::{ActorHandle, PoolConfig, PoolMetrics};
     use plexspaces_wasm_runtime::simple_component_host::plexspaces::actor::host_pool::Host;
     use plexspaces_wasm_runtime::simple_component_host::SimpleHostImpl;

@@ -36,7 +36,7 @@ class TestWsThinClientOptions:
         opts = WsThinClientOptions(ws_url="ws://localhost:8091/ws")
         assert opts.jwt_token is None
         assert opts.node_id is None
-        assert opts.tenant == "default"
+        assert opts.tenant is None
         assert opts.namespace == "default"
 
 

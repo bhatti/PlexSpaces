@@ -26,59 +26,6 @@ use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectRegistration, Ob
 use prost_types::Timestamp;
 use std::time::SystemTime;
 
-/// Register a node in object-registry
-///
-/// ## Arguments
-/// * `object_registry` - ObjectRegistry instance
-/// * `ctx` - RequestContext for tenant isolation
-/// * `node_id` - Node identifier
-/// * `grpc_address` - Node's gRPC address (e.g., "http://127.0.0.1:8000")
-/// * `cluster_name` - Optional cluster name
-///
-/// ## Returns
-/// Result indicating success or failure
-pub async fn register_node(
-    object_registry: &dyn plexspaces_actor::ObjectRegistry,
-    ctx: &RequestContext,
-    node_id: &str,
-    grpc_address: &str,
-    cluster_name: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    let timestamp = Timestamp {
-        seconds: now.as_secs() as i64,
-        nanos: now.subsec_nanos() as i32,
-    };
-
-    let registration = ObjectRegistration {
-        object_type: ObjectType::ObjectTypeNode as i32,
-        object_id: node_id.to_string(), // Use node_id directly, no "_node@" prefix needed
-        object_name: format!("Node {}", node_id),
-        node_id: node_id.to_string(),
-        grpc_address: grpc_address.to_string(),
-        object_category: "Node".to_string(),
-        tenant_id: ctx.tenant_id().to_string(),
-        namespace: ctx.namespace().to_string(),
-        health_status: HealthStatus::HealthStatusHealthy as i32,
-        created_at: Some(timestamp),
-        updated_at: Some(timestamp),
-        labels: cluster_name
-            .map(|c| vec![c.to_string()])
-            .unwrap_or_default(),
-        ..Default::default()
-    };
-
-    object_registry
-        .register(ctx, registration)
-        .await
-        .map_err(|e| {
-            Box::new(std::io::Error::other(e.to_string()))
-                as Box<dyn std::error::Error + Send + Sync>
-        })
-}
-
 /// Register a workflow in object-registry
 ///
 /// ## Arguments
@@ -92,7 +39,7 @@ pub async fn register_node(
 /// ## Returns
 /// Result indicating success or failure
 pub async fn register_workflow(
-    object_registry: &plexspaces_object_registry::ObjectRegistry,
+    object_registry: &plexspaces_actor::object_registry::ObjectRegistryImpl,
     ctx: &RequestContext,
     workflow_id: &str,
     definition_id: &str,
@@ -141,17 +88,17 @@ pub async fn register_workflow(
 /// ## Returns
 /// Vector of ObjectRegistration for all nodes that have this application
 pub async fn discover_application_nodes(
-    object_registry: &plexspaces_object_registry::ObjectRegistry,
+    object_registry: &plexspaces_actor::object_registry::ObjectRegistryImpl,
     ctx: &RequestContext,
     app_name: &str,
 ) -> Result<Vec<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
     let registrations = object_registry
         .discover(
             ctx,
-            plexspaces_object_registry::DiscoverOptions {
+            plexspaces_actor::DiscoverOptions {
                 object_type: Some(ObjectType::ObjectTypeApplication),
                 object_category: Some(app_name.to_string()),
-                limit: 1000,
+                limit: plexspaces_common::MAX_PAGE_SIZE,
                 ..Default::default()
             },
         )
@@ -174,17 +121,17 @@ pub async fn discover_application_nodes(
 /// ## Returns
 /// Vector of ObjectRegistration for all nodes that have workflows with this definition
 pub async fn discover_workflow_nodes(
-    object_registry: &plexspaces_object_registry::ObjectRegistry,
+    object_registry: &plexspaces_actor::object_registry::ObjectRegistryImpl,
     ctx: &RequestContext,
     definition_id: &str,
 ) -> Result<Vec<ObjectRegistration>, Box<dyn std::error::Error + Send + Sync>> {
     let registrations = object_registry
         .discover(
             ctx,
-            plexspaces_object_registry::DiscoverOptions {
+            plexspaces_actor::DiscoverOptions {
                 object_type: Some(ObjectType::ObjectTypeWorkflow),
                 object_category: Some(definition_id.to_string()),
-                limit: 1000,
+                limit: plexspaces_common::MAX_PAGE_SIZE,
                 ..Default::default()
             },
         )

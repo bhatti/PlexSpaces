@@ -77,19 +77,31 @@ class ReminderRegistration(betterproto.Message):
     """Unique name for this reminder within the actor"""
 
     interval: timedelta = betterproto.message_field(3)
-    """How often the reminder fires"""
+    """
+    How often the reminder fires. Registration rejects zero and anything above the proto
+     Duration maximum (315,576,000,000 s); a missing interval makes a one-shot reminder.
+    """
 
     first_fire_time: datetime = betterproto.message_field(4)
-    """When to fire for the first time"""
+    """
+    When to fire for the first time (a time in the past fires at once). Fire times have
+     millisecond resolution.
+    """
 
     callback_data: bytes = betterproto.bytes_field(5)
     """Optional data passed to reminder callback"""
 
-    persist_across_activations: bool = betterproto.bool_field(6)
-    """If true, reminder persists across actor deactivation/reactivation"""
-
-    max_occurrences: int = betterproto.int32_field(7)
+    max_occurrences: int = betterproto.int32_field(6)
     """Maximum number of times to fire (0 = infinite)"""
+
+    tenant_id: str = betterproto.string_field(7)
+    """
+    Tenant of the owning actor. The node-level reminder dispatcher scans due reminders across
+     all scopes and uses this to act on each one under its own tenant.
+    """
+
+    namespace: str = betterproto.string_field(8)
+    """Namespace of the owning actor (see tenant_id)"""
 
 
 @dataclass(eq=False, repr=False)
@@ -120,6 +132,15 @@ class ReminderState(betterproto.Message):
 
     is_active: bool = betterproto.bool_field(5)
     """Is this reminder currently active"""
+
+    delivery_attempts: int = betterproto.uint32_field(6)
+    """
+    Delivery attempts since the last successful delivery. The dispatcher's lease claim counts
+     an attempt before sending and a successful delivery resets it to 0, so it is the number of
+     consecutive failed or unfinished attempts. It sets the next retry delay (exponential, capped)
+     and, at the attempt limit, retires the reminder. Runtime state, not user intent: it is not
+     part of the registration.
+    """
 
 
 @dataclass(eq=False, repr=False)

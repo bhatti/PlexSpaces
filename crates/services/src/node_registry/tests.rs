@@ -1,0 +1,1906 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+//
+// This file is part of PlexSpaces.
+//
+// PlexSpaces is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// PlexSpaces is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
+
+//! Tests of the node registry: registration and lookup, listing, SWIM integration, probe
+//! reconciliation and configuration from the proto.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use prost_types::Timestamp;
+
+use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
+use plexspaces_actor::{NodeRegistryTrait, RequestContext, RequestContextExt};
+use plexspaces_common::{Clock as _, ManualClock, SystemClock};
+use plexspaces_proto::common::v1::Metadata as CommonMetadata;
+use plexspaces_proto::node::v1::{NodeRegistration, PingResponse};
+use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
+
+use super::config::{
+    NodeRegistryConfig, DEFAULT_ACTIVE_NODE_WINDOW, DEFAULT_CACHE_TTL_SECONDS, MAX_PROBE_AGE,
+    SWIM_NODE_TYPE_KEY, SWIM_NODE_TYPE_THIN,
+};
+use super::registry::NodeRegistry;
+use super::swim::{NodeState, SwimMember};
+
+    async fn create_test_node_registry() -> NodeRegistry {
+        let object_repo = Arc::new(
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+                .await
+                .unwrap(),
+        );
+        let object_registry = Arc::new(ObjectRegistryImpl::new(object_repo));
+        let mut config = NodeRegistryConfig::default();
+        config.gossip_enabled = false; // Disable for unit tests
+        config.use_shared_db = false;
+
+        NodeRegistry::new(
+            object_registry,
+            "test-node".to_string(),
+            "localhost:8000".to_string(),
+            config,
+            None,
+            Arc::new(SystemClock),
+        )
+    }
+
+    async fn create_test_node_registry_with_db() -> NodeRegistry {
+        let object_repo = Arc::new(
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+                .await
+                .unwrap(),
+        );
+        let object_registry = Arc::new(ObjectRegistryImpl::new(object_repo));
+        let mut config = NodeRegistryConfig::default();
+        config.gossip_enabled = false;
+        config.use_shared_db = true;
+        config.db_max_attempts = 3; // Fewer retries for tests
+        config.db_backoff_base = Duration::from_millis(10);
+        config.db_backoff_cap = Duration::from_millis(100);
+
+        NodeRegistry::new(
+            object_registry,
+            "test-node".to_string(),
+            "localhost:8000".to_string(),
+            config,
+            None,
+            Arc::new(SystemClock),
+        )
+    }
+
+    /// A registry whose object registry and node registry both read `clock`.
+    async fn create_test_node_registry_with_clock(clock: &Arc<ManualClock>) -> NodeRegistry {
+        let object_repo = Arc::new(
+            SqliteObjectRegistryRepository::new(":memory:", clock.clone())
+                .await
+                .unwrap(),
+        );
+        let object_registry = Arc::new(ObjectRegistryImpl::new(object_repo));
+        let mut config = NodeRegistryConfig::default();
+        config.gossip_enabled = false;
+        config.use_shared_db = false;
+        NodeRegistry::new(
+            object_registry,
+            "test-node".to_string(),
+            "localhost:8000".to_string(),
+            config,
+            None,
+            clock.clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn heartbeats_are_stamped_from_the_injected_clock() {
+        let clock = Arc::new(ManualClock::at(1_700_000_123_456));
+        assert_eq!(
+            NodeRegistry::now_timestamp(clock.as_ref()),
+            Timestamp { seconds: 1_700_000_123, nanos: 456_000_000 }
+        );
+
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(NodeRegistry::now_timestamp(clock.as_ref()).seconds, 1_700_000_125);
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_is_within_the_window_up_to_and_including_its_length() {
+        let clock = Arc::new(ManualClock::new());
+        let registry = create_test_node_registry_with_clock(&clock).await;
+        let window = Duration::from_secs(60);
+        let aged = |age_secs: i64| Timestamp {
+            seconds: clock.now_ms() / 1000 - age_secs,
+            nanos: 0,
+        };
+
+        assert!(registry.timestamp_within_age(Some(&aged(60)), window), "exactly the window");
+        assert!(!registry.timestamp_within_age(Some(&aged(61)), window), "past the window");
+        assert!(registry.timestamp_within_age(Some(&aged(-5)), window), "ahead of the clock");
+        assert!(!registry.timestamp_within_age(None, window), "no heartbeat");
+
+        let before = aged(59);
+        assert!(registry.timestamp_within_age(Some(&before), window));
+        clock.advance(Duration::from_secs(2));
+        assert!(!registry.timestamp_within_age(Some(&before), window), "the clock moved on");
+    }
+
+    #[tokio::test]
+    async fn test_register_and_lookup_node() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        let node_reg = NodeRegistration {
+            node_id: "node-1".to_string(),
+            node_address: "http://localhost:8001".to_string(),
+            ..Default::default()
+        };
+
+        registry
+            .register_node(&ctx, node_reg.clone())
+            .await
+            .unwrap();
+
+        let result = registry.lookup_node(&ctx, "node-1").await.unwrap();
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().node_id, "node-1");
+    }
+
+    #[tokio::test]
+    async fn test_lookup_node_by_address_collapses_loopback_aliases() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "node-loopback".to_string(),
+                    node_address: "http://0.0.0.0:8002".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let result = registry
+            .lookup_node(&ctx, "http://localhost:8002")
+            .await
+            .unwrap()
+            .expect("address lookup should resolve canonical loopback alias");
+        assert_eq!(result.node_id, "node-loopback");
+    }
+
+    #[tokio::test]
+    async fn test_register_node_upserts_unknown_seed_to_concrete_node_in_local_state() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::new_without_auth(String::new(), "heat".to_string()).with_admin(true);
+
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "_unknown_seed".to_string(),
+                    node_address: "http://localhost:8116".to_string(),
+                    capabilities: HashMap::from([("cluster".to_string(), "heat".to_string())]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "node-concrete".to_string(),
+                    node_address: "http://0.0.0.0:8116".to_string(),
+                    capabilities: HashMap::from([("cluster".to_string(), "heat".to_string())]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let by_id = registry
+            .lookup_node(&ctx, "node-concrete")
+            .await
+            .unwrap()
+            .expect("concrete node should remain registered");
+        assert_eq!(by_id.node_address, "http://0.0.0.0:8116");
+
+        assert!(
+            registry
+                .lookup_node(&ctx, "_unknown_seed")
+                .await
+                .unwrap()
+                .is_none(),
+            "placeholder identity should be removed once a concrete node claims the address"
+        );
+
+        let by_address = registry
+            .lookup_node(&ctx, "http://localhost:8116")
+            .await
+            .unwrap()
+            .expect("address lookup should resolve to the concrete node");
+        assert_eq!(by_address.node_id, "node-concrete");
+
+        let (nodes, _) = registry
+            .list_nodes(&ctx, Some("heat"), 100, "")
+            .await
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].node_id, "node-concrete");
+    }
+
+    #[test]
+    fn test_cluster_label_prefers_the_reported_cluster_then_the_local_one() {
+        let cases = [
+            ("remote", "local", "remote"),
+            ("remote", "", "remote"),
+            ("", "local", "local"),
+            ("", "", ""),
+        ];
+        for (remote, local, expected) in cases {
+            assert_eq!(
+                NodeRegistry::cluster_label_for(remote, local),
+                expected,
+                "remote={remote:?} local={local:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_to_node_registration_preserves_metadata_labels() {
+        let registration = NodeRegistry::to_node_registration(&ObjectRegistration {
+            object_id: "node-labeled".to_string(),
+            grpc_address: "http://localhost:8119".to_string(),
+            capabilities: vec!["cluster".to_string(), "gpu".to_string()],
+            metadata: Some(CommonMetadata {
+                labels: HashMap::from([
+                    ("cluster".to_string(), "heat".to_string()),
+                    ("rack".to_string(), "r1".to_string()),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            registration.capabilities.get("cluster"),
+            Some(&"heat".to_string())
+        );
+        assert_eq!(
+            registration.capabilities.get("rack"),
+            Some(&"r1".to_string())
+        );
+        assert_eq!(
+            registration.capabilities.get("gpu"),
+            Some(&"true".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_all_nodes_pages_through_every_registration() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+        for i in 0..5 {
+            registry
+                .register_node(
+                    &ctx,
+                    NodeRegistration {
+                        node_id: format!("node-{}", i),
+                        node_address: format!("http://localhost:800{}", i),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let (first_page, token) = registry.list_nodes(&ctx, None, 2, "").await.unwrap();
+        assert_eq!(first_page.len(), 2);
+        assert!(!token.is_empty(), "more nodes follow the first page");
+
+        let all = super::lookup::list_all_nodes(&registry, &ctx, 2).await.unwrap();
+        let ids: Vec<&str> = all.iter().map(|node| node.node_id.as_str()).collect();
+        assert_eq!(ids, ["node-0", "node-1", "node-2", "node-3", "node-4"]);
+
+        let (last_page, token) = registry.list_nodes(&ctx, None, 10, "node-3").await.unwrap();
+        assert_eq!(last_page.len(), 1);
+        assert!(token.is_empty(), "the last page has no continuation");
+    }
+
+    #[tokio::test]
+    async fn test_unregister_node() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        let node_reg = NodeRegistration {
+            node_id: "node-2".to_string(),
+            node_address: "http://localhost:8002".to_string(),
+            ..Default::default()
+        };
+
+        registry.register_node(&ctx, node_reg).await.unwrap();
+        registry.unregister_node(&ctx, "node-2").await.unwrap();
+
+        let result = registry.lookup_node(&ctx, "node-2").await.unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_list_nodes() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        for i in 0..3 {
+            let node_reg = NodeRegistration {
+                node_id: format!("node-{}", i),
+                node_address: format!("http://localhost:800{}", i),
+                ..Default::default()
+            };
+            registry.register_node(&ctx, node_reg).await.unwrap();
+        }
+
+        let (nodes, _token) = registry.list_nodes(&ctx, None, 10, "").await.unwrap();
+        assert_eq!(nodes.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        let node_reg = NodeRegistration {
+            node_id: "node-heartbeat".to_string(),
+            node_address: "http://localhost:8099".to_string(),
+            ..Default::default()
+        };
+
+        registry.register_node(&ctx, node_reg).await.unwrap();
+        registry
+            .send_heartbeat(&ctx, "node-heartbeat", None)
+            .await
+            .unwrap();
+
+        let result = registry.lookup_node(&ctx, "node-heartbeat").await.unwrap();
+        assert!(result.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_list_nodes_includes_recent_object_registry_entries() {
+        let registry = create_test_node_registry_with_db().await;
+        let ctx =
+            RequestContext::new_without_auth(String::new(), "heat".to_string()).with_admin(true);
+        let timestamp = Timestamp {
+            seconds: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
+            nanos: 0,
+        };
+
+        registry
+            .object_registry
+            .register(
+                &ctx,
+                ObjectRegistration {
+                    object_type: ObjectType::ObjectTypeNode as i32,
+                    object_id: "db-node-visible".to_string(),
+                    node_id: "db-node-visible".to_string(),
+                    grpc_address: "http://localhost:8111".to_string(),
+                    object_category: "Node".to_string(),
+                    capabilities: vec!["cluster".to_string()],
+                    metadata: Some(CommonMetadata {
+                        labels: HashMap::from([("cluster".to_string(), "heat".to_string())]),
+                        ..Default::default()
+                    }),
+                    last_heartbeat: Some(timestamp.clone()),
+                    updated_at: Some(timestamp),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let (nodes, _) = registry
+            .list_nodes(&ctx, Some("heat"), 100, "")
+            .await
+            .unwrap();
+        assert!(nodes.iter().any(|node| node.node_id == "db-node-visible"));
+    }
+
+    #[tokio::test]
+    async fn a_tenant_scoped_node_row_is_not_in_the_node_table() {
+        use plexspaces_actor::object_registry::ObjectRegistryRepository;
+
+        let repository = Arc::new(
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+                .await
+                .unwrap(),
+        );
+        let mut config = NodeRegistryConfig::default();
+        config.gossip_enabled = false;
+        config.use_shared_db = true;
+        let registry = NodeRegistry::new(
+            Arc::new(ObjectRegistryImpl::new(repository.clone())),
+            "test-node".to_string(),
+            "localhost:8000".to_string(),
+            config,
+            None,
+            Arc::new(SystemClock),
+        );
+        let system =
+            RequestContext::new_without_auth(String::new(), "heat".to_string()).with_admin(true);
+        let tenant = RequestContext::new_without_auth("tenant-a".to_string(), "heat".to_string());
+        let timestamp = Timestamp {
+            seconds: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
+            nanos: 0,
+        };
+        let row = |id: &str, port: u16| ObjectRegistration {
+            object_type: ObjectType::ObjectTypeNode as i32,
+            object_id: id.to_string(),
+            node_id: id.to_string(),
+            grpc_address: format!("http://localhost:{port}"),
+            object_category: "Node".to_string(),
+            metadata: Some(CommonMetadata {
+                labels: HashMap::from([("cluster".to_string(), "heat".to_string())]),
+                ..Default::default()
+            }),
+            last_heartbeat: Some(timestamp.clone()),
+            updated_at: Some(timestamp.clone()),
+            ..Default::default()
+        };
+        registry.object_registry.register(&system, row("system-node", 8121)).await.unwrap();
+        // The registry refuses a tenant's node row, so the row is written below it, as one left
+        // by an earlier door would be.
+        let mut tenant_row = row("tenant-node", 8122);
+        tenant_row.tenant_id = "tenant-a".to_string();
+        tenant_row.namespace = "heat".to_string();
+        repository.put(&tenant, &tenant_row).await.unwrap();
+
+        let (nodes, _) = registry.list_nodes(&system, Some("heat"), 100, "").await.unwrap();
+        assert!(nodes.iter().any(|node| node.node_id == "system-node"));
+        assert!(!nodes.iter().any(|node| node.node_id == "tenant-node"));
+    }
+
+    #[tokio::test]
+    async fn test_list_nodes_excludes_stale_object_registry_entries() {
+        let registry = create_test_node_registry_with_db().await;
+        let ctx =
+            RequestContext::new_without_auth(String::new(), "heat".to_string()).with_admin(true);
+        let stale_timestamp = Timestamp {
+            seconds: (SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                - Duration::from_secs(2 * 24 * 60 * 60))
+            .as_secs() as i64,
+            nanos: 0,
+        };
+
+        registry
+            .object_registry
+            .register(
+                &ctx,
+                ObjectRegistration {
+                    object_type: ObjectType::ObjectTypeNode as i32,
+                    object_id: "db-node-stale".to_string(),
+                    node_id: "db-node-stale".to_string(),
+                    grpc_address: "http://localhost:8112".to_string(),
+                    object_category: "Node".to_string(),
+                    capabilities: vec!["cluster".to_string()],
+                    metadata: Some(CommonMetadata {
+                        labels: HashMap::from([("cluster".to_string(), "heat".to_string())]),
+                        ..Default::default()
+                    }),
+                    last_heartbeat: Some(stale_timestamp.clone()),
+                    updated_at: Some(stale_timestamp),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let (nodes, _) = registry
+            .list_nodes(&ctx, Some("heat"), 100, "")
+            .await
+            .unwrap();
+        assert!(!nodes.iter().any(|node| node.node_id == "db-node-stale"));
+    }
+
+    #[tokio::test]
+    async fn test_list_nodes_prefers_concrete_node_id_over_unknown_loopback_alias() {
+        let registry = create_test_node_registry_with_db().await;
+        let ctx =
+            RequestContext::new_without_auth(String::new(), "heat".to_string()).with_admin(true);
+        let timestamp = Timestamp {
+            seconds: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
+            nanos: 0,
+        };
+
+        for (object_id, address) in [
+            (
+                "_unknown_loopback".to_string(),
+                "http://localhost:8114".to_string(),
+            ),
+            (
+                "db-node-concrete".to_string(),
+                "http://0.0.0.0:8114".to_string(),
+            ),
+        ] {
+            registry
+                .object_registry
+                .register(
+                    &ctx,
+                    ObjectRegistration {
+                        object_type: ObjectType::ObjectTypeNode as i32,
+                        object_id: object_id.clone(),
+                        node_id: object_id,
+                        grpc_address: address,
+                        object_category: "Node".to_string(),
+                        capabilities: vec!["cluster".to_string()],
+                        metadata: Some(CommonMetadata {
+                            labels: HashMap::from([("cluster".to_string(), "heat".to_string())]),
+                            ..Default::default()
+                        }),
+                        last_heartbeat: Some(timestamp.clone()),
+                        updated_at: Some(timestamp.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let (nodes, _) = registry
+            .list_nodes(&ctx, Some("heat"), 100, "")
+            .await
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].node_id, "db-node-concrete");
+    }
+
+    #[tokio::test]
+    async fn test_register_node_rejects_duplicate_concrete_address() {
+        let registry = create_test_node_registry_with_db().await;
+        let ctx =
+            RequestContext::new_without_auth(String::new(), "heat".to_string()).with_admin(true);
+
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "node-a".to_string(),
+                    node_address: "http://localhost:8115".to_string(),
+                    capabilities: HashMap::from([("cluster".to_string(), "heat".to_string())]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "node-b".to_string(),
+                    node_address: "http://0.0.0.0:8115".to_string(),
+                    capabilities: HashMap::from([("cluster".to_string(), "heat".to_string())]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let (nodes, _) = registry
+            .list_nodes(&ctx, Some("heat"), 100, "")
+            .await
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].node_id, "node-a");
+    }
+
+    #[tokio::test]
+    async fn test_list_nodes_uses_object_registry_as_source_of_truth_in_shared_db_mode() {
+        let registry = create_test_node_registry_with_db().await;
+        let ctx =
+            RequestContext::new_without_auth(String::new(), "heat".to_string()).with_admin(true);
+
+        let mut transient_member = SwimMember::new(
+            "swim-only-node".to_string(),
+            "http://localhost:8113".to_string(),
+        );
+        transient_member
+            .metadata
+            .insert("cluster".to_string(), "heat".to_string());
+        registry.swim.upsert_member(transient_member).await;
+
+        let (nodes, _) = registry
+            .list_nodes(&ctx, Some("heat"), 100, "")
+            .await
+            .unwrap();
+        assert!(!nodes.iter().any(|node| node.node_id == "swim-only-node"));
+    }
+
+    #[test]
+    fn test_should_probe_member_skips_old_heartbeat() {
+        let mut member = SwimMember::new("node-1".to_string(), "http://localhost:8001".to_string());
+        member.last_probe_success = Some(Instant::now() - (MAX_PROBE_AGE + Duration::from_secs(1)));
+
+        assert!(!NodeRegistry::should_probe_member(&member));
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_ping_response_replaces_unknown_node_id() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "_unknown_test".to_string(),
+                    node_address: "http://localhost:8002".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let target = registry.swim.get_member("_unknown_test").await.unwrap();
+        NodeRegistry::reconcile_ping_response(
+            &registry.cache,
+            &registry.swim,
+            &registry.object_registry,
+            &registry.clock,
+            &registry.service_locator,
+            registry.config.cache_ttl,
+            &target,
+            &PingResponse {
+                node_id: "node-2".to_string(),
+                sequence_number: 0,
+                incarnation: 0,
+                updates: vec![],
+                cluster_name: "cluster-a".to_string(),
+                node_address: "http://localhost:8122".to_string(),
+                last_heartbeat: None,
+                request_id: ulid::Ulid::new().to_string(),
+                resources: None,
+            },
+            "cluster-a",
+        )
+        .await
+        .unwrap();
+
+        assert!(registry
+            .lookup_node(&ctx, "_unknown_test")
+            .await
+            .unwrap()
+            .is_none());
+        let resolved = registry.lookup_node(&ctx, "node-2").await.unwrap().unwrap();
+        assert_eq!(resolved.node_address, "http://localhost:8122");
+        assert_eq!(
+            resolved.capabilities.get("cluster"),
+            Some(&"cluster-a".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_ping_response_updates_heartbeat_in_registry() {
+        let registry = create_test_node_registry_with_db().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "_unknown_test".to_string(),
+                    node_address: "http://localhost:8004".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let target = registry.swim.get_member("_unknown_test").await.unwrap();
+        let heartbeat = Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 123_000_000,
+        };
+        NodeRegistry::reconcile_ping_response(
+            &registry.cache,
+            &registry.swim,
+            &registry.object_registry,
+            &registry.clock,
+            &registry.service_locator,
+            registry.config.cache_ttl,
+            &target,
+            &PingResponse {
+                node_id: "node-4".to_string(),
+                sequence_number: 0,
+                incarnation: 0,
+                updates: vec![],
+                cluster_name: "cluster-a".to_string(),
+                node_address: "http://localhost:8124".to_string(),
+                last_heartbeat: Some(heartbeat.clone()),
+                request_id: ulid::Ulid::new().to_string(),
+                resources: None,
+            },
+            "cluster-a",
+        )
+        .await
+        .unwrap();
+
+        let cluster_ctx = RequestContext::new_without_auth(String::new(), "cluster-a".to_string())
+            .with_admin(true);
+        let resolved = registry
+            .lookup_node(&cluster_ctx, "node-4")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.node_address, "http://localhost:8124");
+        assert_eq!(resolved.last_heartbeat, Some(heartbeat.clone()));
+
+        let object_registration = registry
+            .object_registry
+            .lookup_full(&cluster_ctx, ObjectType::ObjectTypeNode, "node-4")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(object_registration.last_heartbeat, Some(heartbeat));
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_ping_response_removes_cluster_mismatch() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "_unknown_test".to_string(),
+                    node_address: "http://localhost:8003".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let target = registry.swim.get_member("_unknown_test").await.unwrap();
+        let result = NodeRegistry::reconcile_ping_response(
+            &registry.cache,
+            &registry.swim,
+            &registry.object_registry,
+            &registry.clock,
+            &registry.service_locator,
+            registry.config.cache_ttl,
+            &target,
+            &PingResponse {
+                node_id: "node-3".to_string(),
+                sequence_number: 0,
+                incarnation: 0,
+                updates: vec![],
+                cluster_name: "cluster-b".to_string(),
+                node_address: "http://localhost:8123".to_string(),
+                last_heartbeat: None,
+                request_id: ulid::Ulid::new().to_string(),
+                resources: None,
+            },
+            "cluster-a",
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(registry
+            .lookup_node(&ctx, "_unknown_test")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(registry
+            .lookup_node(&ctx, "node-3")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_ping_response_stamps_local_cluster_when_remote_empty() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        registry
+            .register_node(
+                &ctx,
+                NodeRegistration {
+                    node_id: "_unknown_test".to_string(),
+                    node_address: "http://localhost:8005".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let target = registry.swim.get_member("_unknown_test").await.unwrap();
+        NodeRegistry::reconcile_ping_response(
+            &registry.cache,
+            &registry.swim,
+            &registry.object_registry,
+            &registry.clock,
+            &registry.service_locator,
+            registry.config.cache_ttl,
+            &target,
+            &PingResponse {
+                node_id: "node-without-remote-cluster".to_string(),
+                sequence_number: 0,
+                incarnation: 0,
+                updates: vec![],
+                cluster_name: String::new(),
+                node_address: "http://localhost:8125".to_string(),
+                last_heartbeat: None,
+                request_id: ulid::Ulid::new().to_string(),
+                resources: None,
+            },
+            "heat",
+        )
+        .await
+        .unwrap();
+
+        let resolved = registry
+            .lookup_node(&ctx, "node-without-remote-cluster")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.node_address, "http://localhost:8125");
+        assert_eq!(
+            resolved.capabilities.get("cluster"),
+            Some(&"heat".to_string())
+        );
+
+        let heat_ctx =
+            RequestContext::new_without_auth(String::new(), "heat".to_string()).with_admin(true);
+        let (listed, _) = registry
+            .list_nodes(&heat_ctx, Some("heat"), 100, "")
+            .await
+            .unwrap();
+        assert!(listed
+            .iter()
+            .any(|n| n.node_id == "node-without-remote-cluster"));
+    }
+
+    #[tokio::test]
+    async fn test_swim_integration() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        // Register nodes
+        for i in 0..5 {
+            let node_reg = NodeRegistration {
+                node_id: format!("swim-node-{}", i),
+                node_address: format!("http://localhost:900{}", i),
+                ..Default::default()
+            };
+            registry.register_node(&ctx, node_reg).await.unwrap();
+        }
+
+        // Check SWIM has all members
+        let members = registry.swim().active_members().await;
+        assert_eq!(members.len(), 5);
+
+        // Suspect a node
+        registry.swim().suspect_member("swim-node-0").await;
+
+        let member = registry.swim().get_member("swim-node-0").await.unwrap();
+        assert_eq!(member.state, NodeState::Suspect);
+    }
+
+    #[tokio::test]
+    async fn test_db_fallback_with_backoff() {
+        let registry = create_test_node_registry_with_db().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        let node_reg = NodeRegistration {
+            node_id: "db-node-1".to_string(),
+            node_address: "http://localhost:8001".to_string(),
+            ..Default::default()
+        };
+
+        // Register should persist to DB
+        registry
+            .register_node(&ctx, node_reg.clone())
+            .await
+            .unwrap();
+
+        // Lookup should work
+        let result = registry.lookup_node(&ctx, "db-node-1").await.unwrap();
+        assert!(result.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_gossip_protocol_disabled() {
+        let registry = create_test_node_registry().await;
+
+        assert!(!registry.is_gossip_running());
+        registry.start_gossip_protocol();
+        // Should still not be running since gossip is disabled in config
+        assert!(!registry.is_gossip_running());
+    }
+
+    #[tokio::test]
+    async fn test_cache_stats() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        let (size, _hits, ttl) = registry.cache_stats().await;
+        assert_eq!(size, 0);
+        assert_eq!(ttl, Duration::from_secs(60));
+
+        let node_reg = NodeRegistration {
+            node_id: "node-stats".to_string(),
+            node_address: "http://localhost:7777".to_string(),
+            ..Default::default()
+        };
+        registry.register_node(&ctx, node_reg).await.unwrap();
+
+        let (size, _, _) = registry.cache_stats().await;
+        assert_eq!(size, 1);
+    }
+
+    #[tokio::test]
+    async fn test_pagination() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        for i in 0..10 {
+            let node_reg = NodeRegistration {
+                node_id: format!("paginated-node-{:02}", i),
+                node_address: format!("http://localhost:{}", 9000 + i),
+                ..Default::default()
+            };
+            registry.register_node(&ctx, node_reg).await.unwrap();
+        }
+
+        let (nodes, _token) = registry.list_nodes(&ctx, None, 5, "").await.unwrap();
+        assert_eq!(nodes.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_swim_member_state_transitions() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        let node_reg = NodeRegistration {
+            node_id: "state-node".to_string(),
+            node_address: "http://localhost:8888".to_string(),
+            ..Default::default()
+        };
+        registry.register_node(&ctx, node_reg).await.unwrap();
+
+        // Should be alive initially
+        let member = registry.swim().get_member("state-node").await.unwrap();
+        assert_eq!(member.state, NodeState::Alive);
+
+        // Suspect
+        registry.swim().suspect_member("state-node").await;
+        let member = registry.swim().get_member("state-node").await.unwrap();
+        assert_eq!(member.state, NodeState::Suspect);
+
+        // Declare dead
+        registry.swim().declare_dead("state-node").await;
+        let member = registry.swim().get_member("state-node").await.unwrap();
+        assert_eq!(member.state, NodeState::Dead);
+    }
+
+    #[tokio::test]
+    async fn test_cluster_filter() {
+        let registry = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        // Add nodes to different clusters
+        let mut node1 = NodeRegistration {
+            node_id: "cluster-a-node".to_string(),
+            node_address: "http://localhost:8001".to_string(),
+            ..Default::default()
+        };
+        node1
+            .capabilities
+            .insert("cluster".to_string(), "cluster-a".to_string());
+        registry.register_node(&ctx, node1).await.unwrap();
+
+        let mut node2 = NodeRegistration {
+            node_id: "cluster-b-node".to_string(),
+            node_address: "http://localhost:8002".to_string(),
+            ..Default::default()
+        };
+        node2
+            .capabilities
+            .insert("cluster".to_string(), "cluster-b".to_string());
+        registry.register_node(&ctx, node2).await.unwrap();
+
+        // List all
+        let (all_nodes, _) = registry.list_nodes(&ctx, None, 10, "").await.unwrap();
+        assert_eq!(all_nodes.len(), 2);
+
+        // List cluster-a only
+        let (cluster_a_nodes, _) = registry
+            .list_nodes(&ctx, Some("cluster-a"), 10, "")
+            .await
+            .unwrap();
+        assert_eq!(cluster_a_nodes.len(), 1);
+        assert_eq!(cluster_a_nodes[0].node_id, "cluster-a-node");
+    }
+
+    #[tokio::test]
+    async fn test_exponential_backoff_integration() {
+        let registry = create_test_node_registry_with_db().await;
+
+        // Verify backoff config
+        assert_eq!(registry.config.db_max_attempts, 3);
+        assert_eq!(registry.config.db_backoff_base, Duration::from_millis(10));
+    }
+
+    #[tokio::test]
+    async fn test_swim_refute_self_suspicion() {
+        let registry = create_test_node_registry().await;
+
+        let initial = registry.swim().local_incarnation();
+
+        // Process suspicion about self
+        registry.swim().process_suspect("test-node", 0).await;
+
+        // Incarnation should have increased (refutation)
+        let new_incarnation = registry.swim().local_incarnation();
+        assert!(new_incarnation > initial);
+    }
+
+    #[tokio::test]
+    async fn test_swim_anti_entropy_merge() {
+        let registry1 = create_test_node_registry().await;
+        let ctx =
+            RequestContext::system_admin();
+
+        // Registry1 knows about node-x
+        let node_x = NodeRegistration {
+            node_id: "node-x".to_string(),
+            node_address: "http://localhost:9001".to_string(),
+            ..Default::default()
+        };
+        registry1.register_node(&ctx, node_x).await.unwrap();
+
+        // Get full state
+        let state = registry1.swim().get_full_state().await;
+        assert!(!state.is_empty());
+
+        // Create registry2 and merge state
+        let object_repo = Arc::new(
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+                .await
+                .unwrap(),
+        );
+        let object_registry = Arc::new(ObjectRegistryImpl::new(object_repo));
+        let mut config = NodeRegistryConfig::default();
+        config.gossip_enabled = false;
+
+        let registry2 = NodeRegistry::new(
+            object_registry,
+            "test-node-2".to_string(),
+            "localhost:8001".to_string(),
+            config,
+            None,
+            Arc::new(SystemClock),
+        );
+
+        registry2.swim().merge_full_state(state).await;
+
+        // Registry2 should now know about node-x
+        let member = registry2.swim().get_member("node-x").await;
+        assert!(member.is_some());
+    }
+
+    // ============================================================
+    // Proto Config Conversion Tests
+    // ============================================================
+
+    #[test]
+    fn test_config_from_proto_defaults() {
+        // When no proto config is provided, should use defaults
+        let config = NodeRegistry::config_from_proto(None);
+
+        assert_eq!(
+            config.cache_ttl,
+            Duration::from_secs(DEFAULT_CACHE_TTL_SECONDS)
+        );
+        assert!(config.gossip_enabled); // Default is true
+        assert!(!config.use_shared_db); // Default is false
+        assert_eq!(config.db_max_attempts, 10);
+        assert_eq!(config.active_node_window, DEFAULT_ACTIVE_NODE_WINDOW);
+    }
+
+    #[test]
+    fn test_config_from_proto_with_values() {
+        use plexspaces_proto::common::v1::RetryPolicy;
+        use plexspaces_proto::node::v1::{
+            NodeRegistryConfig as ProtoNodeRegistryConfig, SwimConfig as ProtoSwimConfig,
+        };
+
+        let proto_config = ProtoNodeRegistryConfig {
+            cache_ttl_seconds: 120,
+            gossip_enabled: true,
+            swim: Some(ProtoSwimConfig {
+                protocol_period_ms: 2000,
+                probe_timeout_ms: 1000,
+                indirect_ping_nodes: 5,
+                suspicion_multiplier: 6,
+                suspicion_min_ms: 5000,
+                suspicion_max_ms: 60000,
+                dead_node_reap_seconds: 600,
+                max_piggyback_updates: 20,
+                broadcast_limit: 10,
+                anti_entropy_interval_seconds: 60,
+            }),
+            use_shared_db: true,
+            db_sync_interval_seconds: 60,
+            active_node_window_seconds: 7200,
+            db_backoff: Some(RetryPolicy {
+                max_attempts: 5,
+                initial_delay: Some(plexspaces_proto::prost_types::Duration {
+                    seconds: 0,
+                    nanos: 200_000_000, // 200ms
+                }),
+                max_delay: Some(plexspaces_proto::prost_types::Duration {
+                    seconds: 60,
+                    nanos: 0, // 60s
+                }),
+                ..Default::default()
+            }),
+        };
+
+        let config = NodeRegistry::config_from_proto(Some(&proto_config));
+
+        // Cache config
+        assert_eq!(config.cache_ttl, Duration::from_secs(120));
+
+        // Gossip config
+        assert!(config.gossip_enabled);
+
+        // SWIM config
+        assert_eq!(
+            config.swim_config.protocol_period,
+            Duration::from_millis(2000)
+        );
+        assert_eq!(
+            config.swim_config.probe_timeout,
+            Duration::from_millis(1000)
+        );
+        assert_eq!(config.swim_config.indirect_ping_nodes, 5);
+        assert_eq!(config.swim_config.suspicion_mult, 6);
+        assert_eq!(
+            config.swim_config.suspicion_min,
+            Duration::from_millis(5000)
+        );
+        assert_eq!(
+            config.swim_config.suspicion_max,
+            Duration::from_millis(60000)
+        );
+        assert_eq!(
+            config.swim_config.dead_node_reap_timeout,
+            Duration::from_secs(600)
+        );
+        assert_eq!(config.swim_config.max_piggyback_updates, 20);
+        assert_eq!(config.swim_config.broadcast_limit, 10);
+        assert_eq!(
+            config.swim_config.anti_entropy_interval,
+            Duration::from_secs(60)
+        );
+
+        // DB config
+        assert!(config.use_shared_db);
+        assert_eq!(config.db_sync_interval, Duration::from_secs(60));
+        assert_eq!(config.active_node_window, Duration::from_secs(7200));
+        assert_eq!(config.db_backoff_base, Duration::from_millis(200));
+        assert_eq!(config.db_backoff_cap, Duration::from_millis(60000));
+        assert_eq!(config.db_max_attempts, 5);
+    }
+
+    #[test]
+    fn test_config_from_proto_partial() {
+        use plexspaces_proto::node::v1::NodeRegistryConfig as ProtoNodeRegistryConfig;
+
+        // Only set some fields - others should use defaults
+        let proto_config = ProtoNodeRegistryConfig {
+            cache_ttl_seconds: 30,
+            gossip_enabled: false,
+            ..Default::default()
+        };
+
+        let config = NodeRegistry::config_from_proto(Some(&proto_config));
+
+        // Explicitly set values
+        assert_eq!(config.cache_ttl, Duration::from_secs(30));
+        assert!(!config.gossip_enabled);
+
+        // Default values for unset fields
+        assert!(!config.use_shared_db);
+        assert_eq!(config.db_max_attempts, 10);
+        assert_eq!(config.active_node_window, DEFAULT_ACTIVE_NODE_WINDOW);
+    }
+
+    #[test]
+    fn test_swim_config_from_proto() {
+        use plexspaces_proto::node::v1::SwimConfig as ProtoSwimConfig;
+
+        let proto = ProtoSwimConfig {
+            protocol_period_ms: 500,
+            probe_timeout_ms: 250,
+            indirect_ping_nodes: 2,
+            suspicion_multiplier: 3,
+            suspicion_min_ms: 1000,
+            suspicion_max_ms: 15000,
+            dead_node_reap_seconds: 120,
+            max_piggyback_updates: 5,
+            broadcast_limit: 3,
+            anti_entropy_interval_seconds: 15,
+        };
+
+        let config = NodeRegistry::swim_config_from_proto(&proto);
+
+        assert_eq!(config.protocol_period, Duration::from_millis(500));
+        assert_eq!(config.probe_timeout, Duration::from_millis(250));
+        assert_eq!(config.indirect_ping_nodes, 2);
+        assert_eq!(config.suspicion_mult, 3);
+        assert_eq!(config.suspicion_min, Duration::from_millis(1000));
+        assert_eq!(config.suspicion_max, Duration::from_millis(15000));
+        assert_eq!(config.dead_node_reap_timeout, Duration::from_secs(120));
+        assert_eq!(config.max_piggyback_updates, 5);
+        assert_eq!(config.broadcast_limit, 3);
+        assert_eq!(config.anti_entropy_interval, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn test_config_from_proto_active_node_window() {
+        let proto_config = plexspaces_proto::node::v1::NodeRegistryConfig {
+            active_node_window_seconds: 7200,
+            ..Default::default()
+        };
+
+        let config = NodeRegistry::config_from_proto(Some(&proto_config));
+        assert_eq!(config.active_node_window, Duration::from_secs(7200));
+    }
+
+    #[tokio::test]
+    async fn test_from_node_config() {
+        use plexspaces_proto::node::v1::{
+            NodeConfig, NodeRegistryConfig as ProtoNodeRegistryConfig,
+            SwimConfig as ProtoSwimConfig,
+        };
+
+        let object_repo = Arc::new(
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+                .await
+                .unwrap(),
+        );
+        let object_registry = Arc::new(ObjectRegistryImpl::new(object_repo));
+
+        let node_config = NodeConfig {
+            id: "test-node-proto".to_string(),
+            listen_addr: "0.0.0.0:8000".to_string(),
+            grpc_address: "http://localhost:8000".to_string(),
+            node_registry: Some(ProtoNodeRegistryConfig {
+                cache_ttl_seconds: 90,
+                gossip_enabled: true,
+                swim: Some(ProtoSwimConfig {
+                    protocol_period_ms: 1500,
+                    indirect_ping_nodes: 4,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let registry = NodeRegistry::from_config(object_registry, &node_config, None, Arc::new(SystemClock));
+
+        assert_eq!(registry.swim.local_node_id(), "test-node-proto");
+        assert_eq!(registry.config.cache_ttl, Duration::from_secs(90));
+        assert!(registry.config.gossip_enabled);
+        assert_eq!(
+            registry.config.swim_config.protocol_period,
+            Duration::from_millis(1500)
+        );
+        assert_eq!(registry.config.swim_config.indirect_ping_nodes, 4);
+    }
+
+    /// The registry advertises the node's address through the one shared definition, so an empty
+    /// `grpc_address` falls back to the listen address instead of yielding an empty endpoint.
+    #[tokio::test]
+    async fn test_from_config_advertises_the_shared_dialable_address() {
+        let object_repo = Arc::new(
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+                .await
+                .unwrap(),
+        );
+        let object_registry = Arc::new(ObjectRegistryImpl::new(object_repo));
+        let node_config = plexspaces_proto::node::v1::NodeConfig {
+            id: "addr-node".to_string(),
+            listen_addr: "0.0.0.0:8000".to_string(),
+            grpc_address: String::new(),
+            ..Default::default()
+        };
+
+        let registry = NodeRegistry::from_config(object_registry, &node_config, None, Arc::new(SystemClock));
+
+        assert_eq!(
+            registry.swim.local_address(),
+            plexspaces_common::advertised_grpc_address(&node_config)
+        );
+        assert_eq!(registry.swim.local_address(), "http://localhost:8000");
+    }
+
+    /// Reproduces the dashboard bug: home page nodes table shows only 1 node even when multiple
+    /// nodes are registered in ObjectRegistry.
+    ///
+    /// In non-shared-db mode, `list_nodes` used only SWIM active members + local cache.
+    /// A remote node that registered itself in ObjectRegistry (the canonical membership record)
+    /// was invisible unless SWIM gossip had already propagated — causing the dashboard to show
+    /// fewer nodes than the Object Registry page.
+    #[tokio::test]
+    async fn test_list_nodes_includes_object_registry_nodes_in_non_shared_db_mode() {
+        let object_repo = Arc::new(
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+                .await
+                .unwrap(),
+        );
+        let object_registry = Arc::new(ObjectRegistryImpl::new(object_repo));
+        let mut config = NodeRegistryConfig::default();
+        config.gossip_enabled = false;
+        config.use_shared_db = false; // default production mode
+
+        let registry = NodeRegistry::new(
+            object_registry.clone(),
+            "local-node".to_string(),
+            "localhost:8000".to_string(),
+            config,
+            None,
+            Arc::new(SystemClock),
+        );
+
+        let ctx =
+            RequestContext::new_without_auth(String::new(), "default".to_string()).with_admin(true);
+
+        // Register the local node (simulates node startup)
+        let local_reg = NodeRegistration {
+            node_id: "local-node".to_string(),
+            node_address: "http://localhost:8000".to_string(),
+            ..Default::default()
+        };
+        registry.register_node(&ctx, local_reg).await.unwrap();
+
+        // Simulate a remote node registering itself in ObjectRegistry (as happens during its startup).
+        // This node has NOT been seen by SWIM — it is only in ObjectRegistry.
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let now_ts = Timestamp {
+            seconds: now_secs,
+            nanos: 0,
+        };
+        object_registry
+            .register(
+                &ctx,
+                ObjectRegistration {
+                    object_type: ObjectType::ObjectTypeNode as i32,
+                    object_id: "remote-node".to_string(),
+                    node_id: "remote-node".to_string(),
+                    grpc_address: "http://localhost:8001".to_string(),
+                    object_category: "Node".to_string(),
+                    last_heartbeat: Some(now_ts.clone()),
+                    updated_at: Some(now_ts),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Both nodes must appear in list_nodes — the remote node is in ObjectRegistry but not SWIM.
+        let (nodes, _) = registry.list_nodes(&ctx, None, 100, "").await.unwrap();
+        let node_ids: Vec<&str> = nodes.iter().map(|n| n.node_id.as_str()).collect();
+        assert!(
+            node_ids.contains(&"remote-node"),
+            "remote-node should appear in list_nodes (only in ObjectRegistry, not SWIM), got: {:?}",
+            node_ids
+        );
+        assert!(
+            node_ids.contains(&"local-node"),
+            "local-node should appear in list_nodes, got: {:?}",
+            node_ids
+        );
+        assert_eq!(nodes.len(), 2, "expected 2 nodes, got: {:?}", node_ids);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_node_finds_object_registry_node_in_non_shared_db_mode() {
+        let object_repo = Arc::new(
+            SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock))
+                .await
+                .unwrap(),
+        );
+        let object_registry = Arc::new(ObjectRegistryImpl::new(object_repo));
+        let mut config = NodeRegistryConfig::default();
+        config.gossip_enabled = false;
+        config.use_shared_db = false;
+
+        let registry = NodeRegistry::new(
+            object_registry.clone(),
+            "local-node".to_string(),
+            "localhost:8000".to_string(),
+            config,
+            None,
+            Arc::new(SystemClock),
+        );
+
+        // Use empty namespace — matches what system_registry_context(None) produces
+        // when no service_locator/cluster is configured (production nodes use cluster name).
+        let ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let now_ts = Timestamp {
+            seconds: now_secs,
+            nanos: 0,
+        };
+        object_registry
+            .register(
+                &ctx,
+                ObjectRegistration {
+                    object_type: ObjectType::ObjectTypeNode as i32,
+                    object_id: "remote-node".to_string(),
+                    node_id: "remote-node".to_string(),
+                    grpc_address: "http://localhost:8001".to_string(),
+                    object_category: "Node".to_string(),
+                    last_heartbeat: Some(now_ts.clone()),
+                    updated_at: Some(now_ts),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let result = registry.lookup_node(&ctx, "remote-node").await.unwrap();
+        assert!(
+            result.is_some(),
+            "lookup_node must find remote-node via ObjectRegistry when not in SWIM/cache"
+        );
+        let reg = result.unwrap();
+        assert_eq!(reg.node_id, "remote-node");
+        assert_eq!(reg.node_address, "http://localhost:8001");
+    }
+
+    /// A thin id contains `:`, so it also reads as an address; the registration cached under
+    /// the id (role and capabilities) must win over the SWIM member found by that address.
+    #[tokio::test]
+    async fn a_thin_node_is_looked_up_by_id_before_by_address() {
+        let registry = create_test_node_registry().await;
+        let ctx = RequestContext::system_admin();
+        let id = "thin:t1:c1";
+        let mut capabilities = HashMap::new();
+        capabilities.insert("lang".to_string(), "go".to_string());
+        let thin = NodeRegistration {
+            node_id: id.to_string(),
+            node_address: super::thin_node_address(id),
+            node_role: plexspaces_proto::node::v1::NodeRole::NodeRoleThin as i32,
+            capabilities,
+            ..Default::default()
+        };
+        registry.register_node(&ctx, thin).await.unwrap();
+
+        let found = registry.lookup_node(&ctx, id).await.unwrap().expect("the thin node");
+
+        assert_eq!(found.node_id, id);
+        assert_eq!(found.node_role, plexspaces_proto::node::v1::NodeRole::NodeRoleThin as i32);
+        assert_eq!(found.capabilities.get("lang").map(String::as_str), Some("go"));
+    }
+
+    #[tokio::test]
+    async fn thin_node_registration_sets_swim_metadata() {
+        let registry = create_test_node_registry().await;
+        let ctx = RequestContext::system_admin();
+
+        let thin_reg = NodeRegistration {
+            node_id: "thin-node-1".to_string(),
+            node_address: "localhost:9001".to_string(),
+            node_role: plexspaces_proto::node::v1::NodeRole::NodeRoleThin as i32,
+            ..Default::default()
+        };
+
+        registry.register_node(&ctx, thin_reg).await.unwrap();
+
+        // SWIM member for the thin node must have node_type=thin in metadata
+        let member = registry.swim().get_member("thin-node-1").await;
+        assert!(
+            member.is_some(),
+            "thin node must be in SWIM after register_node"
+        );
+        let m = member.unwrap();
+        assert_eq!(
+            m.metadata.get(SWIM_NODE_TYPE_KEY).map(|s| s.as_str()),
+            Some(SWIM_NODE_TYPE_THIN),
+            "SWIM metadata must carry node_type=thin so intermediary selection can filter it"
+        );
+    }
+
+    #[tokio::test]
+    async fn thin_node_excluded_from_swim_indirect_targets() {
+        let registry = create_test_node_registry().await;
+        let ctx = RequestContext::system_admin();
+
+        // Register a full node and a thin node
+        let full_reg = NodeRegistration {
+            node_id: "full-node-1".to_string(),
+            node_address: "localhost:9002".to_string(),
+            node_role: plexspaces_proto::node::v1::NodeRole::NodeRoleFull as i32,
+            ..Default::default()
+        };
+        let thin_reg = NodeRegistration {
+            node_id: "thin-node-2".to_string(),
+            node_address: "localhost:9003".to_string(),
+            node_role: plexspaces_proto::node::v1::NodeRole::NodeRoleThin as i32,
+            ..Default::default()
+        };
+
+        registry.register_node(&ctx, full_reg).await.unwrap();
+        registry.register_node(&ctx, thin_reg).await.unwrap();
+
+        let targets = registry
+            .swim()
+            .select_indirect_targets("some-other-node")
+            .await;
+
+        assert!(
+            !targets.iter().any(|m| m.node_id == "thin-node-2"),
+            "thin node must be excluded from SWIM indirect ping intermediaries"
+        );
+        assert!(
+            targets.iter().any(|m| m.node_id == "full-node-1"),
+            "full node must remain a SWIM indirect ping candidate"
+        );
+    }
+
+#[test]
+fn resolved_identity_prefers_what_the_peer_reports_and_falls_back_to_the_probe() {
+    let target = SwimMember::new("probed-id".to_string(), "probed:1".to_string());
+    let cases = [
+        (("", ""), ("probed-id", "probed:1")),
+        (("peer-id", ""), ("peer-id", "probed:1")),
+        (("", "peer:2"), ("probed-id", "peer:2")),
+        (("peer-id", "peer:2"), ("peer-id", "peer:2")),
+    ];
+    for ((node_id, node_address), (want_id, want_address)) in cases {
+        let response = PingResponse {
+            node_id: node_id.to_string(),
+            node_address: node_address.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            NodeRegistry::resolved_identity(&target, &response),
+            (want_id.to_string(), want_address.to_string()),
+            "reported ({node_id:?}, {node_address:?})"
+        );
+    }
+}
+
+#[test]
+fn a_probed_peer_is_registered_ready_with_its_cluster_label_and_a_heartbeat() {
+    let clock = ManualClock::new();
+    let reported = Timestamp { seconds: 42, nanos: 7 };
+
+    // No label: no capabilities. No reported heartbeat: the clock's now, also as registered_at.
+    let (registration, capabilities) =
+        NodeRegistry::registration_from_ping(&clock, "n1", "n1:1", "", None);
+    assert!(capabilities.is_empty());
+    assert!(registration.capabilities.is_empty());
+    assert_eq!(registration.node_id, "n1");
+    assert_eq!(registration.node_address, "n1:1");
+    assert_eq!(
+        registration.status,
+        plexspaces_proto::node::v1::NodeStatus::NodeStatusReady as i32
+    );
+    let now = NodeRegistry::now_timestamp(&clock);
+    assert_eq!(registration.last_heartbeat, Some(now));
+    assert_eq!(registration.registered_at, Some(now));
+    assert_eq!(
+        (registration.actor_count, registration.message_count, registration.error_count),
+        (0, 0, 0)
+    );
+
+    // A label becomes the "cluster" capability; the reported heartbeat is kept.
+    let (registration, capabilities) =
+        NodeRegistry::registration_from_ping(&clock, "n1", "n1:1", "east", Some(reported.clone()));
+    assert_eq!(capabilities.get("cluster").map(String::as_str), Some("east"));
+    assert_eq!(registration.capabilities, capabilities);
+    assert_eq!(registration.last_heartbeat, Some(reported.clone()));
+    assert_eq!(registration.registered_at, Some(reported));
+}
+
+fn thin_registration(node_id: &str) -> NodeRegistration {
+    NodeRegistration {
+        node_id: node_id.to_string(),
+        node_address: format!("ws://{node_id}"),
+        node_role: plexspaces_proto::node::v1::NodeRole::NodeRoleThin as i32,
+        ..Default::default()
+    }
+}
+
+fn full_registration(node_id: &str, address: &str) -> NodeRegistration {
+    NodeRegistration {
+        node_id: node_id.to_string(),
+        node_address: address.to_string(),
+        node_role: plexspaces_proto::node::v1::NodeRole::NodeRoleFull as i32,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_thin_node_id_carries_its_tenant() {
+    assert_eq!(super::thin_node_id("acme", "c1"), "thin:acme:c1");
+    assert_eq!(super::thin_node_id("", "c1"), "thin::c1");
+}
+
+#[tokio::test]
+async fn a_tenant_registers_unregisters_and_heartbeats_only_its_own_thin_ids() {
+    let registry = create_test_node_registry().await;
+    let acme = RequestContext::new_without_auth("acme".to_string(), String::new());
+    let other = RequestContext::new_without_auth("other".to_string(), String::new());
+    let id = super::thin_node_id("acme", "c1");
+
+    registry.register_node(&acme, thin_registration(&id)).await.unwrap();
+    registry.send_heartbeat(&acme, &id, None).await.unwrap();
+    assert!(registry.lookup_node(&acme, &id).await.unwrap().is_some());
+
+    assert!(registry.send_heartbeat(&other, &id, None).await.is_err());
+    assert!(registry.unregister_node(&other, &id).await.is_err());
+    assert!(registry.lookup_node(&acme, &id).await.unwrap().is_some(), "still registered");
+
+    registry.unregister_node(&acme, &id).await.unwrap();
+    assert!(registry.lookup_node(&acme, &id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_tenant_cannot_register_a_node_id_that_is_not_a_thin_id_of_its_tenant() {
+    let registry = create_test_node_registry().await;
+    let acme = RequestContext::new_without_auth("acme".to_string(), String::new());
+
+    for id in ["node-1", "thin:other:c1", "thin:acme", "thin:acmeX:c1"] {
+        let refused = registry.register_node(&acme, thin_registration(id)).await;
+        assert!(refused.is_err(), "{id}");
+        assert!(registry.lookup_node(&acme, id).await.unwrap().is_none(), "{id}");
+    }
+
+    // A tenant never registers a full node, not even under its own thin prefix.
+    let own = super::thin_node_id("acme", "c2");
+    let full = full_registration(&own, "http://203.0.113.9:8000");
+    assert!(registry.register_node(&acme, full).await.is_err());
+}
+
+#[tokio::test]
+async fn a_tenant_cannot_unregister_or_heartbeat_a_full_node() {
+    let registry = create_test_node_registry().await;
+    let system = RequestContext::system_admin();
+    let acme = RequestContext::new_without_auth("acme".to_string(), String::new());
+    registry
+        .register_node(&system, full_registration("node-7", "http://node7:8000"))
+        .await
+        .unwrap();
+
+    assert!(registry.unregister_node(&acme, "node-7").await.is_err());
+    assert!(registry.send_heartbeat(&acme, "node-7", None).await.is_err());
+    assert!(registry.lookup_node(&system, "node-7").await.unwrap().is_some());
+
+    registry.unregister_node(&system, "node-7").await.unwrap();
+    assert!(registry.lookup_node(&system, "node-7").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_node_row_of_a_tenant_is_not_read_as_a_node_by_id() {
+    use plexspaces_actor::object_registry::ObjectRegistryRepository;
+    use plexspaces_actor::ObjectRegistry;
+
+    let repository = Arc::new(
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap(),
+    );
+    let tenant_ctx = RequestContext::new_without_auth("acme".to_string(), "ns".to_string());
+    // Written below the registry, as a row left by an earlier door would be.
+    repository
+        .put(
+            &tenant_ctx,
+            &ObjectRegistration {
+                object_id: "ghost".to_string(),
+                object_type: ObjectType::ObjectTypeNode as i32,
+                grpc_address: "http://203.0.113.5:9000".to_string(),
+                tenant_id: "acme".to_string(),
+                namespace: "ns".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let registry: Arc<dyn ObjectRegistry> = Arc::new(ObjectRegistryImpl::new(repository));
+
+    let found = NodeRegistry::lookup_node_in_object_registry(&registry, &tenant_ctx, "ghost")
+        .await
+        .unwrap();
+    assert!(found.is_none(), "{found:?}");
+
+    let before = registry
+        .lookup_full(&tenant_ctx, ObjectType::ObjectTypeNode, "ghost")
+        .await
+        .unwrap()
+        .unwrap();
+    let refreshed = NodeRegistry::refresh_node_heartbeat_in_registry(
+        &registry,
+        &tenant_ctx,
+        "ghost",
+        Timestamp { seconds: 1, nanos: 0 },
+        None,
+    )
+    .await;
+    assert!(refreshed.is_ok());
+    let after = registry
+        .lookup_full(&tenant_ctx, ObjectType::ObjectTypeNode, "ghost")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.last_heartbeat, before.last_heartbeat, "the tenant row is left alone");
+    assert_eq!(after.updated_at, before.updated_at);
+}
+
+#[tokio::test]
+async fn thin_nodes_with_distinct_ids_are_distinct_rows_in_the_node_table_and_the_registry() {
+    use plexspaces_actor::DiscoverOptions;
+
+    let registry = create_test_node_registry().await;
+    let acme = RequestContext::new_without_auth("acme".to_string(), String::new());
+    let system = RequestContext::system_admin();
+    let ids = ["c1", "c2", "c3"].map(|client| super::thin_node_id("acme", client));
+
+    for id in &ids {
+        registry.register_node(&acme, thin_registration(id)).await.unwrap();
+    }
+
+    let (nodes, _) = registry.list_nodes(&system, None, 100, "").await.unwrap();
+    for id in &ids {
+        assert!(nodes.iter().any(|node| &node.node_id == id), "{id} missing from {nodes:?}");
+    }
+    let rows = registry
+        .object_registry
+        .discover(
+            &system,
+            DiscoverOptions {
+                object_type: Some(ObjectType::ObjectTypeNode),
+                limit: 100,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for id in &ids {
+        assert!(rows.iter().any(|row| &row.object_id == id), "{id} has no registry row");
+    }
+}
+
+/// A registry over a repository that is also returned, so a tenant's NODE row can be written
+/// below the registry (which refuses it).
+async fn registry_with_tenant_node_row(
+    shared_db: bool,
+) -> (NodeRegistry, Arc<SqliteObjectRegistryRepository>) {
+    use plexspaces_actor::object_registry::ObjectRegistryRepository;
+
+    let repository = Arc::new(
+        SqliteObjectRegistryRepository::new(":memory:", Arc::new(SystemClock)).await.unwrap(),
+    );
+    let mut config = NodeRegistryConfig::default();
+    config.gossip_enabled = false;
+    config.use_shared_db = shared_db;
+    let registry = NodeRegistry::new(
+        Arc::new(ObjectRegistryImpl::new(repository.clone())),
+        "test-node".to_string(),
+        "localhost:8000".to_string(),
+        config,
+        None,
+        Arc::new(SystemClock),
+    );
+    let tenant = RequestContext::new_without_auth("acme".to_string(), "ns".to_string());
+    let now = Timestamp {
+        seconds: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64,
+        nanos: 0,
+    };
+    repository
+        .put(
+            &tenant,
+            &ObjectRegistration {
+                object_id: "ghost".to_string(),
+                node_id: "ghost".to_string(),
+                object_type: ObjectType::ObjectTypeNode as i32,
+                grpc_address: "http://203.0.113.5:9000".to_string(),
+                tenant_id: "acme".to_string(),
+                namespace: "ns".to_string(),
+                last_heartbeat: Some(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    (registry, repository)
+}
+
+#[tokio::test]
+async fn a_tenant_node_row_is_not_synced_into_the_cache_or_swim() {
+    let (registry, _repository) = registry_with_tenant_node_row(true).await;
+
+    registry.sync_with_db(&RequestContext::system_admin()).await.unwrap();
+
+    assert!(!registry.cache.read().await.contains_key("ghost"));
+    assert!(registry.swim.get_member("ghost").await.is_none());
+}
+
+#[tokio::test]
+async fn the_stored_namespace_of_a_node_ignores_a_tenant_row_of_the_same_id() {
+    let (registry, _repository) = registry_with_tenant_node_row(false).await;
+
+    let namespace = NodeRegistry::stored_namespace_of(&registry.object_registry, "ghost").await;
+
+    assert_eq!(namespace, "", "the tenant row's namespace is not the node's");
+}
+
+#[tokio::test]
+async fn a_full_node_never_takes_an_id_in_the_thin_namespace() {
+    let registry = create_test_node_registry().await;
+    let system = RequestContext::system_admin();
+    let id = super::thin_node_id("acme", "c1");
+
+    let refused = registry
+        .register_node(&system, full_registration(&id, "http://node8:8000"))
+        .await;
+
+    assert!(refused.is_err());
+    assert!(registry.lookup_node(&system, &id).await.unwrap().is_none());
+}

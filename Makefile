@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: all build build-fast build-fast-minimal build-cli build-cli-release build-sdks build-examples build-wasm run-examples test test-fast test-examples test-wasm clean clean-examples clean-all proto proto-build proto-buf proto-python proto-typescript proto-go proto-polyglot proto-install-deps fmt fmt-rust fmt-proto fmt-paths fmt-check lint doc install-tools coverage coverage-report test-coverage check-coverage coverage-crate bench help check load-test load-test-build load-test-baseline
+.PHONY: all hygiene build build-fast build-fast-minimal build-cli build-cli-release build-sdks build-examples build-wasm run-examples test test-fast test-bench test-filter test-package test-examples test-wasm clean clean-examples clean-all proto proto-build proto-buf proto-python proto-typescript proto-go proto-polyglot proto-install-deps fmt fmt-rust fmt-proto fmt-paths fmt-check lint doc install-tools coverage coverage-report test-coverage check-coverage coverage-crate bench help check load-test load-test-build load-test-baseline ci
 
 # Variables
 CARGO = cargo
@@ -10,6 +10,11 @@ CLIPPY = clippy
 WORKSPACE_ROOT := $(CURDIR)
 WORKSPACE_TARGET_DIR := $(WORKSPACE_ROOT)/target
 NEXTTEST_PROFILE ?= local
+# Tests ignored with reason "benchmark" are named bench_* (see docs/testing.md). The runners
+# cannot see ignore reasons, so the name is what selects them: nextest filterset for the
+# first, libtest --skip / filter for the second.
+NEXTTEST_SKIP_BENCH ?= -E 'not test(~bench_)'
+NEXTTEST_ONLY_BENCH ?= -E 'test(~bench_)'
 CARGO_BUILD_FEATURES ?= --all-features
 CARGO_TEST_FEATURES ?= --all-features
 CARGO_BUILD_JOBS ?= 0
@@ -30,7 +35,16 @@ CARGO_BUILD_FAST_CLI_PROFILE ?= dev
 VENV_PATH ?= $(HOME)/venv
 
 # Default target
-all: proto build build-examples test test-examples
+all: proto build build-examples test test-examples hygiene
+
+# Hygiene gate (scripts/hygiene-check.sh). Blocks (non-zero exit) on new-without-auth, spdx,
+# allow-no-reason, eprintln and doc-links; only REPORTS the counts of fn-length, test-time,
+# bare-is-err and removed-names, which become blocking one by one as their backlogs clear (move
+# the check into BLOCKING_CHECKS in the script). The fixture self-test runs first, so a broken
+# check cannot pass the gate by finding nothing.
+hygiene:
+	@bash scripts/hygiene-check.sh --self-test
+	@bash scripts/hygiene-check.sh --blocking
 
 # Help target
 help:
@@ -63,10 +77,12 @@ help:
 	@echo "🧪 Testing:"
 	@echo "  make test             - Run all tests: Cargo workspace (--lib + integration) + Go/TS/Python SDK tests"
 	@echo "  make test-fast        - All workspace Rust tests (--all-features), no prebuild; nextest + sccache when available"
-	@echo "  make test-filter FILTER='pattern' - Run tests matching pattern"
-	@echo "  make test-package PACKAGE='name' - Run tests for specific package"
+	@echo "  make test-filter FILTER='pattern' - Run tests whose name contains pattern, e.g. FILTER=discover (ignored tests included, benchmarks excluded)"
+	@echo "  make test-package PACKAGE='name' - Run tests for specific package (ignored tests included, benchmarks excluded)"
+	@echo "  make test-bench       - Run ONLY the benchmark tests (bench_*, ignored with reason 'benchmark'); PACKAGE='name' to narrow, e.g. make test-bench PACKAGE=plexspaces-actor"
 	@echo "  make test-examples    - Run all example tests"
-	@echo "  make test-wasm        - Run WASM example tests"
+	@echo "  make hygiene          - Hygiene gate: blocks on new-without-auth/spdx/allow-no-reason/eprintln/doc-links, reports the rest"
+	@echo "  make test-wasm        - Compile-check the Rust WASM example apps (runtime tests: each app's test.sh)"
 	@echo "  make test-all-examples - Run all example tests (inc. WASM)"
 	@echo "  make test-quick       - Run quick unit tests (dev loop)"
 	@echo "  make test-e2e         - Run comprehensive E2E tests"
@@ -134,7 +150,7 @@ help:
 	@echo "  make docker-compose-aws-local-down - Stop AWS Local services"
 	@echo "  make docker-compose-aws-local-logs - View AWS Local services logs"
 	@echo "  make docker-compose-aws-local-restart - Restart AWS Local services"
-	@echo "  make test-aws-local - Run tests with AWS Local services"
+	@echo "  make test-aws-local - Run the DynamoDB workflow storage tests against DynamoDB Local"
 	@echo ""
 	@echo "☸️  Kubernetes:"
 	@echo "  make k8s-deploy       - Deploy to Kubernetes"
@@ -218,6 +234,8 @@ proto-buf:
 			exit 1; \
 		fi; \
 	fi
+	@echo "Exporting the proto descriptor set (read by the namespace guard test)..."
+	@$(BUF) build --exclude-source-info -o crates/proto/src/generated/descriptor.bin
 	@echo "Post-processing: Running cargo build to trigger build.rs (removes Copy traits)..."
 	@$(CARGO) build -p plexspaces-proto > /dev/null 2>&1 || $(CARGO) build -p plexspaces-proto 2>&1 | tail -5
 	@echo "Proto generation complete! ✓"
@@ -510,7 +528,7 @@ build-examples:
 	echo ""; \
 	echo "Building examples with shared target directory..."; \
 	PROJECT_ROOT=$$(pwd); \
-	EXAMPLES="advanced/byzantine advanced/nbody domains/finance-risk domains/genomic-workflow-pipeline domains/genomics-pipeline domains/order-processing intermediate/heat_diffusion intermediate/matrix_multiply intermediate/matrix_vector_mpi simple/durable_actor_example simple/firecracker_multi_tenant rust/embedded/webhook_handler wasm-calculator"; \
+	EXAMPLES="rust/embedded/byzantine rust/embedded/genomic_workflow_pipeline rust/embedded/genomics_pipeline rust/embedded/order_processing rust/embedded/heat_diffusion rust/embedded/matrix_multiply rust/embedded/matrix_vector_mpi rust/embedded/webhook_handler"; \
 	for example in $$EXAMPLES; do \
 		if [ -d "examples/$$example" ] && [ -f "examples/$$example/Cargo.toml" ]; then \
 			echo "Building $$example..."; \
@@ -531,18 +549,14 @@ run-examples: run-workspace-examples
 	@echo "  make run-all-standalone-examples  - Run all standalone examples"
 	@echo "  make run-example-<name>           - Run specific example"
 	@echo ""
-	@echo "Available standalone examples:"
+	@echo "Available standalone examples (examples/rust/embedded/<name>):"
 	@echo "  - byzantine"
 	@echo "  - heat_diffusion (has multiple binaries: heat_diffusion, multi-node)"
-	@echo "  - heat_diffusion_wasm"
-	@echo "  - wasm-calculator"
-	@echo "  - order-processing"
-	@echo "  - finance-risk"
-	@echo "  - genomics-pipeline"
-	@echo "  - genomic-workflow-pipeline"
+	@echo "  - order_processing"
+	@echo "  - genomics_pipeline"
+	@echo "  - genomic_workflow_pipeline"
 	@echo "  - matrix_multiply"
 	@echo "  - matrix_vector_mpi"
-	@echo "  - wasm_showcase"
 	@echo ""
 	@echo "✅ Workspace examples executed!"
 
@@ -573,46 +587,41 @@ run-standalone-examples:
 	@echo "⚠️  Note: Standalone examples require manual execution from their directories"
 	@echo "    Use 'make run-example-<name>' to run specific examples"
 	@echo ""
-	@echo "Available standalone examples:"
+	@echo "Available standalone examples (examples/rust/embedded/<name>):"
 	@echo "  - byzantine"
 	@echo "  - heat_diffusion"
-	@echo "  - heat_diffusion_wasm"
-	@echo "  - wasm-calculator"
-	@echo "  - order-processing"
-	@echo "  - finance-risk"
-	@echo "  - genomics-pipeline"
-	@echo "  - genomic-workflow-pipeline"
+	@echo "  - order_processing"
+	@echo "  - genomics_pipeline"
+	@echo "  - genomic_workflow_pipeline"
 	@echo "  - matrix_multiply"
 	@echo "  - matrix_vector_mpi"
-	@echo "  - wasm_showcase"
 
 # Run specific standalone example
 # Uses shared target directory for faster builds
 run-example-%:
 	@echo "Running standalone example: $*"
-	@if [ -d "examples/$*" ] && [ -f "examples/$*/Cargo.toml" ]; then \
+	@if [ -d "examples/rust/embedded/$*" ] && [ -f "examples/rust/embedded/$*/Cargo.toml" ]; then \
 		PROJECT_ROOT=$$(pwd); \
 		CARGO_JOBS=$${CARGO_BUILD_JOBS:-4}; \
 		if [ "$$CARGO_JOBS" = "0" ]; then \
 			CARGO_JOBS=$$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4); \
 		fi; \
-		cd examples/$*; \
+		cd examples/rust/embedded/$*; \
 		if [ -f "Cargo.toml" ] && grep -q "\[\[bin\]\]" Cargo.toml; then \
 			echo "⚠️  Example has multiple binaries, running default or first binary..."; \
 			CARGO_TARGET_DIR="$$PROJECT_ROOT/target" \
 			$(CARGO) run --jobs $$CARGO_JOBS --bin $$($(CARGO) read-manifest 2>/dev/null | grep -o '"name":"[^"]*"' | head -1 | cut -d'"' -f4) || \
 			CARGO_TARGET_DIR="$$PROJECT_ROOT/target" \
-			$(CARGO) run --jobs $$CARGO_JOBS || echo "⚠️  Example $* failed - try: cd examples/$* && cargo run --bin <name>"; \
+			$(CARGO) run --jobs $$CARGO_JOBS || echo "⚠️  Example $* failed - try: cd examples/rust/embedded/$* && cargo run --bin <name>"; \
 		else \
 			CARGO_TARGET_DIR="$$PROJECT_ROOT/target" \
 			$(CARGO) run --jobs $$CARGO_JOBS || echo "⚠️  Example $* failed"; \
 		fi; \
 	else \
 		echo "❌ Example $* not found or not a standalone example"; \
-		echo "   Available standalone examples:"; \
-		echo "     byzantine, heat_diffusion, heat_diffusion_wasm, wasm-calculator,"; \
-		echo "     order-processing, finance-risk, genomics-pipeline, genomic-workflow-pipeline,"; \
-		echo "     matrix_multiply, matrix_vector_mpi, wasm_showcase"; \
+		echo "   Available standalone examples (examples/rust/embedded/<name>):"; \
+		echo "     byzantine, heat_diffusion, order_processing, genomics_pipeline,"; \
+		echo "     genomic_workflow_pipeline, matrix_multiply, matrix_vector_mpi"; \
 	fi
 
 # Run all standalone examples (one by one)
@@ -630,7 +639,7 @@ run-all-standalone-examples:
 	echo "Pre-building workspace dependencies for faster example builds..."; \
 	$(CARGO) build --lib --all-features --workspace --jobs $$CARGO_JOBS --message-format=short || true; \
 	echo ""; \
-	for example in byzantine heat_diffusion heat_diffusion_wasm wasm-calculator order-processing finance-risk genomics-pipeline genomic-workflow-pipeline matrix_multiply matrix_vector_mpi wasm_showcase; do \
+	for example in rust/embedded/byzantine rust/embedded/heat_diffusion rust/embedded/order_processing rust/embedded/genomics_pipeline rust/embedded/genomic_workflow_pipeline rust/embedded/matrix_multiply rust/embedded/matrix_vector_mpi; do \
 		if [ -d "examples/$$example" ] && [ -f "examples/$$example/Cargo.toml" ]; then \
 			echo "\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"; \
 			echo "Running: $$example"; \
@@ -649,7 +658,7 @@ run-all-standalone-examples:
 				CARGO_TARGET_DIR="$$PROJECT_ROOT/target" \
 				$(CARGO) run --jobs $$CARGO_JOBS || echo "⚠️  Example $$example failed"; \
 			fi; \
-			cd ../..; \
+			cd "$$PROJECT_ROOT"; \
 		fi; \
 	done
 
@@ -719,7 +728,7 @@ test:
 	if command -v cargo-nextest >/dev/null 2>&1; then \
 		echo "Using cargo-nextest for faster test execution (single run)..." | tee -a test-out; \
 		echo "Scope: --lib (unit tests) + --tests (integration test binaries)" | tee -a test-out; \
-		echo "Note: tuplespace tests run with single thread (configured in nextest.toml)" | tee -a test-out; \
+		echo "Note: tuplespace tests run with single thread (configured in .config/nextest.toml)" | tee -a test-out; \
 		echo "Running default test suite (ignored tests run only when requested explicitly)" | tee -a test-out; \
 		cargo nextest run --fail-fast --profile $(NEXTTEST_PROFILE) --lib --tests $(CARGO_TEST_FEATURES) --workspace --jobs $$ACTUAL_JOBS --message-format=$$MESSAGE_FORMAT 2>&1 | tee -a test-out || exit 1; \
 	else \
@@ -823,8 +832,11 @@ test-fast:
 	fi; \
 	echo "test-fast: done."
 
-# Run tests matching a filter pattern
+# Run tests whose name contains FILTER (a substring, not a regex), ignored tests included,
+# bench_* excluded. nextest takes the filter as part of a filterset (-E 'test(~substring)'),
+# there is no --filter flag.
 # Usage: make test-filter FILTER="test_name_pattern"
+#        make test-filter FILTER=discover
 test-filter:
 	@if [ -z "$(FILTER)" ]; then \
 		echo "❌ Error: FILTER is required"; \
@@ -840,11 +852,11 @@ test-filter:
 	if [ "$$VERBOSE" = "0" ]; then \
 		MESSAGE_FORMAT=short; \
 	fi; \
-	echo "Running tests matching filter: $(FILTER) (including ignored)"; \
+	echo "Running tests matching filter: $(FILTER) (including ignored, except benchmarks: make test-bench)"; \
 	if command -v cargo-nextest >/dev/null 2>&1; then \
-		cargo nextest run --lib --tests --all-features --workspace --jobs $$CARGO_JOBS --message-format=$$MESSAGE_FORMAT --test-threads=$$CARGO_JOBS --run-ignored all --filter "$(FILTER)" || exit 1; \
+		cargo nextest run --lib --tests --all-features --workspace --jobs $$CARGO_JOBS --message-format=$$MESSAGE_FORMAT --test-threads=$$CARGO_JOBS --run-ignored all $(NEXTTEST_SKIP_BENCH) '$(FILTER)' || exit 1; \
 	else \
-		$(CARGO) test --lib --tests --all-features --workspace --jobs $$CARGO_JOBS --message-format=$$MESSAGE_FORMAT --test-threads=$$CARGO_JOBS "$(FILTER)" -- --include-ignored || exit 1; \
+		$(CARGO) test --lib --tests --all-features --workspace --jobs $$CARGO_JOBS --message-format=$$MESSAGE_FORMAT "$(FILTER)" -- --include-ignored --skip bench_ --test-threads=$$CARGO_JOBS || exit 1; \
 	fi; \
 	echo "Filtered tests completed!"
 
@@ -867,13 +879,32 @@ test-package:
 		MESSAGE_FORMAT=short; \
 	fi; \
 	echo "Running tests for package: $(PACKAGE)"; \
-	echo "Running all tests for package $(PACKAGE) (including ignored)"; \
+	echo "Running all tests for package $(PACKAGE) (including ignored, except benchmarks: make test-bench)"; \
 	if command -v cargo-nextest >/dev/null 2>&1; then \
-		cargo nextest run --lib --tests --all-features -p $(PACKAGE) --jobs $$CARGO_JOBS --message-format=$$MESSAGE_FORMAT --run-ignored all || exit 1; \
+		cargo nextest run --lib --tests --all-features -p $(PACKAGE) --jobs $$CARGO_JOBS --message-format=$$MESSAGE_FORMAT --run-ignored all $(NEXTTEST_SKIP_BENCH) || exit 1; \
 	else \
-		$(CARGO) test --lib --tests --all-features -p $(PACKAGE) --jobs $$CARGO_JOBS --message-format=$$MESSAGE_FORMAT -- --include-ignored || exit 1; \
+		$(CARGO) test --lib --tests --all-features -p $(PACKAGE) --jobs $$CARGO_JOBS --message-format=$$MESSAGE_FORMAT -- --include-ignored --skip bench_ || exit 1; \
 	fi; \
 	echo "Package tests completed!"
+
+# Run ONLY the tests ignored with reason "benchmark" (named bench_*), one at a time so
+# the numbers are not skewed by parallel tests.
+# Usage: make test-bench                      # whole workspace
+#        make test-bench PACKAGE=plexspaces-services
+test-bench:
+	@CARGO_JOBS=$${CARGO_BUILD_JOBS:-0}; \
+	if [ "$$CARGO_JOBS" = "0" ]; then \
+		CARGO_JOBS=$$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 8); \
+	fi; \
+	SCOPE="--workspace"; \
+	if [ -n "$(PACKAGE)" ]; then SCOPE="-p $(PACKAGE)"; fi; \
+	echo "Running benchmark tests (bench_*, ignored with reason 'benchmark')"; \
+	if command -v cargo-nextest >/dev/null 2>&1; then \
+		cargo nextest run --lib --tests --all-features $$SCOPE --jobs $$CARGO_JOBS --no-capture --run-ignored only $(NEXTTEST_ONLY_BENCH) || exit 1; \
+	else \
+		$(CARGO) test --lib --tests --all-features $$SCOPE --jobs $$CARGO_JOBS -- --ignored --test-threads=1 --nocapture bench_ || exit 1; \
+	fi; \
+	echo "Benchmark tests completed!"
 
 # Run all example tests (examples with tests subdirectories)
 # Examples are standalone, so we test them from their directories
@@ -911,7 +942,7 @@ test-examples:
 	# Update after each example is marked as completed/rewritten in the plan \
 	# Include all Rust embedded examples that should be tested (exclude migrating_* comparison examples) \
 	# From plan: Completed (Verified Working) + Recently Completed sections \
-	EXAMPLES="rust/embedded/byzantine rust/embedded/matrix_vector_mpi rust/embedded/matrix_multiply rust/embedded/heat_diffusion rust/embedded/webhook_handler rust/embedded/timers rust/embedded/reminders rust/embedded/durable_actor rust/embedded/chat_room rust/embedded/document_approval rust/embedded/timeseries_forecasting rust/embedded/genomic_workflow_pipeline rust/embedded/genomics_pipeline rust/embedded/order_processing rust/embedded/entity_recognition rust/embedded/supervision_tree rust/embedded/actor_groups_sharding rust/embedded/player_session rust/embedded/web_crawl rust/embedded/event_analytics rust/embedded/metrics_aggregation rust/embedded/minipi rust/embedded/csp_channels rust/embedded/bank_account rust/embedded/realtime_stream_processor rust/embedded/redis_cluster rust/embedded/job_queue"; \
+	EXAMPLES="rust/embedded/byzantine rust/embedded/matrix_vector_mpi rust/embedded/matrix_multiply rust/embedded/heat_diffusion rust/embedded/webhook_handler rust/embedded/timers rust/embedded/reminders rust/embedded/chat_room rust/embedded/document_approval rust/embedded/timeseries_forecasting rust/embedded/genomic_workflow_pipeline rust/embedded/genomics_pipeline rust/embedded/order_processing rust/embedded/entity_recognition rust/embedded/player_session rust/embedded/web_crawl rust/embedded/event_analytics rust/embedded/metrics_aggregation rust/embedded/minipi rust/embedded/csp_channels rust/embedded/bank_account rust/embedded/realtime_stream_processor rust/embedded/redis_cluster rust/embedded/job_queue"; \
 	FAILED=0; \
 	PIDS=(); \
 	EXAMPLE_NAMES=(); \
@@ -1195,12 +1226,13 @@ proto-breaking:
 	@$(BUF) breaking --against '.git#branch=main'
 
 # Generate OpenAPI documentation from proto files
-# Uses buf with remote grpc-ecosystem/openapiv2 plugin (no local install needed)
+# Uses buf with remote grpc-ecosystem/openapiv2 plugin (no local install needed).
+# proto/plexspaces/prv is internal (no go_package, not part of the public API) and is excluded.
 proto-openapi:
 	@echo "Generating OpenAPI documentation from proto files..."
 	@mkdir -p docs
 	@rm -f docs/openapi.swagger.json docs/openapi.json
-	@$(BUF) generate --template buf.gen.docs.yaml 2>&1 | grep -v "duplicate generated file" || true
+	@$(BUF) generate --template buf.gen.docs.yaml --exclude-path proto/plexspaces/prv 2>&1 | grep -v "duplicate generated file" || true
 	@if [ -f docs/openapi.swagger.json ]; then \
 		mv docs/openapi.swagger.json docs/openapi.json; \
 		PATHS=$$(cat docs/openapi.json | grep -c '"/' || echo 0); \
@@ -1302,7 +1334,7 @@ pre-commit: fmt-check lint test
 	@echo "Pre-commit checks passed!"
 
 # Run full CI pipeline locally
-ci: proto fmt-check lint test check-coverage
+ci: proto fmt-check lint test check-coverage hygiene
 	@echo "CI pipeline complete!"
 
 # Start example actor system
@@ -1379,12 +1411,9 @@ build-wasm:
 	@echo "Building all WASM actors..."
 	@./scripts/build-all-wasm.sh
 
-# Test all WASM examples
-test-wasm:
-	@echo "Testing WASM calculator..."
-	@cd examples/wasm-calculator && cargo test --all-features
-	@echo "Testing WASM heat diffusion..."
-	@cd examples/heat_diffusion && cargo test --test heat_diffusion_wasm_test
+# Compile-check the Rust WASM example apps. Their runtime tests are each app's test.sh, which
+# needs a running node and is run by hand.
+test-wasm: wasm-check
 
 # Build + test WASM
 wasm: build-wasm test-wasm
@@ -1398,9 +1427,9 @@ test-all-examples:
 # Quick WASM check (just compilation)
 wasm-check:
 	@echo "Checking WASM compilation..."
-	@rustup target list | grep "wasm32-unknown-unknown (installed)" || rustup target add wasm32-unknown-unknown
-	@cd examples/wasm-calculator/wasm-actors && cargo check --target wasm32-unknown-unknown
-	@cd examples/heat_diffusion/wasm-actors && cargo check --target wasm32-unknown-unknown
+	@rustup target list --installed | grep -qx wasm32-wasip1 || rustup target add wasm32-wasip1
+	@cd examples/rust/apps/calculator && cargo check --target wasm32-wasip1
+	@cd examples/rust/apps/heat_diffusion && cargo check --target wasm32-wasip1
 	@echo "WASM compilation OK!"
 
 # ============================================================================
@@ -1529,10 +1558,15 @@ docker-compose-aws-local-logs:
 # Restart AWS Local services
 docker-compose-aws-local-restart: docker-compose-aws-local-down docker-compose-aws-local-up
 
-# Run tests with AWS Local services
+# Run the DynamoDB workflow storage tests against DynamoDB Local
+# (start it first: make docker-compose-aws-local-up; see docker-compose.aws-local.README.md)
 test-aws-local:
-	@echo "Running AWS integration tests with Docker services..."
-	@./scripts/test-aws-integration.sh
+	@echo "Running the DynamoDB workflow storage tests against DynamoDB Local..."
+	DYNAMODB_ENDPOINT_URL=$${DYNAMODB_ENDPOINT_URL:-http://localhost:8000} \
+	AWS_REGION=$${AWS_REGION:-us-east-1} \
+	AWS_ACCESS_KEY_ID=$${AWS_ACCESS_KEY_ID:-test} \
+	AWS_SECRET_ACCESS_KEY=$${AWS_SECRET_ACCESS_KEY:-test} \
+	cargo test -p plexspaces-workflow --features ddb-backend --test integration_tests -- --ignored
 
 # ============================================================================
 # Kubernetes Targets

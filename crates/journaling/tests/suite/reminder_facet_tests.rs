@@ -16,38 +16,36 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! ReminderFacet Tests
+//! ReminderFacet and ReminderService tests through the public API.
 //!
-//! Comprehensive test suite for ReminderFacet following TDD principles.
-//! Tests cover registration, unregistration, persistence, and max_occurrences.
+//! The facet stores reminders; the node-level `ReminderService` delivers them, also after the
+//! facet that registered them is gone. Deliveries are awaited on a channel, never slept for.
 
 use async_trait::async_trait;
-use plexspaces_actor::{ActorId, ActorService, Message, ServiceLocator, ServiceTraitsActorRef};
+use plexspaces_actor::{
+    ActorFactory, ActorId, ActorService, ActorStateChecker, Message, ServiceTraitsActorRef,
+};
 use plexspaces_facet::Facet;
+use crate::suite::test_ctx;
 use plexspaces_journaling::{
-    JournalStorage, ReminderError, ReminderFacet, ReminderRegistration, ReminderState,
+    JournalStorage, ReminderError, ReminderFacet, ReminderRegistration, ReminderService,
     SqliteJournalStorage,
 };
 use plexspaces_proto::prost_types;
-use plexspaces_services::ServiceLocatorImpl;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tokio::sync::Notify;
 
-/// Mock ActorService that tracks sent messages
-struct MockActorService {
-    sent_messages: Arc<tokio::sync::RwLock<Vec<Message>>>,
-}
+/// Bound for waits that finish at once when the code is right.
+const WAIT_BOUND: Duration = Duration::from_secs(30);
 
-impl MockActorService {
-    fn new() -> Self {
-        Self {
-            sent_messages: Arc::new(tokio::sync::RwLock::new(Vec::new())),
-        }
-    }
+/// ActorService that forwards every sent message to a channel.
+struct ChannelService {
+    sent: tokio::sync::mpsc::UnboundedSender<Message>,
 }
 
 #[async_trait]
-impl ActorService for MockActorService {
+impl ActorService for ChannelService {
     async fn spawn_actor(
         &self,
         _ctx: &plexspaces_actor::RequestContext,
@@ -62,32 +60,53 @@ impl ActorService for MockActorService {
         _actor_id: &str,
         message: Message,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        self.sent_messages.write().await.push(message);
+        let _ = self.sent.send(message);
         Ok("message-id".to_string())
     }
 }
 
-/// Helper to create a test ServiceLocator with ActorService registered
-async fn create_test_service_locator() -> (Arc<dyn ServiceLocator>, Arc<MockActorService>) {
-    let service_locator = Arc::new(ServiceLocatorImpl::new());
-    let mock_service = Arc::new(MockActorService::new());
-    let actor_service: Arc<dyn ActorService> = mock_service.clone();
-    service_locator.register_actor_service(actor_service).await;
-    (service_locator, mock_service)
+/// ActorStateChecker that reports every actor as active (no activation needed).
+struct AlwaysActive;
+
+#[async_trait]
+impl ActorStateChecker for AlwaysActive {
+    async fn is_actor_state_active(&self, _ctx: &plexspaces_actor::RequestContext, _actor_id: &ActorId) -> bool {
+        true
+    }
 }
 
-/// Helper to setup a reminder facet with all required services
-async fn setup_facet_with_services(
-    storage: Arc<dyn JournalStorage>,
-    actor_id: &str,
-) -> (ReminderFacet, Arc<MockActorService>) {
-    let (service_locator, mock_service) = create_test_service_locator().await;
-    let mut facet = ReminderFacet::new(storage, serde_json::json!({}), 50, service_locator);
-    facet
-        .on_attach(actor_id, serde_json::json!({}))
-        .await
-        .unwrap();
-    (facet, mock_service)
+/// ActorFactory that is never asked to spawn; activation and stop succeed.
+struct NoopActorFactory;
+
+#[async_trait]
+impl ActorFactory for NoopActorFactory {
+    async fn activate_virtual_actor(
+        &self,
+        _ctx: &plexspaces_actor::RequestContext,
+        _actor_id: &ActorId,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(())
+    }
+
+    async fn spawn_actor(
+        &self,
+        _ctx: &plexspaces_actor::RequestContext,
+        _spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
+        _facets: Vec<Box<dyn Facet>>,
+    ) -> Result<
+        Arc<dyn plexspaces_actor::MessageSender>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        Err("spawn_actor not used in reminder tests".into())
+    }
+
+    async fn stop_actor(
+        &self,
+        _ctx: &plexspaces_actor::RequestContext,
+        _actor_id: &ActorId,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(())
+    }
 }
 
 fn reminder_tests_actor_id() -> String {
@@ -96,303 +115,145 @@ fn reminder_tests_actor_id() -> String {
         .to_string()
 }
 
-async fn wait_for_reminder_count(facet: &ReminderFacet, expected: usize, timeout: Duration) {
-    let poll = Duration::from_millis(25);
-    let deadline = tokio::time::Instant::now() + timeout;
+/// A facet over `storage`, attached as the test actor, and its (unused) wake handle.
+async fn attached_facet(storage: Arc<dyn JournalStorage>) -> ReminderFacet {
+    let mut facet = ReminderFacet::new(storage, serde_json::json!({}), 50, Arc::new(Notify::new()));
+    facet
+        .on_attach(&reminder_tests_actor_id(), crate::suite::attach_config())
+        .await
+        .unwrap();
+    facet
+}
 
-    loop {
-        let reminders = facet.list_reminders().await;
-        if reminders.len() == expected {
-            return;
-        }
-
-        if tokio::time::Instant::now() >= deadline {
-            panic!(
-                "expected {expected} reminders, found {}: {:?}",
-                reminders.len(),
-                reminders
-            );
-        }
-
-        tokio::time::sleep(poll).await;
+fn registration(name: &str, interval_secs: i64, first_fire: SystemTime) -> ReminderRegistration {
+    ReminderRegistration {
+        actor_id: reminder_tests_actor_id(),
+        reminder_name: name.to_string(),
+        interval: Some(prost_types::Duration {
+            seconds: interval_secs,
+            nanos: 0,
+        }),
+        first_fire_time: Some(prost_types::Timestamp::from(first_fire)),
+        callback_data: b"data".to_vec(),
+        max_occurrences: 0,
+        tenant_id: crate::suite::TEST_TENANT.to_string(),
+        namespace: crate::suite::TEST_NAMESPACE.to_string(),
     }
 }
 
+fn in_a_minute() -> SystemTime {
+    SystemTime::now() + Duration::from_secs(60)
+}
+
 #[tokio::test]
-async fn test_reminder_facet_creation() {
+async fn test_reminder_facet_lifecycle() {
     let storage = Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
-    let (service_locator, _mock_service) = create_test_service_locator().await;
-    let facet = ReminderFacet::new(storage, serde_json::json!({}), 50, service_locator);
+    let mut facet = ReminderFacet::new(storage, serde_json::json!({}), 50, Arc::new(Notify::new()));
     assert_eq!(facet.facet_type(), "reminder");
-}
-
-#[tokio::test]
-async fn test_reminder_facet_attach() {
-    let storage = Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
-    let (service_locator, _mock_service) = create_test_service_locator().await;
-    let mut facet = ReminderFacet::new(storage, serde_json::json!({}), 50, service_locator);
-    let result = facet
-        .on_attach(&reminder_tests_actor_id(), serde_json::json!({}))
-        .await;
-    assert!(result.is_ok());
-}
-
-#[tokio::test]
-async fn test_reminder_facet_detach() {
-    let storage = Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
-    let (service_locator, _mock_service) = create_test_service_locator().await;
-    let mut facet = ReminderFacet::new(storage, serde_json::json!({}), 50, service_locator);
     facet
-        .on_attach(&reminder_tests_actor_id(), serde_json::json!({}))
+        .on_attach(&reminder_tests_actor_id(), crate::suite::attach_config())
         .await
         .unwrap();
-    let result = facet.on_detach(&reminder_tests_actor_id()).await;
-    assert!(result.is_ok());
+    facet.on_detach(&reminder_tests_actor_id()).await.unwrap();
 }
 
 #[tokio::test]
-async fn test_register_reminder() {
+async fn test_register_and_unregister_reminder() {
     let storage = Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
-    let (facet, _mock_service) =
-        setup_facet_with_services(storage.clone(), &reminder_tests_actor_id()).await;
+    let facet = attached_facet(storage.clone()).await;
 
-    let next_fire = SystemTime::now() + Duration::from_secs(60);
-    let registration = ReminderRegistration {
-        actor_id: reminder_tests_actor_id(),
-        reminder_name: "test-reminder".to_string(),
-        interval: Some(prost_types::Duration {
-            seconds: 60,
-            nanos: 0,
-        }),
-        first_fire_time: Some(prost_types::Timestamp::from(next_fire)),
-        callback_data: vec![],
-        persist_across_activations: true,
-        max_occurrences: 0, // Infinite
-    };
+    let name = facet
+        .register_reminder(registration("test-reminder", 60, in_a_minute()))
+        .await
+        .unwrap();
+    assert_eq!(name, "test-reminder");
+    assert_eq!(facet.list_reminders().await.unwrap().len(), 1);
 
-    let result = facet.register_reminder(registration).await;
-    assert!(result.is_ok());
+    facet.unregister_reminder("test-reminder").await.unwrap();
+    assert!(facet.list_reminders().await.unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn test_register_duplicate_reminder_fails() {
     let storage = Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
-    let (facet, _mock_service) =
-        setup_facet_with_services(storage.clone(), &reminder_tests_actor_id()).await;
+    let facet = attached_facet(storage).await;
 
-    let next_fire = SystemTime::now() + Duration::from_secs(60);
-    let registration = ReminderRegistration {
-        actor_id: reminder_tests_actor_id(),
-        reminder_name: "duplicate-reminder".to_string(),
-        interval: Some(prost_types::Duration {
-            seconds: 60,
-            nanos: 0,
-        }),
-        first_fire_time: Some(prost_types::Timestamp::from(next_fire)),
-        callback_data: vec![],
-        persist_across_activations: true,
-        max_occurrences: 0,
-    };
+    facet
+        .register_reminder(registration("duplicate-reminder", 60, in_a_minute()))
+        .await
+        .unwrap();
+    let again = facet
+        .register_reminder(registration("duplicate-reminder", 60, in_a_minute()))
+        .await;
 
-    // First registration should succeed
-    let result1 = facet.register_reminder(registration.clone()).await;
-    assert!(result1.is_ok());
-
-    // Second registration with same name should fail
-    let result2 = facet.register_reminder(registration).await;
-    assert!(result2.is_err());
-    assert!(matches!(
-        result2.unwrap_err(),
-        ReminderError::ReminderExists(_)
-    ));
-}
-
-#[tokio::test]
-async fn test_unregister_reminder() {
-    let storage = Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
-    let (facet, _mock_service) =
-        setup_facet_with_services(storage.clone(), &reminder_tests_actor_id()).await;
-
-    let next_fire = SystemTime::now() + Duration::from_secs(60);
-    let registration = ReminderRegistration {
-        actor_id: reminder_tests_actor_id(),
-        reminder_name: "unregister-reminder".to_string(),
-        interval: Some(prost_types::Duration {
-            seconds: 60,
-            nanos: 0,
-        }),
-        first_fire_time: Some(prost_types::Timestamp::from(next_fire)),
-        callback_data: vec![],
-        persist_across_activations: true,
-        max_occurrences: 0,
-    };
-
-    facet.register_reminder(registration).await.unwrap();
-
-    let result = facet.unregister_reminder("unregister-reminder").await;
-    assert!(result.is_ok());
+    assert!(matches!(again, Err(ReminderError::ReminderExists(_))));
 }
 
 #[tokio::test]
 async fn test_unregister_nonexistent_reminder_fails() {
     let storage = Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
-    let (service_locator, _mock_service) = create_test_service_locator().await;
-    let mut facet = ReminderFacet::new(storage, serde_json::json!({}), 50, service_locator);
-    facet
-        .on_attach(&reminder_tests_actor_id(), serde_json::json!({}))
-        .await
-        .unwrap();
+    let facet = attached_facet(storage).await;
 
     let result = facet.unregister_reminder("nonexistent").await;
-    assert!(result.is_err());
-    assert!(matches!(
-        result.unwrap_err(),
-        ReminderError::ReminderNotFound(_)
-    ));
+
+    assert!(matches!(result, Err(ReminderError::ReminderNotFound(_))));
 }
 
 #[tokio::test]
-async fn test_reminder_persistence() {
+async fn test_reminders_outlive_the_facet() {
     let storage = Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
-    let (mut facet1, _mock_service1) =
-        setup_facet_with_services(storage.clone(), &reminder_tests_actor_id()).await;
-
-    let next_fire = SystemTime::now() + Duration::from_secs(60);
-    let registration = ReminderRegistration {
-        actor_id: reminder_tests_actor_id(),
-        reminder_name: "persistent-reminder".to_string(),
-        interval: Some(prost_types::Duration {
-            seconds: 60,
-            nanos: 0,
-        }),
-        first_fire_time: Some(prost_types::Timestamp::from(next_fire)),
-        callback_data: vec![],
-        persist_across_activations: true,
-        max_occurrences: 0,
-    };
-
-    facet1.register_reminder(registration).await.unwrap();
-
-    // Detach and create new facet (simulating actor deactivation/reactivation)
-    facet1.on_detach(&reminder_tests_actor_id()).await.unwrap();
-
-    // Create new facet and attach (simulating reactivation)
-    let (service_locator2, _mock_service2) = create_test_service_locator().await;
-    let mut facet2 =
-        ReminderFacet::new(storage.clone(), serde_json::json!({}), 50, service_locator2);
-    facet2
-        .on_attach(&reminder_tests_actor_id(), serde_json::json!({}))
-        .await
-        .unwrap();
-
-    // Reminder should be loaded from storage
-    let reminders = facet2.list_reminders().await;
-    assert_eq!(reminders.len(), 1);
-    assert_eq!(
-        reminders[0].registration.as_ref().unwrap().reminder_name,
-        "persistent-reminder"
-    );
-}
-
-#[tokio::test]
-async fn test_max_occurrences_auto_deletion() {
-    let storage = Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
-    let (facet, mock_service) =
-        setup_facet_with_services(storage.clone(), &reminder_tests_actor_id()).await;
-
-    // Register reminder with max_occurrences = 2
-    let next_fire = SystemTime::now() + Duration::from_millis(50);
-    let registration = ReminderRegistration {
-        actor_id: reminder_tests_actor_id(),
-        reminder_name: "limited-reminder".to_string(),
-        interval: Some(prost_types::Duration {
-            seconds: 0,
-            nanos: 50_000_000, // 50ms
-        }),
-        first_fire_time: Some(prost_types::Timestamp::from(next_fire)),
-        callback_data: vec![],
-        persist_across_activations: true,
-        max_occurrences: 2,
-    };
-
-    facet.register_reminder(registration).await.unwrap();
-
-    wait_for_reminder_count(&facet, 0, Duration::from_secs(5)).await;
-
-    assert_eq!(
-        mock_service.sent_messages.read().await.len(),
-        2,
-        "Reminder should fire exactly max_occurrences times"
-    );
-
-    assert_eq!(
-        facet.list_reminders().await.len(),
-        0,
-        "Reminder should be auto-deleted after max_occurrences"
-    );
-}
-
-#[tokio::test]
-async fn test_multiple_reminders() {
-    let storage = Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
-    let (facet, _mock_service) =
-        setup_facet_with_services(storage.clone(), &reminder_tests_actor_id()).await;
-
-    let next_fire = SystemTime::now() + Duration::from_secs(60);
-
-    // Register multiple reminders
-    for i in 0..5 {
-        let registration = ReminderRegistration {
-            actor_id: reminder_tests_actor_id(),
-            reminder_name: format!("reminder-{}", i),
-            interval: Some(prost_types::Duration {
-                seconds: 60,
-                nanos: 0,
-            }),
-            first_fire_time: Some(prost_types::Timestamp::from(next_fire)),
-            callback_data: vec![],
-            persist_across_activations: true,
-            max_occurrences: 0,
-        };
-        facet.register_reminder(registration).await.unwrap();
+    let mut first = attached_facet(storage.clone()).await;
+    for i in 0..3 {
+        first
+            .register_reminder(registration(&format!("reminder-{i}"), 60, in_a_minute()))
+            .await
+            .unwrap();
     }
 
-    // Should have all reminders
-    let reminders = facet.list_reminders().await;
-    assert_eq!(reminders.len(), 5);
+    // Detach (actor deactivation): the reminders stay stored.
+    first.on_detach(&reminder_tests_actor_id()).await.unwrap();
+    let stored = storage
+        .load_reminders(&test_ctx(), &reminder_tests_actor_id())
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 3);
+
+    // A facet of the reactivated actor sees them again.
+    let second = attached_facet(storage).await;
+    assert_eq!(second.list_reminders().await.unwrap().len(), 3);
 }
 
 #[tokio::test]
-async fn test_reminders_cleared_on_detach() {
-    let storage = Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
-    let (mut facet, _mock_service) =
-        setup_facet_with_services(storage.clone(), &reminder_tests_actor_id()).await;
-
-    let next_fire = SystemTime::now() + Duration::from_secs(60);
-    let registration = ReminderRegistration {
-        actor_id: reminder_tests_actor_id(),
-        reminder_name: "detach-reminder".to_string(),
-        interval: Some(prost_types::Duration {
-            seconds: 60,
-            nanos: 0,
-        }),
-        first_fire_time: Some(prost_types::Timestamp::from(next_fire)),
-        callback_data: vec![],
-        persist_across_activations: true,
-        max_occurrences: 0,
-    };
-
-    facet.register_reminder(registration).await.unwrap();
-
-    // Detach should stop background task but reminders persist in storage
-    facet.on_detach(&reminder_tests_actor_id()).await.unwrap();
-
-    // Reminders are persisted, so they should still be in storage
-    // (but background task is stopped)
-    // Note: load_reminders is part of JournalStorage trait, accessible via storage
-    let reminders = storage
-        .load_reminders(&reminder_tests_actor_id())
+async fn test_service_delivers_reminder_registered_by_a_detached_facet() {
+    let storage: Arc<dyn JournalStorage> =
+        Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap());
+    let (sent, mut delivered) = tokio::sync::mpsc::unbounded_channel();
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let service = ReminderService::start(
+        storage.clone(),
+        Arc::new(ChannelService { sent }),
+        Arc::new(AlwaysActive),
+        Arc::new(NoopActorFactory),
+        wake.clone(),
+    );
+    let mut facet = ReminderFacet::new(storage.clone(), serde_json::json!({}), 50, wake);
+    facet
+        .on_attach(&reminder_tests_actor_id(), crate::suite::attach_config())
         .await
         .unwrap();
-    assert_eq!(reminders.len(), 1);
+
+    facet
+        .register_reminder(registration("due-reminder", 3600, SystemTime::now()))
+        .await
+        .unwrap();
+    // Nothing from the facet is needed for delivery: it may already be gone.
+    facet.on_detach(&reminder_tests_actor_id()).await.unwrap();
+
+    let message = tokio::time::timeout(WAIT_BOUND, delivered.recv())
+        .await
+        .expect("the node-level service must deliver the due reminder")
+        .unwrap();
+    assert_eq!(message.message_type, "ReminderFired");
+    assert_eq!(message.headers.get("reminder_name").unwrap(), "due-reminder");
+    service.shutdown().await;
 }

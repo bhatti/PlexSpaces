@@ -24,10 +24,8 @@
 //! or fall back to gRPC.
 //!
 //! # Concurrency
-//! All state lives behind a single `RwLock<HashMap>`. Reads (get_sender,
-//! is_connected, list_thin_nodes) hold the read lock briefly to clone the
-//! channel/flag. Writes (register, unregister, update_heartbeat) hold the write
-//! lock only while mutating the map.
+//! All state lives in one `DashMap` keyed by node id; every operation holds only the lock of
+//! one shard, briefly, and none holds it across an await.
 //!
 //! # No Global State
 //! `WsRegistry` is constructed in `Node::start()` and injected into all consumers
@@ -36,6 +34,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use plexspaces_proto::node::v1::NodeRole;
 use tokio::sync::mpsc;
@@ -54,8 +53,16 @@ use tokio::sync::mpsc;
 /// - `connected_at`: monotonic timestamp of the upgrade
 /// - `last_heartbeat`: updated on each heartbeat frame (used for stale-session GC)
 pub struct WsSession {
+    /// The authenticated user (`sub`) that opened the session; `None` when authentication is
+    /// off. Only the same user may replace the session (see [`WsRegistry::register_or_replace`]).
+    pub user_id: Option<String>,
+    /// How the node ends this session and learns that it left the registry.
+    pub lifecycle: SessionLifecycle,
     /// The remote node's identifier.
     pub node_id: String,
+    /// Identifies this connection (a ULID); distinguishes it from a later session that holds
+    /// the same `node_id`.
+    pub session_id: String,
     /// Channel for sending pre-encoded frames to the remote node's WebSocket connection.
     pub sender: mpsc::Sender<Vec<u8>>,
     /// Role of the remote node in the cluster.
@@ -66,6 +73,49 @@ pub struct WsSession {
     pub connected_at: Instant,
     /// Updated on each heartbeat frame; used for stale-session GC.
     pub last_heartbeat: Instant,
+}
+
+/// Why the node asks a live session to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// The reaper saw no heartbeat within the timeout.
+    Stale,
+    /// The same user opened a new session with this node id.
+    Replaced,
+}
+
+/// The end signal of a session and the notice that it left the registry.
+///
+/// The registry never removes a live session itself: it signals the session, whose handler
+/// closes it through the ordered path and then calls [`WsRegistry::unregister`]
+/// (docs/security.md, "Thin node registration").
+pub struct SessionLifecycle {
+    end: tokio::sync::watch::Sender<Option<SessionEnd>>,
+    removed: Arc<tokio::sync::Notify>,
+}
+
+impl Default for SessionLifecycle {
+    fn default() -> Self {
+        Self { end: tokio::sync::watch::channel(None).0, removed: Arc::default() }
+    }
+}
+
+impl SessionLifecycle {
+    /// The receiver the session handler watches for its end signal.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<SessionEnd>> {
+        self.end.subscribe()
+    }
+
+    /// Asks the session to end; the first reason wins.
+    fn signal(&self, reason: SessionEnd) {
+        self.end.send_if_modified(|current| {
+            let first = current.is_none();
+            if first {
+                *current = Some(reason);
+            }
+            first
+        });
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -88,8 +138,9 @@ pub struct WsSession {
 ///
 /// # Lifecycle
 /// - Created once in `Node::start()` and shared via `Arc<WsRegistry>`.
-/// - `register()` is called by the WS upgrade handler after a successful handshake.
-/// - `unregister()` is called when the socket is closed (normal or abnormal).
+/// - `try_register()` is called by the WS upgrade handler after a successful handshake.
+/// - `unregister()` is called when the socket is closed (normal or abnormal) and removes only
+///   the entry of the closing session.
 /// - `update_heartbeat()` is called when a heartbeat frame arrives.
 pub struct WsRegistry {
     sessions: DashMap<String, WsSession>,
@@ -103,22 +154,88 @@ impl WsRegistry {
         }
     }
 
-    /// Register a new WebSocket session.
+    /// Register a new WebSocket session unless `session.node_id` already has one.
     ///
-    /// If a session already exists for `session.node_id`, it is replaced
-    /// (e.g., reconnect after a transient disconnect).
-    pub async fn register(&self, session: WsSession) {
-        self.sessions.insert(session.node_id.clone(), session);
+    /// Returns `true` when the session was inserted. The check and the insert are one atomic
+    /// `entry` operation, so of several concurrent upgrades with the same id exactly one wins
+    /// and the live session is never replaced (docs/security.md, "Thin node registration").
+    pub async fn try_register(&self, session: WsSession) -> bool {
+        match self.sessions.entry(session.node_id.clone()) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(slot) => {
+                slot.insert(session);
+                true
+            }
+        }
     }
 
-    /// Remove the session for `node_id`. No-op if not present.
-    pub async fn unregister(&self, node_id: &str) {
-        self.sessions.remove(node_id);
+    /// Remove the session of `node_id` when it is the session `session_id` and return whether
+    /// it was removed. A session that ended after its id was taken over by a newer one leaves
+    /// the newer one in place.
+    pub async fn unregister(&self, node_id: &str, session_id: &str) -> bool {
+        let removed = self
+            .sessions
+            .remove_if(node_id, |_, session| session.session_id == session_id);
+        match removed {
+            Some((_, session)) => {
+                session.lifecycle.removed.notify_waiters();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Like [`try_register`](Self::try_register), but a session of the SAME authenticated user
+    /// that holds the id is ended first: it is signalled ([`SessionEnd::Replaced`]) and this
+    /// waits up to `wait` until its handler has closed it and left the registry. A session of
+    /// another user, or any session when authentication is off (`user_id` is `None`), is never
+    /// replaced. Returns whether `session` was registered.
+    pub async fn register_or_replace(&self, session: WsSession, wait: Duration) -> bool {
+        let node_id = session.node_id.clone();
+        loop {
+            let (old_session_id, removed) = match self.sessions.entry(node_id.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(session);
+                    return true;
+                }
+                Entry::Occupied(held) => {
+                    let held = held.get();
+                    let same_user = matches!(
+                        (&held.user_id, &session.user_id),
+                        (Some(old), Some(new)) if old == new
+                    );
+                    if !same_user {
+                        return false;
+                    }
+                    held.lifecycle.signal(SessionEnd::Replaced);
+                    (held.session_id.clone(), held.lifecycle.removed.clone())
+                }
+            };
+            // Subscribe before the last check so a removal in between is not missed.
+            let removed_signal = removed.notified();
+            tokio::pin!(removed_signal);
+            removed_signal.as_mut().enable();
+            let still_held = self
+                .sessions
+                .get(&node_id)
+                .is_some_and(|held| held.session_id == old_session_id);
+            if still_held && tokio::time::timeout(wait, removed_signal).await.is_err() {
+                return false;
+            }
+        }
     }
 
     /// Return the outbound sender for `node_id`, or `None` if not connected.
     pub async fn get_sender(&self, node_id: &str) -> Option<mpsc::Sender<Vec<u8>>> {
         self.sessions.get(node_id).map(|s| s.sender.clone())
+    }
+
+    /// Return the outbound sender and the tenant of the session of `node_id`, read together
+    /// so a delivery is authorized against the session it is sent through.
+    pub async fn get_route(&self, node_id: &str) -> Option<(mpsc::Sender<Vec<u8>>, String)> {
+        self.sessions
+            .get(node_id)
+            .map(|s| (s.sender.clone(), s.tenant_id.clone()))
     }
 
     /// Return `true` if `node_id` has an active WS session.
@@ -166,27 +283,26 @@ impl WsRegistry {
         self.sessions.len()
     }
 
-    /// Remove all sessions whose `last_heartbeat` is older than `stale_timeout`.
+    /// Signal every session whose `last_heartbeat` is older than `stale_timeout` to end.
     ///
-    /// Returns the node IDs that were reaped. Callers can use this for testing
-    /// without relying on wall-clock timing.
+    /// The entries stay: each session's handler closes it (close frame 1008) and removes it
+    /// through [`unregister`](Self::unregister) after the ordered cleanup, so a reconnect can
+    /// never be unregistered by the old session's close. Returns the node IDs signalled.
     pub fn scan_and_reap_stale(&self, stale_timeout: Duration) -> Vec<String> {
         let stale: Vec<String> = self
             .sessions
             .iter()
             .filter(|e| e.value().last_heartbeat.elapsed() > stale_timeout)
-            .map(|e| e.key().clone())
+            .map(|e| {
+                e.value().lifecycle.signal(SessionEnd::Stale);
+                e.key().clone()
+            })
             .collect();
 
         for node_id in &stale {
-            self.sessions.remove(node_id);
             metrics::counter!("plexspaces_ws_stale_sessions_reaped_total").increment(1);
-            tracing::warn!(node_id = %node_id, "Reaped stale WS session (no heartbeat received within timeout)");
+            tracing::warn!(node_id = %node_id, "Ending stale WS session (no heartbeat within timeout)");
         }
-
-        let remaining = self.sessions.len();
-        metrics::gauge!("plexspaces_ws_thin_nodes_active").set(remaining as f64);
-
         stale
     }
 
@@ -267,7 +383,10 @@ mod tests {
     fn make_session(node_id: &str, role: NodeRole) -> (WsSession, mpsc::Receiver<Vec<u8>>) {
         let (tx, rx) = mpsc::channel(16);
         let session = WsSession {
+            user_id: None,
+            lifecycle: SessionLifecycle::default(),
             node_id: node_id.to_string(),
+            session_id: format!("session-of-{node_id}"),
             sender: tx,
             role,
             tenant_id: "tenant-1".to_string(),
@@ -283,7 +402,7 @@ mod tests {
         let (session, _rx) = make_session("node-a", NodeRole::NodeRoleThin);
 
         assert!(!registry.is_connected("node-a").await);
-        registry.register(session).await;
+        assert!(registry.try_register(session).await);
         assert!(registry.is_connected("node-a").await);
     }
 
@@ -292,11 +411,49 @@ mod tests {
         let registry = WsRegistry::new();
         let (session, _rx) = make_session("node-b", NodeRole::NodeRoleFull);
 
-        registry.register(session).await;
+        assert!(registry.try_register(session).await);
         assert!(registry.is_connected("node-b").await);
 
-        registry.unregister("node-b").await;
+        assert!(registry.unregister("node-b", "session-of-node-b").await);
         assert!(!registry.is_connected("node-b").await);
+    }
+
+    #[tokio::test]
+    async fn an_ended_session_does_not_remove_the_session_that_holds_the_id_now() {
+        let registry = WsRegistry::new();
+        let (first, _rx1) = make_session("node-x", NodeRole::NodeRoleThin);
+        let (mut second, _rx2) = make_session("node-x", NodeRole::NodeRoleThin);
+        second.session_id = "second".to_string();
+
+        assert!(registry.try_register(first).await);
+        assert!(registry.unregister("node-x", "session-of-node-x").await);
+        assert!(registry.try_register(second).await);
+
+        assert!(!registry.unregister("node-x", "session-of-node-x").await);
+        assert!(registry.is_connected("node-x").await, "the newer session stays");
+        assert!(registry.unregister("node-x", "second").await);
+        assert!(!registry.unregister("node-x", "second").await, "second removal is a no-op");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_concurrent_registrations_of_one_id_exactly_one_wins() {
+        let registry = Arc::new(WsRegistry::new());
+        let mut attempts = Vec::new();
+        for n in 0..16 {
+            let registry = registry.clone();
+            attempts.push(tokio::spawn(async move {
+                let (mut session, rx) = make_session("contended", NodeRole::NodeRoleThin);
+                session.session_id = format!("session-{n}");
+                (registry.try_register(session).await, rx)
+            }));
+        }
+        let mut winners = 0;
+        for attempt in attempts {
+            let (won, _rx) = attempt.await.unwrap();
+            winners += usize::from(won);
+        }
+        assert_eq!(winners, 1);
+        assert_eq!(registry.session_count().await, 1);
     }
 
     #[tokio::test]
@@ -304,7 +461,7 @@ mod tests {
         let registry = WsRegistry::new();
         let (session, _rx) = make_session("node-c", NodeRole::NodeRoleThin);
 
-        registry.register(session).await;
+        assert!(registry.try_register(session).await);
         let sender = registry.get_sender("node-c").await;
         assert!(sender.is_some(), "Expected sender for registered node");
 
@@ -319,9 +476,9 @@ mod tests {
         let (thin2, _) = make_session("thin-2", NodeRole::NodeRoleThin);
         let (full1, _) = make_session("full-1", NodeRole::NodeRoleFull);
 
-        registry.register(thin1).await;
-        registry.register(thin2).await;
-        registry.register(full1).await;
+        assert!(registry.try_register(thin1).await);
+        assert!(registry.try_register(thin2).await);
+        assert!(registry.try_register(full1).await);
 
         let mut thin_nodes = registry.list_thin_nodes().await;
         thin_nodes.sort();
@@ -334,8 +491,8 @@ mod tests {
         let (s1, _) = make_session("node-1", NodeRole::NodeRoleThin);
         let (s2, _) = make_session("node-2", NodeRole::NodeRoleFull);
 
-        registry.register(s1).await;
-        registry.register(s2).await;
+        assert!(registry.try_register(s1).await);
+        assert!(registry.try_register(s2).await);
 
         let mut all = registry.list_all_nodes().await;
         all.sort();
@@ -347,7 +504,7 @@ mod tests {
         let registry = WsRegistry::new();
         let (session, _rx) = make_session("node-d", NodeRole::NodeRoleThin);
 
-        registry.register(session).await;
+        assert!(registry.try_register(session).await);
 
         // Should not panic for registered node
         registry.update_heartbeat("node-d").await;
@@ -356,25 +513,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_reconnect_replaces_session() {
+    async fn test_second_session_with_the_same_id_is_refused() {
         let registry = WsRegistry::new();
         let (session1, _rx1) = make_session("node-e", NodeRole::NodeRoleThin);
         let (session2, _rx2) = make_session("node-e", NodeRole::NodeRoleFull);
 
-        registry.register(session1).await;
+        assert!(registry.try_register(session1).await);
         assert_eq!(registry.session_count().await, 1);
 
-        // Reconnect with different role — should replace
-        registry.register(session2).await;
+        assert!(!registry.try_register(session2).await);
         assert_eq!(registry.session_count().await, 1);
 
-        // The thin_nodes list should be empty since the reconnect used FULL role
         let thin = registry.list_thin_nodes().await;
-        assert!(thin.is_empty(), "Reconnect replaced thin session with full");
+        assert_eq!(thin, vec!["node-e"], "the first (thin) session is kept");
     }
 
     #[tokio::test]
-    async fn test_scan_and_reap_stale_removes_expired_sessions() {
+    async fn the_reaper_signals_stale_sessions_and_leaves_their_entries_to_the_session() {
         let registry = WsRegistry::new();
 
         // Register two sessions with a heartbeat far in the past and one fresh one.
@@ -387,9 +542,9 @@ mod tests {
         old1.last_heartbeat = ten_minutes_ago;
         old2.last_heartbeat = ten_minutes_ago;
 
-        registry.register(old1).await;
-        registry.register(old2).await;
-        registry.register(fresh).await;
+        assert!(registry.try_register(old1).await);
+        assert!(registry.try_register(old2).await);
+        assert!(registry.try_register(fresh).await);
 
         assert_eq!(registry.session_count().await, 3);
 
@@ -398,8 +553,93 @@ mod tests {
         let mut reaped_sorted = reaped.clone();
         reaped_sorted.sort();
         assert_eq!(reaped_sorted, vec!["stale-1", "stale-2"]);
-        assert_eq!(registry.session_count().await, 1);
-        assert!(registry.is_connected("fresh-1").await);
+        assert_eq!(registry.session_count().await, 3, "the sessions remove themselves");
+        assert!(registry.is_connected("stale-1").await);
+    }
+
+    #[tokio::test]
+    async fn reaping_ends_the_stale_session_and_a_reconnect_keeps_its_session() {
+        let registry = WsRegistry::new();
+        let (mut old, _rx_old) = make_session("node-r", NodeRole::NodeRoleThin);
+        old.last_heartbeat = Instant::now() - Duration::from_secs(600);
+        let old_end = old.lifecycle.subscribe();
+        assert!(registry.try_register(old).await);
+
+        registry.scan_and_reap_stale(Duration::from_secs(30));
+        assert_eq!(*old_end.borrow(), Some(SessionEnd::Stale));
+        assert!(!registry.try_register(make_session("node-r", NodeRole::NodeRoleThin).0).await);
+
+        // The old handler finishes its ordered close; only then can the id be taken again.
+        assert!(registry.unregister("node-r", "session-of-node-r").await);
+        let (mut reconnect, _rx_new) = make_session("node-r", NodeRole::NodeRoleThin);
+        reconnect.session_id = "reconnect".to_string();
+        assert!(registry.try_register(reconnect).await);
+
+        registry.scan_and_reap_stale(Duration::from_secs(30));
+        assert!(!registry.unregister("node-r", "session-of-node-r").await);
+        assert!(registry.is_connected("node-r").await, "the reconnect stays");
+    }
+
+    fn session_of(user: Option<&str>, session_id: &str) -> (WsSession, mpsc::Receiver<Vec<u8>>) {
+        let (mut session, rx) = make_session("node-u", NodeRole::NodeRoleThin);
+        session.user_id = user.map(str::to_string);
+        session.session_id = session_id.to_string();
+        (session, rx)
+    }
+
+    #[tokio::test]
+    async fn the_same_user_replaces_its_session_after_the_old_one_has_left_the_registry() {
+        let registry = Arc::new(WsRegistry::new());
+        let (old, _rx_old) = session_of(Some("user-1"), "old");
+        let mut old_end = old.lifecycle.subscribe();
+        assert!(registry.try_register(old).await);
+        // Stands for the handler of the old session: it closes after the end signal.
+        let old_handler = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                old_end.wait_for(|end| end.is_some()).await.unwrap();
+                assert!(registry.unregister("node-u", "old").await);
+            })
+        };
+
+        let (new, _rx_new) = session_of(Some("user-1"), "new");
+        assert!(registry.register_or_replace(new, Duration::from_secs(5)).await);
+        old_handler.await.unwrap();
+
+        assert!(registry.unregister("node-u", "new").await, "the new session holds the id");
+    }
+
+    #[tokio::test]
+    async fn another_user_or_no_user_never_replaces_a_session() {
+        let registry = WsRegistry::new();
+        let (held, _rx) = session_of(Some("user-1"), "held");
+        let held_end = held.lifecycle.subscribe();
+        assert!(registry.try_register(held).await);
+
+        for user in [Some("user-2"), None] {
+            let (intruder, _rx) = session_of(user, "intruder");
+            assert!(!registry.register_or_replace(intruder, Duration::from_secs(5)).await);
+        }
+        assert_eq!(*held_end.borrow(), None, "the held session was not signalled");
+
+        let (no_user, _rx) = session_of(None, "no-user");
+        let no_user_end = no_user.lifecycle.subscribe();
+        let other = WsRegistry::new();
+        assert!(other.try_register(no_user).await);
+        let (again, _rx) = session_of(None, "again");
+        assert!(!other.register_or_replace(again, Duration::from_secs(5)).await);
+        assert_eq!(*no_user_end.borrow(), None, "authentication off: refused, not replaced");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_gives_up_when_the_old_session_never_leaves() {
+        let registry = WsRegistry::new();
+        let (held, _rx) = session_of(Some("user-1"), "stuck");
+        assert!(registry.try_register(held).await);
+
+        let (new, _rx_new) = session_of(Some("user-1"), "new");
+        assert!(!registry.register_or_replace(new, Duration::from_secs(30)).await);
+        assert!(registry.unregister("node-u", "stuck").await, "the old session was kept");
     }
 
     #[tokio::test]
@@ -407,8 +647,8 @@ mod tests {
         let registry = WsRegistry::new();
         let (s1, _) = make_session("node-a", NodeRole::NodeRoleThin);
         let (s2, _) = make_session("node-b", NodeRole::NodeRoleFull);
-        registry.register(s1).await;
-        registry.register(s2).await;
+        assert!(registry.try_register(s1).await);
+        assert!(registry.try_register(s2).await);
 
         // Very long timeout — nothing should be reaped.
         let reaped = registry.scan_and_reap_stale(Duration::from_secs(3600));
@@ -427,7 +667,7 @@ mod tests {
             let handle = tokio::spawn(async move {
                 let node_id = format!("node-{}", i);
                 let (session, _rx) = make_session(&node_id, NodeRole::NodeRoleThin);
-                reg.register(session).await;
+                assert!(reg.try_register(session).await);
                 reg.is_connected(&node_id).await
             });
             handles.push(handle);

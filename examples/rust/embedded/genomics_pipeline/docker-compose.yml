@@ -1,185 +1,104 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
 
-# Genomics Pipeline - Multi-Node Docker Compose
+# Genomics Pipeline - four-node Docker Compose deployment
 #
-# This file defines a 4-node distributed deployment of the genomics pipeline:
-# - Node 1: Coordinator (orchestration)
-# - Node 2: QC + Alignment workers (I/O intensive)
-# - Node 3: Chromosome workers (CPU intensive, 24 workers)
-# - Node 4: Annotation + Reporting workers (moderate)
+# - coordinator  (node 1, :8000): cluster entry point, dials the other three through its seed list
+# - qc-alignment (node 2, :8001): QC + alignment worker pools
+# - chromosomes  (node 3, :8002): 24 chromosome workers
+# - annotation   (node 4, :8003): annotation + report workers
+#
+# Authentication is ON. All four nodes use the SAME ES256 key, mounted as a secret from
+# ${GENOMICS_JWT_KEY_FILE} (default ../../../../certs/jwt-es256.pem). Node-to-node calls run
+# over plaintext inside the private compose network (`allow_insecure_node_transport: true` in
+# config/compose/*.yaml): use a service mesh or mTLS for anything beyond a local demo.
+#
+# The image is built from source (multi-stage Dockerfile); the first build is slow. The four
+# services share one image tag and one build.
 #
 # Usage:
-#   docker-compose up -d                # Start all nodes
-#   docker-compose ps                   # Check status
-#   docker-compose logs -f coordinator  # Follow coordinator logs
-#   docker-compose down                 # Stop all nodes
+#   docker compose up -d            # start (node 1 waits until the others are healthy)
+#   docker compose ps               # "healthy" = /ready answers
+#   docker compose logs -f coordinator
+#   docker compose down             # stop
+
+x-node: &node
+  # The repository root is the build context (the Dockerfile builds the binary from the
+  # workspace crates); Dockerfile.dockerignore keeps the context small.
+  build:
+    context: ../../../..
+    dockerfile: examples/rust/embedded/genomics_pipeline/Dockerfile
+  image: plexspaces/genomics-node:local
+  networks: [genomics-network]
+  restart: unless-stopped
+  environment:
+    RUST_LOG: info
+    PLEXSPACES_JWT_PRIVATE_KEY_FILE: /run/secrets/jwt_key
+    APP_CONFIG_PATH: /config/app.toml
+  secrets: [jwt_key]
 
 services:
-  # Node 1: Coordinator
-  coordinator:
-    image: plexspaces/genomics-pipeline:latest
-    container_name: genomics-coordinator
-    hostname: genomics-coordinator
-    networks:
-      - genomics-network
-    ports:
-      - "8000:8000"  # gRPC
-    volumes:
-      - genomics-data:/data/genomics
-      - ./config/node1.toml:/config/node.toml:ro
-    environment:
-      - RUST_LOG=info
-      - PLEXSPACES_CONFIG=/config/node.toml
-      # Worker pool configuration (minimal on coordinator)
-      - QC_POOL_SIZE=0
-      - ALIGNMENT_POOL_SIZE=0
-      - VARIANT_POOL_SIZE=0
-    command: ["genomics-node", "--config", "/config/node.toml"]
-    healthcheck:
-      test: ["CMD", "grpc_health_probe", "-addr=:8000"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-    deploy:
-      resources:
-        limits:
-          cpus: '0.5'
-          memory: 512M
-        reservations:
-          cpus: '0.25'
-          memory: 256M
-    restart: unless-stopped
-
-  # Node 2: QC + Alignment Workers
-  qc-alignment:
-    image: plexspaces/genomics-pipeline:latest
-    container_name: genomics-qc-alignment
-    hostname: genomics-qc-alignment
-    networks:
-      - genomics-network
-    ports:
-      - "8001:8001"
-    volumes:
-      - genomics-data:/data/genomics
-      - ./config/node2.toml:/config/node.toml:ro
-      - ./reference_data:/reference_data:ro  # Reference genome, indices
-    environment:
-      - RUST_LOG=info
-      - PLEXSPACES_CONFIG=/config/node.toml
-      # Worker pool configuration (QC + Alignment)
-      - QC_POOL_SIZE=3
-      - ALIGNMENT_POOL_SIZE=3
-      - VARIANT_POOL_SIZE=0
-    command: ["genomics-node", "--config", "/config/node.toml"]
-    healthcheck:
-      test: ["CMD", "grpc_health_probe", "-addr=:8001"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 15s
-    deploy:
-      resources:
-        limits:
-          cpus: '4.0'
-          memory: 4096M
-        reservations:
-          cpus: '2.0'
-          memory: 2048M
-    depends_on:
-      coordinator:
-        condition: service_healthy
-    restart: unless-stopped
-
-  # Node 3: Chromosome Workers (Most CPU-intensive)
-  chromosomes:
-    image: plexspaces/genomics-pipeline:latest
-    container_name: genomics-chromosomes
-    hostname: genomics-chromosomes
-    networks:
-      - genomics-network
-    ports:
-      - "8002:8002"
-    volumes:
-      - genomics-data:/data/genomics
-      - ./config/node3.toml:/config/node.toml:ro
-      - ./reference_data:/reference_data:ro
-    environment:
-      - RUST_LOG=info
-      - PLEXSPACES_CONFIG=/config/node.toml
-      # Worker pool configuration (Variant calling - 24 chromosome workers)
-      - QC_POOL_SIZE=0
-      - ALIGNMENT_POOL_SIZE=0
-      - VARIANT_POOL_SIZE=24
-    command: ["genomics-node", "--config", "/config/node.toml"]
-    healthcheck:
-      test: ["CMD", "grpc_health_probe", "-addr=:8002"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 15s
-    deploy:
-      resources:
-        limits:
-          cpus: '8.0'
-          memory: 8192M
-        reservations:
-          cpus: '4.0'
-          memory: 4096M
-    depends_on:
-      coordinator:
-        condition: service_healthy
-    restart: unless-stopped
-
-  # Node 4: Annotation + Reporting Workers
   annotation:
-    image: plexspaces/genomics-pipeline:latest
-    container_name: genomics-annotation
-    hostname: genomics-annotation
-    networks:
-      - genomics-network
-    ports:
-      - "8003:8003"
+    <<: *node
+    container_name: genomics-node4
+    hostname: genomics-node4
+    ports: ["127.0.0.1:8003:8003"]
     volumes:
-      - genomics-data:/data/genomics
-      - ./config/node4.toml:/config/node.toml:ro
-      - ./annotation_databases:/data:ro  # ClinVar, dbSNP, gnomAD
-      - ./report_templates:/templates:ro
-    environment:
-      - RUST_LOG=info
-      - PLEXSPACES_CONFIG=/config/node.toml
-      # Worker pool configuration (Annotation + Reporting - TODO: add these worker types)
-      - QC_POOL_SIZE=0
-      - ALIGNMENT_POOL_SIZE=0
-      - VARIANT_POOL_SIZE=0
-    command: ["genomics-node", "--config", "/config/node.toml"]
+      - ./config/compose/node4.yaml:/config/node.yaml:ro
+      - ./config/app-node4.toml:/config/app.toml:ro
+    healthcheck: &check
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8003/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  chromosomes:
+    <<: *node
+    container_name: genomics-node3
+    hostname: genomics-node3
+    ports: ["127.0.0.1:8002:8002"]
+    volumes:
+      - ./config/compose/node3.yaml:/config/node.yaml:ro
+      - ./config/app-node3.toml:/config/app.toml:ro
     healthcheck:
-      test: ["CMD", "grpc_health_probe", "-addr=:8003"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 15s
-    deploy:
-      resources:
-        limits:
-          cpus: '2.0'
-          memory: 2048M
-        reservations:
-          cpus: '1.0'
-          memory: 1024M
+      <<: *check
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8002/ready"]
+
+  qc-alignment:
+    <<: *node
+    container_name: genomics-node2
+    hostname: genomics-node2
+    ports: ["127.0.0.1:8001:8001"]
+    volumes:
+      - ./config/compose/node2.yaml:/config/node.yaml:ro
+      - ./config/app-node2.toml:/config/app.toml:ro
+    healthcheck:
+      <<: *check
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8001/ready"]
+
+  coordinator:
+    <<: *node
+    container_name: genomics-node1
+    hostname: genomics-node1
+    ports: ["127.0.0.1:8000:8000"]
+    volumes:
+      - ./config/compose/node1.yaml:/config/node.yaml:ro
+      - ./config/app-node1.toml:/config/app.toml:ro
     depends_on:
-      coordinator:
-        condition: service_healthy
-    restart: unless-stopped
+      annotation: {condition: service_healthy}
+      chromosomes: {condition: service_healthy}
+      qc-alignment: {condition: service_healthy}
+    healthcheck:
+      <<: *check
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/ready"]
 
 networks:
   genomics-network:
     driver: bridge
-    ipam:
-      config:
-        - subnet: 172.25.0.0/16
 
-volumes:
-  genomics-data:
-    driver: local
+# The default key is the repository's development key (certs/jwt-es256.pem); anyone can read it.
+# Generate your own for anything real and set GENOMICS_JWT_KEY_FILE (docs/installation.md).
+secrets:
+  jwt_key:
+    file: ${GENOMICS_JWT_KEY_FILE:-../../../../certs/jwt-es256.pem}

@@ -8,29 +8,28 @@
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use plexspaces_actor::{ActorId, ChannelService};
+use plexspaces_actor::{ActorId, ChannelService, RequestContext, RequestContextExt};
+use plexspaces_channel::ChannelServiceImpl;
 use plexspaces_proto::common::v1::Message;
 use plexspaces_wasm_runtime::{WasmInstance, WasmRuntime};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
 use wasmtime::StoreLimitsBuilder;
 
-/// Mock ChannelService that can simulate errors
+/// ChannelService that delegates to the real, tenant-scoped `ChannelServiceImpl` and can
+/// simulate failures.
 struct ErrorProneChannelService {
+    inner: ChannelServiceImpl,
     should_fail_send: bool,
-    should_fail_publish: bool,
     should_fail_receive: bool,
-    queue_messages: Arc<RwLock<Vec<Message>>>,
 }
 
 impl ErrorProneChannelService {
     fn new() -> Self {
         Self {
+            inner: ChannelServiceImpl::new(),
             should_fail_send: false,
-            should_fail_publish: false,
             should_fail_receive: false,
-            queue_messages: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -39,64 +38,73 @@ impl ErrorProneChannelService {
         self
     }
 
-    fn with_publish_error(mut self) -> Self {
-        self.should_fail_publish = true;
-        self
-    }
-
     fn with_receive_error(mut self) -> Self {
         self.should_fail_receive = true;
         self
     }
+
+    /// Queues `message` in the scope the hosts under test are deployed for.
+    async fn seed_actor_scope(&self, queue: &str, message: Message) {
+        self.inner
+            .send_to_queue(&actor_scope_ctx(), queue, message)
+            .await
+            .expect("seed message");
+    }
+}
+
+const TENANT: &str = "tenant-1";
+const NAMESPACE: &str = "ns-1";
+
+/// Request context of the tenant and namespace the hosts under test are deployed for.
+fn actor_scope_ctx() -> RequestContext {
+    RequestContext::new_without_auth(TENANT.to_string(), NAMESPACE.to_string())
 }
 
 #[async_trait]
 impl ChannelService for ErrorProneChannelService {
     async fn send_to_queue(
         &self,
-        _queue_name: &str,
+        ctx: &RequestContext,
+        queue_name: &str,
         message: Message,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         if self.should_fail_send {
-            Err("Simulated send error".into())
-        } else {
-            let mut messages = self.queue_messages.write().await;
-            messages.push(message);
-            Ok("msg-001".to_string())
+            return Err("Simulated send error".into());
         }
+        self.inner.send_to_queue(ctx, queue_name, message).await
     }
 
     async fn publish_to_topic(
         &self,
-        _topic_name: &str,
-        _message: Message,
+        ctx: &RequestContext,
+        topic_name: &str,
+        message: Message,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        if self.should_fail_publish {
-            Err("Simulated publish error".into())
-        } else {
-            Ok("msg-002".to_string())
-        }
+        self.inner.publish_to_topic(ctx, topic_name, message).await
     }
 
     async fn subscribe_to_topic(
         &self,
-        _topic_name: &str,
+        ctx: &RequestContext,
+        topic_name: &str,
     ) -> Result<BoxStream<'static, Message>, Box<dyn std::error::Error + Send + Sync>> {
-        use futures::stream;
-        Ok(Box::pin(stream::empty()))
+        self.inner.subscribe_to_topic(ctx, topic_name).await
     }
 
     async fn receive_from_queue(
         &self,
-        _queue_name: &str,
-        _timeout: Option<Duration>,
+        ctx: &RequestContext,
+        queue_name: &str,
+        timeout: Option<Duration>,
     ) -> Result<Option<Message>, Box<dyn std::error::Error + Send + Sync>> {
         if self.should_fail_receive {
-            Err("Simulated receive error".into())
-        } else {
-            let mut messages = self.queue_messages.write().await;
-            Ok(messages.pop())
+            return Err("Simulated receive error".into());
         }
+        self.inner.receive_from_queue(ctx, queue_name, timeout).await
+    }
+
+    async fn shutdown(&self) {
+        self.inner.shutdown().await;
     }
 }
 
@@ -104,7 +112,7 @@ impl ChannelService for ErrorProneChannelService {
 #[tokio::test]
 async fn test_host_functions_new() {
     use plexspaces_wasm_runtime::HostFunctions;
-    let host_functions = HostFunctions::new();
+    let _host_functions = HostFunctions::new();
     // Should create without error
     assert!(true); // Just verify it doesn't panic
 }
@@ -123,7 +131,8 @@ async fn test_host_functions_default() {
 async fn test_host_functions_with_channel_service() {
     use plexspaces_wasm_runtime::HostFunctions;
     let channel_service = Arc::new(ErrorProneChannelService::new());
-    let host_functions = HostFunctions::with_channel_service(channel_service);
+    let host_functions = HostFunctions::with_channel_service(channel_service)
+        .with_tenant(TENANT.to_string(), NAMESPACE.to_string());
 
     // Test send_to_queue with channel service
     let result = host_functions
@@ -170,11 +179,12 @@ async fn test_host_functions_receive_from_queue_no_service() {
 }
 
 /// Test HostFunctions::receive_from_queue() with timeout
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_host_functions_receive_from_queue_with_timeout() {
     use plexspaces_wasm_runtime::HostFunctions;
     let channel_service = Arc::new(ErrorProneChannelService::new());
-    let host_functions = HostFunctions::with_channel_service(channel_service);
+    let host_functions = HostFunctions::with_channel_service(channel_service)
+        .with_tenant(TENANT.to_string(), NAMESPACE.to_string());
 
     // Test with timeout (should return None if no message)
     let result = host_functions.receive_from_queue("test-queue", 100).await;
@@ -189,17 +199,20 @@ async fn test_host_functions_receive_from_queue_with_message() {
     let channel_service = Arc::new(ErrorProneChannelService::new());
 
     // Add a message to the queue
-    {
-        let mut messages = channel_service.queue_messages.write().await;
-        messages.push(Message {
-            id: "test-msg-001".to_string(),
-            payload: b"test".to_vec(),
-            message_type: "test".to_string(),
-            ..Default::default()
-        });
-    }
+    channel_service
+        .seed_actor_scope(
+            "test-queue",
+            Message {
+                id: "test-msg-001".to_string(),
+                payload: b"test".to_vec(),
+                message_type: "test".to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
 
-    let host_functions = HostFunctions::with_channel_service(channel_service);
+    let host_functions = HostFunctions::with_channel_service(channel_service)
+        .with_tenant(TENANT.to_string(), NAMESPACE.to_string());
 
     // Test receiving message
     let result = host_functions.receive_from_queue("test-queue", 0).await;
@@ -214,10 +227,66 @@ async fn test_host_functions_receive_from_queue_with_message() {
 async fn test_host_functions_receive_from_queue_error() {
     use plexspaces_wasm_runtime::HostFunctions;
     let channel_service = Arc::new(ErrorProneChannelService::new().with_receive_error());
-    let host_functions = HostFunctions::with_channel_service(channel_service);
+    let host_functions = HostFunctions::with_channel_service(channel_service)
+        .with_tenant(TENANT.to_string(), NAMESPACE.to_string());
 
     let result = host_functions.receive_from_queue("test-queue", 0).await;
     assert!(result.is_err());
+}
+
+/// `WasmRuntimeTrait::instantiate` (the ServiceLocator path) honors
+/// `WasmConfig::durability_enabled` instead of forcing it off.
+#[tokio::test]
+async fn test_trait_instantiate_honors_durability_config() {
+    use plexspaces_actor::WasmRuntimeTrait;
+    use plexspaces_wasm_runtime::WasmConfig;
+
+    let wat = r#"
+        (module
+            (memory (export "memory") 1)
+            (func (export "init") (param i32 i32) (result i32) i32.const 0)
+        )
+    "#;
+    let wasm_bytes = wat::parse_str(wat).expect("Failed to parse WAT");
+    let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
+    let module = runtime
+        .load_module("durable-actor", "1.0.0", &wasm_bytes)
+        .await
+        .expect("Failed to load module");
+    let actor_id = ActorId::new("durable-actor", "wasm-actor", "test", "local")
+        .unwrap()
+        .to_string();
+
+    for durability_enabled in [true, false] {
+        let config = WasmConfig {
+            durability_enabled,
+            tenant_id: TENANT.to_string(),
+            ..Default::default()
+        };
+        let instance = WasmRuntimeTrait::instantiate(
+            &runtime,
+            Arc::new(module.clone()),
+            actor_id.clone(),
+            &[],
+            Arc::new(config),
+            None, // channel_service
+            None, // message_sender
+            None, // tuplespace_provider
+            None, // keyvalue_store
+            None, // process_group_registry
+            None, // lock_manager
+            None, // object_registry
+            None, // journal_storage
+            None, // blob_service
+            None, // outbound_http_client
+        )
+        .await
+        .expect("Failed to instantiate through the trait");
+        let instance = instance
+            .downcast::<WasmInstance>()
+            .unwrap_or_else(|_| panic!("the trait returns a WasmInstance"));
+        assert_eq!(instance.durability_enabled(), durability_enabled);
+    }
 }
 
 /// Test behavior routing with error in handle_request
@@ -256,7 +325,7 @@ async fn test_handle_request_error() {
         module,
         ActorId::new("error-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -273,9 +342,12 @@ async fn test_handle_request_error() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -325,7 +397,7 @@ async fn test_handle_event_error() {
         module,
         ActorId::new("error-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -342,9 +414,12 @@ async fn test_handle_event_error() {
         false,          // durability_enabled
         None,           // global_reinstantiation_semaphore
         None,           // shared_timer_pool
-        String::new(),  // tenant_id
+        "test-tenant".to_string(),  // tenant_id
         String::new(),  // default_namespace
-        String::new(),  // node_grpc_address
+        String::new(),  // node_id,
+        String::new(),  // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -417,7 +492,7 @@ async fn test_channel_host_function_error_handling() {
         module,
         ActorId::new("error-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        plexspaces_wasm_runtime::capabilities::profiles::default(),
+        Default::default(), // allowed_service_links
         limits,
         10_000_000_000, // max_fuel
         Some(channel_service),
@@ -434,9 +509,12 @@ async fn test_channel_host_function_error_handling() {
         false,         // durability_enabled
         None,          // global_reinstantiation_semaphore
         None,          // shared_timer_pool
-        String::new(), // tenant_id
+        "test-tenant".to_string(), // tenant_id
         String::new(), // default_namespace
-        String::new(), // node_grpc_address
+        String::new(), // node_id,
+        String::new(), // node_grpc_address,
+        Default::default(), // outbox_scopes
+        None, // reminder_wake
     )
     .await
     .expect("Failed to create instance");
@@ -455,7 +533,8 @@ async fn test_channel_host_function_error_handling() {
 async fn test_host_functions_with_services() {
     use plexspaces_wasm_runtime::HostFunctions;
     let channel_service = Arc::new(ErrorProneChannelService::new());
-    let host_functions = HostFunctions::with_services(None, Some(channel_service));
+    let host_functions = HostFunctions::with_services(None, Some(channel_service))
+        .with_tenant(TENANT.to_string(), NAMESPACE.to_string());
 
     // Test that channel service works
     let result = host_functions
@@ -471,18 +550,20 @@ async fn test_message_type_extraction() {
     let channel_service = Arc::new(ErrorProneChannelService::new());
 
     // Add a message with specific type
-    {
-        let mut messages = channel_service.queue_messages.write().await;
-        let msg = Message {
-            id: "test-msg-002".to_string(),
-            payload: b"test".to_vec(),
-            message_type: "custom-type".to_string(),
-            ..Default::default()
-        };
-        messages.push(msg);
-    }
+    channel_service
+        .seed_actor_scope(
+            "test-queue",
+            Message {
+                id: "test-msg-002".to_string(),
+                payload: b"test".to_vec(),
+                message_type: "custom-type".to_string(),
+                ..Default::default()
+            },
+        )
+        .await;
 
-    let host_functions = HostFunctions::with_channel_service(channel_service);
+    let host_functions = HostFunctions::with_channel_service(channel_service)
+        .with_tenant(TENANT.to_string(), NAMESPACE.to_string());
 
     let result = host_functions.receive_from_queue("test-queue", 0).await;
     assert!(result.is_ok());

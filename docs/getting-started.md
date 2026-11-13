@@ -91,7 +91,7 @@ PlexSpaces supports three authentication methods that all produce the same downs
 |--------|----------|--------|
 | **OIDC/OAuth** | Browser-based dashboard login | Session JWT in HttpOnly cookie |
 | **API Tokens** | CI/CD, scripts, SDKs | `psx_<64 hex>` as Bearer token |
-| **mTLS** | Node-to-node gRPC | Client certificate |
+| **Node token** | Node-to-node gRPC | Short-lived JWT signed with the cluster key, sent over TLS |
 
 ### Quick Start (Development)
 
@@ -111,8 +111,8 @@ cargo run -p plexspaces-cli -- start --node-id dev-node --listen-addr 0.0.0.0:80
 ```bash
 export PLEXSPACES_OIDC_CLIENT_ID="your-client-id"
 export PLEXSPACES_OIDC_CLIENT_SECRET="your-client-secret"
-# ES256 key auto-generates on first start (./certs/jwt-es256.pem)
-# For HS256 fallback: export PLEXSPACES_JWT_SECRET="your-256-bit-secret"
+# ES256 key: the file is generated on first start if missing and the node has no seed nodes (HS256 secrets are not supported)
+export PLEXSPACES_JWT_PRIVATE_KEY_FILE="./certs/jwt-es256.pem"
 ```
 
 ```yaml
@@ -293,10 +293,14 @@ Build and deploy:
 plexspaces-py build counter_actor.py -o counter_actor.wasm
 
 # Deploy (via HTTP API)
-curl -X POST http://localhost:8094/api/v1/deploy \
-  -F "namespace=default" \
-  -F "actor_type=counter" \
-  -F "wasm=@counter_actor.wasm"
+# The upload is a zip: the .wasm at the top level plus an optional app-config.toml.
+# With auth enabled add: -H "Authorization: Bearer $TOKEN"
+zip -j counter_actor.zip counter_actor.wasm app-config.toml
+curl -X POST http://localhost:8094/api/v1/applications/deploy \
+  -F "application_id=counter" \
+  -F "name=counter" \
+  -F "version=1.0.0" \
+  -F "app_file=@counter_actor.zip"
 ```
 
 ### TypeScript Actor (WASM with SDK)
@@ -586,8 +590,9 @@ If you see connection errors:
 
 2. **Check node status**: Verify the node is running and healthy
    ```bash
-   # HTTP health endpoint
-   curl http://localhost:8080/health
+   # HTTP: the node list answers once the node is up (with authentication on, add
+   # -H "Authorization: Bearer $PLEXSPACES_TOKEN"); the gateway has no /health route
+   curl http://localhost:8000/api/v1/nodes
    
    # gRPC health (if grpc_health_probe available)
    grpc_health_probe -addr=localhost:8000

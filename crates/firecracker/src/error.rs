@@ -50,6 +50,40 @@ pub enum FirecrackerError {
     #[error("Configuration error: {0}")]
     ConfigurationError(String),
 
+    /// An identifier (VM, drive or interface id) outside `[A-Za-z0-9_-]{1,64}`. The value is
+    /// escaped and truncated so a hostile id cannot forge or flood a log line.
+    #[error("Invalid {kind} id {id}: must match ^[A-Za-z0-9_-]{{1,64}}$")]
+    InvalidId {
+        /// What the id names ("VM", "drive", "network interface").
+        kind: &'static str,
+        /// The rejected value, escaped and truncated for display.
+        id: String,
+    },
+
+    /// A path that is not inside the runtime directory was about to be modified.
+    #[error("Path {0} is outside the runtime directory")]
+    PathOutsideRuntimeDir(String),
+
+    /// The runtime directory (or a VM directory in it) is not private to this user.
+    #[error("Insecure runtime directory {path}: {reason}")]
+    InsecureRuntimeDir {
+        /// The directory that failed the check.
+        path: String,
+        /// Why it was refused.
+        reason: String,
+    },
+
+    /// Two VM ids hash to the same TAP device name.
+    #[error("TAP name {tap} for VM {vm_id} is already claimed by VM {owner}")]
+    TapNameCollision {
+        /// The contested TAP name.
+        tap: String,
+        /// The VM that asked for it.
+        vm_id: String,
+        /// The VM that holds it.
+        owner: String,
+    },
+
     /// I/O error
     #[error("I/O error: {0}")]
     IoError(#[from] std::io::Error),
@@ -65,6 +99,19 @@ pub enum FirecrackerError {
     /// Internal error
     #[error("Internal error: {0}")]
     Internal(#[from] anyhow::Error),
+}
+
+impl FirecrackerError {
+    /// An [`FirecrackerError::InvalidId`] for `id`, escaped and truncated for display.
+    pub fn invalid_id(kind: &'static str, id: &str) -> Self {
+        const MAX_SHOWN_CHARS: usize = 64;
+        let shown: String = id.chars().take(MAX_SHOWN_CHARS).collect();
+        let ellipsis = if id.chars().count() > MAX_SHOWN_CHARS { "..." } else { "" };
+        Self::InvalidId {
+            kind,
+            id: format!("{shown:?}{ellipsis}"),
+        }
+    }
 }
 
 /// Firecracker Result type

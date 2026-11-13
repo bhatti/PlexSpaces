@@ -13,7 +13,7 @@ node-backed lifecycle as the Rust, Go, and Python abstractions examples:
 Run it against a running node:
 
 ```bash
-cd /Users/shahzadbhatti/workspace/myspaces
+cd <repo>
 make build
 ./scripts/server.sh 8091
 ```
@@ -21,7 +21,7 @@ make build
 Then in a second shell:
 
 ```bash
-cd /Users/shahzadbhatti/workspace/myspaces/examples/typescript/apps/abstractions
+cd <repo>/examples/typescript/apps/abstractions
 ./build.sh
 ./test.sh 8091
 ```

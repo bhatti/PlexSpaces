@@ -70,4 +70,4 @@ protected "on__EXIT__"(payload: Record<string, unknown>): Record<string, unknown
 - [Architecture](../../../../docs/architecture.md)
 - [Detailed Design: Supervision](../../../../docs/detailed-design.md)
 - [Getting Started](../../../../docs/getting-started.md)
-- [Other TypeScript Examples](../../README.md)
+- [Examples Gallery](../../../README.md)

@@ -78,7 +78,7 @@ impl Default for RegistryConfig {
 /// Trait for object registry implementations (to avoid circular dependency with plexspaces-actor)
 #[allow(clippy::too_many_arguments)]
 #[async_trait]
-pub trait ObjectRegistry: Send + Sync {
+pub trait RegistryBackend: Send + Sync {
     /// Register an object
     async fn register(
         &self,
@@ -197,7 +197,7 @@ pub struct RegistryFacet {
     /// Facet priority (immutable)
     priority: i32,
     /// Object registry implementation
-    object_registry: Arc<dyn ObjectRegistry>,
+    object_registry: Arc<dyn RegistryBackend>,
     /// Configuration (parsed from config_value)
     config: RegistryConfig,
     /// Whether the node authenticates requests: request validation only requires a tenant then
@@ -212,13 +212,13 @@ impl RegistryFacet {
     /// Create a new registry facet
     ///
     /// ## Arguments
-    /// * `object_registry` - Object registry backend (implements ObjectRegistry trait)
+    /// * `object_registry` - Object registry backend (implements RegistryBackend trait)
     /// * `config` - Facet configuration JSON
     /// * `priority` - Facet priority
     /// * `auth_enabled` - Whether the node authenticates requests; the facet's request context
     ///   then requires a tenant
     pub fn new(
-        object_registry: Arc<dyn ObjectRegistry>,
+        object_registry: Arc<dyn RegistryBackend>,
         config: Value,
         priority: i32,
         auth_enabled: bool,
@@ -305,6 +305,7 @@ impl RegistryFacet {
             alias: String::new(),
             max_heartbeat_failures: 3,
             heartbeat_failure_count: 0,
+            owner_node_id: String::new(),
         })
     }
 
@@ -499,7 +500,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl ObjectRegistry for TestObjectRegistry {
+    impl RegistryBackend for TestObjectRegistry {
         async fn register(
             &self,
             _ctx: &RequestContext,

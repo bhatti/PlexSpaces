@@ -32,10 +32,27 @@ use tonic::Request;
 /// authenticates. Tests that call a service in process with auth on bypass the layer, so without
 /// this the service sees no grant and refuses every namespace, and a request without the marker
 /// is not authenticated.
+/// Sets `node`'s security config the way a release does: in its spec's runtime config, which
+/// `Node::start` registers again, and on the locator now. Registering it on the locator alone
+/// would be replaced by the spec's runtime config at start.
+pub async fn set_node_security(node: &Node, security: plexspaces_proto::node::v1::SecurityConfig) {
+    let mut spec = node.get_release_spec().await.unwrap_or_default();
+    spec.runtime.get_or_insert_with(Default::default).security = Some(security.clone());
+    node.set_release_spec(spec).await;
+    node.service_locator().register_security_config(security).await;
+}
+
 pub fn grant_all_namespaces<T>(req: &mut Request<T>) {
     req.metadata_mut()
         .insert("x-allowed-namespaces", MetadataValue::from_static("*"));
     req.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
+}
+
+/// The deploy service on top of `service`, the way the node mounts it.
+pub fn deployer(
+    service: &plexspaces_services::application_service::ApplicationServiceImpl,
+) -> plexspaces_services::application_service::ApplicationDeployServiceImpl {
+    plexspaces_services::application_service::ApplicationDeployServiceImpl::new(service.clone())
 }
 
 /// Builds a gRPC Request with x-tenant-id and x-namespace metadata so ApplicationService
@@ -62,6 +79,29 @@ pub fn app_tenant_ctx() -> RequestContext {
 /// namespace of the actor id.
 pub fn helper_ctx(actor_id: &ActorId) -> RequestContext {
     RequestContext::new_without_auth("default".to_string(), actor_id.namespace().to_string())
+}
+
+/// The tenant and namespace of [`test_runtime_actor_id`] / [`test_actor_id`] actors: the scope
+/// their behavior classes are registered in (the behavior registry is keyed by scope).
+pub fn default_behavior_scope() -> RequestContext {
+    RequestContext::new_without_auth("default".to_string(), "default".to_string())
+}
+
+/// Registers `class` as a no-op actor in the scope an application named `application` of the
+/// `test-tenant` spawns its spec children in (its tenant and its name).
+pub async fn register_noop_class(node: &Node, application: &str, class: &str) {
+    use plexspaces_actor::ServiceLocator;
+    let scope = RequestContext::new_without_auth("test-tenant".to_string(), application.to_string());
+    node.service_locator()
+        .get_behavior_registry()
+        .await
+        .expect("the service locator owns the behavior registry")
+        .register_simple(&scope, application, class.to_string(), || async {
+            Ok(Box::new(plexspaces_actor::behavior::MockBehavior::new())
+                as Box<dyn plexspaces_actor::Actor>)
+        })
+        .await
+        .expect("each test registers its class once per application");
 }
 
 /// Build a canonical actor ID for tests that register concrete runtime actors.
@@ -299,7 +339,7 @@ pub async fn register_actor_for_tenant(
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 }
 
 /// Unregister an actor (replaces Node::unregister_actor)
@@ -363,13 +403,12 @@ pub async fn spawn_actor_helper(
     actor: plexspaces_actor::ActorInstance,
 ) -> Result<ActorRef, plexspaces_node::NodeError> {
     use plexspaces_actor::ActorFactoryImpl;
-    use plexspaces_common::service_name_ext::ServiceNameExt;
 
     // spawn_built_actor_impl (registers a pre-built actor without the BehaviorRegistry) is
     // only on the concrete ActorFactoryImpl, registered by name in the ServiceLocator.
     let factory_impl: Arc<ActorFactoryImpl> = node
         .service_locator()
-        .get_service_by_name(plexspaces_actor::ServiceName::ServiceNameActorFactoryImpl.as_str())
+        .actor_factory_impl()
         .await
         .ok_or_else(|| {
             plexspaces_node::NodeError::ConfigError(
@@ -442,27 +481,29 @@ impl plexspaces_actor::Actor for FacetEchoBehavior {
 
 /// Builds an in-memory node whose `gen_server` behavior is [`FacetEchoBehavior`].
 pub async fn build_facet_test_node(node_id: &str) -> Arc<Node> {
-    use plexspaces_actor::behavior_factory::BehaviorRegistry;
-    use plexspaces_actor::InitializableServiceLocator;
-
-    let node = Arc::new(
+    Arc::new(
         plexspaces_node::NodeBuilder::new(node_id)
             .with_in_memory_backends()
             .build()
             .await,
-    );
-    let registry = BehaviorRegistry::new();
-    registry
-        .register_simple("gen_server", || {
+    )
+}
+
+/// Registers the `gen_server` class of [`FacetEchoBehavior`] in the scope of `ctx`; repeated
+/// calls of the same scope replace the entry with an identical one.
+async fn register_facet_echo(node: &Node, ctx: &RequestContext) {
+    use plexspaces_actor::ServiceLocator;
+    node.service_locator()
+        .get_behavior_registry()
+        .await
+        .expect("the service locator owns the behavior registry")
+        .register_simple(ctx, "facet-test", "gen_server", || {
             Box::pin(async move {
                 Ok(Box::new(FacetEchoBehavior) as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(registry))
-        .await;
-    node
+        .await
+        .expect("the facet test registers the class once per scope");
 }
 
 /// Spawns a `gen_server` actor carrying `facets` and returns its live `ActorRef`.
@@ -481,6 +522,7 @@ pub async fn spawn_facet_actor(
         node.id().as_str(),
     )
     .expect("test actor id should be valid");
+    register_facet_echo(node, ctx).await;
     node.spawn(
         ctx,
         &actor_id,

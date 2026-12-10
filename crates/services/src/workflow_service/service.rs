@@ -20,7 +20,7 @@
 
 use plexspaces_actor::ServiceLocator as ServiceLocatorTrait;
 use plexspaces_common::{RequestContext, MAX_PAGE_SIZE};
-use plexspaces_workflow::storage::{PageRequest, WorkflowStorage};
+use plexspaces_workflow::storage::{CursorPageRequest, WorkflowStorage};
 use plexspaces_workflow::{RunnerError, WorkflowRunner};
 use plexspaces_workflow::types::*;
 use std::sync::Arc;
@@ -105,11 +105,7 @@ impl WorkflowServiceImpl {
     /// Convert a runner error to a gRPC status: a runner that is shutting down is `UNAVAILABLE`
     /// (retry on another node), one at its limit is `RESOURCE_EXHAUSTED`.
     pub(super) fn runner_error_to_status(error: RunnerError) -> Status {
-        match error {
-            RunnerError::ShuttingDown => Status::unavailable(error.to_string()),
-            RunnerError::AtCapacity { .. } => Status::resource_exhausted(error.to_string()),
-            RunnerError::Workflow(error) => Self::workflow_error_to_status(error),
-        }
+        Self::workflow_error_to_status(error.into_workflow_error())
     }
 
     /// Extract RequestContext from gRPC request metadata
@@ -150,7 +146,7 @@ impl WorkflowServiceImpl {
         // versions and keeping the best so far: constant memory, bounded pages. Decision: no
         // dedicated "latest version" storage method (a follow-up decision in the tracker).
         let mut latest: Option<String> = None;
-        let mut request = PageRequest::first(MAX_PAGE_SIZE);
+        let mut request = CursorPageRequest::first(MAX_PAGE_SIZE);
         loop {
             let page = self
                 .storage
@@ -162,7 +158,7 @@ impl WorkflowServiceImpl {
                     latest = Some(version);
                 }
             }
-            match PageRequest::following(MAX_PAGE_SIZE, page.next) {
+            match CursorPageRequest::following(MAX_PAGE_SIZE, page.next) {
                 Some(next) => request = next,
                 None => break,
             }
@@ -173,15 +169,17 @@ impl WorkflowServiceImpl {
     /// The storage page request for a client's `page_size` and `page_token`: the size is
     /// clamped (0 is the default, above the maximum is the maximum) and a negative size is
     /// `INVALID_ARGUMENT`. A bad token is reported by the storage call as `INVALID_ARGUMENT` too.
-    pub(super) fn page_request(page_size: i32, page_token: &str) -> Result<PageRequest, Status> {
-        PageRequest::from_client(page_size, page_token)
+    pub(super) fn page_request(page_size: i32, page_token: &str) -> Result<CursorPageRequest, Status> {
+        CursorPageRequest::from_client(page_size, page_token)
             .map_err(|error| Status::invalid_argument(error.to_string()))
     }
 
     /// Convert WorkflowError to gRPC Status
     pub(super) fn workflow_error_to_status(error: WorkflowError) -> Status {
         match error {
-            WorkflowError::Storage(msg) => Status::internal(format!("Storage error: {}", msg)),
+            WorkflowError::Storage(msg) => crate::internal_failure::internal_failure("workflow storage", &msg),
+            // Transient backend condition: clients retry UNAVAILABLE with backoff.
+            error @ WorkflowError::StorageUnavailable(_) => Status::unavailable(error.to_string()),
             WorkflowError::Serialization(msg) => {
                 Status::invalid_argument(format!("Serialization error: {}", msg))
             }
@@ -189,11 +187,14 @@ impl WorkflowServiceImpl {
             WorkflowError::InvalidDefinition(msg) => {
                 Status::invalid_argument(format!("Invalid definition: {}", msg))
             }
-            WorkflowError::Execution(msg) => Status::internal(format!("Execution error: {}", msg)),
+            WorkflowError::Execution(msg) => crate::internal_failure::internal_failure("workflow execution", &msg),
             WorkflowError::ConcurrentUpdate(msg) => {
                 Status::failed_precondition(format!("Concurrent update: {}", msg))
             }
             WorkflowError::PermissionDenied => Status::permission_denied("Permission denied"),
+            // Retry on another node / back off
+            error @ WorkflowError::ShuttingDown => Status::unavailable(error.to_string()),
+            error @ WorkflowError::AtCapacity(_) => Status::resource_exhausted(error.to_string()),
         }
     }
 }

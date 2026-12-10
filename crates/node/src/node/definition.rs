@@ -137,10 +137,7 @@ impl Node {
             service_locator,
             config,
             metrics: Arc::new(RwLock::new(default_node_metrics(&node_id_str, ""))),
-            process_sampler: Arc::new(std::sync::Mutex::new(
-                ProcessResourceSampler::new()
-                    .expect("process metrics sampler must initialize for current process"),
-            )),
+            process_sampler: Arc::new(std::sync::Mutex::new(ProcessResourceSampler::new())),
             host_metrics: Arc::new(HostMetricsSampler::new()),
             start_time: Arc::new(RwLock::new(None)), // Set in start()
             shutdown_tx: Arc::new(RwLock::new(None)), // Shutdown trigger (set in start())

@@ -49,6 +49,8 @@ mod tests {
                 seconds: 86400 * 30,
                 nanos: 0,
             }),
+            inbound_tls_mode: 0,
+            crl_paths: vec![],
         };
 
         let jwt_config = JwtConfig {
@@ -69,6 +71,7 @@ mod tests {
             oidc: None,
             allow_insecure_node_transport: false,
             allow_unauthenticated_public_bind: false,
+            trusted_proxies: vec![],
         };
 
         assert!(security_config.service_identity.is_some());
@@ -92,6 +95,7 @@ mod tests {
             oidc: None,
             allow_insecure_node_transport: false,
             allow_unauthenticated_public_bind: false,
+            trusted_proxies: vec![],
         };
 
         let runtime_config = RuntimeConfig {
@@ -117,6 +121,9 @@ mod tests {
             keyvalue_provider: None,
             workflow_provider: None,
             workflow_runner: None,
+            pools: vec![],
+            pool_quota: None,
+            secrets: None,
         };
 
         assert!(runtime_config.security.is_some());
@@ -144,6 +151,7 @@ mod tests {
             oidc: None,
             allow_insecure_node_transport: false,
             allow_unauthenticated_public_bind: false,
+            trusted_proxies: vec![],
         };
 
         let runtime_config = RuntimeConfig {
@@ -169,6 +177,9 @@ mod tests {
             keyvalue_provider: None,
             workflow_provider: None,
             workflow_runner: None,
+            pools: vec![],
+            pool_quota: None,
+            secrets: None,
         };
 
         let release_spec = ReleaseSpec {

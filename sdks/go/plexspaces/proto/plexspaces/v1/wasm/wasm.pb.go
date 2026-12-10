@@ -52,7 +52,7 @@
 //
 // ## Performance Targets
 // - **Cold Start**: < 100ms (module compilation + instantiation)
-// - **Warm Start**: < 10ms (instance from pool)
+// - **Warm Start**: < 10ms (module already compiled and linked; fresh instance per actor)
 // - **Migration**: < 10ms (state transfer only, code cached everywhere)
 // - **Memory Efficiency**: 2MB per actor (32x better than JavaNow's 64MB)
 // - **Throughput**: > 10,000 actors per node, > 100,000 messages/sec
@@ -73,7 +73,7 @@ package wasmv1
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
-	v1 "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1"
+	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -484,7 +484,7 @@ type WasmModule struct {
 	// Examples:
 	// - tags: ["production", "stateless", "compute-intensive"]
 	// - labels: {"team": "backend", "service": "payment"}
-	Metadata *v1.Metadata `protobuf:"bytes,7,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Metadata *common.Metadata `protobuf:"bytes,7,opt,name=metadata,proto3" json:"metadata,omitempty"`
 	// Upload timestamp (when module was first deployed to registry)
 	CreatedAt *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	// Module size in bytes (uncompressed)
@@ -569,7 +569,7 @@ func (x *WasmModule) GetSourceLanguages() []string {
 	return nil
 }
 
-func (x *WasmModule) GetMetadata() *v1.Metadata {
+func (x *WasmModule) GetMetadata() *common.Metadata {
 	if x != nil {
 		return x.Metadata
 	}
@@ -642,12 +642,8 @@ type ResourceLimits struct {
 	//
 	// Default: 10,000 (enough for most actors)
 	MaxTableElements uint32 `protobuf:"varint,5,opt,name=max_table_elements,json=maxTableElements,proto3" json:"max_table_elements,omitempty"`
-	// Maximum number of instances in instance pool
-	//
-	// For warm start optimization. Default: 10 per actor type.
-	MaxPooledInstances uint32 `protobuf:"varint,6,opt,name=max_pooled_instances,json=maxPooledInstances,proto3" json:"max_pooled_instances,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ResourceLimits) Reset() {
@@ -715,13 +711,6 @@ func (x *ResourceLimits) GetMaxTableElements() uint32 {
 	return 0
 }
 
-func (x *ResourceLimits) GetMaxPooledInstances() uint32 {
-	if x != nil {
-		return x.MaxPooledInstances
-	}
-	return 0
-}
-
 // WASM actor configuration
 //
 // ## Purpose
@@ -745,37 +734,22 @@ type WasmConfig struct {
 	//
 	// Allows reusing configurations across actors.
 	ProfileName string `protobuf:"bytes,2,opt,name=profile_name,json=profileName,proto3" json:"profile_name,omitempty"`
-	// Enable instance pooling for warm starts
-	//
-	// If true, pre-instantiate instances for faster spawning.
-	// Trade-off: Memory usage vs latency.
-	EnablePooling bool `protobuf:"varint,3,opt,name=enable_pooling,json=enablePooling,proto3" json:"enable_pooling,omitempty"`
 	// Enable ahead-of-time (AOT) compilation
 	//
 	// If true, compile module to native code on deployment.
 	// Trade-off: Deployment time vs execution speed.
-	EnableAot bool `protobuf:"varint,4,opt,name=enable_aot,json=enableAot,proto3" json:"enable_aot,omitempty"`
+	EnableAot bool `protobuf:"varint,3,opt,name=enable_aot,json=enableAot,proto3" json:"enable_aot,omitempty"`
 	// Enable checkpoint/restore durability (load on init, save on terminate).
 	//
 	// Off by default for performance. When true, actor state is loaded from
 	// journal on init and saved on terminate (Cloudflare Durable Objects pattern).
-	DurabilityEnabled bool `protobuf:"varint,5,opt,name=durability_enabled,json=durabilityEnabled,proto3" json:"durability_enabled,omitempty"`
-	// Use pre-instantiated instance pool (InstancePool) when spawning actors.
+	DurabilityEnabled bool `protobuf:"varint,4,opt,name=durability_enabled,json=durabilityEnabled,proto3" json:"durability_enabled,omitempty"`
+	// Maximum concurrent Wasmtime instantiations (initial and re-instantiation) per runtime.
 	//
-	// On by default. When true, runtime may checkout from a per-module pool instead
-	// of instantiating each time (faster spawn when pool has capacity). Requires
-	// deploy-path integration; until then, only engine-level pooling (enable_pooling)
-	// is active for HTTP/deploy.
-	UseInstancePool bool `protobuf:"varint,6,opt,name=use_instance_pool,json=useInstancePool,proto3" json:"use_instance_pool,omitempty"`
-	// Maximum concurrent instantiations (initial + re-instantiation) when pooling is enabled.
-	//
-	// Limits total concurrent Wasmtime instantiations to avoid hitting Wasmtime's memory-stripe
-	// limit (default 10). Per-actor re-instantiation lock serializes per actor; this global cap
-	// prevents N actors from re-instantiating at once. Default: 8 (stays under Wasmtime's limit
-	// with headroom). Only used when enable_pooling is true.
-	//
-	// When 0 or not set, uses code default of 8.
-	MaxConcurrentInstantiations uint32 `protobuf:"varint,7,opt,name=max_concurrent_instantiations,json=maxConcurrentInstantiations,proto3" json:"max_concurrent_instantiations,omitempty"`
+	// Back-pressure for spawn bursts: extra instantiations wait for a permit instead of
+	// exhausting CPU and memory. Per-actor re-instantiation is still serialized separately.
+	// When 0, the code default (7) applies.
+	MaxConcurrentInstantiations uint32 `protobuf:"varint,5,opt,name=max_concurrent_instantiations,json=maxConcurrentInstantiations,proto3" json:"max_concurrent_instantiations,omitempty"`
 	unknownFields               protoimpl.UnknownFields
 	sizeCache                   protoimpl.SizeCache
 }
@@ -824,13 +798,6 @@ func (x *WasmConfig) GetProfileName() string {
 	return ""
 }
 
-func (x *WasmConfig) GetEnablePooling() bool {
-	if x != nil {
-		return x.EnablePooling
-	}
-	return false
-}
-
 func (x *WasmConfig) GetEnableAot() bool {
 	if x != nil {
 		return x.EnableAot
@@ -841,13 +808,6 @@ func (x *WasmConfig) GetEnableAot() bool {
 func (x *WasmConfig) GetDurabilityEnabled() bool {
 	if x != nil {
 		return x.DurabilityEnabled
-	}
-	return false
-}
-
-func (x *WasmConfig) GetUseInstancePool() bool {
-	if x != nil {
-		return x.UseInstancePool
 	}
 	return false
 }
@@ -1158,7 +1118,7 @@ var File_plexspaces_v1_wasm_wasm_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_wasm_wasm_proto_rawDesc = "" +
 	"\n" +
-	"\x1dplexspaces/v1/wasm/wasm.proto\x12\x12plexspaces.wasm.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1aplexspaces/v1/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xec\x03\n" +
+	"\x1dplexspaces/v1/wasm/wasm.proto\x12\x12plexspaces.wasm.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!plexspaces/v1/common/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xec\x03\n" +
 	"\x10HttpFetchRequest\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12\x98\x01\n" +
@@ -1193,24 +1153,21 @@ const file_plexspaces_v1_wasm_wasm_proto_rawDesc = "" +
 	"\n" +
 	"size_bytes\x18\t \x01(\x04R\tsizeBytes\x12%\n" +
 	"\x0eversion_number\x18\n" +
-	" \x01(\rR\rversionNumber\"\xa6\x02\n" +
+	" \x01(\rR\rversionNumber\"\xf4\x01\n" +
 	"\x0eResourceLimits\x12(\n" +
 	"\x10max_memory_bytes\x18\x01 \x01(\x04R\x0emaxMemoryBytes\x12&\n" +
 	"\x0fmax_stack_bytes\x18\x02 \x01(\x04R\rmaxStackBytes\x12\x19\n" +
 	"\bmax_fuel\x18\x03 \x01(\x04R\amaxFuel\x12G\n" +
 	"\x12max_execution_time\x18\x04 \x01(\v2\x19.google.protobuf.DurationR\x10maxExecutionTime\x12,\n" +
-	"\x12max_table_elements\x18\x05 \x01(\rR\x10maxTableElements\x120\n" +
-	"\x14max_pooled_instances\x18\x06 \x01(\rR\x12maxPooledInstances\"\xd0\x02\n" +
+	"\x12max_table_elements\x18\x05 \x01(\rR\x10maxTableElements\"\xfd\x01\n" +
 	"\n" +
 	"WasmConfig\x12:\n" +
 	"\x06limits\x18\x01 \x01(\v2\".plexspaces.wasm.v1.ResourceLimitsR\x06limits\x12!\n" +
-	"\fprofile_name\x18\x02 \x01(\tR\vprofileName\x12%\n" +
-	"\x0eenable_pooling\x18\x03 \x01(\bR\renablePooling\x12\x1d\n" +
+	"\fprofile_name\x18\x02 \x01(\tR\vprofileName\x12\x1d\n" +
 	"\n" +
-	"enable_aot\x18\x04 \x01(\bR\tenableAot\x12-\n" +
-	"\x12durability_enabled\x18\x05 \x01(\bR\x11durabilityEnabled\x12*\n" +
-	"\x11use_instance_pool\x18\x06 \x01(\bR\x0fuseInstancePool\x12B\n" +
-	"\x1dmax_concurrent_instantiations\x18\a \x01(\rR\x1bmaxConcurrentInstantiations\"\xfe\x02\n" +
+	"enable_aot\x18\x03 \x01(\bR\tenableAot\x12-\n" +
+	"\x12durability_enabled\x18\x04 \x01(\bR\x11durabilityEnabled\x12B\n" +
+	"\x1dmax_concurrent_instantiations\x18\x05 \x01(\rR\x1bmaxConcurrentInstantiations\"\xfe\x02\n" +
 	"\x17DeployWasmModuleRequest\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12;\n" +
@@ -1290,7 +1247,7 @@ var file_plexspaces_v1_wasm_wasm_proto_goTypes = []any{
 	nil,                                          // 10: plexspaces.wasm.v1.HttpFetchRequest.HeadersEntry
 	nil,                                          // 11: plexspaces.wasm.v1.HttpFetchResponse.HeadersEntry
 	nil,                                          // 12: plexspaces.wasm.v1.WasmError.DetailsEntry
-	(*v1.Metadata)(nil),                          // 13: plexspaces.common.v1.Metadata
+	(*common.Metadata)(nil),                      // 13: plexspaces.common.v1.Metadata
 	(*timestamppb.Timestamp)(nil),                // 14: google.protobuf.Timestamp
 	(*durationpb.Duration)(nil),                  // 15: google.protobuf.Duration
 }

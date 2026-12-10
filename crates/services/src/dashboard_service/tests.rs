@@ -144,8 +144,6 @@ use super::service::DashboardServiceImpl;
         assert_eq!(denied.code(), tonic::Code::PermissionDenied);
     }
 
-    use plexspaces_actor::metrics_renderer::FixedRenderer;
-
     const EXPOSITION: &str = "# TYPE node_up gauge\n\
         node_up 1\n\
         # TYPE work_total counter\n\
@@ -156,13 +154,11 @@ use super::service::DashboardServiceImpl;
     async fn dashboard_over(auth_disabled: bool) -> DashboardServiceImpl {
         let locator = Arc::new(crate::service_locator::ServiceLocatorImpl::new());
         locator.freeze_auth_disabled(auth_disabled).unwrap();
-        locator
-            .register_metrics_prometheus_renderer(Arc::new(FixedRenderer(EXPOSITION)))
-            .await;
-        plain_dashboard(
+        dashboard_exposing(
             locator as Arc<dyn ServiceLocatorTrait>,
             None,
             tokio::time::Instant::now(),
+            EXPOSITION,
         )
     }
 
@@ -442,7 +438,7 @@ use super::service::DashboardServiceImpl;
         });
 
         let (paginated, page_response) =
-            DashboardServiceImpl::apply_pagination(items, page_request);
+            DashboardServiceImpl::apply_pagination(items, page_request).unwrap();
 
         assert_eq!(paginated.len(), 10);
         assert_eq!(paginated[0], 0);
@@ -465,7 +461,7 @@ use super::service::DashboardServiceImpl;
         });
 
         let (paginated, page_response) =
-            DashboardServiceImpl::apply_pagination(items, page_request);
+            DashboardServiceImpl::apply_pagination(items, page_request).unwrap();
 
         assert_eq!(paginated.len(), 5);
         assert_eq!(paginated[0], 10);
@@ -541,8 +537,8 @@ use super::service::DashboardServiceImpl;
         auth_disabled: bool,
         cluster_name: &str,
     ) -> DashboardServiceImpl {
-        use crate::node_registry::{NodeRegistry, NodeRegistryConfig};
-        use plexspaces_actor::{InitializableServiceLocator as _, NodeRegistryTrait as _};
+        use crate::node_registry::{NodeRegistry, NodeRegistryRuntimeConfig};
+        use plexspaces_actor::{NodeRegistryTrait as _};
         use plexspaces_proto::node::v1::{NodeConfig, NodeRegistration, NodeRole};
 
         let locator = Arc::new(crate::service_locator::ServiceLocatorImpl::new());
@@ -561,9 +557,9 @@ use super::service::DashboardServiceImpl;
             plexspaces_actor::in_memory_object_registry().await,
             LOCAL_NODE.to_string(),
             String::new(),
-            NodeRegistryConfig {
+            NodeRegistryRuntimeConfig {
                 gossip_enabled: false,
-                ..NodeRegistryConfig::default()
+                ..NodeRegistryRuntimeConfig::default()
             },
             Some(locator.clone() as Arc<dyn ServiceLocatorTrait>),
             Arc::new(plexspaces_common::SystemClock),
@@ -610,6 +606,29 @@ use super::service::DashboardServiceImpl;
 
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         assert_eq!(status.message(), "the node table is too large to list");
+    }
+
+    #[tokio::test]
+    async fn more_thin_rows_than_one_page_do_not_break_the_full_node_read() {
+        use plexspaces_proto::node::v1::{NodeRegistration, NodeRole};
+
+        let service = dashboard_of_a_node_with_a_peer(true).await;
+        let registry = service.service_locator.get_node_registry().await.expect("node registry");
+        let ctx = plexspaces_actor::RequestContext::system_admin();
+        for n in 0..=plexspaces_common::MAX_PAGE_SIZE {
+            let id = format!("thin:tenant-a:c{n:04}");
+            let registration = NodeRegistration {
+                node_address: format!("ws://{id}"),
+                node_id: id,
+                node_role: NodeRole::NodeRoleThin as i32,
+                ..NodeRegistration::default()
+            };
+            registry.register_node(&ctx, registration).await.unwrap();
+        }
+
+        let full_nodes = service.registered_nodes().await.unwrap();
+
+        assert_eq!(full_nodes.len(), 1, "only the peer is a full node");
     }
 
     /// The `system_metrics` that `GetNodeDashboard` returns for `node_id`, asked by `tenant`
@@ -679,7 +698,7 @@ use super::service::DashboardServiceImpl;
             sampler,
             crate::node_service::tests::test_samplers().1,
             None,
-            started_at,
+            started_at, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
         )
     }
 
@@ -774,6 +793,16 @@ use super::service::DashboardServiceImpl;
         workflow_storage: Option<Arc<dyn WorkflowStorage>>,
         started_at: tokio::time::Instant,
     ) -> DashboardServiceImpl {
+        dashboard_exposing(locator, workflow_storage, started_at, "")
+    }
+
+    /// [`plain_dashboard`] whose metrics service exposes `exposition`.
+    fn dashboard_exposing(
+        locator: Arc<dyn ServiceLocatorTrait>,
+        workflow_storage: Option<Arc<dyn WorkflowStorage>>,
+        started_at: tokio::time::Instant,
+        exposition: &'static str,
+    ) -> DashboardServiceImpl {
         let (host_metrics, process_sampler) = crate::node_service::tests::test_samplers();
         DashboardServiceImpl::with_health_reporter(
             locator,
@@ -782,6 +811,7 @@ use super::service::DashboardServiceImpl;
             process_sampler,
             workflow_storage,
             started_at,
+            Arc::new(plexspaces_actor::FixedMetricsText(exposition)),
         )
     }
 
@@ -808,7 +838,7 @@ use super::service::DashboardServiceImpl;
             sampler.clone(),
             crate::node_service::tests::test_samplers().1,
             None,
-            tokio::time::Instant::now(),
+            tokio::time::Instant::now(), std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
         );
         let (reporter, _) = plexspaces_actor::PlexSpacesHealthReporter::with_config(
             plexspaces_proto::system::v1::HealthProbeConfig::default(),
@@ -1200,7 +1230,7 @@ use super::service::DashboardServiceImpl;
                         behavior_kind: None,
                     },
                 )
-                .await;
+                .await.unwrap();
         }
     }
 
@@ -1263,13 +1293,11 @@ use super::service::DashboardServiceImpl;
     async fn dashboard_with_namespaced_series() -> DashboardServiceImpl {
         let locator = Arc::new(crate::service_locator::ServiceLocatorImpl::new());
         locator.freeze_auth_disabled(false).unwrap();
-        locator
-            .register_metrics_prometheus_renderer(Arc::new(FixedRenderer(NAMESPACED_EXPOSITION)))
-            .await;
-        plain_dashboard(
+        dashboard_exposing(
             locator as Arc<dyn ServiceLocatorTrait>,
             None,
             tokio::time::Instant::now(),
+            NAMESPACED_EXPOSITION,
         )
     }
 
@@ -1539,7 +1567,6 @@ use super::service::DashboardServiceImpl;
 
     #[tokio::test]
     async fn an_open_node_reads_key_values_in_the_no_auth_tenant() {
-        use plexspaces_actor::InitializableServiceLocator as _;
         use plexspaces_common::{KeyValueStore as _, NO_AUTH_TENANT_ID};
         let store =
             Arc::new(plexspaces_keyvalue::sql::SqlKVStore::new_sqlite("sqlite::memory:").await.unwrap());
@@ -1566,7 +1593,6 @@ use super::service::DashboardServiceImpl;
 
     #[tokio::test]
     async fn an_open_node_reads_a_tuple_space_in_the_no_auth_tenant() {
-        use plexspaces_actor::InitializableServiceLocator as _;
         use plexspaces_common::NO_AUTH_TENANT_ID;
         use plexspaces_tuplespace::{Tuple, TupleField, TupleSpaceFactory};
         let factory = Arc::new(TupleSpaceFactory::in_memory());
@@ -1589,91 +1615,9 @@ use super::service::DashboardServiceImpl;
         assert_eq!((spaces[0].namespace.as_str(), spaces[0].tuple_count), ("ns", 1));
     }
 
-    /// Blob service that records the scope each list arrived with.
-    #[derive(Default)]
-    struct ScopeRecorder {
-        scopes: std::sync::Mutex<Vec<(String, String, bool)>>,
-    }
-
-    type BlobResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-    #[async_trait::async_trait]
-    impl plexspaces_actor::BlobServiceTrait for ScopeRecorder {
-        async fn upload(
-            &self,
-            _: &plexspaces_actor::RequestContext,
-            _: &str,
-            _: Vec<u8>,
-            _: Option<String>,
-            _: HashMap<String, String>,
-        ) -> BlobResult<String> {
-            Err("not used".into())
-        }
-        async fn download(&self, _: &plexspaces_actor::RequestContext, _: &str) -> BlobResult<Vec<u8>> {
-            Err("not used".into())
-        }
-        async fn download_by_name(
-            &self,
-            _: &plexspaces_actor::RequestContext,
-            _: &str,
-        ) -> BlobResult<Option<Vec<u8>>> {
-            Err("not used".into())
-        }
-        async fn delete(&self, _: &plexspaces_actor::RequestContext, _: &str) -> BlobResult<()> {
-            Err("not used".into())
-        }
-        async fn delete_by_name(&self, _: &plexspaces_actor::RequestContext, _: &str) -> BlobResult<bool> {
-            Err("not used".into())
-        }
-        async fn exists(&self, _: &plexspaces_actor::RequestContext, _: &str) -> BlobResult<bool> {
-            Err("not used".into())
-        }
-        async fn list(
-            &self,
-            _: &plexspaces_actor::RequestContext,
-            _: &str,
-            _: usize,
-        ) -> BlobResult<Vec<String>> {
-            Err("not used".into())
-        }
-        async fn list_metadata(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            _: &str,
-            _: Option<&str>,
-            _: usize,
-            _: usize,
-        ) -> BlobResult<(Vec<plexspaces_proto::storage::v1::BlobMetadata>, bool)> {
-            self.scopes.lock().unwrap().push((
-                ctx.tenant_id().to_string(),
-                ctx.namespace().to_string(),
-                ctx.is_admin(),
-            ));
-            Ok((vec![], false))
-        }
-        async fn generate_presigned_url(
-            &self,
-            ctx: &plexspaces_actor::RequestContext,
-            _: &str,
-            _: &str,
-            _: std::time::Duration,
-        ) -> BlobResult<Option<String>> {
-            self.scopes.lock().unwrap().push((
-                ctx.tenant_id().to_string(),
-                ctx.namespace().to_string(),
-                ctx.is_admin(),
-            ));
-            Ok(None)
-        }
-        fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
-            self
-        }
-    }
-
     #[tokio::test]
     async fn an_open_node_lists_and_links_blobs_in_the_no_auth_tenant_without_the_admin_flag() {
-        use plexspaces_actor::InitializableServiceLocator as _;
-        let recorder = Arc::new(ScopeRecorder::default());
+        let recorder = Arc::new(plexspaces_test_utils::blob_stub::ScopeRecordingBlobService::default());
         let locator = Arc::new(crate::service_locator::ServiceLocatorImpl::new());
         locator.register_blob_service(recorder.clone()).await;
         let service = open_dashboard(locator, None);
@@ -1825,7 +1769,7 @@ use super::service::DashboardServiceImpl;
     async fn register_thin_node_of(service: &DashboardServiceImpl, tenant: &str, client: &str) {
         use plexspaces_proto::node::v1::{NodeRegistration, NodeRole};
         let registry = service.service_locator.get_node_registry().await.expect("node registry");
-        let node_id = crate::node_registry::thin_node_id(tenant, client);
+        let node_id = plexspaces_common::thin_node_id(tenant, client);
         registry
             .register_node(
                 &plexspaces_actor::RequestContext::new_without_auth(
@@ -1861,7 +1805,7 @@ use super::service::DashboardServiceImpl;
         // caller's own.
         let own = service.registered_node("thin:a:c1").await.unwrap_err();
         assert_eq!(own.code(), Code::NotFound);
-        assert!(service.registered_nodes().await.unwrap().iter().all(|n| !n.node_id.starts_with("thin:")));
+        assert!(service.registered_nodes().await.unwrap().iter().all(|n| !plexspaces_common::is_thin_node_id(&n.node_id)));
     }
 
     #[tokio::test]
@@ -1983,4 +1927,325 @@ use super::service::DashboardServiceImpl;
         .await
         .unwrap_err();
         assert_eq!((failed.code(), failed.message()), (Code::Unavailable, "Remote x failed"));
+    }
+
+    // ---- Peer reads over a real stub gRPC peer ----
+
+    /// The thin node of tenant `t1`: its node row carries the address of a second stub peer, so a
+    /// thin id that reached a dial would be answered by that stub and show in its call log.
+    const THIN_NODE: &str = "thin:t1:c1";
+
+    /// [`dashboard_over_peers_at`] over `peer` and a second stub peer, returned, at the address
+    /// of the thin node.
+    async fn dashboard_over_peer(
+        peer: &plexspaces_test_utils::stub_peers::StubPeer,
+        applications: &[(&str, &str, &str)],
+    ) -> (DashboardServiceImpl, plexspaces_test_utils::stub_peers::StubPeer) {
+        let thin_peer = plexspaces_test_utils::stub_peers::StubPeer::start(
+            plexspaces_test_utils::stub_peers::StubPeerConfig {
+                applications: ["alpha", "gamma"]
+                    .iter()
+                    .map(|name| (name.to_string(), Default::default()))
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let service = dashboard_over_peers_at(peer.address(), thin_peer.address(), applications).await;
+        (service, thin_peer)
+    }
+
+    /// An open node whose node table lists `PEER_NODE` at `peer_address` and the thin node
+    /// `THIN_NODE` at `thin_address`, and whose object registry holds the application rows
+    /// `(name, tenant, node)`, all in namespace `ns-a`.
+    async fn dashboard_over_peers_at(
+        peer_address: &str,
+        thin_address: &str,
+        applications: &[(&str, &str, &str)],
+    ) -> DashboardServiceImpl {
+        use crate::node_registry::{NodeRegistry, NodeRegistryRuntimeConfig};
+        use plexspaces_actor::{NodeRegistryTrait as _};
+        use plexspaces_proto::node::v1::{NodeConfig, NodeRegistration, NodeRole};
+        use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
+
+        let locator = Arc::new(crate::service_locator::ServiceLocatorImpl::new());
+        locator.freeze_auth_disabled(true).unwrap();
+        locator
+            .register_node_config(NodeConfig { id: LOCAL_NODE.to_string(), ..Default::default() })
+            .await;
+        locator
+            .register_grpc_connection_manager(Arc::new(
+                plexspaces_actor::GrpcConnectionManager::new(Some(1)),
+            ))
+            .await;
+        let objects = plexspaces_actor::in_memory_object_registry().await;
+        for (name, tenant, node) in applications {
+            let scope = plexspaces_actor::RequestContext::new_without_auth(
+                tenant.to_string(),
+                "ns-a".to_string(),
+            );
+            objects
+                .register(
+                    &scope,
+                    ObjectRegistration {
+                        object_type: ObjectType::ObjectTypeApplication as i32,
+                        object_id: format!("{name}@{node}"),
+                        object_name: name.to_string(),
+                        version: "registry".to_string(),
+                        tenant_id: tenant.to_string(),
+                        namespace: "ns-a".to_string(),
+                        node_id: node.to_string(),
+                        grpc_address: "http://registry-row-address:1".to_string(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        locator.register_object_registry(objects).await;
+        let node_registry = Arc::new(NodeRegistry::new(
+            plexspaces_actor::in_memory_object_registry().await,
+            LOCAL_NODE.to_string(),
+            String::new(),
+            NodeRegistryRuntimeConfig { gossip_enabled: false, ..NodeRegistryRuntimeConfig::default() },
+            Some(locator.clone() as Arc<dyn ServiceLocatorTrait>),
+            Arc::new(plexspaces_common::SystemClock),
+        ));
+        node_registry
+            .register_node(
+                &plexspaces_actor::RequestContext::system_admin(),
+                NodeRegistration {
+                    node_id: PEER_NODE.to_string(),
+                    node_address: peer_address.to_string(),
+                    node_role: NodeRole::NodeRoleFull as i32,
+                    ..NodeRegistration::default()
+                },
+            )
+            .await
+            .unwrap();
+        node_registry
+            .register_node(
+                &plexspaces_actor::RequestContext::new_without_auth(
+                    "t1".to_string(),
+                    "ns".to_string(),
+                ),
+                NodeRegistration {
+                    node_id: THIN_NODE.to_string(),
+                    node_address: thin_address.to_string(),
+                    node_role: NodeRole::NodeRoleThin as i32,
+                    ..NodeRegistration::default()
+                },
+            )
+            .await
+            .unwrap();
+        locator.register_node_registry(node_registry).await;
+        plain_dashboard(locator as Arc<dyn ServiceLocatorTrait>, None, tokio::time::Instant::now())
+    }
+
+    /// A peer that answers each of `names` as running `live-<name>`.
+    async fn peer_running_live(names: &[&str]) -> plexspaces_test_utils::stub_peers::StubPeer {
+        use plexspaces_proto::application::v1::{ApplicationInfo, ApplicationStatus};
+        plexspaces_test_utils::stub_peers::StubPeer::start(
+            plexspaces_test_utils::stub_peers::StubPeerConfig {
+                applications: names
+                    .iter()
+                    .map(|name| {
+                        (
+                            name.to_string(),
+                            ApplicationInfo {
+                                version: format!("live-{name}"),
+                                status: ApplicationStatus::ApplicationStatusStopped as i32,
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn applications_listed(
+        service: &DashboardServiceImpl,
+        tenant: &str,
+        page: Option<PageRequest>,
+    ) -> plexspaces_proto::dashboard::v1::GetApplicationsResponse {
+        service
+            .get_applications(Request::new(plexspaces_proto::dashboard::v1::GetApplicationsRequest {
+                tenant_id: tenant.to_string(),
+                page,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    #[tokio::test]
+    async fn a_row_on_a_peer_shows_the_status_the_peer_answers_in_the_rows_scope() {
+        let peer = peer_running_live(&["alpha"]).await;
+        let (service, _thin_peer) = dashboard_over_peer(&peer, &[("alpha", "t1", PEER_NODE)]).await;
+
+        let listed = applications_listed(&service, "", None).await;
+
+        let row = &listed.applications[0];
+        assert_eq!((row.name.as_str(), row.version.as_str()), ("alpha", "live-alpha"));
+        assert_eq!(
+            row.status,
+            plexspaces_proto::application::v1::ApplicationStatus::ApplicationStatusStopped as i32
+        );
+        // The row keeps its registered identity and the peer is asked in the row's tenant.
+        assert_eq!(row.application_id, format!("alpha@{PEER_NODE}"));
+        let calls = peer.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].metadata.get("x-tenant-id").unwrap(), "t1");
+        assert_eq!(calls[0].metadata.get("x-namespace").unwrap(), "ns-a");
+    }
+
+    #[tokio::test]
+    async fn a_row_of_a_thin_node_is_never_dialed_and_keeps_its_registry_status() {
+        let peer = peer_running_live(&["alpha"]).await;
+        let (service, thin_peer) = dashboard_over_peer(
+            &peer,
+            &[("alpha", "t1", PEER_NODE), ("gamma", "t1", THIN_NODE)],
+        )
+        .await;
+
+        let listed = applications_listed(&service, "", None).await;
+
+        let version_of = |name: &str| {
+            listed.applications.iter().find(|row| row.name == name).unwrap().version.clone()
+        };
+        assert_eq!(version_of("alpha"), "live-alpha");
+        assert_eq!(version_of("gamma"), "registry", "a thin node's row is not asked");
+        assert_eq!(peer.subjects_of("GetApplicationStatus"), ["alpha"]);
+        assert!(
+            thin_peer.calls().is_empty(),
+            "the address of a thin node's row, which names a live peer, was never dialed"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_rows_of_the_page_are_asked_and_the_pages_ask_each_row_once() {
+        let names = ["alpha", "beta", "delta", "epsilon"];
+        let peer = peer_running_live(&names).await;
+        let rows: Vec<(&str, &str, &str)> =
+            names.iter().map(|name| (*name, "t1", PEER_NODE)).collect();
+        let (service, _thin_peer) = dashboard_over_peer(&peer, &rows).await;
+        let page = |offset| Some(PageRequest { offset, limit: 2, ..Default::default() });
+
+        let first = applications_listed(&service, "", page(0)).await;
+        let asked_for_first = peer.subjects_of("GetApplicationStatus");
+        let second = applications_listed(&service, "", page(2)).await;
+        let asked_in_all = peer.subjects_of("GetApplicationStatus");
+
+        assert_eq!(first.page.unwrap().total_size, 4);
+        let mut first_names: Vec<_> = first.applications.iter().map(|a| a.name.clone()).collect();
+        let mut asked_first_sorted = asked_for_first.clone();
+        first_names.sort();
+        asked_first_sorted.sort();
+        assert_eq!(asked_first_sorted, first_names, "exactly the rows of page one were asked");
+        assert!(first.applications.iter().all(|a| a.version.starts_with("live-")));
+        assert_eq!(asked_in_all.len(), 4, "two pages of two: every row asked once");
+        assert!(second.applications.iter().all(|a| !asked_for_first.contains(&a.name)));
+    }
+
+    #[tokio::test]
+    async fn a_tenant_filter_keeps_the_rows_of_other_tenants_out_of_the_peer_calls() {
+        let peer = peer_running_live(&["alpha", "beta"]).await;
+        let (service, _thin_peer) = dashboard_over_peer(
+            &peer,
+            &[("alpha", "t1", PEER_NODE), ("beta", "t2", PEER_NODE)],
+        )
+        .await;
+
+        let listed = applications_listed(&service, "t1", None).await;
+
+        let names: Vec<_> = listed.applications.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["alpha"]);
+        assert_eq!(peer.subjects_of("GetApplicationStatus"), ["alpha"]);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_does_not_know_a_row_leaves_it_at_its_registry_status_and_the_rest_are_asked() {
+        // The peer knows `beta` only: `alpha` answers NOT_FOUND for that row alone.
+        let peer = peer_running_live(&["beta"]).await;
+        let (service, _thin_peer) = dashboard_over_peer(
+            &peer,
+            &[("alpha", "t1", PEER_NODE), ("beta", "t1", PEER_NODE)],
+        )
+        .await;
+
+        let listed = applications_listed(&service, "", None).await;
+
+        let version_of = |name: &str| {
+            listed.applications.iter().find(|row| row.name == name).unwrap().version.clone()
+        };
+        assert_eq!(version_of("alpha"), "registry");
+        assert_eq!(version_of("beta"), "live-beta");
+        assert_eq!(peer.subjects_of("GetApplicationStatus").len(), 2);
+    }
+
+    async fn service_links_of(
+        service: &DashboardServiceImpl,
+        node_id: &str,
+    ) -> Result<Vec<String>, tonic::Status> {
+        service
+            .get_service_links(Request::new(plexspaces_proto::dashboard::v1::GetServiceLinksRequest {
+                node_id: node_id.to_string(),
+                ..Default::default()
+            }))
+            .await
+            .map(|answer| answer.into_inner().service_links.into_iter().map(|l| l.name).collect())
+    }
+
+    fn link_named(name: &str) -> plexspaces_proto::node::v1::ServiceLinkConfig {
+        plexspaces_proto::node::v1::ServiceLinkConfig { name: name.to_string(), ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn the_service_links_of_a_peer_are_read_page_after_page() {
+        let peer = plexspaces_test_utils::stub_peers::StubPeer::start(
+            plexspaces_test_utils::stub_peers::StubPeerConfig {
+                service_link_pages: vec![
+                    vec![link_named("a"), link_named("b")],
+                    vec![link_named("c")],
+                    vec![link_named("d")],
+                ],
+                ..Default::default()
+            },
+        )
+        .await;
+        let (service, _thin_peer) = dashboard_over_peer(&peer, &[]).await;
+
+        let names = service_links_of(&service, PEER_NODE).await.unwrap();
+
+        assert_eq!(names, ["a", "b", "c", "d"]);
+        assert_eq!(peer.subjects_of("ListServiceLinks"), ["", "1", "2"]);
+    }
+
+    #[tokio::test]
+    async fn the_service_links_of_an_unlisted_or_thin_node_are_not_found_and_nothing_is_dialed() {
+        let peer = plexspaces_test_utils::stub_peers::StubPeer::start(Default::default()).await;
+        let (service, thin_peer) = dashboard_over_peer(&peer, &[]).await;
+
+        for node in [THIN_NODE, "unlisted-node"] {
+            let status = service_links_of(&service, node).await.unwrap_err();
+            assert_eq!(status.code(), Code::NotFound, "{node}");
+        }
+
+        assert!(peer.calls().is_empty(), "no call reached the peer");
+        assert!(thin_peer.calls().is_empty(), "the thin node's address was not dialed");
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_is_down_is_unavailable_with_fixed_text() {
+        let peer = plexspaces_test_utils::stub_peers::StubPeer::start(Default::default()).await;
+        let (service, _thin_peer) = dashboard_over_peer(&peer, &[]).await;
+        peer.shutdown().await;
+
+        let status = service_links_of(&service, PEER_NODE).await.unwrap_err();
+
+        assert_eq!((status.code(), status.message()), (Code::Unavailable, "Remote service links failed"));
     }

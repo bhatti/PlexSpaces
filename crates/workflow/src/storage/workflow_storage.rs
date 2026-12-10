@@ -57,7 +57,7 @@
 //!   [`RecoveryScope`] proof.
 //! - **Every list is a keyset page.** `list_definition_versions`, `list_definitions`,
 //!   `get_step_execution_history`, `list_executions_by_status` and `list_stale_executions` take
-//!   a [`PageRequest`] and return a [`Page`]; an unbounded read is a defect. The contract, the same for all five and both backends:
+//!   a [`CursorPageRequest`] and return a [`Page`]; an unbounded read is a defect. The contract, the same for all five and both backends:
 //!   - *Limit.* `limit` is `1..=MAX_PAGE_SIZE` (1000). The storage REJECTS 0 and anything above
 //!     with `InvalidDefinition`; it does not clamp. The services clamp what a client sends
 //!     (`clamp_page_size`) before they call.
@@ -116,7 +116,7 @@ use plexspaces_common::paging::Page;
 use serde_json::Value;
 use std::collections::HashMap;
 
-use super::paging::PageRequest;
+use super::paging::CursorPageRequest;
 use super::RecoveryScope;
 use crate::types::{
     ExecutionStatus, StepExecution, StepStatus, WorkflowDefinition, WorkflowError,
@@ -214,7 +214,7 @@ pub trait WorkflowStorage: Send + Sync {
         &self,
         ctx: &RequestContext,
         id: &str,
-        page: PageRequest,
+        page: CursorPageRequest,
     ) -> Result<Page<String>, WorkflowError>;
 
     /// One page of the definitions of the caller's scope, optionally only those whose name
@@ -230,7 +230,7 @@ pub trait WorkflowStorage: Send + Sync {
         &self,
         ctx: &RequestContext,
         name_prefix: Option<&str>,
-        page: PageRequest,
+        page: CursorPageRequest,
     ) -> Result<Page<WorkflowDefinition>, WorkflowError>;
 
     /// Deletes version `version` of definition `id`; an empty `version` deletes every version.
@@ -301,6 +301,19 @@ pub trait WorkflowStorage: Send + Sync {
         execution_id: &str,
         output: Value,
         expected_version: Option<u64>,
+    ) -> Result<(), WorkflowError>;
+
+    /// Records `output` and moves the execution to COMPLETED in ONE write (one statement on SQL,
+    /// one conditional `UpdateItem` on DynamoDB), so a crash cannot leave an output without its
+    /// status. Same refusal of a final execution (a zombie finishing late) and same errors as
+    /// [`update_execution_status_with_version`](Self::update_execution_status_with_version).
+    /// Rejected: the two writes `update_execution_output` + `update_execution_status` (a crash
+    /// between them leaves a RUNNING execution that already has its output).
+    async fn complete_execution(
+        &self,
+        ctx: &RequestContext,
+        execution_id: &str,
+        output: Value,
     ) -> Result<(), WorkflowError>;
 
     /// Refreshes the heartbeat of an execution owned by `node_id`. A heartbeat that arrives after
@@ -431,7 +444,7 @@ pub trait WorkflowStorage: Send + Sync {
         &self,
         ctx: &RequestContext,
         execution_id: &str,
-        page: PageRequest,
+        page: CursorPageRequest,
     ) -> Result<Page<StepExecution>, WorkflowError>;
 
     /// Stores a signal for an execution.
@@ -445,6 +458,15 @@ pub trait WorkflowStorage: Send + Sync {
         signal_name: &str,
         payload: Value,
     ) -> Result<(), WorkflowError>;
+
+    /// A bell rung (`notify_waiters`) by every `send_signal` this instance stores, so a step
+    /// waiting for a signal re-checks at once instead of at its next poll. `None` (the default)
+    /// for a storage that cannot ring one: the waiter then polls at the short cap. A signal
+    /// stored through ANOTHER instance (another node) does not ring this one; the slow poll
+    /// still finds it.
+    fn signal_bell(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        None
+    }
 
     /// Consumes the oldest signal named `signal_name` of an execution, if there is one. Of
     /// several concurrent consumers exactly one receives a given signal.
@@ -497,7 +519,7 @@ pub trait WorkflowStorage: Send + Sync {
         statuses: Vec<ExecutionStatus>,
         node_id: Option<&str>,
         definition_id: Option<&str>,
-        page: PageRequest,
+        page: CursorPageRequest,
     ) -> Result<Page<WorkflowExecution>, WorkflowError>;
 
     /// One page of the stale PENDING/RUNNING executions, longest silent first: those of every
@@ -551,7 +573,7 @@ pub trait WorkflowStorage: Send + Sync {
         only_scope: Option<(&str, &str)>,
         stale_threshold_seconds: u64,
         statuses: Vec<ExecutionStatus>,
-        page: PageRequest,
+        page: CursorPageRequest,
     ) -> Result<Page<(RequestContext, WorkflowExecution)>, WorkflowError>;
 
     /// Atomically takes over an execution whose owner stopped heartbeating, or fails it as

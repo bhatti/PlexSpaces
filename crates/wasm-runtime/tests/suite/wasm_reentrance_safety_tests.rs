@@ -19,11 +19,11 @@ mod tests {
         add, assert_sum, call, instantiate, load_calculator, state,
     };
 
-    /// Instantiates the calculator as actor `name` (pooling off).
+    /// Instantiates the calculator as actor `name`.
     async fn create_instance(name: &str) -> std::sync::Arc<WasmInstance> {
         let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
         let module = load_calculator(&runtime).await;
-        instantiate(&runtime, module, name, false).await
+        instantiate(&runtime, module, name).await
     }
 
     /// Test: Concurrent handle() calls to the same actor don't produce re-entry traps.

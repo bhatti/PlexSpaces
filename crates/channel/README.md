@@ -158,7 +158,7 @@ configurations the provider cannot honour.
 
 | Provider | Queue (retains) | Ack | Competing consumers | Claim expiry | Redelivery | Dead-letter | Delayed redelivery | Pub/sub | Durable |
 |----------|---|---|---|---|---|---|---|---|---|
-| In-memory (at-least-once config) | yes | yes | yes | yes | yes | yes | no | yes | no |
+| In-memory (at-least-once config) | yes | yes | yes | yes | yes | yes | yes | yes | no |
 | SQLite / PostgreSQL | yes | yes | yes | yes | yes | yes | yes | no (`subscribe` unsupported; `publish` enqueues) | yes |
 | Redis | yes | yes | yes | yes | yes | yes | no | yes (`PUBLISH`/`SUBSCRIBE` fan-out, not stored) | yes |
 | Kafka | yes | yes | no | no (redelivered on restart) | yes | yes | no | yes | yes |
@@ -285,7 +285,7 @@ supervision.
 Handlers of durable actors must therefore be **idempotent**. The mailbox helps in two ways: a
 message carrying an `idempotency_key` is processed once per key while the key is remembered (see
 below), and a redelivered message whose key already completed is acknowledged and skipped without
-running the handler.
+running the handler. The node registers one idempotency store at startup (`create_idempotency_store`: in-memory by default, 10,000 keys per tenant and namespace, 300 s; `IdempotencyConfig` selects SQLite with a `connection_string`; PostgreSQL has no store yet) and the actor factory passes it to every mailbox; a message without a key never reaches it.
 
 How a durable message travels (`mailbox/durable.rs`):
 
@@ -355,7 +355,7 @@ durable redelivery after a crash               -->  peek(key) Completed: ack + s
 
 - One atomic `claim` per keyed message on the enqueue path; the completion happens later, off the
   enqueue path, from `ack_message`. In SQLite this is a single `INSERT ... ON CONFLICT DO UPDATE`.
-- Claiming a full mailbox no longer needs a pre-check: the rejected message releases its key.
+- Claiming a full mailbox needs no pre-check: the rejected message releases its key.
 - The redelivery check is `IdempotencyStore::peek`, a read-only lookup. It never records the key, so a
   redelivered message that is then delivered leaves nothing behind that a client retry could mistake
   for a duplicate.

@@ -25,21 +25,30 @@
 #![warn(clippy::all)]
 
 pub mod activation_strategy;
+pub mod app_grant;
 pub mod app_storage;
 pub mod auth_layer;
+pub mod blob;
+pub mod channel_service;
 pub mod circuit_breaker;
 pub mod clock;
 pub mod config_manager;
+pub mod elastic_pool;
 pub mod content_disposition;
+pub mod grpc_content_type;
+pub mod http_route;
 pub mod keyvalue_store;
 pub mod metrics_config;
 pub mod node_address;
 pub mod object_type;
+pub mod outbound_http;
 pub mod paging;
 pub mod release_config;
 pub mod request_context;
 pub mod request_context_ext;
+pub mod response_headers;
 pub mod scope_names;
+pub mod secrets;
 pub mod retry;
 pub mod security_validator;
 mod service_link_url;
@@ -47,30 +56,35 @@ pub mod service_name_ext;
 pub mod stable_hash;
 pub mod storage_config;
 pub mod storage_encoding;
+pub mod trusted_proxies;
 pub mod virtual_actor_config;
 
-#[cfg(any(test, feature = "test-helpers"))]
-pub mod test_helpers;
-
 pub use activation_strategy::{from_config_str, to_config_str, ActivationStrategy};
-pub use auth_layer::AuthLayerApplied;
+pub use app_grant::AppGrant;
+pub use auth_layer::{AuthDecision, AuthDecisionSink, AuthLayerApplied, CountedAuthFailure};
+pub use grpc_content_type::GrpcKind;
+pub use trusted_proxies::{canonical_ip, InvalidTrustedProxy, TrustedProxies};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config_manager::{config_then_env, get_env, initialize, initialize_with_node_id};
 pub use content_disposition::attachment_content_disposition;
+pub use http_route::{assert_unique, RouteAccess, RouteDecl};
 pub use keyvalue_store::{KeyValueStore, KeyValueStoreError, KeyValueStoreResult};
 pub use node_address::{
     advertised_grpc_address, canonical_node_address_key, dial_endpoint, dialable_node_address,
-    node_addresses_equivalent,
+    is_thin_node_id, node_addresses_equivalent, thin_node_address, thin_node_id,
+    THIN_NODE_ID_PREFIX,
 };
 pub use plexspaces_proto::services::prv::ServiceName;
 pub use object_type::parse_object_type;
 pub use paging::{
-    clamp_page_size, requested_page_size, validate_storage_limit, Page, PageSizeError,
-    PageTokenError, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE,
+    clamp_page_size, page_window, requested_page_size, validate_storage_limit, Page,
+    PageSizeError, PageTokenError, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE,
 };
 pub use release_config::create_default_release_config;
 pub use retry::{compute_backoff, default_retry_policy, should_retry};
-pub use request_context::{RequestContext, RequestContextError, AUTH_REQUIRED_HINT};
+pub use request_context::{
+    RequestContext, RequestContextError, AUTH_REQUIRED_HINT, NAMESPACE_NOT_ALLOWED_MESSAGE,
+};
 pub use request_context_ext::{
     unauthenticated_deploy_tenant, RequestContextExt, NO_AUTH_TENANT_ID,
 };
@@ -79,7 +93,8 @@ pub use scope_names::{
     INTERNAL_PUBLICATION_TENANT, namespace_grant_covers, namespaces_grant_lists, NAMESPACE_HEADER,
     TENANT_HEADER, USER_ID_HEADER, GROUPS_HEADER, ROLES_HEADER,
     normalize_namespace_entries,
-    parse_allowed_namespaces_header, validate_application_id, validate_namespace_entries,
+    parse_allowed_namespaces_header, validate_application_id, validate_explicit_namespaces,
+    validate_namespace_entries,
     validate_namespace_name, validate_node_client_id, validate_tenant_name, NamespaceListError,
     ScopeNameError,
     MAX_NAMESPACE_ENTRIES, MAX_SCOPE_NAME_BYTES, NAMESPACE_WILDCARD, RESERVED_TENANT_NAMES,

@@ -157,6 +157,10 @@ impl ActorRef {
         ctx: &crate::RequestContext,
         visibility: &ActorVisibility,
     ) -> Result<(), ActorRefError> {
+        // The grant check comes first: a refused namespace never reaches the visibility text.
+        if !crate::actor_visibility::namespace_reachable_for_messaging(ctx, self.namespace()) {
+            return Err(ActorRefError::NamespaceNotAllowed);
+        }
         crate::actor_visibility::enforce_visibility_for_actor_ref_messaging(
             ctx,
             self.tenant_id(),
@@ -176,6 +180,11 @@ impl ActorRef {
     ) -> Result<(), ActorRefError> {
         let start = std::time::Instant::now();
         self.enforce_visibility(ctx, visibility)?;
+        // The routed path gets this check from `ActorRegistry::tell`.
+        if !crate::actor_visibility::claimed_sender_reachable_for_messaging(ctx, &message.sender_id)
+        {
+            return Err(ActorRefError::NamespaceNotAllowed);
+        }
         let registry = self.local_registry();
 
         let result = mailbox.send(message).await.map_err(|e| match e {

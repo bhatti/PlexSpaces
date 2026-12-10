@@ -671,13 +671,49 @@ mod tests {
     async fn unsupported_and_incomplete_configs_are_rejected() {
         let mut cfg = BlobConfig { prefix: "/kv".into(), ..Default::default() };
         cfg.backend = "ftp".into();
-        assert!(BlobKVStore::new(&cfg).await.is_err());
+        assert!(matches!(
+            BlobKVStore::new(&cfg).await,
+            Err(KeyValueStoreError::StorageError(m)) if m == "configuration: unsupported blob backend: ftp"
+        ));
         cfg.backend = "embedded".into();
         cfg.endpoint.clear();
-        assert!(BlobKVStore::new(&cfg).await.is_err());
+        assert!(matches!(
+            BlobKVStore::new(&cfg).await,
+            Err(KeyValueStoreError::StorageError(m))
+                if m == "configuration: an endpoint is required for the embedded backend"
+        ));
         cfg.backend = "azure".into();
         cfg.azure_account_name.clear();
-        assert!(BlobKVStore::new(&cfg).await.is_err());
+        assert!(matches!(
+            BlobKVStore::new(&cfg).await,
+            Err(KeyValueStoreError::StorageError(m))
+                if m == "configuration: azure_account_name is required for azure"
+        ));
+    }
+
+    #[test]
+    fn azure_builds_from_an_account_name_and_key_without_network() {
+        let cfg = BlobConfig {
+            backend: "azure".into(),
+            bucket: "container".into(),
+            azure_account_name: "account".into(),
+            // Base64 of "key"; the builder checks the shape, not the account.
+            azure_account_key: "a2V5".into(),
+            ..Default::default()
+        };
+        assert!(build_object_store(&cfg).is_ok());
+    }
+
+    #[test]
+    fn gcp_rejects_an_unreadable_service_account_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BlobConfig {
+            backend: "gcp".into(),
+            bucket: "bucket".into(),
+            gcp_service_account_json: dir.path().join("missing.json").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert!(matches!(build_object_store(&cfg), Err(KeyValueStoreError::StorageError(_))));
     }
 
     #[tokio::test]

@@ -25,9 +25,8 @@ use crate::ServiceLocator;
 use async_trait::async_trait;
 use plexspaces_common::{RequestContext, RequestContextExt};
 
-/// Locator that provisions no service: every optional getter returns `None` and the gRPC
-/// client getter fails. Shutdown is never requested and authentication is enabled.
-#[derive(Clone, Copy, Debug, Default)]
+/// Locator that provisions no service: every optional getter returns `None`. Shutdown is never requested and authentication is enabled.
+#[derive(Clone, Default)]
 pub struct TestServiceLocatorStub;
 
 impl TestServiceLocatorStub {
@@ -66,17 +65,4 @@ impl ServiceLocator for TestServiceLocatorStub {
 
     fn request_shutdown(&self) {}
 
-    async fn get_actor_service_client(
-        &self,
-        _node_id: &str,
-    ) -> Result<crate::NodeChannel, Box<dyn std::error::Error + Send + Sync>> {
-        Err("TestServiceLocatorStub provisions no gRPC client".into())
-    }
-
-    async fn get_application_service_client(
-        &self,
-        _node_id: &str,
-    ) -> Result<crate::NodeChannel, Box<dyn std::error::Error + Send + Sync>> {
-        Err("TestServiceLocatorStub provisions no gRPC client".into())
-    }
 }

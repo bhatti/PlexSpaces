@@ -19,16 +19,12 @@
 //! The [`ServiceLocatorImpl`] state and its constructors. The fields are `pub(super)` so the
 //! accessor blocks in the sibling modules can reach them.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use super::ServiceStorage;
 use plexspaces_actor::actor_context::{ActorService, ChannelService, ObjectRegistry};
-use plexspaces_actor::metrics_renderer::MetricsPrometheusRenderer;
-use plexspaces_actor::metrics_service_access::MetricsServiceAccess;
 use plexspaces_actor::process_groups::ProcessGroupRegistry;
-use plexspaces_service_traits::JournalStorage;
+use plexspaces_service_traits::{JournalStorage, ScopedPurge};
 use plexspaces_tuplespace::TupleSpaceFactory;
 
 /// ServiceLocator implementation for centralized service registration and gRPC client caching
@@ -38,9 +34,36 @@ pub struct ServiceLocatorImpl {
     /// the system clock unless a test injects another through [`Self::with_clock`].
     pub(super) clock: Arc<dyn plexspaces_common::Clock>,
 
-    /// Registered services (service_name -> ServiceStorage)
-    /// Services are stored with type name information for TypeId-independent extraction
-    pub(super) services: Arc<RwLock<HashMap<String, ServiceStorage>>>,
+    /// The node's actor registry.
+    pub(super) actor_registry: Arc<RwLock<Option<Arc<plexspaces_actor::ActorRegistry>>>>,
+
+    /// The node's virtual actor manager.
+    pub(super) virtual_actor_manager:
+        Arc<RwLock<Option<Arc<plexspaces_actor::VirtualActorManager>>>>,
+
+    /// The node's facet manager (service wrapper).
+    pub(super) facet_manager: Arc<
+        RwLock<Option<Arc<plexspaces_actor::facet_service_wrapper::FacetManagerServiceWrapper>>>,
+    >,
+
+    /// The node's facet registry (service wrapper).
+    pub(super) facet_registry: Arc<
+        RwLock<Option<Arc<plexspaces_actor::facet_service_wrapper::FacetRegistryServiceWrapper>>>,
+    >,
+
+    /// The concrete actor factory, for callers that need `ActorFactoryImpl`-only methods
+    /// (`spawn_built_actor_impl`); the same instance as `actor_factory`.
+    pub(super) actor_factory_impl:
+        Arc<RwLock<Option<Arc<plexspaces_actor::actor_factory_impl::ActorFactoryImpl>>>>,
+
+    /// The process-group service created by service initialization (the facet registry needs
+    /// it); the node's gRPC layer wraps the same instance.
+    pub(super) process_group_service:
+        Arc<RwLock<Option<Arc<crate::process_group_service::ProcessGroupServiceImpl>>>>,
+
+    /// The node's one metrics service; the gRPC layer shares it with the actor registry.
+    pub(super) metrics_service:
+        Arc<RwLock<Option<Arc<crate::metrics_service::MetricsServiceImpl>>>>,
 
     /// Registered ActorService (stored separately for type-safe access)
     /// This allows ActorContext::get_actor_service() to work without unsafe code
@@ -57,17 +80,15 @@ pub struct ServiceLocatorImpl {
     /// This allows components to retrieve JournalStorage as a trait object without knowing the concrete type
     pub(super) journal_storage: Arc<RwLock<Option<Arc<dyn JournalStorage + Send + Sync>>>>,
 
+    /// Scoped-purge view of the journal: set with the journal storage, or alone by a component
+    /// that only needs to purge.
+    pub(super) scoped_purge: Arc<RwLock<Option<Arc<dyn ScopedPurge>>>>,
+
     /// Registered LockManager (stored separately for type-safe access)
     /// This allows components to retrieve LockManager as a trait object without knowing the concrete type
     pub(super) lock_manager:
         Arc<RwLock<Option<Arc<dyn plexspaces_keyvalue::locks::LockManager + Send + Sync>>>>,
 
-    /// Prometheus text renderer for operational counter overlays
-    pub(super) metrics_prometheus_renderer:
-        Arc<RwLock<Option<Arc<dyn MetricsPrometheusRenderer + Send + Sync>>>>,
-    /// Unified metrics (structured + Prometheus text) for in-process callers
-    pub(super) metrics_service_access:
-        Arc<RwLock<Option<Arc<dyn MetricsServiceAccess + Send + Sync>>>>,
     /// Registered ActorFactory (stored as trait object for type-safe access)
     /// ActorFactory trait is in core crate, so we can store it directly without type erasure.
     pub(super) actor_factory: Arc<RwLock<Option<Arc<dyn plexspaces_actor::ActorFactory>>>>,
@@ -81,10 +102,9 @@ pub struct ServiceLocatorImpl {
     pub(super) application_manager:
         Arc<RwLock<Option<Arc<dyn plexspaces_actor::ApplicationManager>>>>,
 
-    /// Registered BehaviorRegistry (stored separately for type-safe access)
-    /// This allows components to retrieve BehaviorRegistry for creating actor behaviors
-    pub(super) behavior_registry:
-        Arc<RwLock<Option<Arc<plexspaces_actor::behavior_factory::BehaviorRegistry>>>>,
+    /// The node's one BehaviorRegistry, created with the locator so concurrent application
+    /// starts register their classes into the same registry and none can replace it.
+    pub(super) behavior_registry: Arc<plexspaces_actor::behavior_factory::BehaviorRegistry>,
 
     /// Registered GrpcConnectionManager (stored separately for type-safe access)
     /// This allows components to retrieve GrpcConnectionManager for connection pooling
@@ -103,6 +123,9 @@ pub struct ServiceLocatorImpl {
     /// Registered BlobService (stored separately for type-safe access)
     /// This allows components to retrieve BlobService for blob storage operations
     pub(super) blob_service: Arc<RwLock<Option<Arc<dyn plexspaces_actor::BlobServiceTrait>>>>,
+    /// Secrets provider behind the allow-list; absent without `runtime.secrets`.
+    pub(super) secrets_provider:
+        Arc<RwLock<Option<Arc<dyn plexspaces_common::secrets::SecretsProvider>>>>,
 
     /// Registered ServiceLinkService for live service link catalog access by dashboard
     pub(super) service_link_service:
@@ -120,14 +143,6 @@ pub struct ServiceLocatorImpl {
     /// Created during node startup from the shared KeyValueStore
     pub(super) process_group_registry: Arc<RwLock<Option<Arc<ProcessGroupRegistry>>>>,
 
-    /// Transport-agnostic actor client (WS-first with gRPC fallback, or gRPC-only before WS is registered)
-    pub(super) actor_transport_client:
-        Arc<RwLock<Option<Arc<dyn plexspaces_service_traits::ActorTransportClient>>>>,
-
-    /// Transport-agnostic node client (WS-first with gRPC fallback, or gRPC-only before WS is registered)
-    pub(super) node_transport_client:
-        Arc<RwLock<Option<Arc<dyn plexspaces_service_traits::NodeTransportClient>>>>,
-
     /// WebSocket session registry (populated by Node::start after WS listener is up)
     pub(super) ws_registry: Arc<RwLock<Option<Arc<dyn plexspaces_actor::WsRegistryTrait>>>>,
 
@@ -138,11 +153,6 @@ pub struct ServiceLocatorImpl {
     /// Node configuration (for accessing node_id, cluster_name, auth settings)
     /// Read-only after initialization, uses Mutex for one-time initialization
     pub(super) node_config: Arc<tokio::sync::Mutex<Option<plexspaces_proto::node::v1::NodeConfig>>>,
-
-    /// Security configuration (for accessing disable_auth, service_identity, etc.)
-    /// Read-only after initialization, uses Mutex for one-time initialization
-    pub(super) security_config:
-        Arc<tokio::sync::Mutex<Option<plexspaces_proto::node::v1::SecurityConfig>>>,
 
     /// Whether authentication is disabled, frozen once at node startup by
     /// [`ServiceLocatorImpl::freeze_auth_disabled`]. After that every consumer (gRPC layer,
@@ -155,9 +165,9 @@ pub struct ServiceLocatorImpl {
     pub(super) runtime_config:
         Arc<tokio::sync::Mutex<Option<plexspaces_proto::node::v1::RuntimeConfig>>>,
 
-    /// Resilient outbound HTTP client for `RuntimeConfig.service_links`.
-    pub(super) outbound_http_client:
-        Arc<RwLock<Option<Arc<dyn plexspaces_actor::OutboundHttpClient>>>>,
+    /// The node's outbound clients (peer channels, transport clients, service-link HTTP client);
+    /// built once the object registry, node registry and connection manager exist.
+    pub(super) clients_manager: Arc<RwLock<Option<Arc<plexspaces_actor::ClientsManager>>>>,
 
     /// Shutdown flag: when true, node is shutting down gracefully
     /// Components should stop accepting new requests but complete in-progress ones
@@ -166,11 +176,6 @@ pub struct ServiceLocatorImpl {
     /// Runtime tracing gate (set once after TracingControlService is created).
     pub(super) tracing_gate:
         Arc<RwLock<Option<Arc<crate::tracing_control_service::TracingControlServiceImpl>>>>,
-
-    /// Tenant-isolated durable channel repository (optional; enables mailbox persistence
-    /// when `ActorConfig.enable_persistence = true`).
-    pub(super) channel_repository:
-        Arc<RwLock<Option<Arc<dyn plexspaces_channel::ChannelRepository>>>>,
 
     /// The node's single reminder dispatcher; stopped by `shutdown_reminder_service`.
     pub(super) reminder_service: Arc<RwLock<Option<Arc<plexspaces_journaling::ReminderService>>>>,
@@ -194,38 +199,40 @@ impl ServiceLocatorImpl {
     pub fn with_clock(clock: Arc<dyn plexspaces_common::Clock>) -> Self {
         Self {
             clock,
-            services: Arc::new(RwLock::new(HashMap::new())),
+            actor_registry: Arc::new(RwLock::new(None)),
+            virtual_actor_manager: Arc::new(RwLock::new(None)),
+            facet_manager: Arc::new(RwLock::new(None)),
+            facet_registry: Arc::new(RwLock::new(None)),
+            actor_factory_impl: Arc::new(RwLock::new(None)),
+            process_group_service: Arc::new(RwLock::new(None)),
+            metrics_service: Arc::new(RwLock::new(None)),
             actor_service: Arc::new(RwLock::new(None)),
             tuplespace_factory: Arc::new(RwLock::new(None)),
             channel_service: Arc::new(RwLock::new(None)),
             journal_storage: Arc::new(RwLock::new(None)),
+            scoped_purge: Arc::new(RwLock::new(None)),
             lock_manager: Arc::new(RwLock::new(None)),
-            metrics_prometheus_renderer: Arc::new(RwLock::new(None)),
-            metrics_service_access: Arc::new(RwLock::new(None)),
             actor_factory: Arc::new(RwLock::new(None)),
             object_registry: Arc::new(RwLock::new(None)),
             application_manager: Arc::new(RwLock::new(None)),
-            behavior_registry: Arc::new(RwLock::new(None)),
+            behavior_registry: Arc::new(plexspaces_actor::behavior_factory::BehaviorRegistry::new()),
             grpc_connection_manager: Arc::new(RwLock::new(None)),
             wasm_runtime: Arc::new(RwLock::new(None)),
             elastic_pool_service: Arc::new(RwLock::new(None)),
             blob_service: Arc::new(RwLock::new(None)),
+            secrets_provider: Arc::new(RwLock::new(None)),
             service_link_service: Arc::new(RwLock::new(None)),
             node_registry: Arc::new(RwLock::new(None)),
             keyvalue_store: Arc::new(RwLock::new(None)),
             process_group_registry: Arc::new(RwLock::new(None)),
-            actor_transport_client: Arc::new(RwLock::new(None)),
-            node_transport_client: Arc::new(RwLock::new(None)),
             ws_registry: Arc::new(RwLock::new(None)),
             task_router: Arc::new(RwLock::new(None)),
             node_config: Arc::new(tokio::sync::Mutex::new(None)),
-            security_config: Arc::new(tokio::sync::Mutex::new(None)),
             auth_disabled_snapshot: Arc::new(std::sync::OnceLock::new()),
             runtime_config: Arc::new(tokio::sync::Mutex::new(None)),
-            outbound_http_client: Arc::new(RwLock::new(None)),
+            clients_manager: Arc::new(RwLock::new(None)),
             shutdown_flag: Arc::new(RwLock::new(false)),
             tracing_gate: Arc::new(RwLock::new(None)),
-            channel_repository: Arc::new(RwLock::new(None)),
             reminder_service: Arc::new(RwLock::new(None)),
         }
     }

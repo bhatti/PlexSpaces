@@ -386,7 +386,10 @@ mod tests {
                 mem_size_mib: mem,
                 ..Default::default()
             };
-            assert!(config.validate().is_err(), "mem {mem}");
+            assert!(
+                matches!(config.validate(), Err(FirecrackerError::ConfigurationError(_))),
+                "mem {mem}"
+            );
         }
         for (vcpu, mem) in [(1, 128), (32, 32768)] {
             let config = VmConfig {
@@ -402,18 +405,21 @@ mod tests {
     fn test_validate_rejects_ids_that_would_be_spliced_into_rest_paths() {
         let mut config = VmConfig::default();
         config.rootfs.drive_id = "../machine-config".to_string();
-        assert!(config.validate().is_err());
+        assert!(matches!(config.validate(), Err(FirecrackerError::InvalidId { .. })));
 
         let mut config = VmConfig::default();
         config.network_interfaces = vec![NetworkInterfaceConfig {
             iface_id: "eth0/../x".to_string(),
             ..NetworkInterfaceConfig::managed_tap()
         }];
-        assert!(config.validate().is_err());
+        assert!(matches!(config.validate(), Err(FirecrackerError::InvalidId { .. })));
 
         let mut config = VmConfig::default();
         config.network_interfaces = vec![NetworkInterfaceConfig::default_with_tap("-h".to_string())];
-        assert!(config.validate().is_err());
+        assert!(matches!(
+            config.validate(),
+            Err(FirecrackerError::ConfigurationError(_))
+        ));
     }
 
     #[test]

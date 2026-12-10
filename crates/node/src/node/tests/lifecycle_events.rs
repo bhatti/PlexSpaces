@@ -45,7 +45,11 @@ async fn test_lifecycle_event_subscription() {
     let received = subscription.events.recv().await.unwrap();
     assert_eq!(received.actor_id, "test-actor@test-node");
     assert_eq!(received.tenant_id, "tenant-a");
-    assert!(subscription.events.try_recv().is_err(), "the other tenant's event was filtered");
+    assert_eq!(
+        subscription.events.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
+        "the other tenant's event was filtered"
+    );
 }
 
 #[tokio::test]
@@ -146,7 +150,7 @@ async fn test_stats_tracking() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // active_actors is only updated when actors are spawned via ActorFactory, not when registered
     // So we check that the actor is registered instead

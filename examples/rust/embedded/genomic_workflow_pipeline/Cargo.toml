@@ -8,7 +8,8 @@ edition = "2021"
 
 [dependencies]
 # PlexSpaces workflow orchestration - THE KEY DEPENDENCY
-plexspaces-workflow = { path = "../../../../crates/workflow" }
+# `test-support` for the simulated step dispatcher: the pipeline steps are `action` simulations
+plexspaces-workflow = { path = "../../../../crates/workflow", features = ["test-support"] }
 plexspaces-actor = { path = "../../../../crates/actor" }
 plexspaces-application = { path = "../../../../crates/application" }
 plexspaces-node = { path = "../../../../crates/node" }

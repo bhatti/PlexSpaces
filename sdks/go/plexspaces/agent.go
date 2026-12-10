@@ -40,10 +40,7 @@
 
 package plexspaces
 
-import (
-	"fmt"
-	"time"
-)
+import "time"
 
 // ========================================================================
 // AgentStepKind constants
@@ -199,7 +196,6 @@ type AgentLoop struct {
 	trajectory     AgentTrajectory
 	iterationCount int
 	isSuspended    bool
-	stepCounter    uint64
 }
 
 // NewAgentLoop creates a new AgentLoop with the given actorID and config.
@@ -209,7 +205,7 @@ func NewAgentLoop(actorID string, cfg AgentConfig) *AgentLoop {
 	return &AgentLoop{
 		config: cfg,
 		trajectory: AgentTrajectory{
-			TrajectoryID: newID(),
+			TrajectoryID: newULID(),
 			AgentActorID: actorID,
 			EvalRunID:    cfg.EvalRunID,
 			ScenarioID:   cfg.ScenarioID,
@@ -329,7 +325,7 @@ func (a *AgentLoop) recordStep(
 	start := nowMs()
 	end := nowMs()
 	step := AgentStep{
-		StepID:        a.nextStepID(),
+		StepID:        newULID(),
 		Kind:          AgentStepKind(kind),
 		Method:        method,
 		Input:         input,
@@ -353,17 +349,4 @@ func (a *AgentLoop) recordStep(
 // nowMs returns the current Unix epoch time in milliseconds.
 func nowMs() int64 {
 	return time.Now().UnixMilli()
-}
-
-// newID generates a unique ID for a step or trajectory.
-// Uses a combination of the current nanosecond timestamp and a per-instance
-// counter to guarantee uniqueness without global state.
-func newID() string {
-	return fmt.Sprintf("%016x", time.Now().UnixNano())
-}
-
-// nextStepID increments the per-instance counter and returns a unique ID.
-func (a *AgentLoop) nextStepID() string {
-	a.stepCounter++
-	return fmt.Sprintf("%016x%08x", time.Now().UnixNano(), a.stepCounter)
 }

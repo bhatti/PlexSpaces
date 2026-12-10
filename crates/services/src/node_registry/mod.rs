@@ -57,13 +57,9 @@ mod trait_impl;
 #[cfg(test)]
 mod tests;
 
-pub use config::NodeRegistryConfig;
-pub use lookup::list_registered_nodes;
-pub use ownership::{
-    is_thin_node_id, thin_node_address, thin_node_id, THIN_NODE_ID_PREFIX,
-};
+pub use config::NodeRegistryRuntimeConfig;
 pub use registry::NodeRegistry;
-pub use swim::{ExponentialBackoff, NodeState, SwimConfig, SwimMember, SwimProtocol};
+pub use swim::{ExponentialBackoff, NodeState, SwimRuntimeConfig, SwimMember, SwimProtocol};
 
 pub(crate) use config::{SWIM_NODE_TYPE_KEY, SWIM_NODE_TYPE_THIN};
 pub(crate) use ownership::context_owns_node;

@@ -309,12 +309,12 @@ use super::*;
     }
 
     // ============================================================
-    // MembershipUpdate Tests
+    // QueuedMembershipUpdate Tests
     // ============================================================
 
     #[test]
     fn test_membership_update_creation() {
-        let update = MembershipUpdate::new("node-1".to_string(), NodeState::Alive, 5);
+        let update = QueuedMembershipUpdate::new("node-1".to_string(), NodeState::Alive, 5);
 
         assert_eq!(update.node_id, "node-1");
         assert_eq!(update.state, NodeState::Alive);
@@ -325,7 +325,7 @@ use super::*;
 
     #[test]
     fn test_membership_update_with_address() {
-        let update = MembershipUpdate::new("node-1".to_string(), NodeState::Alive, 5)
+        let update = QueuedMembershipUpdate::new("node-1".to_string(), NodeState::Alive, 5)
             .with_address("localhost:8001".to_string());
 
         assert_eq!(update.address, Some("localhost:8001".to_string()));
@@ -333,7 +333,7 @@ use super::*;
 
     #[test]
     fn test_membership_update_should_drop() {
-        let mut update = MembershipUpdate::new("node-1".to_string(), NodeState::Alive, 0);
+        let mut update = QueuedMembershipUpdate::new("node-1".to_string(), NodeState::Alive, 0);
 
         assert!(!update.should_drop(5));
 
@@ -346,18 +346,18 @@ use super::*;
 
     #[test]
     fn test_membership_update_age() {
-        let update = MembershipUpdate::new("node-1".to_string(), NodeState::Alive, 0);
+        let update = QueuedMembershipUpdate::new("node-1".to_string(), NodeState::Alive, 0);
         let age = update.age();
         assert!(age < Duration::from_secs(1));
     }
 
     // ============================================================
-    // SwimConfig Tests
+    // SwimRuntimeConfig Tests
     // ============================================================
 
     #[test]
     fn test_config_suspicion_timeout_scales_with_cluster() {
-        let config = SwimConfig::default();
+        let config = SwimRuntimeConfig::default();
 
         let timeout_10 = config.suspicion_timeout(10);
         let timeout_100 = config.suspicion_timeout(100);
@@ -370,7 +370,7 @@ use super::*;
 
     #[test]
     fn test_config_suspicion_timeout_bounded() {
-        let config = SwimConfig {
+        let config = SwimRuntimeConfig {
             suspicion_min: Duration::from_secs(1),
             suspicion_max: Duration::from_secs(10),
             ..Default::default()
@@ -387,7 +387,7 @@ use super::*;
 
     #[test]
     fn test_config_effective_broadcast_limit() {
-        let config = SwimConfig::default();
+        let config = SwimRuntimeConfig::default();
 
         let limit_10 = config.effective_broadcast_limit(10);
         let limit_100 = config.effective_broadcast_limit(100);
@@ -398,7 +398,7 @@ use super::*;
 
     #[test]
     fn test_config_default_values() {
-        let config = SwimConfig::default();
+        let config = SwimRuntimeConfig::default();
 
         assert_eq!(config.protocol_period, Duration::from_secs(1));
         assert_eq!(config.probe_timeout, Duration::from_millis(500));
@@ -448,7 +448,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         assert_eq!(protocol.local_node_id(), "local-node");
@@ -459,11 +459,24 @@ use super::*;
     }
 
     #[tokio::test]
+    async fn membership_changes_wake_subscribers() {
+        let protocol = SwimProtocol::new("local".into(), "localhost:1".into(), SwimRuntimeConfig::default());
+        protocol.process_alive("peer", 0, "localhost:2").await;
+        let mut changes = protocol.subscribe_changes();
+
+        protocol.declare_dead("peer").await;
+        changes.changed().await.expect("declare_dead must wake the subscriber");
+
+        protocol.remove_member_silently("peer").await;
+        changes.changed().await.expect("removal must wake the subscriber");
+    }
+
+    #[tokio::test]
     async fn test_protocol_start_stop() {
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         assert!(!protocol.is_running());
@@ -478,7 +491,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let member = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
@@ -494,7 +507,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let mut member1 = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
@@ -514,7 +527,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let member1 = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
@@ -541,7 +554,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let member1 = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
@@ -562,7 +575,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let member = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
@@ -579,7 +592,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let member = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
@@ -596,7 +609,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let member = SwimMember::new("_unknown_seed".to_string(), "localhost:8001".to_string());
@@ -612,7 +625,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let initial_incarnation = protocol.local_incarnation();
@@ -628,7 +641,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         protocol.process_alive("node-1", 5, "localhost:8001").await;
@@ -639,11 +652,70 @@ use super::*;
     }
 
     #[tokio::test]
+    async fn a_remote_member_with_a_thin_id_is_refused_by_gossip() {
+        let protocol = SwimProtocol::new(
+            "local-node".to_string(),
+            "localhost:8000".to_string(),
+            SwimRuntimeConfig::default(),
+        );
+        let thin_id = plexspaces_common::thin_node_id("acme", "c1");
+
+        protocol.process_alive(&thin_id, 1, "evil.example:9").await;
+
+        assert!(protocol.get_member(&thin_id).await.is_none());
+    }
+
+    #[test]
+    fn every_refused_thin_gossip_entry_is_counted_and_a_regular_id_is_not() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let thin_id = plexspaces_common::thin_node_id("acme", "c1");
+
+        let refused = metrics::with_local_recorder(&recorder, || {
+            [
+                SwimProtocol::refuse_gossiped_thin(&thin_id),
+                SwimProtocol::refuse_gossiped_thin(&thin_id),
+                SwimProtocol::refuse_gossiped_thin("node-1"),
+            ]
+        });
+
+        assert_eq!(refused, [true, true, false]);
+        let counted = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, ..)| key.key().name() == metric_keys::METRIC_GOSSIPED_THIN_REFUSED)
+            .map(|(_, _, _, value)| value);
+        assert_eq!(counted, Some(DebugValue::Counter(2)));
+    }
+
+    #[tokio::test]
+    async fn gossip_never_rewrites_or_removes_an_existing_thin_member() {
+        let protocol = SwimProtocol::new(
+            "local-node".to_string(),
+            "localhost:8000".to_string(),
+            SwimRuntimeConfig::default(),
+        );
+        let thin_id = plexspaces_common::thin_node_id("acme", "c1");
+        let local = SwimMember::new(thin_id.clone(), "ws://local".to_string());
+        protocol.upsert_member(local).await;
+
+        protocol.process_alive(&thin_id, 9, "evil.example:9").await;
+        protocol.process_suspect(&thin_id, 9).await;
+
+        let kept = protocol.get_member(&thin_id).await.unwrap();
+        assert_eq!(kept.address, "ws://local");
+        assert_eq!(kept.state, NodeState::Alive);
+        assert_eq!(kept.incarnation, 0);
+    }
+
+    #[tokio::test]
     async fn test_protocol_select_probe_target() {
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         // No members - should return None
@@ -664,7 +736,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         // Add multiple members
@@ -688,7 +760,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let member = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
@@ -700,60 +772,11 @@ use super::*;
     }
 
     #[tokio::test]
-    async fn test_protocol_apply_updates() {
-        let protocol = SwimProtocol::new(
-            "local-node".to_string(),
-            "localhost:8000".to_string(),
-            SwimConfig::default(),
-        );
-
-        let updates = vec![
-            MembershipUpdate::new("node-1".to_string(), NodeState::Alive, 5)
-                .with_address("localhost:8001".to_string()),
-        ];
-
-        protocol.apply_updates(updates).await;
-
-        let member = protocol.get_member("node-1").await;
-        assert!(member.is_some());
-        assert_eq!(member.unwrap().incarnation, 5);
-    }
-
-    #[tokio::test]
-    async fn test_protocol_full_state_sync() {
-        let protocol1 = SwimProtocol::new(
-            "node-1".to_string(),
-            "localhost:8001".to_string(),
-            SwimConfig::default(),
-        );
-
-        let protocol2 = SwimProtocol::new(
-            "node-2".to_string(),
-            "localhost:8002".to_string(),
-            SwimConfig::default(),
-        );
-
-        // Protocol1 knows about node-3
-        let member3 = SwimMember::new("node-3".to_string(), "localhost:8003".to_string());
-        protocol1.upsert_member(member3).await;
-
-        // Get full state from protocol1
-        let state = protocol1.get_full_state().await;
-
-        // Merge into protocol2
-        protocol2.merge_full_state(state).await;
-
-        // Protocol2 should now know about node-3
-        let member = protocol2.get_member("node-3").await;
-        assert!(member.is_some());
-    }
-
-    #[tokio::test]
     async fn test_protocol_cluster_size() {
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         // Initially just self
@@ -776,7 +799,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let member = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
@@ -793,7 +816,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         protocol.record_direct_ping(true, Duration::from_millis(10));
@@ -814,7 +837,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         // Operations on empty cluster should not panic
@@ -829,7 +852,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let member = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
@@ -845,7 +868,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let mut member = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
@@ -865,7 +888,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let member = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
@@ -892,7 +915,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let member = SwimMember::new("node-1".to_string(), "localhost:8001".to_string());
@@ -909,7 +932,7 @@ use super::*;
         let protocol = SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         );
 
         let self_member = SwimMember::new("local-node".to_string(), "localhost:8000".to_string());
@@ -925,7 +948,7 @@ use super::*;
         let protocol = Arc::new(SwimProtocol::new(
             "local-node".to_string(),
             "localhost:8000".to_string(),
-            SwimConfig::default(),
+            SwimRuntimeConfig::default(),
         ));
 
         let mut handles = Vec::new();
@@ -953,7 +976,7 @@ use super::*;
 
     #[tokio::test]
     async fn test_reap_timing() {
-        let config = SwimConfig {
+        let config = SwimRuntimeConfig {
             dead_node_reap_timeout: Duration::from_secs(30),
             ..Default::default()
         };
@@ -986,7 +1009,7 @@ use super::*;
 
     #[tokio::test]
     async fn thin_nodes_excluded_from_indirect_targets() {
-        let config = SwimConfig {
+        let config = SwimRuntimeConfig {
             indirect_ping_nodes: 3,
             ..Default::default()
         };
@@ -1020,7 +1043,7 @@ use super::*;
 
     #[tokio::test]
     async fn full_nodes_included_in_indirect_targets() {
-        let config = SwimConfig {
+        let config = SwimRuntimeConfig {
             indirect_ping_nodes: 5,
             ..Default::default()
         };

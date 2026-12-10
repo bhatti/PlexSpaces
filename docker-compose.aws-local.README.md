@@ -99,7 +99,7 @@ aws s3 ls \
 ## Running Tests
 
 The DynamoDB integration tests are `#[ignore]`d and are run with `--ignored`. The shared test
-helpers (`plexspaces_common::test_helpers`) read the endpoint from `DYNAMODB_ENDPOINT_URL`
+helpers (`plexspaces_test_utils::service_guards`) read the endpoint from `DYNAMODB_ENDPOINT_URL`
 (default `http://localhost:8000`) and default the region and the dummy credentials.
 
 ### Workflow storage (DynamoDB)

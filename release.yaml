@@ -25,9 +25,8 @@ runtime:
   grpc:
     enabled: true
     address: 0.0.0.0:8091
-    max_connections: 100
+    max_connections: 10000
     keepalive_interval_seconds: 30
-    middleware: []
     # Optional wire compression (default off). Roll out as accept_only on every node first,
     # then enabled. See docs/installation.md#grpc-compression.
     # compression:

@@ -228,7 +228,6 @@ async fn test_register_virtual_actor_type_empty_actor_type() {
         ))
         .await;
 
-    assert!(result.is_err());
     match result.unwrap_err() {
         VirtualActorError::ActivationFailed(_) => {}
         _ => panic!("Expected ActivationFailed error"),
@@ -366,7 +365,6 @@ async fn test_register_virtual_actor_empty_actor_type() {
         )
         .await;
 
-    assert!(result.is_err());
     match result.unwrap_err() {
         VirtualActorError::ActivationFailed(_) => {}
         _ => panic!("Expected ActivationFailed error"),

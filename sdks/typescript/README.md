@@ -14,12 +14,12 @@ npm run build
 
 Proto-shaped SDK types live in **`src/proto.ts`** and keep canonical proto field names even when generated files are not present yet. When you run **`make proto`** or **`make proto-typescript`**, richer generated models can be added on top, but application code can already stay proto-first at the SDK boundary.
 
-The SDK now supports decorator-based authoring metadata in addition to the existing base classes:
+The SDK supports decorator-based authoring metadata in addition to the base classes:
 
 - `@actor`
 - `@gen_server_actor`
 - `@event_actor`
-- `@fsm_actor` / `@fsm_actor({ states: [...], initial: "..." })` — FSM actor with optional state list and initial state
+- `@fsm_actor` / `@fsm_actor({ states: [...], initial: "..." })` — FSM actor with optional state list and initial state; a class-based actor may instead declare static `FSM_STATES` / `FSM_INITIAL`, recorded the same way
 - `@workflow_actor`
 - `@run_handler`
 - `@signal_handler("name")`
@@ -113,7 +113,7 @@ The TypeScript SDK works seamlessly with virtual actors - no code changes needed
   Optional. Called from `init()` with parsed config JSON.
 
 - **Handlers**  
-  Implement `on<Op>(payload)` for each message op (e.g. `onDeposit`, `onBalance`). The runtime calls `handle(from, msgType, payloadJson)` and the base class dispatches by `payload.op` (or `payload`) to `on` + capitalized op name. Return a JSON-serializable value; the base class serializes it (or `"ERROR:..."` on throw).
+  Implement `on<Op>(payload)` for each message op (e.g. `onDeposit`, `onBalance`). The runtime calls `handle(from, msgType, payloadJson)` and the base class takes the op from `payload.message_type`, else `payload.op`, else `payload.msg_type`, else `msgType`, and calls the `@handler("op")` method for it or else the `on` + capitalized op method. Return a JSON-serializable value; the base class serializes it (or `"ERROR:..."` on throw).
 
 - **`protected state: TState`**  
   Current state; read/write in handlers.
@@ -146,6 +146,29 @@ The SDK automatically handles logging via `host.log()` for error reporting and o
 
 **Note**: The SDK uses `host.log()` internally for error logging. For custom logging in your actors, you can import and use host functions directly using the virtual import pattern (future enhancement: SDK may provide helper methods).
 
+### Durability (`host.durability`)
+
+The actor's own durable event log and replay-safe side effects (WIT `host-durability`). Host
+errors keep their stable prefixes (`not-configured`, `invalid-argument`, `limit-exceeded`,
+`conflict`, `storage`, `side-effect-failed`, `side-effect-diverged`) and are thrown as `Error`
+with the host's text unchanged. Sequences are `number` (a value past 2^53 throws).
+
+| Method | Purpose |
+|--------|---------|
+| `append(eventType, data)` / `appendBatch(events)` | Journal one event / up to 100 atomically; returns the last sequence (no-op while replaying) |
+| `read(fromSequence, limit)` | One page as `JournalReadResponse` (`events`, `nextSequence`; 0 = end) |
+| `lastSequence()` / `compact(through)` | Newest sequence (0 = empty) / delete through a sequence, returns the count |
+| `isReplaying()` | True while the journal is replayed after a crash |
+| `sideEffectLookup` / `sideEffectRecord` / `sideEffectRecordFailure` | The two-phase side-effect calls |
+| `runSideEffect(name, fn)` | Runs `fn` at most once across replays (lookup, run, record) |
+
+```typescript
+const receipt = host.durability.runSideEffect("charge", () => chargeCard()); // Uint8Array
+const page = host.durability.read(1, 100);
+```
+
+See [docs/sdk.md](../../docs/sdk.md) for the replay semantics.
+
 ### Tier 1 Ergonomics Helpers
 
 Convenience wrappers on the `host` singleton and `EventLog` class.
@@ -159,8 +182,8 @@ const routerIdStrict: string = host.processGroups.firstOrThrow("svc:llm_router")
 
 // KV JSON helpers
 interface Task { seq: number; kind: string; }
-host.kvPutJson("task:1", { seq: 1, kind: "summarize" });
-const task: Task | null = host.kvGetJson<Task>("task:1");
+host.kv.putJson("task:1", { seq: 1, kind: "summarize" });
+const task: Task | null = host.kv.getJson<Task>("task:1");
 
 // Metrics (errors swallowed)
 host.incrCounter("my-app", "requests_processed");

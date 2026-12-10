@@ -47,19 +47,28 @@ fn test_config_validation_s3_success() {
 #[test]
 fn test_config_validation_invalid_backend() {
     let config = make_config("invalid", "test", "", "");
-    assert!(config.validate().is_err());
+    assert_eq!(
+        config.validate().unwrap_err().to_string(),
+        "Configuration error: Invalid backend: invalid"
+    );
 }
 
 #[test]
 fn test_config_validation_empty_bucket_for_s3() {
     let config = make_config("s3", "", "", "us-east-1");
-    assert!(config.validate().is_err());
+    assert_eq!(
+        config.validate().unwrap_err().to_string(),
+        "Configuration error: bucket is required"
+    );
 }
 
 #[test]
 fn test_config_validation_s3_no_region() {
     let config = make_config("s3", "test", "", "");
-    assert!(config.validate().is_err());
+    assert_eq!(
+        config.validate().unwrap_err().to_string(),
+        "Configuration error: region is required for S3 backend"
+    );
 }
 
 #[test]

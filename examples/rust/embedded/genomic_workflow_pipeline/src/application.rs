@@ -54,7 +54,8 @@ impl Application for GenomicsPipelineApplication {
         Ok(())
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    /// Waits for nothing, so `_limit` has nothing to bound.
+    async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
         info!("GenomicsPipelineApplication '{}' stopping...", self.name());
         info!("GenomicsPipelineApplication '{}' stopped.", self.name());
         Ok(())

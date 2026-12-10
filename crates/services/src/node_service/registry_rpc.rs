@@ -124,7 +124,7 @@ impl NodeServiceImpl {
         node_registry
             .unregister_node(&ctx, &req.node_id)
             .await
-            .map_err(|e| Status::internal(format!("Failed to unregister: {}", e)))?;
+            .map_err(|e| crate::internal_failure::internal_failure("unregister node", &e))?;
 
         info!("Unregistered node: {}", req.node_id);
 
@@ -148,16 +148,13 @@ impl NodeServiceImpl {
         } else {
             Some(req.cluster.as_str())
         };
-        let page_size = if req.page_size > 0 {
-            req.page_size as u32
-        } else {
-            100
-        };
+        let page_size = plexspaces_common::clamp_page_size(req.page_size)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
         let (nodes, next_token) = node_registry
-            .list_nodes(&ctx, cluster, page_size, &req.page_token)
+            .list_nodes(&ctx, cluster, page_size as u32, &req.page_token)
             .await
-            .map_err(|e| Status::internal(format!("Failed to list nodes: {}", e)))?;
+            .map_err(|e| crate::internal_failure::internal_failure("list nodes", &e))?;
 
         let total_count = nodes.len() as i32;
         Ok(Response::new(ListConnectedNodesResponse {
@@ -191,8 +188,8 @@ impl NodeServiceImpl {
             let mut page_token = String::new();
             loop {
                 let cluster_ref = cluster_clone.as_deref();
-                let (nodes, next_token) = node_registry.list_nodes(&ctx_clone, cluster_ref, 100, &page_token).await
-                    .map_err(|e| Status::internal(format!("Failed to list nodes: {}", e)))?;
+                let (nodes, next_token) = node_registry.list_nodes(&ctx_clone, cluster_ref, plexspaces_common::DEFAULT_PAGE_SIZE as u32, &page_token).await
+                    .map_err(|e| crate::internal_failure::internal_failure("list nodes", &e))?;
 
                 for node in nodes {
                     yield node;
@@ -222,7 +219,7 @@ impl NodeServiceImpl {
         node_registry
             .send_heartbeat(&ctx, &req.node_id, req.capacity)
             .await
-            .map_err(|e| Status::internal(format!("Failed to send heartbeat: {}", e)))?;
+            .map_err(|e| crate::internal_failure::internal_failure("send heartbeat", &e))?;
 
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)

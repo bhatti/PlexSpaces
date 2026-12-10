@@ -16,227 +16,90 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! The name-keyed service registry and the helpers over its well-known entries.
 
-use super::{ServiceName, ServiceStorage, ServiceLocatorImpl};
+//! Typed registration and lookup of the node's core services (actor registry, virtual actor
+//! manager, facet manager and registry, and the concrete services the node's gRPC layer wraps).
+
+use super::ServiceLocatorImpl;
+use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
 use plexspaces_actor::facet_service_wrapper::{
     FacetManagerServiceWrapper, FacetRegistryServiceWrapper,
 };
-use plexspaces_actor::{ActorRegistry, Service, VirtualActorManager};
-use plexspaces_common::ServiceNameExt;
+use plexspaces_actor::{ActorRegistry, VirtualActorManager};
 use std::sync::Arc;
 
+use crate::metrics_service::MetricsServiceImpl;
+use crate::process_group_service::ProcessGroupServiceImpl;
+
 impl ServiceLocatorImpl {
-    /// Register a service by name
-    ///
-    /// ## Arguments
-    /// * `service_name` - String name for the service (must match when retrieving)
-    /// * `service` - Service to register (must implement `Service` trait)
-    ///
-    /// ## TypeId Consistency Requirement
-    /// **IMPORTANT**: Services must be registered and retrieved using the **same import path**
-    /// to ensure TypeId consistency. See `get_service_by_name()` documentation for details.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let actor_registry = Arc::new(ActorRegistry::new(node_id, object_registry, metric_scope_admission));
-    /// service_locator.register_service_by_name("ActorRegistry", actor_registry).await;
-    /// ```
-    pub async fn register_service_by_name<T: Service + 'static>(
-        &self,
-        service_name: impl Into<String>,
-        service: Arc<T>,
-    ) {
-        let name = service_name.into();
-        let mut services = self.services.write().await;
-        // Store with type name information for TypeId-independent extraction
-        // Note: The standard downcast method still uses TypeId, so import paths must be consistent
-        let storage = ServiceStorage::new(service);
-        services.insert(name, storage);
-    }
-
-    /// Register a service using its default service name
-    ///
-    /// ## Arguments
-    /// * `service` - Service to register (must implement `Service` trait)
-    ///
-    /// ## Note
-    /// Uses the service's `service_name()` method to determine the registration name.
-    /// For explicit control, use `register_service_by_name()` instead.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let actor_registry = Arc::new(ActorRegistry::new(node_id, object_registry, metric_scope_admission));
-    /// service_locator.register_service(actor_registry).await;
-    /// ```
-    pub async fn register_service<T: Service + 'static>(&self, service: Arc<T>) {
-        let service_name = service.service_name();
-        self.register_service_by_name(service_name, service).await;
-    }
-
-    /// Get a registered service by name
-    ///
-    /// ## Arguments
-    /// * `service_name` - String name of the service to retrieve
-    /// * Type parameter `T` - Service type to retrieve
-    ///
-    /// ## Returns
-    /// `Some(Arc<T>)` if service is registered with the given name, `None` otherwise
-    ///
-    /// ## TypeId Consistency Requirement
-    /// **IMPORTANT**: Services must be registered and retrieved using the **same import path**
-    /// to ensure TypeId consistency. Rust's `TypeId` can differ for the same type when accessed
-    /// through different import paths (e.g., `crate::T` vs `external_crate::T`), even though
-    /// they resolve to the same concrete type.
-    ///
-    /// The ServiceLocator uses string-based registration (bypassing TypeId for lookup) and type
-    /// name verification (bypassing TypeId for verification), but the final extraction uses the
-    /// standard `downcast` method which requires TypeId matching.
-    ///
-    /// **Best Practice**:
-    /// - Use the external crate name (e.g., `plexspaces_actor::ActorFactoryImpl`) when possible
-    /// - Avoid using `crate::` from within the defining crate when registering/retrieving services
-    /// - If you must use `crate::`, ensure the registration also uses `crate::` (only possible within the same crate)
-    ///
-    /// **Example**:
-    /// ```rust,ignore
-    /// // ✅ Correct: Use helper methods for common services
-    /// let factory: Arc<dyn ActorFactory> = plexspaces_actor::get_actor_factory(&service_locator).await?;
-    /// let registry: Arc<ActorRegistry> = service_locator.actor_registry().await?;
-    ///
-    /// // For less common services, use get_service_by_name with ServiceName constants
-    /// use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
-    /// service_locator.register_service_by_name(ServiceName::ServiceNameActorFactoryImpl.as_str(), factory).await;
-    /// let factory: Arc<ActorFactoryImpl> = service_locator.get_service_by_name(ServiceName::ServiceNameActorFactoryImpl.as_str()).await?;
-    ///
-    /// // ⚠️ May fail: Different import paths (TypeId mismatch)
-    /// // Registration uses external crate name, retrieval uses crate::
-    /// use plexspaces_actor::actor_factory_impl::ActorFactoryImpl; // Registration
-    /// use crate::actor_factory_impl::ActorFactoryImpl; // Retrieval - TypeId may differ!
-    /// ```
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let actor_registry: Arc<ActorRegistry> = service_locator.get_service_by_name("ActorRegistry").await
-    ///     .ok_or("ActorRegistry not registered")?;
-    /// ```
-    pub async fn get_service_by_name<T: Service + 'static>(
-        &self,
-        service_name: impl Into<String>,
-    ) -> Option<Arc<T>> {
-        let name = service_name.into();
-        let services = self.services.read().await;
-        services.get(&name).and_then(|storage| {
-            // Use type name matching first, then standard downcast
-            // The type name check bypasses TypeId for verification, but downcast still uses TypeId
-            // This works when TypeIds match (same import path) but may fail for different import paths
-            // See documentation above for TypeId consistency requirements
-            storage.try_extract::<T>()
-        })
-    }
-
-    /// Get a registered service using its default service name
-    ///
-    /// ## Arguments
-    /// * Type parameter `T` - Service type to retrieve
-    ///
-    /// ## Returns
-    /// `Some(Arc<T>)` if service is registered, `None` otherwise
-    ///
-    /// ## Note
-    /// Uses the service's `service_name()` method to determine the lookup name.
-    /// For explicit control, use `get_service_by_name()` instead.
-    ///
-    /// ## TypeId Consistency Requirement
-    /// **IMPORTANT**: See `get_service_by_name()` documentation for TypeId consistency requirements.
-    /// Services must be registered and retrieved using the same import path.
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// // Prefer using helper methods for common services
-    /// let actor_registry: Arc<ActorRegistry> = service_locator.actor_registry().await
-    ///     .ok_or("ActorRegistry not registered")?;
-    ///
-    /// // For less common services, use get_service() or get_service_by_name()
-    /// let registry: Arc<ReplyWaiterRegistry> = service_locator.get_service().await
-    ///     .ok_or("ReplyWaiterRegistry not registered")?;
-    /// ```
-    pub async fn get_service<T: Service + 'static>(&self) -> Option<Arc<T>> {
-        // Use type_name as the service name (default implementation)
-        // NOTE: This may fail if the service was registered with a different import path
-        // due to TypeId mismatch. Use get_service_by_name() with explicit service names for better control.
-        let service_name = std::any::type_name::<T>().to_string();
-        self.get_service_by_name::<T>(service_name).await
-    }
-
-    /// Get ActorRegistry service
-    ///
-    /// ## Returns
-    /// `Some(Arc<ActorRegistry>)` if registered, `None` otherwise
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let registry = service_locator.actor_registry().await?;
-    /// ```
+    /// Returns the actor registry, or `None` before it is registered.
     pub async fn actor_registry(&self) -> Option<Arc<ActorRegistry>> {
-        self.get_service_by_name::<ActorRegistry>(ServiceName::ServiceNameActorRegistry.as_str())
-            .await
+        self.actor_registry.read().await.clone()
     }
 
-    /// Register ActorRegistry service
-    ///
-    /// ## Arguments
-    /// * `registry` - The ActorRegistry to register
+    /// Registers the actor registry.
     pub async fn register_actor_registry(&self, registry: Arc<ActorRegistry>) {
-        self.register_service_by_name(ServiceName::ServiceNameActorRegistry.as_str(), registry)
-            .await;
+        *self.actor_registry.write().await = Some(registry);
     }
 
-    /// Get VirtualActorManager service
-    ///
-    /// ## Returns
-    /// `Some(Arc<VirtualActorManager>)` if registered, `None` otherwise
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let manager = service_locator.virtual_actor_manager().await?;
-    /// ```
+    /// Returns the virtual actor manager, or `None` before it is registered.
     pub async fn virtual_actor_manager(&self) -> Option<Arc<VirtualActorManager>> {
-        self.get_service_by_name::<VirtualActorManager>(
-            ServiceName::ServiceNameVirtualActorManager.as_str(),
-        )
-        .await
+        self.virtual_actor_manager.read().await.clone()
     }
 
-    /// Get FacetManager service wrapper
-    ///
-    /// ## Returns
-    /// `Some(Arc<FacetManagerServiceWrapper>)` if registered, `None` otherwise
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let facet_manager = service_locator.facet_manager().await?;
-    /// ```
+    /// Registers the virtual actor manager.
+    pub async fn register_virtual_actor_manager(&self, manager: Arc<VirtualActorManager>) {
+        *self.virtual_actor_manager.write().await = Some(manager);
+    }
+
+    /// Returns the facet manager wrapper, or `None` before it is registered.
     pub async fn facet_manager(&self) -> Option<Arc<FacetManagerServiceWrapper>> {
-        self.get_service_by_name::<FacetManagerServiceWrapper>(
-            ServiceName::ServiceNameFacetManager.as_str(),
-        )
-        .await
+        self.facet_manager.read().await.clone()
     }
 
-    /// Get FacetRegistry service wrapper
-    ///
-    /// ## Returns
-    /// `Some(Arc<FacetRegistryServiceWrapper>)` if registered, `None` otherwise
-    ///
-    /// ## Example
-    /// ```rust,ignore
-    /// let facet_registry = service_locator.facet_registry().await?;
-    /// ```
+    /// Registers the facet manager wrapper.
+    pub async fn register_facet_manager(&self, service: Arc<FacetManagerServiceWrapper>) {
+        *self.facet_manager.write().await = Some(service);
+    }
+
+    /// Returns the facet registry wrapper, or `None` before it is registered.
     pub async fn facet_registry(&self) -> Option<Arc<FacetRegistryServiceWrapper>> {
-        self.get_service_by_name::<FacetRegistryServiceWrapper>(
-            ServiceName::ServiceNameFacetRegistry.as_str(),
-        )
-        .await
+        self.facet_registry.read().await.clone()
+    }
+
+    /// Registers the facet registry wrapper.
+    pub async fn register_facet_registry(&self, service: Arc<FacetRegistryServiceWrapper>) {
+        *self.facet_registry.write().await = Some(service);
+    }
+
+    /// Returns the concrete actor factory, for the `ActorFactoryImpl`-only
+    /// `spawn_built_actor_impl`. Use `get_actor_factory` everywhere else.
+    pub async fn actor_factory_impl(&self) -> Option<Arc<ActorFactoryImpl>> {
+        self.actor_factory_impl.read().await.clone()
+    }
+
+    /// Registers the concrete actor factory.
+    pub async fn register_actor_factory_impl(&self, factory: Arc<ActorFactoryImpl>) {
+        *self.actor_factory_impl.write().await = Some(factory);
+    }
+
+    /// Returns the process-group service the node's gRPC layer wraps.
+    pub async fn process_group_service(&self) -> Option<Arc<ProcessGroupServiceImpl>> {
+        self.process_group_service.read().await.clone()
+    }
+
+    /// Registers the process-group service.
+    pub async fn register_process_group_service(&self, service: Arc<ProcessGroupServiceImpl>) {
+        *self.process_group_service.write().await = Some(service);
+    }
+
+    /// Returns the node's metrics service the gRPC layer wraps.
+    pub async fn metrics_service(&self) -> Option<Arc<MetricsServiceImpl>> {
+        self.metrics_service.read().await.clone()
+    }
+
+    /// Registers the node's metrics service.
+    pub async fn register_metrics_service(&self, service: Arc<MetricsServiceImpl>) {
+        *self.metrics_service.write().await = Some(service);
     }
 }

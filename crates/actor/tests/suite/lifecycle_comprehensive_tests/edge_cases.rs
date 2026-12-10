@@ -66,7 +66,8 @@ async fn test_terminate_not_called_if_init_fails() {
     .await;
 
     let result = actor.start().await;
-    assert!(result.is_err(), "Actor start should fail");
+    let error = result.expect_err("Actor start should fail");
+    assert!(matches!(&error, ActorError::InvalidState(m) if m == "init failed"), "{error:?}");
 
     // terminate() should NOT be called if init() fails
     assert!(

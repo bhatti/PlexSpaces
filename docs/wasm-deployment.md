@@ -45,7 +45,6 @@ zip -j /tmp/my-app.zip my_actor.wasm app-config.toml
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=my-app" \
-  -F "name=my-app" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/my-app.zip"
 ```
@@ -148,15 +147,14 @@ Memory bound: each of the 4 deploys holds its input zip (up to the 200 MiB body 
 
 **Fields**:
 - `application_id` (required): Unique application identifier. Only alphanumerics, hyphens, underscores and dots are allowed. It is also the application's namespace (see [Namespace](#namespace)) and the key used for undeploy and status.
-- `app_file` (required): zip (multipart file upload, max 200MB) holding a top-level `*.wasm` module, an optional `app-config.toml` and an optional `static/` directory. Create it with `zip -j app.zip my_actor.wasm app-config.toml`. The server reads only `app_file`; there is no separate config form field.
-- `name` (optional): Human-readable application name; defaults to `application_id`. Used as the application name in the default spec (below) and for the default worker's actor type.
+- `app_file` (required): zip (multipart file upload, max 200MB) holding a top-level `*.wasm` module, an optional `app-config.toml` and an optional `static/` directory. Create it with `zip -j app.zip my_actor.wasm app-config.toml`. The server reads only `application_id`, `version`, `behavior_kind` and `app_file`; any other form field, including `name`, is ignored. The deploy takes no application name: the application is its `application_id`, and the module is named from `application_id` and `version`. There is no separate config form field.
 - `version` (optional): Application version; defaults to `1.0.0`.
 - `behavior_kind` (optional): OTP-style behavior of the default worker (e.g. `GenEvent` for event-handler actors; logs show `EventHandler`). It only applies when the default spec is generated.
 
 **ApplicationSpec source**:
-- **With `app-config.toml` in the zip**: the spec (supervisor tree, `seed_nodes`, `[[required_service_links]]`, ...) comes from that file, parsed with `name` as the application name; `version` falls back to the form `version` (default `1.0.0`) when the file has none. A file that is not valid (see [app-config.toml keys](#app-configtoml-keys)) is rejected with `400 Bad Request` and the parse error. If the file defines no `[supervisor]`, the default supervisor below is added. A `tenant_id` key in the file is rejected for HTTP deploys: the tenant comes from the token. `static_mount` is ignored; static files are always served at `/apps/{application_id}/`.
-- **Without `app-config.toml`**: the spec is `create_default_application_spec(name, version, behavior_kind)` (`crates/services/src/application_service/default_spec.rs`):
-  - `name` = the form `name`, `version` = the form `version`, `description` = `"WASM application: {name}"`
+- **With `app-config.toml` in the zip**: the spec (supervisor tree, `seed_nodes`, `[[required_service_links]]`, ...) comes from that file, parsed with `application_id` as the application name; `version` falls back to the form `version` (default `1.0.0`) when the file has none. A file that is not valid (see [app-config.toml keys](#app-configtoml-keys)) is rejected with `400 Bad Request` and the parse error. If the file defines no `[supervisor]`, the default supervisor below is added. A `tenant_id` key in the file is rejected for HTTP deploys: the tenant comes from the token. `static_mount` is ignored; static files are always served at `/apps/{tenant}/{application_id}/` (the tenant is the token's).
+- **Without `app-config.toml`**: the spec is `create_default_application_spec(name, version, behavior_kind)` (`crates/services/src/application_service/default_spec.rs`), called with the `application_id` as `name`:
+  - `name` = the `application_id`, `version` = the form `version`, `description` = `"WASM application: {application_id}"`
   - type `ACTIVE`, `enabled` and `auto_start` true, graceful shutdown with a 60 second timeout
   - one supervisor, strategy `one_for_one`, `max_restarts` 5, with a single permanent child of role `worker`, named after `name`, whose actor type is `name` lower-cased with characters other than `a-z 0-9 - _` replaced by `_`, plus a `_wasm` suffix (`calculator` becomes `calculator_wasm`), and the given `behavior_kind`
   - no dependencies, no environment variables, no required service links (so `http-fetch` is refused for every link)
@@ -180,11 +178,16 @@ One parser reads the application file on every path: the HTTP deploy route, the 
 | top level | `seed_nodes` | array of strings | gRPC addresses to connect to on deploy |
 | top level | `dependencies` | array of strings | Registered applications of the same tenant that start first |
 | top level | `start_timeout_seconds` | integer >= 0 | Limit for one start; unset or 0 means the default |
-| top level | `shutdown_timeout_seconds` | integer >= 0 | Own limit for stopping the application at node shutdown; unset or 0 means the node's remaining grace period |
+| top level | `shutdown_timeout_seconds` | integer >= 0 | Own limit for stopping the application, at node shutdown AND at undeploy (an undeploy request's `timeout` wins over it, then the node's grace period applies when it is unset); unset or 0 means the node's remaining grace period at shutdown; values above 3600 are cut to 3600 |
 | top level | `env` | table of strings | Application-level environment variables |
 | top level | `supervisor` | table | Supervision tree (below) |
+| top level | `restart_policy` | table | Restart of the whole application after its tree failed (below); unset: it is marked failed and left |
 | top level | `static` | table | Static files (below); `mount` is ignored by the HTTP route |
 | top level | `required_service_links` | array of tables | Node-wide service links the guests may use via `http-fetch` |
+| top level | `allowed_namespaces` | array of strings | Extra namespaces of the application's own tenant its code may message and spawn in (see below) |
+| [restart_policy] | `max_restarts` | integer | Restarts allowed within the window; 0 (default) never restarts |
+| [restart_policy] | `window_seconds` | integer >= 0 | Sliding window the restarts are counted in; unset or 0 means 60, at most 3600 |
+| [restart_policy] | `backoff_seconds` | integer >= 0 | Wait between stop and start; unset or 0 means 1, at most 3600 |
 | [supervisor] | `strategy` | string | Default `one_for_one` |
 | [supervisor] | `max_restarts` | integer | Default 10 |
 | [supervisor] | `max_restart_window_seconds` | integer | Default 60 |
@@ -194,7 +197,7 @@ One parser reads the application file on every path: the HTTP deploy route, the 
 | [[supervisor.children]] | `actor_type` | string | Behavior class (required) |
 | [[supervisor.children]] | `role` | string | Default `worker` |
 | [[supervisor.children]] | `restart` | string | Default `permanent` |
-| [[supervisor.children]] | `shutdown_timeout_seconds` | integer | Default 5 |
+| [[supervisor.children]] | `shutdown_timeout_seconds` | integer | Unset: the supervisor's maximum graceful stop (40 s); see [Application shutdown](detailed-design.md#application-shutdown) |
 | [[supervisor.children]] | `behavior_kind` | string | OTP-style behavior (`GenServer`, `GenEvent`, `Workflow`, ...) |
 | [[supervisor.children]] | `args` | table | Passed to the actor; non-string values use their TOML text |
 | [[supervisor.children]] | `facets` | array of tables | Facets attached to the child |
@@ -205,6 +208,8 @@ One parser reads the application file on every path: the HTTP deploy route, the 
 | [[required_service_links]] | `link_name` | string | Non-empty name of a node-wide link (required) |
 | [[required_service_links]] | `policy_template` | string | Optional policy template |
 
+**`allowed_namespaces`**: deployed code runs in the application's own namespace and may send and spawn only there. List the other namespaces of the SAME tenant it must reach (`allowed_namespaces = ["shared"]`; the release YAML `applications:` entry uses the same key). Explicit names only: `*`, an empty name or an invalid name is rejected, and the tenant is never part of the grant. The extras apply to sends and spawns; links and monitors stay in the own namespace. An API deploy is refused with `PERMISSION_DENIED` for an extra the deployer's own namespace grant does not cover (a deployer cannot hand code more reach than it has); a spec the operator owns (apps directory, release YAML) may name any namespace of its tenant. A denied send reaches the guest as the fixed message `namespace is not allowed for this caller` ([polyglot](polyglot.md)). `WasmRuntimeService/DeployModule` stays TenantAdmin only and has no namespace: a module is inert until an application carries it with a grant, so the grant lives on the application. Rejected alternative: keying the module store by tenant and namespace (it duplicates identical code per scope and moves no authority).
+
 `enabled`, `auto_start`, `type` and `metadata` are release-config (YAML) settings; they are not keys of this file and are rejected as unknown. A deploy through the API or the CLI starts the application immediately, and the apps-directory loader starts every application it registers, so neither key could change anything; they only control which release-config applications the node starts at boot. Rejected alternative: accepting them as inert keys, which is the bug class the strict parser removed (a file saying `auto_start = false` that still starts).
 
 **Resource Limits**:
@@ -214,7 +219,7 @@ One parser reads the application file on every path: the HTTP deploy route, the 
 - Zero = unlimited (not recommended for untrusted code)
 
 **ApplicationSpec Usage**:
-- The ApplicationSpec is passed to `WasmApplication::new()` which implements the `Application` trait
+- The ApplicationSpec is passed to `WasmApplication::new(application_id, version, module_hash, runtime, Some(spec))`, which implements the `Application` trait; the application's name, namespace and registry key all come from `application_id`
 - Used for supervisor tree initialization (if specified in config)
 - Used for environment variables (if specified in config)
 - Follows the Erlang-style application model where applications are the unit of deployment
@@ -240,7 +245,6 @@ One parser reads the application file on every path: the HTTP deploy route, the 
 ./target/release/plexspaces deploy \
   --node localhost:8000 \
   --app-id calculator-app \
-  --name calculator \
   --version 1.0.0 \
   --wasm examples/python/apps/calculator/calculator_actor.wasm
 
@@ -249,7 +253,6 @@ zip -j /tmp/calculator-app.zip examples/python/apps/calculator/calculator_actor.
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=calculator-app" \
-  -F "name=calculator" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/calculator-app.zip"
 ```
@@ -258,21 +261,19 @@ curl -X POST http://localhost:8000/api/v1/applications/deploy \
 ```bash
 # Build Rust WASM (e.g. from nbody_wasm wasm-actors or your crate)
 cd examples/rust/embedded/nbody_wasm/wasm-actors
-cargo build --target wasm32-wasip2 --release
+./build.sh   # cargo build --target wasm32-wasip1, then wasm-tools component embed/new (see examples/rust/apps/*/build.sh)
 
 # CLI uses gRPC for small files
 ./target/release/plexspaces deploy \
   --node localhost:8000 \
   --app-id rust-app \
-  --name rust-actor \
-  --wasm target/wasm32-wasip2/release/rust_actor.wasm
+  --wasm <component>.wasm   # the componentized output of build.sh
 
 # Or use HTTP (zip the module, optionally with app-config.toml)
-zip -j /tmp/rust-app.zip target/wasm32-wasip2/release/rust_actor.wasm
+zip -j /tmp/rust-app.zip <component>.wasm   # the componentized output of build.sh
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=rust-app" \
-  -F "name=rust-actor" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/rust-app.zip"
 ```
@@ -291,7 +292,6 @@ zip -j /tmp/bank-test-ts.zip account_actor.wasm app-config.toml
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=bank-test-ts" \
-  -F "name=account" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/bank-test-ts.zip"
 ```
@@ -306,13 +306,13 @@ curl -X POST http://localhost:8000/api/v1/applications/deploy \
 ### Method 2: CLI Tool (Automatic HTTP Fallback)
 
 **Note**: CLI automatically detects file size and uses the appropriate method:
-- **Files ≤5MB**: Uses gRPC (faster, simpler)
-- **Files >5MB and ≤200MB**: Automatically uses HTTP multipart upload
-- **Files >200MB**: Returns error (optimize with wasm-opt first)
+- **Encoded request ≤5MB**: Uses gRPC (faster, simpler)
+- **Over 5MB and up to 100MB**: Automatically uses HTTP multipart upload
+- **Over 100MB**: Returns error (optimize with wasm-opt first)
 
 **CLI Configuration**: 
-- gRPC max message size: 5MB (configured to match server)
-- HTTP max file size: 200MB (same as server limit)
+- gRPC max message size: 5MB (the CLI's own rule)
+- HTTP max module size: 100MB (CLI rule; the server accepts an app zip up to 200MB)
 - Automatic fallback: CLI automatically switches to HTTP for large files
 
 **Command**:
@@ -320,7 +320,6 @@ curl -X POST http://localhost:8000/api/v1/applications/deploy \
 ./target/release/plexspaces deploy \
   --node localhost:8000 \
   --app-id calculator-app \
-  --name calculator \
   --version 1.0.0 \
   --wasm crates/wasm-runtime/tests/fixtures/calculator_actor.wasm
 ```
@@ -335,8 +334,7 @@ curl -X POST http://localhost:8000/api/v1/applications/deploy \
 ./target/release/plexspaces deploy \
   --node localhost:8000 \
   --app-id rust-counter \
-  --name counter \
-  --wasm target/wasm32-wasip2/release/counter.wasm
+  --wasm <component>.wasm   # the componentized output of build.sh
 ```
 
 **Optimized JavaScript:**
@@ -347,7 +345,6 @@ wasm-opt -Oz --strip-debug greeter.wasm -o greeter_opt.wasm
 ./target/release/plexspaces deploy \
   --node localhost:8000 \
   --app-id greeter-app \
-  --name greeter \
   --wasm greeter_opt.wasm
 ```
 
@@ -357,7 +354,6 @@ wasm-opt -Oz --strip-debug greeter.wasm -o greeter_opt.wasm
 ./target/release/plexspaces deploy \
   --node localhost:8000 \
   --app-id calculator-app \
-  --name calculator \
   --wasm examples/python/apps/calculator/calculator_actor.wasm
 # Output: "⚠️  WASM file size (39.00MB) exceeds gRPC limit (5MB), using HTTP multipart upload"
 ```
@@ -374,14 +370,13 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/v1/ap
 
 **CLI:**
 ```bash
-cargo run --release --bin plexspaces -- application undeploy \
+cargo run --release --bin plexspaces -- undeploy \
   --node localhost:8000 \
-  --name calculator-app
+  --app-id calculator-app
 ```
 
 **Identity Model**
-- `application_id`: Canonical runtime identity for deploy, undeploy, namespace derivation, and object-registry registration
-- `name`: Human-readable label supplied by the client
+- `application_id`: Canonical runtime identity for deploy, undeploy, namespace derivation, and object-registry registration. The deploy takes no separate name
 
 **Response**:
 ```json
@@ -410,7 +405,6 @@ zip -j /tmp/calculator-app.zip calculator_actor.wasm app-config.toml
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=calculator-app" \
-  -F "name=calculator" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/calculator-app.zip"
 ```
@@ -423,12 +417,12 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/v1/ap
 
 ### Rust Actor
 
-**Location**: `examples/rust/apps/nbody/` (or any crate with `wasm32-wasip2` target)
+**Location**: `examples/rust/apps/nbody/` (or any crate built for `wasm32-wasip1` and componentized with `wasm-tools`)
 
 **Build**:
 ```bash
 cd examples/rust/embedded/nbody_wasm/wasm-actors
-cargo build --target wasm32-wasip2 --release
+./build.sh   # cargo build --target wasm32-wasip1, then wasm-tools component embed/new (see examples/rust/apps/*/build.sh)
 ```
 
 **Deploy**:
@@ -437,15 +431,13 @@ cargo build --target wasm32-wasip2 --release
 ./target/release/plexspaces deploy \
   --node localhost:8000 \
   --app-id rust-app \
-  --name rust-actor \
-  --wasm target/wasm32-wasip2/release/rust_actor.wasm
+  --wasm <component>.wasm   # the componentized output of build.sh
 
 # Or HTTP
-zip -j /tmp/rust-app.zip target/wasm32-wasip2/release/rust_actor.wasm
+zip -j /tmp/rust-app.zip <component>.wasm   # the componentized output of build.sh
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=rust-app" \
-  -F "name=rust-actor" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/rust-app.zip"
 ```
@@ -473,18 +465,19 @@ zip -j /tmp/bank-test-ts.zip account_actor.wasm app-config.toml
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=bank-test-ts" \
-  -F "name=account" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/bank-test-ts.zip"
 ```
 
 ### Go Actor
 
-**Location**: Use tinygo with `wasip2` target. See `examples/go/apps/` for Go WASM examples (e.g., `examples/go/apps/migrating_gosiris/`).
+**Location**: Use TinyGo with the `wasi` target, then componentize with `wasm-tools`. See `examples/go/apps/` for Go WASM examples (e.g., `examples/go/apps/migrating_gosiris/`).
 
 **Build**:
 ```bash
-tinygo build -target=wasip2 -o go_actor.wasm go_actor.go
+tinygo build -target=wasi -o core.wasm .
+wasm-tools component embed wit/plexspaces-actor -w actor-world core.wasm -o embedded.wasm
+wasm-tools component new embedded.wasm --adapt wasi_snapshot_preview1=<adapter> -o go_actor.wasm   # see examples/go/apps/chat_room/build.sh
 ```
 
 **Deploy**:
@@ -494,7 +487,6 @@ zip -j /tmp/go-app.zip go_actor.wasm
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=go-app" \
-  -F "name=go-actor" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/go-app.zip"
 ```
@@ -515,7 +507,6 @@ zip -j /tmp/calculator-app.zip calculator_actor.wasm app-config.toml
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=calculator-app" \
-  -F "name=calculator" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/calculator-app.zip"
 ```
@@ -529,7 +520,7 @@ For long-running operations (e.g., actors performing heavy computation or large 
 **Example**:
 ```bash
 # Wait up to 30 seconds for the trainer actor to respond
-curl "http://localhost:7993/api/v1/actors/my-app/trainer?timeout=30"
+curl "http://localhost:8000/api/v1/actors/my-app/trainer?timeout=30"
 ```
 
 Without the timeout parameter, the default HTTP timeout applies. Use this when interacting with actors that perform long-running tasks such as model training, batch processing, or complex simulations.
@@ -548,18 +539,18 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/v1/ap
 
 ### gRPC / CLI
 
-**Endpoint**: `plexspaces.application.v1.ApplicationService/DeployApplication`
+**Endpoint**: `plexspaces.application.v1.ApplicationDeployService/DeployApplication`
 
-**gRPC Message Size Limit**: 5MB (configured on both server and CLI client)
+**gRPC Message Size Limit**: 5MB on every service except `ApplicationDeployService` and `WasmRuntimeService`, which take a module-sized message (the module limit of 128 MiB plus 1 MiB); the CLI applies 5MB
 
 **CLI Support**: 
-- **Files ≤5MB**: CLI uses gRPC (fast, efficient)
-- **Files >5MB and ≤200MB**: CLI automatically uses HTTP multipart (seamless fallback)
-- **Files >200MB**: CLI returns error with optimization suggestion
+- **Encoded request ≤5MB**: CLI uses gRPC (fast, efficient)
+- **Over 5MB and up to 100MB**: CLI automatically uses HTTP multipart (seamless fallback)
+- **Over 100MB**: CLI returns error with optimization suggestion
 
 **CLI Configuration**: 
-- gRPC max message size: 5MB (matches server)
-- HTTP max file size: 200MB (matches server)
+- gRPC max message size: 5MB (the CLI's own rule)
+- HTTP max module size: 100MB (CLI rule; the server accepts an app zip up to 200MB)
 - Automatic detection: CLI checks file size and chooses appropriate method
 
 **Example** (using grpcurl):
@@ -567,24 +558,28 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/v1/ap
 grpcurl -plaintext \
   -d '{
     "application_id": "rust-app",
-    "name": "rust-actor",
     "version": "1.0.0",
     "wasm_module": {
-      "name": "rust-actor",
       "version": "1.0.0",
       "module_bytes": "'$(base64 -i rust_actor.wasm)'"
     }
   }' \
   localhost:8000 \
-  plexspaces.application.v1.ApplicationService/DeployApplication
+  plexspaces.application.v1.ApplicationDeployService/DeployApplication
 ```
+
+`wasm_module.name` is ignored: the module is named from the application id and the version, and
+stored under its content hash, so a refused duplicate never replaces a running module. The
+duplicate check is not atomic with `register`: two concurrent deploys of one id both compile the
+module (the cache is content-addressed, so the work is shared), and the loser is refused at
+`register`.
 
 ## Size Limits
 
 ### gRPC Message Size
 
 - **Default**: 4MB (gRPC default)
-- **PlexSpaces Setting**: 5MB (configured for flexibility)
+- **PlexSpaces Setting**: 5MB per request message (`ApplicationDeployService` and `WasmRuntimeService`: module limit plus 1 MiB)
 - **Use Case**: Small WASM files, metadata-only deployments
 
 ### HTTP Multipart Upload
@@ -595,14 +590,14 @@ grpcurl -plaintext \
 ### Recommendations
 
 - **Files <5MB**: CLI automatically uses gRPC (faster, simpler)
-- **Files 5-200MB**: CLI automatically uses HTTP multipart (seamless)
-- **Files >200MB**: Optimize with `wasm-opt` first, then deploy (CLI will use HTTP)
+- **Files 5-100MB**: CLI automatically uses HTTP multipart (seamless)
+- **Files >100MB**: Optimize with `wasm-opt` first (the CLI refuses them; the HTTP route itself takes an app zip up to 200MB)
 
 **CLI Behavior**:
-- Automatically detects file size
-- Uses gRPC for files ≤5MB
-- Automatically switches to HTTP for files >5MB and ≤200MB
-- Returns error for files >200MB (with suggestion to optimize)
+- Automatically detects the encoded request size
+- Uses gRPC for requests ≤5MB
+- Automatically switches to HTTP for modules >5MB and ≤100MB
+- Returns error for modules >100MB (with suggestion to optimize)
 
 ## Optimization Recommendations
 
@@ -668,16 +663,13 @@ The runtime replaces component state after each successful `handle()` for compon
 
 ### Performance Tips
 
-1. **Engine-level pooling** (default: on)  
-   - **Enabled by default**: The node creates the WASM runtime with `WasmRuntime::new()`, which uses `WasmConfig::default()` where **`enable_pooling = true`**.  
-   - This turns on **wasmtime’s pooling allocator** (`InstanceAllocationStrategy::Pooling`): the engine reuses memory and instance allocations instead of allocating per instantiation.  
-   - You get this automatically when starting a node; no extra config is required.  
-   - To turn it off (e.g. for debugging), create the runtime with `WasmRuntime::with_config(config)` and set `config.enable_pooling = false`.
+1. **Shared host linkers** (always on)  
+   - Linking WASI and the host interfaces costs far more than instantiating a module, and component actors are re-instantiated after every message. `WasmRuntime` therefore links the host surface once per engine (`HostLinkers`) and every instantiation, including each per-message re-instantiation, reuses it. The linkers hold no per-actor state: identity, tenant and services live in the store's context.  
+   - Every actor gets a fresh instance. Instances are never recycled between actors, because guest memory would leak across tenants. A recycling pool and a per-module pre-instantiated cache were rejected for that reason and because the host surface is identical for every module.  
+   - Instantiation uses wasmtime's on-demand allocator; the pooling allocator's per-stripe limit would cap concurrent actors.
 
-2. **Instance pooling** (custom code only)  
-   - Instance pooling (pre-instantiated instances you check out instead of instantiating each time) reduces spawn latency when many actors of the same module are created.  
-   - **Config**: **`use_instance_pool`** in `WasmConfig` (and in proto), `true` by default. It is carried in the configuration but does not change how the node spawns actors (see below).  
-   - **Current behaviour**: The deploy and spawn path does not use `InstancePool`, and nothing reads `use_instance_pool` there. Only **engine-level pooling** (above) is active when creating actors via HTTP/deploy; each actor is created via `runtime.instantiate()` whatever the flag says. The **`InstancePool`** type is provided in `plexspaces-wasm-runtime` for custom code (e.g. high-spawn-rate workers) that checks instances out itself.  
+2. **Instantiation back-pressure**  
+   - **`max_concurrent_instantiations`** (default 7) bounds simultaneous Wasmtime instantiations per runtime so a spawn burst queues for a permit instead of exhausting CPU and memory.  
 
 3. **Keep durability off unless needed**  
    - `durability_enabled` is **off by default** in `WasmConfig` (and in proto).  
@@ -709,7 +701,7 @@ The runtime replaces component state after each successful `handle()` for compon
 - **Performance**: Component model is correct and recommended; it pays a per-message instantiation cost. Traditional modules give the highest per-actor throughput.
 - **Concurrency**: Good — per-actor serialization, no global serialization; many actors run in parallel.
 - **Scalability**: Good horizontally (more actors/nodes); per-actor throughput is the main limit for component-model.
-- **For high performance**: Use pooling, keep durability off by default, scale out with more actors, optimize with `wasm-opt`, and use traditional WASM on the hottest paths if needed.
+- **For high performance**: Keep durability off by default, scale out with more actors, optimize with `wasm-opt`, and use traditional WASM on the hottest paths if needed.
 
 ## Complete Deployment Workflow
 
@@ -725,8 +717,8 @@ cd examples/python/apps/calculator
 **Rust:**
 ```bash
 cd examples/rust/embedded/nbody_wasm/wasm-actors
-cargo build --target wasm32-wasip2 --release
-# Output: target/wasm32-wasip2/release/*.wasm
+./build.sh   # cargo build --target wasm32-wasip1, then wasm-tools component embed/new (see examples/rust/apps/*/build.sh)
+# Output: the componentized <name>.wasm next to build.sh
 ```
 
 **TypeScript (actor-world WIT):**
@@ -762,10 +754,10 @@ curl -H "Authorization: Bearer $PLEXSPACES_TOKEN" http://localhost:8000/api/v1/d
 
 **How ApplicationSpec is Created** (details in [Method 1](#method-1-http-multipart-upload-recommended-for-large-files)):
 1. If the zip contains an `app-config.toml`, it is parsed into the `ApplicationSpec`; a malformed file is rejected with `400 Bad Request`.
-2. Otherwise the spec is `create_default_application_spec(name, version, behavior_kind)`: a single `one_for_one` supervisor with one permanent `worker` child named after the form `name`, no environment variables, dependencies or service links. `name` defaults to `application_id` and `version` to `1.0.0`.
+2. Otherwise the spec is `create_default_application_spec(name, version, behavior_kind)`: a single `one_for_one` supervisor with one permanent `worker` child named after the `application_id`, no environment variables, dependencies or service links. `name` is the `application_id` and `version` defaults to `1.0.0`.
 
 **ApplicationSpec Usage**:
-- The ApplicationSpec is passed to `WasmApplication::new()` which implements the `Application` trait
+- The ApplicationSpec is passed to `WasmApplication::new(application_id, version, module_hash, runtime, Some(spec))`, which implements the `Application` trait
 - Used for supervisor tree initialization (if specified)
 - Used for environment variables (if specified)
 - Follows the same pattern as the `wasm-calculator` example
@@ -777,7 +769,6 @@ zip -j /tmp/calculator-app.zip calculator_actor.wasm
 curl -v -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=calculator-app" \
-  -F "name=calculator" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/calculator-app.zip"
 
@@ -786,7 +777,6 @@ zip -j /tmp/calculator-app.zip calculator_actor.wasm app-config.toml
 curl -v -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=calculator-app" \
-  -F "name=calculator" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/calculator-app.zip"
 ```
@@ -796,13 +786,12 @@ curl -v -X POST http://localhost:8000/api/v1/applications/deploy \
 cargo run --release --bin plexspaces -- deploy \
   --node localhost:8000 \
   --app-id rust-app \
-  --name rust-actor \
   --version 1.0.0 \
-  --wasm target/wasm32-wasip2/release/rust_actor.wasm
+  --wasm <component>.wasm   # the componentized output of build.sh
 ```
 
 **⚠️ Critical Notes**:
-- **Application Name vs Application ID**: The `name` field is used by `ApplicationManager` for storage and lookup. Use the `application_id` (not `name`) when undeploying — it is the unique key used by the HTTP DELETE endpoint and `ApplicationManager`.
+- **Application ID**: The application's name is its `application_id`; it is the unique key used by `ApplicationManager` and by the HTTP DELETE endpoint.
 - **WASM Components (Python, TypeScript)**: ✅ **Fully Supported** - Components built with `componentize-py` (Python) or `jco componentize` (TypeScript) use the `actor-world` WIT interface from `wit/plexspaces-actor`
   - Uses protobuf bytes plus typed WIT results for actor-world payloads and errors
   - TypeScript: build with `jco componentize ... --disable all` so the component only imports `plexspaces:actor/host` (no WASI)
@@ -844,7 +833,7 @@ Applications are stored per tenant: `<tenant>/<application_id>/`.
 3. Automatically deploys each valid WASM application under its tenant; a spec whose `tenant_id` differs from its tenant directory is skipped with an error
 4. Errors are logged but don't prevent node startup
 
-The previous flat layout (`<wasm_apps_directory>/<application_id>/app.wasm`) is no longer read and is not converted: move each application into its tenant's directory or redeploy it. See [Security: Persisted Applications](security.md#persisted-applications).
+A flat layout (`<wasm_apps_directory>/<application_id>/app.wasm`) is not read: each application must be in its tenant's directory. See [Security: Persisted Applications](security.md#persisted-applications).
 
 ### Saving WASM Files on API Deployment
 
@@ -852,7 +841,7 @@ When deploying via HTTP/gRPC API, you can optionally save WASM files to disk for
 
 **Configuration**:
 - Environment variable: `PLEXSPACES_SAVE_WASM_APPS=1` (default: disabled)
-- Config file: `runtime.save_wasm_apps: true` in `release.yaml`
+- There is no release YAML key for this setting (the environment variable is the only switch)
 
 **Important**:
 - ⚠️ **Only saves during API deployments** (HTTP/gRPC) - NOT during auto-deploy
@@ -861,7 +850,7 @@ When deploying via HTTP/gRPC API, you can optionally save WASM files to disk for
 - Files are saved atomically to prevent corruption
 - Format: `{wasm_apps_directory}/{tenant}/{application-id}/app.wasm` and `.../application-spec.toml` (the tenant is the deploying tenant and is written into the spec as `tenant_id`)
 - The spec is written with a TOML serializer, so values such as the version or seed nodes cannot inject keys; a version with control characters is rejected at deploy.
-- If `namespace` is omitted from `application-spec.toml`, WASM deployment derives it from the app name so actor IDs and app isolation remain stable across deploy and restart.
+- The namespace is always the application id (there is no `namespace` key), so actor IDs and app isolation are stable across deploy and restart.
 
 **Example Workflow**:
 ```bash
@@ -872,7 +861,6 @@ export PLEXSPACES_SAVE_WASM_APPS=1
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=payment-handler" \
-  -F "name=payment-handler" \
   -F "version=1.0.0" \
   -F "app_file=@payment-handler.zip"   # zip -j payment-handler.zip payment-handler.wasm app-config.toml
 
@@ -880,8 +868,7 @@ curl -X POST http://localhost:8000/api/v1/applications/deploy \
 ```
 
 See [Installation Guide](installation.md#wasm-applications-auto-deploy-and-persistence) for complete details.
-- Use the test script (`./scripts/test-empty-node-deployment.sh`) which automatically creates a working WASM module
-- For manual testing, use Rust/Go WASM modules or TypeScript/Python components (actor-world WIT)
+- For manual testing, use an example's `test.sh` (Rust/Go WASM modules or TypeScript/Python components, actor-world WIT)
 
 ### 4. Verify Deployment
 
@@ -925,9 +912,9 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/v1/ap
 
 **CLI:**
 ```bash
-cargo run --release --bin plexspaces -- application undeploy \
+cargo run --release --bin plexspaces -- undeploy \
   --node localhost:8000 \
-  --name calculator
+  --app-id calculator-app
 ```
 
 **Verify Undeployment:**
@@ -962,7 +949,7 @@ curl -X POST http://localhost:8000/api/v1/applications/deploy \
 - **Server Configuration**: The server is configured with a 200MB body size limit via `DefaultBodyLimit` middleware. If you see this error:
   1. Verify the file size is ≤200MB
   2. Check that the `Content-Type` header is `multipart/form-data`
-  3. Ensure all required fields are present (`application_id` and the `app_file` zip; `name` and `version` default to the application id and `1.0.0`)
+  3. Ensure all required fields are present (`application_id` and the `app_file` zip; `version` defaults to `1.0.0`)
   4. Check server logs for detailed error messages
 
 **Example with proper curl syntax**:
@@ -970,7 +957,6 @@ curl -X POST http://localhost:8000/api/v1/applications/deploy \
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=calculator-app" \
-  -F "name=calculator" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/calculator-app.zip"   # zip of calculator_actor.wasm + app-config.toml
 ```
@@ -982,7 +968,7 @@ curl -X POST http://localhost:8000/api/v1/applications/deploy \
 **Solutions**:
 1. Use `wasm-opt` to reduce size
 2. Consider Rust/Go for smaller files
-3. Split application into multiple smaller modules (future)
+3. Split the application into multiple smaller modules
 
 ### "PyObject_SetItem" Error (Python WASM Components)
 
@@ -1010,7 +996,7 @@ let wasi_ctx = wasmtime_wasi::WasiCtxBuilder::new()
     .build();
 ```
 
-This fix is already applied in the codebase. If you're running an older version, update to the latest.
+The runtime applies this to every Python component it instantiates.
 
 ### Python 3.14 WASM Memory Bugs (Critical)
 
@@ -1084,14 +1070,14 @@ for c in (flag + user):
 1. Node is running: `curl http://localhost:8000/api/v1/nodes` (add `-H "Authorization: Bearer $PLEXSPACES_TOKEN"` with authentication on)
 2. WASM file is valid: `wasm-validate calculator_actor.wasm` (if wasm-validate is installed)
 3. WIT interface matches: Check `wit/plexspaces-actor/actor.wit`
-4. HTTP gateway is running: Check logs for "Starting HTTP gateway server on http://..."
+4. HTTP gateway is running: it shares the gRPC port, so `curl -I http://localhost:8000/dashboard` (a public page) answers and the node log shows no bind error
 
 ### HTTP Gateway Not Accessible
 
 **Problem**: Cannot connect to HTTP endpoint
 
 **Check**:
-1. gRPC and HTTP share a single port — check node logs for "Single-port gRPC+HTTP server ready"
+1. gRPC and HTTP share a single port — check the node log for a bind error and that the node process is running
 2. Verify the port in `--listen-addr` matches your curl commands
 3. Verify firewall allows connections to HTTP port
 
@@ -1124,14 +1110,14 @@ interface actor {
     set-state: func(state: payload) -> result<_, actor-error>;
 }
 
-// The host API is organized into 9 namespaced interfaces.
+// The host API is organized into namespaced interfaces (the world below lists them).
 // Key interfaces shown here; see wit/plexspaces-actor/ for the complete surface.
 
 interface host-actor {
     send: func(to: string, msg-type: string, payload: payload) -> result<_, actor-error>;
     ask: func(to: string, msg-type: string, payload: payload, timeout-ms: u64) -> result<payload, actor-error>;
     self-id: func() -> string;
-    spawn: func(module-ref: string, actor-id: string, init-config: payload) -> result<string, actor-error>;
+    spawn: func(module-ref: string, actor-name: string, role: string, args-json: string) -> result<string, actor-error>;
     stop: func(actor-id: string) -> result<_, actor-error>;
     send-after: func(delay-ms: u64, msg-type: string, payload: payload) -> result<string, actor-error>;
     // + link, unlink, monitor, demonitor, pg-join, pg-leave, pg-members, pg-broadcast
@@ -1164,13 +1150,14 @@ interface host-kv {
 }
 
 interface host-ts {
-    ts-write: func(request: payload) -> result<_, actor-error>;
-    ts-read: func(request: payload) -> result<payload, actor-error>;
-    ts-take: func(request: payload) -> result<payload, actor-error>;
-    ts-read-all: func(request: payload) -> result<payload, actor-error>;
+    ts-write: func(tuple-data: payload) -> result<_, actor-error>;
+    ts-read: func(pattern-data: payload) -> result<payload, actor-error>;
+    ts-take: func(pattern-data: payload) -> result<payload, actor-error>;
+    ts-read-all: func(pattern-data: payload) -> result<payload, actor-error>;
 }
 
-// Additional namespaced interfaces: host-locks, host-blob, host-pool, host-shard, host-http
+// Additional namespaced interfaces: host-locks, host-blob, host-pool, host-shard, host-http,
+// host-durability, and the shared channels, outbox and registry interfaces.
 // See wit/plexspaces-actor/ for complete definitions.
 
 world actor-world {
@@ -1183,6 +1170,10 @@ world actor-world {
     import host-pool;
     import host-shard;
     import host-http;
+    import host-durability;
+    import channels;
+    import outbox;
+    import registry;
     export actor;
 }
 ```
@@ -1197,7 +1188,7 @@ WASM actors using the actor-world WIT call **`host.ts.write`** (Python/TypeScrip
 
 ### Elastic pool (WASM host)
 
-WASM actors using the actor-world WIT can use the **elastic pool** API to checkout workers from a named pool, send them work, and check them in when done. When the pool is not configured (or checkout fails), application code can fall back to process group broadcast.
+WASM actors using the actor-world WIT can use the **elastic pool** API to checkout workers from a named pool, send them work, and check them in when done. The node registers the pool service; the pools a guest can use are the templates under `runtime.pools` ([Installation](installation.md#worker-pools)), created in the guest's own tenant and namespace on its first checkout, with real actors as workers. A name without a template is `PoolNotFound`; application code can fall back to process group broadcast.
 
 | WIT function | Description |
 |--------------|-------------|
@@ -1235,7 +1226,7 @@ WASM actors can register, discover, and look up services through the **object re
 
 **Tenant isolation** is enforced at the host layer — the actor cannot forge a different tenant:
 
-- `tenant_id` in the host context is **always injected from the deployment** (from the JWT at gRPC deploy time, or from `tenant_id` in `app-config.toml` for file-copy deploys). The guest-supplied `tenant_id` field inside the proto payload is **always ignored**.
+- `tenant_id` in the host context is **always injected from the deployment** (from the JWT at gRPC deploy time, or from `tenant_id` in `app-config.toml` for file-copy deploys). The guest-supplied `tenant_id` field inside the proto payload is **always ignored**, and so are the `tenant-id`, `namespace` and `headers` of the WIT `context` record that blob, key-value, locks, durability and other host calls take: the record stays for ABI stability, and the host-set scope of the actor always applies (a guest-supplied tenant is never trusted).
 - `namespace` is **always** the application's deployed namespace. A namespace named in a request (or in a registration) is ignored for `lookup`, `discover`, `heartbeat`, `unregister` and `lookup-by-alias`, and a `register` whose registration names another namespace is refused, so a guest cannot read or write registry entries of another namespace.
 
 **SDK usage** (SDKs handle proto encoding/decoding):
@@ -1299,7 +1290,7 @@ version   = "1.0.0"
 tenant_id = "acme"        # optional; must equal the tenant directory when given
 ```
 
-The apps-directory loader is the one place where the file may carry `tenant_id`: it must equal the tenant directory (`apps/<tenant>/<app>/`), and when it is omitted the deploy takes the directory's tenant, so a deploy never has an empty tenant. An API deployment (HTTP route or CLI) takes the tenant from the token and answers `400 Bad Request` to a file that has a `tenant_id` key. `name` and `namespace` are not keys (they are rejected as unknown): the name is the directory name, or the form field / CLI `--name` for an API deploy. See [Auto-Deploy and Persistence](#auto-deploy-and-persistence) for the full file-copy deploy workflow.
+The apps-directory loader is the one place where the file may carry `tenant_id`: it must equal the tenant directory (`apps/<tenant>/<app>/`), and when it is omitted the deploy takes the directory's tenant, so a deploy never has an empty tenant. An API deployment (HTTP route or CLI) takes the tenant from the token and answers `400 Bad Request` to a file that has a `tenant_id` key. `name` and `namespace` are not keys (they are rejected as unknown): the application is identified by its `application_id` (the directory name for a file-copy deploy). See [Auto-Deploy and Persistence](#auto-deploy-and-persistence) for the full file-copy deploy workflow.
 
 ### Key-Value Storage (WASM)
 
@@ -1404,25 +1395,26 @@ cd examples/python/apps/calculator
 ./build.sh
 ```
 
-The build script:
-1. Generates Python bindings from WIT
-2. Compiles Python to WASM Component using componentize-py
-3. Produces a ~35MB WASM file (includes Python runtime)
+The build script runs `plexspaces-py build calculator_actor.py -o calculator_actor.wasm --wit-dir
+wit/plexspaces-actor` (the SDK CLI in `sdks/python/plexspaces_cli/build.py`), which:
+1. Reads the `@actor` classes of the Python file and generates the `actor-world` wrapper
+2. Generates the WIT bindings with `componentize-py ... bindings`
+3. Compiles the wrapper to a WASM component with `componentize-py ... componentize` (the
+   component bundles the Python runtime, so it is tens of MB)
 
 ### Example Python Actor
 
 ```python
 from plexspaces import actor, handler, state
-from generated.calculator_pb2 import AddRequest, AddResponse
 
 @actor
 class Calculator:
     invocation_count: int = state(default=0)
 
     @handler("add")
-    def add(self, request: AddRequest) -> AddResponse:
+    def add(self, operands: list = None) -> dict:
         self.invocation_count += 1
-        return AddResponse(result=sum(request.operands))
+        return {"result": sum(operands or []), "operation": "add"}
 ```
 
 See `examples/python/README.md` for complete documentation.
@@ -1556,7 +1548,7 @@ If you encounter `"unsupported operand type(s) for +=: 'float' and 'str'"` error
 
 ### Re-Instantiation After handle() (wasmtime Component Model)
 
-Component-model WASM actors are **re-instantiated after each `handle()` call**. This is required because wasmtime 16.x raises a "cannot enter component instance" trap when a component is called a second time (see [wasmtime#8943](https://github.com/bytecodealliance/wasmtime/issues/8943)).
+Component-model WASM actors are **re-instantiated after each `handle()` call**. This is required because wasmtime (version 25 in the workspace) raises a "cannot enter component instance" trap when a component is called a second time (see [wasmtime#8943](https://github.com/bytecodealliance/wasmtime/issues/8943)).
 
 **How it works:**
 1. Actor receives a message → `handle()` is called on the WASM instance
@@ -1567,13 +1559,13 @@ Component-model WASM actors are **re-instantiated after each `handle()` call**. 
 
 **Concurrency Control:**
 - **Per-actor re-instantiation lock**: Each `WasmInstance` has a semaphore (permit count 1) that serializes re-instantiations per actor. Both must be held where applicable: drop any component_state lock before acquiring the per-actor lock to avoid deadlock (see `crates/wasm-runtime/tests/simple_actor_deadlock.rs`).
-- **Global instantiation cap**: When pooling is enabled, `WasmRuntime` holds a global semaphore used for **both** initial instantiation (virtual actor activation) and re-instantiation (after `handle()`). The permit count is set by **`WasmConfig.max_concurrent_instantiations`** (default: 7) to stay under Wasmtime’s per-memory-stripe limit (e.g. 10). This avoids the "maximum concurrent limit of 10 for memory stripe 0 reached" error. If that error appears, reduce load or increase `max_concurrent_instantiations` in config.
+- **Global instantiation cap**: `WasmRuntime` holds a global semaphore used for **both** initial instantiation (virtual actor activation) and re-instantiation (after `handle()`). The permit count is set by **`WasmConfig.max_concurrent_instantiations`** (default: 7) as back-pressure for spawn bursts: extra instantiations wait for a permit. Raise it if spawn latency under load matters more than CPU headroom.
 - **Sequential processing per actor**: Only one re-instantiation at a time per actor; messages queue in the mailbox.
 - **Observability**: Metrics track re-instantiation duration, errors, and queue depth (see `plexspaces_wasm_reinstantiation_*` metrics).
 
 **State preservation:** The `get_state()`/`set_state()` cycle preserves all `state()` fields. Fields **not** declared with `state()` are lost across re-instantiation. For large derived data (e.g., data shards), regenerate from deterministic seeds rather than persisting.
 
-**When will this change?** The wasmtime project is working on `component-model-async` support which will allow re-entrant component calls. Once PlexSpaces upgrades to a wasmtime version with this feature, re-instantiation will no longer be needed and per-message performance will improve significantly.
+**Dependency on wasmtime:** Re-instantiation is needed because the pinned wasmtime (25) cannot call a component a second time. A wasmtime version with re-entrant component calls (`component-model-async`) would make the re-instantiation step, and its per-message overhead, unnecessary.
 
 **Impact on performance:** Re-instantiation adds per-message overhead (typically 1-5ms for Python actors). The per-actor lock ensures reliable operation without hitting Wasmtime's concurrent limits, even under high message rates. For high-throughput single-actor scenarios, consider using traditional (non-component) WASM modules.
 
@@ -1638,7 +1630,8 @@ This format ensures that all actors within a supervisor tree are uniquely identi
 **Runtime `plexspaces_actor::ChildSpec`** — created by the WASM layer with a factory, using the child’s resolved canonical identity:
 ```rust
 // `child_actor_id` is the full canonical ActorId (from proto ActorIdentity + namespace + node).
-// The supervisor process uses an opaque label via Supervisor::new(supervisor_label, ...) — not this ActorId.
+// The supervisor has its own `ActorId` via Supervisor::new(supervisor_id, ...); it must not equal
+// this child's ActorId.
 let spec = ChildSpec::worker(child_actor_id, start_fn);
 ```
 
@@ -1664,9 +1657,8 @@ let spec = ChildSpec::worker(child_actor_id, start_fn);
 ```bash
 # Deploy feature flags service (supervisor auto-created)
 ./target/debug/plexspaces deploy \
-  --node localhost:8090 \
+  --node localhost:8000 \
   -i feature-flags-test \
-  -n flags \
   -w examples/python/apps/feature_flags/feature_flags_actor.wasm
 ```
 
@@ -1680,7 +1672,7 @@ The deployed application automatically has:
 To customize supervisor settings, provide a config TOML file:
 
 ```toml
-# app-config.toml (the name comes from the form field or the CLI --name, not from the file)
+# app-config.toml (the name is the application_id, not a key of the file)
 version = "1.0.0"
 
 [supervisor]
@@ -1706,7 +1698,6 @@ zip -j /tmp/my-app.zip my_actor.wasm app-config.toml
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -H "Authorization: Bearer $TOKEN" \
   -F "application_id=my-app" \
-  -F "name=my-app" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/my-app.zip"
 ```
@@ -1740,9 +1731,9 @@ manager and the dashboard service.
 
 Tests cover:
 - Empty node shows zero applications
-- Deployment creates an `ApplicationSpec` from the form fields (name and version) or auto-generates one
+- Deployment creates an `ApplicationSpec` from `app-config.toml` or auto-generates one from `application_id` and `version`
 - Dashboard reflects deploy and undeploy
-- Undeployment by application name (not `application_id`)
+- Undeployment by `application_id`; an ignored `name` form field is neither a lookup key nor a registry entry
 - Multiple applications on one node
 - Error handling for the unsupported component case
 
@@ -1890,8 +1881,8 @@ func extractTimestamp(s string) string {
 
 ### `float64` in `map[string]any` Causes WASM Trap (CRITICAL)
 
-**Issue**: Putting a `float64` value in a `map[string]any` and calling `json.Marshal` (or any SDK
-function that internally calls `json.Marshal`) crashes TinyGo WASM:
+**Issue**: Putting a `float64` value in a `map[string]any` and calling `json.Marshal` crashes TinyGo
+WASM (SDK host calls encode their map arguments with `SafeMarshal`, so they are not affected):
 
 ```
 WASM trap: strconv.genericFtoa / strconv.bigFtoa / strconv.rightShift
@@ -1929,8 +1920,10 @@ if coord > 0 { granularityX10 = int(compute * 10 / coord) }
 ### Nested `map[string]any` Marshaling Causes WASM Trap (CRITICAL)
 
 **Issue**: Passing a nested `map[string]any` (a map whose values are themselves `map[string]any`) to
-`json.Marshal`, `h.ApplicationMetricsAdd`, or any SDK call that internally calls `json.Marshal`,
-crashes TinyGo WASM with the following backtrace pattern:
+`json.Marshal` crashes TinyGo WASM with the following backtrace pattern. The SDK host calls
+(`h.Tell`, `h.ApplicationMetricsAdd`, ...) encode their `map[string]any` arguments themselves
+(`marshalPayload` uses `SafeMarshal`; `ApplicationMetricsAdd` writes protobuf), so nested maps are
+safe there; the trap needs your own `json.Marshal` of a map or a struct holding one:
 
 ```
 0: (*encoding/base64.Encoding).decodeQuantum
@@ -1965,15 +1958,17 @@ return map[string]any{
 }
 ```
 
-**Fallback (no SafeMarshal)**: Use flat maps (no map values that are themselves maps), or skip the
-`ApplicationMetricsAdd` call entirely if metrics aren't required for correctness:
+**Fallback (no SafeMarshal)**: Use flat maps (no map values that are themselves maps):
 
 ```go
 // ❌ CRASHES: nested map[string]any passed to json.Marshal
-h.ApplicationMetricsAdd(appID, map[string]any{
+body, _ := json.Marshal(map[string]any{
     "counter_metrics": map[string]any{"events": 100},  // nested map — crashes
 })
-// ✅ Skip ApplicationMetricsAdd for TinyGo WASM actors
+// ✅ SafeMarshal, or the SDK call itself, which encodes the map safely
+body := plexspaces.SafeMarshal(map[string]any{
+    "counter_metrics": map[string]any{"events": 100},
+})
 ```
 
 Also avoid `fmt.Sprintf("%v", someMap)` or any `fmt` verb that prints a map — these trigger the
@@ -1990,8 +1985,12 @@ if sz, ok := event["_size"].(int); ok {
 ```
 
 **Rule**: In TinyGo WASM actors, use `plexspaces.SafeMarshal` for actor response maps. It handles
-both float64 values and nested maps safely. Never pass nested `map[string]any` to raw `json.Marshal`
-or SDK helpers that call it, and never use `fmt` verbs to format a map value.
+both float64 values and nested maps safely. Never pass nested `map[string]any` to raw `json.Marshal`,
+and never use `fmt` verbs to format a map value.
+
+In the WASM build `SafeMarshal` (`sdks/go/plexspaces/safe_marshal_wasm.go`) writes map keys in
+iteration order (unsorted) and encodes a type it has no case for (a struct, a pointer) as `null`,
+so response values must be maps, slices of basic types or basic types.
 
 ### Debugging WASM Traps
 

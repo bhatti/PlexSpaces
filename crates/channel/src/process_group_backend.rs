@@ -28,7 +28,7 @@ use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::channel::v1::{ChannelConfig, ChannelStats};
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::processgroups::v1::ProcessGroupErrorCode;
-use plexspaces_service_traits::{ProcessGroupError, ProcessGroupService};
+use plexspaces_service_traits::{ProcessGroupError, ProcessGroupService, PublishOutcome};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -142,7 +142,7 @@ impl ProcessGroupChannel {
         // The publisher is not necessarily a group member; local subscribers get it directly.
         let _ = self.broadcast_tx.send(message);
         self.telemetry.sent(operation, start);
-        Ok(recipients)
+        Ok(recipients.delivered)
     }
 }
 
@@ -329,8 +329,9 @@ mod tests {
             let members = self.members.lock().unwrap();
             Ok(members.keys().filter(|(t, n, _)| t == tenant && n == namespace).map(|(_, _, g)| g.clone()).collect())
         }
-        async fn publish_to_group(&self, ctx: &RequestContext, group: &str, _topic: Option<&str>, _message: Message) -> ServiceResult<u32> {
-            Ok(self.members_of(ctx, group).map_or(0, |m| m.len() as u32))
+        async fn publish_to_group(&self, ctx: &RequestContext, group: &str, _topic: Option<&str>, _message: Message) -> ServiceResult<PublishOutcome> {
+            let delivered = self.members_of(ctx, group).map_or(0, |m| m.len() as u32);
+            Ok(PublishOutcome { delivered, failed: 0 })
         }
     }
 
@@ -362,8 +363,8 @@ mod tests {
         async fn list_groups(&self, _ctx: &RequestContext) -> ServiceResult<Vec<String>> {
             Ok(Vec::new())
         }
-        async fn publish_to_group(&self, _ctx: &RequestContext, _group: &str, _topic: Option<&str>, _message: Message) -> ServiceResult<u32> {
-            Ok(0)
+        async fn publish_to_group(&self, _ctx: &RequestContext, _group: &str, _topic: Option<&str>, _message: Message) -> ServiceResult<PublishOutcome> {
+            Ok(PublishOutcome::default())
         }
     }
 

@@ -18,7 +18,7 @@
 
 //! Tenant and namespace scoping of spawn and stop requests.
 
-use super::factory::ActorFactoryImpl;
+use super::factory::{ActorFactoryImpl, FactoryError};
 use crate::{ActorId, ActorRegistry, RequestContext, RequestContextExt};
 
 /// What a stop request refers to, once the caller is authorized.
@@ -43,19 +43,18 @@ impl ActorFactoryImpl {
         ctx: &RequestContext,
         spawn_spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
         namespace: &str,
-    ) -> Result<RequestContext, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<RequestContext, FactoryError> {
         let caller = ctx.tenant_id();
         if caller.is_empty() {
-            return Err(
+            return Err(FactoryError::ScopeViolation(
                 "Tenant isolation violation: spawning an actor requires a caller tenant".into(),
-            );
+            ));
         }
         let requested = spawn_spec.tenant_id.as_str();
         if !requested.is_empty() && requested != caller {
-            return Err(format!(
+            return Err(FactoryError::ScopeViolation(format!(
                 "Tenant isolation violation: caller tenant '{caller}' cannot spawn an actor in a different tenant"
-            )
-            .into());
+            )));
         }
         // tenant-source: the caller's verified tenant (checked above against the spec's tenant).
         Ok(RequestContext::new_without_auth(
@@ -69,29 +68,26 @@ impl ActorFactoryImpl {
         actor_id: &ActorId,
         actor_tenant_id: &str,
         actor_namespace: &str,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), FactoryError> {
         let caller_tenant = ctx.tenant_id();
         if caller_tenant.is_empty() {
-            return Err(format!(
+            return Err(FactoryError::ScopeViolation(format!(
                 "Tenant isolation violation: a caller without a tenant cannot access actor '{actor_id}'"
-            )
-            .into());
+            )));
         }
         if caller_tenant != actor_tenant_id {
-            return Err(format!(
+            return Err(FactoryError::ScopeViolation(format!(
                 "Tenant isolation violation: caller tenant '{}' cannot access actor '{}'",
                 caller_tenant, actor_id
-            )
-            .into());
+            )));
         }
 
         let caller_namespace = ctx.namespace();
         if !caller_namespace.is_empty() && caller_namespace != actor_namespace {
-            return Err(format!(
+            return Err(FactoryError::ScopeViolation(format!(
                 "Namespace isolation violation: caller namespace '{}' cannot access actor '{}' in namespace '{}'",
                 caller_namespace, actor_id, actor_namespace
-            )
-            .into());
+            )));
         }
 
         Ok(())
@@ -103,7 +99,7 @@ impl ActorFactoryImpl {
         registry: &ActorRegistry,
         actor_id: &ActorId,
         ctx: &RequestContext,
-    ) -> Result<StopTarget, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<StopTarget, FactoryError> {
         if let Some(sender) = registry.lookup_actor(ctx, actor_id).await {
             let actor_tenant_id = sender.tenant_id().unwrap_or_default().to_string();
             let actor_namespace = sender.namespace().unwrap_or_default().to_string();
@@ -126,10 +122,7 @@ impl ActorFactoryImpl {
             }
         }
 
-        Err(format!(
-            "Actor '{}' not found or metadata missing - cannot verify tenant isolation",
-            actor_id
-        )
-        .into())
+        // Typed so a caller can tell an actor that is already gone from a refused stop.
+        Err(FactoryError::NotFound(actor_id.to_string()))
     }
 }

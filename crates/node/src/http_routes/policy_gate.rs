@@ -1,5 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2025 Shahzad A. Bhatti <bhatti@plexobject.com>
+//
+// This file is part of PlexSpaces.
+//
+// PlexSpaces is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// PlexSpaces is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
 //! The one gate that makes an HTTP route obey the gRPC method policy, and the table of every
 //! HTTP route of the node's main router (`all_http_routes`) with the gRPC method it stands for.
@@ -47,11 +62,11 @@ pub(crate) struct OpenRoute {
 /// `POST` deploy of an application.
 pub(crate) const DEPLOY: GatedRoute = GatedRoute {
     path: "/api/v1/applications/deploy",
-    grpc_method: "/plexspaces.application.v1.ApplicationService/DeployApplication",
+    grpc_method: "/plexspaces.application.v1.ApplicationDeployService/DeployApplication",
 };
 /// `DELETE` undeploy of an application.
 pub(crate) const UNDEPLOY: GatedRoute = GatedRoute {
-    path: "/api/v1/applications/:application_id",
+    path: "/api/v1/applications/{application_id}",
     grpc_method: "/plexspaces.application.v1.ApplicationService/UndeployApplication",
 };
 /// `POST` enable tracing.
@@ -87,7 +102,7 @@ pub(crate) const NODES: GatedRoute = GatedRoute {
 
 /// Every gated route of the node crate.
 #[cfg(test)]
-const GATED_ROUTES: [GatedRoute; 8] = [
+pub(crate) const GATED_ROUTES: [GatedRoute; 8] = [
     DEPLOY,
     UNDEPLOY,
     TRACING_ENABLE,
@@ -99,10 +114,10 @@ const GATED_ROUTES: [GatedRoute; 8] = [
 ];
 
 /// `GET`/`POST`/`PUT` ask and tell, `DELETE` stop, of an actor.
-pub(crate) const ACTORS: OpenRoute = OpenRoute { path: "/api/v1/actors/:namespace/:actor_type" };
+pub(crate) const ACTORS: OpenRoute = OpenRoute { path: "/api/v1/actors/{namespace}/{actor_type}" };
 /// Ask and tell of an actor with the explicit `/ask` suffix.
 pub(crate) const ACTORS_ASK: OpenRoute =
-    OpenRoute { path: "/api/v1/actors/:namespace/:actor_type/ask" };
+    OpenRoute { path: "/api/v1/actors/{namespace}/{actor_type}/ask" };
 /// The Prometheus exposition.
 pub(crate) const METRICS: OpenRoute = OpenRoute { path: "/metrics" };
 /// The WebSocket thin-client transport.
@@ -115,23 +130,23 @@ pub(crate) const AUTH_LOGOUT: OpenRoute = OpenRoute { path: "/api/v1/auth/logout
 /// The caller's own API tokens: list and create.
 pub(crate) const AUTH_TOKENS: OpenRoute = OpenRoute { path: "/api/v1/auth/tokens" };
 /// Revocation of one of the caller's API tokens.
-pub(crate) const AUTH_TOKEN: OpenRoute = OpenRoute { path: "/api/v1/auth/tokens/:token_id" };
+pub(crate) const AUTH_TOKEN: OpenRoute = OpenRoute { path: "/api/v1/auth/tokens/{token_id}" };
 /// The public verification keys.
 pub(crate) const JWKS: OpenRoute = OpenRoute { path: "/.well-known/jwks.json" };
 /// OIDC login redirect.
 pub(crate) const OIDC_LOGIN: OpenRoute = OpenRoute { path: "/api/v1/auth/oidc/login" };
 /// OIDC callback.
 pub(crate) const OIDC_CALLBACK: OpenRoute = OpenRoute { path: "/api/v1/auth/oidc/callback" };
-/// Redirect of `/apps/:app_id` to its slash form.
-pub(crate) const APPS_REDIRECT: OpenRoute = OpenRoute { path: "/apps/:app_id" };
+/// Redirect of `/apps/{tenant_id}/{app_id}` to its slash form.
+pub(crate) const APPS_REDIRECT: OpenRoute = OpenRoute { path: "/apps/{tenant_id}/{app_id}" };
 /// `index.html` of a deployed application.
-pub(crate) const APPS_INDEX: OpenRoute = OpenRoute { path: "/apps/:app_id/" };
+pub(crate) const APPS_INDEX: OpenRoute = OpenRoute { path: "/apps/{tenant_id}/{app_id}/" };
 /// A static file of a deployed application.
-pub(crate) const APPS_FILE: OpenRoute = OpenRoute { path: "/apps/:app_id/*filepath" };
+pub(crate) const APPS_FILE: OpenRoute = OpenRoute { path: "/apps/{tenant_id}/{app_id}/{*filepath}" };
 
 /// Every ungated route of the node crate.
 #[cfg(test)]
-const OPEN_ROUTES: [OpenRoute; 14] = [
+pub(crate) const OPEN_ROUTES: [OpenRoute; 14] = [
     ACTORS,
     ACTORS_ASK,
     METRICS,
@@ -186,7 +201,8 @@ pub(crate) fn authorize_caller(
 mod tests {
     use super::*;
     use crate::grpc_auth::{policy_for, UserAccess};
-    use crate::test_sources::{
+    use plexspaces_test_utils::route_scan::{RoutePath, RouteScan};
+    use plexspaces_test_utils::source_scan::{
         crates_dir, is_test_only, parse_file_at, parse_source, rust_files_under,
     };
 
@@ -254,7 +270,7 @@ mod tests {
         vec![
             gated(
                 &DEPLOY,
-                Grpc(&["/plexspaces.application.v1.ApplicationService/DeployApplication"]),
+                Grpc(&["/plexspaces.application.v1.ApplicationDeployService/DeployApplication"]),
             ),
             gated(
                 &UNDEPLOY,
@@ -342,18 +358,7 @@ mod tests {
     }
 
     fn claims(is_admin: bool) -> JwtClaims {
-        JwtClaims {
-            sub: "user-1".to_string(),
-            exp: 0,
-            iat: 0,
-            iss: "test".to_string(),
-            aud: vec![],
-            tenant_id: "tenant-a".to_string(),
-            roles: vec![],
-            groups: vec![],
-            is_admin,
-            ..Default::default()
-        }
+        crate::http_gateway::test_support::claims("tenant-a", is_admin)
     }
 
     fn status_of(result: Result<(), (StatusCode, String)>) -> Option<StatusCode> {
@@ -465,7 +470,15 @@ mod tests {
     /// authorization each relies on. The service has no admin check of its own by design (see
     /// docs/security.md "Application service authorization"): a new user of it must be added
     /// here only after its caller is gated by the policy table or this gate.
-    const APPLICATION_SERVICE_USERS: [(&str, &str); 4] = [
+    const APPLICATION_SERVICE_USERS: [(&str, &str); 7] = [
+        (
+            "node/src/http_routes/mod.rs",
+            "HTTP: hands the node's instance to the deploy router, calls nothing",
+        ),
+        (
+            "node/src/node/http_assembly.rs",
+            "HTTP: carries the node's instance to the router assembly, calls nothing",
+        ),
         ("node/src/node/grpc_services.rs", "gRPC: tower layer + policy table"),
         (
             "node/src/node/grpc_server.rs",
@@ -476,6 +489,10 @@ mod tests {
             "HTTP: policy_gate (DeployApplication, UndeployApplication)",
         ),
         ("node/src/wasm_apps_loader.rs", "boot: system loader, no external caller"),
+        (
+            "test-utils/src/stub_peers.rs",
+            "test stub: serves a fake ApplicationService (not the real impl) for peer tests",
+        ),
     ];
 
     /// Whether the non-test code of a file names one of `needles` as an identifier (a use, a
@@ -486,23 +503,7 @@ mod tests {
     }
 
     impl<'ast> syn::visit::Visit<'ast> for NamesIdent<'_> {
-        fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
-            if !is_test_only(&module.attrs) {
-                syn::visit::visit_item_mod(self, module);
-            }
-        }
-
-        fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
-            if !is_test_only(&function.attrs) {
-                syn::visit::visit_item_fn(self, function);
-            }
-        }
-
-        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-            if !is_test_only(&item.attrs) {
-                syn::visit::visit_item_impl(self, item);
-            }
-        }
+        plexspaces_test_utils::skip_test_only_items!();
 
         fn visit_ident(&mut self, ident: &'ast syn::Ident) {
             self.found |= self.needles.iter().any(|needle| ident == needle);
@@ -532,7 +533,12 @@ mod tests {
 
         // The type itself, and the generated gRPC server that mounts it (a file can mount the
         // service from a field without ever naming the type).
-        let needles = ["ApplicationServiceImpl", "ApplicationServiceServer"];
+        let needles = [
+            "ApplicationServiceImpl",
+            "ApplicationServiceServer",
+            "ApplicationDeployServiceImpl",
+            "ApplicationDeployServiceServer",
+        ];
         let mut users: Vec<String> = files
             .iter()
             .filter(|path| {
@@ -564,12 +570,55 @@ mod tests {
         );
     }
 
+    /// Counts `.grpc_service(..)` calls in code that is not test-only. A macro body is a token
+    /// stream the visitor does not enter, so `add_service!` and its uses are not counted.
+    #[derive(Default)]
+    struct DirectRegistrations {
+        count: usize,
+    }
+
+    impl<'ast> syn::visit::Visit<'ast> for DirectRegistrations {
+        plexspaces_test_utils::skip_test_only_items!();
+
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.count += usize::from(call.method == "grpc_service");
+            syn::visit::visit_expr_method_call(self, call);
+        }
+    }
+
+    /// Every gRPC server is mounted through `add_service!`, which sets the node-wide compression
+    /// and the per-service message limit; a direct `grpc_service` call would take the transport
+    /// default and skip the limit. The one direct call is the standard health service, which has
+    /// no request body worth bounding. Rejected: a typed builder wrapper, since the macro is the
+    /// single place that already names each generated server's size methods.
+    #[test]
+    fn no_grpc_server_is_mounted_directly_except_the_standard_health() {
+        use syn::visit::Visit;
+        let src = crates_dir().join("node/src");
+        let mut direct = Vec::new();
+        for path in rust_files_under(&src) {
+            let mut scan = DirectRegistrations::default();
+            scan.visit_file(&parse_file_at(&path));
+            if scan.count > 0 {
+                let relative = path.strip_prefix(&src).expect("under node/src");
+                direct.push((relative.to_string_lossy().replace('\\', "/"), scan.count));
+            }
+        }
+        assert_eq!(
+            direct,
+            [("node/grpc_server.rs".to_string(), 1)],
+            "mount a gRPC server with add_service!, not grpc_service"
+        );
+    }
+
     /// The public inherent methods of the service. A new one is a new entry point, which needs a
     /// gated edge before it is listed here. The gRPC trait methods (deploy, undeploy, list,
     /// status) are not `pub` and are covered by the policy-table tests.
-    /// `count_wasm_loader_outcome` only increments a metric for the boot loader.
-    const APPLICATION_SERVICE_ENTRY_POINTS: [&str; 5] = [
+    /// `count_wasm_loader_outcome` only increments a metric for the boot loader. `new` and
+    /// `with_durability` only configure the service at construction.
+    const APPLICATION_SERVICE_ENTRY_POINTS: [&str; 6] = [
         "new",
+        "with_durability",
         "register_wasm_deployment",
         "start_registered",
         "is_registered",
@@ -628,56 +677,6 @@ mod tests {
         }
     }
 
-    /// The names of the route constants a `.route(` call of the node crate registers through
-    /// `policy_gate::NAME.path` (or `super::policy_gate::NAME.path`).
-    #[derive(Default)]
-    struct RouteUses {
-        names: std::collections::BTreeSet<String>,
-    }
-
-    impl<'ast> syn::visit::Visit<'ast> for RouteUses {
-        fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
-            if !is_test_only(&module.attrs) {
-                syn::visit::visit_item_mod(self, module);
-            }
-        }
-
-        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-            if call.method == "route" {
-                if let Some(syn::Expr::Field(field)) = call.args.first() {
-                    let is_path = matches!(&field.member, syn::Member::Named(n) if n == "path");
-                    if let (true, syn::Expr::Path(base)) = (is_path, &*field.base) {
-                        let segments: Vec<_> = base.path.segments.iter().collect();
-                        if let [.., module, name] = segments.as_slice() {
-                            if module.ident == "policy_gate" {
-                                self.names.insert(name.ident.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            syn::visit::visit_expr_method_call(self, call);
-        }
-
-        // A macro body is visited as comma-separated expressions; one that cannot be read that
-        // way and registers a route is recorded as unknown, so it fails the table check.
-        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            use syn::punctuated::Punctuated;
-            match mac.parse_body_with(Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated) {
-                Ok(exprs) => exprs.iter().for_each(|expr| syn::visit::Visit::visit_expr(self, expr)),
-                Err(_) => {
-                    if mac.tokens.to_string().replace(' ', "").contains(".route(") {
-                        self.names.insert(UNREADABLE_ROUTE_MACRO.to_string());
-                    }
-                }
-            }
-            syn::visit::visit_macro(self, mac);
-        }
-    }
-
-    /// What `RouteUses` records for a macro that registers a route but cannot be read.
-    const UNREADABLE_ROUTE_MACRO: &str = "<route registered in an unreadable macro>";
-
     /// The identifiers listed in the array constant `array` of this file's source.
     fn listed_in(file: &syn::File, array: &str) -> std::collections::BTreeSet<String> {
         let item = file
@@ -718,17 +717,12 @@ mod tests {
     }
 
     #[test]
-    fn the_scans_enter_macro_bodies() {
+    fn the_application_service_scan_enters_macro_bodies() {
         use syn::visit::Visit;
         let file = syn::parse_str::<syn::File>(
-            "fn f() { mount!(app.route(policy_gate::DEPLOY.path, h), ApplicationServiceImpl::new()); \
-             weird!(=> app.route(policy_gate::HIDDEN.path, h)); }",
+            "fn f() { mount!(app.route(policy_gate::DEPLOY.path, h), ApplicationServiceImpl::new()); }",
         )
         .unwrap();
-        let mut routes = RouteUses::default();
-        routes.visit_file(&file);
-        assert!(routes.names.contains("DEPLOY"), "{:?}", routes.names);
-        assert!(routes.names.contains(UNREADABLE_ROUTE_MACRO), "{:?}", routes.names);
         let mut names = NamesIdent { needles: &["ApplicationServiceImpl"], found: false };
         names.visit_file(&file);
         assert!(names.found);
@@ -736,19 +730,36 @@ mod tests {
 
     #[test]
     fn every_registered_route_path_is_declared_in_the_gated_or_open_table() {
-        use syn::visit::Visit;
         let gate = parse_source("node/src/http_routes/policy_gate.rs");
         let declared = declared_routes(&gate);
         let mut tabled = listed_in(&gate, "GATED_ROUTES");
         tabled.extend(listed_in(&gate, "OPEN_ROUTES"));
         assert_eq!(declared, tabled, "a route constant is missing from GATED_ROUTES/OPEN_ROUTES");
 
-        let mut uses = RouteUses::default();
+        let mut scan = RouteScan::default();
         for file in rust_files_under(&crates_dir().join("node/src")) {
-            uses.visit_file(&parse_file_at(&file));
+            scan.extend(RouteScan::of_path(&file));
         }
-        assert!(!uses.names.is_empty(), "the scan found no registered route");
-        let unknown: Vec<_> = uses.names.difference(&tabled).collect();
+        assert!(
+            scan.unreadable_macros.is_empty(),
+            "a macro registers a route the scan cannot read: {:?}",
+            scan.unreadable_macros
+        );
+        let unnamed: Vec<_> = scan
+            .routes()
+            .filter(|route| !matches!(route.path, Some(RoutePath::Const(_))))
+            .map(|route| &route.path)
+            .collect();
+        assert!(unnamed.is_empty(), "node routes must use a table constant as path: {unnamed:?}");
+        let used: std::collections::BTreeSet<String> = scan
+            .routes()
+            .filter_map(|route| match &route.path {
+                Some(RoutePath::Const(name)) => Some(name.clone()),
+                Some(RoutePath::Literal(_) | RoutePath::Dynamic(_)) | None => None,
+            })
+            .collect();
+        assert!(!used.is_empty(), "the scan found no registered route");
+        let unknown: Vec<_> = used.difference(&tabled).collect();
         assert!(unknown.is_empty(), "routes registered without a table row: {unknown:?}");
     }
 }

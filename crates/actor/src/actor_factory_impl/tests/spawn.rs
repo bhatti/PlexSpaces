@@ -104,3 +104,49 @@ fn an_id_already_on_the_local_node_is_unchanged() {
     let id = ActorId::new("a", "worker", "ns", "node1").unwrap();
     assert_eq!(normalize_actor_id(&id, "node1").unwrap(), id);
 }
+
+mod mailbox_idempotency {
+    use super::*;
+    use crate::actor_factory_impl::ActorFactoryImpl;
+    use crate::test_service_locator::TestServiceLocatorStub;
+    use plexspaces_channel::mailbox::InMemoryIdempotencyStore;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn keyed(key: &str) -> plexspaces_proto::common::v1::Message {
+        let mut message = plexspaces_channel::mailbox::new_message(b"payload".to_vec());
+        message.idempotency_key = key.to_string();
+        message
+    }
+
+    async fn delivered(factory: &ActorFactoryImpl, name: &str, key: &str) -> usize {
+        let scope = caller();
+        let (id, _) = resolve_spawn_identity(&scope, &spec(name, "ns"), "node1").unwrap();
+        let (mailbox, mut receiver) =
+            factory.create_mailbox(&scope, &spec(name, "ns"), &id).await.unwrap();
+        mailbox.enqueue(keyed(key)).await.unwrap();
+        mailbox.enqueue(keyed(key)).await.unwrap();
+        mailbox.close_intake();
+        // The first copy is always delivered, so it gets the generous wait; a second copy would
+        // be queued before it, so the short wait only has to cover the pump hand-over.
+        assert!(receiver.dequeue_with_timeout(Some(Duration::from_secs(10))).await.is_some());
+        let mut count = 1;
+        while receiver.dequeue_with_timeout(Some(Duration::from_millis(500))).await.is_some() {
+            count += 1;
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn a_message_key_sent_twice_to_an_actor_is_delivered_once() {
+        let store = Arc::new(InMemoryIdempotencyStore::new(100, Duration::from_secs(60)));
+        let factory = ActorFactoryImpl::new(Arc::new(TestServiceLocatorStub::new()), None, Some(store));
+        assert_eq!(delivered(&factory, "w1", "key-1").await, 1);
+    }
+
+    #[tokio::test]
+    async fn without_a_store_every_copy_is_delivered() {
+        let factory = ActorFactoryImpl::new(Arc::new(TestServiceLocatorStub::new()), None, None);
+        assert_eq!(delivered(&factory, "w2", "key-1").await, 2);
+    }
+}

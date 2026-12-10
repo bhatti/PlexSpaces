@@ -49,6 +49,7 @@
 //! When a conditional statement changes nothing, a follow-up `SELECT` only classifies why, to
 //! return the right error.
 
+use crate::locks::error::require_tenant;
 use crate::locks::codec::{decode_metadata, encode_metadata, timestamp};
 use crate::locks::{
     AcquireLockOptions, Lock, LockError, LockManager, LockResult, ReleaseLockOptions,
@@ -229,6 +230,7 @@ impl LockManager for SqlLockManager {
         ctx: &RequestContext,
         options: AcquireLockOptions,
     ) -> LockResult<Lock> {
+        require_tenant(ctx)?;
         // A second pass covers a holder releasing or expiring between the upsert and the lookup.
         for _ in 0..2 {
             let now = Self::now();
@@ -258,6 +260,7 @@ impl LockManager for SqlLockManager {
         ctx: &RequestContext,
         options: RenewLockOptions,
     ) -> LockResult<Lock> {
+        require_tenant(ctx)?;
         let now = Self::now();
         let lease_secs = options.lease_duration_secs as i64;
         let metadata = encode_metadata(&options.metadata)?;
@@ -307,6 +310,7 @@ impl LockManager for SqlLockManager {
         ctx: &RequestContext,
         options: ReleaseLockOptions,
     ) -> LockResult<()> {
+        require_tenant(ctx)?;
         let action = if options.delete_lock {
             "DELETE FROM locks"
         } else {
@@ -343,6 +347,7 @@ impl LockManager for SqlLockManager {
 
     #[instrument(skip(self, ctx), fields(lock_key = %lock_key, tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace()))]
     async fn get_lock(&self, ctx: &RequestContext, lock_key: &str) -> LockResult<Option<Lock>> {
+        require_tenant(ctx)?;
         self.find(ctx, lock_key).await?.map(LockRow::into_lock).transpose()
     }
 }

@@ -76,8 +76,7 @@ interface blob {
     /// - `blob-id`: Blob ID (preferred) or empty string
     /// - `bucket`: Bucket name (required if blob-id is empty)
     /// - `key`: Object key (required if blob-id is empty)
-    /// - `tenant-id`: Tenant ID (required, empty string for default)
-    /// - `namespace`: Namespace (required, empty string for default)
+    /// - `ctx`: tenant, namespace and headers are ignored (the actor's own scope applies)
     ///
     /// # Returns
     /// - `ok`: Blob deleted
@@ -95,8 +94,7 @@ interface blob {
     /// - `blob-id`: Blob ID (preferred) or empty string
     /// - `bucket`: Bucket name (required if blob-id is empty)
     /// - `key`: Object key (required if blob-id is empty)
-    /// - `tenant-id`: Tenant ID (required, empty string for default)
-    /// - `namespace`: Namespace (required, empty string for default)
+    /// - `ctx`: tenant, namespace and headers are ignored (the actor's own scope applies)
     ///
     /// # Returns
     /// - `ok(bool)`: True if blob exists, false otherwise
@@ -113,11 +111,10 @@ interface blob {
     /// Lists all blobs matching the given prefix.
     ///
     /// # Arguments
-    /// - `bucket`: Bucket name
+    /// - `bucket`: Not used for filtering: the actor's own scope selects the blobs
     /// - `prefix`: Key prefix to match
-    /// - `limit`: Maximum number of results (0 = unlimited)
-    /// - `tenant-id`: Tenant ID filter (required, empty string for default)
-    /// - `namespace`: Namespace filter (required, empty string for default)
+    /// - `limit`: Page size (0 = the default page size, capped at the maximum); only the first page
+    /// - `ctx`: tenant, namespace and headers are ignored (the actor's own scope applies)
     ///
     /// # Returns
     /// - `ok(list<metadata>)`: List of blob metadata
@@ -137,8 +134,7 @@ interface blob {
     /// - `blob-id`: Blob ID (preferred) or empty string
     /// - `bucket`: Bucket name (required if blob-id is empty)
     /// - `key`: Object key (required if blob-id is empty)
-    /// - `tenant-id`: Tenant ID (required, empty string for default)
-    /// - `namespace`: Namespace (required, empty string for default)
+    /// - `ctx`: tenant, namespace and headers are ignored (the actor's own scope applies)
     ///
     /// # Returns
     /// - `ok(metadata)`: Blob metadata
@@ -160,8 +156,7 @@ interface blob {
     /// - `source-key`: Source key (required if blob-id is empty)
     /// - `dest-bucket`: Destination bucket
     /// - `dest-key`: Destination key
-    /// - `tenant-id`: Tenant ID (required, empty string for default)
-    /// - `namespace`: Namespace (required, empty string for default)
+    /// - `ctx`: tenant, namespace and headers are ignored (the actor's own scope applies)
     ///
     /// # Returns
     /// - `ok(metadata)`: Destination blob metadata

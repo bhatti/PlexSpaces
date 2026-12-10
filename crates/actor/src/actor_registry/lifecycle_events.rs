@@ -217,7 +217,11 @@ mod tests {
 
         let first = a.events.recv().await.unwrap();
         assert_eq!(first.tenant_id, "tenant-a");
-        assert!(a.events.try_recv().is_err(), "tenant-b's event was filtered out");
+        assert_eq!(
+            a.events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+            "tenant-b's event was filtered out"
+        );
         assert_eq!(system.events.recv().await.unwrap().tenant_id, "tenant-b");
         assert_eq!(system.events.recv().await.unwrap().tenant_id, "tenant-a");
     }
@@ -269,7 +273,10 @@ mod tests {
         let first = registry.subscribe_lifecycle_events(&scope("t"));
         let second = registry.subscribe_lifecycle_events(&scope("t"));
         assert!(first.is_ok() && second.is_ok());
-        assert!(registry.subscribe_lifecycle_events(&scope("t")).is_err());
+        assert_eq!(
+            registry.subscribe_lifecycle_events(&scope("t")).unwrap_err(),
+            TooManyLifecycleSubscribers
+        );
     }
 
     #[tokio::test]

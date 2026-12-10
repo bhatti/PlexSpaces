@@ -27,7 +27,6 @@ use super::support::*;
 #[tokio::test]
 async fn test_spawn_actor_creates_and_returns_ref() {
     use plexspaces_actor::behavior::MockBehavior;
-    use std::sync::Arc;
 
     let test_db = TestDb::new();
 
@@ -41,18 +40,20 @@ async fn test_spawn_actor_creates_and_returns_ref() {
 
     // Register a BehaviorRegistry so spawn_actor can create "test" actors
     {
-        use plexspaces_actor::behavior_factory::BehaviorRegistry;
-        let registry = BehaviorRegistry::new();
+        use plexspaces_actor::ServiceLocator;
+        let registry = node.service_locator().get_behavior_registry().await.unwrap();
+        let scope = plexspaces_actor::RequestContext::new_without_auth(
+            "test-tenant".to_string(),
+            "default".to_string(),
+        );
         registry
-            .register_simple("test", || {
+            .register_simple(&scope, "test", "test", || {
                 Box::pin(async move {
                     Ok(Box::new(MockBehavior::new()) as Box<dyn plexspaces_actor::Actor>)
                 })
             })
-            .await;
-        node.service_locator()
-            .register_behavior_registry(Arc::new(registry))
-            .await;
+            .await
+            .unwrap();
     }
 
     // Get ActorFactory from ServiceLocator using extension trait
@@ -129,19 +130,21 @@ async fn test_spawn_actor_detects_panic() {
 
     // Register a BehaviorRegistry so spawn_actor can create "test" actors
     {
-        use plexspaces_actor::behavior_factory::BehaviorRegistry;
-        let registry = BehaviorRegistry::new();
+        use plexspaces_actor::ServiceLocator;
+        let registry = node.service_locator().get_behavior_registry().await.unwrap();
+        let scope = plexspaces_actor::RequestContext::new_without_auth(
+            "test-tenant".to_string(),
+            "default".to_string(),
+        );
         registry
-            .register_simple("test", || {
+            .register_simple(&scope, "test", "test", || {
                 Box::pin(async move {
                     Ok(Box::new(plexspaces_actor::behavior::MockBehavior::new())
                         as Box<dyn plexspaces_actor::Actor>)
                 })
             })
-            .await;
-        node.service_locator()
-            .register_behavior_registry(Arc::new(registry))
-            .await;
+            .await
+            .unwrap();
     }
 
     // Get ActorFactory from ServiceLocator using extension trait
@@ -263,7 +266,7 @@ async fn test_tell_to_remote_node() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // Register node2 in ObjectRegistry on node1 (so node1 can find it)
     use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
@@ -304,18 +307,10 @@ async fn test_tell_to_remote_node() {
         Err(e) => Err(e),
     };
 
-    // Should fail with network error (no server listening)
-    // The error could be NetworkError, DeliveryFailed, or ActorNotFound (if routing fails before network)
-    assert!(result.is_err());
+    // The lookup yields a remote ref (the id names another node) and the tell fails (no server
+    // listening); the mapping above turns that failure into DeliveryFailed.
     let err = result.unwrap_err();
-    assert!(
-        matches!(
-            err,
-            NodeError::NetworkError(_) | NodeError::DeliveryFailed(_) | NodeError::ActorNotFound(_)
-        ),
-        "Expected NetworkError, DeliveryFailed, or ActorNotFound, got: {:?}",
-        err
-    );
+    assert!(matches!(err, NodeError::DeliveryFailed(_)), "got: {:?}", err);
 }
 
 #[tokio::test]
@@ -365,7 +360,10 @@ async fn test_find_actor_remote_not_found() {
     let result = node
         .lookup_node_address(&crate::NodeId::new("unknown-node"))
         .await;
-    assert!(result.is_err(), "Should fail for non-existent remote node");
+    assert!(
+        matches!(&result, Err(NodeError::NodeNotConnected(id)) if id.as_str() == "unknown-node"),
+        "Should fail for non-existent remote node: {result:?}"
+    );
 }
 
 #[tokio::test]
@@ -420,7 +418,7 @@ async fn test_find_actor_via_tuplespace() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // Register node2 in NodeRegistry on node1 so remote node resolution can succeed
     // (lookup_node checks the in-memory cache, populated by register_node).
@@ -486,5 +484,8 @@ async fn test_send_to_remote_node_not_found() {
         .request_context_for_system_operations()
         .await;
     let send_result = actor_ref.unwrap().tell(&tell_ctx, message).await;
-    assert!(send_result.is_err(), "tell to unknown node should fail");
+    assert!(
+        matches!(&send_result, Err(plexspaces_actor::ActorRefError::SendFailed(_))),
+        "tell to unknown node should fail: {send_result:?}"
+    );
 }

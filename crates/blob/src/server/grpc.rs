@@ -22,7 +22,7 @@
 //! Implements the BlobService gRPC interface for blob storage operations.
 //!
 //! ## Security
-//! The caller's tenant comes from the `x-tenant-id` metadata, which the node's `AuthInterceptor`
+//! The caller's tenant comes from the `x-tenant-id` metadata, which the node's auth layer (`node::grpc_auth`)
 //! strips from the client request and sets from the verified JWT (see [`super::context`]).
 //! Every RPC maps [`BlobError`] to a gRPC status through [`BlobError::to_status`]:
 //! `NOT_FOUND`, `INVALID_ARGUMENT` and `UNAUTHENTICATED` for the matching variants, `INTERNAL`
@@ -63,7 +63,7 @@ fn non_empty(value: String) -> Option<String> {
 /// The client-supplied duration, or `None` when the request names none.
 ///
 /// `INVALID_ARGUMENT` for a negative or out-of-range duration; client input never panics.
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err)] // tonic::Status is the canonical gRPC error type
 fn requested_duration(d: Option<prost_types::Duration>) -> Result<Option<Duration>, Status> {
     d.as_ref()
         .map(duration_from_proto)
@@ -92,15 +92,12 @@ impl BlobServiceImpl {
 }
 
 /// Resolve the requested page into `(limit, offset)`, rejecting values that cannot be served.
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err)] // tonic::Status is the canonical gRPC error type
 fn page_window(
     page: Option<&plexspaces_proto::common::v1::PageRequest>,
 ) -> Result<(i64, i64), Status> {
-    let (limit, offset) = page.map_or((0, 0), |p| (p.limit, p.offset));
-    if offset < 0 {
-        return Err(Status::invalid_argument("page offset must be non-negative"));
-    }
-    let limit = plexspaces_common::clamp_page_size(limit)
+    let (offset, limit) = page.map_or((0, 0), |p| (p.offset, p.limit));
+    let (offset, limit) = plexspaces_common::page_window(offset, limit)
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
     Ok((limit as i64, offset as i64))
 }

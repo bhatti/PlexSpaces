@@ -246,6 +246,13 @@ class ObjectRegistration(betterproto.Message):
     Current consecutive heartbeat failure count (managed by registry, not client).
     """
 
+    owner_node_id: str = betterproto.string_field(21)
+    """
+    Full node that holds the live session behind this row (set for thin-node rows,
+     whose `node_id` is a server-assigned `thin:{tenant}:{id}`). A startup sweep removes
+     rows whose owner is this node (restart) or is no longer a live node (crash).
+    """
+
 
 @dataclass(eq=False, repr=False)
 class RegisterRequest(betterproto.Message):

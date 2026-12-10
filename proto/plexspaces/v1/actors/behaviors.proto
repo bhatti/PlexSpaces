@@ -38,9 +38,9 @@ package plexspaces.behaviors.v1;
 
 import "buf/validate/validate.proto";
 import "google/protobuf/any.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/actors/behaviors;plexspaces_behaviors_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/actors/behaviors;plexspaces_behaviors_v1";
 
 // ============================================================================
 // GenServer Behavior (Request/Reply Pattern)

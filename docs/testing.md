@@ -22,11 +22,11 @@ make check
 
 **What `make test` runs:**
 
-1. **Rust workspace** — `cargo nextest` when installed, otherwise `cargo test`: **`--lib`** and **`--tests`** for workspace members **except** embedded comparison crates listed in **`CARGO_EXCLUDE_EXAMPLES`** in the `Makefile` (currently `temporal-comparison`, `skypilot-comparison` under `examples/rust/embedded/`). Core crates and `plexspaces-sdk` / `plexspaces-sdk-macros` are included (`--all-features`), without ignored tests (Docker- and service-dependent tests run only when asked for: `make test-package PACKAGE=<crate>` or `make test-filter FILTER=<name>` include them, minus the benchmarks; see [Benchmarks](#benchmarks)). Tuplespace and selected services integration tests use reduced parallelism via the nextest configuration in `.config/nextest.toml`. To run tests for an excluded crate: `cargo test -p temporal-comparison`.
+1. **Rust workspace** — `cargo nextest` when installed, otherwise `cargo test`: **`--lib`** and **`--tests`** for the workspace members (`--all-features`, `CARGO_TEST_FEATURES`), which include `plexspaces-sdk` / `plexspaces-sdk-macros`; the crates under `examples/` are not workspace members (`exclude = ["examples/*"]` in `Cargo.toml`) and are built by `make test-examples`. Ignored tests do not run (Docker- and service-dependent tests run only when asked for: `make test-package PACKAGE=<crate>` or `make test-filter FILTER=<name>` include them, minus the benchmarks; see [Benchmarks](#benchmarks)). Tuplespace and selected services integration tests use reduced parallelism via the nextest configuration in `.config/nextest.toml`.
 2. **Polyglot SDKs** (not Cargo packages):
    - **`sdks/go`**: `go test ./...`
    - **`sdks/typescript`**: `npm test` (installs dependencies if needed)
-   - **`sdks/python`**: `pytest` in **`VENV_PATH`** (default `~/venv`) when that venv exists, else system `python3 -m pytest` if pytest is importable; otherwise prints a skip warning
+   - **`sdks/python`**: `pytest` in **`VENV_PATH`** (default `~/venv`); `make test` fails when `$VENV_PATH/bin/activate` is missing. `SKIP_SDK_TESTS=1` skips all three SDK suites
 
 For Python SDK tests, install dev dependencies (e.g. `pip install -e sdks/python[dev]` or `make proto-install-deps` for the default venv).
 
@@ -59,36 +59,39 @@ The repository uses a single shared top-level `target/` directory for workspace 
 All WASM integration tests run offline using in-memory services:
 
 ```bash
-# Run all WASM integration tests
-cargo test --package plexspaces-wasm-runtime --test '*integration*' --no-fail-fast
+# Run all WASM integration tests (one test binary, `tests/all_tests.rs`, with the files of
+# `tests/suite/` as modules)
+cargo test --package plexspaces-wasm-runtime --test all_tests --no-fail-fast
 
-# Run specific integration test suite
-cargo test --package plexspaces-wasm-runtime --test blob_host_functions_integration
-cargo test --package plexspaces-wasm-runtime --test new_host_functions_integration
-cargo test --package plexspaces-wasm-runtime --test durability_host_functions_integration
-cargo test --package plexspaces-wasm-runtime --test messaging_host_functions_integration
-cargo test --package plexspaces-wasm-runtime --test wasm_component_integration
-cargo test --package plexspaces-wasm-runtime --test integration_tests
-cargo test --package plexspaces-wasm-runtime --test grpc_integration
+# Run one suite by module name
+cargo test --package plexspaces-wasm-runtime --test all_tests suite::blob_host_functions_integration
+cargo test --package plexspaces-wasm-runtime --test all_tests suite::new_host_functions_integration
+cargo test --package plexspaces-wasm-runtime --test all_tests suite::durability_host_functions_integration
+cargo test --package plexspaces-wasm-runtime --test all_tests suite::messaging_host_functions_integration
+cargo test --package plexspaces-wasm-runtime --test all_tests suite::wasm_component_integration
+cargo test --package plexspaces-wasm-runtime --test all_tests suite::integration_tests
+cargo test --package plexspaces-wasm-runtime --test all_tests suite::grpc_integration
 ```
 
 #### Other Integration Tests (May Require Services)
 
 ```bash
-# Run integration tests that may require external services
+# Run the ignored tests of every workspace crate (these need external services)
 make test-integration
 
 # Note: Some integration tests require:
 # - Embedded object store / S3-compatible endpoint (for blob storage tests)
 # - Redis (for distributed tests)
 # - Kafka (for messaging tests)
-# Workspace `make test` includes integration test binaries; tests that need live services usually skip until those services are up (see Test Guards below).
+# Workspace `make test` includes the integration test binaries; tests that need live services are
+# `#[ignore = "reason"]` (see Test Rules below), so `make test` does not run them.
 ```
 
 ### Run Example Tests
 
 ```bash
-# Run all example tests
+# Build the Rust embedded examples (Go/Python/TypeScript WASM examples are verified by running
+# each example's test.sh against a started node, or ./examples/test_all.sh)
 make test-examples
 
 # Compile-check the Rust WASM example apps (their runtime tests are each app's test.sh,
@@ -236,7 +239,7 @@ Shared helpers (`plexspaces-test-utils`):
 
 | Helper | Use |
 |--------|-----|
-| `net::wait_until_listening(addr, deadline)` | A server started on another task accepts connections. Temporary: the node has no `Node::ready` notification yet, so this retries the connect, sleeping only between refused attempts and inside the deadline. Replace its body with an await on `Node::ready` once that exists; every test goes through it. Do not write another connect-and-sleep loop. |
+| `net::wait_until_listening(addr, deadline)` | A server started on another task accepts connections: retries the connect, sleeping only between refused attempts and inside the deadline. For a test that owns a `Node`, await `Node::wait_ready` instead. Do not write another connect-and-sleep loop. |
 | `net::reserve_free_port()` | A loopback port the OS picked, for a server the test starts. The listener is dropped before the port is returned (the server binds its own address), so a collision is possible but rare; if one is ever seen, retry the start with a new port, do not add sleeps. |
 | `wait::wait_until(deadline, \|\| async { cond })` | State that changes on another task and announces nothing. Re-checks after `yield_now`, never after a sleep. Real time only: the deadline is read from the clock, so under `start_paused` it is never reached. |
 | `wait::wait_for(deadline, \|\| async { Some(value) })` | Same, returning the value that satisfied the wait. |
@@ -248,6 +251,7 @@ Node test support (`crates/node/tests/suite/test_helpers.rs`): `start_node_until
 with), `wait_until_registered` (woken by the actor registry's lifecycle events), `wait_for_down` and
 `down_already_delivered` (a `__DOWN__` is delivered inside the call that terminates the actor, so
 "none arrived" is asserted without waiting).
+Auth-ON node (`grpc_auth_startup_tests`): `auth_node` + `start` give a started node with a JWT key, `tenant_token(key, tenant, admin, namespaces)` mints any tenant's token; `wasm_auth_deploy_tests` uses them to deploy the real dispatch component (over HTTP upload and over gRPC, whose deploy methods take module-sized messages while every other method stays at 5 MiB).
 
 Database time (workflow storage): the SQL stale predicate and the poison-execution backoff
 (`not_before`) read the DATABASE's clock, which no test clock reaches. The workflow conformance
@@ -297,7 +301,7 @@ will not find it and `make test-package` will run it. The actor throughput and l
    instantiation, message or timeout error. Such tests assert observable results (each concurrent
    request gets the sum of its own operands) and never an elapsed duration; a tolerant "accept an
    error or a timeout" branch makes a test vacuous (the calculator needs a metrics-accepting
-   `MessageSender`).
+   `GuestMessageSender`).
    `crates/dashboard/tests/suite/dashboard_wasm_deployment_with_actors_tests.rs` follows the same
    rule: its two tests are `#[ignore = "expensive full WASM deployment integration test"]`, start
    the node with `Node::wait_ready` (no HTTP-wait loop) and fail hard on a deploy or request error.
@@ -306,14 +310,25 @@ will not find it and `make test-package` will run it. The actor throughput and l
 2. **Ports come from `plexspaces_test_utils::net::reserve_free_port`.** Tests never hard-code a
    port or bind and drop a listener to "find" one inline. (The wasm-runtime tests bind only on
    port 0; the `http://test:8000`-style strings in `new_host_functions_integration.rs` are
-   registry address values that are never dialled, so they stay literals.) The node integration suite in
-   `crates/node/tests/suite` still carries private copies of the helper in several files; new
-   tests use the shared one.
+   registry address values that are never dialled, so they stay literals.) No test defines a
+   private copy of the helper.
 3. **Process-wide environment changes go through `EnvGuard` plus `#[serial]`.** `EnvGuard`
    (`plexspaces_test_utils::env`) restores the variables on drop, also when the test fails;
    `#[serial]` keeps other tests in the process from observing the change. Where the node builder
    has the option, use it instead of the variable: the dashboard WASM tests build their nodes with
-   `NodeBuilder::with_auth_disabled()` and no environment change.
+   `NodeBuilder::with_auth_disabled()` and no environment change. Cleanup lives in `Drop`
+   rather than in statements at the end of the test body, because a failed assertion skips
+   trailing `remove_var` calls and leaves the variable set for every later test of the process.
+   The guard serializes nothing itself: every test that uses it, and every test that reads the
+   variables it touches, is `#[serial]`.
+4. **`setup_aws_local_env` sets process-global variables.** It defaults `AWS_ENDPOINT_URL` (and
+   the DynamoDB, SQS and S3 endpoint variables) to the local emulator, so any aws-sdk client built
+   in that test process without an explicit endpoint goes to the emulator. Callers pass endpoints
+   explicitly. This is one function by decision, not one per service.
+5. **`internal_request(...)` in the node-to-node tests is a call-kind marker.** It is the
+   metadata marker (`plexspaces_actor::internal_request`) that the test client puts on a request
+   a node makes for itself; it does not build `RequestContext::internal()`, and tests use
+   tenant-scoped contexts.
 
 ### Nextest Configuration
 
@@ -347,17 +362,14 @@ During development run only what changed, one cargo job at a time, with
 | firecracker | `cargo check -p plexspaces-node --features firecracker --all-targets` |
 | DynamoDB workflow tests | `make test-aws-local` (needs DynamoDB Local) |
 
-### Test Guards for External Services (legacy)
+### Service Availability Helpers
 
-The guard macros below skip a test when a service is missing. That conflicts with Test Rule 1,
-so they exist only for legacy tests; new tests use `#[ignore = "reason"]` or a hard failure
-instead.
+`plexspaces_test_utils::service_guards` probes whether an external service is reachable. The
+`skip_if_unavailable!` macro built on it skips a test when a service is missing, which conflicts
+with Test Rule 1, so no test uses it; a test that needs an external service is
+`#[ignore = "reason"]` or fails hard.
 
-Integration tests that require external services use automatic guard checks that skip
-tests gracefully if the service is not available. This allows `make test` to run all
-tests without failures, while still supporting integration testing when services are running.
-
-**Available Guard Functions** (`plexspaces_common::test_helpers`):
+**Available Guard Functions** (`plexspaces_test_utils::service_guards`):
 - `redis_available()` - Redis (localhost:6379)
 - `nats_available()` - NATS (localhost:4222)
 - `kafka_available()` - Kafka (localhost:9092)
@@ -367,10 +379,10 @@ tests without failures, while still supporting integration testing when services
 - `object_store_available()` - S3-compatible object store endpoint (`BLOB_ENDPOINT` or localhost:9000)
 - `firecracker_available()` - Firecracker binary + kernel + rootfs
 
-**Usage in Tests**:
+**Usage of the macro (not used by any test)**:
 ```rust
-use plexspaces_common::skip_if_unavailable;
-use plexspaces_common::test_helpers::redis_available;
+use plexspaces_test_utils::service_guards::redis_available;
+use plexspaces_test_utils::skip_if_unavailable;
 
 #[tokio::test]
 async fn test_with_redis() {
@@ -379,25 +391,34 @@ async fn test_with_redis() {
 }
 ```
 
-**Running with Services**:
+**Running tests that need services**:
 ```bash
 # Start services (e.g., with docker-compose)
 docker-compose up -d redis nats kafka
 
-# Run tests - integration tests will now execute
-make test
+# Run the ignored tests that need them
+make test-integration
 ```
 
-### Previously Excluded Tests
+### Tests That Need External Services
 
-The following tests require external services but now skip gracefully:
+These tests are `#[ignore = "reason"]` and run only when asked for (`make test-package`,
+`make test-filter`, `make test-integration`):
 - AWS/S3-compatible blob storage tests (require embedded object store or S3 endpoint running)
 - Distributed tests (require Redis/Kafka/NATS)
 - Firecracker tests (require Firecracker binary + kernel + rootfs)
 - Network-based tests (require external endpoints)
 
-All tests can be run with `make test` - tests that require unavailable services
-will be skipped with an informational message.
+### Outbound TLS tests
+
+The transport rules are in [security.md](security.md) ("Outbound TLS").
+
+- `crates/grpc-middleware/tests/node_transport_auth_test.rs` runs a real TLS handshake against a CA generated in the test and shows the node token is attached over TLS, withheld from plaintext destinations, and never sent to a plaintext peer by a TLS-configured manager.
+- `crates/node/tests/suite/grpc_mtls_two_node_tests.rs` builds node 1's connection manager from a release spec by the production wiring and dials a tonic server that requires a client certificate (node 2; the node never terminates TLS inbound, so it is not a `Node`):
+  - a certificate of the peer's CA reaches the peer;
+  - a certificate of another CA, a missing certificate, an expired one and a not-yet-valid one are refused by the peer (`Unknown`/"transport error", 0 calls reach the service);
+  - a peer certificate that does not name `plexspaces.local`, that is signed by another CA or that is expired is refused by node 1 (`Unavailable`, 0 calls sent).
+- The expired and not-yet-valid certificates come from `CertificateGenerator::generate_server_cert_valid_between(common_name, sans, not_before, not_after)`, which takes std `SystemTime` arguments so callers need no `time` dependency (rejected: `rcgen`/`time` dev-dependencies in the node tests).
 
 ## Test Coverage
 
@@ -451,8 +472,8 @@ cargo test
 **Cause**: Some integration tests need an S3-compatible object store, Redis, or Kafka
 
 **Solution**: 
-- Use `make test` which excludes these tests
-- Or start required services and run `make test-integration`
+- `make test` does not run them (they are ignored)
+- Start the required services and run `make test-integration` (or `make test-package PACKAGE=<crate>`)
 
 ## Best Practices
 
@@ -464,5 +485,10 @@ cargo test
 ## Related Documentation
 
 - `crates/wasm-runtime/tests/README.md` - WASM test details
-- `crates/grpc-middleware/src/cert_gen.rs` and `crates/grpc-middleware/tests/mtls_tests.rs` - TLS/mTLS certificates for tests are generated at runtime with rcgen
+- `crates/grpc-middleware/src/cert_gen.rs` and `crates/node/tests/suite/grpc_mtls_two_node_tests.rs` - TLS/mTLS certificates for tests are generated at runtime with rcgen
 - `Makefile` - Test targets and commands
+
+## Make shortcuts
+
+- `make quick` runs the `plexspaces-actor` lib tests; `make test-crate CRATE=<package>` runs the lib tests of one crate; `make test-byzantine` runs the Byzantine Generals example tests (`examples/rust/embedded/byzantine`).
+- Cluster tests wait on `SwimProtocol::subscribe_changes` (membership change notifications), never on sleeps or polling.

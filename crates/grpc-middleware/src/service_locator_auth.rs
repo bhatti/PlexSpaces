@@ -29,28 +29,36 @@ use plexspaces_actor::ServiceLocator;
 /// are signed with it too.
 ///
 /// ## Errors
-/// Authentication is enabled and no usable persistent key is configured.
+/// Authentication is enabled and no usable persistent key is configured. With authentication
+/// disabled this never fails: a configured key that cannot be used is reported in
+/// [`ResolvedAuth::key_error`] and logged as a warning, and the node starts without it.
 pub async fn resolve_auth_snapshot(
     service_locator: Arc<dyn ServiceLocator + Send + Sync>,
-) -> Result<(bool, Option<Arc<crate::jwt_keys::JwtKeyPair>>), crate::jwt_keys::JwtKeyError> {
+) -> Result<ResolvedAuth, crate::jwt_keys::JwtKeyError> {
     let auth_disabled = service_locator.is_auth_disabled().await;
     let jwt_config = service_locator
-        .get_security_config()
+        .get_runtime_config()
         .await
+        .and_then(|runtime| runtime.security)
         .and_then(|c| c.jwt);
 
     if auth_disabled {
-        let key = match jwt_config {
-            Some(cfg) => crate::jwt_keys::JwtKeyPair::from_config(
+        let (key_pair, key_error) = match jwt_config {
+            Some(cfg) => key_when_auth_disabled(
                 &cfg.private_key_pem,
                 &cfg.private_key_file,
                 cfg.auto_generate_key,
             ),
-            None => crate::jwt_keys::JwtKeyPair::from_env(),
+            None => key_when_auth_disabled("", "", true),
+        };
+        if let Some(error) = &key_error {
+            // Warn: the operator configured a key, and it will not be used or published.
+            tracing::warn!(
+                error = %error,
+                "configured JWT key is unusable; continuing because authentication is disabled"
+            );
         }
-        .map(Arc::new)
-        .ok();
-        return Ok((true, key));
+        return Ok(ResolvedAuth { auth_disabled: true, key_pair, key_error });
     }
 
     // `from_config` applies the shared key-source rule (config fields, then environment).
@@ -61,7 +69,40 @@ pub async fn resolve_auth_snapshot(
     let has_seeds = !cluster_seed_nodes(&*service_locator).await.is_empty();
     refuse_generated_key_in_cluster(&pem, &file, has_seeds)?;
     let key = crate::jwt_keys::JwtKeyPair::from_config(&pem, &file, false)?;
-    Ok((false, Some(Arc::new(key))))
+    Ok(ResolvedAuth { auth_disabled: false, key_pair: Some(Arc::new(key)), key_error: None })
+}
+
+/// The authentication switch and JWT key a node resolved at startup.
+///
+/// Design decision: a struct with the key error instead of `(bool, Option<key>)`, which could
+/// not tell "no key configured" from "the configured key is broken" and so hid the latter when
+/// authentication is off. Rejected alternative: failing startup on a broken key with
+/// authentication off, which would stop a development node over a key it does not use.
+#[derive(Debug)]
+pub struct ResolvedAuth {
+    /// Whether authentication is disabled for this node.
+    pub auth_disabled: bool,
+    /// The JWT key; always `Some` when authentication is enabled.
+    pub key_pair: Option<Arc<crate::jwt_keys::JwtKeyPair>>,
+    /// Why a configured key could not be used. Only set when authentication is disabled (when
+    /// enabled the same failure is the `Err` of [`resolve_auth_snapshot`]); "no key configured"
+    /// is not an error.
+    pub key_error: Option<crate::jwt_keys::JwtKeyError>,
+}
+
+/// The key of a node with authentication disabled: best effort, and the reason when a
+/// configured key is unusable. Nothing configured (and no ephemeral key allowed) is `(None, None)`.
+fn key_when_auth_disabled(
+    private_key_pem: &str,
+    private_key_file: &str,
+    auto_generate_key: bool,
+) -> (Option<Arc<crate::jwt_keys::JwtKeyPair>>, Option<crate::jwt_keys::JwtKeyError>) {
+    use crate::jwt_keys::{JwtKeyError, JwtKeyPair};
+    match JwtKeyPair::from_config(private_key_pem, private_key_file, auto_generate_key) {
+        Ok(key) => (Some(Arc::new(key)), None),
+        Err(JwtKeyError::NotConfigured) => (None, None),
+        Err(error) => (None, Some(error)),
+    }
 }
 
 /// The cluster seed nodes of the node config; empty when none are configured or the node
@@ -104,13 +145,53 @@ fn refuse_generated_key_in_cluster(
 
 #[cfg(test)]
 mod tests {
-    use super::refuse_generated_key_in_cluster;
+    use super::{key_when_auth_disabled, refuse_generated_key_in_cluster};
     use crate::jwt_keys::JwtKeyError;
     use serial_test::serial;
 
     fn clear_key_env() {
         std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY");
         std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE");
+    }
+
+    #[test]
+    #[serial]
+    fn with_auth_disabled_a_broken_configured_key_is_reported_and_not_fatal() {
+        clear_key_env();
+        let dir = tempfile::tempdir().unwrap();
+        let broken_file = dir.path().join("broken.pem");
+        std::fs::write(&broken_file, "not a key").unwrap();
+        let broken_file = broken_file.to_str().unwrap();
+
+        let (key, error) = key_when_auth_disabled("garbage pem", "", false);
+        assert!(key.is_none());
+        assert!(matches!(error, Some(JwtKeyError::NoPrivateKey)), "{error:?}");
+
+        let (key, error) = key_when_auth_disabled("", broken_file, false);
+        assert!(key.is_none());
+        assert!(matches!(error, Some(JwtKeyError::NoPrivateKey)), "{error:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn with_auth_disabled_no_key_configured_is_not_an_error() {
+        clear_key_env();
+        let (key, error) = key_when_auth_disabled("", "", false);
+        assert!(key.is_none());
+        assert!(error.is_none(), "{error:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn with_auth_disabled_a_usable_or_ephemeral_key_is_returned_without_error() {
+        clear_key_env();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jwt-es256.pem");
+        let (key, error) = key_when_auth_disabled("", path.to_str().unwrap(), false);
+        assert!(key.is_some() && error.is_none(), "{error:?}");
+
+        let (key, error) = key_when_auth_disabled("", "", true);
+        assert!(key.is_some() && error.is_none(), "{error:?}");
     }
 
     #[test]
@@ -151,6 +232,8 @@ mod tests {
         let result = refuse_generated_key_in_cluster("", "", true);
         clear_key_env();
 
-        assert!(result.is_err());
+        let error = result.unwrap_err();
+        let missing = missing.to_str().unwrap();
+        assert!(matches!(&error, JwtKeyError::Io(m) if m.contains(missing)), "{error}");
     }
 }

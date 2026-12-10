@@ -16,129 +16,62 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Workflow Actor Integration
+//! Workflow control actor
 //!
 //! ## Purpose
-//! Provides workflow execution as a first-class actor capability.
-//! Actors can execute workflows with full lifecycle management and supervision.
+//! The control plane of the workflow engine for actors and WASM guests: ask it to start, query,
+//! cancel, signal or resume an execution, without gRPC.
 //!
-//! ## Features
-//! - Start workflows via actor messages
-//! - Query workflow execution status
-//! - Cancel running workflows
-//! - Send signals to waiting workflows
-//! - Resume paused workflows
-//! - Integration with actor supervision
+//! ## Architecture Context
+//! A `call` message carries the proto3 JSON of a `WorkflowControlRequest` (see
+//! [`control_json`](crate::control_json)); the reply is a `call` message with the proto3 JSON of
+//! a `WorkflowControlReply`. A failure of any kind, a malformed payload included, is a reply with
+//! a typed `failure`: a bad request never crashes the actor, so a supervisor restarts it only for
+//! a real fault.
+//!
+//! Spawn it with [`spawn_workflow_control`](crate::spawn_workflow_control), supervise it like any
+//! actor.
 
-use plexspaces_actor::RequestContext;
-use serde::{Deserialize, Serialize};
+use async_trait::async_trait;
+use plexspaces_actor::behavior::GenServer;
+use plexspaces_actor::{
+    Actor, ActorContext, ActorId, BehaviorError, BehaviorType, Message, RequestContext,
+};
+use plexspaces_proto::json_value::prost_value_to_json;
+use plexspaces_proto::workflow::v1::workflow_control_reply::Reply;
+use plexspaces_proto::workflow::v1::workflow_control_request::Request;
+use plexspaces_proto::workflow::v1::{
+    WorkflowControlDone, WorkflowControlFailure, WorkflowControlReply, WorkflowControlRequest,
+    WorkflowControlStarted, WorkflowControlStatus,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::control_json::{reply_to_json, request_from_slice};
 use crate::runner::{RunnerError, WorkflowRunner};
 use crate::storage::WorkflowStorage;
-use crate::types::{ExecutionStatus, WorkflowError, WorkflowExecutionOutputExt};
+use crate::types::WorkflowError;
 
-/// Message types for workflow control
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum WorkflowMessage {
-    /// Start a new workflow execution
-    Start {
-        /// Workflow definition ID
-        definition_id: String,
-        /// Workflow definition version
-        definition_version: String,
-        /// Workflow input data
-        input: Value,
-    },
+/// Type of the reply message: the answer to a `call`.
+const REPLY_MESSAGE_TYPE: &str = "call";
 
-    /// Query workflow execution status
-    Query {
-        /// Execution ID to query
-        execution_id: String,
-    },
-
-    /// Cancel a running workflow
-    Cancel {
-        /// Execution ID to cancel
-        execution_id: String,
-    },
-
-    /// Send a signal to a waiting workflow
-    Signal {
-        /// Execution ID to signal
-        execution_id: String,
-        /// Signal name
-        signal_name: String,
-        /// Signal payload
-        payload: Value,
-    },
-
-    /// Resume an interrupted workflow through the runner (claimed if its owner is stale, then
-    /// run detached with a heartbeat): steps the step history records as COMPLETED are skipped
-    /// and only the unfinished ones run (see `WorkflowExecutor::execute_from_state`)
-    Resume {
-        /// Execution ID to resume
-        execution_id: String,
-    },
-}
-
-/// Response types from workflow operations
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum WorkflowResponse {
-    /// Workflow started successfully
-    Started {
-        /// Execution ID of the started workflow
-        execution_id: String,
-    },
-
-    /// Workflow status query response
-    Status {
-        /// Execution status as i32 (proto enum value)
-        status_code: i32,
-        /// Optional workflow output value
-        output: Option<Value>,
-    },
-
-    /// Workflow cancelled
-    Cancelled,
-
-    /// Signal sent successfully
-    SignalSent,
-
-    /// Workflow resumed
-    Resumed,
-
-    /// Error occurred
-    Error {
-        /// Error message describing what went wrong
-        message: String,
-    },
-}
-
-impl WorkflowResponse {
-    /// Get the execution status from a Status response
-    pub fn execution_status(&self) -> Option<ExecutionStatus> {
-        if let WorkflowResponse::Status { status_code, .. } = self {
-            ExecutionStatus::try_from(*status_code).ok()
-        } else {
-            None
-        }
-    }
-}
-
-/// Workflow Actor - executes workflows as an actor behavior
+/// Workflow control actor: starts, queries, cancels, signals and resumes executions on request.
 ///
 /// ## Purpose
-/// Wraps workflow execution in an actor, providing:
-/// - Message-based workflow control
-/// - Integration with actor lifecycle
-/// - Support for supervision and fault tolerance
+/// Lets any actor or WASM guest drive workflows by messaging, in the tenant and namespace the
+/// actor was spawned in.
+///
+/// ## Decision
+/// The scope is the `RequestContext` given at construction; a request has no scope field (the
+/// codec refuses one), so it can never name another tenant or namespace. Rejected: a controller
+/// the node spawns per tenant (needs a system-scope behavior registry and a new `ServiceLocator`
+/// accessor) and Rust-only serde message enums (unusable from guests, no typed failure).
 ///
 /// ## Usage
 /// ```rust,no_run
 /// use plexspaces_workflow::*;
+/// use plexspaces_workflow::simulated::SimulatedStepDispatcher;
 /// use plexspaces_actor::{RequestContext, RequestContextExt};
 /// use serde_json::json;
 ///
@@ -146,179 +79,174 @@ impl WorkflowResponse {
 /// let ctx = RequestContext::new_without_auth("tenant".into(), "ns".into());
 /// let storage: std::sync::Arc<dyn WorkflowStorage> =
 ///     std::sync::Arc::new(SqlWorkflowStorage::new_in_memory().await?);
-/// let runner = WorkflowRunner::new(storage, "node-1", std::sync::Arc::new(SystemClock), RunnerConfig::default())?;
-/// let actor = WorkflowActor::new(ctx, "my-workflow-actor", runner).await?;
+/// let runner = WorkflowRunner::new(
+///     storage,
+///     std::sync::Arc::new(SimulatedStepDispatcher),
+///     "node-1",
+///     std::sync::Arc::new(SystemClock),
+///     RunnerConfig::default(),
+/// )?;
+/// let actor = WorkflowControlActor::new(ctx, runner);
 ///
-/// // Start a workflow
-/// let msg = WorkflowMessage::Start {
-///     definition_id: "my-workflow".to_string(),
-///     definition_version: "1.0".to_string(),
-///     input: json!({}),
-/// };
-///
-/// let response = actor.handle_message(msg).await?;
+/// let request = json!({"start": {"definitionId": "order", "definitionVersion": "1.0"}});
+/// let reply = actor.handle_payload(&serde_json::to_vec(&request)?).await;
 /// # Ok(())
 /// # }
 /// ```
-pub struct WorkflowActor {
-    /// Actor ID
-    id: String,
-
-    /// Request context (tenant/namespace scope for this actor)
+pub struct WorkflowControlActor {
+    /// Tenant and namespace every operation of this actor runs in
     ctx: RequestContext,
 
     /// The runner that owns, runs, cancels and supervises the executions of this node.
     ///
-    /// Design decision: `Start` and `Cancel` delegate to the node's [`WorkflowRunner`] instead
-    /// of the actor keeping a map of its own running executions. Consequences: `Start` returns
-    /// the id at once with the execution RUNNING instead of after the run, and a node that stops
-    /// releases the executions the actor started. Rejected: keeping a second owner of running
-    /// executions in the actor.
+    /// Design decision: `start` and `cancel` delegate to the node's [`WorkflowRunner`] instead
+    /// of the actor keeping a map of its own running executions. Consequences: `start` returns
+    /// the id at once with the execution in progress instead of after the run, and a node that
+    /// stops releases the executions the actor started. Rejected: keeping a second owner of
+    /// running executions in the actor.
     runner: WorkflowRunner,
 }
 
-impl WorkflowActor {
-    /// Create a new workflow actor that starts and cancels executions through `runner`
-    pub async fn new(
-        ctx: RequestContext,
-        id: impl Into<String>,
-        runner: WorkflowRunner,
-    ) -> Result<Self, WorkflowError> {
-        Ok(Self {
-            id: id.into(),
-            ctx,
-            runner,
-        })
+impl WorkflowControlActor {
+    /// Create a control actor that works in the scope of `ctx` through `runner`
+    pub fn new(ctx: RequestContext, runner: WorkflowRunner) -> Self {
+        Self { ctx, runner }
     }
 
-    /// Handle a workflow message
-    ///
-    /// ## Arguments
-    /// * `message` - Workflow control message
-    ///
-    /// ## Returns
-    /// WorkflowResponse indicating result of operation
-    ///
-    /// ## Errors
-    /// WorkflowError if operation fails
-    pub async fn handle_message(
-        &self,
-        message: WorkflowMessage,
-    ) -> Result<WorkflowResponse, WorkflowError> {
-        match message {
-            WorkflowMessage::Start {
-                definition_id,
-                definition_version,
-                input,
-            } => {
-                self.start_workflow(definition_id, definition_version, input)
-                    .await
-            }
-            WorkflowMessage::Query { execution_id } => self.query_workflow(execution_id).await,
-            WorkflowMessage::Cancel { execution_id } => self.cancel_workflow(execution_id).await,
-            WorkflowMessage::Signal {
-                execution_id,
-                signal_name,
-                payload,
-            } => self.send_signal(execution_id, signal_name, payload).await,
-            WorkflowMessage::Resume { execution_id } => self.resume_workflow(execution_id).await,
+    /// Answers a request payload (the JSON of a `WorkflowControlRequest`). Never fails: a
+    /// payload that is not a valid request is a `failure` reply with code SERIALIZATION.
+    pub async fn handle_payload(&self, payload: &[u8]) -> WorkflowControlReply {
+        match request_from_slice(payload) {
+            Ok(request) => self.handle(request).await,
+            Err(error) => failure(error),
         }
     }
 
-    /// Start a new workflow execution: the runner creates it owned by the node and runs it
-    /// detached, so the id is returned while the execution is RUNNING (query it for the result).
-    ///
-    /// # Errors
-    /// As [`WorkflowRunner::start`]; its `ShuttingDown` and `AtCapacity` become `Execution`.
-    async fn start_workflow(
-        &self,
-        definition_id: String,
-        definition_version: String,
-        input: Value,
-    ) -> Result<WorkflowResponse, WorkflowError> {
-        let execution_id = self
-            .runner
-            .start(
-                &self.ctx,
-                &definition_id,
-                &definition_version,
-                input,
-                HashMap::new(),
-            )
-            .await
-            .map_err(RunnerError::into_workflow_error)?;
-
-        Ok(WorkflowResponse::Started { execution_id })
+    /// Answers a request; an error of the operation is a `failure` reply.
+    pub async fn handle(&self, request: WorkflowControlRequest) -> WorkflowControlReply {
+        match self.perform(request).await {
+            Ok(reply) => WorkflowControlReply { reply: Some(reply) },
+            Err(error) => failure(error),
+        }
     }
 
-    /// Query workflow execution status
-    async fn query_workflow(
-        &self,
-        execution_id: String,
-    ) -> Result<WorkflowResponse, WorkflowError> {
-        let execution = self
-            .runner
-            .storage()
-            .get_execution(&self.ctx, &execution_id)
-            .await?;
-
-        Ok(WorkflowResponse::Status {
-            status_code: execution.status,
-            output: execution.output_value(),
-        })
-    }
-
-    /// Cancel a workflow: the runner stops it if this node runs it, then marks it CANCELLED
-    async fn cancel_workflow(
-        &self,
-        execution_id: String,
-    ) -> Result<WorkflowResponse, WorkflowError> {
-        self.runner.cancel(&self.ctx, &execution_id).await?;
-        Ok(WorkflowResponse::Cancelled)
-    }
-
-    /// Send a signal to a waiting workflow
-    async fn send_signal(
-        &self,
-        execution_id: String,
-        signal_name: String,
-        payload: Value,
-    ) -> Result<WorkflowResponse, WorkflowError> {
-        self.runner
-            .storage()
-            .send_signal(&self.ctx, &execution_id, &signal_name, payload)
-            .await?;
-        Ok(WorkflowResponse::SignalSent)
-    }
-
-    /// Resume an interrupted workflow through the runner: [`WorkflowRunner::resume`] claims the
-    /// execution if its owner's heartbeat is stale and runs it detached under the runner's
-    /// heartbeat, capacity and shutdown rules (decision: never inline in the actor's call, where
-    /// nothing would heartbeat it, bound it or join it at shutdown). `Resumed` therefore means
-    /// "resume started"; query the execution for the result. An execution whose owner is alive
-    /// is refused with `ConcurrentUpdate`.
-    ///
-    /// # Errors
-    /// As [`WorkflowRunner::resume`]; its `ShuttingDown` and `AtCapacity` become `Execution`.
-    async fn resume_workflow(
-        &self,
-        execution_id: String,
-    ) -> Result<WorkflowResponse, WorkflowError> {
-        self.runner
-            .resume(&self.ctx, &execution_id)
-            .await
-            .map_err(RunnerError::into_workflow_error)?;
-        Ok(WorkflowResponse::Resumed)
-    }
-
-    /// Get actor ID
-    pub fn id(&self) -> &str {
-        &self.id
+    async fn perform(&self, request: WorkflowControlRequest) -> Result<Reply, WorkflowError> {
+        let Some(request) = request.request else {
+            return Err(WorkflowError::Serialization("The request names no operation".into()));
+        };
+        match request {
+            Request::Start(start) => {
+                let input = start.input.as_ref().map(prost_value_to_json).unwrap_or(Value::Null);
+                // The runner creates the execution owned by its node and runs it detached
+                // (`ShuttingDown` and `AtCapacity` keep their own failure codes)
+                let execution_id = self
+                    .runner
+                    .start(
+                        &self.ctx,
+                        &start.definition_id,
+                        &start.definition_version,
+                        input,
+                        HashMap::new(),
+                    )
+                    .await
+                    .map_err(RunnerError::into_workflow_error)?;
+                Ok(Reply::Started(WorkflowControlStarted { execution_id }))
+            }
+            Request::Query(query) => {
+                let execution =
+                    self.storage().get_execution(&self.ctx, &query.execution_id).await?;
+                Ok(Reply::Status(WorkflowControlStatus {
+                    status: execution.status,
+                    output: execution.output,
+                }))
+            }
+            Request::Cancel(cancel) => {
+                // The runner stops the run if this node runs it, then marks it CANCELLED
+                self.runner.cancel(&self.ctx, &cancel.execution_id).await?;
+                Ok(Reply::Cancelled(WorkflowControlDone {}))
+            }
+            Request::Signal(signal) => {
+                let payload = signal.payload.as_ref().map(prost_value_to_json);
+                self.storage()
+                    .send_signal(
+                        &self.ctx,
+                        &signal.execution_id,
+                        &signal.signal_name,
+                        payload.unwrap_or(Value::Null),
+                    )
+                    .await?;
+                Ok(Reply::SignalSent(WorkflowControlDone {}))
+            }
+            Request::Resume(resume) => {
+                // Decision: the runner claims the execution if its owner's heartbeat is stale
+                // and runs it detached under its heartbeat, capacity and shutdown rules, never
+                // inline in the actor's call. `resumed` therefore means "resume started"; query
+                // for the result. An execution whose owner is alive is refused with
+                // `ConcurrentUpdate`.
+                self.runner
+                    .resume(&self.ctx, &resume.execution_id)
+                    .await
+                    .map_err(RunnerError::into_workflow_error)?;
+                Ok(Reply::Resumed(WorkflowControlDone {}))
+            }
+        }
     }
 
     /// Get workflow storage
     pub fn storage(&self) -> &Arc<dyn WorkflowStorage> {
         self.runner.storage()
+    }
+}
+
+/// The `failure` reply for `error`, with its typed code.
+fn failure(error: WorkflowError) -> WorkflowControlReply {
+    WorkflowControlReply {
+        reply: Some(Reply::Failure(WorkflowControlFailure {
+            code: error.code() as i32,
+            message: error.to_string(),
+        })),
+    }
+}
+
+#[async_trait]
+impl Actor for WorkflowControlActor {
+    async fn handle_message(
+        &mut self,
+        ctx: &ActorContext,
+        msg: Message,
+    ) -> Result<(), BehaviorError> {
+        self.route_message(ctx, msg).await
+    }
+
+    fn behavior_type(&self) -> BehaviorType {
+        BehaviorType::GenServer
+    }
+}
+
+#[async_trait]
+impl GenServer for WorkflowControlActor {
+    async fn handle_request(
+        &mut self,
+        ctx: &ActorContext,
+        msg: Message,
+    ) -> Result<(), BehaviorError> {
+        let reply = self.handle_payload(&msg.payload).await;
+        // A message without a sender (a cast) has nobody to answer
+        if msg.sender_id.is_empty() {
+            return Ok(());
+        }
+        let payload = serde_json::to_vec(&reply_to_json(&reply))
+            .map_err(|e| BehaviorError::ProcessingError(format!("Cannot encode the reply: {e}")))?;
+        let reply = Message {
+            message_type: REPLY_MESSAGE_TYPE.to_string(),
+            payload,
+            ..Default::default()
+        };
+        let from = ActorId::from_canonical(&msg.receiver_id)
+            .map_err(|e| BehaviorError::ProcessingError(e.to_string()))?;
+        ctx.send_reply(Some(msg.correlation_id.as_str()), &msg.sender_id, from, reply)
+            .await
+            .map_err(|e| BehaviorError::ProcessingError(format!("Cannot send the reply: {e}")))
     }
 }
 
@@ -343,11 +271,31 @@ mod tests {
     fn runner_over(storage: &Arc<dyn WorkflowStorage>) -> WorkflowRunner {
         WorkflowRunner::new(
             storage.clone(),
+            Arc::new(crate::simulated::SimulatedStepDispatcher),
             "node-1",
             Arc::new(SystemClock),
             RunnerConfig::default(),
         )
         .unwrap()
+    }
+
+    async fn new_storage() -> Arc<dyn WorkflowStorage> {
+        Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap())
+    }
+
+    /// Sends `request` as the JSON payload of a call and returns the JSON of the reply.
+    async fn ask(actor: &WorkflowControlActor, request: Value) -> Value {
+        let payload = serde_json::to_vec(&request).unwrap();
+        reply_to_json(&actor.handle_payload(&payload).await)
+    }
+
+    /// The execution id of a `started` reply.
+    fn started_id(reply: &Value) -> String {
+        reply["started"]["executionId"].as_str().expect("a started reply").to_string()
+    }
+
+    fn start_request(definition: &str) -> Value {
+        json!({"start": {"definitionId": definition, "definitionVersion": "1.0", "input": {}}})
     }
 
     /// Waits (without a sleep) until the detached run of `execution_id` has finished.
@@ -364,75 +312,8 @@ mod tests {
         assert!(finished, "the run did not finish");
     }
 
-    #[tokio::test]
-    async fn test_workflow_actor_creation() {
-        let storage: Arc<dyn WorkflowStorage> =
-            Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap());
-        let actor = WorkflowActor::new(test_ctx(), "test-actor", runner_over(&storage))
-            .await
-            .unwrap();
-        assert_eq!(actor.id(), "test-actor");
-    }
-
-    #[tokio::test]
-    async fn test_workflow_actor_start_simple() {
-        let storage: Arc<dyn WorkflowStorage> =
-            Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap());
-
-        let definition = make_workflow_definition(
-            "test-workflow",
-            "Test Workflow",
-            "1.0",
-            vec![make_step(
-                "step1",
-                "Step 1",
-                StepType::StepTypeTask,
-                json!({"action": "succeed"}),
-                None,
-                None,
-                None,
-            )
-            .unwrap()],
-        );
-        let ctx = test_ctx();
-        storage.save_definition(&ctx, &definition).await.unwrap();
-
-        let actor = WorkflowActor::new(ctx, "test-actor", runner_over(&storage))
-            .await
-            .unwrap();
-
-        let msg = WorkflowMessage::Start {
-            definition_id: "test-workflow".to_string(),
-            definition_version: "1.0".to_string(),
-            input: json!({}),
-        };
-
-        let response = actor.handle_message(msg).await.unwrap();
-
-        match response {
-            WorkflowResponse::Started { execution_id } => {
-                assert!(!execution_id.is_empty());
-                // The start is detached: the run finishes on its own
-                wait_until_final(&storage, &execution_id).await;
-
-                let execution = storage
-                    .get_execution(&test_ctx(), &execution_id)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    execution.execution_status(),
-                    ExecutionStatus::ExecutionStatusCompleted
-                );
-            }
-            _ => panic!("Expected Started response"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_workflow_actor_query() {
-        let storage: Arc<dyn WorkflowStorage> =
-            Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap());
-
+    /// Saves a one-step `succeed` workflow `test-workflow:1.0` whose output is `{"result": ..}`.
+    async fn succeeding_workflow(storage: &Arc<dyn WorkflowStorage>) {
         let definition = make_workflow_definition(
             "test-workflow",
             "Test Workflow",
@@ -448,164 +329,7 @@ mod tests {
             )
             .unwrap()],
         );
-        let ctx = test_ctx();
-        storage.save_definition(&ctx, &definition).await.unwrap();
-
-        let actor = WorkflowActor::new(ctx, "test-actor", runner_over(&storage))
-            .await
-            .unwrap();
-
-        let start_msg = WorkflowMessage::Start {
-            definition_id: "test-workflow".to_string(),
-            definition_version: "1.0".to_string(),
-            input: json!({}),
-        };
-
-        let start_response = actor.handle_message(start_msg).await.unwrap();
-
-        if let WorkflowResponse::Started { execution_id } = start_response {
-            wait_until_final(&storage, &execution_id).await;
-            let query_msg = WorkflowMessage::Query { execution_id };
-            let query_response = actor.handle_message(query_msg).await.unwrap();
-
-            match query_response {
-                WorkflowResponse::Status {
-                    status_code,
-                    output,
-                } => {
-                    assert_eq!(
-                        ExecutionStatus::try_from(status_code).unwrap(),
-                        ExecutionStatus::ExecutionStatusCompleted
-                    );
-                    assert!(output.is_some());
-                }
-                _ => panic!("Expected Status response"),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn test_workflow_actor_cancel() {
-        let storage: Arc<dyn WorkflowStorage> =
-            Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap());
-
-        let definition = make_workflow_definition(
-            "test-workflow",
-            "Test Workflow",
-            "1.0",
-            vec![make_step(
-                "step1",
-                "Step 1",
-                StepType::StepTypeTask,
-                json!({"action": "succeed"}),
-                None,
-                None,
-                None,
-            )
-            .unwrap()],
-        );
-        let ctx = test_ctx();
-        storage.save_definition(&ctx, &definition).await.unwrap();
-
-        let actor = WorkflowActor::new(ctx, "test-actor", runner_over(&storage))
-            .await
-            .unwrap();
-
-        let start_msg = WorkflowMessage::Start {
-            definition_id: "test-workflow".to_string(),
-            definition_version: "1.0".to_string(),
-            input: json!({}),
-        };
-
-        // Once the detached run finished the execution is final: a finished execution cannot
-        // be cancelled (the storage never rewrites a final status)
-        let WorkflowResponse::Started { execution_id: finished } =
-            actor.handle_message(start_msg).await.unwrap()
-        else {
-            panic!("Expected Started response");
-        };
-        wait_until_final(&storage, &finished).await;
-        let refused = actor
-            .handle_message(WorkflowMessage::Cancel {
-                execution_id: finished.clone(),
-            })
-            .await;
-        assert!(matches!(refused, Err(WorkflowError::ConcurrentUpdate(_))), "{refused:?}");
-        let unchanged = storage.get_execution(&test_ctx(), &finished).await.unwrap();
-        assert_eq!(unchanged.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
-
-        // An unfinished execution is cancelled
-        let running = storage
-            .create_execution(&test_ctx(), "test-workflow", "1.0", json!({}), HashMap::new())
-            .await
-            .unwrap();
-        let cancel_response = actor
-            .handle_message(WorkflowMessage::Cancel {
-                execution_id: running.clone(),
-            })
-            .await
-            .unwrap();
-        assert!(matches!(cancel_response, WorkflowResponse::Cancelled));
-        let cancelled = storage.get_execution(&test_ctx(), &running).await.unwrap();
-        assert_eq!(cancelled.execution_status(), ExecutionStatus::ExecutionStatusCancelled);
-    }
-
-    #[tokio::test]
-    async fn test_workflow_actor_signal() {
-        let storage: Arc<dyn WorkflowStorage> =
-            Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap());
-
-        let definition = make_workflow_definition(
-            "signal-workflow",
-            "Signal Workflow",
-            "1.0",
-            vec![make_step(
-                "wait-signal",
-                "Wait Signal",
-                StepType::StepTypeSignal,
-                json!({"signal_name": "approval", "timeout_ms": 5000}),
-                None,
-                None,
-                None,
-            )
-            .unwrap()],
-        );
-        let ctx = test_ctx();
-        storage.save_definition(&ctx, &definition).await.unwrap();
-
-        let actor = WorkflowActor::new(ctx, "test-actor", runner_over(&storage))
-            .await
-            .unwrap();
-
-        let execution_id = storage
-            .create_execution(
-                &test_ctx(),
-                "signal-workflow",
-                "1.0",
-                json!({}),
-                HashMap::new(),
-            )
-            .await
-            .unwrap();
-
-        let signal_msg = WorkflowMessage::Signal {
-            execution_id: execution_id.clone(),
-            signal_name: "approval".to_string(),
-            payload: json!({"approved": true}),
-        };
-
-        let signal_response = actor.handle_message(signal_msg).await.unwrap();
-
-        match signal_response {
-            WorkflowResponse::SignalSent => {
-                let signal = storage
-                    .check_signal(&test_ctx(), &execution_id, "approval")
-                    .await
-                    .unwrap();
-                assert!(signal.is_some());
-            }
-            _ => panic!("Expected SignalSent response"),
-        }
+        storage.save_definition(&test_ctx(), &definition).await.unwrap();
     }
 
     /// A workflow whose only step waits for a signal nobody sends, so its run stays live.
@@ -629,71 +353,133 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_actor_starts_through_the_runner_and_cancel_stops_the_live_run() {
-        let storage: Arc<dyn WorkflowStorage> =
-            Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap());
+    async fn start_returns_the_id_and_the_detached_run_completes() {
+        let storage = new_storage().await;
+        succeeding_workflow(&storage).await;
+        let actor = WorkflowControlActor::new(test_ctx(), runner_over(&storage));
+
+        let reply = ask(&actor, start_request("test-workflow")).await;
+
+        let id = started_id(&reply);
+        assert!(!id.is_empty());
+        wait_until_final(&storage, &id).await;
+        let execution = storage.get_execution(&test_ctx(), &id).await.unwrap();
+        assert_eq!(execution.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+    }
+
+    #[tokio::test]
+    async fn a_started_execution_is_in_progress_when_the_reply_arrives() {
+        let storage = new_storage().await;
         parked_workflow(&storage).await;
         let runner = runner_over(&storage);
-        let actor = WorkflowActor::new(test_ctx(), "test-actor", runner.clone())
-            .await
-            .unwrap();
+        let actor = WorkflowControlActor::new(test_ctx(), runner.clone());
 
-        let WorkflowResponse::Started { execution_id } = actor
-            .handle_message(WorkflowMessage::Start {
-                definition_id: "parked".to_string(),
-                definition_version: "1.0".to_string(),
-                input: json!({}),
-            })
-            .await
-            .unwrap()
-        else {
-            panic!("Expected Started response");
-        };
-        // The start returned while the run is live and owned by the runner's node
+        let id = started_id(&ask(&actor, start_request("parked")).await);
+
+        // PENDING until the detached run task writes RUNNING; never final while the run is live
+        let status = ask(&actor, json!({"query": {"executionId": id}})).await;
+        let name = status["status"]["status"].as_str().unwrap();
+        assert!(
+            ["EXECUTION_STATUS_PENDING", "EXECUTION_STATUS_RUNNING"].contains(&name),
+            "{status}"
+        );
+        assert!(status["status"].get("output").is_none(), "{status}");
+        // The runner owns the live run of this node
         assert_eq!(runner.live_runs(), 1);
-        let status = runner.status(&test_ctx(), &execution_id).await.unwrap();
-        assert!(status.running_here);
-        assert_eq!(status.execution.node_id, "node-1");
+        let owned = runner.status(&test_ctx(), &id).await.unwrap();
+        assert!(owned.running_here);
+        assert_eq!(owned.execution.node_id, "node-1");
+    }
 
-        let cancelled = actor
-            .handle_message(WorkflowMessage::Cancel {
-                execution_id: execution_id.clone(),
-            })
-            .await
-            .unwrap();
-        assert!(matches!(cancelled, WorkflowResponse::Cancelled));
-        // Cancel joined the task before it returned
+    #[tokio::test]
+    async fn query_reports_the_status_and_the_output_of_a_completed_execution() {
+        let storage = new_storage().await;
+        succeeding_workflow(&storage).await;
+        let actor = WorkflowControlActor::new(test_ctx(), runner_over(&storage));
+        let id = started_id(&ask(&actor, start_request("test-workflow")).await);
+        wait_until_final(&storage, &id).await;
+
+        let reply = ask(&actor, json!({"query": {"executionId": id}})).await;
+
+        assert_eq!(reply["status"]["status"], "EXECUTION_STATUS_COMPLETED");
+        assert_eq!(reply["status"]["output"], json!({"result": "done"}));
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_a_live_run_and_a_finished_execution_is_refused() {
+        let storage = new_storage().await;
+        succeeding_workflow(&storage).await;
+        parked_workflow(&storage).await;
+        let runner = runner_over(&storage);
+        let actor = WorkflowControlActor::new(test_ctx(), runner.clone());
+
+        // A finished execution cannot be cancelled (the storage never rewrites a final status)
+        let finished = started_id(&ask(&actor, start_request("test-workflow")).await);
+        wait_until_final(&storage, &finished).await;
+        let refused = ask(&actor, json!({"cancel": {"executionId": finished}})).await;
+        assert_eq!(refused["failure"]["code"], "WORKFLOW_ERROR_CONCURRENT_UPDATE");
+        let unchanged = storage.get_execution(&test_ctx(), &finished).await.unwrap();
+        assert_eq!(unchanged.execution_status(), ExecutionStatus::ExecutionStatusCompleted);
+
+        // A live run is stopped and joined before the reply
+        let live = started_id(&ask(&actor, start_request("parked")).await);
+        assert_eq!(runner.live_runs(), 1);
+        let cancelled = ask(&actor, json!({"cancel": {"executionId": live}})).await;
+        assert_eq!(cancelled, json!({"cancelled": {}}));
         assert_eq!(runner.live_runs(), 0);
-        let stored = storage.get_execution(&test_ctx(), &execution_id).await.unwrap();
+        let stored = storage.get_execution(&test_ctx(), &live).await.unwrap();
         assert_eq!(stored.execution_status(), ExecutionStatus::ExecutionStatusCancelled);
     }
 
     #[tokio::test]
-    async fn a_start_after_the_runner_closed_is_an_execution_error() {
-        let storage: Arc<dyn WorkflowStorage> =
-            Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap());
-        parked_workflow(&storage).await;
-        let runner = runner_over(&storage);
-        let actor = WorkflowActor::new(test_ctx(), "test-actor", runner.clone())
+    async fn signal_is_delivered_to_the_storage_with_its_payload() {
+        let storage = new_storage().await;
+        let definition = make_workflow_definition(
+            "signal-workflow",
+            "Signal Workflow",
+            "1.0",
+            vec![make_step(
+                "wait-signal",
+                "Wait Signal",
+                StepType::StepTypeSignal,
+                json!({"signal_name": "approval", "timeout_ms": 5000}),
+                None,
+                None,
+                None,
+            )
+            .unwrap()],
+        );
+        storage.save_definition(&test_ctx(), &definition).await.unwrap();
+        let actor = WorkflowControlActor::new(test_ctx(), runner_over(&storage));
+        let id = storage
+            .create_execution(&test_ctx(), "signal-workflow", "1.0", json!({}), HashMap::new())
             .await
             .unwrap();
-        runner.close().await;
 
-        let refused = actor
-            .handle_message(WorkflowMessage::Start {
-                definition_id: "parked".to_string(),
-                definition_version: "1.0".to_string(),
-                input: json!({}),
-            })
-            .await;
-        assert!(matches!(refused, Err(WorkflowError::Execution(_))), "{refused:?}");
-        assert_eq!(runner.live_runs(), 0);
+        let reply = ask(
+            &actor,
+            json!({"signal": {
+                "executionId": id, "signalName": "approval", "payload": {"approved": true}
+            }}),
+        )
+        .await;
+
+        assert_eq!(reply, json!({"signalSent": {}}));
+        let signal = storage.check_signal(&test_ctx(), &id, "approval").await.unwrap();
+        assert_eq!(signal, Some(json!({"approved": true})));
     }
 
     /// A RUNNING execution of `parked:1.0` owned by `owner`.
     async fn running_execution_of(storage: &Arc<dyn WorkflowStorage>, owner: &str) -> String {
         let id = storage
-            .create_execution_with_node(&test_ctx(), "parked", "1.0", json!({}), HashMap::new(), Some(owner))
+            .create_execution_with_node(
+                &test_ctx(),
+                "parked",
+                "1.0",
+                json!({}),
+                HashMap::new(),
+                Some(owner),
+            )
             .await
             .unwrap();
         let running = ExecutionStatus::ExecutionStatusRunning;
@@ -703,29 +489,25 @@ mod tests {
 
     #[tokio::test]
     async fn resume_goes_through_the_runner_and_is_joined_at_shutdown() {
-        let storage: Arc<dyn WorkflowStorage> =
-            Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap());
+        let storage = new_storage().await;
         parked_workflow(&storage).await;
         let runner = runner_over(&storage);
-        let actor = WorkflowActor::new(test_ctx(), "test-actor", runner.clone()).await.unwrap();
+        let actor = WorkflowControlActor::new(test_ctx(), runner.clone());
         // The owner died: its release leaves the execution stale
         let id = running_execution_of(&storage, "dead-node").await;
         storage.release_ownership(&test_ctx(), "dead-node").await.unwrap();
 
-        let resumed = actor
-            .handle_message(WorkflowMessage::Resume { execution_id: id.clone() })
-            .await
-            .unwrap();
+        let resumed = ask(&actor, json!({"resume": {"executionId": id}})).await;
 
-        assert!(matches!(resumed, WorkflowResponse::Resumed));
+        assert_eq!(resumed, json!({"resumed": {}}));
         // Claimed by this node and live in the runner (not run inline in the call)
         assert_eq!(runner.live_runs(), 1);
         let status = runner.status(&test_ctx(), &id).await.unwrap();
         assert!(status.running_here);
         assert_eq!(status.execution.node_id, "node-1");
         // A second resume of the same execution is refused while it runs
-        let again = actor.handle_message(WorkflowMessage::Resume { execution_id: id.clone() }).await;
-        assert!(matches!(again, Err(WorkflowError::ConcurrentUpdate(_))), "{again:?}");
+        let again = ask(&actor, json!({"resume": {"executionId": id}})).await;
+        assert_eq!(again["failure"]["code"], "WORKFLOW_ERROR_CONCURRENT_UPDATE");
         // The shutdown joins it and releases it
         let deadline = tokio::time::Instant::now() + HANG_GUARD;
         let report = runner.stop_and_release(deadline).await;
@@ -736,17 +518,123 @@ mod tests {
 
     #[tokio::test]
     async fn resume_of_an_execution_whose_owner_is_alive_is_refused() {
-        let storage: Arc<dyn WorkflowStorage> =
-            Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap());
+        let storage = new_storage().await;
         parked_workflow(&storage).await;
         let runner = runner_over(&storage);
-        let actor = WorkflowActor::new(test_ctx(), "test-actor", runner.clone()).await.unwrap();
+        let actor = WorkflowControlActor::new(test_ctx(), runner.clone());
         let id = running_execution_of(&storage, "peer").await;
         storage.update_heartbeat(&test_ctx(), &id, "peer").await.unwrap();
 
-        let refused = actor.handle_message(WorkflowMessage::Resume { execution_id: id }).await;
+        let refused = ask(&actor, json!({"resume": {"executionId": id}})).await;
 
-        assert!(matches!(refused, Err(WorkflowError::ConcurrentUpdate(_))), "{refused:?}");
+        assert_eq!(refused["failure"]["code"], "WORKFLOW_ERROR_CONCURRENT_UPDATE");
         assert_eq!(runner.live_runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_start_after_the_runner_closed_is_a_shutting_down_failure() {
+        let storage = new_storage().await;
+        parked_workflow(&storage).await;
+        let runner = runner_over(&storage);
+        let actor = WorkflowControlActor::new(test_ctx(), runner.clone());
+        runner.close().await;
+
+        let refused = ask(&actor, start_request("parked")).await;
+
+        assert_eq!(refused["failure"]["code"], "WORKFLOW_ERROR_SHUTTING_DOWN");
+        assert_eq!(runner.live_runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_start_at_the_run_limit_is_an_at_capacity_failure_naming_the_limit() {
+        let storage = new_storage().await;
+        parked_workflow(&storage).await;
+        let limited = RunnerConfig { max_concurrent_runs: 1, ..RunnerConfig::default() };
+        let runner = WorkflowRunner::new(
+            storage.clone(),
+            Arc::new(crate::simulated::SimulatedStepDispatcher),
+            "node-1",
+            Arc::new(SystemClock),
+            limited,
+        )
+        .unwrap();
+        let actor = WorkflowControlActor::new(test_ctx(), runner.clone());
+        started_id(&ask(&actor, start_request("parked")).await);
+
+        let refused = ask(&actor, start_request("parked")).await;
+
+        assert_eq!(refused["failure"]["code"], "WORKFLOW_ERROR_AT_CAPACITY");
+        assert!(refused["failure"]["message"].as_str().unwrap().contains("limit of 1"));
+        assert_eq!(runner.live_runs(), 1);
+        runner.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_execution_or_definition_is_a_not_found_failure() {
+        let storage = new_storage().await;
+        let actor = WorkflowControlActor::new(test_ctx(), runner_over(&storage));
+        for request in [
+            json!({"query": {"executionId": "missing"}}),
+            json!({"cancel": {"executionId": "missing"}}),
+            json!({"signal": {"executionId": "missing", "signalName": "s"}}),
+            json!({"resume": {"executionId": "missing"}}),
+            start_request("no-such-definition"),
+        ] {
+            let reply = ask(&actor, request.clone()).await;
+            assert_eq!(reply["failure"]["code"], "WORKFLOW_ERROR_NOT_FOUND", "{request}: {reply}");
+            assert!(!reply["failure"]["message"].as_str().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_payload_is_a_serialization_failure_and_the_actor_keeps_serving() {
+        let storage = new_storage().await;
+        succeeding_workflow(&storage).await;
+        let actor = WorkflowControlActor::new(test_ctx(), runner_over(&storage));
+
+        let not_json = reply_to_json(&actor.handle_payload(b"{not json").await);
+        assert_eq!(not_json["failure"]["code"], "WORKFLOW_ERROR_SERIALIZATION");
+        let empty = reply_to_json(&actor.handle_payload(b"").await);
+        assert_eq!(empty["failure"]["code"], "WORKFLOW_ERROR_SERIALIZATION");
+        for request in [json!([]), json!({}), json!({"bogus": {}}), json!({"query": {}})] {
+            let reply = ask(&actor, request.clone()).await;
+            assert_eq!(reply["failure"]["code"], "WORKFLOW_ERROR_SERIALIZATION", "{request}");
+        }
+        // A request holds no scope field: another tenant cannot be named
+        let scoped = json!({"query": {"executionId": "e", "tenantId": "other"}});
+        let refused = ask(&actor, scoped).await;
+        assert_eq!(refused["failure"]["code"], "WORKFLOW_ERROR_SERIALIZATION");
+        assert!(refused["failure"]["message"].as_str().unwrap().contains("tenantId"));
+        // An empty `WorkflowControlRequest` (no oneof member) is refused the same way
+        let none = actor.handle(WorkflowControlRequest { request: None }).await;
+        let serialization = crate::types::WorkflowErrorProto::WorkflowErrorSerialization as i32;
+        assert!(
+            matches!(none.reply, Some(Reply::Failure(ref f)) if f.code == serialization),
+            "{none:?}"
+        );
+
+        let served = ask(&actor, start_request("test-workflow")).await;
+        assert!(served["started"]["executionId"].is_string(), "{served}");
+    }
+
+    #[tokio::test]
+    async fn an_execution_of_another_tenant_is_not_found() {
+        let storage = new_storage().await;
+        succeeding_workflow(&storage).await;
+        let owner = WorkflowControlActor::new(test_ctx(), runner_over(&storage));
+        let other_ctx = RequestContext::new_without_auth("other-tenant".into(), "test-ns".into());
+        let other = WorkflowControlActor::new(other_ctx, runner_over(&storage));
+        let id = started_id(&ask(&owner, start_request("test-workflow")).await);
+        wait_until_final(&storage, &id).await;
+
+        let query = ask(&other, json!({"query": {"executionId": id}})).await;
+        assert_eq!(query["failure"]["code"], "WORKFLOW_ERROR_NOT_FOUND");
+        let cancel = ask(&other, json!({"cancel": {"executionId": id}})).await;
+        assert_eq!(cancel["failure"]["code"], "WORKFLOW_ERROR_NOT_FOUND");
+        // The definition of the owner is not visible to the other tenant either
+        let start = ask(&other, start_request("test-workflow")).await;
+        assert_eq!(start["failure"]["code"], "WORKFLOW_ERROR_NOT_FOUND");
+        let seen = ask(&owner, json!({"query": {"executionId": id}})).await;
+        assert_eq!(seen["status"]["status"], "EXECUTION_STATUS_COMPLETED");
     }
 }

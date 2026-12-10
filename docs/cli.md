@@ -68,7 +68,7 @@ shutdown:
 
 ### Application deployment
 
-Application commands use the gRPC `ApplicationService` (see `proto/plexspaces/v1/application/application.proto`); large uploads use the HTTP deploy endpoint on the same port. When the node has authentication enabled, set `PLEXSPACES_TOKEN` (see [Client environment variables](#client-environment-variables)).
+Application commands use the gRPC `ApplicationService`, and `deploy` the `ApplicationDeployService` (see `proto/plexspaces/v1/application/application.proto`); large uploads use the HTTP deploy endpoint on the same port. When the node has authentication enabled, set `PLEXSPACES_TOKEN` (see [Client environment variables](#client-environment-variables)).
 
 #### Deploy application
 
@@ -76,7 +76,6 @@ Application commands use the gRPC `ApplicationService` (see `proto/plexspaces/v1
 plexspaces deploy \
   --node localhost:8000 \
   --app-id my-app-id \
-  --name my-app \
   --version 1.0.0 \
   --wasm app.wasm \
   --config app-config.toml
@@ -86,7 +85,6 @@ Options:
 
 - `--node`: Node address (default: `localhost:8000`)
 - `-i, --app-id`: Application ID (required); also the application's namespace
-- `-n, --name`: Application name (required)
 - `-v, --version`: Application version. With neither this flag nor a `version` in the config file the version is `1.0.0`; the file's version is used when only it is present; when both are given and differ the command fails naming both values
 - `-w, --wasm` (alias `--wasm-module`): WASM file path
 - `-c, --config`: Application config in `app-config.toml` format ([keys](wasm-deployment.md#app-configtoml-keys)). Strict: an unknown key, an invalid value or a `tenant_id` key is an error. The file is validated **locally**, with the same parser the node uses (`load_app_spec_file`, files up to 1 MiB), before the WASM file is read and before any connection is opened; the full spec is sent in the request. The tenant is never sent by the CLI: it comes from the token (`PLEXSPACES_TOKEN`). Without `--config` the CLI sends the default spec the server would build itself (one permanent `worker` child named after the application)
@@ -95,8 +93,8 @@ Options:
 
 How the request is sent depends on the size of the module plus the encoded spec:
 
-- **Encoded request up to 5 MiB (the gRPC message limit)**: gRPC `DeployApplication`. The CLI builds the request first and compares its exact encoded length (module, spec and ids, plus the 5-byte gRPC frame header) with the limit; the size of the config file plays no part, because the spec the server receives can be much larger than the file (defaults added, numbers in `args` sent as text). All application commands (`deploy`, `undeploy`, `list`, and the `--app` deploy of `vm start`) use the same 5 MiB message limits as the server; `vm start --app` used tonic's 4 MiB default before.
-- **Over 5MB, up to 100MB**: HTTP multipart upload to `POST /api/v1/applications/deploy`. The CLI builds the app zip in memory (`app.wasm` plus the `--config` file as `app-config.toml`), sends it as the single `app_file` field together with `application_id`, `name` and `version`, and presents `PLEXSPACES_TOKEN` as `Authorization: Bearer <token>`. The node accepts a zip of up to 200MB; the zip is deflate-compressed.
+- **Encoded request up to 5 MiB (the gRPC message limit)**: gRPC `DeployApplication`. The CLI builds the request first and compares its exact encoded length (module, spec and ids, plus the 5-byte gRPC frame header) with the limit; the size of the config file plays no part, because the spec the server receives can be much larger than the file (defaults added, numbers in `args` sent as text). All application commands (`deploy`, `undeploy`, `list`, and the `--app` deploy of `vm start`) use the same 5 MiB message limits as the server.
+- **Over 5MB, up to 100MB**: HTTP multipart upload to `POST /api/v1/applications/deploy`. The CLI builds the app zip in memory (`app.wasm` plus the `--config` file as `app-config.toml`), sends it as the single `app_file` field together with `application_id` and `version`, and presents `PLEXSPACES_TOKEN` as `Authorization: Bearer <token>`. The node accepts a zip of up to 200MB; the zip is deflate-compressed.
 - **Over 100MB**: rejected; shrink the module first (for example with `wasm-opt -Oz`).
 
 The upload follows the same transport rules as the gRPC calls: the token is never sent in plaintext to a non-loopback node unless `PLEXSPACES_ALLOW_PLAINTEXT_TOKEN=true`, an `https://` node address needs `PLEXSPACES_TLS_CA`, and redirects are not followed so the token cannot be forwarded to another host. A `401` reply is reported with a reminder to set `PLEXSPACES_TOKEN`.
@@ -106,7 +104,7 @@ The upload follows the same transport rules as the gRPC calls: the token is neve
 export PLEXSPACES_TOKEN=<api token>
 export PLEXSPACES_TLS_CA=./certs/ca.pem
 plexspaces deploy --node https://node1.example.com:8000 \
-  --app-id big-app --name big-app --wasm big-app.wasm --config app-config.toml
+  --app-id big-app --wasm big-app.wasm --config app-config.toml
 ```
 
 `--config` (a supervisor tree, `seed_nodes`, `[[required_service_links]]`, and so on) must be in `app-config.toml` format and is carried on both routes: in the request on gRPC, as `app-config.toml` in the zip on HTTP. The CLI does not add a `static/` directory to the zip.
@@ -120,7 +118,7 @@ plexspaces list --node localhost:8000
 plexspaces list --node localhost:8000 --json
 ```
 
-`--json` prints a single JSON object shaped like `ListApplicationsResponse` (snake_case, for scripts and tooling).
+`--json` prints a single JSON object shaped like `ListApplicationsResponse` (snake_case, for scripts and tooling; `status` is the enum name, such as `APPLICATION_STATUS_RUNNING`).
 
 #### Undeploy application
 
@@ -167,6 +165,8 @@ plexspaces node disconnect --node localhost:8000 --node-ids node2,node3 --notify
 - `node connect`: `--node` (default `localhost:8000`), `-a, --addresses` (comma-separated), `--cluster` (optional cluster name), `--timeout-secs` (per attempt, default 5).
 - `node disconnect`: `--node`, `-i, --node-ids` (comma-separated), `--notify-remote`.
 - `node list`: `--node`, `--cluster` (filter), `--include-health`.
+
+**Authentication.** `ConnectNodes`, `DisconnectNodes` and `ListConnectedNodes` are system-only calls on the gRPC API: a node with authentication on refuses them for every user token, an administrator's included (`PERMISSION_DENIED`); only another node, with its node token, may call them. These three commands therefore work against a node started with authentication off (development, tests). Cluster membership of an authenticated node comes from `cluster_seed_nodes` and its own connection management.
 
 There is no command to stop a node; stop the `plexspaces start` process.
 
@@ -244,10 +244,12 @@ Options:
 
 This generates:
 
-- `ca.crt` - CA certificate (valid 1 year)
-- `ca.key` - CA private key
-- `server.crt` - Server certificate (signed by the CA)
-- `server.key` - Server private key
+- `ca.crt` - CA certificate (valid 1 year, or as long as the server certificate when that is longer)
+- `ca.key` - CA private key (mode 0600)
+- `server.crt` - Server certificate (signed by the CA); its names are `plexspaces.local`, `localhost` and the server common name when that is a host name (no spaces). Nodes verify each other as `plexspaces.local`.
+- `server.key` - Server private key (mode 0600)
+
+The files are written by the framework's `CertificateGenerator` (the same code the node uses to generate development certificates); a run replaces all four files together.
 
 To use them, set the mTLS variables (see [Environment Variables](#environment-variables)) or configure the paths in the release config:
 
@@ -346,7 +348,7 @@ These apply to the node (`start`) and to commands noted below. The full table, w
 - `PLEXSPACES_MTLS_SERVER_KEY`: Path to its private key
 - `PLEXSPACES_MTLS_CERT_DIR`: Directory `mtls.auto_generate_certs` writes development certificates to (default: `/app/certs`)
 - `PLEXSPACES_DISABLE_AUTH`: Disable auth validation (testing only, never in production)
-- `PLEXSPACES_WORKER_THREADS`, `PLEXSPACES_MAX_BLOCKING_THREADS`: Tokio runtime sizing for the CLI process (defaults: CPU count and 512)
+- `PLEXSPACES_WORKER_THREADS`, `PLEXSPACES_MAX_BLOCKING_THREADS`: Tokio runtime sizing for the CLI process (defaults: CPU count and 512; a value that is not a positive number is ignored)
 - `RUST_LOG`: Log level and filters (`debug`, `info`, `warn`, `error`); the CLI has no `--verbose` or `--quiet` flag
 
 ## Examples
@@ -359,7 +361,7 @@ plexspaces start --node-id node1 --listen-addr 0.0.0.0:8000 --release-config rel
 
 # In another shell: deploy a WASM module
 plexspaces deploy --node localhost:8000 \
-  --app-id my-app --name my-app --wasm my_app.wasm --config app-config.toml
+  --app-id my-app --wasm my_app.wasm --config app-config.toml
 
 # Check it
 plexspaces list --node localhost:8000

@@ -43,11 +43,11 @@ async fn test_genserver_handle_request() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("test-genserver", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -113,11 +113,11 @@ async fn test_genevent_handle_event() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("test-genevent", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -183,11 +183,11 @@ async fn test_genfsm_handle_transition() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("test-genfsm", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -252,11 +252,11 @@ async fn test_fallback_to_handle_message() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("test-fallback", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -333,11 +333,11 @@ async fn test_channel_send_to_queue() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("test-channel", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000,        // max_fuel
         Some(channel_service), // channel_service
@@ -397,11 +397,11 @@ async fn test_channel_publish_to_topic() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("test-publish", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000,        // max_fuel
         Some(channel_service), // channel_service
@@ -463,11 +463,11 @@ async fn test_channel_service_optional() {
 
     // Create instance without channel service
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("test-optional", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -512,11 +512,11 @@ async fn test_instantiation_without_a_tenant_is_refused() {
     let limits = wasmtime::StoreLimitsBuilder::new().build();
 
     let result = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("no-tenant", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000,
         None, None, None, None, None, None, None, None, None, None, None,

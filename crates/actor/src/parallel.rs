@@ -35,6 +35,12 @@ use ulid::Ulid;
 /// Used as a fallback when the request does not specify a timeout.
 pub const DEFAULT_SHARD_TIMEOUT_SECS: u64 = 30;
 
+/// Longest timeout, in seconds, a request may ask of a shard operation. A guest sets the value,
+/// and an unbounded one would hold a call and its shard tasks without end.
+pub const MAX_SHARD_TIMEOUT_SECS: u64 = 3_600;
+
+const NANOS_PER_SEC: i128 = 1_000_000_000;
+
 /// Return the default shard operation timeout as a `Duration`.
 pub fn default_shard_timeout() -> Duration {
     Duration::from_secs(DEFAULT_SHARD_TIMEOUT_SECS)
@@ -43,9 +49,15 @@ pub fn default_shard_timeout() -> Duration {
 /// Convert an optional proto `prost_types::Duration` to a `std::time::Duration`,
 /// falling back to [`default_shard_timeout`] when `None`.
 pub fn resolve_timeout(proto: Option<&prost_types::Duration>) -> Duration {
-    proto
-        .map(|d| Duration::from_secs(d.seconds as u64) + Duration::from_nanos(d.nanos as u64))
-        .unwrap_or_else(default_shard_timeout)
+    proto.map(clamp_proto_timeout).unwrap_or_else(default_shard_timeout)
+}
+
+/// A request's proto duration as a `Duration` in `0..=MAX_SHARD_TIMEOUT_SECS`: a negative or
+/// inconsistent value is zero and an excessive one is the maximum.
+pub fn clamp_proto_timeout(proto: &prost_types::Duration) -> Duration {
+    let nanos = i128::from(proto.seconds) * NANOS_PER_SEC + i128::from(proto.nanos);
+    let max = i128::from(MAX_SHARD_TIMEOUT_SECS) * NANOS_PER_SEC;
+    Duration::from_nanos(nanos.clamp(0, max) as u64)
 }
 
 /// Result of a single shard in a parallel operation.
@@ -131,13 +143,55 @@ pub fn shard_query_responses_from_results(
         .collect()
 }
 
+/// Why a collective reduction cannot be computed from the shards' responses. Every variant is a
+/// property of the request and the data the actors returned, so the service answers
+/// FAILED_PRECONDITION; the texts carry no payload data, so they may reach the caller.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReductionError {
+    /// No shard produced a value to reduce.
+    #[error("No values available for reduction")]
+    NoValues,
+    /// The request left the reduction unspecified.
+    #[error("Collective reduction must be specified")]
+    Unspecified,
+    /// A numeric reduction met a value that is not a number.
+    #[error("{reduction} reduction requires numeric values")]
+    NotNumeric {
+        /// The reduction name, for example `SUM`.
+        reduction: String,
+    },
+    /// A SUM or PRODUCT does not fit the result type: an integer overflow, or a float result
+    /// that is infinite (JSON has no infinity, it would have turned into `null`).
+    #[error("{reduction} reduction overflowed")]
+    Overflow {
+        /// The reduction name, for example `SUM`.
+        reduction: String,
+    },
+    /// A boolean reduction met a value that is not a boolean.
+    #[error("{reduction} reduction requires boolean values")]
+    NotBoolean {
+        /// The reduction name, for example `BOOL_AND`.
+        reduction: String,
+    },
+    /// A shard's response payload is not JSON.
+    #[error("A shard response is not valid JSON")]
+    NotJson,
+    /// The target path is absent from a shard's response.
+    #[error("Collective target path '{path}' not found")]
+    PathNotFound {
+        /// The `value_path` of the request.
+        path: String,
+    },
+}
+
 /// Extract a JSON value from a message payload, optionally drilling into a
 /// dot-separated path specified by `CollectiveTargetField`.
 pub fn select_collective_value(
     response: &Message,
     target: Option<&CollectiveTargetField>,
-) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-    let value: serde_json::Value = serde_json::from_slice(&response.payload)?;
+) -> Result<serde_json::Value, ReductionError> {
+    let value: serde_json::Value =
+        serde_json::from_slice(&response.payload).map_err(|_| ReductionError::NotJson)?;
     let Some(target) = target else {
         return Ok(value);
     };
@@ -146,9 +200,9 @@ pub fn select_collective_value(
     }
     let mut current = &value;
     for segment in target.value_path.split('.') {
-        current = current
-            .get(segment)
-            .ok_or_else(|| format!("Collective target path '{}' not found", target.value_path))?;
+        current = current.get(segment).ok_or_else(|| ReductionError::PathNotFound {
+            path: target.value_path.clone(),
+        })?;
     }
     Ok(current.clone())
 }
@@ -159,20 +213,18 @@ pub fn select_collective_value(
 pub fn reduce_values(
     values: Vec<serde_json::Value>,
     reduction: i32,
-) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<serde_json::Value, ReductionError> {
     if values.is_empty() {
-        return Err("No values available for reduction".into());
+        return Err(ReductionError::NoValues);
     }
     let reduction = CollectiveReduction::try_from(reduction)
         .unwrap_or(CollectiveReduction::CollectiveReductionUnspecified);
     match reduction {
         CollectiveReduction::CollectiveReductionSum => {
-            let numbers = as_numbers(values, "SUM")?;
-            Ok(serde_json::Value::from(numbers.iter().fold(0.0, |sum, n| sum + n)))
+            fold_numbers(values, "SUM", 0, i64::checked_add, |sum, n| sum + n)
         }
         CollectiveReduction::CollectiveReductionProduct => {
-            let numbers = as_numbers(values, "PRODUCT")?;
-            Ok(serde_json::Value::from(numbers.iter().fold(1.0, |product, n| product * n)))
+            fold_numbers(values, "PRODUCT", 1, i64::checked_mul, |product, n| product * n)
         }
         CollectiveReduction::CollectiveReductionMin => {
             let numbers = as_numbers(values, "MIN")?;
@@ -205,22 +257,46 @@ pub fn reduce_values(
             Ok(serde_json::Value::from(flags.iter().any(|&flag| flag)))
         }
         CollectiveReduction::CollectiveReductionUnspecified => {
-            Err("Collective reduction must be specified".into())
+            Err(ReductionError::Unspecified)
         }
     }
 }
 
-/// Reads every value as a number, failing the whole reduction on the first one that is not.
-fn as_numbers(
+/// SUM/PRODUCT over `values`. Decision: all-integer input stays in i64 with checked math (exact,
+/// the result is an integer); anything else is f64. Overflow is an error, never `null`.
+fn fold_numbers(
     values: Vec<serde_json::Value>,
     reduction: &str,
-) -> Result<Vec<f64>, Box<dyn std::error::Error + Send + Sync>> {
+    identity: i64,
+    exact: fn(i64, i64) -> Option<i64>,
+    inexact: fn(f64, f64) -> f64,
+) -> Result<serde_json::Value, ReductionError> {
+    let overflow = || ReductionError::Overflow { reduction: reduction.to_string() };
+    if values.iter().all(serde_json::Value::is_i64) {
+        let total = values
+            .iter()
+            .filter_map(serde_json::Value::as_i64)
+            .try_fold(identity, exact)
+            .ok_or_else(overflow)?;
+        return Ok(serde_json::Value::from(total));
+    }
+    let numbers = as_numbers(values, reduction)?;
+    let total = numbers.iter().fold(identity as f64, |acc, &n| inexact(acc, n));
+    if total.is_finite() {
+        Ok(serde_json::Value::from(total))
+    } else {
+        Err(overflow())
+    }
+}
+
+/// Reads every value as a number, failing the whole reduction on the first one that is not.
+fn as_numbers(values: Vec<serde_json::Value>, reduction: &str) -> Result<Vec<f64>, ReductionError> {
     values
         .iter()
         .map(|value| {
             value
                 .as_f64()
-                .ok_or_else(|| format!("{reduction} reduction requires numeric values").into())
+                .ok_or_else(|| ReductionError::NotNumeric { reduction: reduction.to_string() })
         })
         .collect()
 }
@@ -229,13 +305,13 @@ fn as_numbers(
 fn as_booleans(
     values: Vec<serde_json::Value>,
     reduction: &str,
-) -> Result<Vec<bool>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<bool>, ReductionError> {
     values
         .iter()
         .map(|value| {
             value
                 .as_bool()
-                .ok_or_else(|| format!("{reduction} reduction requires boolean values").into())
+                .ok_or_else(|| ReductionError::NotBoolean { reduction: reduction.to_string() })
         })
         .collect()
 }
@@ -366,9 +442,23 @@ mod tests {
         assert_eq!(resolve_barrier_round(4, 0), Ok(5));
         assert_eq!(resolve_barrier_round(4, 5), Ok(5));
         assert_eq!(resolve_barrier_round(4, 4), Ok(4), "retry of the last round");
-        assert!(resolve_barrier_round(4, 6).is_err(), "skipped round");
-        assert!(resolve_barrier_round(4, 2).is_err(), "stale round");
-        assert!(resolve_barrier_round(0, 2).is_err());
+        assert_eq!(
+            resolve_barrier_round(4, 6),
+            Err("barrier round 6 is out of sequence: last completed round is 4, expected 5"
+                .to_string()),
+            "skipped round"
+        );
+        assert_eq!(
+            resolve_barrier_round(4, 2),
+            Err("barrier round 2 is out of sequence: last completed round is 4, expected 5"
+                .to_string()),
+            "stale round"
+        );
+        assert_eq!(
+            resolve_barrier_round(0, 2),
+            Err("barrier round 2 is out of sequence: last completed round is 0, expected 1"
+                .to_string())
+        );
     }
 
     #[test]
@@ -468,9 +558,52 @@ mod tests {
     }
 
     #[test]
+    fn sum_and_product_overflow_are_errors_not_null() {
+        let sum = CollectiveReduction::CollectiveReductionSum as i32;
+        let product = CollectiveReduction::CollectiveReductionProduct as i32;
+        let overflow = |reduction: &str| ReductionError::Overflow { reduction: reduction.into() };
+        assert_eq!(reduce_values(vec![json!(i64::MAX), json!(1)], sum).unwrap_err(), overflow("SUM"));
+        assert_eq!(
+            reduce_values(vec![json!(i64::MAX), json!(2)], product).unwrap_err(),
+            overflow("PRODUCT")
+        );
+        assert_eq!(reduce_values(vec![json!(1e308), json!(1e308)], sum).unwrap_err(), overflow("SUM"));
+        assert_eq!(
+            reduce_values(vec![json!(1e200), json!(1e200)], product).unwrap_err(),
+            overflow("PRODUCT")
+        );
+    }
+
+    #[test]
+    fn integer_sums_stay_exact_integers() {
+        let sum = CollectiveReduction::CollectiveReductionSum as i32;
+        let big = 9_007_199_254_740_993_i64; // 2^53 + 1, not representable as f64
+        assert_eq!(reduce_values(vec![json!(big), json!(2)], sum).unwrap(), json!(big + 2));
+        assert_eq!(reduce_values(vec![json!(1), json!(2.5)], sum).unwrap(), json!(3.5));
+    }
+
+    #[test]
     fn reduce_empty_values_errors() {
         let result = reduce_values(vec![], CollectiveReduction::CollectiveReductionSum as i32);
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), ReductionError::NoValues);
+    }
+
+    #[test]
+    fn reduce_booleans_rejects_non_boolean() {
+        let result = reduce_values(
+            vec![json!(1)],
+            CollectiveReduction::CollectiveReductionBoolAnd as i32,
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            ReductionError::NotBoolean { reduction: "BOOL_AND".to_string() }
+        );
+    }
+
+    #[test]
+    fn a_shard_response_that_is_not_json_is_a_typed_error() {
+        let msg = Message { payload: b"not json".to_vec(), ..Default::default() };
+        assert_eq!(select_collective_value(&msg, None).unwrap_err(), ReductionError::NotJson);
     }
 
     #[test]
@@ -480,14 +613,17 @@ mod tests {
             values,
             CollectiveReduction::CollectiveReductionUnspecified as i32,
         );
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), ReductionError::Unspecified);
     }
 
     #[test]
     fn reduce_sum_non_numeric_errors() {
         let values = vec![json!("not a number")];
         let result = reduce_values(values, CollectiveReduction::CollectiveReductionSum as i32);
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err(),
+            ReductionError::NotNumeric { reduction: "SUM".to_string() }
+        );
     }
 
     // --- select_collective_value ---
@@ -538,7 +674,7 @@ mod tests {
             value_path: "b.c".to_string(),
         };
         let result = select_collective_value(&msg, Some(&target));
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), ReductionError::PathNotFound { path: "b.c".to_string() });
     }
 
     // --- build_collective_message ---
@@ -667,6 +803,20 @@ mod tests {
     fn resolve_timeout_uses_default_when_none() {
         let timeout = resolve_timeout(None);
         assert_eq!(timeout, Duration::from_secs(DEFAULT_SHARD_TIMEOUT_SECS));
+    }
+
+    #[test]
+    fn resolve_timeout_clamps_a_negative_and_an_excessive_duration() {
+        let proto = |seconds, nanos| prost_types::Duration { seconds, nanos };
+        assert_eq!(resolve_timeout(Some(&proto(-1, 0))), Duration::ZERO);
+        assert_eq!(
+            resolve_timeout(Some(&proto(i64::MAX, 999_999_999))),
+            Duration::from_secs(MAX_SHARD_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            resolve_timeout(Some(&proto(MAX_SHARD_TIMEOUT_SECS as i64, 0))),
+            Duration::from_secs(MAX_SHARD_TIMEOUT_SECS)
+        );
     }
 
     #[test]

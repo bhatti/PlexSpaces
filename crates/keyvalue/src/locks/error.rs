@@ -18,6 +18,7 @@
 
 //! Error types for distributed lock operations.
 
+use plexspaces_common::{RequestContext, RequestContextExt};
 use thiserror::Error;
 
 /// Result type for lock operations.
@@ -58,4 +59,22 @@ pub enum LockError {
     /// Configuration error
     #[error("Configuration error: {0}")]
     ConfigError(String),
+
+    /// The context carries no tenant, so the lock has no owner scope.
+    #[error("Tenant required: lock access requires a non-empty tenant_id")]
+    TenantRequired,
+}
+
+/// Every lock belongs to a tenant, so an operation without one is refused before it reaches the
+/// backend, where an empty tenant would share one lock space with every caller that forgot to
+/// set it. The system scope (an admin context with no tenant, used by node processes such as the
+/// background scheduler) is the one deliberate exception and keeps its own lock space.
+///
+/// # Errors
+/// [`LockError::TenantRequired`] when the context carries no tenant and is not the system scope.
+pub(crate) fn require_tenant(ctx: &RequestContext) -> LockResult<()> {
+    if ctx.tenant_id().is_empty() && !ctx.is_system_admin() {
+        return Err(LockError::TenantRequired);
+    }
+    Ok(())
 }

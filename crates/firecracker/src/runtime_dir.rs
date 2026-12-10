@@ -483,8 +483,14 @@ mod tests {
                 matches!(runtime.vm_paths(id), Err(FirecrackerError::InvalidId { .. })),
                 "{id:?}"
             );
-            assert!(runtime.prepare_vm_dir(id).is_err(), "{id:?}");
-            assert!(runtime.trusted_socket(id).is_err(), "{id:?}");
+            assert!(
+                matches!(runtime.prepare_vm_dir(id), Err(FirecrackerError::InvalidId { .. })),
+                "{id:?}"
+            );
+            assert!(
+                matches!(runtime.trusted_socket(id), Err(FirecrackerError::InvalidId { .. })),
+                "{id:?}"
+            );
         }
     }
 
@@ -510,9 +516,14 @@ mod tests {
             PathBuf::from("/"),
             runtime.root().join(".."),
         ] {
+            let result = runtime.remove_file_within(&attempt);
             assert!(
-                runtime.remove_file_within(&attempt).is_err(),
-                "{}",
+                matches!(
+                    &result,
+                    Err(FirecrackerError::PathOutsideRuntimeDir(path))
+                        if *path == attempt.display().to_string()
+                ),
+                "{}: {result:?}",
                 attempt.display()
             );
         }
@@ -535,7 +546,10 @@ mod tests {
         ));
         assert!(victim.exists());
         // The VM directory itself being a symlink is refused before anything is removed.
-        assert!(runtime.prepare_vm_dir("evil").is_err());
+        assert!(matches!(
+            runtime.prepare_vm_dir("evil"),
+            Err(FirecrackerError::InsecureRuntimeDir { .. })
+        ));
         assert!(victim.exists());
     }
 
@@ -548,13 +562,19 @@ mod tests {
         symlink(&target, &paths.socket).unwrap();
 
         runtime.remove_file_within(&paths.socket).unwrap();
-        assert!(fs::symlink_metadata(&paths.socket).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&paths.socket).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
         assert_eq!(fs::read(&target).unwrap(), b"keep");
 
         // A symlink planted before start-up is cleared the same way.
         symlink(&target, &paths.socket).unwrap();
         runtime.prepare_vm_dir("vm-1").unwrap();
-        assert!(fs::symlink_metadata(&paths.socket).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&paths.socket).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
         assert_eq!(fs::read(&target).unwrap(), b"keep");
     }
 
@@ -578,7 +598,10 @@ mod tests {
 
         let paths = runtime.prepare_vm_dir("vm-2").unwrap();
         fs::write(paths.dir.join("stranger"), b"x").unwrap();
-        assert!(runtime.remove_vm_dir("vm-2").is_err());
+        assert!(matches!(
+            runtime.remove_vm_dir("vm-2"),
+            Err(FirecrackerError::IoError(_))
+        ));
         assert!(paths.dir.join("stranger").exists());
     }
 
@@ -642,7 +665,10 @@ mod tests {
             Err(FirecrackerError::TapNameCollision { .. })
         ));
         runtime.release_tap("tap-abc", "vm-2").unwrap();
-        assert!(runtime.claim_tap("tap-abc", "vm-2").is_err());
+        assert!(matches!(
+            runtime.claim_tap("tap-abc", "vm-2"),
+            Err(FirecrackerError::TapNameCollision { .. })
+        ));
         runtime.release_tap("tap-abc", "vm-1").unwrap();
         runtime.claim_tap("tap-abc", "vm-2").unwrap();
     }
@@ -669,8 +695,14 @@ mod tests {
             resolve_root(env(&[("HOME", "/home/u")])).unwrap(),
             PathBuf::from("/home/u/.plexspaces/run/firecracker")
         );
-        assert!(resolve_root(env(&[])).is_err());
+        assert!(matches!(
+            resolve_root(env(&[])),
+            Err(FirecrackerError::ConfigurationError(_))
+        ));
         // A relative value is not an answer.
-        assert!(resolve_root(env(&[(RUNTIME_DIR_ENV, "run"), ("HOME", "rel")])).is_err());
+        assert!(matches!(
+            resolve_root(env(&[(RUNTIME_DIR_ENV, "run"), ("HOME", "rel")])),
+            Err(FirecrackerError::ConfigurationError(_))
+        ));
     }
 }

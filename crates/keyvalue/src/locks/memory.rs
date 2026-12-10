@@ -24,6 +24,7 @@
 //! - No persistence: locks are lost on restart. Entries stay until deleted with
 //!   `release_lock(delete_lock = true)`.
 
+use crate::locks::error::require_tenant;
 use crate::locks::{
     AcquireLockOptions, Lock, LockError, LockManager, LockResult, ReleaseLockOptions,
     RenewLockOptions,
@@ -102,6 +103,7 @@ impl LockManager for MemoryLockManager {
         ctx: &RequestContext,
         options: AcquireLockOptions,
     ) -> LockResult<Lock> {
+        require_tenant(ctx)?;
         let key = Self::key(ctx, &options.lock_key);
         let now = SystemTime::now();
         let mut locks = self.locks.lock().await;
@@ -134,6 +136,7 @@ impl LockManager for MemoryLockManager {
         ctx: &RequestContext,
         options: RenewLockOptions,
     ) -> LockResult<Lock> {
+        require_tenant(ctx)?;
         let now = SystemTime::now();
         let mut locks = self.locks.lock().await;
         let entry = locks
@@ -163,6 +166,7 @@ impl LockManager for MemoryLockManager {
         ctx: &RequestContext,
         options: ReleaseLockOptions,
     ) -> LockResult<()> {
+        require_tenant(ctx)?;
         let key = Self::key(ctx, &options.lock_key);
         let mut locks = self.locks.lock().await;
         let entry = locks
@@ -189,6 +193,7 @@ impl LockManager for MemoryLockManager {
 
     #[instrument(skip(self, ctx), fields(lock_key = %lock_key, tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace()))]
     async fn get_lock(&self, ctx: &RequestContext, lock_key: &str) -> LockResult<Option<Lock>> {
+        require_tenant(ctx)?;
         let locks = self.locks.lock().await;
         Ok(locks
             .get(&Self::key(ctx, lock_key))

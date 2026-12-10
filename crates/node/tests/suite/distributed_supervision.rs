@@ -103,7 +103,10 @@ async fn test_monitor_nonexistent_actor() {
         )
         .await;
 
-    assert!(result.is_err(), "Monitoring non-existent actor should fail");
+    assert!(
+        matches!(&result, Err(plexspaces_node::NodeError::ActorNotFound(_))),
+        "Monitoring non-existent actor should fail: {result:?}"
+    );
 }
 
 /// Test 3: Local actor terminates → supervisor receives `__DOWN__` in mailbox.

@@ -70,7 +70,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::{ClaimResult, Inner, RunKey, RunnerConfig, RunnerHealth, ScanResult, WorkflowRunner};
-use crate::storage::{ClaimDecision, PageRequest, RecoveryScope, MAX_FAILURE_REASON_LEN};
+use crate::storage::{ClaimDecision, CursorPageRequest, RecoveryScope, MAX_FAILURE_REASON_LEN};
 use crate::types::{ExecutionStatus, WorkflowError, WorkflowExecution};
 
 /// Pages one scan reads at most.
@@ -280,7 +280,7 @@ impl Inner {
             if free == 0 || self.lock().closed {
                 break;
             }
-            let request = PageRequest {
+            let request = CursorPageRequest {
                 limit: free.min(MAX_PAGE_SIZE),
                 after: after.take(),
             };

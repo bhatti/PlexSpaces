@@ -23,6 +23,7 @@ use async_trait::async_trait;
 use tracing::{debug, trace};
 
 use plexspaces_actor::actor_context::ProcessGroupService;
+use plexspaces_service_traits::PublishOutcome;
 use plexspaces_actor::process_groups::ProcessGroupError;
 use plexspaces_actor::{DiscoverOptions, RequestContext, RequestContextExt};
 use plexspaces_proto::common::v1::Message;
@@ -46,10 +47,12 @@ fn member_ids_of_group(registrations: Vec<ObjectRegistration>, prefix: &str) -> 
         .into_iter()
         .filter(|r| r.object_id.starts_with(prefix))
         .map(|r| {
-            // Extract actor_id from object_id: "pg:tenant:ns:group:member:actor@node"
+            // Extract actor_id from object_id: "pg:tenant:ns:group:member:actor@node". Only the
+            // registering node is dropped: a canonical actor id carries its own `@node`, which
+            // delivery needs.
             r.object_id
                 .strip_prefix(prefix)
-                .and_then(|s| s.split('@').next())
+                .and_then(|s| s.rsplit_once('@').map(|(actor, _)| actor))
                 .unwrap_or("")
                 .to_string()
         })
@@ -66,7 +69,47 @@ fn member_ids_of_group(registrations: Vec<ObjectRegistration>, prefix: &str) -> 
     unique_members
 }
 
+/// Members a publish hands the message to at once.
+const PUBLISH_FANOUT: usize = 32;
+
 impl ProcessGroupServiceImpl {
+    /// Hands `message` to every member through the actor registry (local mailbox, or the remote
+    /// node over gRPC), under the publisher's own context so tenant and namespace isolation
+    /// apply. A member that cannot be reached (unknown id, gone actor, refused mailbox) is
+    /// counted as failed and does not stop the others.
+    async fn deliver(
+        &self,
+        ctx: &RequestContext,
+        recipients: Vec<String>,
+        message: Message,
+    ) -> PublishOutcome {
+        use futures::StreamExt;
+        let Some(registry) = self.service_locator.actor_registry().await else {
+            return PublishOutcome { delivered: 0, failed: recipients.len() as u32 };
+        };
+        let results: Vec<bool> = futures::stream::iter(recipients)
+            .map(|member| {
+                let (registry, message) = (registry.clone(), message.clone());
+                async move {
+                    let Ok(target) = plexspaces_actor::ActorId::from_canonical(&member) else {
+                        return false;
+                    };
+                    match registry.tell(ctx, &target, message).await {
+                        Ok(()) => true,
+                        Err(error) => {
+                            debug!(%member, %error, "A group member did not receive the message");
+                            false
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(PUBLISH_FANOUT)
+            .collect()
+            .await;
+        let delivered = results.iter().filter(|ok| **ok).count() as u32;
+        PublishOutcome { delivered, failed: results.len() as u32 - delivered }
+    }
+
     /// Registers `actor_id` in the local cache (or raises its join count) and merges `topics`;
     /// returns the new join count.
     async fn record_local_join(
@@ -172,6 +215,7 @@ impl ProcessGroupServiceImpl {
 
 #[async_trait]
 impl ProcessGroupService for ProcessGroupServiceImpl {
+    #[tracing::instrument(level = "debug", name = "process_group.create", skip_all, fields(group_name = %group_name, tenant_id = %ctx.tenant_id()))]
     async fn create_group(
         &self,
         ctx: &RequestContext,
@@ -179,13 +223,6 @@ impl ProcessGroupService for ProcessGroupServiceImpl {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.check_accepting_requests()?;
 
-        let span = tracing::span!(
-            tracing::Level::DEBUG,
-            "process_group.create",
-            group_name = %group_name,
-            tenant_id = %ctx.tenant_id()
-        );
-        let _guard = span.enter();
         trace!("Creating process group");
 
         let object_registry = self.get_object_registry().await?;
@@ -217,6 +254,7 @@ impl ProcessGroupService for ProcessGroupServiceImpl {
         Ok(())
     }
 
+    #[tracing::instrument(level = "debug", name = "process_group.delete", skip_all, fields(group_name = %group_name, tenant_id = %ctx.tenant_id()))]
     async fn delete_group(
         &self,
         ctx: &RequestContext,
@@ -224,25 +262,41 @@ impl ProcessGroupService for ProcessGroupServiceImpl {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.check_accepting_requests()?;
 
-        let span = tracing::span!(
-            tracing::Level::DEBUG,
-            "process_group.delete",
-            group_name = %group_name,
-            tenant_id = %ctx.tenant_id()
-        );
-        let _guard = span.enter();
         trace!("Deleting process group");
 
         let object_registry = self.get_object_registry().await?;
+
+        // Memberships first: a group created again under the same name must start empty, and a
+        // membership of a group that is gone is unreachable. Each one is unregistered under its
+        // own object id (the id carries the registering node).
+        let member_prefix = format!(
+            "pg:{}:{}:{}:member:",
+            ctx.tenant_id(),
+            ctx.namespace(),
+            group_name
+        );
+        let memberships = object_registry
+            .discover(
+                ctx,
+                DiscoverOptions {
+                    object_type: Some(ObjectType::ObjectTypeProcessGroup),
+                    object_category: Some("membership".to_string()),
+                    limit: 10000,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        for membership in memberships.into_iter().filter(|r| r.object_id.starts_with(&member_prefix)) {
+            object_registry
+                .unregister(ctx, ObjectType::ObjectTypeProcessGroup, &membership.object_id)
+                .await?;
+        }
 
         // Unregister group from ObjectRegistry (idempotent)
         let group_id = Self::group_object_id(ctx.tenant_id(), ctx.namespace(), group_name);
         let _ = object_registry
             .unregister(ctx, ObjectType::ObjectTypeProcessGroup, &group_id)
             .await;
-
-        // TODO: Also unregister all memberships (would need prefix scan in ObjectRegistry)
-        // For now, memberships become orphaned - could be cleaned up by background job
 
         // Remove from local state
         let cache_key = Self::cache_key(ctx.tenant_id(), ctx.namespace(), group_name);
@@ -257,6 +311,7 @@ impl ProcessGroupService for ProcessGroupServiceImpl {
         Ok(())
     }
 
+    #[tracing::instrument(level = "debug", name = "process_group.join", skip_all, fields(group_name = %group_name, actor_id = %actor_id, tenant_id = %ctx.tenant_id()))]
     async fn join_group(
         &self,
         ctx: &RequestContext,
@@ -266,14 +321,6 @@ impl ProcessGroupService for ProcessGroupServiceImpl {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.check_accepting_requests()?;
 
-        let span = tracing::span!(
-            tracing::Level::DEBUG,
-            "process_group.join",
-            group_name = %group_name,
-            actor_id = %actor_id,
-            tenant_id = %ctx.tenant_id()
-        );
-        let _guard = span.enter();
         trace!("Joining process group");
 
         let object_registry = self.get_object_registry().await?;
@@ -305,6 +352,7 @@ impl ProcessGroupService for ProcessGroupServiceImpl {
         Ok(())
     }
 
+    #[tracing::instrument(level = "debug", name = "process_group.leave", skip_all, fields(group_name = %group_name, actor_id = %actor_id, tenant_id = %ctx.tenant_id()))]
     async fn leave_group(
         &self,
         ctx: &RequestContext,
@@ -313,14 +361,6 @@ impl ProcessGroupService for ProcessGroupServiceImpl {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.check_accepting_requests()?;
 
-        let span = tracing::span!(
-            tracing::Level::DEBUG,
-            "process_group.leave",
-            group_name = %group_name,
-            actor_id = %actor_id,
-            tenant_id = %ctx.tenant_id()
-        );
-        let _guard = span.enter();
         trace!("Leaving process group");
 
         let object_registry = self.get_object_registry().await?;
@@ -463,23 +503,16 @@ impl ProcessGroupService for ProcessGroupServiceImpl {
         Ok(groups)
     }
 
+    #[tracing::instrument(level = "debug", name = "process_group.publish", skip_all, fields(group_name = %group_name, topic = ?topic, tenant_id = %ctx.tenant_id()))]
     async fn publish_to_group(
         &self,
         ctx: &RequestContext,
         group_name: &str,
         topic: Option<&str>,
-        _message: Message,
-    ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+        message: Message,
+    ) -> Result<PublishOutcome, Box<dyn std::error::Error + Send + Sync>> {
         self.check_accepting_requests()?;
 
-        let span = tracing::span!(
-            tracing::Level::DEBUG,
-            "process_group.publish",
-            group_name = %group_name,
-            topic = ?topic,
-            tenant_id = %ctx.tenant_id()
-        );
-        let _guard = span.enter();
         trace!("Publishing to process group");
 
         // Get all members (cluster-wide)
@@ -493,21 +526,23 @@ impl ProcessGroupService for ProcessGroupServiceImpl {
             all_members
         };
 
-        let recipient_count = recipients.len() as u32;
+        let outcome = self.deliver(ctx, recipients, message).await;
 
-        // TODO: Actually deliver messages to recipients via ActorService
-        // For now, just log and return count
-        // In production, would:
-        // 1. Get ActorService from ServiceLocator
-        // 2. For each recipient, send message via ActorService.send()
-        // 3. Track failures
-
-        debug!(recipient_count, %group_name, "Published message to recipients in group");
+        debug!(
+            delivered = outcome.delivered,
+            failed = outcome.failed,
+            %group_name,
+            "Published message to the members of a group"
+        );
 
         self.count_operation("plexspaces_process_groups_publish_total", ctx)
             .await;
-        metrics::histogram!("plexspaces_process_groups_fanout_size").record(recipient_count as f64);
+        metrics::histogram!("plexspaces_process_groups_fanout_size")
+            .record(f64::from(outcome.delivered + outcome.failed));
+        if outcome.failed > 0 {
+            self.count_operation("plexspaces_process_groups_publish_failures_total", ctx).await;
+        }
 
-        Ok(recipient_count)
+        Ok(outcome)
     }
 }

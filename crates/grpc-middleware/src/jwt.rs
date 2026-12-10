@@ -37,7 +37,6 @@
 
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use plexspaces_common::RequestContextExt;
-use serde::{Deserialize, Deserializer, Serialize};
 
 use plexspaces_common::{
     allowed_namespaces_header_value, namespace_grant_covers, ADMIN_HEADER, NAMESPACE_HEADER,
@@ -45,26 +44,6 @@ use plexspaces_common::{
 };
 
 use crate::jwt_keys::JwtKeyPair;
-
-/// Deserialize `aud` claim per RFC 7519: accepts either a single string or an array of strings.
-pub(crate) fn deserialize_aud<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum AudValue {
-        Single(String),
-        Multiple(Vec<String>),
-    }
-    match AudValue::deserialize(deserializer)? {
-        AudValue::Single(s) => Ok(if s.is_empty() { vec![] } else { vec![s] }),
-        AudValue::Multiple(v) => Ok(v),
-    }
-}
-
-/// Hint message for auth-related errors
-pub const AUTH_REQUIRED_HINT: &str = " For local testing, set PLEXSPACES_DISABLE_AUTH=1.";
 
 /// Request headers that carry the caller's identity and therefore may only be written from
 /// verified claims (the node-caller marker is never stamped for users: it is stripped) (see [`JwtClaims::stamp_identity_headers`]).
@@ -82,65 +61,36 @@ pub const IDENTITY_HEADERS: [&str; 7] = [
     plexspaces_actor::ALLOWED_NAMESPACES_HEADER,
 ];
 
-/// JWT claims extracted from token
-///
-/// ## Purpose
-/// Contains all claims needed for PlexSpaces authentication and authorization.
-/// Used by both gRPC interceptors and HTTP middleware.
-///
-/// ## Standard Claims (RFC 7519)
-/// - `sub`: Subject (user ID)
-/// - `exp`: Expiration time
-/// - `iat`: Issued at time
-/// - `iss`: Issuer
-/// - `aud`: Audience
-///
-/// ## Custom Claims (PlexSpaces)
-/// - `tenant_id`: Tenant identifier for multi-tenancy
-/// - `roles`: User roles for RBAC
-/// - `groups`: User groups for group-based access
-/// - `is_admin`: Admin flag for elevated privileges
-/// - `namespaces`: Namespaces of the tenant the token may reach (`"*"` = all of them); absent
-///   or empty means none (see [`JwtClaims::allows_namespace`])
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct JwtClaims {
-    /// Subject (user ID)
-    pub sub: String,
-    /// Expiration time (Unix timestamp)
-    pub exp: i64,
-    /// Issued at time (Unix timestamp)
-    pub iat: i64,
-    /// Issuer
-    #[serde(default)]
-    pub iss: String,
-    /// Audience (RFC 7519: may be a single string or an array of strings)
-    ///
-    /// Not serialized when empty: an empty `aud` array is not a valid audience for third-party
-    /// JWKS consumers.
-    #[serde(default, deserialize_with = "deserialize_aud", skip_serializing_if = "Vec::is_empty")]
-    pub aud: Vec<String>,
-    /// Tenant ID for multi-tenancy
-    #[serde(default)]
-    pub tenant_id: String,
-    /// User roles for RBAC
-    #[serde(default)]
-    pub roles: Vec<String>,
-    /// User groups for group-based access
-    #[serde(default)]
-    pub groups: Vec<String>,
-    /// Admin flag
-    #[serde(default)]
-    pub is_admin: bool,
-    /// JWT ID — present on API tokens, maps to token_id in api_tokens table for revocation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jti: Option<String>,
-    /// Namespaces of the tenant this token may reach; `"*"` stands for all of them.
-    ///
-    /// Design decision: a JSON array of strings like `roles` and `groups`, absent = none
-    /// (fail closed). Rejected alternative: a delimited string, which needs escaping and a
-    /// second parser on every consumer.
-    #[serde(default)]
-    pub namespaces: Vec<String>,
+/// The claims of a validated token (the proto message `plexspaces.security.v1.JwtClaims`; the
+/// token payload is its JSON form). Used by the gRPC interceptors and the HTTP middleware; the
+/// namespace, header and request-context rules are in [`JwtClaimsExt`].
+pub use plexspaces_proto::security::v1::JwtClaims;
+
+/// The authorization rules over [`JwtClaims`] (an extension trait because the type is
+/// generated from the proto).
+pub trait JwtClaimsExt {
+    /// Namespace is not present in JWT — it comes from the request context.
+    fn namespace(&self) -> &str;
+    /// Whether this token may reach namespace `ns` of tenant `request_tenant`: only its own
+    /// tenant (an admin included), except the system scope (an admin token with an empty
+    /// `tenant_id`); within the tenant an admin and a holder of a `"*"` entry reach every
+    /// namespace, otherwise `ns` must be non-empty and listed in `namespaces`.
+    fn allows_namespace(&self, request_tenant: &str, ns: &str) -> bool;
+    /// The tier-1 namespace rule of the auth layers: a request that names no namespace passes,
+    /// a named one must be reached by the claims in their own tenant.
+    fn reaches_named_namespace(&self, ns: &str) -> bool;
+    /// The identity headers these claims dictate, as a standalone map.
+    fn identity_headers(&self) -> axum::http::HeaderMap;
+    /// Replaces the identity headers of `headers` with the ones these validated claims dictate.
+    fn stamp_identity_headers(&self, headers: &mut axum::http::HeaderMap);
+    /// A `RequestContext` of these validated claims in `namespace`.
+    fn to_request_context(
+        &self,
+        namespace: String,
+        auth_enabled: bool,
+    ) -> plexspaces_common::RequestContext;
+    /// [`Self::to_request_context`] with the empty namespace.
+    fn to_request_context_default(&self, auth_enabled: bool) -> plexspaces_common::RequestContext;
 }
 
 /// A namespace grant that exceeds what the granting side holds (see [`cap_requested_namespaces`]).
@@ -154,7 +104,7 @@ pub struct NamespaceGrantDenied {
 /// Namespaces a token minted by `minter` may carry, or the first entry that is not allowed.
 ///
 /// The grant is for `request_tenant`. Every `requested` entry must be covered by the minter
-/// ([`JwtClaims::allows_namespace`], which also refuses a minter of another tenant), so `"*"`
+/// ([`JwtClaimsExt::allows_namespace`], which also refuses a minter of another tenant), so `"*"`
 /// needs a `"*"` entry or a tenant admin. When the token is minted for another user, `target`
 /// is that user's `(allowed_namespaces, is_admin)` and every entry must be covered by it as
 /// well, which caps the token at the intersection of the two sets (a `"*"` on one side defers
@@ -180,9 +130,9 @@ pub fn cap_requested_namespaces(
     Ok(granted)
 }
 
-impl JwtClaims {
+impl JwtClaimsExt for JwtClaims {
     /// Namespace is not present in JWT — it comes from the request context.
-    pub fn namespace(&self) -> &str {
+    fn namespace(&self) -> &str {
         ""
     }
 
@@ -194,7 +144,7 @@ impl JwtClaims {
     /// tenant an admin and a holder of a `"*"` entry reach every namespace (including the empty
     /// "no namespace" scope); otherwise `ns` must be non-empty and equal an entry of
     /// `namespaces`. Absent or empty `namespaces` reach nothing.
-    pub fn allows_namespace(&self, request_tenant: &str, ns: &str) -> bool {
+    fn allows_namespace(&self, request_tenant: &str, ns: &str) -> bool {
         let system_scope = self.is_admin && self.tenant_id.is_empty();
         (system_scope || self.tenant_id == request_tenant)
             && namespace_grant_covers(&self.namespaces, self.is_admin, ns)
@@ -204,14 +154,14 @@ impl JwtClaims {
     /// namespace (`ns` empty) passes, because many methods name none and the services decide
     /// those through the request context; a named one must be reached by the claims in their
     /// own tenant ([`allows_namespace`](JwtClaims::allows_namespace)).
-    pub fn reaches_named_namespace(&self, ns: &str) -> bool {
+    fn reaches_named_namespace(&self, ns: &str) -> bool {
         ns.is_empty() || self.allows_namespace(&self.tenant_id, ns)
     }
 
     /// The identity headers these claims dictate, as a standalone map: the form a long-lived
     /// session (a WebSocket) keeps to forward its identity to the in-process gRPC services
     /// with [`forward_identity`].
-    pub fn identity_headers(&self) -> axum::http::HeaderMap {
+    fn identity_headers(&self) -> axum::http::HeaderMap {
         let mut headers = axum::http::HeaderMap::new();
         self.stamp_identity_headers(&mut headers);
         headers
@@ -224,7 +174,7 @@ impl JwtClaims {
     /// handlers read the tenant and admin flag from these headers, so they must only ever come
     /// from a verified token. This is the single implementation shared by the HTTP gateway and
     /// the gRPC surface.
-    pub fn stamp_identity_headers(&self, headers: &mut axum::http::HeaderMap) {
+    fn stamp_identity_headers(&self, headers: &mut axum::http::HeaderMap) {
         for name in IDENTITY_HEADERS {
             headers.remove(name);
         }
@@ -267,7 +217,7 @@ impl JwtClaims {
     /// let claims = validate_bearer_token_with_keypair(&key_pair, Some("Bearer eyJ..."))?;
     /// let ctx = claims.to_request_context("my-namespace".to_string(), true);
     /// ```
-    pub fn to_request_context(
+    fn to_request_context(
         &self,
         namespace: String,
         auth_enabled: bool,
@@ -288,7 +238,7 @@ impl JwtClaims {
     /// ## Purpose
     /// Convenience method when namespace is not available from request.
     /// Uses empty string as namespace.
-    pub fn to_request_context_default(
+    fn to_request_context_default(
         &self,
         auth_enabled: bool,
     ) -> plexspaces_common::RequestContext {
@@ -297,7 +247,9 @@ impl JwtClaims {
 }
 
 /// Identity headers an HTTP-to-gRPC bridge forwards: the tenant, the user, the admin flag and the
-/// namespace grant. Roles and groups are not authorization inputs of the services.
+/// namespace grant, a subset of [`IDENTITY_HEADERS`] (a test keeps it one). Roles and groups are
+/// not authorization inputs of the services; the node-caller marker and the call kind are set by
+/// the node, never copied from a request.
 const FORWARDED_IDENTITY_HEADERS: [&str; 4] = [
     TENANT_HEADER,
     USER_ID_HEADER,
@@ -342,17 +294,92 @@ pub fn forward_identity(from: &axum::http::HeaderMap, to: &mut tonic::metadata::
     }
 }
 
+/// Why a credential was refused; the failed-auth limiter counts only [`Self::BadToken`].
+///
+/// Decision: a typed kind decided where the token is decoded, never recovered from the message.
+/// Expired and otherwise refused tokens are validly signed, so they come from real clients and
+/// are not guesses. docs/security.md, "Failed-auth limiter".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectionKind {
+    /// No bearer token was presented.
+    Missing,
+    /// Bad signature or format: the token was not issued by this cluster.
+    BadToken,
+    /// Validly signed but expired or not yet valid.
+    Expired,
+    /// Validly signed but unacceptable (node token as user token, no tenant, wrong subject).
+    Refused,
+}
+
+impl RejectionKind {
+    /// The short, stable reason a client is told. It names neither the environment (no
+    /// "disable auth" hint) nor the validation library's error text, which would help a
+    /// guesser tell a wrong key from a malformed token.
+    pub fn client_message(self) -> &'static str {
+        match self {
+            RejectionKind::Missing => "missing credential",
+            RejectionKind::BadToken | RejectionKind::Refused => "invalid credential",
+            RejectionKind::Expired => "expired credential",
+        }
+    }
+}
+
+/// A refused credential: the [`RejectionKind`] and the stable reason for the caller.
+///
+/// The detail of why (library error, claim name) is logged at debug level on construction and
+/// never stored or returned, so it cannot reach a client or a token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JwtRejection {
+    kind: RejectionKind,
+}
+
+impl JwtRejection {
+    pub(crate) fn new(kind: RejectionKind, detail: impl std::fmt::Display) -> Self {
+        // Debug level: an unauthenticated caller controls how often this happens.
+        tracing::debug!(kind = ?kind, detail = %detail, "credential rejected");
+        Self { kind }
+    }
+
+    /// Classifies a signature-verification failure of `jsonwebtoken`.
+    pub(crate) fn from_decode(error: &jsonwebtoken::errors::Error) -> Self {
+        use jsonwebtoken::errors::ErrorKind;
+        let kind = match error.kind() {
+            ErrorKind::ExpiredSignature | ErrorKind::ImmatureSignature => RejectionKind::Expired,
+            _ => RejectionKind::BadToken,
+        };
+        Self::new(kind, error)
+    }
+
+    /// Why the credential was refused.
+    pub fn kind(&self) -> RejectionKind {
+        self.kind
+    }
+
+    /// The message to return to the caller: the stable reason of [`RejectionKind::client_message`].
+    pub fn message(&self) -> &str {
+        self.kind.client_message()
+    }
+}
+
+impl std::fmt::Display for JwtRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for JwtRejection {}
+
 /// Validate a Bearer token from the Authorization header using an ES256 key pair.
 pub fn validate_bearer_token_with_keypair(
     key_pair: &JwtKeyPair,
     auth_header: Option<&str>,
-) -> Result<JwtClaims, String> {
+) -> Result<JwtClaims, JwtRejection> {
     let token = auth_header
         .and_then(|v| v.strip_prefix("Bearer ").map(str::trim))
         .ok_or_else(|| {
-            format!(
-                "Missing or invalid Authorization header (expected: Bearer <token>).{}",
-                AUTH_REQUIRED_HINT
+            JwtRejection::new(
+                RejectionKind::Missing,
+                "Authorization header absent or not `Bearer <token>`",
             )
         })?;
 
@@ -363,17 +390,27 @@ pub fn validate_bearer_token_with_keypair(
 pub fn validate_jwt_token_with_keypair(
     key_pair: &JwtKeyPair,
     token: &str,
-) -> Result<JwtClaims, String> {
+) -> Result<JwtClaims, JwtRejection> {
     validate_es256_token(key_pair.decoding_key(), token)
 }
+
+/// Clock skew, in seconds, tolerated on `exp` and `nbf` of a user token.
+///
+/// Why 60 and not the node token's zero: a user token comes from a login or an external
+/// signer whose clock this node does not control, while a node token is backdated by its minter
+/// (`NODE_TOKEN_NBF_SKEW_SECS`) and so needs none.
+pub const USER_TOKEN_LEEWAY_SECS: u64 = 60;
 
 /// The signature and expiry rules every user token is checked with. The algorithm is fixed to
 /// ES256 here, never taken from the token header, so a token cannot pick a weaker algorithm
 /// (algorithm confusion). `iss` and `aud` are not enforced: the node is the only issuer and
-/// tokens are bound to a tenant, not to an audience.
+/// tokens are bound to a tenant, not to an audience. A token carrying `nbf` is refused until
+/// that time (minus the leeway); a token without `nbf` is accepted.
 pub(crate) fn es256_validation() -> Validation {
     let mut validation = Validation::new(Algorithm::ES256);
     validation.validate_exp = true;
+    validation.validate_nbf = true;
+    validation.leeway = USER_TOKEN_LEEWAY_SECS;
     validation.validate_aud = false;
     validation
 }
@@ -390,22 +427,15 @@ pub(crate) fn es256_validation() -> Validation {
 pub(crate) fn validate_es256_token(
     decoding_key: &DecodingKey,
     token: &str,
-) -> Result<JwtClaims, String> {
-    let token_data = decode::<JwtClaims>(token, decoding_key, &es256_validation()).map_err(|e| {
-        format!(
-            "JWT validation failed: {} (token may be expired or invalid).{}",
-            e, AUTH_REQUIRED_HINT
-        )
-    })?;
+) -> Result<JwtClaims, JwtRejection> {
+    let token_data = decode::<JwtClaims>(token, decoding_key, &es256_validation())
+        .map_err(|e| JwtRejection::from_decode(&e))?;
 
     let claims = token_data.claims;
     reject_node_token(&claims)?;
 
     if claims.tenant_id.is_empty() {
-        return Err(format!(
-            "JWT missing tenant_id claim.{}",
-            AUTH_REQUIRED_HINT
-        ));
+        return Err(JwtRejection::new(RejectionKind::Refused, "token has no tenant_id claim"));
     }
 
     Ok(claims)
@@ -424,39 +454,48 @@ pub(crate) mod test_support {
             .into_kind()
     }
 
-    /// Asserts a validator error message names `kind` as the cause.
-    pub(crate) fn assert_rejected_because(message: &str, kind: ErrorKind) {
-        let expected = format!("JWT validation failed: {} (", Error::from(kind));
-        assert!(message.contains(&expected), "expected {expected:?} in {message:?}");
+    /// Asserts a client message is `reason` verbatim and carries neither the library's text for
+    /// `kind` nor any environment hint.
+    pub(crate) fn assert_client_reason(message: &str, kind: ErrorKind, reason: &str) {
+        assert_eq!(message, reason);
+        assert!(!message.contains(&Error::from(kind).to_string()), "{message:?}");
+        assert!(!message.contains("PLEXSPACES"), "{message:?}");
     }
 }
 
 /// Node tokens authenticate cluster nodes only; presenting one as a user token is an error,
 /// so a captured node token can never act as a user (see `node_token`).
-pub(crate) fn reject_node_token(claims: &JwtClaims) -> Result<(), String> {
+pub(crate) fn reject_node_token(claims: &JwtClaims) -> Result<(), JwtRejection> {
     if claims.iss == crate::node_token::NODE_TOKEN_ISSUER
         || claims
             .aud
             .iter()
             .any(|a| a == crate::node_token::NODE_TOKEN_AUDIENCE)
     {
-        return Err(format!(
-            "A node token is not a user token.{}",
-            AUTH_REQUIRED_HINT
-        ));
+        return Err(JwtRejection::new(RejectionKind::Refused, "a node token is not a user token"));
     }
     Ok(())
 }
 
+/// Why a JWT could not be signed.
+#[derive(Debug, thiserror::Error)]
+pub enum JwtSignError {
+    /// The claims could not be serialized or the key could not sign them.
+    #[error("failed to sign JWT: {0}")]
+    Encode(#[from] jsonwebtoken::errors::Error),
+}
+
 /// Sign a JWT token using a JwtKeyPair. Used for issuing tokens (OIDC callback, API token creation).
-pub fn sign_jwt_with_keypair(key_pair: &JwtKeyPair, claims: &JwtClaims) -> Result<String, String> {
+pub fn sign_jwt_with_keypair(
+    key_pair: &JwtKeyPair,
+    claims: &JwtClaims,
+) -> Result<String, JwtSignError> {
     use jsonwebtoken::{encode, Header};
 
     let mut header = Header::new(key_pair.algorithm());
     header.kid = Some(key_pair.kid().to_string());
 
-    encode(&header, claims, key_pair.encoding_key())
-        .map_err(|e| format!("Failed to sign JWT: {}", e))
+    Ok(encode(&header, claims, key_pair.encoding_key())?)
 }
 
 // ============================================================================
@@ -607,6 +646,17 @@ mod tests {
     }
 
     #[test]
+    fn the_forwarded_headers_are_a_subset_of_the_identity_headers() {
+        for name in FORWARDED_IDENTITY_HEADERS {
+            assert!(IDENTITY_HEADERS.contains(&name), "{name} is not an identity header");
+        }
+        assert!(
+            !FORWARDED_IDENTITY_HEADERS.contains(&plexspaces_actor::NODE_CALL_KIND_HEADER),
+            "the call-kind marker is set by the node, never forwarded from a client request"
+        );
+    }
+
+    #[test]
     fn stamp_identity_headers_strips_client_value_for_empty_claim() {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("x-tenant-id", "victim".parse().unwrap());
@@ -630,9 +680,9 @@ mod tests {
     #[test]
     fn test_validate_bearer_token_missing_header() {
         let result = validate_bearer_token_with_keypair(&key_pair(), None);
-        assert!(result
-            .unwrap_err()
-            .contains("Missing or invalid Authorization header"));
+        let rejection = result.unwrap_err();
+        assert_eq!(rejection.message(), "missing credential");
+        assert_eq!(rejection.kind(), RejectionKind::Missing);
     }
 
     #[test]
@@ -640,9 +690,9 @@ mod tests {
         let kp = key_pair();
         let token = create_test_token(&kp, "tenant-123", "user-456", 3600);
         let result = validate_bearer_token_with_keypair(&kp, Some(&token));
-        assert!(result
-            .unwrap_err()
-            .contains("Missing or invalid Authorization header"));
+        let rejection = result.unwrap_err();
+        assert_eq!(rejection.message(), "missing credential");
+        assert_eq!(rejection.kind(), RejectionKind::Missing);
     }
 
     #[test]
@@ -653,7 +703,13 @@ mod tests {
             test_support::rejection_kind(kp.decoding_key(), "invalid-token"),
             ErrorKind::InvalidToken
         );
-        test_support::assert_rejected_because(&result.unwrap_err(), ErrorKind::InvalidToken);
+        let rejection = result.unwrap_err();
+        test_support::assert_client_reason(
+            rejection.message(),
+            ErrorKind::InvalidToken,
+            "invalid credential",
+        );
+        assert_eq!(rejection.kind(), RejectionKind::BadToken);
     }
 
     #[test]
@@ -667,7 +723,13 @@ mod tests {
             test_support::rejection_kind(kp.decoding_key(), &token),
             ErrorKind::ExpiredSignature
         );
-        test_support::assert_rejected_because(&result.unwrap_err(), ErrorKind::ExpiredSignature);
+        let rejection = result.unwrap_err();
+        test_support::assert_client_reason(
+            rejection.message(),
+            ErrorKind::ExpiredSignature,
+            "expired credential",
+        );
+        assert_eq!(rejection.kind(), RejectionKind::Expired);
     }
 
     #[test]
@@ -682,7 +744,13 @@ mod tests {
             test_support::rejection_kind(verifier.decoding_key(), &token),
             ErrorKind::InvalidSignature
         );
-        test_support::assert_rejected_because(&result.unwrap_err(), ErrorKind::InvalidSignature);
+        let rejection = result.unwrap_err();
+        test_support::assert_client_reason(
+            rejection.message(),
+            ErrorKind::InvalidSignature,
+            "invalid credential",
+        );
+        assert_eq!(rejection.kind(), RejectionKind::BadToken);
     }
 
     #[test]
@@ -691,7 +759,89 @@ mod tests {
         let token = create_test_token(&kp, "", "user-456", 3600);
 
         let result = validate_jwt_token_with_keypair(&kp, &token);
-        assert!(result.unwrap_err().contains("missing tenant_id"));
+        let rejection = result.unwrap_err();
+        assert_eq!(rejection.message(), "invalid credential");
+        assert_eq!(rejection.kind(), RejectionKind::Refused);
+    }
+
+    /// A token with an `nbf` claim, signed by `kp`, valid for an hour.
+    fn token_with_nbf(kp: &JwtKeyPair, nbf: Option<i64>) -> String {
+        let now = chrono::Utc::now().timestamp();
+        let mut claims = serde_json::json!({
+            "sub": "user-456",
+            "tenant_id": "tenant-123",
+            "exp": now + 3600,
+            "iat": now,
+        });
+        if let Some(nbf) = nbf {
+            claims["nbf"] = nbf.into();
+        }
+        jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::ES256), &claims, kp.encoding_key())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_token_that_is_not_yet_valid_is_rejected_beyond_the_leeway() {
+        let kp = key_pair();
+        let now = chrono::Utc::now().timestamp();
+        let leeway = USER_TOKEN_LEEWAY_SECS as i64;
+
+        let future = token_with_nbf(&kp, Some(now + leeway + 300));
+        assert_eq!(
+            test_support::rejection_kind(kp.decoding_key(), &future),
+            ErrorKind::ImmatureSignature
+        );
+        let rejection = validate_jwt_token_with_keypair(&kp, &future).unwrap_err();
+        assert_eq!(rejection.kind(), RejectionKind::Expired);
+        assert_eq!(rejection.message(), "expired credential");
+
+        // Inside the skew allowance, in the past, and absent are all accepted.
+        for nbf in [Some(now + leeway / 2), Some(now - 3600), None] {
+            let token = token_with_nbf(&kp, nbf);
+            validate_jwt_token_with_keypair(&kp, &token)
+                .unwrap_or_else(|e| panic!("nbf {nbf:?} must be accepted: {e}"));
+        }
+    }
+
+    #[test]
+    fn rejections_tell_the_client_only_the_stable_reason() {
+        let kp = key_pair();
+        let other = key_pair();
+        let now = chrono::Utc::now().timestamp();
+        let signed_by_other = create_test_token(&other, "t", "u", 3600);
+        let expired = create_test_token(&kp, "t", "u", -3600);
+        let future = token_with_nbf(&kp, Some(now + 3600));
+        let node = JwtClaims {
+            iss: crate::node_token::NODE_TOKEN_ISSUER.to_string(),
+            tenant_id: "t".into(),
+            exp: now + 60,
+            ..Default::default()
+        };
+        let node_token = sign_jwt_with_keypair(&kp, &node).unwrap();
+
+        let cases = [
+            (None, "missing credential"),
+            (Some("Bearer garbage".to_string()), "invalid credential"),
+            (Some(format!("Bearer {signed_by_other}")), "invalid credential"),
+            (Some(format!("Bearer {expired}")), "expired credential"),
+            (Some(format!("Bearer {future}")), "expired credential"),
+            (Some(format!("Bearer {node_token}")), "invalid credential"),
+        ];
+        for (header, reason) in cases {
+            let rejection =
+                validate_bearer_token_with_keypair(&kp, header.as_deref()).unwrap_err();
+            assert_eq!(rejection.message(), reason, "{header:?}");
+            assert_eq!(rejection.to_string(), reason);
+        }
+    }
+
+    #[test]
+    fn signing_with_a_pair_succeeds_and_reports_a_typed_error_type() {
+        let kp = key_pair();
+        let claims = JwtClaims { tenant_id: "t".into(), exp: i64::MAX / 2, ..Default::default() };
+        assert!(sign_jwt_with_keypair(&kp, &claims).is_ok());
+        let err: JwtSignError = jsonwebtoken::errors::Error::from(ErrorKind::InvalidToken).into();
+        assert_eq!(err.to_string(), "failed to sign JWT: InvalidToken");
     }
 
     // ========================================================================

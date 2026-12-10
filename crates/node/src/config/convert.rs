@@ -12,12 +12,13 @@ use plexspaces_common::release_config::{normalize_shutdown_config, MAX_SHUTDOWN_
 use plexspaces_proto::application::v1::{ApplicationServiceLinkRequirement, ApplicationSpec};
 use plexspaces_proto::channel::v1::ChannelProvider;
 use plexspaces_proto::node::v1::{
-    GrpcCompressionAlgorithm, GrpcCompressionConfig, GrpcCompressionMode, GrpcConfig, HealthConfig,
-    MiddlewareConfig, NodeConfig, OutboundTransport, ReleaseSpec,
+    GrpcCompressionAlgorithm, GrpcCompressionConfig, GrpcCompressionMode, GrpcConfig,
+    GrpcRateLimitConfig, GrpcTracingConfig, HealthConfig,
+    NodeConfig, OutboundTransport, ReleaseSpec,
     RuntimeConfig, SecurityConfig, ServiceLinkConfig, ShutdownConfig,
 };
 use plexspaces_proto::security::v1::{
-    JwtConfig, MtlsConfig, NamespaceList, OidcConfig, ServiceIdentity,
+    InboundTlsMode, JwtConfig, MtlsConfig, NamespaceList, OidcConfig, ServiceIdentity,
 };
 use plexspaces_proto::storage::v1::{
     BlobConfig, RedisBackendConfig, SharedDbConfig, SqliteBackendConfig, StorageProvider,
@@ -31,7 +32,7 @@ pub fn convert_yaml_to_proto(yaml: ReleaseYaml) -> Result<ReleaseSpec, String> {
         name: yaml.name,
         version: yaml.version,
         description: yaml.description,
-        node: Some(convert_node_config(yaml.node)),
+        node: Some(convert_node_config(yaml.node)?),
         runtime: Some(convert_runtime_config(yaml.runtime)?),
         system_applications: yaml.system_applications,
         applications: yaml
@@ -44,8 +45,57 @@ pub fn convert_yaml_to_proto(yaml: ReleaseYaml) -> Result<ReleaseSpec, String> {
     })
 }
 
-fn convert_node_config(yaml: NodeConfigYaml) -> NodeConfig {
-    NodeConfig {
+/// Largest value a limit of `node.supervision_limits` / `node.scheduling_limits` may take; the
+/// tenant-facing bounds stay finite even when an operator mistypes one.
+const MAX_TREE_DEPTH_LIMIT: u32 = 64;
+const MAX_TREE_CHILDREN_LIMIT: u32 = 1_000_000;
+const MAX_ATTEMPTS_LIMIT: u32 = 1000;
+const MAX_SWEEP_LIMIT: u32 = 10_000;
+
+/// `value` when it is at most `max`; otherwise an error naming the key.
+fn within_limit(key: &str, value: u32, max: u32) -> Result<u32, String> {
+    if value > max {
+        return Err(format!("node.{key} is {value}, above the maximum {max}"));
+    }
+    Ok(value)
+}
+
+fn convert_node_config(yaml: NodeConfigYaml) -> Result<NodeConfig, String> {
+    let supervision_limits = yaml
+        .supervision_limits
+        .map(|limits| {
+            Ok::<_, String>(plexspaces_proto::node::v1::SupervisionLimits {
+                max_tree_depth: within_limit(
+                    "supervision_limits.max_tree_depth",
+                    limits.max_tree_depth,
+                    MAX_TREE_DEPTH_LIMIT,
+                )?,
+                max_tree_children: within_limit(
+                    "supervision_limits.max_tree_children",
+                    limits.max_tree_children,
+                    MAX_TREE_CHILDREN_LIMIT,
+                )?,
+            })
+        })
+        .transpose()?;
+    let scheduling_limits = yaml
+        .scheduling_limits
+        .map(|limits| {
+            Ok::<_, String>(plexspaces_proto::node::v1::SchedulingLimits {
+                max_attempts: within_limit(
+                    "scheduling_limits.max_attempts",
+                    limits.max_attempts,
+                    MAX_ATTEMPTS_LIMIT,
+                )?,
+                sweep_limit: within_limit(
+                    "scheduling_limits.sweep_limit",
+                    limits.sweep_limit,
+                    MAX_SWEEP_LIMIT,
+                )?,
+            })
+        })
+        .transpose()?;
+    Ok(NodeConfig {
         id: yaml.id,
         listen_addr: yaml.listen_addr,
         cluster_seed_nodes: yaml.cluster_seed_nodes,
@@ -58,7 +108,15 @@ fn convert_node_config(yaml: NodeConfigYaml) -> NodeConfig {
         node_registry: None,
         grpc_address: String::new(),
         blob_http_port: yaml.blob_http_port,
-    }
+        max_thin_sessions_per_tenant: yaml.max_thin_sessions_per_tenant,
+        max_thin_sessions: yaml.max_thin_sessions,
+        actor_quota: yaml.actor_quota.map(|quota| plexspaces_proto::node::v1::ActorQuota {
+            default_max_actors: quota.default_max_actors,
+            tenant_overrides: quota.tenant_overrides,
+        }),
+        supervision_limits,
+        scheduling_limits,
+    })
 }
 
 fn convert_runtime_config(yaml: RuntimeConfigYaml) -> Result<RuntimeConfig, String> {
@@ -89,10 +147,19 @@ fn convert_runtime_config(yaml: RuntimeConfigYaml) -> Result<RuntimeConfig, Stri
                 max_resume_attempts: runner.max_resume_attempts,
                 resume_backoff_initial_seconds: runner.resume_backoff_initial_seconds,
                 resume_backoff_max_seconds: runner.resume_backoff_max_seconds,
+                max_map_concurrency: runner.max_map_concurrency,
+                max_map_items: runner.max_map_items,
+                max_parallel_branches: runner.max_parallel_branches,
             }
         }),
-        channel_provider: parse_channel_provider(&yaml.channel_provider),
-        mailbox_provider: parse_channel_provider(&yaml.mailbox_provider),
+        pools: convert_pool_templates(yaml.pools)?,
+        pool_quota: yaml.pool_quota.map(|quota| plexspaces_proto::node::v1::PoolQuotaConfig {
+            max_pools: quota.max_pools,
+            max_workers: quota.max_workers,
+        }),
+        secrets: yaml.secrets.map(convert_secrets).transpose()?,
+        channel_provider: parse_channel_provider("channel_provider", &yaml.channel_provider)?,
+        mailbox_provider: parse_channel_provider("mailbox_provider", &yaml.mailbox_provider)?,
         framework_info: None,       // Set at runtime
         base_dir: yaml.base_dir, // Set by config_manager::initialize if empty
         wasm_apps_directory: yaml.wasm_apps_directory, // Set by config_manager::initialize if empty
@@ -112,25 +179,117 @@ fn convert_runtime_config(yaml: RuntimeConfigYaml) -> Result<RuntimeConfig, Stri
     })
 }
 
-/// Parse channel provider string to ChannelProvider enum value (as i32)
-fn parse_channel_provider(provider: &Option<String>) -> i32 {
+/// Converts `runtime.secrets`, refusing what could never serve a secret: no provider or two, a
+/// blank directory path, a tenant granted twice or a name the providers would not map.
+fn convert_secrets(
+    secrets: SecretsYaml,
+) -> Result<plexspaces_proto::node::v1::SecretsConfig, String> {
+    use plexspaces_proto::node::v1::{
+        secrets_config::Provider, DirectorySecrets, EnvSecrets, SecretGrant,
+    };
+    let provider = match (secrets.env, secrets.directory) {
+        (Some(env), None) => Provider::Env(EnvSecrets { prefix: env.prefix }),
+        (None, Some(dir)) if !dir.path.trim().is_empty() => {
+            Provider::Directory(DirectorySecrets { path: dir.path })
+        }
+        (None, Some(_)) => return Err("runtime.secrets.directory.path is required".into()),
+        _ => return Err("runtime.secrets needs exactly one of env and directory".into()),
+    };
+    let mut tenants = std::collections::HashSet::new();
+    let mut grants = Vec::new();
+    for grant in secrets.grants {
+        if grant.tenant_id.trim().is_empty() || !tenants.insert(grant.tenant_id.clone()) {
+            return Err(format!(
+                "runtime.secrets.grants tenant {:?} is blank or repeated",
+                grant.tenant_id
+            ));
+        }
+        let valid = plexspaces_common::secrets::is_valid_secret_name;
+        if let Some(name) = grant.names.iter().find(|name| !valid(name)) {
+            return Err(format!(
+                "runtime.secrets.grants {}: name {name:?} must be 1..128 characters of \
+                 [A-Za-z0-9._-] and not start with '.'",
+                grant.tenant_id
+            ));
+        }
+        grants.push(SecretGrant { tenant_id: grant.tenant_id, names: grant.names });
+    }
+    Ok(plexspaces_proto::node::v1::SecretsConfig { provider: Some(provider), grants })
+}
+
+/// Converts `runtime.pools`, refusing what could never create a pool: a blank or repeated name,
+/// a blank behavior class or sizes that do not nest (`min <= initial <= max`, `max >= 1`).
+fn convert_pool_templates(
+    pools: Vec<PoolTemplateYaml>,
+) -> Result<Vec<plexspaces_proto::node::v1::PoolTemplate>, String> {
+    let mut seen = std::collections::HashSet::new();
+    pools
+        .into_iter()
+        .map(|pool| {
+            if pool.name.trim().is_empty() || !seen.insert(pool.name.clone()) {
+                return Err(format!("runtime.pools name {:?} is blank or repeated", pool.name));
+            }
+            if pool.actor_type.trim().is_empty() {
+                return Err(format!("runtime.pools {}: actor_type is required", pool.name));
+            }
+            let initial = pool.initial_size.unwrap_or(pool.min_size);
+            if pool.max_size == 0 || pool.min_size > initial || initial > pool.max_size {
+                return Err(format!(
+                    "runtime.pools {}: sizes must satisfy min_size <= initial_size <= max_size \
+                     and max_size >= 1",
+                    pool.name
+                ));
+            }
+            let seconds = |value: u32| {
+                (value > 0).then(|| plexspaces_proto::prost_types::Duration {
+                    seconds: i64::from(value),
+                    nanos: 0,
+                })
+            };
+            Ok(plexspaces_proto::node::v1::PoolTemplate {
+                pool: Some(plexspaces_proto::pool::v1::PoolConfig {
+                    name: pool.name,
+                    min_size: pool.min_size,
+                    max_size: pool.max_size,
+                    initial_size: initial,
+                    checkout_timeout: seconds(pool.checkout_timeout_seconds),
+                    actor_config: Some(plexspaces_proto::pool::v1::ActorConfig {
+                        actor_type: pool.actor_type,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            })
+        })
+        .collect()
+}
+
+/// Parse channel provider string to ChannelProvider enum value (as i32). An unset or empty
+/// value is the in-memory provider; an unknown name is a config error (a typo must not silently
+/// select a non-durable provider).
+fn parse_channel_provider(key: &str, provider: &Option<String>) -> Result<i32, String> {
     let provider_str = match provider {
         Some(s) if !s.is_empty() => s.as_str(),
-        _ => return ChannelProvider::ChannelProviderInMemory as i32,
+        _ => return Ok(ChannelProvider::ChannelProviderInMemory as i32),
     };
 
-    match provider_str.to_uppercase().as_str() {
-        "IN_MEMORY" | "MEMORY" => ChannelProvider::ChannelProviderInMemory as i32,
-        "REDIS" => ChannelProvider::ChannelProviderRedis as i32,
-        "KAFKA" => ChannelProvider::ChannelProviderKafka as i32,
-        "NATS" => ChannelProvider::ChannelProviderNats as i32,
-        "SQLITE" => ChannelProvider::ChannelProviderSqlite as i32,
-        "POSTGRES" | "POSTGRESQL" => ChannelProvider::ChannelProviderPostgres as i32,
-        "SQS" => ChannelProvider::ChannelProviderSqs as i32,
-        "UDP" => ChannelProvider::ChannelProviderUdp as i32,
-        "PROCESS_GROUP" => ChannelProvider::ChannelProviderProcessGroup as i32,
-        _ => ChannelProvider::ChannelProviderInMemory as i32,
-    }
+    let parsed = match provider_str.to_uppercase().as_str() {
+        "IN_MEMORY" | "MEMORY" => ChannelProvider::ChannelProviderInMemory,
+        "REDIS" => ChannelProvider::ChannelProviderRedis,
+        "KAFKA" => ChannelProvider::ChannelProviderKafka,
+        "NATS" => ChannelProvider::ChannelProviderNats,
+        "SQLITE" => ChannelProvider::ChannelProviderSqlite,
+        "POSTGRES" | "POSTGRESQL" => ChannelProvider::ChannelProviderPostgres,
+        "SQS" => ChannelProvider::ChannelProviderSqs,
+        "UDP" => ChannelProvider::ChannelProviderUdp,
+        "PROCESS_GROUP" => ChannelProvider::ChannelProviderProcessGroup,
+        other => {
+            return Err(format!(
+                "runtime.{key} '{other}' is not one of in_memory, redis, kafka, nats, sqlite, postgres, sqs, udp, process_group"
+            ))
+        }
+    };
+    Ok(parsed as i32)
 }
 
 fn convert_grpc_config(yaml: GrpcConfigYaml) -> Result<GrpcConfig, String> {
@@ -139,17 +298,65 @@ fn convert_grpc_config(yaml: GrpcConfigYaml) -> Result<GrpcConfig, String> {
         address: yaml.address,
         max_connections: yaml.max_connections,
         keepalive_interval_seconds: yaml.keepalive_interval_seconds,
-        middleware: yaml
-            .middleware
-            .into_iter()
-            .map(|m| MiddlewareConfig {
-                r#type: m.type_,
-                enabled: m.enabled,
-                config: m.config,
-            })
-            .collect(),
+        rate_limit: yaml.rate_limit.map(convert_grpc_rate_limit).transpose()?,
         compression: yaml.compression.map(convert_grpc_compression).transpose()?,
         cors_allowed_origins: yaml.cors_allowed_origins,
+        served_hosts: convert_served_hosts(yaml.served_hosts)?,
+        tcp_backlog: yaml.tcp_backlog,
+        tracing: yaml.tracing.map(convert_grpc_tracing).transpose()?,
+    })
+}
+
+// A served host is compared with the `Host` header, so an entry with a scheme, path or blank
+// would never match and would silently leave the operator's page refused: refuse at load.
+fn convert_served_hosts(hosts: Vec<String>) -> Result<Vec<String>, String> {
+    hosts
+        .into_iter()
+        .map(|host| {
+            let invalid = |why: &str| {
+                format!("runtime.grpc.served_hosts entry {host:?} is invalid: {why}")
+            };
+            if host.is_empty() {
+                Err(invalid("empty"))
+            } else if host.contains(char::is_whitespace) {
+                Err(invalid("contains whitespace"))
+            } else if host.contains("://") {
+                Err(invalid("remove the scheme, use host[:port]"))
+            } else if host.contains(['/', '?', '#', '@']) {
+                Err(invalid("must be host[:port] without a path or user info"))
+            } else {
+                Ok(host.to_ascii_lowercase())
+            }
+        })
+        .collect()
+}
+
+// A limit that admits nothing, or never refills, would lock every tenant out: refuse at load.
+fn convert_grpc_rate_limit(yaml: GrpcRateLimitYaml) -> Result<GrpcRateLimitConfig, String> {
+    if !yaml.requests_per_second.is_finite() || yaml.requests_per_second <= 0.0 {
+        return Err("runtime.grpc.rate_limit.requests_per_second must be greater than 0".into());
+    }
+    if yaml.burst < 1 {
+        return Err("runtime.grpc.rate_limit.burst must be at least 1".into());
+    }
+    Ok(GrpcRateLimitConfig {
+        requests_per_second: yaml.requests_per_second,
+        burst: yaml.burst,
+        max_tenants: yaml.max_tenants,
+    })
+}
+
+fn convert_grpc_tracing(yaml: GrpcTracingYaml) -> Result<GrpcTracingConfig, String> {
+    if yaml.otlp_endpoint.trim().is_empty() {
+        return Err("runtime.grpc.tracing.otlp_endpoint is required".into());
+    }
+    if !(0.0..=1.0).contains(&yaml.sampling_rate) {
+        return Err("runtime.grpc.tracing.sampling_rate must be between 0.0 and 1.0".into());
+    }
+    Ok(GrpcTracingConfig {
+        otlp_endpoint: yaml.otlp_endpoint,
+        service_name: yaml.service_name,
+        sampling_rate: yaml.sampling_rate,
     })
 }
 
@@ -239,6 +446,7 @@ fn convert_security_config(yaml: SecurityConfigYaml) -> Result<SecurityConfig, S
         oidc: yaml.oidc.map(convert_oidc_config).transpose()?,
         allow_insecure_node_transport: yaml.allow_insecure_node_transport,
         allow_unauthenticated_public_bind: yaml.allow_unauthenticated_public_bind,
+        trusted_proxies: yaml.trusted_proxies,
     })
 }
 
@@ -273,10 +481,21 @@ fn convert_oidc_config(yaml: OidcConfigYaml) -> Result<OidcConfig, String> {
     } else {
         yaml.redirect_uri
     };
+    let discovery_url = or_env(yaml.discovery_url, "PLEXSPACES_OIDC_DISCOVERY_URL");
+    let client_id = or_env(yaml.client_id, "PLEXSPACES_OIDC_CLIENT_ID");
+    // An enabled login that cannot work must stop the start, like every other typed block: a
+    // node that quietly comes up without SSO leaves users locked out with nothing to read.
+    if yaml.enabled && (discovery_url.is_empty() || client_id.is_empty()) {
+        return Err(
+            "runtime.security.oidc is enabled but discovery_url or client_id is empty (set them \
+             in the file or in PLEXSPACES_OIDC_DISCOVERY_URL / PLEXSPACES_OIDC_CLIENT_ID)"
+                .to_string(),
+        );
+    }
     Ok(OidcConfig {
         enabled: yaml.enabled,
-        discovery_url: or_env(yaml.discovery_url, "PLEXSPACES_OIDC_DISCOVERY_URL"),
-        client_id: or_env(yaml.client_id, "PLEXSPACES_OIDC_CLIENT_ID"),
+        discovery_url,
+        client_id,
         client_secret: or_env(yaml.client_secret, "PLEXSPACES_OIDC_CLIENT_SECRET"),
         redirect_uri,
         scopes: yaml.scopes,
@@ -306,6 +525,11 @@ fn convert_mtls_config(yaml: MtlsConfigYaml) -> MtlsConfig {
         dir if dir.is_empty() => "/app/certs".to_string(),
         dir => dir,
     };
+    let inbound_tls_mode = match yaml.inbound_tls {
+        InboundTlsYaml::Off => InboundTlsMode::InboundTlsModeOff,
+        InboundTlsYaml::Tls => InboundTlsMode::InboundTlsModeTls,
+        InboundTlsYaml::Mtls => InboundTlsMode::InboundTlsModeMtls,
+    };
     MtlsConfig {
         enable_mtls: yaml.enable_mtls,
         ca_certificate_path: config_then_env(&yaml.ca_certificate, ENV_MTLS_CA_CERT),
@@ -313,8 +537,15 @@ fn convert_mtls_config(yaml: MtlsConfigYaml) -> MtlsConfig {
         server_key_path: config_then_env(&yaml.client_private_key, ENV_MTLS_SERVER_KEY),
         auto_generate: yaml.auto_generate_certs,
         cert_dir,
-        certificate_rotation_interval: None,
+        certificate_rotation_interval: (yaml.inbound_tls_reload_interval_seconds > 0).then(|| {
+            prost_types::Duration {
+                seconds: i64::from(yaml.inbound_tls_reload_interval_seconds),
+                nanos: 0,
+            }
+        }),
         trusted_services: vec![],
+        inbound_tls_mode: inbound_tls_mode as i32,
+        crl_paths: yaml.inbound_tls_crl_paths,
     }
 }
 
@@ -352,6 +583,12 @@ fn convert_application_config(yaml: ApplicationSpecYaml) -> Result<ApplicationSp
         }),
     };
 
+    // system-scope: a release-file application is operator-owned, so any namespace of its tenant
+    // may be named; only the syntax is checked here.
+    plexspaces_common::validate_explicit_namespaces(&yaml.allowed_namespaces).map_err(|e| {
+        format!("application '{}': allowed_namespaces: {e}", yaml.name)
+    })?;
+
     // An unset (0) start timeout stays unset: the manager applies its default.
     let max_start = plexspaces_application::application_manager::MAX_START_TIMEOUT.as_secs();
     let start_timeout = match yaml.start_timeout_seconds {
@@ -387,8 +624,18 @@ fn convert_application_config(yaml: ApplicationSpecYaml) -> Result<ApplicationSp
                 policy_template: link.policy_template,
             })
             .collect(),
+        allowed_namespaces: yaml.allowed_namespaces,
         static_mount: String::new(),
         start_timeout,
+        // Out-of-range seconds are refused where the manager registers the application.
+        restart_policy: yaml.restart_policy.map(|policy| {
+            let seconds = |s: u64| Some(prost_types::Duration { seconds: s as i64, nanos: 0 });
+            plexspaces_proto::application::v1::ApplicationRestartPolicy {
+                max_restarts: policy.max_restarts,
+                window: seconds(policy.window_seconds),
+                backoff: seconds(policy.backoff_seconds),
+            }
+        }),
     })
 }
 
@@ -525,6 +772,11 @@ mod tests {
                 listen_addr: "0.0.0.0:8091".to_string(),
                 cluster_seed_nodes: vec![],
                 blob_http_port: 0,
+                max_thin_sessions_per_tenant: 0,
+                max_thin_sessions: 0,
+                actor_quota: None,
+                supervision_limits: None,
+                scheduling_limits: None,
             },
             runtime: RuntimeConfigYaml {
                 grpc: GrpcConfigYaml::default(),
@@ -537,6 +789,9 @@ mod tests {
                 keyvalue_provider: None,
                 workflow_provider: None,
                 workflow_runner: None,
+                pools: vec![],
+                pool_quota: None,
+                secrets: None,
                 channel_provider: None,
                 mailbox_provider: None,
                 base_dir: String::new(),
@@ -569,12 +824,15 @@ mod tests {
                     link_name: "weather-api".to_string(),
                     policy_template: None,
                 }],
+                allowed_namespaces: vec!["shared".to_string()],
+                restart_policy: None,
             }],
             env: HashMap::new(),
             shutdown: ShutdownConfigYaml::default(),
         };
 
         let release = convert_yaml_to_proto(release_yaml).expect("convert release");
+        assert_eq!(release.applications[0].allowed_namespaces, vec!["shared".to_string()]);
         let runtime = release.runtime.expect("runtime");
 
         assert_eq!(runtime.service_links.len(), 1);
@@ -645,6 +903,58 @@ mod tests {
     }
 
     #[test]
+    fn actor_quota_yaml_maps_the_default_and_the_overrides_and_is_absent_by_default() {
+        let release = |quota: &str| {
+            let yaml = format!("name: q\nversion: 1.0.0\nnode:\n  id: n1\n  listen_addr: 0.0.0.0:8091\n{quota}runtime:\n  grpc:\n    enabled: true\n");
+            convert_yaml_to_proto(serde_yaml::from_str(&yaml).expect("valid release yaml")).unwrap().node.unwrap()
+        };
+
+        let quota = release("  actor_quota:\n    default_max_actors: 50\n    tenant_overrides:\n      big: 500\n")
+            .actor_quota
+            .expect("a quota");
+
+        assert_eq!(quota.default_max_actors, 50);
+        assert_eq!(quota.tenant_overrides.get("big"), Some(&500));
+        assert!(release("").actor_quota.is_none());
+    }
+
+    #[test]
+    fn supervision_limits_yaml_maps_both_bounds_and_is_absent_by_default() {
+        let release = |limits: &str| {
+            let yaml = format!("name: q\nversion: 1.0.0\nnode:\n  id: n1\n  listen_addr: 0.0.0.0:8091\n{limits}runtime:\n  grpc:\n    enabled: true\n");
+            convert_yaml_to_proto(serde_yaml::from_str(&yaml).expect("valid release yaml")).unwrap().node.unwrap()
+        };
+
+        let limits = release("  supervision_limits:\n    max_tree_depth: 3\n    max_tree_children: 40\n")
+            .supervision_limits
+            .expect("limits");
+
+        assert_eq!((limits.max_tree_depth, limits.max_tree_children), (3, 40));
+        assert!(release("").supervision_limits.is_none());
+    }
+
+    #[test]
+    fn a_limit_above_its_maximum_is_a_configuration_error_and_the_maximum_is_accepted() {
+        let release = |limits: &str| {
+            let yaml = format!("name: q\nversion: 1.0.0\nnode:\n  id: n1\n  listen_addr: 0.0.0.0:8091\n{limits}runtime:\n  grpc:\n    enabled: true\n");
+            convert_yaml_to_proto(serde_yaml::from_str(&yaml).expect("valid release yaml"))
+        };
+        for (block, key, max) in [
+            ("supervision_limits", "max_tree_depth", 64),
+            ("supervision_limits", "max_tree_children", 1_000_000),
+            ("scheduling_limits", "max_attempts", 1000),
+            ("scheduling_limits", "sweep_limit", 10_000),
+        ] {
+            let at_max = format!("  {block}:\n    {key}: {max}\n");
+            assert!(release(&at_max).is_ok(), "{key} = {max} is the maximum");
+            let above = format!("  {block}:\n    {key}: {}\n", max + 1);
+            let message = release(&above).expect_err("above the maximum must be refused");
+            assert!(message.contains(&format!("node.{block}.{key}")), "{message}");
+            assert!(message.contains(&format!("maximum {max}")), "{message}");
+        }
+    }
+
+    #[test]
     fn security_yaml_maps_the_public_bind_opt_in_and_defaults_it_off() {
         let release = |security: &str| {
             let yaml = format!(
@@ -660,6 +970,14 @@ mod tests {
 
         assert!(!release("").allow_unauthenticated_public_bind);
         assert!(release("    allow_unauthenticated_public_bind: true\n").allow_unauthenticated_public_bind);
+    }
+
+    #[test]
+    fn security_yaml_maps_trusted_proxies_and_defaults_them_empty() {
+        let none = security_of("    disable_auth: true\n");
+        assert!(none.trusted_proxies.is_empty());
+        let some = security_of("    trusted_proxies: ['10.0.0.0/8', '192.0.2.7']\n");
+        assert_eq!(some.trusted_proxies, vec!["10.0.0.0/8", "192.0.2.7"]);
     }
 
     /// Converts a `runtime.security` block (indented by 4 spaces) to its proto.
@@ -858,7 +1176,26 @@ mod tests {
         assert!(oidc.group_namespaces.is_empty());
     }
 
-    const OIDC_HEAD: &str = "    oidc:\n      enabled: true\n      group_namespaces:\n";
+    #[test]
+    #[serial]
+    fn an_enabled_oidc_login_without_discovery_url_or_client_id_fails_the_config_load() {
+        let _env = clean_security_env();
+        for block in [
+            "    oidc:\n      enabled: true\n",
+            "    oidc:\n      enabled: true\n      discovery_url: https://idp.example.com\n",
+            "    oidc:\n      enabled: true\n      client_id: id\n",
+        ] {
+            let yaml = format!(
+                "name: s\nversion: 1.0.0\nnode:\n  id: n1\n  listen_addr: 0.0.0.0:8091\nruntime:\n  security:\n{block}"
+            );
+            let err = convert_yaml_to_proto(serde_yaml::from_str(&yaml).unwrap()).unwrap_err();
+            assert!(err.contains("discovery_url or client_id"), "{block}: {err}");
+        }
+        // Disabled stays valid without them.
+        security_of("    oidc:\n      enabled: false\n");
+    }
+
+    const OIDC_HEAD: &str = "    oidc:\n      enabled: true\n      discovery_url: https://idp.example.com\n      client_id: id\n      group_namespaces:\n";
 
     #[test]
     #[serial]
@@ -911,6 +1248,17 @@ mod tests {
         let err = convert_yaml_to_proto(serde_yaml::from_str(&yaml).unwrap()).unwrap_err();
 
         assert!(err.contains("\"alpha\""), "{err}");
+    }
+
+    #[test]
+    fn an_application_with_a_wildcard_or_bad_extra_namespace_fails_the_config_load() {
+        for bad in ["['*']", "['']", "['a/b']"] {
+            let yaml = format!(
+                "name: s\nversion: 1.0.0\nnode:\n  id: n1\n  listen_addr: 0.0.0.0:8091\nruntime: {{}}\napplications:\n  - name: app\n    version: 1.0.0\n    allowed_namespaces: {bad}\n"
+            );
+            let err = convert_yaml_to_proto(serde_yaml::from_str(&yaml).unwrap()).unwrap_err();
+            assert!(err.contains("allowed_namespaces"), "{bad}: {err}");
+        }
     }
 
     #[test]
@@ -994,6 +1342,11 @@ mod tests {
                 listen_addr: "0.0.0.0:8091".to_string(),
                 cluster_seed_nodes: vec![],
                 blob_http_port: 0,
+                max_thin_sessions_per_tenant: 0,
+                max_thin_sessions: 0,
+                actor_quota: None,
+                supervision_limits: None,
+                scheduling_limits: None,
             },
             runtime: RuntimeConfigYaml {
                 grpc: GrpcConfigYaml::default(),
@@ -1006,6 +1359,9 @@ mod tests {
                 keyvalue_provider: None,
                 workflow_provider: None,
                 workflow_runner: None,
+                pools: vec![],
+                pool_quota: None,
+                secrets: None,
                 channel_provider: None,
                 mailbox_provider: None,
                 base_dir: String::new(),
@@ -1040,8 +1396,15 @@ mod tests {
         assert_eq!((d.seconds, d.nanos), (1, 500_000_000));
         assert_eq!(parse_duration("2m").unwrap().seconds, 120);
         assert_eq!(parse_duration("1h").unwrap().seconds, 3600);
-        for bad in ["5", "s", "5 parsecs", "-3s", ""] {
-            assert!(parse_duration(bad).is_err(), "{bad}");
+        for (bad, reason) in [
+            ("5", "needs a unit"),
+            ("s", "does not start with a whole number"),
+            ("5 parsecs", "unknown unit"),
+            ("-3s", "does not start with a whole number"),
+            ("", "needs a unit"),
+        ] {
+            let error = parse_duration(bad).unwrap_err();
+            assert!(error.contains(reason), "{bad}: {error}");
         }
     }
 
@@ -1073,7 +1436,7 @@ mod tests {
 
     #[test]
     fn convert_yaml_to_proto_maps_workflow_runner_and_leaves_defaults_unfilled() {
-        let yaml = "  workflow_runner:\n    stale_threshold_seconds: 90\n    heartbeat_interval_seconds: 20\n    max_concurrent_resumes: 4\n    max_resume_attempts: 3\n    resume_backoff_initial_seconds: 30\n    resume_backoff_max_seconds: 600\n";
+        let yaml = "  workflow_runner:\n    stale_threshold_seconds: 90\n    heartbeat_interval_seconds: 20\n    max_concurrent_resumes: 4\n    max_resume_attempts: 3\n    resume_backoff_initial_seconds: 30\n    resume_backoff_max_seconds: 600\n    max_map_items: 50\n    max_parallel_branches: 8\n";
         let runner = convert_yaml_to_proto(release_yaml_with_metrics(yaml))
             .unwrap()
             .runtime
@@ -1087,7 +1450,9 @@ mod tests {
             (runner.max_resume_attempts, runner.resume_backoff_initial_seconds, runner.resume_backoff_max_seconds),
             (3, 30, 600)
         );
+        assert_eq!((runner.max_map_items, runner.max_parallel_branches), (50, 8));
         // A key left out stays 0 = "use the default"
+        assert_eq!(runner.max_map_concurrency, 0);
         assert_eq!(runner.scan_interval_seconds, 0);
         assert_eq!(runner.drain_seconds, 0);
 
@@ -1117,6 +1482,61 @@ mod tests {
         assert_eq!(config.mode(), GrpcCompressionMode::GrpcCompressionModeOff);
     }
 
+    fn grpc_of(block: &str) -> Result<GrpcConfig, String> {
+        Ok(convert_yaml_to_proto(release_yaml_with_metrics(block))?.runtime.unwrap().grpc.unwrap())
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_maps_grpc_rate_limit_and_tracing() {
+        let unset = grpc_of("").unwrap();
+        assert_eq!((unset.rate_limit, unset.tracing), (None, None));
+        let grpc = grpc_of(
+            "    rate_limit:\n      requests_per_second: 50.5\n      burst: 100\n      max_tenants: 7\n\
+             \x20   tracing:\n      otlp_endpoint: http://otel:4317\n      sampling_rate: 0.25\n",
+        )
+        .unwrap();
+        let limit = grpc.rate_limit.unwrap();
+        assert_eq!((limit.requests_per_second, limit.burst, limit.max_tenants), (50.5, 100, 7));
+        let tracing = grpc.tracing.unwrap();
+        assert_eq!(tracing.otlp_endpoint, "http://otel:4317");
+        assert_eq!((tracing.service_name.as_str(), tracing.sampling_rate), ("", 0.25));
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_rejects_unusable_rate_limits_and_tracing() {
+        for (block, expected) in [
+            ("    rate_limit:\n      burst: 5\n", "requests_per_second"),
+            ("    rate_limit:\n      requests_per_second: 5\n", "burst"),
+            ("    tracing:\n      sampling_rate: 0.5\n", "otlp_endpoint"),
+            ("    tracing:\n      otlp_endpoint: http://o:4317\n      sampling_rate: 1.5\n", "sampling_rate"),
+        ] {
+            let error = grpc_of(block).unwrap_err();
+            assert!(error.contains(expected), "{block}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_middleware_list_is_no_longer_accepted() {
+        let error = serde_yaml::from_str::<GrpcConfigYaml>("middleware: []").unwrap_err();
+        assert!(error.to_string().contains("unknown field `middleware`"), "{error}");
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_rejects_an_unknown_channel_provider() {
+        let yaml = |provider: &str| {
+            format!(
+                "name: m\nversion: 1.0.0\nnode:\n  id: n1\n  listen_addr: 0.0.0.0:8091\nruntime:\n  channel_provider: {provider}\n  grpc:\n    enabled: true\n"
+            )
+        };
+        let convert = |provider: &str| {
+            convert_yaml_to_proto(serde_yaml::from_str(&yaml(provider)).expect("valid yaml"))
+        };
+        let error = convert("kafkaa").unwrap_err();
+        assert!(error.contains("runtime.channel_provider 'KAFKAA'"), "{error}");
+        assert!(convert("kafka").is_ok());
+        assert!(convert("memory").is_ok());
+    }
+
     #[test]
     fn convert_yaml_to_proto_maps_cors_allowed_origins() {
         let origins = |block: &str| {
@@ -1133,6 +1553,155 @@ mod tests {
             origins("    cors_allowed_origins:\n      - https://console.example.com\n"),
             vec!["https://console.example.com".to_string()]
         );
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_maps_served_hosts_lowercased_and_tcp_backlog() {
+        let unset = grpc_of("").unwrap();
+        assert!(unset.served_hosts.is_empty());
+        assert_eq!(unset.tcp_backlog, 0);
+        let grpc = grpc_of(
+            "    served_hosts:\n      - Node1.Example.com:8000\n      - \"[::1]:8000\"\n\
+             \x20   tcp_backlog: 4096\n",
+        )
+        .unwrap();
+        assert_eq!(grpc.served_hosts, vec!["node1.example.com:8000", "[::1]:8000"]);
+        assert_eq!(grpc.tcp_backlog, 4096);
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_maps_inbound_tls_crl_paths_and_reload_interval() {
+        let block = "  security:\n    mtls:\n      inbound_tls: mtls\n      \
+                     inbound_tls_crl_paths: [/c/a.crl, /c/b.crl]\n      \
+                     inbound_tls_reload_interval_seconds: 45\n";
+        let spec = convert_yaml_to_proto(release_yaml_with_metrics(block)).unwrap();
+        let mtls = spec.runtime.unwrap().security.unwrap().mtls.unwrap();
+        assert_eq!(mtls.crl_paths, vec!["/c/a.crl", "/c/b.crl"]);
+        assert_eq!(mtls.certificate_rotation_interval.unwrap().seconds, 45);
+
+        let unset = "  security:\n    mtls:\n      inbound_tls: mtls\n";
+        let spec = convert_yaml_to_proto(release_yaml_with_metrics(unset)).unwrap();
+        let mtls = spec.runtime.unwrap().security.unwrap().mtls.unwrap();
+        assert!(mtls.crl_paths.is_empty());
+        assert!(mtls.certificate_rotation_interval.is_none());
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_maps_inbound_tls_and_the_parser_refuses_an_unknown_mode() {
+        let mode_of = |value: &str| {
+            let block = format!("  security:\n    mtls:\n      inbound_tls: {value}\n");
+            let spec = convert_yaml_to_proto(release_yaml_with_metrics(&block)).unwrap();
+            spec.runtime.unwrap().security.unwrap().mtls.unwrap().inbound_tls_mode
+        };
+        assert_eq!(mode_of("off"), InboundTlsMode::InboundTlsModeOff as i32);
+        assert_eq!(mode_of("tls"), InboundTlsMode::InboundTlsModeTls as i32);
+        assert_eq!(mode_of("mtls"), InboundTlsMode::InboundTlsModeMtls as i32);
+        let error = serde_yaml::from_str::<MtlsConfigYaml>("inbound_tls: plain").unwrap_err();
+        assert!(error.to_string().contains("plain"), "{error}");
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_maps_the_connection_limits_with_their_defaults() {
+        let unset = grpc_of("").unwrap();
+        assert_eq!((unset.max_connections, unset.keepalive_interval_seconds), (10_000, 30));
+        let set = grpc_of("    max_connections: 7\n    keepalive_interval_seconds: 5\n").unwrap();
+        assert_eq!((set.max_connections, set.keepalive_interval_seconds), (7, 5));
+    }
+
+    fn runtime_of(block: &str) -> Result<plexspaces_proto::node::v1::RuntimeConfig, String> {
+        Ok(convert_yaml_to_proto(release_yaml_with_metrics(block))?.runtime.unwrap())
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_maps_secrets_and_refuses_what_could_never_serve() {
+        use plexspaces_proto::node::v1::secrets_config::Provider;
+        let ok = runtime_of(
+            "  secrets:\n    env:\n      prefix: APP_\n    grants:\n      - tenant_id: acme\n\
+             \x20       names: [db-password, api.key]\n",
+        )
+        .unwrap()
+        .secrets
+        .unwrap();
+        assert!(matches!(ok.provider, Some(Provider::Env(ref e)) if e.prefix == "APP_"));
+        assert_eq!((ok.grants[0].tenant_id.as_str(), ok.grants[0].names.len()), ("acme", 2));
+        assert!(runtime_of("").unwrap().secrets.is_none());
+
+        let dir = runtime_of("  secrets:\n    directory:\n      path: /etc/secrets\n").unwrap();
+        assert!(matches!(dir.secrets.unwrap().provider, Some(Provider::Directory(_))));
+
+        for (block, wanted) in [
+            ("  secrets:\n    grants: []\n", "exactly one"),
+            ("  secrets:\n    env: {}\n    directory:\n      path: /x\n", "exactly one"),
+            ("  secrets:\n    directory:\n      path: ' '\n", "path is required"),
+            (
+                "  secrets:\n    env: {}\n    grants:\n      - tenant_id: a\n      - tenant_id: a\n",
+                "blank or repeated",
+            ),
+            (
+                "  secrets:\n    env: {}\n    grants:\n      - tenant_id: a\n\
+                 \x20       names: ['../x']\n",
+                "must be 1..128",
+            ),
+        ] {
+            let error = runtime_of(block).unwrap_err();
+            assert!(error.contains(wanted), "{block}: {error}");
+        }
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_maps_pool_templates_and_quota() {
+        let runtime = runtime_of(
+            "  pools:\n    - name: workers\n      actor_type: Worker\n      min_size: 1\n\
+             \x20     max_size: 4\n      checkout_timeout_seconds: 5\n  pool_quota:\n    max_pools: 3\n",
+        )
+        .unwrap();
+        let pool = runtime.pools[0].pool.as_ref().unwrap();
+        assert_eq!((pool.name.as_str(), pool.min_size, pool.initial_size, pool.max_size), ("workers", 1, 1, 4));
+        assert_eq!(pool.actor_config.as_ref().unwrap().actor_type, "Worker");
+        assert_eq!(pool.checkout_timeout.as_ref().unwrap().seconds, 5);
+        assert_eq!(runtime.pool_quota.unwrap().max_pools, 3);
+        assert!(runtime_of("").unwrap().pools.is_empty());
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_rejects_pools_that_could_never_be_created() {
+        for (bad, why) in [
+            ("    - name: \" \"\n      actor_type: W\n      max_size: 1\n", "name"),
+            ("    - name: a\n      actor_type: \"\"\n      max_size: 1\n", "actor_type"),
+            ("    - name: a\n      actor_type: W\n      max_size: 0\n", "sizes"),
+            ("    - name: a\n      actor_type: W\n      min_size: 3\n      max_size: 2\n", "sizes"),
+            ("    - name: a\n      actor_type: W\n      max_size: 1\n    - name: a\n      actor_type: W\n      max_size: 1\n", "repeated"),
+        ] {
+            let error = runtime_of(&format!("  pools:\n{bad}")).unwrap_err();
+            assert!(error.contains("runtime.pools"), "{why}: {error}");
+        }
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_rejects_invalid_served_hosts() {
+        for bad in [
+            "\"\"",
+            "\"   \"",
+            "https://node.example",
+            "node.example/path",
+            "node example",
+            "user@node.example",
+            "node.example?x=1",
+        ] {
+            let error = grpc_of(&format!("    served_hosts:\n      - {bad}\n")).unwrap_err();
+            assert!(error.contains("runtime.grpc.served_hosts"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn convert_yaml_to_proto_rejects_a_negative_or_text_tcp_backlog() {
+        for bad in ["-1", "many"] {
+            let yaml = format!(
+                "name: m\nversion: 1.0.0\nnode:\n  id: n1\n  listen_addr: 0.0.0.0:8091\nruntime:\n  grpc:\n    enabled: true\n    tcp_backlog: {bad}\n"
+            );
+            let error = serde_yaml::from_str::<ReleaseYaml>(&yaml).unwrap_err();
+            assert!(error.to_string().contains("tcp_backlog"), "{bad}: {error}");
+        }
     }
 
     #[test]
@@ -1228,6 +1797,19 @@ mod tests {
             .collect();
         assert_eq!(limits, [None, None, Some(120)]);
         assert_eq!(set.applications[2].dependencies, ["unset"]);
+    }
+
+    #[test]
+    fn an_application_restart_policy_is_converted_and_absent_stays_unset() {
+        let apps = "applications:\n  - name: plain\n    version: 1.0.0\n  - name: sturdy\n    version: 1.0.0\n    restart_policy:\n      max_restarts: 3\n      window_seconds: 120\n      backoff_seconds: 2\n";
+        let set = release_with_tail(apps).unwrap();
+
+        assert!(set.applications[0].restart_policy.is_none());
+        let policy = set.applications[1].restart_policy.as_ref().expect("declared");
+        assert_eq!(
+            (policy.max_restarts, policy.window.as_ref().map(|d| d.seconds), policy.backoff.as_ref().map(|d| d.seconds)),
+            (3, Some(120), Some(2))
+        );
     }
 
     #[test]

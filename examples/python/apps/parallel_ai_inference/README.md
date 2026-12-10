@@ -1,5 +1,7 @@
 # Parallel AI Inference (Python WASM)
 
+> **Note:** worker pools (`pool_checkout`/`pool_checkin`) are not available on a node yet: the calls fail with "Elastic pool service not configured" and this example runs through its fallback (process-group broadcast and the tuple space). See the project tracker TODO "Elastic pool".
+
 A PlexSpaces Python WASM example that demonstrates all four parallelization mechanisms in a single application, using simulated ML inference workloads.
 
 ## What It Demonstrates

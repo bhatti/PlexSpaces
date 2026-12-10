@@ -27,7 +27,7 @@ use plexspaces_proto::v1::actor::ActorState;
 
 /// Runtime handle for a running actor.
 ///
-/// `ActorRegistry` stores local lifecycle/state access through `ActorRef` instead of `Any`
+/// `ActorRegistry` stores local lifecycle/state access through `SpawnedActorRef` instead of `Any`
 /// downcasts or a parallel instance map.
 ///
 /// The trait is internal to the framework and is implemented by local actor runtimes.

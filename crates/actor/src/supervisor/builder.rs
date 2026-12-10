@@ -77,6 +77,16 @@ pub enum SupervisorError {
     #[error("Restart failed: {0}")]
     RestartFailed(String),
 
+    /// The tenant's actor cap refused a new child. Typed (and the text fixed by the registry) so
+    /// a deploy can tell the caller why instead of reporting a server fault.
+    #[error("{0}")]
+    ActorLimitReached(&'static str),
+
+    /// A child names a behavior class that is not registered in the application scope; fix the
+    /// spec or register the class, a retry cannot succeed.
+    #[error("Behavior class '{0}' is not registered")]
+    ActorClassNotRegistered(String),
+
     /// Configuration error
     ///
     /// ## When This Occurs
@@ -88,9 +98,54 @@ pub enum SupervisorError {
     /// The error message includes details about what is invalid.
     #[error("Configuration error: {0}")]
     ConfigError(String),
+
+    /// A facet declared on a child could not be created or attached
+    ///
+    /// ## When This Occurs
+    /// - The facet type is not in the facet registry
+    /// - The facet factory or its `on_attach` fails (for example durability with its storage down)
+    ///
+    /// ## Behavior
+    /// The child is not started (or, on a restart, the replacement counts as failed): it never
+    /// runs without a facet it declared. Facets already attached to it are detached.
+    #[error("Facet failed: {0}")]
+    FacetFailed(String),
+
+    /// A task that stops part of the supervision tree did not finish
+    ///
+    /// ## When This Occurs
+    /// - A stop task panicked (a fault in the supervisor or in registry teardown; an actor's
+    ///   own `terminate` panic is contained by its teardown task and is not one)
+    /// - A child supervisor could not be locked by its deadline
+    ///
+    /// ## Behavior
+    /// The other children are still stopped; the first failure is returned afterwards. The
+    /// error names the cause, never the panic payload (it may hold a tenant's text).
+    #[error("Shutdown task failed: {0}")]
+    ShutdownTaskFailed(StopTaskFailure),
+}
+
+/// Why a task that stops part of the supervision tree did not finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StopTaskFailure {
+    /// The task panicked.
+    #[error("a stop task panicked")]
+    Panicked,
+    /// The task was cancelled before it finished.
+    #[error("a stop task was cancelled")]
+    Cancelled,
+    /// A child supervisor was still locked at its shutdown deadline, so it was not stopped.
+    #[error("a child supervisor was busy at its shutdown deadline")]
+    SupervisorBusy,
 }
 
 impl SupervisorError {
+    /// Whether a replacement start that ended in this error is tried again: a failed start and
+    /// the tenant cap are both transient (another actor may stop meanwhile).
+    pub(super) fn is_retryable_start(&self) -> bool {
+        matches!(self, Self::RestartFailed(_) | Self::ActorLimitReached(_))
+    }
+
     /// Returns the proto error code corresponding to this error variant.
     pub fn code(&self) -> plexspaces_proto::actor::v1::SupervisorErrorCode {
         use plexspaces_proto::actor::v1::SupervisorErrorCode;
@@ -106,6 +161,16 @@ impl SupervisorError {
                 SupervisorErrorCode::SupervisorErrorChildStartFailed
             }
             SupervisorError::ConfigError(_) => SupervisorErrorCode::SupervisorErrorConfigError,
+            SupervisorError::ActorLimitReached(_) => {
+                SupervisorErrorCode::SupervisorErrorChildStartFailed
+            }
+            SupervisorError::ShutdownTaskFailed(_) => {
+                SupervisorErrorCode::SupervisorErrorShutdownTaskFailed
+            }
+            SupervisorError::FacetFailed(_) => SupervisorErrorCode::SupervisorErrorFacetFailed,
+            SupervisorError::ActorClassNotRegistered(_) => {
+                SupervisorErrorCode::SupervisorErrorClassNotRegistered
+            }
         }
     }
 }
@@ -125,13 +190,13 @@ impl SupervisorError {
 /// ```
 pub struct SupervisorBuilder {
     /// Opaque supervisor label (same semantics as [`Supervisor::new`] first argument).
-    id: String,
+    id: ActorId,
     /// Supervision strategy
     strategy: SupervisionStrategy,
     /// Children to add (ChildSpec - proto-first design)
     children: Vec<crate::ChildSpec>,
     /// Parent supervisor (for hierarchical trees)
-    parent: Option<Arc<Supervisor>>,
+    parent: Option<Supervisor>,
     /// Tenant scope of the supervisor; the no-auth tenant when unset.
     scope: Option<crate::RequestContext>,
     /// Stop budget of children without their own shutdown timeout; the longest graceful actor
@@ -142,8 +207,8 @@ pub struct SupervisorBuilder {
 impl SupervisorBuilder {
     /// Create a new supervisor builder.
     ///
-    /// `id` is the same **opaque supervisor label** as [`Supervisor::new`]'s first argument (logging / metrics), not a child [`ActorId`].
-    pub fn new(id: String) -> Self {
+    /// `id` is the supervisor's own id, as for [`Supervisor::new`].
+    pub fn new(id: ActorId) -> Self {
         SupervisorBuilder {
             id,
             strategy: SupervisionStrategy::OneForOne {
@@ -192,7 +257,7 @@ impl SupervisorBuilder {
     }
 
     /// Set parent supervisor
-    pub fn with_parent(mut self, parent: Arc<Supervisor>) -> Self {
+    pub fn with_parent(mut self, parent: Supervisor) -> Self {
         self.parent = Some(parent);
         self
     }
@@ -209,7 +274,7 @@ impl SupervisorBuilder {
             Supervisor::new(self.id, self.strategy, actor_registry, facet_registry);
 
         if let Some(parent) = self.parent {
-            supervisor = supervisor.with_parent(parent);
+            supervisor = supervisor.with_parent(&parent);
         }
         if let Some(scope) = self.scope {
             supervisor = supervisor.with_scope(scope);

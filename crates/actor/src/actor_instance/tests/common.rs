@@ -261,20 +261,6 @@ impl crate::ServiceLocator for RegistryServiceLocator {
 
     fn request_shutdown(&self) {}
 
-    async fn get_actor_service_client(
-        &self,
-        _node_id: &str,
-    ) -> Result<crate::NodeChannel, Box<dyn std::error::Error + Send + Sync>> {
-        Err("RegistryServiceLocator provisions no gRPC client".into())
-    }
-
-    async fn get_application_service_client(
-        &self,
-        _node_id: &str,
-    ) -> Result<crate::NodeChannel, Box<dyn std::error::Error + Send + Sync>> {
-        Err("RegistryServiceLocator provisions no gRPC client".into())
-    }
-
     async fn actor_registry(&self) -> Option<Arc<crate::ActorRegistry>> {
         Some(Arc::clone(&self.registry))
     }
@@ -361,7 +347,7 @@ pub(super) async fn start_registered(
     let handle = actor.start().await.expect("start");
     actor
         .register_started(&registry, plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic)
-        .await;
+        .await.unwrap();
     Registered { actor, registry, handle }
 }
 

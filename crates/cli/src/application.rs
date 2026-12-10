@@ -26,6 +26,7 @@
 
 use anyhow::{Context, Result};
 use plexspaces_proto::application::v1::{
+    application_deploy_service_client::ApplicationDeployServiceClient,
     application_service_client::ApplicationServiceClient, ApplicationInfo, ApplicationMetrics,
     ApplicationSpec, DeployApplicationRequest, DeployApplicationResponse, ListApplicationsRequest,
     ListApplicationsResponse, UndeployApplicationRequest,
@@ -49,7 +50,6 @@ use ulid::Ulid;
 pub async fn deploy(
     node_addr: &str,
     app_id: &str,
-    name: &str,
     version: Option<&str>,
     wasm_file: Option<&str>,
     config_file: Option<&str>,
@@ -59,20 +59,19 @@ pub async fn deploy(
     }
     // Order: parse the config, read the module, choose the route, only then connect. A bad
     // config file or an unreadable module fails before any network I/O.
-    let spec = build_app_spec(name, version, config_file)?;
+    let spec = build_app_spec(app_id, version, config_file)?;
     let version = spec.version.clone();
 
     // OBSERVABILITY: Log deployment attempt
     tracing::info!(
         application_id = %app_id,
-        application_name = %name,
         version = %version,
         node_addr = %node_addr,
         has_wasm_file = wasm_file.is_some(),
         has_config_file = config_file.is_some(),
         "Deploying application via CLI"
     );
-    println!("📦 Deploying application: {}", name);
+    println!("📦 Deploying application: {}", app_id);
 
     let wasm_bytes = wasm_file.map(read_wasm_checked).transpose()?;
     let request = build_deploy_request(app_id, spec, wasm_bytes);
@@ -83,29 +82,31 @@ pub async fn deploy(
                 encoded_len as f64 / (1024.0 * 1024.0));
             // The HTTP route re-reads the module; release the request's copy first.
             drop(request);
-            return deploy_via_http_multipart(node_addr, app_id, name, &version, wasm_path, config_file)
+            return deploy_via_http_multipart(node_addr, app_id, &version, wasm_path, config_file)
                 .await;
         }
     }
 
-    let mut client = connect_app_client(node_addr).await?;
+    let mut client = connect_deploy_client(node_addr).await?;
     let response = client
         .deploy_application(tonic::Request::new(request))
         .await
         .context("Failed to deploy application")?
         .into_inner();
-    print_deploy_result(name, &response)
+    print_deploy_result(&response)
 }
 
 /// Prints the outcome of a gRPC deploy, or fails with the node's error.
-fn print_deploy_result(name: &str, response: &DeployApplicationResponse) -> Result<()> {
+fn print_deploy_result(response: &DeployApplicationResponse) -> Result<()> {
     if !response.success {
-        anyhow::bail!("Deployment failed: {:?}", response.error);
+        anyhow::bail!(
+            "Deployment failed: {}",
+            response.error.as_deref().unwrap_or("the node gave no reason")
+        );
     }
 
-    println!("✅ Application deployed: {}", name);
-    println!("   Application ID: {}", response.application_id);
-    println!("   Status: {:?}", response.status);
+    println!("✅ Application deployed: {}", response.application_id);
+    println!("   Status: {}", response.status().as_str_name());
 
     Ok(())
 }
@@ -128,10 +129,26 @@ pub(crate) type AppClient = ApplicationServiceClient<
     >,
 >;
 
+/// The client of the deploy command, which the node serves on its own service.
+pub(crate) type DeployClient = ApplicationDeployServiceClient<
+    tonic::service::interceptor::InterceptedService<
+        tonic::transport::Channel,
+        crate::node_channel::BearerToken,
+    >,
+>;
+
 /// Connects to the node and returns an application client with the 5 MiB message limits.
 pub(crate) async fn connect_app_client(node_addr: &str) -> Result<AppClient> {
     let channel = crate::node_channel::connect(node_addr).await?;
     Ok(ApplicationServiceClient::new(channel)
+        .max_decoding_message_size(GRPC_MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(GRPC_MAX_MESSAGE_BYTES))
+}
+
+/// Connects to the node and returns a deploy client with the 5 MiB message limits.
+pub(crate) async fn connect_deploy_client(node_addr: &str) -> Result<DeployClient> {
+    let channel = crate::node_channel::connect(node_addr).await?;
+    Ok(ApplicationDeployServiceClient::new(channel)
         .max_decoding_message_size(GRPC_MAX_MESSAGE_BYTES)
         .max_encoding_message_size(GRPC_MAX_MESSAGE_BYTES))
 }
@@ -167,19 +184,19 @@ fn resolve_version(flag: Option<&str>, file: &str) -> Result<String> {
 /// the spec's `tenant_id` stays empty because the node takes the tenant from the token. Without
 /// one, the default spec the server would build.
 fn build_app_spec(
-    name: &str,
+    app_id: &str,
     version_flag: Option<&str>,
     config_file: Option<&str>,
 ) -> Result<ApplicationSpec> {
     let Some(config_path) = config_file else {
         return Ok(default_app_spec(
-            name,
+            app_id,
             version_flag.unwrap_or(DEFAULT_APP_VERSION),
         ));
     };
     let mut spec = plexspaces_node::wasm_apps_loader::load_app_spec_file(
         std::path::Path::new(config_path),
-        name,
+        app_id,
     )
     .with_context(|| format!("Invalid config file {config_path}"))?;
     spec.version = resolve_version(version_flag, &spec.version)?;
@@ -195,7 +212,6 @@ pub(crate) fn build_deploy_request(
     DeployApplicationRequest {
         request_id: Ulid::new().to_string(),
         application_id: app_id.to_string(),
-        name: spec.name.clone(),
         version: spec.version.clone(),
         wasm_module: wasm_bytes.map(|module_bytes| WasmModule {
             name: spec.name.clone(),
@@ -305,24 +321,22 @@ fn build_app_zip(wasm_bytes: &[u8], config: Option<&str>) -> Result<Vec<u8>> {
 /// Deploy application via HTTP multipart upload (for large files >5MB, up to 100MB)
 ///
 /// Sends the same request the node's deploy route reads: a single `app_file` zip plus the
-/// `application_id`, `name` and `version` fields, authenticated with `PLEXSPACES_TOKEN` and
+/// `application_id` and `version` fields, authenticated with `PLEXSPACES_TOKEN` and
 /// over TLS (`PLEXSPACES_TLS_CA`) like the gRPC calls.
 async fn deploy_via_http_multipart(
     node_addr: &str,
     app_id: &str,
-    name: &str,
     version: &str,
     wasm_path: &str,
     config_file: Option<&str>,
 ) -> Result<()> {
     let http = crate::node_channel::http_client(node_addr)?;
-    upload_app(&http, app_id, name, version, wasm_path, config_file).await
+    upload_app(&http, app_id, version, wasm_path, config_file).await
 }
 
 async fn upload_app(
     http: &crate::node_channel::NodeHttp,
     app_id: &str,
-    name: &str,
     version: &str,
     wasm_path: &str,
     config_file: Option<&str>,
@@ -330,7 +344,6 @@ async fn upload_app(
     // OBSERVABILITY: Log HTTP multipart deployment
     tracing::info!(
         application_id = %app_id,
-        application_name = %name,
         version = %version,
         http_url = %http.base_url,
         wasm_path = %wasm_path,
@@ -347,7 +360,7 @@ async fn upload_app(
         })
         .transpose()?;
     let zip = build_app_zip(&wasm_bytes, config_str.as_deref())?;
-    let form = build_deploy_form(app_id, name, version, zip)?;
+    let form = build_deploy_form(app_id, version, zip)?;
 
     let response = http
         .client
@@ -362,19 +375,13 @@ async fn upload_app(
         .json()
         .await
         .context("Failed to parse JSON response")?;
-    report_upload_result(app_id, name, version, &json)
+    report_upload_result(app_id, version, &json)
 }
 
-/// The multipart form of the deploy route: the three text fields and the zip.
-fn build_deploy_form(
-    app_id: &str,
-    name: &str,
-    version: &str,
-    zip: Vec<u8>,
-) -> Result<multipart::Form> {
+/// The multipart form of the deploy route: the two text fields and the zip.
+fn build_deploy_form(app_id: &str, version: &str, zip: Vec<u8>) -> Result<multipart::Form> {
     Ok(multipart::Form::new()
         .text("application_id", app_id.to_string())
-        .text("name", name.to_string())
         .text("version", version.to_string())
         .part(
             APP_FILE_FIELD,
@@ -408,12 +415,7 @@ async fn check_upload_status(response: reqwest::Response) -> Result<reqwest::Res
 }
 
 /// Prints a `success: true` answer of the deploy route; any other answer is an error.
-fn report_upload_result(
-    app_id: &str,
-    name: &str,
-    version: &str,
-    json: &serde_json::Value,
-) -> Result<()> {
+fn report_upload_result(app_id: &str, version: &str, json: &serde_json::Value) -> Result<()> {
     if json
         .get("success")
         .and_then(|v| v.as_bool())
@@ -422,14 +424,10 @@ fn report_upload_result(
         // OBSERVABILITY: Log successful HTTP deployment
         tracing::info!(
             application_id = %app_id,
-            application_name = %name,
             version = %version,
             "Application deployed successfully via HTTP multipart"
         );
-        println!("✅ Application deployed: {}", name);
-        if let Some(app_id) = json.get("application_id").and_then(|v| v.as_str()) {
-            println!("   Application ID: {}", app_id);
-        }
+        println!("✅ Application deployed: {}", app_id);
         if let Some(status) = json.get("status").and_then(|v| v.as_str()) {
             println!("   Status: {}", status);
         }
@@ -442,7 +440,6 @@ fn report_upload_result(
         // OBSERVABILITY: Log failed HTTP deployment
         tracing::error!(
             application_id = %app_id,
-            application_name = %name,
             error = %error,
             "Application deployment failed via HTTP multipart"
         );
@@ -523,8 +520,10 @@ pub async fn list(node_addr: &str, json_output: bool) -> Result<()> {
     } else {
         for app in response.applications {
             println!(
-                "   - {} (v{}) - Status: {:?}",
-                app.name, app.version, app.status
+                "   - {} (v{}) - Status: {}",
+                app.name,
+                app.version,
+                app.status().as_str_name()
             );
         }
     }
@@ -548,7 +547,7 @@ fn application_info_to_json(a: &ApplicationInfo) -> serde_json::Value {
         "application_id": a.application_id,
         "name": a.name,
         "version": a.version,
-        "status": a.status,
+        "status": a.status().as_str_name(),
         "deployed_at": a.deployed_at.as_ref().map(timestamp_to_rfc3339),
         "metrics": a.metrics.as_ref().map(application_metrics_to_json),
     })
@@ -722,17 +721,16 @@ mod upload_tests {
         let (_dir, wasm_path, config_path) = files(WASM, Some("version = \"1.0.0\"\n"));
         let http = http_client_with(&addr, &with_token("tok-1")).unwrap();
 
-        upload_app(&http, "app-1", "demo", "2.0.0", &wasm_path, config_path.as_deref())
+        upload_app(&http, "app-1", "2.0.0", &wasm_path, config_path.as_deref())
             .await
             .unwrap();
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen.authorization.as_deref(), Some("Bearer tok-1"));
         let names: Vec<&str> = seen.fields.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["application_id", "name", "version", "app_file"]);
+        assert_eq!(names, ["application_id", "version", "app_file"]);
         let field = |name: &str| seen.fields.iter().find(|(n, _)| n == name).unwrap().1.clone();
         assert_eq!(field("application_id"), b"app-1");
-        assert_eq!(field("name"), b"demo");
         assert_eq!(field("version"), b"2.0.0");
         let entries = zip_entries(&field("app_file"));
         assert_eq!(entries[0], ("app.wasm".to_string(), WASM.to_vec()));
@@ -745,7 +743,7 @@ mod upload_tests {
         let (_dir, wasm_path, _) = files(WASM, None);
         let http = http_client_with(&addr, &ConnectSettings::default()).unwrap();
 
-        let error = upload_app(&http, "app-1", "demo", "1.0.0", &wasm_path, None)
+        let error = upload_app(&http, "app-1", "1.0.0", &wasm_path, None)
             .await
             .unwrap_err()
             .to_string();
@@ -760,7 +758,7 @@ mod upload_tests {
         let (_dir, wasm_path, _) = files(b"not wasm", None);
         let http = http_client_with(&addr, &with_token("tok")).unwrap();
 
-        let error = upload_app(&http, "app-1", "demo", "1.0.0", &wasm_path, None)
+        let error = upload_app(&http, "app-1", "1.0.0", &wasm_path, None)
             .await
             .unwrap_err()
             .to_string();
@@ -777,7 +775,7 @@ mod upload_tests {
         let (_dir, wasm_path, _) = files(WASM, None);
         let http = http_client_with(&addr, &with_token("tok")).unwrap();
 
-        let error = upload_app(&http, "app-1", "demo", "1.0.0", &wasm_path, None)
+        let error = upload_app(&http, "app-1", "1.0.0", &wasm_path, None)
             .await
             .unwrap_err()
             .to_string();
@@ -799,7 +797,7 @@ mod upload_tests {
         let (_dir, wasm_path, _) = files(WASM, None);
         let http = http_client_with(&addr, &with_token("tok")).unwrap();
 
-        let error = upload_app(&http, "app-1", "demo", "1.0.0", &wasm_path, None)
+        let error = upload_app(&http, "app-1", "1.0.0", &wasm_path, None)
             .await
             .unwrap_err()
             .to_string();
@@ -813,10 +811,14 @@ mod upload_tests {
         let (_dir, wasm_path, _) = files(WASM, None);
         let http = http_client_with(&addr, &with_token("tok")).unwrap();
 
-        assert!(upload_app(&http, "a", "n", "1", "/nonexistent/x.wasm", None).await.is_err());
-        assert!(upload_app(&http, "a", "n", "1", &wasm_path, Some("/nonexistent/c.toml"))
+        let error = upload_app(&http, "a", "1", "/nonexistent/x.wasm", None)
             .await
-            .is_err());
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Failed to read WASM file: /nonexistent/x.wasm");
+        let error = upload_app(&http, "a", "1", &wasm_path, Some("/nonexistent/c.toml"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Failed to read config file: /nonexistent/c.toml");
         assert_eq!(seen.lock().unwrap().requests, 0);
     }
 }
@@ -850,8 +852,7 @@ mod deploy_request_tests {
         let spec = build_app_spec("web", None, Some(&path)).unwrap();
         let request = build_deploy_request("app-1", spec, Some(vec![1, 2, 3]));
 
-        assert_eq!((request.application_id.as_str(), request.name.as_str()), ("app-1", "web"));
-        assert_eq!(request.version, "2.0.0");
+        assert_eq!((request.application_id.as_str(), request.version.as_str()), ("app-1", "2.0.0"));
         let module = request.wasm_module.unwrap();
         assert_eq!((module.name.as_str(), module.version.as_str()), ("web", "2.0.0"));
         assert_eq!(module.module_bytes, [1, 2, 3]);
@@ -905,7 +906,7 @@ mod deploy_request_tests {
             (tenant_key, "`tenant_id` is not accepted here"),
             (bad_toml, "TOML parse error"),
         ] {
-            let error = deploy(UNREACHABLE, "app-1", "web", None, None, Some(&path))
+            let error = deploy(UNREACHABLE, "app-1", None, None, Some(&path))
                 .await
                 .unwrap_err();
             let message = chain(&error);
@@ -913,7 +914,7 @@ mod deploy_request_tests {
             assert!(message.contains(expected), "{message}");
             assert!(!message.contains("Failed to connect"), "{message}");
         }
-        let missing = deploy(UNREACHABLE, "a", "web", None, None, Some("/nonexistent/c.toml"))
+        let missing = deploy(UNREACHABLE, "a", None, None, Some("/nonexistent/c.toml"))
             .await
             .unwrap_err();
         assert!(chain(&missing).contains("Invalid config file /nonexistent/c.toml"));
@@ -922,13 +923,13 @@ mod deploy_request_tests {
     #[tokio::test]
     async fn an_unreadable_module_or_no_input_fails_before_any_connection() {
         let (_dir, path) = config_file("version = \"1.0.0\"\n");
-        let unreadable = deploy(UNREACHABLE, "a", "web", None, Some("/nonexistent/x.wasm"), Some(&path))
+        let unreadable = deploy(UNREACHABLE, "a", None, Some("/nonexistent/x.wasm"), Some(&path))
             .await
             .unwrap_err();
         let message = chain(&unreadable);
         assert!(message.contains("Failed to read WASM file"), "{message}");
 
-        let nothing = deploy(UNREACHABLE, "a", "web", None, None, None).await.unwrap_err();
+        let nothing = deploy(UNREACHABLE, "a", None, None, None).await.unwrap_err();
         assert_eq!(nothing.to_string(), "Either wasm_file or config_file must be provided");
     }
 
@@ -1023,6 +1024,15 @@ mod list_json_tests {
         };
         let s = list_applications_response_to_json_string(&r).unwrap();
         assert_eq!(s, r#"{"applications":[]}"#);
+    }
+
+    #[test]
+    fn list_applications_json_names_the_status_instead_of_its_number() {
+        let info = ApplicationInfo {
+            status: plexspaces_proto::application::v1::ApplicationStatus::ApplicationStatusRunning as i32,
+            ..Default::default()
+        };
+        assert_eq!(application_info_to_json(&info)["status"], "APPLICATION_STATUS_RUNNING");
     }
 
     #[test]

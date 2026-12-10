@@ -2,7 +2,7 @@
 
 //! Resilient outbound HTTP client: circuit breaker, retries, metrics, tracing.
 
-use crate::error::OutboundHttpClientError;
+use crate::error::OutboundHttpConfigError;
 use crate::policy::{
     circuit_breaker_for_link, effective_max_attempts, resolve_policy_for_link, tenant_allowed,
 };
@@ -104,7 +104,12 @@ impl ResilientOutboundHttpClient {
     /// warnings, except a link whose configured headers are not valid HTTP headers: that fails
     /// the build, because dropping a credential header silently would send requests the
     /// operator believes are authenticated without it.
-    pub fn from_runtime_config(runtime: &RuntimeConfig) -> Result<Self, OutboundHttpClientError> {
+    ///
+    /// ## Errors
+    /// [`OutboundHttpConfigError`]: an invalid header, a credential environment variable that is
+    /// unset or empty (the node must not start, or the link would send unauthenticated
+    /// requests), or a client that cannot be built.
+    pub fn from_runtime_config(runtime: &RuntimeConfig) -> Result<Self, OutboundHttpConfigError> {
         let mut map = HashMap::new();
         let mut any_http_declared = false;
         for link in &runtime.service_links {
@@ -131,10 +136,7 @@ impl ResilientOutboundHttpClient {
             }
         }
         if any_http_declared && map.is_empty() {
-            return Err(OutboundHttpClientError::RequestFailed(
-                "runtime.service_links lists HTTP or unspecified transport entries but none had a valid base_url"
-                    .to_string(),
-            ));
+            return Err(OutboundHttpConfigError::NoUsableLink);
         }
         Ok(Self {
             links: Arc::new(map),
@@ -157,7 +159,7 @@ impl ResolvedLink {
     fn try_from_config(
         runtime: &RuntimeConfig,
         link: &ServiceLinkConfig,
-    ) -> Result<Option<Self>, OutboundHttpClientError> {
+    ) -> Result<Option<Self>, OutboundHttpConfigError> {
         if link.base_url.is_empty() {
             tracing::warn!(link = %link.name, "service_links: empty base_url, skip");
             return Ok(None);
@@ -171,10 +173,10 @@ impl ResolvedLink {
         };
         let policy = resolve_policy_for_link(runtime, link);
         let reqwest = build_reqwest_client(&policy, origin).map_err(|e| {
-            OutboundHttpClientError::RequestFailed(format!(
-                "build client for {}: {}",
-                link.name, e
-            ))
+            OutboundHttpConfigError::ClientBuild {
+                link: link.name.clone(),
+                detail: e.to_string(),
+            }
         })?;
         let cb_cfg = circuit_breaker_for_link(&link.name, &policy);
         let breaker = Arc::new(CircuitBreaker::new(cb_cfg));
@@ -191,49 +193,45 @@ impl ResolvedLink {
 }
 
 /// Parses the headers a link sets on every request. An invalid header name or value is an
-/// error naming the link and header.
-fn resolve_link_headers(link: &ServiceLinkConfig) -> Result<HeaderMap, OutboundHttpClientError> {
+/// error naming the link and header; a credential variable that is unset or empty is an error
+/// naming the link and variable (a link that silently sent no credential would look
+/// authenticated to the operator).
+fn resolve_link_headers(link: &ServiceLinkConfig) -> Result<HeaderMap, OutboundHttpConfigError> {
     let mut headers = HeaderMap::new();
-    let mut insert = |name: &str, value: &str, sensitive: bool| -> Result<(), OutboundHttpClientError> {
-        let invalid = |what: &str| {
-            OutboundHttpClientError::RequestFailed(format!(
-                "service link {}: header {name:?} has an invalid {what}",
-                link.name
-            ))
+    // Every value is sensitive: a default header may carry a secret and sensitive values stay
+    // out of debug output.
+    let mut insert = |name: &str, value: &str| -> Result<(), OutboundHttpConfigError> {
+        let invalid = |part: &'static str| OutboundHttpConfigError::InvalidHeader {
+            link: link.name.clone(),
+            header: name.to_string(),
+            part,
         };
         let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid("name"))?;
         let mut header_value = HeaderValue::from_str(value).map_err(|_| invalid("value"))?;
-        header_value.set_sensitive(sensitive);
+        header_value.set_sensitive(true);
         headers.insert(header_name, header_value);
         Ok(())
     };
+    let credential = |field: &'static str, env_var: &str| match std::env::var(env_var) {
+        Ok(value) if !value.is_empty() => Ok(value),
+        _ => Err(OutboundHttpConfigError::MissingCredential {
+            link: link.name.clone(),
+            field,
+            env_var: env_var.to_string(),
+        }),
+    };
     for (k, v) in &link.default_headers {
-        insert(k, v, false)?;
+        insert(k, v)?;
     }
     if let (Some(name), Some(env_var)) = (
         link.api_key_header_name.as_deref(),
         link.api_key_env_var.as_deref(),
     ) {
-        if let Ok(val) = std::env::var(env_var) {
-            insert(name, &val, true)?;
-        } else {
-            tracing::warn!(
-                link = %link.name,
-                env_var,
-                "api_key_env_var not set; link may fail auth"
-            );
-        }
+        insert(name, &credential("api_key_env_var", env_var)?)?;
     }
     if let Some(env_var) = link.bearer_token_env_var.as_deref() {
-        if let Ok(val) = std::env::var(env_var) {
-            insert("Authorization", &format!("Bearer {val}"), true)?;
-        } else {
-            tracing::warn!(
-                link = %link.name,
-                env_var,
-                "bearer_token_env_var not set; link may fail auth"
-            );
-        }
+        let token = credential("bearer_token_env_var", env_var)?;
+        insert("Authorization", &format!("Bearer {token}"))?;
     }
     Ok(headers)
 }
@@ -281,7 +279,7 @@ fn build_reqwest_client(
     let connect_timeout = policy
         .connect_timeout
         .as_ref()
-        .and_then(positive_duration)
+        .and_then(nonzero_duration)
         .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
     let b = reqwest::Client::builder()
         .user_agent(concat!(
@@ -309,7 +307,7 @@ fn proto_duration_to_std(d: &prost_types::Duration) -> Duration {
 
 /// The duration, or `None` for a zero or negative one (which means "not set", not "time out
 /// immediately").
-fn positive_duration(d: &prost_types::Duration) -> Option<Duration> {
+fn nonzero_duration(d: &prost_types::Duration) -> Option<Duration> {
     Some(proto_duration_to_std(d)).filter(|d| !d.is_zero())
 }
 
@@ -414,7 +412,7 @@ impl OutboundHttpClient for ResilientOutboundHttpClient {
             .await
     }
 
-    fn link_allows_tenant(&self, link_name: &str, tenant_id: &str) -> bool {
+    async fn link_allows_tenant(&self, link_name: &str, tenant_id: &str) -> bool {
         self.links
             .get(link_name)
             .is_some_and(|link| tenant_allowed(&link.allowed_tenants, tenant_id))
@@ -516,7 +514,7 @@ impl<'a> Attempt<'a> {
                 .policy
                 .request_timeout
                 .as_ref()
-                .and_then(positive_duration)
+                .and_then(nonzero_duration)
                 .unwrap_or(DEFAULT_REQUEST_TIMEOUT),
             retry_policy,
             max_attempts: effective_max_attempts(retry_policy),
@@ -803,42 +801,54 @@ mod tests {
 
     #[test]
     fn path_and_query_rejects_traversal_in_every_spelling() {
-        for bad in [
-            "/../admin",
-            "/a/../../admin",
-            "..",
-            "/a/%2e%2e/admin",
-            "/a/%2E%2e/admin",
-            "/a/..%2fadmin",
-            "/a/..%5cadmin",
-            "/a\\..\\admin",
-            "/a/%2e%2e",
+        let dotdot = "path_and_query contains a '..' segment";
+        let encoded = "path_and_query contains an encoded '.', '/', '\\' or '%' in the path";
+        for (bad, reason) in [
+            ("/../admin", dotdot),
+            ("/a/../../admin", dotdot),
+            ("..", dotdot),
+            ("/a/%2e%2e/admin", encoded),
+            ("/a/%2E%2e/admin", encoded),
+            ("/a/..%2fadmin", encoded),
+            ("/a/..%5cadmin", encoded),
+            ("/a\\..\\admin", dotdot),
+            ("/a/%2e%2e", encoded),
         ] {
-            assert!(validate_path_and_query(bad).is_err(), "{bad} climbs out");
+            assert_eq!(validate_path_and_query(bad).unwrap_err(), reason, "{bad} climbs out");
         }
     }
 
     #[test]
     fn path_and_query_rejects_double_encoding_encoded_delimiters_and_path_parameters() {
-        for bad in [
-            "/a/%252e%252e/admin",
-            "/a/%25",
-            "/a%2fb",
-            "/a%2Fb",
-            "/a/%2e/b",
-            "/a/..;/admin",
-            "/a;jsessionid=1/b",
+        let encoded = "path_and_query contains an encoded '.', '/', '\\' or '%' in the path";
+        let parameter = "path_and_query contains a ';' path parameter";
+        for (bad, reason) in [
+            ("/a/%252e%252e/admin", encoded),
+            ("/a/%25", encoded),
+            ("/a%2fb", encoded),
+            ("/a%2Fb", encoded),
+            ("/a/%2e/b", encoded),
+            ("/a/..;/admin", parameter),
+            ("/a;jsessionid=1/b", parameter),
         ] {
-            assert!(validate_path_and_query(bad).is_err(), "{bad} must be refused");
+            assert_eq!(validate_path_and_query(bad).unwrap_err(), reason, "{bad} must be refused");
         }
     }
 
     #[test]
     fn path_and_query_rejects_control_characters_and_oversize() {
-        assert!(validate_path_and_query("/a\r\nX-Injected: 1").is_err());
-        assert!(validate_path_and_query("/a\0b").is_err());
+        let control = "path_and_query contains a control character";
+        assert_eq!(validate_path_and_query("/a\r\nX-Injected: 1").unwrap_err(), control);
+        assert_eq!(validate_path_and_query("/a\0b").unwrap_err(), control);
         let long = format!("/{}", "a".repeat(MAX_PATH_AND_QUERY_BYTES));
-        assert!(validate_path_and_query(&long).is_err());
+        assert_eq!(
+            validate_path_and_query(&long).unwrap_err(),
+            format!(
+                "path_and_query is {} bytes, the maximum is {} bytes",
+                MAX_PATH_AND_QUERY_BYTES + 1,
+                MAX_PATH_AND_QUERY_BYTES
+            )
+        );
         let at_limit = format!("/{}", "a".repeat(MAX_PATH_AND_QUERY_BYTES - 1));
         assert!(validate_path_and_query(&at_limit).is_ok());
     }
@@ -952,6 +962,86 @@ mod tests {
         }
     }
 
+    const KEY_VAR: &str = "PLEXSPACES_HTTP_CLIENT_TEST_API_KEY";
+    const TOKEN_VAR: &str = "PLEXSPACES_HTTP_CLIENT_TEST_BEARER";
+
+    fn credential_link() -> ServiceLinkConfig {
+        ServiceLinkConfig {
+            name: "billing".to_string(),
+            base_url: "http://127.0.0.1:1".to_string(),
+            api_key_header_name: Some("x-api-key".to_string()),
+            api_key_env_var: Some(KEY_VAR.to_string()),
+            bearer_token_env_var: Some(TOKEN_VAR.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn build_with(link: ServiceLinkConfig) -> Result<ResilientOutboundHttpClient, OutboundHttpConfigError> {
+        let mut rt = RuntimeConfig::default();
+        rt.service_links.push(link);
+        ResilientOutboundHttpClient::from_runtime_config(&rt)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn set_credential_variables_build_the_client_with_sensitive_headers() {
+        std::env::set_var(KEY_VAR, "key-value");
+        std::env::set_var(TOKEN_VAR, "token-value");
+
+        let headers = resolve_link_headers(&credential_link()).expect("both variables are set");
+
+        assert_eq!(headers.get("x-api-key").unwrap(), "key-value");
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer token-value");
+        assert!(headers.values().all(HeaderValue::is_sensitive));
+        assert!(build_with(credential_link()).is_ok());
+        std::env::remove_var(KEY_VAR);
+        std::env::remove_var(TOKEN_VAR);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unset_or_empty_credential_variable_fails_naming_link_and_variable_only() {
+        std::env::set_var(TOKEN_VAR, "token-value");
+        for value in [None, Some("")] {
+            match value {
+                Some(v) => std::env::set_var(KEY_VAR, v),
+                None => std::env::remove_var(KEY_VAR),
+            }
+
+            let error = build_with(credential_link()).err().expect("must fail");
+
+            assert!(
+                matches!(&error, OutboundHttpConfigError::MissingCredential { link, field, env_var }
+                    if link == "billing" && *field == "api_key_env_var" && env_var == KEY_VAR),
+                "{error:?}"
+            );
+            assert!(!error.to_string().contains("token-value"), "{error}");
+        }
+
+        std::env::set_var(KEY_VAR, "key-value");
+        std::env::remove_var(TOKEN_VAR);
+        let error = build_with(credential_link()).err().expect("must fail");
+        assert!(
+            matches!(&error, OutboundHttpConfigError::MissingCredential { field, env_var, .. }
+                if *field == "bearer_token_env_var" && env_var == TOKEN_VAR),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("key-value"), "{error}");
+        std::env::remove_var(KEY_VAR);
+    }
+
+    #[test]
+    fn default_headers_are_sensitive() {
+        let mut link = credential_link();
+        link.api_key_env_var = None;
+        link.bearer_token_env_var = None;
+        link.default_headers = HashMap::from([("x-tenant-secret".to_string(), "s".to_string())]);
+
+        let headers = resolve_link_headers(&link).unwrap();
+
+        assert!(headers.get("x-tenant-secret").unwrap().is_sensitive());
+    }
+
     #[test]
     fn same_origin_compares_scheme_host_and_port() {
         let base = reqwest::Url::parse("https://api.example.com/v1").unwrap();
@@ -980,9 +1070,9 @@ mod tests {
     #[test]
     fn non_positive_policy_durations_mean_unset() {
         let d = |seconds, nanos| prost_types::Duration { seconds, nanos };
-        assert_eq!(positive_duration(&d(0, 0)), None);
-        assert_eq!(positive_duration(&d(-1, 0)), None);
-        assert_eq!(positive_duration(&d(2, 0)), Some(Duration::from_secs(2)));
+        assert_eq!(nonzero_duration(&d(0, 0)), None);
+        assert_eq!(nonzero_duration(&d(-1, 0)), None);
+        assert_eq!(nonzero_duration(&d(2, 0)), Some(Duration::from_secs(2)));
     }
 
     #[test]

@@ -19,7 +19,7 @@
 //! `GetActors` and the per-type actor counts of the summary and node dashboard.
 
 use super::support::{
-    create_dashboard_service, create_test_node, register_behavior_registry, NoopFsmBehavior,
+    create_dashboard_service, create_test_node, register_noop_behaviors, NoopFsmBehavior,
 };
 use plexspaces_actor::ActorBuilder;
 use plexspaces_actor::{RequestContext, RequestContextExt};
@@ -136,10 +136,10 @@ async fn test_actors_by_type_on_home_page() {
     let service_locator = node.service_locator();
 
     // Register behavior types so actor spawning works
-    register_behavior_registry(&node, &["counter", "worker"]).await;
+    let ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
+    register_noop_behaviors(&node, &[ctx.clone()], &["counter", "worker"]).await;
 
     // Spawn actors with different types
-    let ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
     let actor_factory = service_locator
         .get_actor_factory()
         .await
@@ -247,10 +247,10 @@ async fn test_actors_by_type_on_node_page() {
     let service_locator = node.service_locator();
 
     // Register behavior types so actor spawning works
-    register_behavior_registry(&node, &["calculator"]).await;
+    let ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
+    register_noop_behaviors(&node, &[ctx.clone()], &["calculator"]).await;
 
     // Spawn actors
-    let ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
     let actor_factory = service_locator
         .get_actor_factory()
         .await

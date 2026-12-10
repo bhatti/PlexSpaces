@@ -20,13 +20,14 @@
 //! `application_id` is a namespace, so deploy, status and undeploy authorize it and a list
 //! filters to the applications the caller's grant reaches.
 
-use super::ApplicationServiceImpl;
+use super::{ApplicationDeployServiceImpl, ApplicationServiceImpl};
 use plexspaces_actor::namespace_test_callers::{
     assert_outcome, denied_message, request, request_in, Case, CALLERS, OTHER, OWN, TENANT,
 };
 use crate::ServiceLocatorImpl;
 use async_trait::async_trait;
 use plexspaces_application::{Application, ApplicationError, ApplicationManagerImpl, ApplicationNode};
+use plexspaces_proto::application::v1::application_deploy_service_server::ApplicationDeployService;
 use plexspaces_proto::application::v1::application_service_server::ApplicationService;
 use plexspaces_proto::application::v1::{
     DeployApplicationRequest, GetApplicationStatusRequest, ListApplicationsRequest,
@@ -68,7 +69,7 @@ impl Application for Plain {
     async fn start(&mut self, _node: Arc<dyn ApplicationNode>) -> Result<(), ApplicationError> {
         Ok(())
     }
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
         Ok(())
     }
     fn as_any(&self) -> &dyn std::any::Any {
@@ -119,7 +120,7 @@ async fn fixture() -> Fixture {
         manager.start(&tenant_ctx(name), name).await.unwrap();
         write_app_dir(apps.path(), name);
     }
-    Fixture { service: ApplicationServiceImpl::new(locator, None), manager, apps }
+    Fixture { service: ApplicationServiceImpl::new(locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes)), manager, apps }
 }
 
 /// The application ids of the status tests with the shared table case each one stands for. The
@@ -273,11 +274,12 @@ async fn deploy_authorizes_the_application_id_before_anything_is_registered() {
             // follows authorization.
             let message = DeployApplicationRequest {
                 application_id: id.to_string(),
-                name: id.to_string(),
                 version: "1.0.0".to_string(),
                 ..Default::default()
             };
-            let result = fx.service.deploy_application(request(caller, Case::Empty, message)).await;
+            let result = ApplicationDeployServiceImpl::new(fx.service.clone())
+                .deploy_application(request(caller, Case::Empty, message))
+                .await;
             assert_outcome(
                 &format!("{} / {id}", caller.name),
                 result,

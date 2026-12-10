@@ -183,11 +183,11 @@ async fn test_send_to_queue_host_function() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("queue-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         Some(channel_service),
@@ -252,11 +252,11 @@ async fn test_publish_to_topic_host_function() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("topic-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         Some(channel_service),
@@ -312,11 +312,11 @@ async fn test_send_to_queue_without_channel_service() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("queue-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service

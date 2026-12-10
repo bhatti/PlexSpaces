@@ -90,10 +90,10 @@ Web crawl test passed.
 ```toml
 # Cargo.toml — git tag import, no local clone needed
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-plexspaces-sdk = { git = "https://github.com/plexobject/plexspaces", tag = "v0.1.0", default-features = false }
+plexspaces-sdk = { git = "https://github.com/bhatti/PlexSpaces", tag = "v0.1.0", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-plexspaces-sdk = { git = "https://github.com/plexobject/plexspaces", tag = "v0.1.0" }
+plexspaces-sdk = { git = "https://github.com/bhatti/PlexSpaces", tag = "v0.1.0" }
 ```
 
 ## Key PlexSpaces Features

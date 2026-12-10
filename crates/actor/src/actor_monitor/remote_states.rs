@@ -358,8 +358,8 @@ mod tests {
         let target = actor("shared", "node2");
         let watcher = actor("watcher", "node1");
         // The same remote actor id is watched in two tenants; only tenant t1 has it alive.
-        monitor.add_monitor(&target, &watcher, "r1".into(), scope("t1")).await;
-        monitor.add_monitor(&target, &watcher, "r2".into(), scope("t2")).await;
+        monitor.add_monitor(&target, &watcher, "r1".into(), scope("t1")).await.unwrap();
+        monitor.add_monitor(&target, &watcher, "r2".into(), scope("t2")).await.unwrap();
         let remote = FakeRemote {
             asked: Default::default(),
             active: HashMap::from([("t1".to_string(), vec![target.to_string()])]),
@@ -383,7 +383,8 @@ mod tests {
         let monitor = ActorMonitor::new();
         monitor
             .add_monitor(&actor("local", "node1"), &actor("watcher", "node1"), "r".into(), scope("t1"))
-            .await;
+            .await
+            .unwrap();
         let remote = FakeRemote { asked: Default::default(), active: HashMap::new() };
 
         run_gc_pass(&monitor, "node1", &remote).await;

@@ -60,10 +60,6 @@ enum Commands {
         #[arg(short = 'i', long)]
         app_id: String,
 
-        /// Application name
-        #[arg(short = 'n', long)]
-        name: String,
-
         /// Application version. Defaults to the version in --config, else 1.0.0; when both are
         /// given they must be equal
         #[arg(short = 'v', long)]
@@ -213,7 +209,6 @@ async fn async_main() -> Result<()> {
         Commands::Deploy {
             node,
             app_id,
-            name,
             version,
             wasm,
             wasm_module,
@@ -222,7 +217,7 @@ async fn async_main() -> Result<()> {
             // Support both --wasm and --wasm-module flags
             let wasm_file = wasm.or(wasm_module);
             let (version, config) = (version.as_deref(), config.as_deref());
-            application::deploy(&node, &app_id, &name, version, wasm_file.as_deref(), config).await
+            application::deploy(&node, &app_id, version, wasm_file.as_deref(), config).await
         }
         Commands::Invoke {
             node,
@@ -300,12 +295,13 @@ fn main() -> Result<()> {
     builder.enable_all().thread_name("plexspaces-runtime-worker");
 
     if let Ok(val) = std::env::var("PLEXSPACES_WORKER_THREADS") {
-        if let Ok(n) = val.parse::<usize>() {
+        // Tokio panics on 0, so a non-positive value is ignored like a non-numeric one.
+        if let Some(n) = val.parse::<usize>().ok().filter(|n| *n > 0) {
             builder.worker_threads(n);
         }
     }
     if let Ok(val) = std::env::var("PLEXSPACES_MAX_BLOCKING_THREADS") {
-        if let Ok(n) = val.parse::<usize>() {
+        if let Some(n) = val.parse::<usize>().ok().filter(|n| *n > 0) {
             builder.max_blocking_threads(n);
         }
     }

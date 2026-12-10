@@ -395,8 +395,6 @@ mod tests {
             .deploy_module("invalid", "1.0.0", invalid_wasm)
             .await;
 
-        assert!(result.is_err(), "Invalid WASM should fail to deploy");
-
         match result {
             Err(WasmError::CompilationError(_)) => { /* Expected */ }
             _ => panic!("Expected CompilationError"),

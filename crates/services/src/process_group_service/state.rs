@@ -99,6 +99,9 @@ pub struct ProcessGroupServiceImpl {
     /// Bounded `tenant_id`/`namespace` metric labels: a scope gets its own series only once a
     /// group operation in it succeeded, so request headers cannot mint series.
     pub(super) metric_scopes: BoundedScopes<ScopeLabels>,
+
+    /// The metrics service a scope is admitted to after a successful group operation.
+    metric_admission: Arc<dyn plexspaces_actor::MetricScopeAdmission>,
 }
 
 impl ProcessGroupServiceImpl {
@@ -109,10 +112,12 @@ impl ProcessGroupServiceImpl {
     /// * `local_node_id` - ID of this node
     /// * `local_grpc_address` - the node's advertised gRPC address
     ///   (`plexspaces_common::advertised_grpc_address`)
+    /// * `metric_admission` - the metrics service that gives an established scope its own series
     pub fn new(
         service_locator: Arc<dyn ServiceLocatorTrait>,
         local_node_id: String,
         local_grpc_address: String,
+        metric_admission: Arc<dyn plexspaces_actor::MetricScopeAdmission>,
     ) -> Self {
         ProcessGroupServiceImpl {
             service_locator,
@@ -120,6 +125,7 @@ impl ProcessGroupServiceImpl {
             local_grpc_address,
             local_state: RwLock::new(HashMap::new()),
             metric_scopes: BoundedScopes::new(ScopeLabels::new),
+            metric_admission,
         }
     }
 
@@ -132,11 +138,10 @@ impl ProcessGroupServiceImpl {
     pub(super) async fn count_operation(&self, name: &'static str, ctx: &RequestContext) {
         admit_established_scope(
             &self.metric_scopes,
-            self.service_locator.as_ref(),
+            self.metric_admission.as_ref(),
             ctx.tenant_id(),
             ctx.namespace(),
-        )
-        .await;
+        );
         let scope = self.metric_scopes.get(ctx.tenant_id(), ctx.namespace());
         metrics::counter!(name,
             "tenant_id" => scope.tenant_id.clone(),
@@ -227,6 +232,7 @@ impl ProcessGroupServiceImpl {
             alias: String::new(),
             max_heartbeat_failures: 3,
             heartbeat_failure_count: 0,
+            owner_node_id: String::new(),
         }
     }
 
@@ -278,6 +284,7 @@ impl ProcessGroupServiceImpl {
             alias: String::new(),
             max_heartbeat_failures: 3,
             heartbeat_failure_count: 0,
+            owner_node_id: String::new(),
         }
     }
 }

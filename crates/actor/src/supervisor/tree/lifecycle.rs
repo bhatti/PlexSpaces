@@ -29,7 +29,6 @@ use plexspaces_proto::supervision::v1::SupervisionError as ProtoError;
 
 use super::child_trait::SupervisedChild;
 
-#[async_trait]
 /// Implementation of SupervisedChild trait for Supervisor
 ///
 /// This enables supervisors to be children of other supervisors, creating
@@ -89,20 +88,22 @@ impl SupervisedChild for Supervisor {
     /// ## Top-down shutdown
     /// This method implements proper top-down shutdown:
     /// 1. Stop child supervisors first (they shutdown their children recursively)
-    /// 2. Stop child actors, newest first, in concurrent batches
+    /// 2. Stop child actors, newest first, one at a time
     /// 3. Enforce shutdown specs (BrutalKill, Timeout, Infinity) for each child
     ///
     /// ## Behavior
     /// - Stops child supervisors one at a time, newest first (Erlang/OTP convention)
-    /// - Stops actor children newest first in concurrent batches (see `shutdown`)
+    /// - Stops actor children newest first, one at a time (see `shutdown`)
     /// - Enforces timeout for each child according to its shutdown spec
-    async fn stop(&mut self, _timeout: Option<Duration>) -> Result<(), ProtoError> {
-        // Top-down shutdown is implemented in shutdown() method
-        // which already handles:
-        // - Child supervisors first (recursive)
-        // - Child actors in reverse order
-        // - Shutdown spec enforcement (BrutalKill, Timeout, Infinity)
-        self.shutdown().await.map_err(|e| ProtoError {
+    async fn stop(&mut self, timeout: Option<Duration>) -> Result<(), ProtoError> {
+        // Top-down shutdown is implemented in shutdown_by() which handles the child
+        // supervisors first, the actors newest first and each child's shutdown spec; `None`
+        // (infinity) is bounded by the supervisor's default timeout.
+        let deadline = match timeout {
+            Some(limit) => tokio::time::Instant::now() + limit,
+            None => self.default_deadline(),
+        };
+        self.shutdown_by(deadline).await.map_err(|e| ProtoError {
             code: plexspaces_proto::supervision::v1::SupervisionErrorCode::ChildStopFailed as i32,
             message: format!("Supervisor shutdown failed: {}", e),
             context: Default::default(),
@@ -134,7 +135,7 @@ impl SupervisedChild for Supervisor {
 /// What a supervisor start has accomplished, so a failure can be rolled back.
 #[derive(Default)]
 struct StartupProgress {
-    started_supervisors: Vec<String>,
+    started_supervisors: Vec<ActorId>,
     started_actors: Vec<ActorId>,
     /// The first child that failed to start, formatted for the error message.
     failed_child: Option<String>,
@@ -144,7 +145,7 @@ impl Supervisor {
     /// Starts the nested supervisors that are not running yet, in registration order. Stops at
     /// the first failure and records it in `progress`.
     async fn start_nested_supervisors(&self, progress: &mut StartupProgress) {
-        let supervisor_ids: Vec<String> = self
+        let supervisor_ids: Vec<ActorId> = self
             .child_supervisors
             .read()
             .await

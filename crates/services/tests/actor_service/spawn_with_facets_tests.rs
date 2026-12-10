@@ -23,7 +23,7 @@ async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
     use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
     use plexspaces_actor::{
         ActorRegistry, FacetManager, FacetManagerServiceWrapper, FacetRegistryServiceWrapper,
-        InitializableServiceLocator, VirtualActorManager,
+        VirtualActorManager,
     };
     use plexspaces_facet::FacetRegistry;
     use plexspaces_node::create_default_service_locator;
@@ -41,20 +41,20 @@ async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
 
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     service_locator
-        .register_service(actor_registry.clone())
+        .register_actor_registry(actor_registry.clone())
         .await;
 
     // Register VirtualActorManager
     let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
     service_locator
-        .register_service(virtual_actor_manager)
+        .register_virtual_actor_manager(virtual_actor_manager)
         .await;
 
     // Register FacetManager
     let facet_manager = Arc::new(FacetManagerServiceWrapper::new(Arc::new(
         FacetManager::new(),
     )));
-    service_locator.register_service(facet_manager).await;
+    service_locator.register_facet_manager(facet_manager).await;
 
     // Register FacetRegistry with virtual_actor facet factory
     let mut facet_registry = FacetRegistry::new();
@@ -100,11 +100,11 @@ async fn create_test_service_locator_with_facets() -> Arc<ServiceLocatorImpl> {
 
     // Register ActorFactory
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None, None
     )
     .await;
     service_locator
-        .register_service(actor_factory.clone())
+        .register_actor_factory_impl(actor_factory.clone())
         .await;
     let factory_trait: Arc<dyn plexspaces_actor::ActorFactory> = actor_factory.clone();
     service_locator.register_actor_factory(factory_trait).await;

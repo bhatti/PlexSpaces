@@ -78,7 +78,7 @@ use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::prost_types;
 use plexspaces_proto::timer::v1::{ReminderFired, ReminderRegistration, ReminderState};
 use plexspaces_service_traits::{
-    ActorFactory, ActorId, ActorService, ActorStateChecker, JournalStorage,
+    ActorFactory, ActorId, ActorSendError, ActorService, ActorStateChecker, JournalStorage,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -112,6 +112,12 @@ const MAX_BACKOFF: Duration = Duration::from_secs(3600);
 
 /// Consecutive failed delivery attempts after which a reminder is retired.
 const MAX_DELIVERY_ATTEMPTS: u32 = 10;
+
+/// Attempts that must all answer "target actor not found" before the reminder is retired. A
+/// registry reports an actor it does not hold in memory as not found, which also describes a
+/// virtual actor whose application is still being deployed after a restart, so one answer is not
+/// proof; three spaced by the backoff (about 3.5 minutes) are.
+const GONE_RETIRE_AFTER_ATTEMPTS: u32 = 3;
 
 /// Lease for the next attempt of a reminder that already failed `attempts` times:
 /// `CLAIM_LEASE * 2^attempts`, at most `MAX_BACKOFF`.
@@ -154,6 +160,16 @@ enum ClaimOutcome {
     /// Another dispatcher claimed or rescheduled the reminder first.
     Lost,
     /// The storage call failed; the reminder stays due.
+    Failed,
+}
+
+/// Result of sending the fired message.
+enum SendOutcome {
+    /// The actor accepted the message.
+    Sent,
+    /// The target actor does not exist, so no retry can succeed.
+    ActorGone,
+    /// The send failed or timed out; a later attempt can succeed.
     Failed,
 }
 
@@ -402,11 +418,27 @@ impl ReminderDispatcher {
         }
 
         // Past this point the claim is won, so every exit returns true.
-        if !self.ensure_actor_active(&ctx, registration, &actor_id).await
-            || !self.send_fired(&ctx, registration, now).await
-        {
+        if !self.ensure_actor_active(&ctx, registration, &actor_id).await {
             self.fail(&ctx, registration, attempts, lease_ms).await;
             return true;
+        }
+        match self.send_fired(&ctx, registration, now).await {
+            SendOutcome::Sent => {}
+            SendOutcome::ActorGone if attempts.saturating_add(1) >= GONE_RETIRE_AFTER_ATTEMPTS => {
+                // The claim is held, so the retire is a compare-and-set against a concurrent
+                // re-registration; retrying would only repeat the same answer for hours.
+                self.retire(&ctx, registration, lease_ms, "target actor not found".to_string())
+                    .await;
+                return true;
+            }
+            SendOutcome::ActorGone => {
+                self.fail(&ctx, registration, attempts, lease_ms).await;
+                return true;
+            }
+            SendOutcome::Failed => {
+                self.fail(&ctx, registration, attempts, lease_ms).await;
+                return true;
+            }
         }
         record(registration, Outcome::Delivered);
         self.advance(&ctx, reminder, now, lease_ms).await;
@@ -509,14 +541,15 @@ impl ReminderDispatcher {
         true
     }
 
-    /// Sends the fired message; `false` when the send failed or timed out. The lease stays in
-    /// that case, so the reminder reappears when it expires.
+    /// Sends the fired message. On a failure or a timeout the lease stays, so the reminder
+    /// reappears when it expires; a target that does not exist is reported apart, because it
+    /// never will succeed.
     async fn send_fired(
         &self,
         ctx: &RequestContext,
         registration: &ReminderRegistration,
         now: SystemTime,
-    ) -> bool {
+    ) -> SendOutcome {
         let sent = tokio::time::timeout(
             self.attempt_timeout,
             self.actor_service
@@ -524,15 +557,25 @@ impl ReminderDispatcher {
         )
         .await;
         match sent {
-            Ok(Ok(_)) => true,
-            Ok(Err(error)) => {
+            Ok(Ok(_)) => SendOutcome::Sent,
+            Ok(Err(ActorSendError::NotFound(error))) => {
                 tracing::warn!(
                     tenant_id = %registration.tenant_id,
                     namespace = %registration.namespace,
                     %error,
+                    "Reminder target actor not found"
+                );
+                SendOutcome::ActorGone
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    tenant_id = %registration.tenant_id,
+                    namespace = %registration.namespace,
+                    code = ?error.code(),
+                    %error,
                     "Failed to send reminder message"
                 );
-                false
+                SendOutcome::Failed
             }
             Err(_) => {
                 tracing::warn!(
@@ -540,7 +583,7 @@ impl ReminderDispatcher {
                     namespace = %registration.namespace,
                     "Timed out sending reminder message"
                 );
-                false
+                SendOutcome::Failed
             }
         }
     }

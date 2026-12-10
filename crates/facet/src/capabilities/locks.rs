@@ -48,7 +48,7 @@
 //!     "holder_id": "actor-1",
 //!     "lease_duration_secs": 30
 //! }))?.with_message_type("acquire_lock");
-//! actor_ref.tell(msg).await?;
+//! actor_ref.tell(&ctx, msg).await?;
 //! ```
 
 use async_trait::async_trait;
@@ -656,7 +656,7 @@ mod tests {
             .await;
 
         // ASSERT: Should return error
-        assert!(result.is_err());
+        assert!(matches!(result, Err(FacetError::InterceptionFailed(_))));
     }
 
     #[tokio::test]
@@ -699,7 +699,7 @@ mod tests {
             .await;
 
         // ASSERT: Should return error
-        assert!(result.is_err());
+        assert!(matches!(result, Err(FacetError::InterceptionFailed(_))));
     }
 
     #[tokio::test]
@@ -741,7 +741,7 @@ mod tests {
             .await;
 
         // ASSERT: Should return error
-        assert!(result.is_err());
+        assert!(matches!(result, Err(FacetError::InvalidConfig(_))));
     }
 
     #[tokio::test]
@@ -806,7 +806,12 @@ mod tests {
         let mut facet = LockFacet::new(Arc::new(MemoryLockManager::new()), Value::Null, 50);
         let err = facet.on_attach("a", serde_json::json!({})).await.unwrap_err();
         assert!(matches!(err, FacetError::InvalidConfig(_)), "{err}");
-        assert!(acquire_as(&facet, "a").await.is_err(), "unattached facet must not run");
+        let unattached = acquire_as(&facet, "a").await;
+        assert!(
+            matches!(&unattached, Err(FacetError::InvalidConfig(m))
+                if m == "LockFacet used before it was attached"),
+            "unattached facet must not run: {unattached:?}"
+        );
 
         let empty_tenant = serde_json::json!({"_tenant_id": "", "_namespace": "ns"});
         let err = facet.on_attach("a", empty_tenant).await.unwrap_err();

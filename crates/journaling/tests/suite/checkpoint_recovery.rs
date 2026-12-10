@@ -273,7 +273,10 @@ mod sqlite_tests {
 
         // Verify no checkpoint exists
         let checkpoint_result = storage.get_latest_checkpoint(&test_ctx(), actor_id).await;
-        assert!(checkpoint_result.is_err(), "Should have no checkpoint");
+        assert!(
+            matches!(checkpoint_result, Err(JournalError::CheckpointNotFound(_))),
+            "Should have no checkpoint"
+        );
 
         // Restart actor
         facet.on_detach(actor_id).await.unwrap();

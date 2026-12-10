@@ -11,13 +11,8 @@ use tonic::Request;
 
 #[tokio::test]
 async fn test_ask_reply_does_not_panic_after_handler_span_closes() {
-    std::env::set_var("PLEXSPACES_DISABLE_AUTH", "1");
-
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .try_init();
-
-    let mut harness = TestHarness::new();
+    // The harness hands the node process its own environment: nothing sets a variable here.
+    let mut harness = TestHarness::new_with_auth_disabled();
     let _node = harness
         .spawn_node("node1")
         .await
@@ -33,6 +28,7 @@ async fn test_ask_reply_does_not_panic_after_handler_span_closes() {
     let guard = span.enter();
 
     let request = Request::new(AskReplyRequest {
+        request_id: ulid::Ulid::new().to_string(),
         namespace: "test-namespace".to_string(),
         actor_type: "counter".to_string(),
         actor_name: String::new(),
@@ -53,28 +49,21 @@ async fn test_ask_reply_does_not_panic_after_handler_span_closes() {
     let response = client.ask_reply(request).await;
     drop(guard);
 
-    match response {
-        Ok(_) => {}
-        Err(e) => {
-            if e.code() != tonic::Code::NotFound {
-                panic!("ask_reply failed: {:?}", e);
-            }
-        }
-    }
+    // The node registers no `counter`: the request ends in the routing step's NotFound. A panic
+    // in the handler would surface as another code (Unknown/Internal/Unavailable).
+    let status = response.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+    assert_eq!(
+        status.message(),
+        "Actor 'counter' not found in tenant 'default', namespace 'test-namespace'"
+    );
 
-    std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
     harness.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_concurrent_ask_reply_requests_do_not_panic() {
-    std::env::set_var("PLEXSPACES_DISABLE_AUTH", "1");
-
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .try_init();
-
-    let mut harness = TestHarness::new();
+    let mut harness = TestHarness::new_with_auth_disabled();
     let _node = harness
         .spawn_node("node1")
         .await
@@ -92,6 +81,7 @@ async fn test_concurrent_ask_reply_requests_do_not_panic() {
     for i in 0..10 {
         let mut client_clone = client.clone();
         let request = Request::new(AskReplyRequest {
+            request_id: ulid::Ulid::new().to_string(),
             namespace: "test-namespace".to_string(),
             actor_type: "counter".to_string(),
             actor_name: String::new(),
@@ -117,12 +107,19 @@ async fn test_concurrent_ask_reply_requests_do_not_panic() {
 
     for handle in handles {
         match tokio::time::timeout(Duration::from_secs(30), handle).await {
-            Ok(Ok(Ok(_))) | Ok(Ok(Err(_))) => {}
+            // No `counter` is registered: every request ends in the routing step's NotFound.
+            Ok(Ok(Err(status))) => {
+                assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+                assert_eq!(
+                    status.message(),
+                    "Actor 'counter' not found in tenant 'default', namespace 'test-namespace'"
+                );
+            }
+            Ok(Ok(Ok(reply))) => panic!("no actor is registered, yet a reply came: {reply:?}"),
             Ok(Err(join_err)) => panic!("Task panicked: {:?}", join_err),
             Err(_) => panic!("Request timed out"),
         }
     }
 
-    std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
     harness.shutdown().await;
 }

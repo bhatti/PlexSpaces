@@ -13,10 +13,10 @@
 
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
-use plexspaces_actor::behavior_factory::{BehaviorFactoryError, BehaviorRegistry};
+use plexspaces_actor::behavior_factory::BehaviorFactoryError;
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType,
-    InitializableServiceLocator, Message, RequestContext, RequestContextExt, ServiceLocator,
+    Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType, Message,
+    RequestContext, RequestContextExt, ServiceLocator,
 };
 use plexspaces_common::ActivationStrategy;
 use plexspaces_journaling::{ReminderFacet, TimerFacet, VirtualActorFacet};
@@ -559,34 +559,48 @@ async fn register_behavior_with_initial_count(
     actor_type: &str,
     build_actor: fn(i32) -> Box<dyn ActorTrait>,
 ) {
-    let registry = BehaviorRegistry::new();
-    let module_name = actor_type.to_string();
-    registry
-        .register(actor_type.to_string(), move |args| {
-            let args = args.to_vec();
-            let module_name = module_name.clone();
-            Box::pin(async move {
-                let config = if args.is_empty() {
-                    serde_json::json!({})
-                } else {
-                    serde_json::from_slice(&args).map_err(|e| {
-                        BehaviorFactoryError::InvalidArguments(
-                            module_name.clone(),
-                            format!("invalid JSON config: {}", e),
-                        )
-                    })?
-                };
-                let initial_count = config
-                    .get("initial_count")
-                    .and_then(|value| value.as_i64())
-                    .unwrap_or_default() as i32;
-                Ok(build_actor(initial_count))
+    let registry =
+        plexspaces_actor::ServiceLocator::get_behavior_registry(service_locator).await.unwrap();
+    // The registry is keyed by scope: register in every namespace the tests of this file use.
+    for namespace in [
+        "test-ns",
+        "orbit-read-state-ts",
+        "test-workflows",
+        "test-ns-vac",
+        "test-ns-respawn",
+        "test-ns-wasm",
+        "evict-ns",
+    ] {
+        let scope = plexspaces_actor::RequestContext::new_without_auth(
+            "test-tenant".to_string(),
+            namespace.to_string(),
+        );
+        let module_name = actor_type.to_string();
+        registry
+            .register(&scope, "test", actor_type.to_string(), move |_scope, args| {
+                let args = args.to_vec();
+                let module_name = module_name.clone();
+                Box::pin(async move {
+                    let config = if args.is_empty() {
+                        serde_json::json!({})
+                    } else {
+                        serde_json::from_slice(&args).map_err(|e| {
+                            BehaviorFactoryError::InvalidArguments(
+                                module_name.clone(),
+                                format!("invalid JSON config: {}", e),
+                            )
+                        })?
+                    };
+                    let initial_count = config
+                        .get("initial_count")
+                        .and_then(|value| value.as_i64())
+                        .unwrap_or_default() as i32;
+                    Ok(build_actor(initial_count))
+                })
             })
-        })
-        .await;
-    service_locator
-        .register_behavior_registry(Arc::new(registry))
-        .await;
+            .await
+            .unwrap();
+    }
 }
 
 async fn register_counter_behavior_with_initial_count(
@@ -1205,15 +1219,10 @@ async fn test_virtual_actor_activation_error_missing_metadata() {
     .await;
 
     // Should fail because actor type is not registered as virtual
-    assert!(response.is_err());
     let err = response.unwrap_err();
-    let error_msg = err.message();
-    assert!(
-        error_msg.contains("not found")
-            || error_msg.contains("No actors found")
-            || error_msg.contains("Invalid actor ID")
-            || error_msg.contains("Actor not found"),
-        "unexpected error: {error_msg}"
+    assert_eq!(
+        (err.code(), err.message()),
+        (tonic::Code::NotFound, "Actor not found: user-1//nonexistent::test-ns@test-node")
     );
 }
 
@@ -3061,18 +3070,21 @@ async fn test_node_reminder_service_fires_reminders_for_live_and_deactivated_vir
     let (tenant_id, namespace, actor_type) = ("test-tenant", "test-ns", "reminder-probe");
     let (fired_tx, mut fired_rx) = tokio::sync::mpsc::unbounded_channel();
 
-    let registry = BehaviorRegistry::new();
+    let registry =
+        plexspaces_actor::ServiceLocator::get_behavior_registry(&*service_locator).await.unwrap();
+    let scope = plexspaces_actor::RequestContext::new_without_auth(
+        tenant_id.to_string(),
+        namespace.to_string(),
+    );
     registry
-        .register(actor_type.to_string(), move |_args| {
+        .register(&scope, "test", actor_type.to_string(), move |_scope, _args| {
             let fired = fired_tx.clone();
             Box::pin(async move {
                 Ok(Box::new(ReminderProbeActor { fired }) as Box<dyn ActorTrait>)
             })
         })
-        .await;
-    service_locator
-        .register_behavior_registry(Arc::new(registry))
-        .await;
+        .await
+        .unwrap();
     let sl_dyn: Arc<dyn plexspaces_actor::ServiceLocator> =
         service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>;
     plexspaces_actor::register_virtual_actor_type_consistent(

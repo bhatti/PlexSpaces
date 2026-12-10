@@ -16,24 +16,22 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Spreading membership changes: the piggyback queue, anti-entropy state exchange, the
+//! Spreading membership changes: the piggyback queue, the
 //! protocol's run state and probe accounting, and the health report.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use tracing::{debug, instrument};
-
-use super::member::{NodeState, SwimMember};
+use super::member::NodeState;
 use super::metric_keys::*;
 use super::protocol::SwimProtocol;
 use super::stats::SwimStatsSnapshot;
-use super::update::MembershipUpdate;
+use super::update::QueuedMembershipUpdate;
 
 impl SwimProtocol {
     /// Queue a membership update for piggybacking
-    pub(super) async fn queue_update(&self, update: MembershipUpdate) {
+    pub(super) async fn queue_update(&self, update: QueuedMembershipUpdate) {
         let mut queue = self.updates_queue.write().await;
 
         // Check if we already have an update for this node
@@ -54,7 +52,7 @@ impl SwimProtocol {
     }
 
     /// Get updates to piggyback on outgoing messages
-    pub async fn get_piggyback_updates(&self) -> Vec<MembershipUpdate> {
+    pub async fn get_piggyback_updates(&self) -> Vec<QueuedMembershipUpdate> {
         let cluster_size = self.cluster_size().await;
         let broadcast_limit = self.config.effective_broadcast_limit(cluster_size);
 
@@ -80,77 +78,6 @@ impl SwimProtocol {
 
         metrics::counter!(METRIC_UPDATES_BROADCAST).increment(updates.len() as u64);
         updates
-    }
-
-    /// Apply received membership updates
-    pub async fn apply_updates(&self, updates: Vec<MembershipUpdate>) {
-        for update in updates {
-            match update.state {
-                NodeState::Alive => {
-                    if let Some(addr) = update.address {
-                        self.process_alive(&update.node_id, update.incarnation, &addr)
-                            .await;
-                    }
-                }
-                NodeState::Suspect => {
-                    self.process_suspect(&update.node_id, update.incarnation)
-                        .await;
-                }
-                NodeState::Dead => {
-                    self.declare_dead(&update.node_id).await;
-                }
-                NodeState::Left => {
-                    let mut members = self.members.write().await;
-                    if let Some(member) = members.get_mut(&update.node_id) {
-                        member.update_state(NodeState::Left, update.incarnation);
-                        self.stats.leaves.fetch_add(1, Ordering::Relaxed);
-                        metrics::counter!(METRIC_LEAVES).increment(1);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Get full membership state for anti-entropy sync
-    pub async fn get_full_state(&self) -> Vec<SwimMember> {
-        let members = self.members.read().await;
-        members.values().cloned().collect()
-    }
-
-    /// Merge full state from anti-entropy sync
-    #[instrument(skip(self, remote_state))]
-    pub async fn merge_full_state(&self, remote_state: Vec<SwimMember>) {
-        let merged_count = remote_state.len();
-
-        for remote_member in remote_state {
-            if remote_member.node_id == self.local_node_id {
-                continue; // Skip self
-            }
-
-            let mut members = self.members.write().await;
-
-            if let Some(local_member) = members.get_mut(&remote_member.node_id) {
-                // Higher incarnation wins
-                if remote_member.incarnation > local_member.incarnation {
-                    *local_member = remote_member;
-                } else if remote_member.incarnation == local_member.incarnation {
-                    // Same incarnation - prefer more severe state
-                    if remote_member.state.priority() > local_member.state.priority() {
-                        local_member.state = remote_member.state;
-                        local_member.state_changed_at = Instant::now();
-                    }
-                }
-            } else if remote_member.state.is_active() {
-                // New member we don't know about
-                members.insert(remote_member.node_id.clone(), remote_member);
-            }
-        }
-
-        self.stats
-            .anti_entropy_syncs
-            .fetch_add(1, Ordering::Relaxed);
-        metrics::counter!(METRIC_ANTI_ENTROPY_SYNCS).increment(1);
-        debug!(merged_count, "Merged anti-entropy state");
     }
 
     /// Check if protocol is running

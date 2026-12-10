@@ -24,8 +24,8 @@ interface keyvalue {
     /// # Arguments
     /// - `key`: Key to store
     /// - `value`: Value to store
-    /// - `tenant-id`: Tenant ID (required, empty string for default)
-    /// - `namespace`: Namespace (required, empty string for default)
+    /// - `tenant-id`: ignored by the host (the actor's tenant applies)
+    /// - `namespace`: ignored by the host (the actor's namespace applies)
     ///
     /// # Returns
     /// - `ok`: Value stored
@@ -44,8 +44,8 @@ interface keyvalue {
     /// - `key`: Key to store
     /// - `value`: Value to store
     /// - `ttl-ms`: Time-to-live in milliseconds
-    /// - `tenant-id`: Tenant ID (required, empty string for default)
-    /// - `namespace`: Namespace (required, empty string for default)
+    /// - `tenant-id`: ignored by the host (the actor's tenant applies)
+    /// - `namespace`: ignored by the host (the actor's namespace applies)
     ///
     /// # Returns
     /// - `ok`: Value stored with TTL
@@ -61,8 +61,8 @@ interface keyvalue {
     ///
     /// # Arguments
     /// - `key`: Key to delete
-    /// - `tenant-id`: Tenant ID (required, empty string for default)
-    /// - `namespace`: Namespace (required, empty string for default)
+    /// - `tenant-id`: ignored by the host (the actor's tenant applies)
+    /// - `namespace`: ignored by the host (the actor's namespace applies)
     ///
     /// # Returns
     /// - `ok`: Key deleted (or didn't exist)
@@ -76,8 +76,8 @@ interface keyvalue {
     ///
     /// # Arguments
     /// - `key`: Key to check
-    /// - `tenant-id`: Tenant ID (required, empty string for default)
-    /// - `namespace`: Namespace (required, empty string for default)
+    /// - `tenant-id`: ignored by the host (the actor's tenant applies)
+    /// - `namespace`: ignored by the host (the actor's namespace applies)
     ///
     /// # Returns
     /// - `ok(bool)`: True if key exists, false otherwise
@@ -94,8 +94,8 @@ interface keyvalue {
     /// # Arguments
     /// - `prefix`: Key prefix to match
     /// - `limit`: Maximum number of results (0 = unlimited)
-    /// - `tenant-id`: Tenant ID (required, empty string for default)
-    /// - `namespace`: Namespace (required, empty string for default)
+    /// - `tenant-id`: ignored by the host (the actor's tenant applies)
+    /// - `namespace`: ignored by the host (the actor's namespace applies)
     ///
     /// # Returns
     /// - `ok(list<string>)`: List of matching keys
@@ -114,8 +114,8 @@ interface keyvalue {
     /// - `key`: Key to update
     /// - `expected`: Expected current value (None = key should not exist)
     /// - `new-value`: New value to set
-    /// - `tenant-id`: Tenant ID (required, empty string for default)
-    /// - `namespace`: Namespace (required, empty string for default)
+    /// - `tenant-id`: ignored by the host (the actor's tenant applies)
+    /// - `namespace`: ignored by the host (the actor's namespace applies)
     ///
     /// # Returns
     /// - `ok(bool)`: True if swap succeeded, false if expected value didn't match
@@ -134,8 +134,8 @@ interface keyvalue {
     /// # Arguments
     /// - `key`: Key to increment
     /// - `delta`: Amount to increment (can be negative)
-    /// - `tenant-id`: Tenant ID (required, empty string for default)
-    /// - `namespace`: Namespace (required, empty string for default)
+    /// - `tenant-id`: ignored by the host (the actor's tenant applies)
+    /// - `namespace`: ignored by the host (the actor's namespace applies)
     ///
     /// # Returns
     /// - `ok(s64)`: New value after increment
@@ -152,8 +152,8 @@ interface keyvalue {
     ///
     /// # Arguments
     /// - `key`: Key to watch
-    /// - `tenant-id`: Tenant ID (required, empty string for default)
-    /// - `namespace`: Namespace (required, empty string for default)
+    /// - `tenant-id`: ignored by the host (the actor's tenant applies)
+    /// - `namespace`: ignored by the host (the actor's namespace applies)
     ///
     /// # Returns
     /// - `ok(u64)`: Subscription ID (use with unwatch)

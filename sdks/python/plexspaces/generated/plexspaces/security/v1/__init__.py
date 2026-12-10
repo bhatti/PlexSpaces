@@ -28,6 +28,23 @@ if TYPE_CHECKING:
     from grpclib.metadata import Deadline
 
 
+class InboundTlsMode(betterproto.Enum):
+    """How the node's listeners treat TLS."""
+
+    OFF = 0
+    """Plain TCP."""
+
+    TLS = 1
+    """
+    TLS with the server certificate only: browsers and clients without certificates connect.
+    """
+
+    MTLS = 2
+    """
+    Mutual TLS: a client must present a certificate signed by `ca_certificate_path`.
+    """
+
+
 @dataclass(eq=False, repr=False)
 class ServiceIdentity(betterproto.Message):
     """Service identity for mTLS"""
@@ -89,10 +106,83 @@ class MtlsConfig(betterproto.Message):
     """
 
     certificate_rotation_interval: timedelta = betterproto.message_field(7)
-    """Certificate rotation interval"""
+    """
+    How often the node's listeners re-read the certificate, key, CA and CRL files and swap in
+     changed ones (renewals need no restart). A new set that fails to load is refused and the old
+     one keeps serving. Unset or zero: 60 s. Only used with `inbound_tls_mode` TLS or MTLS.
+    """
 
     trusted_services: List[str] = betterproto.string_field(8)
     """Trusted service IDs (for service-to-service auth)"""
+
+    inbound_tls_mode: "InboundTlsMode" = betterproto.enum_field(9)
+    """
+    Whether the node's own listeners (the HTTP/gRPC port and the blob REST port) terminate TLS,
+     with the certificate and key above. OFF (the default) keeps plain TCP: TLS is then the job of
+     a proxy in front of the node.
+    """
+
+    crl_paths: List[str] = betterproto.string_field(10)
+    """
+    PEM certificate revocation lists (one or more files) the mutual-TLS client verifier checks:
+     a client certificate listed in one is refused, a certificate whose issuer has no CRL here is
+     refused too (unknown status is denied). Only the client certificate is checked, not the CA
+     chain above it. A file without a PEM CRL, or a CRL past its nextUpdate, refuses the set (a
+     startup fails, a reload keeps the previous set). Reloaded with the certificate. Only valid
+     with `inbound_tls_mode` MTLS; with TLS the node refuses to start.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class JwtClaims(betterproto.Message):
+    """
+    The claims of a PlexSpaces JWT (RFC 7519 registered claims plus the PlexSpaces ones). The
+     token payload is this message as JSON (the field names are the claim names), so the Rust type
+     is generated here and carries serde (see buf.gen.yaml); `aud` is read from a single string or
+     an array.
+    """
+
+    sub: str = betterproto.string_field(1)
+    """Subject (user ID)."""
+
+    exp: int = betterproto.int64_field(2)
+    """Expiration time (Unix seconds)."""
+
+    iat: int = betterproto.int64_field(3)
+    """Issued-at time (Unix seconds)."""
+
+    iss: str = betterproto.string_field(4)
+    """Issuer."""
+
+    aud: List[str] = betterproto.string_field(5)
+    """
+    Audience. Not serialized when empty: an empty `aud` array is not a valid audience for
+     third-party JWKS consumers.
+    """
+
+    tenant_id: str = betterproto.string_field(6)
+    """Tenant of the token; empty with `is_admin` is the system scope."""
+
+    roles: List[str] = betterproto.string_field(7)
+    """Roles for RBAC."""
+
+    groups: List[str] = betterproto.string_field(8)
+    """Groups for group-based access."""
+
+    is_admin: bool = betterproto.bool_field(9)
+    """Admin of the token's own tenant."""
+
+    jti: Optional[str] = betterproto.string_field(10, optional=True)
+    """
+    JWT ID, present on API tokens: the `token_id` of the api_tokens table, for revocation.
+    """
+
+    namespaces: List[str] = betterproto.string_field(11)
+    """
+    Namespaces of the tenant the token may reach; "*" stands for all of them; absent or empty
+     means none (fail closed). A JSON array like `roles` and `groups`; rejected: a delimited
+     string, which needs escaping and a second parser in every consumer.
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -465,7 +555,8 @@ class Tenant(betterproto.Message):
 class ApiToken(betterproto.Message):
     """
     Long-lived API token for programmatic access (CI/CD, scripts, SDKs).
-     Token format: psx_<32-byte-base64url>. Shown ONCE at creation, never stored in plaintext.
+     The token is a signed ES256 JWT carrying a `jti`; it is validated by signature and a
+     revocation check on `jti`. Shown ONCE at creation, never stored in plaintext.
     """
 
     token_id: str = betterproto.string_field(1)
@@ -572,8 +663,10 @@ class CreateApiTokenResponse(betterproto.Message):
     """Token metadata (without the secret)"""
 
     token: "ApiToken" = betterproto.message_field(2)
-    plaintext: str = betterproto.string_field(3)
-    """The plaintext token (psx_<secret>). Shown ONCE — store it now."""
+    """
+    The revocable row. Its `token_id` becomes the `jti` of the signed JWT, which only the HTTP
+     route (the node holds the signing key) returns.
+    """
 
 
 @dataclass(eq=False, repr=False)

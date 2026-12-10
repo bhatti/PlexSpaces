@@ -39,7 +39,8 @@ mod sqlite_tests {
     };
     use plexspaces_scheduler::{
         capacity_tracker::CapacityTracker,
-        SchedulingServiceImpl, SchedulingStateStore, SqliteSchedulingStateStore,
+        SchedulingServiceImpl, SchedulingStateStore, SchedulingStoreError,
+        SqliteSchedulingStateStore,
     };
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -48,7 +49,9 @@ mod sqlite_tests {
 
     /// Helper to create in-memory SQLite state store
     async fn create_sqlite_state_store() -> SqliteSchedulingStateStore {
-        SqliteSchedulingStateStore::new_in_memory().await.unwrap()
+        SqliteSchedulingStateStore::new_in_memory(Arc::new(plexspaces_common::SystemClock))
+            .await
+            .unwrap()
     }
 
     /// Helper to create test RequestContext
@@ -87,6 +90,9 @@ mod sqlite_tests {
             created_at: Some(prost_types::Timestamp::from(SystemTime::now())),
             scheduled_at: None,
             completed_at: None,
+            claimed_by: String::new(),
+            claim_expires_at: None,
+            attempts: 0,
         }
     }
 
@@ -172,7 +178,7 @@ mod sqlite_tests {
             .unwrap();
 
         // Query pending requests
-        let pending = SchedulingStateStore::query_pending_requests(&store, &ctx)
+        let pending = SchedulingStateStore::query_pending_requests(&store, &ctx, 100)
             .await
             .unwrap();
         assert_eq!(pending.len(), 2);
@@ -198,13 +204,9 @@ mod sqlite_tests {
         let store = create_sqlite_state_store().await;
         let request = create_test_request("non-existent");
 
-        // Update should fail or create (depending on implementation)
-        // For now, we expect it to work (upsert behavior)
         let ctx = create_test_context();
         let result = SchedulingStateStore::update_request(&store, &ctx, request).await;
-        // SQLite will insert if not exists (depending on SQL implementation)
-        // Let's check if it works
-        assert!(result.is_ok());
+        assert!(matches!(result, Err(SchedulingStoreError::NotFound(_))), "{result:?}");
     }
 
     #[tokio::test]
@@ -326,7 +328,7 @@ mod sqlite_tests {
 
         // Simulate recovery: query pending requests
         // Note: For recovery, we might need to query all tenants, but for this test we use the test context
-        let pending = SchedulingStateStore::query_pending_requests(&*state_store, &ctx)
+        let pending = SchedulingStateStore::query_pending_requests(&*state_store, &ctx, 100)
             .await
             .unwrap();
         assert_eq!(pending.len(), 2);
@@ -392,7 +394,7 @@ mod sqlite_tests {
         }
 
         // Query pending (should return all 10)
-        let pending = SchedulingStateStore::query_pending_requests(&store, &ctx)
+        let pending = SchedulingStateStore::query_pending_requests(&store, &ctx, 100)
             .await
             .unwrap();
         assert_eq!(pending.len(), 10);

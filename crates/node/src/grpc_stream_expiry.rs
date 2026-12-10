@@ -40,8 +40,9 @@
 use axum::{body::Body, response::Response};
 use futures::StreamExt as _;
 use http_body_util::{BodyStream, StreamBody};
-use hyper::body::{Bytes, Frame};
-use plexspaces_common::Clock;
+use bytes::Bytes;
+use http_body::Frame;
+use plexspaces_common::{Clock, GrpcKind};
 use std::pin::Pin;
 use std::time::Duration;
 use tonic::Code;
@@ -73,13 +74,7 @@ pub(crate) fn end_at_expiry(response: Response, exp_secs: i64, clock: &dyn Clock
         .min(MAX_EXPIRY_HORIZON);
     let deadline = tokio::time::Instant::now() + remaining;
     let (parts, body) = response.into_parts();
-    let on_expiry = expiry_frame(
-        parts
-            .headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default(),
-    );
+    let on_expiry = expiry_frame(GrpcKind::of_headers(&parts.headers));
     let capped = Capped {
         frames: BodyStream::new(body),
         deadline: Box::pin(tokio::time::sleep_until(deadline)),
@@ -103,13 +98,13 @@ pub(crate) fn end_at_expiry(response: Response, exp_secs: i64, clock: &dyn Clock
     Response::from_parts(parts, Body::new(StreamBody::new(stream)))
 }
 
-/// The closing frame for a response of the given `content-type`.
-fn expiry_frame(content_type: &str) -> Option<Frame<Bytes>> {
+/// The closing frame for a response of the given kind (native trailers when it is not gRPC-Web).
+fn expiry_frame(kind: Option<GrpcKind>) -> Option<Frame<Bytes>> {
     let status = Code::Unauthenticated as i32;
-    if content_type.starts_with("application/grpc-web-text") {
+    if kind == Some(GrpcKind::WebText) {
         return None;
     }
-    if content_type.starts_with("application/grpc-web") {
+    if kind == Some(GrpcKind::Web) {
         // gRPC-Web carries trailers in the body: flag 0x80, a big-endian length, then header lines.
         let text = format!("grpc-status: {status}\r\ngrpc-message: {EXPIRED_MESSAGE}\r\n");
         let mut frame = Vec::with_capacity(5 + text.len());
@@ -163,7 +158,10 @@ mod tests {
         assert_eq!(trailers["grpc-status"], "16");
         assert!(trailers["grpc-message"].to_str().unwrap().contains("expired"));
         assert!(body.frame().await.is_none(), "nothing follows the status");
-        assert!(tx.send(Ok(Bytes::from_static(b"late"))).await.is_err(), "the handler's stream is cancelled");
+        tx.send(Ok(Bytes::from_static(b"late")))
+            .await
+            .expect_err("the handler's stream is cancelled");
+        assert!(tx.is_closed(), "the send failed because the receiving side was dropped");
     }
 
     #[tokio::test(start_paused = true)]

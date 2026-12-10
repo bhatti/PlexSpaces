@@ -36,94 +36,30 @@
 use async_trait::async_trait;
 use plexspaces_common::{KeyValueStore, KeyValueStoreError, RequestContext};
 use plexspaces_facet::FacetError;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use plexspaces_proto::v1::{ExecutionTrace, TraceStep};
 use std::sync::Arc;
 use std::time::Duration;
 
-// ─── Data types ──────────────────────────────────────────────────────────────
+// ─── Trace helpers ───────────────────────────────────────────────────────────
 
-/// A single step within an execution trace.
-///
-/// Recorded by `ExecutionTraceFacet` for every method call on the actor.
-/// The `label` field lets callers attach semantic meaning without baking
-/// vocabulary (OODA, saga, etc.) into the framework.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct TraceStep {
-    /// Unique step ID (ULID — lexicographically sortable)
-    pub step_id: String,
-    /// Method name called on the actor
-    pub method: String,
-    /// Caller-supplied semantic label (from `x-trace-label` header, defaults to method)
-    pub label: String,
-    /// Input bytes (present only when `include_payloads = true`)
-    #[serde(default)]
-    pub input: Vec<u8>,
-    /// Output bytes (present only when `include_payloads = true`)
-    #[serde(default)]
-    pub output: Vec<u8>,
-    /// Wall-clock start time (milliseconds since Unix epoch)
-    pub started_at_ms: i64,
-    /// Wall-clock completion time (milliseconds since Unix epoch)
-    pub completed_at_ms: i64,
-    /// Whether the method completed without error
-    pub success: bool,
-    /// Error message when `success = false`
-    #[serde(default)]
-    pub error: String,
-    /// Arbitrary key-value metadata (token counts, model names, etc.)
-    #[serde(default)]
-    pub metadata: HashMap<String, String>,
+/// Duration of a step in milliseconds.
+pub fn step_duration_ms(step: &TraceStep) -> i64 {
+    step.completed_at_ms.saturating_sub(step.started_at_ms)
 }
 
-impl TraceStep {
-    /// Duration in milliseconds.
-    pub fn duration_ms(&self) -> i64 {
-        self.completed_at_ms.saturating_sub(self.started_at_ms)
-    }
+/// Total duration of a trace from attach to termination, in milliseconds.
+pub fn trace_duration_ms(trace: &ExecutionTrace) -> i64 {
+    trace.completed_at_ms.saturating_sub(trace.started_at_ms)
 }
 
-/// A complete execution trace for one actor lifecycle.
-///
-/// Produced by `ExecutionTraceFacet` on actor termination.
-/// Written to KV storage by `KvTraceExporter`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ExecutionTrace {
-    /// Unique trace ID (ULID)
-    pub trace_id: String,
-    /// Actor that produced this trace
-    pub actor_id: String,
-    /// Ordered steps in method-invocation order
-    pub steps: Vec<TraceStep>,
-    /// Outcome: "completed", "error", "killed" (or "in_progress" for a live snapshot)
-    pub outcome: String,
-    /// Human-readable detail about the outcome (e.g. error message)
-    #[serde(default)]
-    pub outcome_detail: String,
-    /// Wall-clock start time (ms since epoch, set on `on_attach`)
-    pub started_at_ms: i64,
-    /// Wall-clock end time (ms since epoch, set on `on_terminate_start`)
-    pub completed_at_ms: i64,
-    /// Arbitrary key-value metadata (eval_run_id, scenario_id, etc.)
-    #[serde(default)]
-    pub metadata: HashMap<String, String>,
+/// Number of successful steps of a trace.
+pub fn success_count(trace: &ExecutionTrace) -> usize {
+    trace.steps.iter().filter(|s| s.success).count()
 }
 
-impl ExecutionTrace {
-    /// Total duration from attach to termination, in milliseconds.
-    pub fn duration_ms(&self) -> i64 {
-        self.completed_at_ms.saturating_sub(self.started_at_ms)
-    }
-
-    /// Number of successful steps.
-    pub fn success_count(&self) -> usize {
-        self.steps.iter().filter(|s| s.success).count()
-    }
-
-    /// Number of failed steps.
-    pub fn error_count(&self) -> usize {
-        self.steps.iter().filter(|s| !s.success).count()
-    }
+/// Number of failed steps of a trace.
+pub fn error_count(trace: &ExecutionTrace) -> usize {
+    trace.steps.iter().filter(|s| !s.success).count()
 }
 
 // ─── TraceExporter trait ─────────────────────────────────────────────────────
@@ -282,7 +218,7 @@ impl TraceExporter for KvTraceExporter {
                 actor_id = %trace.actor_id,
                 steps = trace.steps.len(),
                 outcome = %trace.outcome,
-                duration_ms = trace.duration_ms(),
+                duration_ms = trace_duration_ms(trace),
                 "KvTraceExporter: exported trace"
             );
         }

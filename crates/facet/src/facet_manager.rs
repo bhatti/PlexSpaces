@@ -195,10 +195,11 @@ mod tests {
         let manager = FacetManager::new();
         manager.store_facets("t1", "ns", "a", container()).await;
 
-        assert!(manager
+        let err = manager
             .call_on_down("t2", "ns", "a", "b", &ExitReason::Killed)
             .await
-            .is_err());
+            .unwrap_err();
+        assert_eq!(err, "Facets not found for actor: a");
     }
 
     #[tokio::test]

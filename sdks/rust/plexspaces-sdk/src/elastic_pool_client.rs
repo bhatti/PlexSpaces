@@ -5,6 +5,7 @@
 // gRPC support can be added later for remote pool access.
 
 use anyhow::Context;
+use plexspaces_common::RequestContext;
 use plexspaces_service_traits::elastic_pool::{ElasticPoolService, PoolServiceError};
 use plexspaces_proto::pool::v1::{ActorHandle, PoolConfig, PoolMetrics};
 use std::sync::Arc;
@@ -41,17 +42,21 @@ impl ElasticPoolClient {
     }
 
     /// Create a new pool. Returns pool name/id.
-    pub async fn create_pool(&self, config: PoolConfig) -> Result<String, PoolServiceError> {
+    pub async fn create_pool(
+        &self,
+        ctx: &RequestContext,
+        config: PoolConfig,
+    ) -> Result<String, PoolServiceError> {
         let svc = self
             .pool_service()
             .await
             .map_err(|e| PoolServiceError::ActorError(e.to_string()))?;
-        svc.create_pool(config).await
+        svc.create_pool(ctx, config).await
     }
 
     /// Checkout an actor from the pool (blocks up to `timeout`).
     pub async fn checkout(
-        &self,
+        &self, ctx: &RequestContext,
         pool_name: &str,
         timeout: Duration,
     ) -> Result<ActorHandle, PoolServiceError> {
@@ -59,12 +64,12 @@ impl ElasticPoolClient {
             .pool_service()
             .await
             .map_err(|e| PoolServiceError::ActorError(e.to_string()))?;
-        svc.checkout(pool_name, timeout).await
+        svc.checkout(ctx, pool_name, timeout).await
     }
 
     /// Checkin an actor to the pool.
     pub async fn checkin(
-        &self,
+        &self, ctx: &RequestContext,
         pool_name: &str,
         actor_id: &str,
         checkout_id: &str,
@@ -74,69 +79,101 @@ impl ElasticPoolClient {
             .pool_service()
             .await
             .map_err(|e| PoolServiceError::ActorError(e.to_string()))?;
-        svc.checkin(pool_name, actor_id, checkout_id, healthy).await
+        svc.checkin(ctx, pool_name, actor_id, checkout_id, healthy).await
     }
 
     /// Get pool metrics (size, available, busy, load, etc.).
-    pub async fn get_metrics(&self, pool_name: &str) -> Result<PoolMetrics, PoolServiceError> {
+    pub async fn get_metrics(
+        &self,
+        ctx: &RequestContext,
+        pool_name: &str,
+    ) -> Result<PoolMetrics, PoolServiceError> {
         let svc = self
             .pool_service()
             .await
             .map_err(|e| PoolServiceError::ActorError(e.to_string()))?;
-        svc.get_metrics(pool_name).await
+        svc.get_metrics(ctx, pool_name).await
     }
 
     /// Scale pool to an absolute size.
-    pub async fn scale_to(&self, pool_name: &str, size: u32) -> Result<(), PoolServiceError> {
+    pub async fn scale_to(
+        &self,
+        ctx: &RequestContext,
+        pool_name: &str,
+        size: u32,
+    ) -> Result<(), PoolServiceError> {
         let svc = self
             .pool_service()
             .await
             .map_err(|e| PoolServiceError::ActorError(e.to_string()))?;
-        svc.scale_to(pool_name, size).await
+        svc.scale_to(ctx, pool_name, size).await
     }
 
     /// Scale pool by a relative delta (positive = add, negative = remove).
-    pub async fn scale_by(&self, pool_name: &str, delta: i32) -> Result<(), PoolServiceError> {
+    pub async fn scale_by(
+        &self,
+        ctx: &RequestContext,
+        pool_name: &str,
+        delta: i32,
+    ) -> Result<(), PoolServiceError> {
         let svc = self
             .pool_service()
             .await
             .map_err(|e| PoolServiceError::ActorError(e.to_string()))?;
-        svc.scale_by(pool_name, delta).await
+        svc.scale_by(ctx, pool_name, delta).await
     }
 
     /// Pause auto-scaling for the pool.
-    pub async fn pause_scaling(&self, pool_name: &str) -> Result<(), PoolServiceError> {
+    pub async fn pause_scaling(
+        &self,
+        ctx: &RequestContext,
+        pool_name: &str,
+    ) -> Result<(), PoolServiceError> {
         let svc = self
             .pool_service()
             .await
             .map_err(|e| PoolServiceError::ActorError(e.to_string()))?;
-        svc.pause_scaling(pool_name).await
+        svc.pause_scaling(ctx, pool_name).await
     }
 
     /// Resume auto-scaling for the pool.
-    pub async fn resume_scaling(&self, pool_name: &str) -> Result<(), PoolServiceError> {
+    pub async fn resume_scaling(
+        &self,
+        ctx: &RequestContext,
+        pool_name: &str,
+    ) -> Result<(), PoolServiceError> {
         let svc = self
             .pool_service()
             .await
             .map_err(|e| PoolServiceError::ActorError(e.to_string()))?;
-        svc.resume_scaling(pool_name).await
+        svc.resume_scaling(ctx, pool_name).await
     }
 
     /// Drain the pool (stop accepting new checkouts, wait up to timeout).
-    pub async fn drain(&self, pool_name: &str, timeout: Duration) -> Result<u32, PoolServiceError> {
+    pub async fn drain(
+        &self,
+        ctx: &RequestContext,
+        pool_name: &str,
+        timeout: Duration,
+    ) -> Result<u32, PoolServiceError> {
         let svc = self
             .pool_service()
             .await
             .map_err(|e| PoolServiceError::ActorError(e.to_string()))?;
-        svc.drain(pool_name, timeout).await
+        svc.drain(ctx, pool_name, timeout).await
     }
 
     /// Delete the pool (optionally force with busy actors).
-    pub async fn delete_pool(&self, pool_name: &str, force: bool) -> Result<(), PoolServiceError> {
+    pub async fn delete_pool(
+        &self,
+        ctx: &RequestContext,
+        pool_name: &str,
+        force: bool,
+    ) -> Result<(), PoolServiceError> {
         let svc = self
             .pool_service()
             .await
             .map_err(|e| PoolServiceError::ActorError(e.to_string()))?;
-        svc.delete_pool(pool_name, force).await
+        svc.delete_pool(ctx, pool_name, force).await
     }
 }

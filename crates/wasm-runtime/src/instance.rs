@@ -19,7 +19,7 @@ use wasmtime::{Caller, Engine, Instance, Linker, Store, StoreLimits};
 use wasmtime::component::Linker as ComponentLinker;
 
 /// Component context for WASM components (includes WASI and PlexSpaces host implementations)
-/// This context is not Send, so components cannot be pooled
+/// This context is not Send, so component instances are never shared between tasks
 #[cfg(feature = "component-model")]
 pub struct ComponentContext {
     pub instance_ctx: InstanceContext,
@@ -81,8 +81,76 @@ impl ComponentState {
     }
 }
 
+/// Waits for an instantiation slot. Held only across wasmtime's instantiate call: guest code
+/// (`init`) must never run under a permit, or an `init` that activates another actor could
+/// wait on a permit its own caller holds.
+async fn instantiation_permit(
+    cap: Option<&Arc<Semaphore>>,
+) -> WasmResult<Option<tokio::sync::OwnedSemaphorePermit>> {
+    match cap {
+        Some(cap) => cap.clone().acquire_owned().await.map(Some).map_err(|_| {
+            WasmError::ActorFunctionError("instantiation semaphore closed".to_string())
+        }),
+        None => Ok(None),
+    }
+}
+
+/// Host linkers built once per engine and shared by every instance.
+///
+/// Linking WASI and the host interfaces costs far more than the instantiation itself, and
+/// component actors are re-instantiated after every message (a second call on the same store traps), so a linker per
+/// instantiation made each message pay it. Linkers hold no per-actor state: identity and
+/// services live in the store's context. Rejected: a per-module pre-instantiated cache
+/// (`InstancePre`), since the host surface is identical for every module.
+pub struct HostLinkers {
+    engine: Engine,
+    core: Linker<InstanceContext>,
+    #[cfg(feature = "component-model")]
+    component: ComponentLinker<ComponentContext>,
+}
+
+impl std::fmt::Debug for HostLinkers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostLinkers").finish_non_exhaustive()
+    }
+}
+
+impl HostLinkers {
+    /// Links the host surface for `engine`.
+    pub fn new(engine: &Engine) -> WasmResult<Self> {
+        let mut core = Linker::new(engine);
+        WasmInstance::add_host_functions(&mut core)?;
+        #[cfg(feature = "component-model")]
+        let component = {
+            let mut linker = ComponentLinker::new(engine);
+            wasmtime_wasi::add_to_linker_async(&mut linker).map_err(|e| {
+                WasmError::InstantiationError(format!("Failed to add WASI bindings: {}", e))
+            })?;
+            crate::component_host::add_plexspaces_host_to_linker(&mut linker).map_err(|e| {
+                WasmError::InstantiationError(format!(
+                    "Failed to add plexspaces host bindings: {}",
+                    e
+                ))
+            })?;
+            add_simple_actor_interfaces_to_linker(&mut linker)?;
+            linker
+        };
+        Ok(Self {
+            engine: engine.clone(),
+            core,
+            #[cfg(feature = "component-model")]
+            component,
+        })
+    }
+
+    /// The engine these linkers were built for; stores must be created on it.
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+}
+
 /// Add all simple actor (actor-world) host interfaces to the given component linker.
-/// Centralises the 9 `add_to_linker` calls that were previously duplicated across
+/// Centralises the 10 `add_to_linker` calls that were previously duplicated across
 /// three call-sites in this file.
 #[cfg(feature = "component-model")]
 fn add_simple_actor_interfaces_to_linker(
@@ -111,7 +179,27 @@ fn add_simple_actor_interfaces_to_linker(
     link_iface!(host_pool, "host-pool");
     link_iface!(host_shard, "host-shard");
     link_iface!(host_http, "host-http");
+    link_iface!(host_durability, "host-durability");
     Ok(())
+}
+
+/// Runs `work` with the replay flag raised and puts back the value it had: a re-instantiation in
+/// the middle of a journal replay must not end the replay for the messages that follow.
+///
+/// The value is put back by a guard, so a dropped future (an aborted or timed-out message) cannot
+/// leave the actor replaying for good, which would silence its guest journal and timers.
+async fn with_replay_flag<T>(
+    flag: &std::sync::atomic::AtomicBool,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    struct Restore<'a>(&'a std::sync::atomic::AtomicBool, bool);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.store(self.1, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _restore = Restore(flag, flag.swap(true, std::sync::atomic::Ordering::AcqRel));
+    work.await
 }
 
 /// WASM actor instance with state and execution context
@@ -134,11 +222,11 @@ pub struct WasmInstance {
     #[cfg(feature = "component-model")]
     component_state: Option<Arc<Mutex<ComponentState>>>,
 
-    /// Engine clone for component re-instantiation. Wasmtime traps "cannot enter component
+    /// Host linkers for component re-instantiation. Wasmtime traps "cannot enter component
     /// instance" on the second sequential call on the same store, so actor-world components
     /// are replaced with a fresh Store+instance after each handle().
     #[cfg(feature = "component-model")]
-    reinstantiation_engine: Option<Engine>,
+    linkers: Option<Arc<HostLinkers>>,
 
     /// TupleSpace provider used when actor-world components are re-instantiated.
     #[cfg(feature = "component-model")]
@@ -161,10 +249,7 @@ pub struct WasmInstance {
     ///
     /// ## Design
     /// - Uses Semaphore(1) to ensure exclusive access during re-instantiation
-    /// - Combined with global_reinstantiation_semaphore (when set) keeps total concurrent
-    ///   instantiations under Wasmtime's memory-stripe limit. Both locks must be held when
-    ///   re-instantiating: per-actor lock serializes per actor, global semaphore caps total.
-    ///   re-instantiations under Wasmtime's memory-stripe limit (default 10).
+    /// - The runtime-wide `instantiation_cap` is taken separately, around the instantiate call.
     ///
     /// ## Why Semaphore Instead of Mutex
     /// - Semaphore allows us to track permit acquisition/release for observability
@@ -172,10 +257,10 @@ pub struct WasmInstance {
     #[cfg(feature = "component-model")]
     reinstantiation_lock: Option<Arc<Semaphore>>,
 
-    /// Global cap on concurrent re-instantiations across all actors (when pooling is enabled).
-    /// Acquired before create_fresh_simple_actor_state so we stay under Wasmtime's per-stripe limit.
+    /// Runtime-wide cap on concurrent instantiations (see `WasmRuntime`); `None` for instances
+    /// built outside a runtime.
     #[cfg(feature = "component-model")]
-    global_reinstantiation_semaphore: Option<Arc<Semaphore>>,
+    instantiation_cap: Option<Arc<Semaphore>>,
 
     /// Module metadata
     module: WasmModule,
@@ -198,7 +283,7 @@ pub struct InstanceContext {
 }
 
 // Note: For components requiring WASI, we use a separate ComponentContext that includes WasiCtx.
-// Components are not pooled (created fresh each time) because WasiCtx is not Send.
+// Components are created fresh each time because WasiCtx is not Send.
 // This is acceptable because:
 // 1. Components are typically larger and less frequently instantiated
 // 2. The performance cost is minimal compared to the complexity of making WasiCtx Send
@@ -253,7 +338,8 @@ impl WasmInstance {
     /// * `module` - Compiled WASM module
     /// * `actor_id` - Unique actor identifier
     /// * `initial_state` - Initial state bytes (empty for new actors)
-    /// * `allowed_service_links` - Service links `http-fetch` may reach (empty = none)
+    /// * `grant` - Service links `http-fetch` may reach and extra namespaces the guest may
+    ///   address (empty = none)
     /// * `limits` - Resource limits for this instance
     ///
     /// ## Returns
@@ -261,28 +347,29 @@ impl WasmInstance {
     ///
     /// ## Errors
     /// Returns error if instantiation fails
+    // Why: the instance wires each injected service into its host state one for one.
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
-        engine: &Engine,
+        linkers: &Arc<HostLinkers>,
         module: WasmModule,
         actor_id: ActorId,
         initial_state: &[u8],
-        allowed_service_links: std::collections::HashSet<String>,
+        grant: plexspaces_common::AppGrant,
         limits: StoreLimits,
         max_fuel: u64,
         channel_service: Option<Arc<dyn ChannelService>>,
-        message_sender: Option<Arc<dyn crate::MessageSender>>,
+        message_sender: Option<Arc<dyn crate::GuestMessageSender>>,
         tuplespace_provider: Option<Arc<dyn plexspaces_actor::TupleSpaceProvider>>,
         keyvalue_store: Option<Arc<dyn plexspaces_common::KeyValueStore>>,
         process_group_registry: Option<Arc<plexspaces_actor::process_groups::ProcessGroupRegistry>>,
         lock_manager: Option<Arc<dyn plexspaces_actor::LockManager + Send + Sync>>,
         object_registry: Option<Arc<dyn plexspaces_actor::actor_context::ObjectRegistry>>,
         journal_storage: Option<Arc<dyn plexspaces_service_traits::JournalStorage>>,
-        blob_service: Option<Arc<plexspaces_blob::BlobService>>,
+        blob_service: Option<Arc<dyn plexspaces_common::blob::BlobServiceTrait>>,
         elastic_pool_service: Option<Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>>,
         outbound_http_client: Option<Arc<dyn plexspaces_actor::OutboundHttpClient>>,
         durability_enabled: bool,
-        global_reinstantiation_semaphore: Option<Arc<Semaphore>>,
+        instantiation_cap: Option<Arc<Semaphore>>,
         shared_timer_pool: Option<Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>>,
         tenant_id: String,
         default_namespace: String,
@@ -291,6 +378,7 @@ impl WasmInstance {
         outbox_scopes: Option<Arc<crate::outbox_scopes::OutboxScopes>>,
         reminder_wake: Option<Arc<tokio::sync::Notify>>,
     ) -> WasmResult<Self> {
+        let engine = linkers.engine();
         // Every host call is scoped to this tenant; failing here beats failing at the first
         // journal, channel or keyvalue call.
         if tenant_id.is_empty() {
@@ -322,11 +410,12 @@ impl WasmInstance {
             shared_timer_pool,
         )
         .with_tenant(tenant_id, default_namespace)
-        .with_allowed_service_links(allowed_service_links)
+        .with_grant(grant)
         .with_node_id(node_id)
         .with_node_grpc_address(node_grpc_address)
-        .with_reminder_wake(reminder_wake);
-        // Pooled instances get no scope registry and never dispatch outbox messages.
+        .with_reminder_wake(reminder_wake)
+        .with_durability(durability_enabled);
+        // Instances built without a runtime have no scope registry and never dispatch outbox messages.
         if let Some(scopes) = outbox_scopes {
             host_functions = host_functions.with_outbox_scopes(scopes);
         }
@@ -344,9 +433,7 @@ impl WasmInstance {
             max_fuel,
         };
 
-        // Create linker with host functions
-        let mut linker = Linker::new(engine);
-        Self::add_host_functions(&mut linker)?;
+        let linker = &linkers.core;
 
         // Instantiate module or component (async because runtime has async_support enabled)
         let instantiate_start = std::time::Instant::now();
@@ -380,6 +467,8 @@ impl WasmInstance {
                 use crate::runtime::WasmModuleInner;
                 match &module.module {
                     WasmModuleInner::Module(m) => {
+                        let _permit =
+                            instantiation_permit(instantiation_cap.as_ref()).await?;
                         linker.instantiate_async(&mut store, m).await.map_err(|e| {
                             metrics::counter!("plexspaces_wasm_instance_creation_errors_total")
                                 .increment(1);
@@ -388,9 +477,8 @@ impl WasmInstance {
                     }
                     WasmModuleInner::Component(c) => {
                         // For components, use ComponentLinker with WASI preview 2 bindings
-                        // Components are not pooled (created fresh each time) because WasiCtx is not Send
-                        use wasmtime::component::Linker as ComponentLinker;
-                        let mut component_linker = ComponentLinker::new(engine);
+                        // Components are created fresh each time because WasiCtx is not Send
+                        let component_linker = &linkers.component;
 
                         // Use the module-level ComponentContext struct
                         // Note: WasiView is already implemented for ComponentContext above (line 39)
@@ -482,7 +570,7 @@ impl WasmInstance {
                             ),
                         };
 
-                        // Create a new store for the component (not pooled, not Send)
+                        // Create a new store for the component (not Send)
                         let component_fuel = component_ctx.instance_ctx.max_fuel;
                         let mut component_store = Store::new(engine, component_ctx);
 
@@ -490,28 +578,6 @@ impl WasmInstance {
                         // Use max_fuel from InstanceContext
                         let _ = component_store.set_fuel(component_fuel);
                         component_store.limiter(|ctx| &mut ctx.instance_ctx.limits);
-
-                        // Add ALL WASI preview 2 bindings using the recommended approach
-                        // This automatically adds wasi:cli/*, wasi:io/*, and all other required interfaces
-                        // ComponentContext implements WasiView, so this works seamlessly
-                        wasmtime_wasi::add_to_linker_async(&mut component_linker).map_err(|e| {
-                            WasmError::InstantiationError(format!(
-                                "Failed to add WASI bindings: {}",
-                                e
-                            ))
-                        })?;
-
-                        // Add plexspaces host function bindings (for plexspaces-actor interface)
-                        crate::component_host::add_plexspaces_host_to_linker(&mut component_linker)
-                            .map_err(|e| {
-                                WasmError::InstantiationError(format!(
-                                    "Failed to add plexspaces host bindings: {}",
-                                    e
-                                ))
-                            })?;
-
-                        // Add actor-world host function bindings (for Python-compatible components)
-                        add_simple_actor_interfaces_to_linker(&mut component_linker)?;
 
                         let is_simple_actor =
                             crate::simple_component_host::is_simple_actor_component(c);
@@ -524,11 +590,15 @@ impl WasmInstance {
                         }
 
                         let component_bindings = if is_simple_actor {
+                            let _permit = instantiation_permit(
+                                instantiation_cap.as_ref(),
+                            )
+                            .await?;
                             let simple_bindings =
                                 crate::simple_component_host::ActorWorld::instantiate_async(
                                     &mut component_store,
                                     c,
-                                    &component_linker,
+                                    component_linker,
                                 )
                                 .await
                                 .map_err(|e| {
@@ -544,11 +614,15 @@ impl WasmInstance {
                                 })?;
                             ComponentBindings::SimpleActor(simple_bindings)
                         } else {
+                            let _permit = instantiation_permit(
+                                instantiation_cap.as_ref(),
+                            )
+                            .await?;
                             let plexspaces_bindings =
                                 crate::component_host::PlexspacesActor::instantiate_async(
                                     &mut component_store,
                                     c,
-                                    &component_linker,
+                                    component_linker,
                                 )
                                 .await
                                 .map_err(|e| {
@@ -643,7 +717,7 @@ impl WasmInstance {
                             #[cfg(feature = "component-model")]
                             component_state: Some(Arc::new(Mutex::new(component_state))),
                             #[cfg(feature = "component-model")]
-                            reinstantiation_engine: Some(engine.clone()),
+                            linkers: Some(linkers.clone()),
                             #[cfg(feature = "component-model")]
                             tuplespace_provider: tuplespace_provider.clone(),
                             #[cfg(feature = "component-model")]
@@ -653,7 +727,7 @@ impl WasmInstance {
                             #[cfg(feature = "component-model")]
                             reinstantiation_lock: Some(Arc::new(Semaphore::new(1))),
                             #[cfg(feature = "component-model")]
-                            global_reinstantiation_semaphore,
+                            instantiation_cap,
                             module,
                         };
 
@@ -827,6 +901,8 @@ impl WasmInstance {
                 // Track that we attempted to set limiter (limiter may or may not work with async)
                 metrics::counter!("plexspaces_wasm_memory_limiter_attempted_total").increment(1);
 
+                let _permit =
+                    instantiation_permit(instantiation_cap.as_ref()).await?;
                 linker
                     .instantiate_async(&mut store, &module.module)
                     .await
@@ -892,7 +968,7 @@ impl WasmInstance {
             #[cfg(feature = "component-model")]
             component_state: None,
             #[cfg(feature = "component-model")]
-            reinstantiation_engine: None,
+            linkers: None,
             #[cfg(feature = "component-model")]
             tuplespace_provider: None,
             #[cfg(feature = "component-model")]
@@ -902,7 +978,7 @@ impl WasmInstance {
             #[cfg(feature = "component-model")]
             reinstantiation_lock: None, // Traditional modules don't need re-instantiation
             #[cfg(feature = "component-model")]
-            global_reinstantiation_semaphore: None,
+            instantiation_cap: None,
             module,
         })
     }
@@ -1258,7 +1334,7 @@ impl WasmInstance {
         self.actor_id.as_str()
     }
 
-    /// Check if this is a component instance (components are not Send and cannot be pooled)
+    /// Check if this is a component instance (components are not Send)
     #[cfg(feature = "component-model")]
     pub fn is_component_instance(&self) -> bool {
         self.component_state.is_some()
@@ -1299,13 +1375,7 @@ impl WasmInstance {
 
         let mut store = self.store.write().await;
 
-        // Get memory instance
-        let memory = self
-            .instance
-            .get_memory(&mut *store, "memory")
-            .ok_or_else(|| WasmError::ActorFunctionError("Memory not exported".to_string()))?;
-
-        // Try to get the function
+        // The function first: a module without it has no tree, whatever it exports otherwise
         let func = match self
             .instance
             .get_typed_func::<(), (i32, i32)>(&mut *store, "get_supervisor_tree")
@@ -1316,6 +1386,11 @@ impl WasmInstance {
                 return Ok(vec![]);
             }
         };
+
+        let memory = self
+            .instance
+            .get_memory(&mut *store, "memory")
+            .ok_or_else(|| WasmError::ActorFunctionError("Memory not exported".to_string()))?;
 
         // Call the function
         let (ptr, len) = func.call_async(&mut *store, ()).await.map_err(|e| {
@@ -1613,16 +1688,16 @@ impl WasmInstance {
         instance_ctx: &InstanceContext,
         call_init: bool,
     ) -> WasmResult<ComponentState> {
-        let engine = self.reinstantiation_engine.as_ref().ok_or_else(|| {
-            WasmError::ActorFunctionError("Reinstantiation engine not set".to_string())
+        let linkers = self.linkers.as_ref().ok_or_else(|| {
+            WasmError::ActorFunctionError("Host linkers not set".to_string())
         })?;
+        let engine = linkers.engine();
         let c = self
             .module
             .module
             .as_component()
             .ok_or_else(|| WasmError::ActorFunctionError("Module is not a component".to_string()))?
             .clone();
-        let mut component_linker = ComponentLinker::new(engine);
         let wasi_ctx = wasmtime_wasi::WasiCtxBuilder::new()
             .inherit_stdio()
             .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -1693,27 +1768,24 @@ impl WasmInstance {
         // Use max_fuel from InstanceContext
         let _ = component_store.set_fuel(instance_ctx.max_fuel);
         component_store.limiter(|ctx| &mut ctx.instance_ctx.limits);
-        wasmtime_wasi::add_to_linker_async(&mut component_linker).map_err(|e| {
-            WasmError::InstantiationError(format!("Failed to add WASI bindings: {}", e))
-        })?;
-        crate::component_host::add_plexspaces_host_to_linker(&mut component_linker).map_err(
-            |e| {
+        let simple_bindings = {
+            let _permit = instantiation_permit(self.instantiation_cap.as_ref()).await?;
+            crate::simple_component_host::ActorWorld::instantiate_async(
+                &mut component_store,
+                &c,
+                &linkers.component,
+            )
+            .await
+            .map_err(|e| {
                 WasmError::InstantiationError(format!(
-                    "Failed to add plexspaces host bindings: {}",
+                    "Simple-actor re-instantiation failed: {}",
                     e
                 ))
-            },
-        )?;
-        add_simple_actor_interfaces_to_linker(&mut component_linker)?;
-        let simple_bindings = crate::simple_component_host::ActorWorld::instantiate_async(
-            &mut component_store,
-            &c,
-            &component_linker,
-        )
-        .await
-        .map_err(|e| {
-            WasmError::InstantiationError(format!("Simple-actor re-instantiation failed: {}", e))
-        })?;
+            })?
+        };
+        // `init()` is not part of any message: park the open message's effect scope so a guest
+        // effect in `init()` cannot claim a step of the message being processed.
+        let _init_scope = instance_ctx.host_functions.guest_journal().suspend_message();
         if call_init {
             // Post-birth re-instantiation: this is part of the actor's initial spawn.
             // init() runs here because it IS the actor's birth — its side effects (timers,
@@ -1754,18 +1826,11 @@ impl WasmInstance {
             // re-initializes the module state without re-triggering init-time side effects.
             let empty_config = Vec::new();
             let init_config = self.original_init_config.as_ref().unwrap_or(&empty_config);
-            instance_ctx
-                .host_functions
-                .is_replaying
-                .store(true, std::sync::atomic::Ordering::Release);
-            let init_result = simple_bindings
-                .plexspaces_actor_actor()
-                .call_init(&mut component_store, init_config)
-                .await;
-            instance_ctx
-                .host_functions
-                .is_replaying
-                .store(false, std::sync::atomic::Ordering::Release);
+            let init_result = with_replay_flag(
+                &instance_ctx.host_functions.is_replaying,
+                simple_bindings.plexspaces_actor_actor().call_init(&mut component_store, init_config),
+            )
+            .await;
             match init_result {
                 Ok(Ok(())) => {}
                 Ok(Err(error_msg)) => {
@@ -1790,22 +1855,22 @@ impl WasmInstance {
     }
 
     /// Creates a fresh ComponentState (new Store + PlexspacesActor instance) for the next handle() call.
-    /// Same wasmtime re-entry workaround as SimpleActor (wasmtime#8943).
+    /// Same wasmtime re-entry workaround as SimpleActor (a second call on the same store traps).
     #[cfg(feature = "component-model")]
     async fn create_fresh_plexspaces_actor_state(
         &self,
         instance_ctx: &InstanceContext,
     ) -> WasmResult<ComponentState> {
-        let engine = self.reinstantiation_engine.as_ref().ok_or_else(|| {
-            WasmError::ActorFunctionError("Reinstantiation engine not set".to_string())
+        let linkers = self.linkers.as_ref().ok_or_else(|| {
+            WasmError::ActorFunctionError("Host linkers not set".to_string())
         })?;
+        let engine = linkers.engine();
         let c = self
             .module
             .module
             .as_component()
             .ok_or_else(|| WasmError::ActorFunctionError("Module is not a component".to_string()))?
             .clone();
-        let mut component_linker = ComponentLinker::new(engine);
         let wasi_ctx = wasmtime_wasi::WasiCtxBuilder::new()
             .inherit_stdio()
             .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -1876,27 +1941,21 @@ impl WasmInstance {
         // Use max_fuel from InstanceContext
         let _ = component_store.set_fuel(instance_ctx.max_fuel);
         component_store.limiter(|ctx| &mut ctx.instance_ctx.limits);
-        wasmtime_wasi::add_to_linker_async(&mut component_linker).map_err(|e| {
-            WasmError::InstantiationError(format!("Failed to add WASI bindings: {}", e))
-        })?;
-        crate::component_host::add_plexspaces_host_to_linker(&mut component_linker).map_err(
-            |e| {
+        let plexspaces_bindings = {
+            let _permit = instantiation_permit(self.instantiation_cap.as_ref()).await?;
+            crate::component_host::PlexspacesActor::instantiate_async(
+                &mut component_store,
+                &c,
+                &linkers.component,
+            )
+            .await
+            .map_err(|e| {
                 WasmError::InstantiationError(format!(
-                    "Failed to add plexspaces host bindings: {}",
+                    "PlexspacesActor re-instantiation failed: {}",
                     e
                 ))
-            },
-        )?;
-        add_simple_actor_interfaces_to_linker(&mut component_linker)?;
-        let plexspaces_bindings = crate::component_host::PlexspacesActor::instantiate_async(
-            &mut component_store,
-            &c,
-            &component_linker,
-        )
-        .await
-        .map_err(|e| {
-            WasmError::InstantiationError(format!("PlexspacesActor re-instantiation failed: {}", e))
-        })?;
+            })?
+        };
         Ok(ComponentState {
             store: component_store,
             bindings: ComponentBindings::PlexspacesActor(plexspaces_bindings),
@@ -1996,20 +2055,9 @@ impl WasmInstance {
                     )
                     .increment(1);
 
-                    // Acquire global reinstantiation cap (if set) so we stay under Wasmtime's memory-stripe limit.
                     let component_state =
                         self.component_state.as_ref().expect("component_state set");
                     let new_state = {
-                        let _global_permit =
-                            if let Some(ref g) = self.global_reinstantiation_semaphore {
-                                Some(g.acquire().await.map_err(|_| {
-                                    WasmError::ActorFunctionError(
-                                        "Global reinstantiation semaphore closed".to_string(),
-                                    )
-                                })?)
-                            } else {
-                                None
-                            };
                         Self::create_fresh_plexspaces_actor_state(self, &instance_ctx).await
                     }
                     .map_err(|e| {
@@ -2093,7 +2141,7 @@ impl WasmInstance {
 
                 // CRITICAL: Always re-instantiate after call_handle_message, regardless
                 // of success or failure. Skipping re-instantiation on error leaves the
-                // store tainted and all subsequent calls will trap (wasmtime#8943).
+                // store tainted and all subsequent calls will trap (a second call on the same store traps).
                 let instance_ctx = store.data().instance_ctx.clone();
                 drop(state);
 
@@ -2117,19 +2165,8 @@ impl WasmInstance {
                 )
                 .increment(1);
 
-                // Acquire global reinstantiation cap (if set) so we stay under Wasmtime's memory-stripe limit.
                 let component_state = self.component_state.as_ref().expect("component_state set");
                 let new_state = {
-                    let _global_permit = if let Some(ref g) = self.global_reinstantiation_semaphore
-                    {
-                        Some(g.acquire().await.map_err(|_| {
-                            WasmError::ActorFunctionError(
-                                "Global reinstantiation semaphore closed".to_string(),
-                            )
-                        })?)
-                    } else {
-                        None
-                    };
                     Self::create_fresh_plexspaces_actor_state(self, &instance_ctx).await
                 }
                 .map_err(|e| {
@@ -2233,7 +2270,7 @@ impl WasmInstance {
                 //
                 // Re-instantiation MUST happen regardless of whether handle() succeeded or failed.
                 // If we skip re-instantiation on error, the store is tainted and ALL subsequent
-                // handle() calls will trap with "cannot enter component instance" (wasmtime#8943).
+                // handle() calls will trap with "cannot enter component instance" (a second call on the same store traps).
                 let instance_ctx = store.data().instance_ctx.clone();
                 let saved_state = if processed_result.is_ok() {
                     // Only try to capture state if handle() succeeded - the store may be
@@ -2325,26 +2362,9 @@ impl WasmInstance {
 
                 // Step 2: Create fresh instance (saved_state and instance_ctx were captured above while holding lock).
                 // No component_state lock held here - avoids deadlock.
-                // Acquire global reinstantiation cap (if set) so we stay under Wasmtime's memory-stripe limit.
-                // CRITICAL: Both per-actor lock (already held above) AND global semaphore must be held.
-                // Per-actor lock serializes re-instantiations per actor; global semaphore caps total concurrent.
+                // The per-actor lock (held above) serializes re-instantiations; the global cap is taken
+                // inside create_fresh_* around the instantiate call only.
                 let new_state = {
-                    let _global_permit = if let Some(ref g) = self.global_reinstantiation_semaphore {
-                        Some(
-                            g.acquire()
-                                .await
-                                .map_err(|_| WasmError::ActorFunctionError(
-                                    format!(
-                                        "Concurrent instantiation limit reached during re-instantiation. \
-                                        Reduce load or increase WasmConfig.max_concurrent_instantiations. \
-                                        Global reinstantiation semaphore closed (available_permits={}).",
-                                        g.available_permits()
-                                    )
-                                ))?,
-                        )
-                    } else {
-                        None
-                    };
                     // When saved_state is available, create without init (state will be restored via set_state).
                     // When saved_state is None (handle failed), call init() so the actor is usable.
                     if saved_state.is_some() {
@@ -2716,6 +2736,15 @@ impl WasmInstance {
         self.host_functions().await.cancel_all_timers();
     }
 
+    /// Drops the monitor references this actor holds in its message sender. Called when the actor
+    /// stops or its application is undeployed, so a long-lived sender keeps no entries of dead actors.
+    pub async fn release_monitors(&self) {
+        self.host_functions()
+            .await
+            .forget_actor_monitors(&self.actor_id)
+            .await;
+    }
+
     pub async fn shutdown(&self) -> WasmResult<()> {
         let mut store = self.store.write().await;
 
@@ -2919,6 +2948,34 @@ impl WasmInstance {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_reinstantiation_inside_a_replay_leaves_the_replay_flag_raised() {
+        let flag = AtomicBool::new(true);
+        let seen_inside = super::with_replay_flag(&flag, async { flag.load(Ordering::SeqCst) }).await;
+        assert!(seen_inside, "the flag is raised while the work runs");
+        assert!(flag.load(Ordering::SeqCst), "a replay in progress keeps going");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_reinstantiation_puts_the_replay_flag_back() {
+        let flag = AtomicBool::new(false);
+        // Dropped while pending, as an aborted or timed-out message drops it.
+        let pending = super::with_replay_flag(&flag, std::future::pending::<()>());
+        let _ = tokio::time::timeout(Duration::from_millis(1), pending).await;
+        assert!(!flag.load(Ordering::SeqCst), "the flag is back to its value before the call");
+    }
+
+    #[tokio::test]
+    async fn a_reinstantiation_outside_a_replay_clears_the_flag_afterwards() {
+        let flag = AtomicBool::new(false);
+        let seen_inside = super::with_replay_flag(&flag, async { flag.load(Ordering::SeqCst) }).await;
+        assert!(seen_inside);
+        assert!(!flag.load(Ordering::SeqCst));
+    }
+
     use crate::WasmError;
 
     /// Ensures the canonical error message "Simple actor handle() call failed" is used when

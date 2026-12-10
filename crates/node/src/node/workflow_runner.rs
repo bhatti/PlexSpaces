@@ -30,6 +30,8 @@
 //!   opened is logged and the node serves without workflows; an unusable `workflow_runner`
 //!   configuration refuses the start. Rejected: each consumer opening its own storage (two pools
 //!   and two views of the same database).
+//! - **Task steps call actors through the node's `ActorService`** (`ActorStepDispatcher`), in the
+//!   tenant and namespace of the execution. Rejected: a dispatcher that holds an `ActorRef`.
 //! - **A field of the node, no `ServiceLocator` member.** The field sits next to the other
 //!   stoppable background tasks; [`Node::workflow_runner`] hands the runner to code that mounts a
 //!   workflow service.
@@ -59,7 +61,7 @@ use plexspaces_actor::{
     ScopeLabels,
 };
 use plexspaces_workflow::{
-    ClaimResult, RunOutcome, RunnerConfig, RunnerMetrics, ScanResult, StopReport, WorkflowRunner,
+    ActorStepDispatcher, ClaimResult, RunOutcome, RunnerConfig, RunnerMetrics, ScanResult, RunnerStopReport, WorkflowRunner,
     WorkflowStorage,
 };
 use std::sync::Arc;
@@ -186,8 +188,13 @@ impl Node {
                 return Ok(None);
             }
         };
+        // Registered before the services are created (see `ensure_actor_service_registered`)
+        let actor_service = self.service_locator.get_actor_service().await.ok_or_else(|| {
+            NodeError::NotReady("the actor service is not registered; no step dispatcher".into())
+        })?;
         let runner = WorkflowRunner::with_metrics(
             storage.clone(),
+            Arc::new(ActorStepDispatcher::new(actor_service)),
             self.id.as_str(),
             self.service_locator.clock(),
             config,
@@ -216,7 +223,7 @@ impl Node {
 
     /// Shutdown, first step of the applications stage: aborts the node's runs, joins them and
     /// releases the node's ownership, all before `deadline`. `None` if the node has no runner.
-    pub(super) async fn stop_workflow_runner(&self, deadline: Instant) -> Option<StopReport> {
+    pub(super) async fn stop_workflow_runner(&self, deadline: Instant) -> Option<RunnerStopReport> {
         let runner = self
             .workflow_runner
             .lock()

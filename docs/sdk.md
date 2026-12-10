@@ -159,34 +159,34 @@ router_id = host.process_groups.first_or_raise("svc:llm_router")
 host.send(router_id, "route", json.dumps({"prompt": prompt}))
 ```
 
-#### `KVGetJSON` / `kv_get_json` / `kvGetJson`
+#### `GetJSON` / `get_json` / `getJson` / `kv_get_json`
 
 Retrieve a key from the KV store and deserialize it from JSON. Returns `None`/`null`/`Ok(None)` when the key is missing or the stored value is corrupt JSON.
 
 | Language | API |
 |----------|-----|
-| Python | `host.kv_get_json(key)` → `Any \| None` |
-| TypeScript | `host.kvGetJson<T>(key)` → `T \| null` |
-| Go | `host.KVGetJSON(key, &dest)` → `(bool, error)` |
+| Python | `host.kv.get_json(key)` → `Any \| None` |
+| TypeScript | `host.kv.getJson<T>(key)` → `T \| null` |
+| Go | `host.KV().GetJSON(key, &dest)` → `(bool, error)` (WASM builds decode only into `*string`/`*[]byte` (raw JSON) or a type with `UnmarshalJSON`) |
 | Rust WASM | `kv_get_json::<T>(key)` → `Result<Option<T>, String>` |
 
-#### `KVPutJSON` / `kv_put_json` / `kvPutJson`
+#### `PutJSON` / `put_json` / `putJson` / `kv_put_json`
 
 Serialize a value to JSON and store it under `key`. Raises/throws/returns an error on write failure.
 
 | Language | API |
 |----------|-----|
-| Python | `host.kv_put_json(key, value)` |
-| TypeScript | `host.kvPutJson(key, value)` |
-| Go | `host.KVPutJSON(key, value)` → `error` |
+| Python | `host.kv.put_json(key, value)` |
+| TypeScript | `host.kv.putJson(key, value)` |
+| Go | `host.KV().PutJSON(key, value)` → `error` |
 | Rust WASM | `kv_put_json(key, &value)` → `Result<(), String>` |
 
 ```go
 // Go — store and retrieve a typed task record
 type Task struct { Seq int `json:"seq"`; Kind string `json:"kind"` }
-host.KVPutJSON("task:pending:1", Task{Seq: 1, Kind: "summarize"})
+host.KV().PutJSON("task:pending:1", Task{Seq: 1, Kind: "summarize"})
 var t Task
-ok, _ := host.KVGetJSON("task:pending:1", &t)
+ok, _ := host.KV().GetJSON("task:pending:1", &t)
 ```
 
 #### `IncrCounter` / `incr_counter` / `incrCounter`
@@ -218,7 +218,8 @@ Increment one or more named counters in a single host call. `message_count` is s
 - **Queue (point-to-point)** — `Send` / `Receive` / `Ack` / `Nack`. One consumer receives each message; unacked messages are redelivered.
 - **Pub/sub (fan-out)** — `Publish` / `Subscribe` / `Unsubscribe`. All active subscribers receive each message.
 
-The `ctx` parameter is a JSON string that carries the tenant/namespace context for isolation.
+The `ctx` parameter is accepted for ABI stability and ignored by the host: the actor's own tenant
+and namespace always apply, so a guest cannot choose another scope.
 
 | Operation | Python | Go |
 |-----------|--------|----|
@@ -343,6 +344,22 @@ Equivalent to Cloudflare Durable Objects `this.state.storage.setAlarm()` API.
 | `host.alarm.delete()` | `host.Alarm().Delete()` | `host.alarm.delete()` | `this.state.storage.deleteAlarm()` |
 
 When the alarm fires, the runtime delivers a `"__alarm__"` message to the actor's `handle()` function.
+
+### host.durability / host.Durability() — Event log and replay-safe side effects
+
+The actor's own durable event log and memoized side effects (WIT `host-durability`). The calls exist only when the application declares the `durability` facet (otherwise `not-configured`). A guest sees only its own actor's log; it never touches the facet's journal or checkpoints. Semantics, limits and rejected alternatives: [Durability: guest event log and side effects](durability.md#guest-event-log-and-side-effects-host-durability).
+
+| Python | Go | TypeScript | Rust (free functions) |
+|---|---|---|---|
+| `host.durability.journal_append(type, data)` | `host.Durability().Append(type, data)` | `host.durability.append(type, data)` | `journal_append` |
+| `host.durability.journal_append_batch(events)` | `host.Durability().AppendBatch(events)` | `host.durability.appendBatch(events)` | `journal_append_batch` |
+| `host.durability.journal_read(from, limit)` | `host.Durability().Read(from, limit)` | `host.durability.read(from, limit)` | `journal_read` |
+| `host.durability.journal_last_sequence()` | `host.Durability().LastSequence()` | `host.durability.lastSequence()` | `journal_last_sequence` |
+| `host.durability.journal_compact(through)` | `host.Durability().Compact(through)` | `host.durability.compact(through)` | `journal_compact` |
+| `host.durability.is_replaying()` | `host.Durability().IsReplaying()` | `host.durability.isReplaying()` | `is_replaying` |
+| `host.durability.run_side_effect(name, fn)` | `host.Durability().RunSideEffect(name, fn)` | `host.durability.runSideEffect(name, fn)` | `run_side_effect` |
+
+`run_side_effect` runs `fn` once: after a crash the journaled result (or failure) is returned and `fn` is not run again. It is built on the thin `side_effect_lookup` / `side_effect_record` / `side_effect_record_failure` calls. Host errors keep their stable prefix (`not-configured`, `invalid-argument`, `limit-exceeded`, `conflict`, `storage`, `side-effect-failed`, `side-effect-diverged`). Example: [durable_journal](../examples/go/apps/durable_journal/README.md).
 
 ### host.ts / host.TS() — TupleSpace (Linda model)
 
@@ -470,7 +487,6 @@ plexspaces-py build bank_account.py -o bank_account_actor.wasm
 zip -j bank_account.zip bank_account_actor.wasm app-config.toml
 curl -X POST http://localhost:8094/api/v1/applications/deploy \
   -F "application_id=bank-account" \
-  -F "name=bank-account" \
   -F "version=1.0.0" \
   -F "app_file=@bank_account.zip"
 ```
@@ -882,7 +898,7 @@ class PaymentHandler:
 
 ### Local Blob Storage
 
-The checked-in `release.yaml` used by [`scripts/server.sh`](../scripts/server.sh) now uses the built-in local blob backend, so SDK examples can exercise blob APIs without extra services:
+The checked-in `release.yaml` used by [`scripts/server.sh`](../scripts/server.sh) uses the built-in local blob backend, so SDK examples can exercise blob APIs without extra services:
 
 ```yaml
 runtime:
@@ -924,11 +940,11 @@ runtime:
     prefix: "/plexspaces"
 ```
 
-### Migration from Legacy Examples
+### Low-Level WIT Actors versus the SDK
 
-If you have existing actors using the WIT interface directly:
+An actor can implement the WIT interface directly or use the SDK. Moving a directly written actor to the SDK replaces the boilerplate with annotations:
 
-**Before (Low-level WIT - 150+ lines of boilerplate)**
+**Low-level WIT (150+ lines of boilerplate)**
 ```python
 from wit_world import exports
 from generated.bank_account_pb2 import AccountState, DepositRequest, DepositResponse
@@ -952,7 +968,7 @@ class Actor(exports.Actor):
         self.state.ParseFromString(state)
 ```
 
-**After (SDK - ~20 lines)**
+**SDK (~20 lines)**
 ```python
 from plexspaces import actor, state, handler
 
@@ -1143,9 +1159,9 @@ The `--disable all` flag ensures the component only imports `plexspaces:actor/ho
 | `PlexSpacesActor<TState>` | Base class. `TState` is your state shape (plain object). |
 | `getDefaultState(): TState` | Override to return initial state. |
 | `onInit(config)` | Optional. Called from `init()` with parsed config. |
-| `on<Op>(payload)` | Handler for message op (e.g. `onDeposit`, `onBalance`). SDK decorators map payload bytes to generated models or plain objects. |
+| `on<Op>(payload)` | Handler for message op (e.g. `onDeposit`, `onBalance`). The op is `payload.message_type`, else `payload.op`, else `payload.msg_type`, else the WIT message type; a method registered with `@handler("op")` wins over `on<Op>`. The payload is the parsed JSON object. |
 | `protected state: TState` | Current state; read/write in handlers. |
-| `protected encode(message)`, `decode(bytes, ctor)` | Helpers for protobuf-backed actor-world payloads. |
+| `protected json(obj)`, `error(message)` | Helpers that return a JSON string or an `"ERROR:<message>"` string. |
 
 **FSM Actors (TypeScript)**: The TypeScript SDK offers two patterns for FSM actors. The decorator form requires `experimentalDecorators` in tsconfig; the class-based form uses static properties:
 
@@ -1163,7 +1179,17 @@ class OrderFSMActor extends PlexSpacesActor<State> {
 }
 ```
 
-Both forms document valid states and the initial state for observability and tooling.
+Both forms record the states and the initial state in the actor's metadata (`getActorDefinition`).
+The class-based form reads `FSM_STATES` / `FSM_INITIAL` when the actor is constructed and records them
+exactly as the decorator does (behavior `GenStateMachine`); a value set by the decorator wins.
+A class decorated `@actor`, `@event_actor` or `@workflow_actor` that also declares the statics
+throws at construction; use `@fsm_actor` instead. A subclass copies its parent's metadata before
+changing it, so the parent is never mutated.
+
+The state list and initial state are declarative metadata in every SDK (TypeScript, Python, Rust
+`FSM_STATES`/`FSM_INITIAL` consts) for introspection, tooling and, in Rust, compile-time checks.
+The host does not enforce them: a transition to an undeclared state is the actor's own decision.
+Enforcing them would need the lists in the actor definition contract (proto and WIT) first.
 
 **Host Functions**: The TypeScript SDK uses WIT virtual imports for host functions. jco componentize wires up `plexspaces:actor/host@0.1.0` imports at build time. The SDK uses generated protobuf models for shared contracts and keeps actor-world encoding at the decorator layer. See [TypeScript SDK README](../sdks/typescript/README.md#host-functions) for details.
 
@@ -1171,8 +1197,8 @@ Both forms document valid states and the initial state for observability and too
 
 | Helper | API | Notes |
 |--------|-----|-------|
-| `host.kvGetJson<T>(key)` | `→ T \| null` | Returns `null` if missing or corrupt JSON |
-| `host.kvPutJson(key, value)` | `→ void` (throws on error) | Serializes to JSON and stores |
+| `host.kv.getJson<T>(key)` | `→ T \| null` | Returns `null` if missing or corrupt JSON |
+| `host.kv.putJson(key, value)` | `→ void` (throws on error) | Serializes to JSON and stores |
 | `host.incrCounter(appId, name)` | `→ void` | Increments one counter by 1; errors swallowed |
 | `host.incrCounters(appId, counters)` | `→ void` | Increments multiple counters; errors swallowed |
 | `host.processGroups.first(group)` | `→ string \| null` | First member of the group |
@@ -1219,7 +1245,7 @@ Add to `Cargo.toml` — crates are published via git tags (see [releases](https:
 [dependencies]
 plexspaces-sdk   = { git = "https://github.com/bhatti/PlexSpaces", tag = "v0.1.3", default-features = false }
 plexspaces-proto = { git = "https://github.com/bhatti/PlexSpaces", tag = "v0.1.3", default-features = false }
-prost            = "0.13"
+prost            = "0.14"
 wit-bindgen      = "0.51"
 
 # Embedded / native binary (full features, includes node, tuplespace, etc.)
@@ -1228,6 +1254,8 @@ plexspaces-sdk  = { git = "https://github.com/bhatti/PlexSpaces", tag = "v0.1.3"
 plexspaces-node = { git = "https://github.com/bhatti/PlexSpaces", tag = "v0.1.3" }
 tokio           = { version = "1", features = ["full"] }
 ```
+
+To check a Rust actor against the wasm32 target, build the SDK without default features: `cargo check -p plexspaces-sdk --target wasm32-wasip1 --no-default-features`.
 
 ### Handler dispatching (call/cast semantics)
 
@@ -1275,7 +1303,7 @@ leader/worker structs:
 | Rust Annotation | Purpose |
 |-----------------|---------|
 | `#[gen_server_actor(wasm)]` | Marks a leader/worker struct as a deployable Rust WASM request-reply handler |
-| `#[plexspaces_handlers(wasm)]` | Generates `SimpleActorHandlers` dispatch from `#[handler]` methods |
+| `#[plexspaces_handlers(wasm)]` | Generates `ActorWorldHandlers` dispatch from `#[handler]` methods |
 
 These macros are intended for the same role-oriented patterns used by the Rust WASM app examples
 such as `heat_diffusion` and `genomics_pipeline`. The outer app still chooses the role, but the
@@ -1306,7 +1334,7 @@ hand-written operation matching in each module.
 | `spawn(ctx, sl, id, ns, actor)` | Spawn actor using declared facets from annotation |
 | `spawn_with_facets(ctx, sl, id, ns, actor, facets)` | Spawn actor with explicit facets |
 | `spawn_with_storage(ctx, sl, id, ns, actor, storage)` | Spawn durable actor with storage backend |
-| `create_facets(&["timer", "durability"], &config)` | Create facet instances from names (convenience helper) |
+| `create_facets(&["timer", "durability"], &config, sl).await` | Create facet instances from names (convenience helper; `create_facets_with_storage` also takes the journal storage) |
 
 ### Tier 1 WASM Actor Helpers (`simple_actor`)
 
@@ -1375,9 +1403,9 @@ async fn charge(&mut self, ctx: &ActorContext, _msg: &Message) -> Result<serde_j
 - **With the `durability` facet**: the result is journaled when the operation completes. If the message is replayed after a restart, `run` returns the journaled result and does not call the operation. Steps are identified by their order within the message (the first `run` is step 0), so names may repeat; a replayed handler that asks for a different step than was journaled fails with `SideEffectError::Diverged`. A failed operation is journaled and fails the same way on replay.
 - **Without the facet** (or with `cache_side_effects: false`): `run` just runs the operation.
 - **Semantics**: effectively-once for each step that completed before a crash; the one step (and message) in flight at the crash may run again, so pass idempotency keys. See [Durability](durability.md#delivery-semantics).
-- **Errors**: `SideEffectError::{Failed, Diverged, NotJournaled, OutsideMessage, Journal}`.
+- **Errors**: `SideEffectError::{Failed, Diverged, NotJournaled, OutsideMessage, StaleStep, Journal}`.
 
-The capability is the `SideEffectRecorder` trait in `plexspaces-service-traits`; the durability facet installs its implementation on the actor's context before it replays the journal.
+The capability is the `SideEffectRecorder` trait in `plexspaces-service-traits`; the durability facet installs its implementation on the actor's context before it replays the journal. The trait has two required steps, `claim(name)` (journaled outcome, or a live step token) and `record(step, name, type, outcome)` (journals the live outcome), and `run` is built on them, so the step logic exists once. Decision: two calls with an opaque step token instead of a closure because a WASM guest cannot hand the host an operation; the token ties a `record` to the message that claimed it (`StaleStep` otherwise), so a late or repeated record cannot journal into the wrong step. Rejected: `lookup`/`record` on hidden step state, where a missing or doubled record journals the wrong step.
 
 ### Workflow retry (polyglot SDKs)
 
@@ -1438,17 +1466,21 @@ The Rust SDK provides unified abstractions for ShardGroup (data-parallel actors)
 - **Unified API**: Same high-level API for embedded and WASM/local usage
 - **Boilerplate Removal**: Auto RequestContext, JSON conversion, error handling
 - **Resource-Based Routing**: Labels flow to DataParallelConfig.placement.required_labels (NodePlacement) for scheduler node matching
+- **`ParallelClient`** (`plexspaces_sdk::parallel`): `create_worker_pool`, `parallel_map`, `parallel_reduce`, `parallel_update` and `map_reduce` over a shard group; `connect` (gRPC) or `from_service_locator(locator, tenant, namespace)`. Worker-pool labels become `NodePlacement.required_labels` over registry nodes; no labels means the default placement.
 - **Canonical API**: `ShardGroupClient` and `UnifiedShardGroupClient` provide map, scatter-gather, and bulk update operations over the same core service traits
 
 **Example: Unified ShardGroup Client**
 
 ```rust
-use plexspaces_sdk::{UnifiedShardGroupClient, PartitionStrategy};
+use plexspaces_sdk::{json, ShardGroupClientTrait, UnifiedShardGroupClient};
 use std::collections::HashMap;
-use plexspaces_proto::actor::v1::{NodePlacement, NodePlacementStrategy};
+use plexspaces_proto::actor::v1::{
+    ConsistencyLevel, NodePlacement, NodePlacementStrategy, PartitionStrategy,
+    ShardGroupAggregationStrategy,
+};
 
 // In-process / WASM-local path (uses ServiceLocator directly)
-let mut client = UnifiedShardGroupClient::from_service_locator(service_locator).await?;
+let mut client = UnifiedShardGroupClient::from_service_locator(service_locator, "acme", "workers").await?;
 
 // Create ShardGroup (worker pool)
 let mut labels = HashMap::new();
@@ -1502,16 +1534,16 @@ let scatter_resp = client.scatter_gather(
 **Example: ShardGroup Operations**
 
 ```rust
-use plexspaces_sdk::{ShardGroupClient, ShardGroupClientTrait};
+use plexspaces_sdk::{json, ShardGroupClientLocal, ShardGroupClientTrait};
 use plexspaces_proto::actor::v1::{
     ConsistencyLevel, PartitionStrategy, ShardGroupAggregationStrategy,
 };
 
-let mut client = ShardGroupClient::from_service_locator(service_locator.clone()).await?;
+let mut client = ShardGroupClientLocal::new(service_locator.clone(), "acme", "workers").await?;
 
 let group = client.create_shard_group(
     "pool-1".to_string(),
-    "worker",
+    "worker".to_string(),
     4,
     PartitionStrategy::PartitionStrategyHash,
     None,
@@ -1588,7 +1620,7 @@ Multi-node parallelization is **one logical run** with work **split across nodes
 | API | Purpose |
 |-----|---------|
 | `list_worker_node_ids(ctx, service_locator, cluster, page_size)` | Returns node IDs from the registry (after ConnectNodes). Leader uses this to distribute work. |
-| `spawn_actor_on_node(ctx, service_locator, node_id, actor_type, actor_id, initial_state, config, labels)` | Calls the target node’s **`SpawnActor`** RPC with **`SpawnActorRequest.spec`** (`ActorSpawnSpec`). Legacy **`initial_state`** bytes (JSON in the WASM init shape) are mapped into **`spec.role`** / **`spec.args`** via **`plexspaces_actor::legacy_spawn_init_json_to_role_and_args`**. Prefer building **`ActorSpawnSpec`** directly when you already have structured args. |
+| `spawn_actor_on_node(ctx, service_locator, node_id, spec)` | Calls the target node’s **`SpawnActor`** RPC with the **`ActorSpawnSpec`** you pass (identity, role, args, facets, config, labels) and returns the canonical actor ref. An empty `spec.namespace` is taken from `ctx`; the server refuses a spec that names another tenant than the caller's. |
 
 **Virtual actors are lazy**: They are created on first message receive. The leader does not call any “ensure” or pre-create step. Deploy the worker type as virtual on all nodes, then send directly to the canonical actor ID for the shard, such as `chunk-1//worker::default@node-B`; the target node creates the actor when it receives the first message. This is consistent across all runtimes (Rust, Python, TypeScript, Go).
 
@@ -1598,10 +1630,10 @@ Core lives in main crates: NodeRegistry, ActorService, scheduling/placement, and
 
 ### Elastic pool (checkout/checkin)
 
-The framework provides a single unified elastic pool: the **ElasticPool** implementation in `crates/elastic-pool`, exposed via the **ElasticPoolService** trait in core. The node (or app) registers a **PoolRegistry** (which holds named ElasticPool instances) with ServiceLocator. The SDK decorator **ElasticPoolClient** obtains the service from ServiceLocator and exposes checkout/checkin, metrics, and scale without adding new business logic.
+The framework provides a single unified elastic pool: the **ElasticPool** implementation in `crates/elastic-pool`, exposed via the **ElasticPoolService** trait in core. The node registers a **PoolRegistry** with the ServiceLocator from `runtime.pools` ([Installation](installation.md#worker-pools)); pools are scoped by tenant and namespace and their workers are real actors. The SDK decorator **ElasticPoolClient** obtains the service from the ServiceLocator and exposes checkout/checkin, metrics, and scale without adding business logic.
 
-- **Core**: `ElasticPoolService` trait and `PoolServiceError` in `plexspaces-actor`; ServiceLocator has `get_elastic_pool_service` / `register_elastic_pool_service`.
-- **Implementation**: `crates/elastic-pool` — `ElasticPool` (one pool), `PoolRegistry` (implements ElasticPoolService, holds multiple named pools).
+- **Core**: `ElasticPoolService` trait and `PoolServiceError` in `plexspaces-service-traits`; every method takes a `RequestContext`.
+- **Implementation**: `crates/elastic-pool` — `ElasticPool` (one pool), `PoolRegistry` (implements ElasticPoolService for every scope).
 - **SDK**: `ElasticPoolClient::from_service_locator(service_locator)` — thin wrapper that calls the registered service.
 
 ```rust
@@ -1609,12 +1641,12 @@ use plexspaces_sdk::ElasticPoolClient;
 use std::time::Duration;
 
 let client = ElasticPoolClient::from_service_locator(service_locator.clone());
-let handle = client.checkout("my-pool", Duration::from_secs(5)).await?;
+let handle = client.checkout(&ctx, "my-pool", Duration::from_secs(5)).await?;
 // use actor via handle.actor_id...
-client.checkin("my-pool", &handle.actor_id, &handle.checkout_id, true).await?;
+client.checkin(&ctx, "my-pool", &handle.actor_id, &handle.checkout_id, true).await?;
 ```
 
-Node setup: register `PoolRegistry` (from `plexspaces_elastic_pool`), then create pools via the registry or `registry.register_pool(name, pool)` before starting.
+Node setup: define the pool templates under `runtime.pools`; a scope's pool is created on its first checkout of that name (or explicitly with `create_pool`).
 
 **WASM host API**: The actor-world WIT exposes `pool-checkout`, `pool-checkin`, and `pool-get-metrics` so that Python, Go, TypeScript, and Rust WASM actors can use the same pool service. The same host also exposes shard-group helpers for deployable apps: `create-shard-group`, `bulk-update-shard-group`, `map-shard-group`, `broadcast-shard-group`, `reduce-shard-group`, `all-reduce-shard-group`, `barrier-shard-group`, `scatter-gather`, `spawn-actors`, `application-metrics-add`, `application-get-status`, and `http-fetch`. The runtime injects the framework `ActorService`, application manager, outbound HTTP client, and `ElasticPoolService` into `HostFunctions`, so the WIT surface stays a thin decorator over the core crates. Failures use WIT `result<_, actor-error>` and successful payloads are protobuf wire bytes for the generated SDK models.
 
@@ -1657,7 +1689,7 @@ let actor_ref = spawn_with_facets(&ctx, service_locator, actor_id, "webhooks", W
 
 // Send request-reply message using call_message()
 let request = call_message(json!({ "action": "deliver", "url": "https://example.com" }));
-let reply = actor_ref.ask(request, Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
 ```
 
 ### Example: Custom actor with fire-and-forget handlers (session_manager-style)
@@ -1714,6 +1746,61 @@ PlexSpaces follows the **Orleans model** for time-based operations:
 | Facet | Durability | Storage | Message Type | Use Case |
 |-------|------------|---------|--------------|----------|
 | `TimerFacet` | **Transient** (in-memory) | None | `timer_fired` | Heartbeats, timeouts, health checks |
+| `ReminderFacet` | **Durable** (persisted by the node) | Node journal storage | `ReminderFired` | Billing, SLA, scheduled tasks |
+
+**The naming convention IS the API contract:**
+- **Timer** = transient, fast, no persistence overhead, lost on crash
+- **Reminder** = durable, stored by the node, survives crashes and deactivation
+
+Every reminder is durable: there is no per-reminder persistence flag. Reminders are owned by the
+**node**, not by the facet. One reminder dispatcher per node polls the journal storage for due
+reminders of every tenant, leases each one so that several nodes sharing a database never deliver
+it twice at the same time, sends `ReminderFired` under the reminder's own tenant and namespace
+(activating the virtual actor first if it is deactivated), and then reschedules or deletes it.
+Delivery is **at least once**: a failed send is retried after its lease expires (30 s, then 60 s,
+120 s, ... up to one hour) and the reminder is deleted after 10 consecutive failed attempts; a
+handler slower than the lease can see a duplicate, so keep `ReminderFired` handlers idempotent.
+Registering a reminder wakes the dispatcher, so near-term reminders do not wait for its 1 s poll.
+The facet only registers, lists and cancels; detaching it or exiting the actor leaves the
+reminders in place (cancel them with `unregister_reminder`).
+
+```rust
+use plexspaces_journaling::{ReminderRegistration, TimerFacet};
+
+// TimerFacet - TRANSIENT (no storage required)
+let actor_service = service_locator.get_actor_service().await?;
+let timer_facet = TimerFacet::new(json!({}), 50, actor_service.clone());
+
+// ReminderFacet - DURABLE: build it from the node's facet registry, which wires it to the
+// node's journal storage and reminder dispatcher
+let registry = service_locator.get_facet_registry().await?.inner_clone();
+let reminder_facet = registry.create_facet("reminder", json!({})).await?;
+
+// Spawn actor with both facets
+let actor_ref = spawn_with_facets(
+    &ctx, sl, actor_id, "billing", BillingActor::new(),
+    vec![Box::new(timer_facet), reminder_facet]
+).await?;
+
+// Registration goes through a concrete `ReminderFacet` (actor, tenant and namespace are filled
+// in; a registration naming another actor, tenant or namespace is rejected). `interval` must be
+// > 0 and at most 315,576,000,000 s; `first_fire_time: None` fires at once.
+reminder_facet.register_reminder(ReminderRegistration {
+    reminder_name: "monthly_billing".into(),
+    interval: Some(Duration { seconds: 30 * 24 * 3600, nanos: 0 }),
+    ..Default::default()
+}).await?;
+```
+
+**When to use Timer vs Reminder:**
+
+| Use Timer (transient) | Use Reminder (durable) |
+|-----------------------|------------------------|
+| Heartbeats / health checks | Billing cycles |
+| Session timeouts | SLA enforcement |
+| Debouncing / throttling | Trial expiration |
+| High-frequency events | Scheduled reports |
+| Non-critical operations | Any operation that MUST happen |
 
 ---
 
@@ -1747,8 +1834,19 @@ The SDK provides `NodeClient` for production-grade node connectivity with health
 use plexspaces_sdk::NodeClient;
 use std::time::Duration;
 
-// Simple: Uses defaults (checks liveness, waits for readiness)
+// Simple: Uses defaults (checks liveness, waits for readiness); anonymous plaintext,
+// only for a node with auth off
 let mut node_client = NodeClient::connect("http://localhost:8000").await?;
+
+// Authenticated and encrypted: one `GrpcClientConfig` carries the bearer token and TLS/mTLS
+// settings for every channel the client opens (NodeService, SystemService probes)
+use plexspaces_sdk::GrpcClientConfig;
+let grpc = GrpcClientConfig::new()
+    .with_bearer_token(jwt)
+    .with_tls_files("certs/ca.pem", Some(("certs/client.pem", "certs/client.key")))?;
+let mut node_client = NodeClient::connect_with_grpc_config("node-1.example.com:9001", grpc).await?;
+// A token is refused over plaintext unless `.allow_insecure_transport()` (local development).
+// `ShardGroupClientGrpc::connect(addr, &grpc)` takes the same config.
 
 // Connect to multiple nodes with health checks
 let resp = node_client.connect_nodes(
@@ -1817,8 +1915,8 @@ let resp = node_client.connect_nodes_with_health_check(
 
 ### Retry Strategy (Erlang-inspired)
 
-- **Exponential Backoff**: `delay = min(initial * 2^attempt, max) + jitter`
-- **Jitter**: 0-25% of delay (prevents thundering herd)
+- **Exponential Backoff**: `delay = min(min(initial * 2^attempt, max) + jitter, max)` (the exponent is capped at 10)
+- **Jitter**: up to 25% of the delay, derived from the attempt number (deterministic, not random)
 - **Parallel Health Checks**: Uses `futures::join_all` for efficiency
 - **Graceful Degradation**: Continues with available nodes if some fail
 
@@ -1853,60 +1951,6 @@ This production-grade approach ensures:
 - ✅ Detailed error reporting (why each node failed)
 - ✅ Partial success handling (some nodes may connect while others fail)
 - ✅ Better user experience (clear error messages for troubleshooting)
-| `ReminderFacet` | **Durable** (persisted by the node) | Node journal storage | `ReminderFired` | Billing, SLA, scheduled tasks |
-
-**The naming convention IS the API contract:**
-- **Timer** = transient, fast, no persistence overhead, lost on crash
-- **Reminder** = durable, stored by the node, survives crashes and deactivation
-
-Every reminder is durable: there is no per-reminder persistence flag. Reminders are owned by the
-**node**, not by the facet. One reminder dispatcher per node polls the journal storage for due
-reminders of every tenant, leases each one so that several nodes sharing a database never deliver
-it twice at the same time, sends `ReminderFired` under the reminder's own tenant and namespace
-(activating the virtual actor first if it is deactivated), and then reschedules or deletes it.
-Delivery is **at least once**: a failed send is retried after the 30 s lease expires, and a
-handler slower than the lease can see a duplicate, so keep `ReminderFired` handlers idempotent.
-Registering a reminder wakes the dispatcher, so near-term reminders do not wait for its 1 s poll.
-The facet only registers, lists and cancels; detaching it or exiting the actor leaves the
-reminders in place (cancel them with `unregister_reminder`).
-
-```rust
-use plexspaces_journaling::{ReminderRegistration, TimerFacet};
-
-// TimerFacet - TRANSIENT (no storage required)
-let actor_service = service_locator.get_actor_service().await?;
-let timer_facet = TimerFacet::new(json!({}), 50, actor_service.clone());
-
-// ReminderFacet - DURABLE: build it from the node's facet registry, which wires it to the
-// node's journal storage and reminder dispatcher
-let registry = service_locator.get_facet_registry().await?.inner_clone();
-let reminder_facet = registry.create_facet("reminder", json!({})).await?;
-
-// Spawn actor with both facets
-let actor_ref = spawn_with_facets(
-    &ctx, sl, actor_id, "billing", BillingActor::new(),
-    vec![Box::new(timer_facet), reminder_facet]
-).await?;
-
-// Later: register through the facet (actor, tenant and namespace are filled in; a registration
-// naming another actor, tenant or namespace is rejected). `interval` must be > 0 and at most
-// 315,576,000,000 s; `first_fire_time: None` fires at once.
-reminder_facet.register_reminder(ReminderRegistration {
-    reminder_name: "monthly_billing".into(),
-    interval: Some(Duration { seconds: 30 * 24 * 3600, nanos: 0 }),
-    ..Default::default()
-}).await?;
-```
-
-**When to use Timer vs Reminder:**
-
-| Use Timer (transient) | Use Reminder (durable) |
-|-----------------------|------------------------|
-| Heartbeats / health checks | Billing cycles |
-| Session timeouts | SLA enforcement |
-| Debouncing / throttling | Trial expiration |
-| High-frequency events | Scheduled reports |
-| Non-critical operations | Any operation that MUST happen |
 
 ### Example: Workflow actor (durable workflows)
 
@@ -2025,7 +2069,7 @@ The Go SDK uses **TinyGo** to compile actors to WASM components. Actors implemen
 
 ### Leader-worker (multi-node)
 
-Same API surface as Rust/Python/TypeScript. Use when driving multi-node from a Go program (entry node HTTP URL). The `leader_worker` package is excluded from WASM builds (`//go:build !tinygo.wasm`).
+Same API surface as Rust/Python/TypeScript. Use when driving multi-node from a Go program (entry node HTTP URL). The `leader_worker` package is excluded from WASM builds (`//go:build !wasm`).
 
 ```go
 import "github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
@@ -2052,7 +2096,7 @@ Or edit `go.mod` directly:
 ```
 module github.com/your-org/your-app
 
-go 1.21
+go 1.25
 
 require github.com/bhatti/PlexSpaces/sdks/go v0.1.3
 ```
@@ -2077,7 +2121,11 @@ cargo install wasm-tools
 ```go
 package main
 
-import "github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
+import (
+    "fmt"
+
+    "github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
+)
 
 type Counter struct {
     plexspaces.BaseActor
@@ -2119,7 +2167,6 @@ wasm-tools component new counter_embedded.wasm --adapt wasi_snapshot_preview1.re
 zip -j counter.zip counter.wasm app-config.toml
 curl -X POST http://localhost:8094/api/v1/applications/deploy \
   -F "application_id=counter" \
-  -F "name=counter" \
   -F "version=1.0.0" \
   -F "app_file=@counter.zip"
 ```
@@ -2148,7 +2195,7 @@ func init() {
 }
 ```
 
-The router selects the actor by longest-prefix match on the actor ID. For example, `"chat-room-lobby:default"` matches `"chat-room"`.
+At `Init` the router selects the actor from the framework-supplied config: first an exact match of `actor_type` with a route key, then an exact match of `role`, then a route key that is a prefix of `role` (for example the role `"sensor-dc-zone-a"` matches the key `"sensor"`). With no match, `Init` returns an `ERROR: no actor registered for actor_type=... role=...` string.
 
 **Actor Definition Helpers**
 
@@ -2186,7 +2233,7 @@ Access PlexSpaces capabilities via the `Host` singleton:
 | `host.Ask(to, msgType, payload, timeoutMs)` | Request-reply |
 | `host.SelfID()` | Get own actor ID |
 | **Actor Lifecycle** | |
-| `host.Spawn(moduleRef, actorID, config)` | Create actor |
+| `host.Spawn(moduleRef, actorName, role, args)` | Create actor; returns `(actorID, error)` |
 | `host.Stop(actorID)` | Terminate actor |
 | `host.Link(actorID)` / `host.Unlink(actorID)` | Erlang-style linking |
 | `host.Monitor(actorID)` / `host.Demonitor(ref)` | Unidirectional monitoring |
@@ -2200,8 +2247,8 @@ Access PlexSpaces capabilities via the `Host` singleton:
 | `host.KV().PutWithTTL(key, value, ttl)` / `host.KV().GetTTL(key)` | TTL operations |
 | `host.KV().CAS(key, expected, new)` / `host.KV().Increment(key, n)` | Atomic operations |
 | `host.KV().MultiGet(keys)` / `host.KV().MultiPut(entries)` | Batch operations |
-| `host.KVGetJSON(key, &dest)` | Deserialize a JSON value from KV. Returns `(bool, error)` — false when missing. |
-| `host.KVPutJSON(key, value)` | Serialize a value to JSON and store it. Returns `error`. |
+| `host.KV().GetJSON(key, &dest)` | Deserialize a JSON value from KV. Returns `(bool, error)` — false when missing. In WASM builds `dest` must be `*string`/`*[]byte` (raw JSON) or implement `UnmarshalJSON` (decode with the `WasmJSON*` helpers); other types return an error. |
+| `host.KV().PutJSON(key, value)` | Serialize a value to JSON and store it. Returns `error`. |
 | **Durable Alarms** | |
 | `host.Alarm().Set(ts_ms)` / `host.Alarm().SetIn(delay_ms)` | Schedule alarm (absolute / relative) |
 | `host.Alarm().Get()` / `host.Alarm().Delete()` | Read or cancel pending alarm |
@@ -2251,7 +2298,7 @@ func marshal(v any) string {
     return plexspaces.SafeMarshal(v)  // safe for float64 and nested maps
 }
 
-// Float64 values and nested maps now work safely:
+// Float64 values and nested maps marshal safely:
 return marshal(map[string]any{
     "granularity_ratio": 2.8,      // float64 ✅
     "results": []map[string]any{   // nested via []map[string]any ✅
@@ -2261,7 +2308,7 @@ return marshal(map[string]any{
 })
 ```
 
-`SafeMarshal` handles: `nil`, `bool`, `int`/`int32`/`int64`, `uint`/`uint32`/`uint64`, `float32`/`float64`, `string`, `map[string]any`, `[]any`, `[]map[string]any`, `[]string`, `[]int`, `[]int64`, `[]float64`, `map[string]string`. For other types it falls back to `encoding/json`.
+`SafeMarshal` handles: `nil`, `bool`, `int`/`int32`/`int64`, `uint`/`uint32`/`uint64`, `float32`/`float64`, `string`, `map[string]any`, `[]any`, `[]map[string]any`, `[]string`, `[]int`, `[]int64`, `[]float64`, `map[string]string`. For other types the native build falls back to `encoding/json`; the WASM build (which must not link `encoding/json`) writes `null`. Map keys are written unsorted.
 
 **SDK parity**: Python actors use `json.dumps` (CPython runtime, no TinyGo bugs). TypeScript actors use `JSON.stringify`. Rust actors use `serde_json`. These do not have TinyGo's broken `strconv.genericFtoa` or `fmtsort.Sort` paths — `SafeMarshal` is a Go/TinyGo-only helper.
 

@@ -19,7 +19,7 @@
 //! gRPC service implementation for SchedulingService.
 
 use crate::capacity_tracker::CapacityTracker;
-use crate::state_store::{RequestAlreadyExists, SchedulingStateStore};
+use crate::state_store::{SchedulingStateStore, SchedulingStoreError};
 use plexspaces_actor::{AuthenticatedNodeCall, NodeCallKind, RequestContext, RequestContextExt};
 use plexspaces_channel::Channel;
 use plexspaces_proto::{
@@ -37,6 +37,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 use tonic::{Request, Response, Status};
+
+/// `INTERNAL` with a fixed text naming the `operation`; the error goes to the log only.
+///
+/// Design decision: a store or runtime error can carry SQL, file paths, table names or another
+/// tenant's names, so it never reaches the caller. Rejected: rendering the error into the
+/// status "for debugging" (the log has it with the request's span).
+pub fn internal_failure(operation: &str, error: &dyn std::fmt::Display) -> Status {
+    tracing::error!(%error, operation, "service operation failed");
+    Status::internal(format!("{operation} failed"))
+}
 
 /// SchedulingService gRPC implementation
 pub struct SchedulingServiceImpl {
@@ -114,7 +124,7 @@ impl SchedulingServiceImpl {
         let mut payload = Vec::new();
         scheduling_request
             .encode(&mut payload)
-            .map_err(|e| Status::internal(format!("Failed to encode request: {}", e)))?;
+            .map_err(|e| internal_failure("encode scheduling request", &e))?;
 
         let channel_msg = Message {
             id: ulid::Ulid::new().to_string(),
@@ -140,7 +150,7 @@ impl SchedulingServiceImpl {
         self.request_channel
             .publish(channel_msg)
             .await
-            .map_err(|e| Status::internal(format!("Failed to publish request: {}", e)))?;
+            .map_err(|e| internal_failure("publish scheduling request", &e))?;
         Ok(())
     }
 }
@@ -179,19 +189,18 @@ impl SchedulingService for SchedulingServiceImpl {
             actor_id: String::new(),
             error_message: String::new(),
             created_at: Some(prost_types::Timestamp::from(SystemTime::now())),
-            scheduled_at: None,
-            completed_at: None,
+            ..Default::default()
         };
 
         // Store request in state store (PENDING)
         self.state_store
             .store_request(&ctx, scheduling_request.clone())
             .await
-            .map_err(|e| match e.downcast_ref::<RequestAlreadyExists>() {
+            .map_err(|e| match e {
                 // The id is unique per tenant and namespace; the answer names the caller's own id
                 // only, never backend text, and another tenant's id is never a duplicate.
-                Some(duplicate) => Status::already_exists(duplicate.to_string()),
-                None => Status::internal(format!("Failed to store request: {}", e)),
+                SchedulingStoreError::AlreadyExists(message) => Status::already_exists(message),
+                other => internal_failure("store scheduling request", &other),
             })?;
 
         self.publish_request(&scheduling_request).await?;
@@ -221,7 +230,7 @@ impl SchedulingService for SchedulingServiceImpl {
             .state_store
             .get_request(&ctx, &req.request_id)
             .await
-            .map_err(|e| Status::internal(format!("Failed to get request: {}", e)))?
+            .map_err(|e| internal_failure("read scheduling request", &e))?
             .ok_or_else(|| {
                 Status::not_found(format!("Scheduling request {} not found", req.request_id))
             })?;
@@ -244,7 +253,7 @@ impl SchedulingService for SchedulingServiceImpl {
             .capacity_tracker
             .get_node_capacity(&ctx, &req.node_id)
             .await
-            .map_err(|e| Status::internal(format!("Failed to get node capacity: {}", e)))?
+            .map_err(|e| internal_failure("read node capacity", &e))?
             .ok_or_else(|| Status::not_found(format!("Node {} not found", req.node_id)))?;
 
         Ok(Response::new(GetNodeCapacityResponse {
@@ -272,7 +281,7 @@ impl SchedulingService for SchedulingServiceImpl {
             .capacity_tracker
             .list_node_capacities(&ctx, label_filter.as_ref(), None)
             .await
-            .map_err(|e| Status::internal(format!("Failed to list node capacities: {}", e)))?;
+            .map_err(|e| internal_failure("list node capacities", &e))?;
 
         // Convert to NodeCapacityEntry format
         let entries: Vec<NodeCapacityEntry> = capacities
@@ -283,25 +292,105 @@ impl SchedulingService for SchedulingServiceImpl {
             })
             .collect();
 
-        // TODO: Apply pagination (for now, return all results)
-        // In the future, we should paginate based on req.page
-
-        let total_count = entries.len();
+        let (capacities, page) = page_capacities(entries, req.page)?;
         Ok(Response::new(ListNodeCapacitiesResponse {
             request_id: req.request_id.clone(),
-            capacities: entries,
-            page: req.page.map(|_pr| {
-                // Create a simple page response (no next page for now)
-                plexspaces_proto::common::v1::PageResponse {
-                    request_id: ulid::Ulid::new().to_string(),
-                    total_size: total_count as i32,
-                    total_size_known: true,
-                    offset: 0,
-                    limit: total_count as i32,
-                    has_next: false,
-                }
-            }),
+            capacities,
+            page: Some(page),
         }))
+    }
+}
+
+/// The requested window of `entries` in node-id order, with its page info. An unset page is
+/// the default page, so the answer is bounded however many nodes are registered.
+// Decision: the tracker hands back a map, so the order is fixed here (by node id) rather than
+// in the tracker: an offset only means something against one stable order.
+fn page_capacities(
+    mut entries: Vec<NodeCapacityEntry>,
+    page: Option<plexspaces_proto::common::v1::PageRequest>,
+) -> Result<(Vec<NodeCapacityEntry>, plexspaces_proto::common::v1::PageResponse), Status> {
+    let page = page.unwrap_or_default();
+    let (offset, limit) = plexspaces_common::paging::page_window(page.offset, page.limit)
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+    entries.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+    let total = entries.len();
+    let window: Vec<NodeCapacityEntry> = entries.into_iter().skip(offset).take(limit).collect();
+    let info = plexspaces_proto::common::v1::PageResponse {
+        request_id: page.request_id,
+        total_size: i32::try_from(total).unwrap_or(i32::MAX),
+        total_size_known: true,
+        offset: i32::try_from(offset).unwrap_or(i32::MAX),
+        limit: i32::try_from(limit).unwrap_or(i32::MAX),
+        has_next: offset.saturating_add(window.len()) < total,
+    };
+    Ok((window, info))
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+
+    fn entries(count: usize) -> Vec<NodeCapacityEntry> {
+        // Unsorted on purpose: a page must not depend on the map order of the tracker.
+        (0..count)
+            .rev()
+            .map(|i| NodeCapacityEntry { node_id: format!("node-{i:03}"), capacity: None })
+            .collect()
+    }
+
+    fn page(offset: i32, limit: i32) -> Option<plexspaces_proto::common::v1::PageRequest> {
+        Some(plexspaces_proto::common::v1::PageRequest {
+            offset,
+            limit,
+            ..Default::default()
+        })
+    }
+
+    fn ids(entries: &[NodeCapacityEntry]) -> Vec<&str> {
+        entries.iter().map(|e| e.node_id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_page_is_a_window_of_the_node_id_order() {
+        let (window, info) = page_capacities(entries(5), page(1, 2)).unwrap();
+
+        assert_eq!(ids(&window), ["node-001", "node-002"]);
+        assert_eq!((info.total_size, info.offset, info.limit), (5, 1, 2));
+        assert!(info.has_next);
+    }
+
+    #[test]
+    fn the_last_page_has_no_next() {
+        let (window, info) = page_capacities(entries(5), page(4, 2)).unwrap();
+
+        assert_eq!(ids(&window), ["node-004"]);
+        assert!(!info.has_next);
+    }
+
+    #[test]
+    fn no_page_request_serves_the_default_page_size() {
+        let count = plexspaces_common::paging::DEFAULT_PAGE_SIZE + 5;
+        let (window, info) = page_capacities(entries(count), None).unwrap();
+
+        assert_eq!(window.len(), plexspaces_common::paging::DEFAULT_PAGE_SIZE);
+        assert_eq!(info.total_size as usize, count);
+        assert!(info.has_next);
+    }
+
+    #[test]
+    fn an_offset_past_the_end_is_an_empty_page() {
+        let (window, info) = page_capacities(entries(3), page(10, 2)).unwrap();
+
+        assert!(window.is_empty());
+        assert!(!info.has_next);
+    }
+
+    #[test]
+    fn a_negative_offset_or_limit_is_invalid_argument() {
+        for bad in [page(-1, 2), page(0, -2)] {
+            let status = page_capacities(entries(3), bad).unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        }
     }
 }
 
@@ -323,7 +412,11 @@ mod tests {
         Arc<SqliteSchedulingStateStore>,
         Arc<InMemoryChannel>,
     ) {
-        let state_store = Arc::new(SqliteSchedulingStateStore::new(":memory:").await.unwrap());
+        let state_store = Arc::new(
+            SqliteSchedulingStateStore::new(":memory:", Arc::new(plexspaces_common::SystemClock))
+                .await
+                .unwrap(),
+        );
         let repo = Arc::new(
             SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
                 .await
@@ -479,6 +572,7 @@ mod tests {
             created_at: Some(prost_types::Timestamp::from(SystemTime::now())),
             scheduled_at: Some(prost_types::Timestamp::from(SystemTime::now())),
             completed_at: Some(prost_types::Timestamp::from(SystemTime::now())),
+            ..Default::default()
         }
     }
 

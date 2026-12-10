@@ -387,6 +387,9 @@ mod tests {
             })
             .await;
 
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(FacetError::InvalidConfig(m)) if m == "Maximum subscribers (2) reached"
+        ));
     }
 }

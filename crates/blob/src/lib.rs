@@ -58,9 +58,12 @@ pub use repository::BlobRepository;
 #[cfg(feature = "ddb-backend")]
 pub use repository::DynamoDBBlobRepository;
 pub use repository::ListFilters;
-pub use service::{BlobService, UploadBlobParams};
+pub use plexspaces_common::blob::{
+    BlobServiceError, BlobServiceTrait, UploadBlobParams,
+};
+pub use service::BlobService;
 
 #[cfg(feature = "server")]
 pub use server::grpc::BlobServiceImpl;
 #[cfg(feature = "server")]
-pub use server::http_axum::create_blob_router;
+pub use server::http_axum::{create_blob_router, BLOB_HTTP_ROUTES};

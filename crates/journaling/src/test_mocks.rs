@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::Message;
 use plexspaces_service_traits::{
-    ActorFactory, ActorId, ActorRef, ActorService, ActorStateChecker, MessageSender,
+    ActorFactory, ActorId, SpawnedActorRef, ActorService, ActorStateChecker, MessageSender,
 };
 use std::sync::Arc;
 
@@ -42,7 +42,7 @@ impl ActorService for MockActorService {
         &self,
         _ctx: &RequestContext,
         _spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
-    ) -> Result<ActorRef, BoxError> {
+    ) -> Result<SpawnedActorRef, BoxError> {
         Err("spawn_actor not implemented for tests".into())
     }
 
@@ -51,7 +51,7 @@ impl ActorService for MockActorService {
         _ctx: &RequestContext,
         _actor_id: &str,
         _message: Message,
-    ) -> Result<String, BoxError> {
+    ) -> Result<String, plexspaces_service_traits::ActorSendError> {
         Ok("message-id".to_string())
     }
 }
@@ -71,7 +71,11 @@ pub(crate) struct MockActorFactory;
 
 #[async_trait]
 impl ActorFactory for MockActorFactory {
-    async fn activate_virtual_actor(&self, _ctx: &RequestContext, _actor_id: &ActorId) -> Result<(), BoxError> {
+    async fn activate_virtual_actor(
+        &self,
+        _ctx: &RequestContext,
+        _actor_id: &ActorId,
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
         Ok(())
     }
 
@@ -80,11 +84,15 @@ impl ActorFactory for MockActorFactory {
         _ctx: &RequestContext,
         _spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
         _facets: Vec<Box<dyn plexspaces_facet::Facet>>,
-    ) -> Result<Arc<dyn MessageSender>, BoxError> {
+    ) -> Result<Arc<dyn MessageSender>, plexspaces_service_traits::ActorFactoryError> {
         Err("spawn_actor not implemented for tests".into())
     }
 
-    async fn stop_actor(&self, _ctx: &RequestContext, _actor_id: &ActorId) -> Result<(), BoxError> {
+    async fn stop_actor(
+        &self,
+        _ctx: &RequestContext,
+        _actor_id: &ActorId,
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
         Ok(())
     }
 }

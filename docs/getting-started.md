@@ -9,7 +9,7 @@ This guide will help you get started with PlexSpaces in minutes. You'll learn ho
 
 ## Prerequisites
 
-- **Rust 1.70+**: [Install Rust](https://www.rust-lang.org/tools/install)
+- **Rust 1.93** (pinned in `rust-toolchain.toml`; rustup installs it on first build): [Install Rust](https://www.rust-lang.org/tools/install)
 - **Python 3.8+** with venv: Required for test JWT generation (ES256 signing)
   ```bash
   python3 -m venv ~/venv
@@ -58,10 +58,10 @@ See [SDK Guide](sdk.md#installing-sdks) for full details and [GitHub releases](h
 
 ```bash
 # Pull the latest image
-docker pull plexspaces/node:latest
+docker pull plexobject/plexspaces:latest
 
-# Run a single node
-docker run -p 8080:8080 plexspaces/node:latest
+# Run a single node (gRPC and HTTP share port 8000; the image defaults to PLEXSPACES_DISABLE_AUTH=1)
+docker run -p 8000:8000 plexobject/plexspaces:latest
 ```
 
 ### Build from Source
@@ -90,16 +90,17 @@ PlexSpaces supports three authentication methods that all produce the same downs
 | Method | Use Case | Format |
 |--------|----------|--------|
 | **OIDC/OAuth** | Browser-based dashboard login | Session JWT in HttpOnly cookie |
-| **API Tokens** | CI/CD, scripts, SDKs | `psx_<64 hex>` as Bearer token |
+| **API Tokens** | CI/CD, scripts, SDKs | Revocable signed JWT (with a `jti`) as Bearer token |
 | **Node token** | Node-to-node gRPC | Short-lived JWT signed with the cluster key, sent over TLS |
 
 ### Quick Start (Development)
 
-For local development, disable auth:
+For local development, disable auth. A node without auth refuses a non-loopback listen address
+unless `PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1` is also set, so listen on loopback:
 
 ```bash
 export PLEXSPACES_DISABLE_AUTH=1
-cargo run -p plexspaces-cli -- start --node-id dev-node --listen-addr 0.0.0.0:8091
+cargo run -p plexspaces-cli -- start --node-id dev-node --listen-addr 127.0.0.1:8091
 ```
 
 ### Quick Start (OAuth/OIDC)
@@ -116,14 +117,15 @@ export PLEXSPACES_JWT_PRIVATE_KEY_FILE="./certs/jwt-es256.pem"
 ```
 
 ```yaml
-security:
-  oidc:
-    enabled: true
-    discovery_url: "https://accounts.google.com/.well-known/openid-configuration"
-    redirect_uri: "http://localhost:8091/api/v1/auth/oidc/callback"
-    scopes: ["openid", "email", "profile"]
-    tenant_claim: "hd"
-    default_tenant_id: "default"
+runtime:
+  security:
+    oidc:
+      enabled: true
+      discovery_url: "https://accounts.google.com/.well-known/openid-configuration"
+      redirect_uri: "http://localhost:8091/api/v1/auth/oidc/callback"
+      scopes: ["openid", "email", "profile"]
+      tenant_claim: "hd"
+      default_tenant_id: "acme"   # "default" is reserved when auth is on
 ```
 
 4. Start the node and visit `http://localhost:8091/api/v1/auth/oidc/login`.
@@ -135,14 +137,16 @@ After logging in (or with auth disabled), create a long-lived token:
 ```bash
 curl -X POST http://localhost:8091/api/v1/auth/tokens \
   -H "Content-Type: application/json" \
-  -d '{"name": "my-script", "scopes": ["read","write"], "ttl_seconds": 7776000}'
-# → {"plaintext": "psx_...", "token": {...}}
+  -d '{"name": "my-script", "scopes": ["read","write"], "namespaces": ["default"], "ttl_seconds": 7776000}'
+# → {"token_id": "...", "name": "my-script", "scopes": [...], "namespaces": [...], "token": "<jwt>", "expires_at": ...}
 ```
 
-Use it for all subsequent API calls:
+A token without `namespaces` reaches no namespace. With authentication on, add
+`-H "Authorization: Bearer $TOKEN"` to the call above (a session or an existing token). Use the
+returned `token` for all subsequent API calls:
 
 ```bash
-curl -H "Authorization: Bearer psx_..." http://localhost:8091/api/v1/auth/users
+curl -H "Authorization: Bearer <jwt>" http://localhost:8091/api/v1/auth/users
 ```
 
 See the full [Security Guide](security.md) for detailed configuration, provider examples, and testing instructions.
@@ -163,7 +167,7 @@ The [PlexSpaces Rust SDK](sdk.md#rust-sdk) provides decorator-style annotations 
 use plexspaces_node::NodeBuilder;
 use plexspaces_sdk::{
     gen_server_actor, plexspaces_handlers, handler,
-    RequestContext,
+    RequestContext, RequestContextExt,
     spawn_with_facets, call_message, json,
 };
 use std::time::Duration;
@@ -234,12 +238,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Send messages using SDK message helpers
     // call_message() creates a message with "call" semantics for ask()
     let increment_msg = call_message(json!({ "action": "increment", "amount": 5 }));
-    let reply = actor_ref.ask(increment_msg, Duration::from_secs(5)).await?;
+    let reply = actor_ref.ask(&ctx, increment_msg, Duration::from_secs(5)).await?;
     let result: serde_json::Value = serde_json::from_slice(&reply.payload)?;
     println!("Count after increment: {}", result["count"]);
     
     let get_msg = call_message(json!({ "action": "get" }));
-    let reply = actor_ref.ask(get_msg, Duration::from_secs(5)).await?;
+    let reply = actor_ref.ask(&ctx, get_msg, Duration::from_secs(5)).await?;
     let result: serde_json::Value = serde_json::from_slice(&reply.payload)?;
     println!("Current count: {}", result["count"]);
     
@@ -296,9 +300,8 @@ plexspaces-py build counter_actor.py -o counter_actor.wasm
 # The upload is a zip: the .wasm at the top level plus an optional app-config.toml.
 # With auth enabled add: -H "Authorization: Bearer $TOKEN"
 zip -j counter_actor.zip counter_actor.wasm app-config.toml
-curl -X POST http://localhost:8094/api/v1/applications/deploy \
+curl -X POST http://localhost:8091/api/v1/applications/deploy \
   -F "application_id=counter" \
-  -F "name=counter" \
   -F "version=1.0.0" \
   -F "app_file=@counter_actor.zip"
 ```
@@ -332,14 +335,12 @@ Actors are the fundamental unit of computation in PlexSpaces:
 An `ActorRef` is a lightweight handle to an actor:
 
 ```rust
-use plexspaces_actor::RequestContext;
+use plexspaces_actor::{RequestContext, RequestContextExt};
 
 // Caller scope (JWT / gateway / in-process tests)
 let ctx = RequestContext::new_without_auth("tenant-id".into(), "namespace".into());
 
-// Get actor reference by logical actor name
-let actor_ref = node.get_actor_ref("counter").await?;
-
+// `actor_ref` is the handle returned by spawn_with_facets() / spawn()
 // Fire-and-forget (tell)
 actor_ref.tell(&ctx, message).await?;
 
@@ -353,10 +354,10 @@ let reply = actor_ref
 
 Behaviors define how actors process messages:
 
-- **GenServerBehavior**: Erlang/OTP-style request/reply
-- **GenFSMBehavior**: Finite state machine
+- **GenServer**: Erlang/OTP-style request/reply
+- **GenStateMachineBehavior**: Finite state machine
 - **GenEventBehavior**: Event-driven processing
-- **WorkflowBehavior**: Durable workflow orchestration
+- **Workflow**: Durable workflow orchestration
 
 ### Facets
 
@@ -390,7 +391,7 @@ Facets add dynamic capabilities to actors:
 use plexspaces_sdk::{
     gen_server_actor, plexspaces_handlers, handler,
     spawn_with_storage, DurabilityFacet, SqliteJournalStorage,
-    RequestContext, json,
+    RequestContext, RequestContextExt, json,
 };
 use std::sync::Arc;
 
@@ -433,7 +434,7 @@ let actor_ref = spawn_with_storage(
 use plexspaces_sdk::{
     gen_server_actor, plexspaces_handlers, handler,
     spawn, VirtualActorFacet,
-    RequestContext, json,
+    RequestContext, RequestContextExt, json,
 };
 
 // Define virtual actor with facets annotation
@@ -474,7 +475,7 @@ let actor_ref = spawn(
 use plexspaces_sdk::{
     workflow_actor, plexspaces_handlers, run_handler, signal_handler, query_handler,
     spawn_workflow_actor, WorkflowRef,
-    RequestContext, json,
+    RequestContext, RequestContextExt, json,
 };
 
 // Define workflow actor with annotations
@@ -555,13 +556,13 @@ let workflow: WorkflowRef = spawn_workflow_actor(
 ).await?;
 
 // Run workflow
-let result = workflow.run(&json!({ "order_id": "ORD-123" })).await?;
+let result: serde_json::Value = workflow.run(&ctx, &json!({ "order_id": "ORD-123" })).await?;
 
 // Query status
-let status: serde_json::Value = workflow.query("status").await?;
+let status: serde_json::Value = workflow.query(&ctx, "status").await?;
 
 // Send signal
-workflow.signal("cancel", &json!({})).await?;
+workflow.signal(&ctx, "cancel", &json!({})).await?;
 ```
 
 ## Troubleshooting
@@ -630,7 +631,7 @@ See [SDK Documentation](sdk.md#node-connectivity-health-aware-connection) for he
 
 If you encounter build errors:
 
-1. Ensure Rust 1.70+ is installed: `rustc --version`
+1. Ensure the pinned toolchain (1.93.0, `rust-toolchain.toml`) is installed: `rustc --version`
 2. Update dependencies: `cargo update`
 3. Clean and rebuild: `cargo clean && cargo build`
 

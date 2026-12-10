@@ -5,7 +5,7 @@
 
 use plexspaces_firecracker::{
     health::{HealthStatus, VmHealthMonitor},
-    ApplicationDeployment, FirecrackerVm, VmConfig, VmState,
+    ApplicationDeployment, FirecrackerError, FirecrackerVm, VmConfig, VmState,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +39,10 @@ async fn test_vm_create_invalid_config_zero_vcpu() {
     };
 
     let result = FirecrackerVm::create(config).await;
-    assert!(result.is_err());
+    assert!(matches!(
+        result.unwrap_err(),
+        FirecrackerError::ConfigurationError(_)
+    ));
 }
 
 #[tokio::test]
@@ -52,7 +55,10 @@ async fn test_vm_create_invalid_config_low_memory() {
     };
 
     let result = FirecrackerVm::create(config).await;
-    assert!(result.is_err());
+    assert!(matches!(
+        result.unwrap_err(),
+        FirecrackerError::ConfigurationError(_)
+    ));
 }
 
 #[tokio::test]
@@ -69,15 +75,24 @@ async fn test_vm_operations_invalid_state() {
 
     // Cannot boot before starting Firecracker
     let result = vm.boot().await;
-    assert!(result.is_err());
+    assert!(matches!(
+        result.unwrap_err(),
+        FirecrackerError::VmOperationFailed(_)
+    ));
 
     // Cannot pause in Created state
     let result = vm.pause().await;
-    assert!(result.is_err());
+    assert!(matches!(
+        result.unwrap_err(),
+        FirecrackerError::VmOperationFailed(_)
+    ));
 
     // Cannot resume in Created state
     let result = vm.resume().await;
-    assert!(result.is_err());
+    assert!(matches!(
+        result.unwrap_err(),
+        FirecrackerError::VmOperationFailed(_)
+    ));
 }
 
 #[tokio::test]
@@ -134,7 +149,10 @@ async fn test_application_deployment_builder() {
 async fn test_application_deployment_requires_config() {
     let deployment = ApplicationDeployment::new("test-app");
     let result = deployment.deploy().await;
-    assert!(result.is_err());
+    assert!(matches!(
+        result.unwrap_err(),
+        FirecrackerError::ConfigurationError(_)
+    ));
 }
 
 #[tokio::test]

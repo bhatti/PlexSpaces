@@ -212,7 +212,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // The plain resume: this single-process CLI is the only caller (no
                         // claim, no heartbeat). It is not safe next to another resume of the
                         // same execution; `recovery.rs` shows the multi-node-safe variant.
-                        WorkflowExecutor::execute_from_state(&storage, &ctx, exec_id).await?;
+                        let executor = WorkflowExecutor::new(
+                            storage.clone(),
+                            Arc::new(plexspaces_workflow::simulated::SimulatedStepDispatcher),
+                        );
+                        executor.execute_from_state(&ctx, exec_id).await?;
                         metrics_tracker.end_coordinate();
 
                         info!("✓ Workflow resumed and completed");

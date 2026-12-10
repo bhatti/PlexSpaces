@@ -33,12 +33,13 @@ pub struct WasmRuntime {
     engine: Engine,                                       // shared wasmtime engine
     module_cache: Arc<RwLock<ModuleCache>>,               // LRU cache of compiled modules, by hash
     compile_gates: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>, // one compilation per hash at a time
-    global_reinstantiation_semaphore: Option<Arc<Semaphore>>, // component-model feature: caps concurrent (re)instantiations
+    instantiation_cap: Arc<Semaphore>,                    // caps concurrent (re)instantiations; not held during guest init()
+    linkers: Arc<HostLinkers>,                            // host surface linked once per engine, reused by every instance
     outbox_scopes: Arc<OutboxScopes>,                     // outbox state per (tenant, namespace)
 }
 ```
 
-`InstancePool` is a separate type that callers can build; the runtime does not own one.
+`WasmRuntime` links the host surface once per engine (`HostLinkers`) and every instance reuses it; each actor still gets a fresh instance.
 
 ### HostFunctions
 
@@ -69,7 +70,6 @@ pub struct ResourceLimits {
     pub max_fuel: u64,
     pub max_execution_time: Option<Duration>, // not enforced; fuel bounds guest CPU
     pub max_table_elements: u32,
-    pub max_pooled_instances: u32,            // only used by the unused InstancePool
 }
 ```
 
@@ -96,7 +96,10 @@ let config = WasmConfig {
     },
     // Links `host-http.http-fetch` may use: the ones the application declares in
     // `required_service_links`. The default is none.
-    allowed_service_links: ["payments-api".to_string()].into_iter().collect(),
+    grant: plexspaces_common::AppGrant {
+        allowed_service_links: ["payments-api".to_string()].into_iter().collect(),
+        ..Default::default()
+    },
     ..Default::default()
 };
 
@@ -187,12 +190,16 @@ namespaces. Messages a guest sends (`send`, `ask`, `forward`, timers, process-gr
 shard-group calls) always carry the actor's own id as the sender: a sender id in a guest request
 is overwritten, and `forward`'s `original-sender` is not used as the sender.
 
+## Namespace grant of host calls
+
+`WasmConfig.grant` (a `plexspaces_common::AppGrant`) replaces the positional service-link set: it reaches `WasmInstance::new` and `HostFunctions::with_grant`. `HostFunctions::request_context`, the simple host's `make_context` and the component host's registry context are all `RequestContext::deployed_code(tenant, namespace, extras)`: restricted (`auth_enabled` true, not admin, not internal) to the application's namespace plus the declared `allowed_namespaces`, so process groups, channels and derived contexts refuse any other namespace. See [Security](../../docs/security.md#namespaces-confine-api-callers-and-deployed-code).
+
 ## Outbound HTTP (`host-http.http-fetch`)
 
 The guest names a service link, never a URL. Links are node-wide and carry the operator's
 credentials, so an actor may only use the links its application declares in
 `ApplicationSpec.required_service_links`; the application passes them in
-`WasmConfig::allowed_service_links`. An undeclared link, or any link when the application declares
+`WasmConfig::grant.allowed_service_links`. An undeclared link, or any link when the application declares
 none, is refused with `service link '<name>' is not declared by this application` before any
 network call. The client (`plexspaces-http-client`) additionally refuses guest headers that the
 host controls (`Host`, `Authorization`, the link's own headers, `Connection`,
@@ -229,7 +236,7 @@ Guest dispatches go through one AIMD concurrency limiter per tenant/namespace
 evicted first). `RESOURCE_EXHAUSTED` from the target halves the limit and is retried with
 exponential backoff (`RetryPolicy`, default 3 retries); a saturated limiter is waited on with the
 same backoff; every other delivery error is permanent: the message is rejected without retry and
-without changing the limit. Pooled instances have no tenant and cannot dispatch.
+without changing the limit.
 
 Metrics, all labelled with `tenant_id` and `namespace` only:
 
@@ -254,7 +261,7 @@ Tests follow the rules in [Testing](../../docs/testing.md#test-rules):
   `tests/suite/{reinstantiation_lock_tests,reinstantiation_tests,wasm_reentrance_safety_tests,
   wasm_component_integration}.rs` have no skip path: instantiation and message errors and
   timeouts fail the test. The calculator reports metrics through the host, so those tests
-  install a test-local `MessageSender` that accepts `merge_application_metrics`.
+  install a test-local `GuestMessageSender` that accepts `merge_application_metrics`.
 - Concurrency tests assert observable results (every request gets the sum of its own operands,
   no Wasmtime concurrent-limit error), not elapsed time.
 - "Nothing woke the service" checks poll `Notify::notified()` once with `now_or_never`, not a 1 ms

@@ -21,7 +21,7 @@
 use std::time::Duration;
 
 use super::registry::NodeRegistry;
-use super::swim::SwimConfig;
+use super::swim::SwimRuntimeConfig;
 
 /// Default cache TTL in seconds
 pub(super) const DEFAULT_CACHE_TTL_SECONDS: u64 = 60;
@@ -40,13 +40,13 @@ pub(super) const DEFAULT_ACTIVE_NODE_WINDOW: Duration = Duration::from_secs(24 *
 
 /// NodeRegistry configuration
 #[derive(Debug, Clone)]
-pub struct NodeRegistryConfig {
+pub struct NodeRegistryRuntimeConfig {
     /// Cache TTL for node entries
     pub cache_ttl: Duration,
     /// Enable SWIM gossip protocol
     pub gossip_enabled: bool,
     /// SWIM protocol configuration
-    pub swim_config: SwimConfig,
+    pub swim_config: SwimRuntimeConfig,
     /// Use shared database as source of truth
     pub use_shared_db: bool,
     /// DB operation backoff base delay
@@ -55,18 +55,18 @@ pub struct NodeRegistryConfig {
     pub db_backoff_cap: Duration,
     /// DB operation max retry attempts
     pub db_max_attempts: u32,
-    /// Anti-entropy sync with DB interval
+    /// Database sync interval
     pub db_sync_interval: Duration,
     /// Maximum age for registrations considered active
     pub active_node_window: Duration,
 }
 
-impl Default for NodeRegistryConfig {
+impl Default for NodeRegistryRuntimeConfig {
     fn default() -> Self {
         Self {
             cache_ttl: Duration::from_secs(DEFAULT_CACHE_TTL_SECONDS),
             gossip_enabled: true,
-            swim_config: SwimConfig::default(),
+            swim_config: SwimRuntimeConfig::default(),
             use_shared_db: false,
             db_backoff_base: Duration::from_millis(100),
             db_backoff_cap: Duration::from_secs(30),
@@ -78,14 +78,14 @@ impl Default for NodeRegistryConfig {
 }
 
 impl NodeRegistry {
-    /// Create NodeRegistryConfig from proto config
+    /// Create the runtime config from the proto config
     ///
-    /// Maps proto NodeRegistryConfig to internal NodeRegistryConfig struct.
+    /// Maps the proto `NodeRegistryConfig` to the runtime struct.
     /// Uses default values for any fields not specified.
     pub fn config_from_proto(
         proto_config: Option<&plexspaces_proto::node::v1::NodeRegistryConfig>,
-    ) -> NodeRegistryConfig {
-        let mut config = NodeRegistryConfig::default();
+    ) -> NodeRegistryRuntimeConfig {
+        let mut config = NodeRegistryRuntimeConfig::default();
 
         if let Some(proto) = proto_config {
             // Cache configuration
@@ -122,7 +122,7 @@ impl NodeRegistry {
 
     /// Applies the proto's DB backoff settings; unset or zero values keep the defaults.
     fn apply_db_backoff(
-        config: &mut NodeRegistryConfig,
+        config: &mut NodeRegistryRuntimeConfig,
         backoff: Option<&plexspaces_proto::common::v1::RetryPolicy>,
     ) {
         let Some(backoff_proto) = backoff else {
@@ -145,9 +145,9 @@ impl NodeRegistry {
         }
     }
 
-    /// Create SwimConfig from proto config
-    pub(super) fn swim_config_from_proto(proto: &plexspaces_proto::node::v1::SwimConfig) -> SwimConfig {
-        let mut config = SwimConfig::default();
+    /// Create SwimRuntimeConfig from proto config
+    pub(super) fn swim_config_from_proto(proto: &plexspaces_proto::node::v1::SwimConfig) -> SwimRuntimeConfig {
+        let mut config = SwimRuntimeConfig::default();
 
         if proto.protocol_period_ms > 0 {
             config.protocol_period = Duration::from_millis(proto.protocol_period_ms as u64);
@@ -176,10 +176,6 @@ impl NodeRegistry {
         }
         if proto.broadcast_limit > 0 {
             config.broadcast_limit = proto.broadcast_limit;
-        }
-        if proto.anti_entropy_interval_seconds > 0 {
-            config.anti_entropy_interval =
-                Duration::from_secs(proto.anti_entropy_interval_seconds as u64);
         }
 
         config

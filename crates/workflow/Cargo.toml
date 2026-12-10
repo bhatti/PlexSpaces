@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Simple, durable workflow orchestration for PlexSpaces"
-repository = "https://github.com/bhatti/plexspaces"
+repository = "https://github.com/bhatti/PlexSpaces"
 authors = ["Shahzad A. Bhatti <bhatti@plexobject.com>"]
 keywords = ["workflow", "orchestration", "actors", "durability", "step-functions"]
 categories = ["concurrency", "database"]
@@ -59,17 +59,21 @@ chrono = { workspace = true }
 metrics = { version = "0.23", optional = true }
 
 # gRPC
+# A failed local ask arrives as a `tonic::Status`; the step dispatcher classifies it by code
+tonic = { workspace = true }
 prost ={ workspace = true }
 prost-types = { workspace = true }
 
 [dev-dependencies]
+# The simulated step dispatcher, for the integration tests
+plexspaces-workflow = { path = ".", features = ["test-support"] }
 # Paused time for the wait/signal tests
 tokio = { workspace = true, features = ["test-util"] }
 plexspaces-test-utils = { workspace = true }
 async-trait = { workspace = true }
-# Test helpers for checking DynamoDB Local availability
-plexspaces-common = { path = "../common", features = ["test-helpers"] }
 
 [features]
 default = []
+# Exposes `SimulatedStepDispatcher` to dependents' tests
+test-support = []
 ddb-backend = ["aws-sdk-dynamodb", "aws-config", "metrics", "base64"]

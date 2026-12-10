@@ -91,6 +91,12 @@ pub trait MessageSender: Send + Sync + Any {
     /// Updates the local lifecycle/state handle carried by this sender when supported.
     async fn set_local_state_handle(&self, _handle: Option<Arc<dyn ActorStateHandle>>) {}
 
+    /// Returns the data messages queued in the actor's mailbox, or `None` when this sender has
+    /// no local mailbox to read (a remote actor, a test double).
+    fn queue_depth(&self) -> Option<usize> {
+        None
+    }
+
     /// Returns the creation timestamp recorded when this actor was spawned.
     fn created_at(&self) -> Option<prost_types::Timestamp> {
         None

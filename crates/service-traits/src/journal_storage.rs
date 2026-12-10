@@ -154,23 +154,12 @@ impl JournalError {
     }
 }
 
-/// Journal storage trait for backend abstraction.
+/// Journal entries of an actor: append, replay, truncate and statistics.
 ///
-/// # Purpose
-/// Provides a unified interface for journal persistence across different storage backends.
-/// All backends must implement this trait to be usable with DurabilityFacet.
-///
-/// # Tenant isolation
-/// Every method that reads, writes or deletes journal data takes the caller's
-/// [`RequestContext`] first. Its tenant and namespace scope all data: two scopes that use the
-/// same actor id never see each other's entries, checkpoints, events, reminders or statistics,
-/// and an empty tenant is rejected with [`JournalError::Configuration`]. The records themselves
-/// (`JournalEntry.actor_id`, ...) carry only the actor id; the scope comes from the context.
-///
-/// The one exception is [`query_due_reminders`](Self::query_due_reminders), the node-wide
-/// scan used by the single reminder dispatcher.
+/// Every method is scoped by the caller's [`RequestContext`] as described on
+/// [`JournalStorage`] (except where a method says otherwise).
 #[async_trait]
-pub trait JournalStorage: Send + Sync {
+pub trait JournalEntryStore: Send + Sync {
     /// Append a single journal entry and return its sequence.
     ///
     /// A `sequence` of 0 asks the storage to assign the next one for the actor, atomically
@@ -180,7 +169,7 @@ pub trait JournalStorage: Send + Sync {
     async fn append_entry(&self, ctx: &RequestContext, entry: &JournalEntry) -> JournalResult<u64>;
 
     /// Append a batch of journal entries atomically (all or none), with the same sequence
-    /// rules as [`append_entry`](Self::append_entry). Returns `(first, last, count)`.
+    /// rules as [`append_entry`](JournalEntryStore::append_entry). Returns `(first, last, count)`.
     ///
     /// DynamoDB rejects batches above 100 entries (its transaction limit).
     async fn append_batch(
@@ -196,29 +185,6 @@ pub trait JournalStorage: Send + Sync {
         actor_id: &str,
         from_sequence: u64,
     ) -> JournalResult<Vec<JournalEntry>>;
-
-    /// Get the latest checkpoint for an actor.
-    async fn get_latest_checkpoint(
-        &self,
-        ctx: &RequestContext,
-        actor_id: &str,
-    ) -> JournalResult<Checkpoint>;
-
-    /// Save a checkpoint.
-    async fn save_checkpoint(
-        &self,
-        ctx: &RequestContext,
-        checkpoint: &Checkpoint,
-    ) -> JournalResult<()>;
-
-    /// Delete all but the newest `retain` checkpoints of an actor, returning how many were
-    /// deleted (`retain` of 0 deletes every checkpoint). Backends that keep a single checkpoint per actor delete nothing.
-    async fn prune_checkpoints(
-        &self,
-        ctx: &RequestContext,
-        actor_id: &str,
-        retain: u32,
-    ) -> JournalResult<u64>;
 
     /// Truncate journal entries up to a sequence number.
     async fn truncate_to(
@@ -241,7 +207,44 @@ pub trait JournalStorage: Send + Sync {
 
     /// Flush any buffered entries to durable storage. Storage-wide, not scoped.
     async fn flush(&self) -> JournalResult<()>;
+}
 
+/// Checkpoints of an actor: save, load the latest and prune.
+///
+/// Every method is scoped by the caller's [`RequestContext`] as described on
+/// [`JournalStorage`] (except where a method says otherwise).
+#[async_trait]
+pub trait CheckpointStore: Send + Sync {
+    /// Get the latest checkpoint for an actor.
+    async fn get_latest_checkpoint(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+    ) -> JournalResult<Checkpoint>;
+
+    /// Save a checkpoint.
+    async fn save_checkpoint(
+        &self,
+        ctx: &RequestContext,
+        checkpoint: &Checkpoint,
+    ) -> JournalResult<()>;
+
+    /// Delete all but the newest `retain` checkpoints of an actor, returning how many were
+    /// deleted (`retain` of 0 deletes every checkpoint). Backends that keep a single checkpoint per actor delete nothing.
+    async fn prune_checkpoints(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        retain: u32,
+    ) -> JournalResult<u64>;
+}
+
+/// Removal of all persisted journal state of one actor or of a whole scope.
+///
+/// Every method is scoped by the caller's [`RequestContext`] as described on
+/// [`JournalStorage`] (except where a method says otherwise).
+#[async_trait]
+pub trait ScopedPurge: Send + Sync {
     /// Purge all persisted state for a single actor of the `ctx` scope.
     async fn purge_actor(&self, _ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
         Err(JournalError::Configuration(format!(
@@ -257,15 +260,20 @@ pub trait JournalStorage: Send + Sync {
             "purge_namespace is not implemented".to_string(),
         ))
     }
+}
 
-    // ==================== Event Sourcing Methods ====================
-
+/// Event log and actor history (event sourcing).
+///
+/// Every method is scoped by the caller's [`RequestContext`] as described on
+/// [`JournalStorage`] (except where a method says otherwise).
+#[async_trait]
+pub trait EventStore: Send + Sync {
     /// Append a single event to the event log; sequence rules are those of
-    /// [`append_entry`](Self::append_entry).
+    /// [`append_entry`](JournalEntryStore::append_entry).
     async fn append_event(&self, ctx: &RequestContext, event: &ActorEvent) -> JournalResult<u64>;
 
     /// Append a batch of events atomically; sequence rules are those of
-    /// [`append_batch`](Self::append_batch).
+    /// [`append_batch`](JournalEntryStore::append_batch).
     async fn append_events_batch(
         &self,
         ctx: &RequestContext,
@@ -289,6 +297,23 @@ pub trait JournalStorage: Send + Sync {
         page_request: &PageRequest,
     ) -> JournalResult<(Vec<ActorEvent>, PageResponse)>;
 
+    /// Delete one actor's events with a sequence up to and including `sequence`, returning how
+    /// many were deleted; journal entries and checkpoints are untouched. The next append
+    /// continues after the newest remaining event, so a caller that truncates through the newest
+    /// event lets its sequence be assigned again and must keep at least that one.
+    async fn truncate_events_to(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        sequence: u64,
+    ) -> JournalResult<u64>;
+
+    /// The sequence of the actor's newest event, 0 when it has none: one indexed lookup, never a
+    /// scan of the log (unlike [`get_actor_history_paginated`](EventStore::get_actor_history_paginated),
+    /// which also computes timestamps).
+    async fn last_event_sequence(&self, ctx: &RequestContext, actor_id: &str)
+        -> JournalResult<u64>;
+
     /// Get complete actor history (all events).
     async fn get_actor_history(
         &self,
@@ -303,9 +328,14 @@ pub trait JournalStorage: Send + Sync {
         actor_id: &str,
         page_request: &PageRequest,
     ) -> JournalResult<ActorHistory>;
+}
 
-    // ==================== Reminder Methods ====================
-
+/// Persisted reminders and their due-time claims.
+///
+/// Every method is scoped by the caller's [`RequestContext`] as described on
+/// [`JournalStorage`] (except where a method says otherwise).
+#[async_trait]
+pub trait ReminderStore: Send + Sync {
     /// Register a reminder (persist to storage) in the `ctx` scope.
     async fn register_reminder(
         &self,
@@ -391,4 +421,33 @@ pub trait JournalStorage: Send + Sync {
         before_time: SystemTime,
         limit: usize,
     ) -> JournalResult<Vec<ReminderState>>;
+}
+
+/// The journal storage of a node: every part of the journal in one object.
+///
+/// # Purpose
+/// Provides a unified interface for journal persistence across different storage backends.
+/// A backend implements [`JournalEntryStore`], [`CheckpointStore`], [`ScopedPurge`],
+/// [`EventStore`] and [`ReminderStore`]; this trait is their combination and is implemented
+/// for every type that has all five, so a consumer that needs everything (the
+/// `DurabilityFacet`, the service locator) holds an `Arc<dyn JournalStorage>`, and code or a
+/// test that needs one part depends on that trait alone.
+///
+/// # Tenant isolation
+/// Every method that reads, writes or deletes journal data takes the caller's
+/// [`RequestContext`] first. Its tenant and namespace scope all data: two scopes that use the
+/// same actor id never see each other's entries, checkpoints, events, reminders or statistics,
+/// and an empty tenant is rejected with [`JournalError::Configuration`]. The records themselves
+/// (`JournalEntry.actor_id`, ...) carry only the actor id; the scope comes from the context.
+///
+/// The one exception is [`ReminderStore::query_due_reminders`], the node-wide scan used by the
+/// single reminder dispatcher.
+pub trait JournalStorage:
+    JournalEntryStore + CheckpointStore + ScopedPurge + EventStore + ReminderStore
+{
+}
+
+impl<T> JournalStorage for T where
+    T: JournalEntryStore + CheckpointStore + ScopedPurge + EventStore + ReminderStore + ?Sized
+{
 }

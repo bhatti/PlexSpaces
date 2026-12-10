@@ -21,6 +21,14 @@ use plexspaces::actor::host_kv::{
     kv_put_with_ttl as raw_kv_put_with_ttl,
 };
 pub use plexspaces::actor::host_kv::{kv_delete, kv_list};
+use plexspaces::actor::host_durability::{
+    journal_append_batch as raw_journal_append_batch, journal_read as raw_journal_read,
+    JournalEvent,
+};
+pub use plexspaces::actor::host_durability::{
+    is_replaying, journal_append, journal_compact, journal_last_sequence, side_effect_lookup,
+    side_effect_record, side_effect_record_failure,
+};
 use plexspaces::actor::host_logging::{log, now_ms};
 use plexspaces::actor::host_shard::application_metrics_add;
 
@@ -265,6 +273,86 @@ pub fn alarm_get() -> Result<u64, String> {
 /// Cancel the pending durable alarm.
 pub fn alarm_delete() -> Result<(), String> {
     raw_alarm_delete()
+}
+
+// ============================================================================
+// host-durability: the actor's own event log and replay-safe side effects.
+// Host errors are returned unchanged; their text starts with a stable prefix (not-configured,
+// invalid-argument, limit-exceeded, conflict, storage, side-effect-failed, side-effect-diverged).
+// Calls with no lowering or decoding (`journal_append`, `side_effect_*`, ...) are the raw imports,
+// re-exported like `kv_delete`.
+// ============================================================================
+
+/// Append up to 100 `(event_type, data)` events atomically; returns the last sequence.
+pub fn journal_append_batch(events: &[(&str, &[u8])]) -> Result<u64, String> {
+    raw_journal_append_batch(&journal_events(events))
+}
+
+fn journal_events(events: &[(&str, &[u8])]) -> Vec<JournalEvent> {
+    events
+        .iter()
+        .map(|(event_type, data)| JournalEvent {
+            event_type: event_type.to_string(),
+            data: data.to_vec(),
+        })
+        .collect()
+}
+
+/// Events with sequence >= `from_sequence`, at most `limit` (the host caps it), decoded.
+pub fn journal_read(
+    from_sequence: u64,
+    limit: u32,
+) -> Result<plexspaces_proto::journaling::v1::JournalReadResponse, String> {
+    decode_journal_read_response(&raw_journal_read(from_sequence, limit)?)
+}
+
+fn decode_journal_read_response(
+    payload: &[u8],
+) -> Result<plexspaces_proto::journaling::v1::JournalReadResponse, String> {
+    decode_proto(payload)
+}
+
+/// Run `effect` once across replays: a journaled outcome (or failure) wins over running it.
+pub fn run_side_effect<F>(name: &str, effect: F) -> Result<Vec<u8>, String>
+where
+    F: FnOnce() -> Result<Vec<u8>, String>,
+{
+    run_side_effect_with(
+        name,
+        side_effect_lookup,
+        side_effect_record,
+        side_effect_record_failure,
+        effect,
+    )
+}
+
+// The imports are passed in because they only exist on wasm32; tests pass an in-memory journal.
+fn run_side_effect_with<L, R, X, F>(
+    name: &str,
+    lookup: L,
+    record: R,
+    record_failure: X,
+    effect: F,
+) -> Result<Vec<u8>, String>
+where
+    L: FnOnce(&str) -> Result<Option<Vec<u8>>, String>,
+    R: FnOnce(&str, &Vec<u8>) -> Result<(), String>,
+    X: FnOnce(&str, &str) -> Result<(), String>,
+    F: FnOnce() -> Result<Vec<u8>, String>,
+{
+    if let Some(journaled) = lookup(name)? {
+        return Ok(journaled);
+    }
+    match effect() {
+        Ok(outcome) => {
+            record(name, &outcome)?;
+            Ok(outcome)
+        }
+        Err(message) => {
+            record_failure(name, &message)?;
+            Err(message)
+        }
+    }
 }
 
 /// Increment a single named application metric counter by 1.
@@ -544,5 +632,142 @@ mod tests {
         let limit = 10;
         let available_seqs: Vec<i64> = (cursor + 1..=watermark).take(limit).collect();
         assert_eq!(available_seqs, vec![2, 3]);
+    }
+
+    // host-durability: the wasm imports cannot run natively, so the logic around them is
+    // tested against an in-memory journal of side effects.
+    mod durability {
+        use super::super::{decode_journal_read_response, journal_events, run_side_effect_with};
+        use plexspaces_proto::journaling::v1::{ActorEvent, JournalReadResponse};
+        use plexspaces_proto::prost_types::Timestamp;
+        use prost::Message as ProstMessage;
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+
+        #[derive(Default)]
+        struct FakeEffects {
+            journal: RefCell<HashMap<String, Result<Vec<u8>, String>>>,
+            lookup_error: Option<String>,
+            ran: Cell<u32>,
+        }
+
+        impl FakeEffects {
+            fn run(
+                &self,
+                name: &str,
+                effect: impl FnOnce() -> Result<Vec<u8>, String>,
+            ) -> Result<Vec<u8>, String> {
+                run_side_effect_with(
+                    name,
+                    |n| match (&self.lookup_error, self.journal.borrow().get(n)) {
+                        (Some(error), _) => Err(error.clone()),
+                        (None, None) => Ok(None),
+                        (None, Some(Ok(outcome))) => Ok(Some(outcome.clone())),
+                        (None, Some(Err(m))) => Err(format!("side-effect-failed: {m}")),
+                    },
+                    |n, outcome| {
+                        self.journal.borrow_mut().insert(n.to_string(), Ok(outcome.clone()));
+                        Ok(())
+                    },
+                    |n, message| {
+                        self.journal.borrow_mut().insert(n.to_string(), Err(message.to_string()));
+                        Ok(())
+                    },
+                    || {
+                        self.ran.set(self.ran.get() + 1);
+                        effect()
+                    },
+                )
+            }
+        }
+
+        fn event(sequence: u64, event_type: &str, data: &[u8]) -> ActorEvent {
+            ActorEvent {
+                id: format!("01H{sequence}"),
+                actor_id: "a//t::ns@n".into(),
+                sequence,
+                event_type: event_type.into(),
+                event_data: data.to_vec(),
+                timestamp: Some(Timestamp { seconds: 1_700_000_000, nanos: 123_000_000 }),
+                caused_by: "corr-1".into(),
+                metadata: HashMap::from([("k".to_string(), "v".to_string())]),
+            }
+        }
+
+        #[test]
+        fn journal_read_decodes_two_events_and_the_next_sequence() {
+            let page = JournalReadResponse {
+                events: vec![event(1, "a", b"x"), event(2, "b", b"")],
+                next_sequence: 3,
+            };
+            let decoded = decode_journal_read_response(&page.encode_to_vec()).expect("decode");
+            assert_eq!(decoded, page);
+        }
+
+        #[test]
+        fn journal_read_of_an_empty_page_has_no_events() {
+            let decoded = decode_journal_read_response(&[]).expect("decode");
+            assert!(decoded.events.is_empty());
+            assert_eq!(decoded.next_sequence, 0);
+        }
+
+        #[test]
+        fn journal_read_rejects_bytes_that_are_not_a_page() {
+            assert!(decode_journal_read_response(&[0xff, 0xff, 0xff]).is_err());
+        }
+
+        #[test]
+        fn append_batch_lowers_each_pair_in_order() {
+            let events = journal_events(&[("a", b"1"), ("b", b"")]);
+            let lowered: Vec<_> =
+                events.iter().map(|e| (e.event_type.as_str(), e.data.as_slice())).collect();
+            assert_eq!(lowered, vec![("a", &b"1"[..]), ("b", &b""[..])]);
+        }
+
+        #[test]
+        fn run_side_effect_runs_once_and_records_the_outcome() {
+            let fake = FakeEffects::default();
+            assert_eq!(fake.run("charge", || Ok(b"result".to_vec())), Ok(b"result".to_vec()));
+            assert_eq!(fake.ran.get(), 1);
+            assert_eq!(fake.journal.borrow()["charge"], Ok(b"result".to_vec()));
+        }
+
+        #[test]
+        fn run_side_effect_replayed_success_skips_the_function() {
+            let fake = FakeEffects::default();
+            fake.journal.borrow_mut().insert("charge".into(), Ok(b"journaled".to_vec()));
+            assert_eq!(fake.run("charge", || Ok(b"new".to_vec())), Ok(b"journaled".to_vec()));
+            assert_eq!(fake.ran.get(), 0);
+        }
+
+        #[test]
+        fn run_side_effect_failure_is_recorded_and_returned() {
+            let fake = FakeEffects::default();
+            let result = fake.run("charge", || Err("card declined".into()));
+            assert_eq!(result, Err("card declined".to_string()));
+            assert_eq!(fake.journal.borrow()["charge"], Err("card declined".to_string()));
+        }
+
+        #[test]
+        fn run_side_effect_replayed_failure_returns_the_journaled_error_without_running() {
+            let fake = FakeEffects::default();
+            fake.journal.borrow_mut().insert("charge".into(), Err("card declined".into()));
+            assert_eq!(
+                fake.run("charge", || Ok(b"new".to_vec())),
+                Err("side-effect-failed: card declined".to_string())
+            );
+            assert_eq!(fake.ran.get(), 0);
+        }
+
+        #[test]
+        fn run_side_effect_lookup_error_passes_through_without_running() {
+            let fake = FakeEffects {
+                lookup_error: Some("side-effect-diverged".into()),
+                ..Default::default()
+            };
+            assert_eq!(fake.run("charge", || Ok(vec![])), Err("side-effect-diverged".to_string()));
+            assert_eq!(fake.ran.get(), 0);
+            assert!(fake.journal.borrow().is_empty());
+        }
     }
 }

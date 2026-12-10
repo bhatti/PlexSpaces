@@ -49,7 +49,7 @@ package channelv1
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
-	v1 "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1"
+	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
 	config "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/config"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -335,20 +335,26 @@ const (
 	ChannelErrorCode_CHANNEL_ERROR_ALREADY_EXISTS ChannelErrorCode = 7
 	// The backend does not implement the requested capability (for example dead-lettering)
 	ChannelErrorCode_CHANNEL_ERROR_NOT_SUPPORTED ChannelErrorCode = 8
+	// The message is larger than the service allows
+	ChannelErrorCode_CHANNEL_ERROR_PAYLOAD_TOO_LARGE ChannelErrorCode = 9
+	// The backend failed; the detail is logged, not returned to callers
+	ChannelErrorCode_CHANNEL_ERROR_INTERNAL ChannelErrorCode = 10
 )
 
 // Enum value maps for ChannelErrorCode.
 var (
 	ChannelErrorCode_name = map[int32]string{
-		0: "CHANNEL_ERROR_UNSPECIFIED",
-		1: "CHANNEL_ERROR_FULL",
-		2: "CHANNEL_ERROR_CLOSED",
-		3: "CHANNEL_ERROR_TIMEOUT",
-		4: "CHANNEL_ERROR_MESSAGE_NOT_FOUND",
-		5: "CHANNEL_ERROR_INVALID_CONFIGURATION",
-		6: "CHANNEL_ERROR_NOT_FOUND",
-		7: "CHANNEL_ERROR_ALREADY_EXISTS",
-		8: "CHANNEL_ERROR_NOT_SUPPORTED",
+		0:  "CHANNEL_ERROR_UNSPECIFIED",
+		1:  "CHANNEL_ERROR_FULL",
+		2:  "CHANNEL_ERROR_CLOSED",
+		3:  "CHANNEL_ERROR_TIMEOUT",
+		4:  "CHANNEL_ERROR_MESSAGE_NOT_FOUND",
+		5:  "CHANNEL_ERROR_INVALID_CONFIGURATION",
+		6:  "CHANNEL_ERROR_NOT_FOUND",
+		7:  "CHANNEL_ERROR_ALREADY_EXISTS",
+		8:  "CHANNEL_ERROR_NOT_SUPPORTED",
+		9:  "CHANNEL_ERROR_PAYLOAD_TOO_LARGE",
+		10: "CHANNEL_ERROR_INTERNAL",
 	}
 	ChannelErrorCode_value = map[string]int32{
 		"CHANNEL_ERROR_UNSPECIFIED":           0,
@@ -360,6 +366,8 @@ var (
 		"CHANNEL_ERROR_NOT_FOUND":             6,
 		"CHANNEL_ERROR_ALREADY_EXISTS":        7,
 		"CHANNEL_ERROR_NOT_SUPPORTED":         8,
+		"CHANNEL_ERROR_PAYLOAD_TOO_LARGE":     9,
+		"CHANNEL_ERROR_INTERNAL":              10,
 	}
 )
 
@@ -536,7 +544,7 @@ type ChannelConfig struct {
 	// Retry policy for failed messages (backoff, max attempts, jitter).
 	// When set, messages that fail are retried per this policy before going to DLQ.
 	// Only applies to channels that support ack/nack/dlq (Redis, Kafka, SQLite, etc.)
-	RetryPolicy *v1.RetryPolicy `protobuf:"bytes,22,opt,name=retry_policy,json=retryPolicy,proto3" json:"retry_policy,omitempty"`
+	RetryPolicy *common.RetryPolicy `protobuf:"bytes,22,opt,name=retry_policy,json=retryPolicy,proto3" json:"retry_policy,omitempty"`
 	// Enable Dead Letter Queue (DLQ) for failed messages (default: false)
 	// When enabled, messages that fail max_retries times are sent to DLQ
 	// When disabled, messages are dropped after max_retries failures
@@ -701,7 +709,7 @@ func (x *ChannelConfig) GetDeadLetterQueue() string {
 	return ""
 }
 
-func (x *ChannelConfig) GetRetryPolicy() *v1.RetryPolicy {
+func (x *ChannelConfig) GetRetryPolicy() *common.RetryPolicy {
 	if x != nil {
 		return x.RetryPolicy
 	}
@@ -770,8 +778,8 @@ func (*ChannelConfig_Sqs) isChannelConfig_BackendConfig() {}
 
 // In-memory channel configuration
 type InMemoryConfig struct {
-	state        protoimpl.MessageState  `protogen:"open.v1"`
-	Backpressure v1.BackpressureStrategy `protobuf:"varint,1,opt,name=backpressure,proto3,enum=plexspaces.common.v1.BackpressureStrategy" json:"backpressure,omitempty"`
+	state        protoimpl.MessageState      `protogen:"open.v1"`
+	Backpressure common.BackpressureStrategy `protobuf:"varint,1,opt,name=backpressure,proto3,enum=plexspaces.common.v1.BackpressureStrategy" json:"backpressure,omitempty"`
 	// Timeout for blocking sends
 	SendTimeout *durationpb.Duration `protobuf:"bytes,2,opt,name=send_timeout,json=sendTimeout,proto3" json:"send_timeout,omitempty"`
 	// Timeout for blocking receives
@@ -810,11 +818,11 @@ func (*InMemoryConfig) Descriptor() ([]byte, []int) {
 	return file_plexspaces_v1_channel_channel_proto_rawDescGZIP(), []int{1}
 }
 
-func (x *InMemoryConfig) GetBackpressure() v1.BackpressureStrategy {
+func (x *InMemoryConfig) GetBackpressure() common.BackpressureStrategy {
 	if x != nil {
 		return x.Backpressure
 	}
-	return v1.BackpressureStrategy(0)
+	return common.BackpressureStrategy(0)
 }
 
 func (x *InMemoryConfig) GetSendTimeout() *durationpb.Duration {
@@ -1542,7 +1550,7 @@ type SendRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	Channel       string                 `protobuf:"bytes,2,opt,name=channel,proto3" json:"channel,omitempty"`
-	Message       *v1.Message            `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
+	Message       *common.Message        `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
 	Timeout       *durationpb.Duration   `protobuf:"bytes,4,opt,name=timeout,proto3" json:"timeout,omitempty"` // Max 1 hour
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1592,7 +1600,7 @@ func (x *SendRequest) GetChannel() string {
 	return ""
 }
 
-func (x *SendRequest) GetMessage() *v1.Message {
+func (x *SendRequest) GetMessage() *common.Message {
 	if x != nil {
 		return x.Message
 	}
@@ -1740,7 +1748,7 @@ func (x *ReceiveRequest) GetMaxMessages() uint32 {
 type ReceiveResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	Messages      []*v1.Message          `protobuf:"bytes,2,rep,name=messages,proto3" json:"messages,omitempty"`
+	Messages      []*common.Message      `protobuf:"bytes,2,rep,name=messages,proto3" json:"messages,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1782,7 +1790,7 @@ func (x *ReceiveResponse) GetRequestId() string {
 	return ""
 }
 
-func (x *ReceiveResponse) GetMessages() []*v1.Message {
+func (x *ReceiveResponse) GetMessages() []*common.Message {
 	if x != nil {
 		return x.Messages
 	}
@@ -1863,7 +1871,7 @@ type PublishRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	Channel       string                 `protobuf:"bytes,2,opt,name=channel,proto3" json:"channel,omitempty"`
-	Message       *v1.Message            `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
+	Message       *common.Message        `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1912,7 +1920,7 @@ func (x *PublishRequest) GetChannel() string {
 	return ""
 }
 
-func (x *PublishRequest) GetMessage() *v1.Message {
+func (x *PublishRequest) GetMessage() *common.Message {
 	if x != nil {
 		return x.Message
 	}
@@ -2444,7 +2452,7 @@ var File_plexspaces_v1_channel_channel_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_channel_channel_proto_rawDesc = "" +
 	"\n" +
-	"#plexspaces/v1/channel/channel.proto\x12\x15plexspaces.channel.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1aplexspaces/v1/common.proto\x1a!plexspaces/v1/config/config.proto\"\xdb\a\n" +
+	"#plexspaces/v1/channel/channel.proto\x12\x15plexspaces.channel.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!plexspaces/v1/common/common.proto\x1a!plexspaces/v1/config/config.proto\"\xdb\a\n" +
 	"\rChannelConfig\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12B\n" +
 	"\bprovider\x18\x02 \x01(\x0e2&.plexspaces.channel.v1.ChannelProviderR\bprovider\x12\x1a\n" +
@@ -2660,7 +2668,7 @@ const file_plexspaces_v1_channel_channel_proto_rawDesc = "" +
 	"\x11OrderingGuarantee\x12\x1b\n" +
 	"\x17ORDERING_GUARANTEE_NONE\x10\x00\x12\x1b\n" +
 	"\x17ORDERING_GUARANTEE_FIFO\x10\x01\x12\x1c\n" +
-	"\x18ORDERING_GUARANTEE_TOTAL\x10\x02*\xac\x02\n" +
+	"\x18ORDERING_GUARANTEE_TOTAL\x10\x02*\xed\x02\n" +
 	"\x10ChannelErrorCode\x12\x1d\n" +
 	"\x19CHANNEL_ERROR_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12CHANNEL_ERROR_FULL\x10\x01\x12\x18\n" +
@@ -2670,7 +2678,10 @@ const file_plexspaces_v1_channel_channel_proto_rawDesc = "" +
 	"#CHANNEL_ERROR_INVALID_CONFIGURATION\x10\x05\x12\x1b\n" +
 	"\x17CHANNEL_ERROR_NOT_FOUND\x10\x06\x12 \n" +
 	"\x1cCHANNEL_ERROR_ALREADY_EXISTS\x10\a\x12\x1f\n" +
-	"\x1bCHANNEL_ERROR_NOT_SUPPORTED\x10\b2\xc6\t\n" +
+	"\x1bCHANNEL_ERROR_NOT_SUPPORTED\x10\b\x12#\n" +
+	"\x1fCHANNEL_ERROR_PAYLOAD_TOO_LARGE\x10\t\x12\x1a\n" +
+	"\x16CHANNEL_ERROR_INTERNAL\x10\n" +
+	"2\xc6\t\n" +
 	"\x0eChannelService\x12\x83\x01\n" +
 	"\rCreateChannel\x12+.plexspaces.channel.v1.CreateChannelRequest\x1a,.plexspaces.channel.v1.CreateChannelResponse\"\x17\x82\xd3\xe4\x93\x02\x11:\x01*\"\f/v1/channels\x12\x8a\x01\n" +
 	"\rDeleteChannel\x12+.plexspaces.channel.v1.DeleteChannelRequest\x1a,.plexspaces.channel.v1.DeleteChannelResponse\"\x1e\x82\xd3\xe4\x93\x02\x18*\x16/v1/channels/{channel}\x12w\n" +
@@ -2733,9 +2744,9 @@ var file_plexspaces_v1_channel_channel_proto_goTypes = []any{
 	nil,                              // 32: plexspaces.channel.v1.SubscribeRequest.FiltersEntry
 	(*config.SqsConfig)(nil),         // 33: plexspaces.config.v1.SqsConfig
 	(*durationpb.Duration)(nil),      // 34: google.protobuf.Duration
-	(*v1.RetryPolicy)(nil),           // 35: plexspaces.common.v1.RetryPolicy
-	(v1.BackpressureStrategy)(0),     // 36: plexspaces.common.v1.BackpressureStrategy
-	(*v1.Message)(nil),               // 37: plexspaces.common.v1.Message
+	(*common.RetryPolicy)(nil),       // 35: plexspaces.common.v1.RetryPolicy
+	(common.BackpressureStrategy)(0), // 36: plexspaces.common.v1.BackpressureStrategy
+	(*common.Message)(nil),           // 37: plexspaces.common.v1.Message
 }
 var file_plexspaces_v1_channel_channel_proto_depIdxs = []int32{
 	0,  // 0: plexspaces.channel.v1.ChannelConfig.provider:type_name -> plexspaces.channel.v1.ChannelProvider

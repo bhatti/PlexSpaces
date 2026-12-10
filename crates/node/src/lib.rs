@@ -47,19 +47,22 @@ pub mod http_jwt;
 
 // Authentication layer for all gRPC services
 pub mod grpc_auth;
+mod failed_auth_limiter;
+mod http_serve;
+mod grpc_request_limit;
 mod grpc_stream_expiry;
 
 // Guard tests: where every gRPC method authorizes its namespace
 #[cfg(test)]
 mod namespace_gate;
 
-// Source-tree helpers shared by the guard tests (one definition)
-#[cfg(test)]
-mod test_sources;
-
 // Guard test: identity header names are spelled once, as constants
 #[cfg(test)]
 mod header_literals;
+
+// Guard tests: the route tables of the crates against their routers and the gateway
+#[cfg(test)]
+mod route_tables;
 
 // HTTP gateway module (types, helpers, middleware for actor ask/tell via HTTP)
 pub mod http_gateway;
@@ -108,7 +111,6 @@ pub mod wasm_apps_loader;
 
 pub mod metrics_helper;
 pub mod service_locator_helpers;
-pub(crate) mod tls_server;
 pub use metrics_helper::CoordinationComputeTracker;
 pub use service_locator_helpers::create_default_service_locator;
 
@@ -125,7 +127,7 @@ pub use ws_registry::WsRegistry;
 
 // WebSocket-first transport clients (WS + gRPC fallback)
 pub mod ws_transport_client;
-pub use ws_transport_client::{PendingAsks, WsActorTransportClient, WsNodeTransportClient};
+pub use ws_transport_client::{WsPendingAsks, WsActorTransportClient, WsNodeTransportClient};
 
 // Re-export for convenience
 pub use plexspaces_proto::node::v1::{NodeConfig, ReleaseSpec};

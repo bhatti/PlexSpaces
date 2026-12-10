@@ -23,7 +23,7 @@
 use async_trait::async_trait;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::Message;
-use plexspaces_service_traits::{ActorRef, ActorService};
+use plexspaces_service_traits::{SpawnedActorRef, ActorService};
 use tokio::sync::mpsc;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -50,7 +50,7 @@ impl ActorService for ChannelActorService {
         &self,
         _ctx: &RequestContext,
         _spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
-    ) -> Result<ActorRef, BoxError> {
+    ) -> Result<SpawnedActorRef, BoxError> {
         Err("spawn_actor not implemented for tests".into())
     }
 
@@ -59,7 +59,7 @@ impl ActorService for ChannelActorService {
         ctx: &RequestContext,
         actor_id: &str,
         message: Message,
-    ) -> Result<String, BoxError> {
+    ) -> Result<String, plexspaces_service_traits::ActorSendError> {
         let _ = self.sent.send((ctx.clone(), actor_id.to_string(), message));
         Ok("message-id".to_string())
     }

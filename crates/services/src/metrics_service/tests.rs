@@ -184,6 +184,35 @@ use super::user_series::{
         }
     }
 
+    #[tokio::test]
+    async fn record_metric_rejects_values_that_would_corrupt_the_series() {
+        let service = test_service();
+        let record = |value| {
+            open_request(RecordMetricRequest {
+                metric: Some(Metric {
+                    name: "bad_values".to_string(),
+                    labels: std::collections::HashMap::new(),
+                    timestamp: None,
+                    value: Some(value),
+                }),
+                request_id: ulid::Ulid::new().to_string(),
+            })
+        };
+
+        for value in [
+            MetricValue::CounterValue(f64::NAN),
+            MetricValue::CounterValue(-1.0),
+            MetricValue::CounterValue(1e300),
+            MetricValue::GaugeValue(f64::NAN),
+            MetricValue::GaugeValue(f64::INFINITY),
+        ] {
+            let error = service.record_metric(record(value)).await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+        }
+        service.record_metric(record(MetricValue::CounterValue(0.0))).await.unwrap();
+        
+    }
+
     #[test]
     fn user_metrics_are_exported_under_their_own_prefix_with_sorted_labels() {
         let labels = HashMap::from([("b".to_string(), "2".to_string()), ("a".to_string(), "1".to_string())]);
@@ -432,7 +461,10 @@ use super::user_series::{
         // With authentication on, a request without a tenant is refused, not the shared tenant.
         let mut no_tenant = Request::new(());
         no_tenant.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(true));
-        assert!(service.scope_of(&no_tenant, "ns").is_err());
+        assert_eq!(
+            service.scope_of(&no_tenant, "ns").unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
         // Without authentication, the no-auth tenant.
         assert_eq!(
             *service.scope_of(&open_request(()), "ns").unwrap(),
@@ -490,7 +522,7 @@ use super::user_series::{
                             behavior_kind: None,
                         },
                     )
-                    .await;
+                    .await.unwrap();
                 for namespace in ["real", "forged"] {
                     service
                         .record_message_routing(with_tenant(
@@ -549,7 +581,10 @@ use super::user_series::{
         let mut series = UserSeries::default();
         series.total = MAX_USER_METRIC_SERIES;
         for n in 0..50 {
-            assert!(series.admit(&format!("forged-{n}"), "counter", "m", "k").is_err());
+            let refused = series
+                .admit(&format!("forged-{n}"), "counter", "m", "k")
+                .unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
         }
         assert!(series.by_tenant.is_empty());
         assert!(series.kinds.is_empty());

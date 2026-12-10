@@ -144,7 +144,9 @@ mod tests {
                 "secret.txt".to_string(),
             )
             .await;
-        assert!(stolen.is_err(), "tenant-b read tenant-a's blob by claiming tenant-a");
+        // Another tenant's blob looks like a missing one: the refusal does not reveal it exists.
+        let refusal = stolen.expect_err("tenant-b read tenant-a's blob by claiming tenant-a");
+        assert!(refusal.starts_with(r#"{"code":"actor-not-found""#), "{refusal}");
         let own = a
             .download(
                 test_context("tenant-b", "test-ns"),
@@ -260,13 +262,19 @@ mod tests {
         let download_result = blob_impl
             .download(
                 test_context("test-tenant", "test-namespace"),
-                upload_result.blob_id,
+                upload_result.blob_id.clone(),
                 "test-bucket".to_string(),
                 "delete-test.txt".to_string(),
             )
             .await;
 
-        assert!(download_result.is_err());
+        assert_eq!(
+            download_result.unwrap_err(),
+            format!(
+                r#"{{"code":"actor-not-found","message":"Blob download failed: Blob not found: {}"}}"#,
+                upload_result.blob_id
+            )
+        );
     }
 
     #[tokio::test]
@@ -502,7 +510,10 @@ mod tests {
             )
             .await;
 
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err(),
+            r#"{"code":"not-implemented","message":"BlobService not available"}"#
+        );
     }
 
     #[tokio::test]
@@ -521,7 +532,10 @@ mod tests {
             )
             .await;
 
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err(),
+            r#"{"code":"actor-not-found","message":"Blob download failed: Blob not found: non-existent-id"}"#
+        );
     }
 
     #[tokio::test]

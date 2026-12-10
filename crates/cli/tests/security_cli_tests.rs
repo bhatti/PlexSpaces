@@ -57,6 +57,14 @@ async fn test_generate_mtls_certificates() {
     let server_cert_content = std::fs::read_to_string(&server_cert).unwrap();
     assert!(server_cert_content.contains("BEGIN CERTIFICATE"));
     assert!(server_cert_content.contains("END CERTIFICATE"));
+
+    // A private key readable by other users is a leaked key.
+    #[cfg(unix)]
+    for key in [&ca_key, &server_key] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", key.display());
+    }
 }
 
 #[tokio::test]

@@ -51,7 +51,7 @@ async fn serve(certs: Option<&Certs>) -> (String, Seen) {
     let seen = Seen::default();
     let recorder = seen.clone();
     let (_reporter, health) = tonic_health::server::health_reporter();
-    let record = tonic::service::interceptor(move |request: tonic::Request<()>| {
+    let record = tonic::service::InterceptorLayer::new(move |request: tonic::Request<()>| {
         let header = request
             .metadata()
             .get("authorization")
@@ -138,7 +138,11 @@ async fn a_tls_manager_never_sends_the_token_to_a_plaintext_peer() {
     let manager = tls_manager(&certs);
     enable_node_auth(&manager, &key(), false);
 
-    assert!(check(&manager, &address).await.is_err(), "the TLS handshake with a plaintext peer fails");
+    assert_eq!(
+        check(&manager, &address).await,
+        Err(tonic::Code::Unavailable),
+        "the TLS handshake with a plaintext peer fails"
+    );
     assert!(seen.lock().unwrap().is_empty(), "no request, and so no token, reached the plaintext peer");
 }
 

@@ -28,7 +28,7 @@
 use async_trait::async_trait;
 use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
-    ApplicationManager, InitializableServiceLocator, RequestContext, RequestContextExt,
+    ApplicationManager, RequestContext, RequestContextExt,
 };
 use plexspaces_application::{Application, ApplicationNode};
 use plexspaces_facet::{ExitReason, Facet, FacetError, FacetFactory, FacetMetadata};
@@ -184,6 +184,7 @@ async fn test_application_deploy_with_facets() {
     service_locator.register_facet_registry(new_wrapper).await;
 
     // Create ApplicationSpec with facets
+    super::test_helpers::register_noop_class(&node, "test-app", "test_wasm_actor").await;
     let app_spec = create_application_spec_with_facets("test-app", "1.0.0");
 
     // ACT: Deploy application
@@ -273,6 +274,7 @@ async fn test_application_undeploy_with_facets() {
     service_locator.register_facet_registry(new_wrapper).await;
 
     // Create ApplicationSpec with facets
+    super::test_helpers::register_noop_class(&node, "test-app-undeploy", "test_wasm_actor").await;
     let app_spec = create_application_spec_with_facets("test-app-undeploy", "1.0.0");
 
     // ACT: Deploy application
@@ -418,8 +420,10 @@ fn create_application_spec_with_facets(name: &str, version: &str) -> Application
         }),
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     }
 }

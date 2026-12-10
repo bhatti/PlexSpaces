@@ -27,7 +27,6 @@ runtime:
     address: genomics-node1:8000
     max_connections: 100
     keepalive_interval_seconds: 30
-    middleware: []
 
   health:
     heartbeat_interval_seconds: 5

@@ -21,7 +21,7 @@ use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::Message;
 use plexspaces_actor::{
     actor_context::ObjectRegistry as ObjectRegistryTrait, Actor as ActorTrait, ActorContext,
-    ActorRegistry, BehaviorError, BehaviorType, InitializableServiceLocator, NodeRegistryTrait,
+    ActorRegistry, BehaviorError, BehaviorType, NodeRegistryTrait,
     RequestContext, RequestContextExt,
 };
 use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
@@ -94,18 +94,21 @@ async fn create_test_actor_service(
         .expect("ActorRegistry should be created by initialize_services");
 
     // Register BehaviorRegistry and behavior for "counter" actor type
-    use plexspaces_actor::behavior_factory::BehaviorRegistry;
-    let behavior_registry = BehaviorRegistry::new();
+    use plexspaces_actor::ServiceLocator;
+    let behavior_registry = service_locator.get_behavior_registry().await.unwrap();
+    // The scope of `test_request`.
+    let scope = plexspaces_actor::RequestContext::new_without_auth(
+        "test-tenant".to_string(),
+        "test".to_string(),
+    );
     behavior_registry
-        .register_simple("counter", || {
+        .register_simple(&scope, "test", "counter", || {
             Box::pin(async move {
                 Ok(Box::new(CounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
-    service_locator
-        .register_behavior_registry(Arc::new(behavior_registry))
-        .await;
+        .await
+        .unwrap();
 
     // Disable auth for tests
     let config = plexspaces_proto::node::v1::SecurityConfig {
@@ -308,7 +311,7 @@ async fn test_capabilities_to_labels_mapping() {
     // This verifies: capabilities → metadata.labels → NodeCapacity.labels
 
     use plexspaces_proto::node::v1::NodeRegistration;
-    use plexspaces_services::node_registry::{NodeRegistry, NodeRegistryConfig};
+    use plexspaces_services::node_registry::{NodeRegistry, NodeRegistryRuntimeConfig};
     use std::time::Duration;
 
     let object_repo = Arc::new(
@@ -320,7 +323,7 @@ async fn test_capabilities_to_labels_mapping() {
     let object_registry: Arc<dyn ObjectRegistryTrait> = object_registry_impl.clone();
 
     // Enable shared DB so registration persists to ObjectRegistry
-    let mut config = NodeRegistryConfig::default();
+    let mut config = NodeRegistryRuntimeConfig::default();
     config.use_shared_db = true;
     config.gossip_enabled = false; // Disable gossip for simpler test
     config.db_max_attempts = 3;

@@ -23,41 +23,7 @@ import {
   encodeWsFrameNodeRegister,
   encodeWsFrameTell,
 } from './wire/ws-frame-wire.js';
-
-// ─── Inline ULID generator (Crockford base32, ~20 lines, zero deps) ─────────
-
-const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-
-function newUlid(): string {
-  const now = Date.now();
-  // 10-char timestamp component (48 bits → 10 Crockford base32 chars)
-  let t = now;
-  let ts = '';
-  for (let i = 9; i >= 0; i--) {
-    ts = CROCKFORD[t % 32]! + ts;
-    t = Math.floor(t / 32);
-  }
-  // 16-char randomness component (80 bits → 16 Crockford base32 chars)
-  // 10 bytes × 8 bits = 80 bits; bit-pack into 16 × 5-bit groups.
-  const rb = new Uint8Array(10);
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-    crypto.getRandomValues(rb);
-  } else {
-    for (let i = 0; i < 10; i++) rb[i] = Math.floor(Math.random() * 256);
-  }
-  let rand = '';
-  let acc = 0, bits = 0;
-  for (let i = 0; i < 10; i++) {
-    acc = (acc << 8) | rb[i]!;
-    bits += 8;
-    while (bits >= 5) {
-      bits -= 5;
-      rand += CROCKFORD[(acc >>> bits) & 0x1f];
-    }
-  }
-  // 10×8=80 bits, 80/5=16 chars exactly; bits===0 here.
-  return ts + rand; // 10 + 16 = 26 chars — valid ULID
-}
+import { newUlid } from './ulid.js';
 
 // ─── Public types ────────────────────────────────────────────────────────────
 
@@ -226,8 +192,9 @@ export class WsThinClient {
   }
 
   /**
-   * Send a SWIM-compatible ping to a target node and return its resource hints.
-   * The target nodeId must be known to the server (registered in SWIM membership).
+   * Send a SWIM-compatible ping and return the resource hints of the answer. The server
+   * answers for itself whatever `targetNodeId` is; the id only names the node in the timeout
+   * error (the wire PingRequest has no target field).
    */
   async pingNode(targetNodeId: string, timeoutMs = 5_000): Promise<ThinNodePingResult> {
     const requestId = newUlid();

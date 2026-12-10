@@ -76,13 +76,13 @@ impl FacetFactory for ProcessGroupFacetFactory {
     }
 }
 
-/// Adapter that converts core::ProcessGroupService to facet::ProcessGroupRegistry trait
+/// Adapter that converts core::ProcessGroupService to facet::ProcessGroupBackend trait
 struct ProcessGroupRegistryAdapter {
     inner: Arc<dyn ProcessGroupService>,
 }
 
 #[async_trait]
-impl plexspaces_facet::capabilities::process_groups::ProcessGroupRegistry
+impl plexspaces_facet::capabilities::process_groups::ProcessGroupBackend
     for ProcessGroupRegistryAdapter
 {
     async fn create_group(&self, ctx: &RequestContext, group_name: &str) -> Result<(), String> {
@@ -162,7 +162,8 @@ impl plexspaces_facet::capabilities::process_groups::ProcessGroupRegistry
             .inner
             .publish_to_group(ctx, group_name, topic, msg)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .delivered;
 
         // Get members to return as recipients
         let members = self.get_members(ctx, group_name).await?;

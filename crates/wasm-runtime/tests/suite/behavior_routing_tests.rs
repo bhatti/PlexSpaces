@@ -146,11 +146,11 @@ async fn test_genserver_routes_call_to_handle_request() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("genserver-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -202,11 +202,11 @@ async fn test_genevent_routes_cast_to_handle_event() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("genevent-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -257,11 +257,11 @@ async fn test_genevent_routes_info_to_handle_event() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("genevent-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -311,11 +311,11 @@ async fn test_genfsm_routes_to_handle_transition() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("genfsm-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -366,11 +366,11 @@ async fn test_fallback_to_handle_message() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("fallback-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -420,11 +420,11 @@ async fn test_genserver_fallback_on_missing_handle_request() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("fallback-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service

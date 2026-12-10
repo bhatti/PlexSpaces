@@ -28,7 +28,6 @@
 //! - **Suspicion Mechanism**: Reduces false positives with suspicion timeout
 //! - **Incarnation Numbers**: Handles network partitions and rejoins correctly
 //! - **Piggybacking**: Efficient membership update dissemination
-//! - **Anti-Entropy**: Periodic full state synchronization
 //!
 //! ## Performance Characteristics
 //! - O(1) membership lookups via HashMap
@@ -50,7 +49,7 @@
 //! ## Layout
 //! - `member`: [`NodeState`] and [`SwimMember`] (incarnation-based state resolution).
 //! - `protocol`: [`SwimProtocol`], the member table and its state transitions.
-//! - `dissemination`: piggybacked updates, anti-entropy, run state and health.
+//! - `dissemination`: piggybacked updates, run state and health.
 //! - `update`, `config`, `stats`, `backoff`, `metric_keys`: the supporting types.
 
 mod backoff;
@@ -65,10 +64,12 @@ mod update;
 #[cfg(test)]
 mod tests;
 
+pub(super) use metric_keys::METRIC_PEER_IDENTITY_REJECTED;
+
 pub use backoff::ExponentialBackoff;
-pub use config::SwimConfig;
+pub use config::SwimRuntimeConfig;
 pub use dissemination::SwimHealthStatus;
 pub use member::{NodeState, SwimMember};
 pub use protocol::SwimProtocol;
 pub use stats::{SwimStats, SwimStatsSnapshot};
-pub use update::MembershipUpdate;
+pub use update::QueuedMembershipUpdate;

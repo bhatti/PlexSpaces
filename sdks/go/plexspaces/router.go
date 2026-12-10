@@ -4,8 +4,8 @@
 // PlexSpaces Go SDK - Multi-Actor Router (native build)
 //
 // Dispatch rule (matches Python and TypeScript SDKs):
-//   1. config.role       — exact match (wins for same-module multi-role variants).
-//   2. config.actor_type — exact match (the WASM module type name).
+//   1. config.actor_type — exact match (the WASM module type name).
+//   2. config.role       — exact match (same-module multi-role variants).
 //   3. config.role       — prefix match (e.g. "sensor" matches "sensor-dc-zone-a").
 //   4. Error — no silent fallback; a missing registration is always a bug.
 //

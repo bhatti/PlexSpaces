@@ -15,7 +15,7 @@ PlexSpaces supports **polyglot development** - you can write actors, application
 
 ### Protocol buffers and typed SDK models
 
-At build time, **WIT** defines the WASM boundary (JSON payloads to host functions). Separately, **Protocol Buffers** under `proto/` define the framework’s RPC and shared data contracts. **`make proto`** generates Rust server/client code **and** optional typed models for Python, TypeScript, and Go under `sdks/` (see [SDK guide — Proto generation](sdk.md)). That keeps workflow and common types aligned across languages for tooling and non-WASM clients; WASM actors still speak JSON at the WIT layer unless you map to generated types in your own code.
+At build time, **WIT** defines the WASM boundary (`payload` is `list<u8>`, protobuf wire bytes for structured requests). Separately, **Protocol Buffers** under `proto/` define the framework’s RPC and shared data contracts. **`make proto`** generates Rust server/client code **and** optional typed models for Python, TypeScript, and Go under `sdks/` (see [SDK guide — Proto generation](sdk.md)). That keeps workflow and common types aligned across languages for tooling and non-WASM clients; SDK handlers exchange these generated models (or SDK-native values) and the SDK encodes them to bytes at the WIT layer.
 
 ## Supported Languages
 
@@ -23,7 +23,7 @@ At build time, **WIT** defines the WASM boundary (JSON payloads to host function
 |----------|----------|-----------|---------------------|----------|
 | **Python** | `componentize-py` | 30-40MB | Moderate | ML, data processing, rapid prototyping |
 | **TypeScript/JavaScript** | `jco componentize` | 500KB-2MB | Good | Web integration, rapid development (actor-world WIT) |
-| **Rust** | `cargo` (wasm32-wasip2) | 100KB-1MB | Excellent | Production, performance-critical |
+| **Rust** | `cargo` (wasm32-wasip1) + `wasm-tools` | 100KB-1MB | Excellent | Production, performance-critical |
 | **Go** | `tinygo` | 2-5MB | Good | Good balance, fast iteration |
 
 ## Architecture
@@ -74,9 +74,11 @@ All polyglot applications use the same **WIT (WebAssembly Interface Types)** int
 
 #### 1. **Messaging** (`messaging.wit`)
 Actor-to-actor communication:
-- `send_message(to: actor-id, msg-type: string, payload: bytes)`
-- `ask_message(to: actor-id, msg-type: string, payload: bytes, timeout: duration-ms) -> result`
-- `spawn_actor(behavior: string, options: spawn-options) -> actor-id`
+- `tell(to: actor-id, msg-type: string, payload: payload) -> result<message-id, actor-error>`
+- `ask(to: actor-id, msg-type: string, payload: payload, timeout-ms: duration-ms) -> result<payload, actor-error>`
+- `reply`, `forward`, `spawn(module-ref, initial-state, options)`, `stop`, `link`, `unlink`, `monitor`, `demonitor`, `self-id`, `parent-id`, `now`, `sleep`, `send-after`, `cancel-timer`
+
+The `actor-world` guests (all SDKs) use the `host-actor` interface instead (`send`, `ask`, `spawn`, ...; see [WASM deployment](wasm-deployment.md#wit-interface-actor-world)).
 
 **Use Cases**: Request-reply patterns, actor spawning, message routing
 
@@ -84,47 +86,47 @@ Actor-to-actor communication:
 
 #### 2. **TupleSpace** (`tuplespace.wit`)
 Linda-style distributed coordination:
-- `write(ctx: context, tuple: tuple-data)`
-- `read(ctx: context, pattern: pattern) -> option<tuple-data>`
-- `take(ctx: context, pattern: pattern) -> option<tuple-data>`
-- `read_all(ctx: context, pattern: pattern) -> list<tuple-data>`
-- `count(ctx: context, pattern: pattern) -> u32`
+- `write(ctx: context, tuple-data: tuple-data)`, `write-with-ttl`
+- `read(ctx: context, pattern-data: pattern) -> result<option<tuple-data>, actor-error>`, `read-blocking`
+- `take(ctx: context, pattern-data: pattern) -> result<option<tuple-data>, actor-error>`, `take-blocking`
+- `read-all(ctx: context, pattern-data: pattern, limit: u32) -> result<list<tuple-data>, actor-error>`
+- `count(ctx: context, pattern-data: pattern) -> result<u64, actor-error>`
+- `subscribe`, `unsubscribe`, `compare-and-swap`
 
 **Use Cases**: Distributed coordination, result sharing, pattern matching
 
 #### 3. **Key-Value Store** (`keyvalue.wit`)
 Distributed key-value storage:
-- `get(ctx: context, key: string) -> option<bytes>`
-- `put(ctx: context, key: string, value: bytes)`
-- `put_with_ttl(ctx: context, key: string, value: bytes, ttl: duration-ms)`
+- `get(ctx: context, key: string) -> result<option<payload>, actor-error>`
+- `put(ctx: context, key: string, value: payload, ...)`
+- `put-with-ttl(ctx: context, key: string, value: payload, ttl-ms: duration-ms)`
 - `delete(ctx: context, key: string)`
-- `exists(ctx: context, key: string) -> bool`
-- `list_keys(ctx: context, prefix: string) -> list<string>`
-- `compare_and_swap(ctx: context, key: string, expected: bytes, new: bytes) -> bool`
-- `increment(ctx: context, key: string, delta: s64) -> s64`
+- `exists(ctx: context, key: string)`
+- `list-keys(ctx: context, prefix: string, limit: u32) -> result<list<string>, actor-error>`
+- `compare-and-swap(ctx: context, key: string, expected: option<payload>, new-value: payload) -> result<bool, actor-error>`
+- `increment(ctx: context, key: string, delta: s64) -> result<s64, actor-error>`
+- `watch`, `unwatch`
 
 **Use Cases**: State storage, caching, distributed counters
 
 #### 4. **Blob Storage** (`blob.wit`)
 Large object storage:
-- `upload(ctx: context, blob_id: string, data: bytes, metadata: blob-metadata) -> string`
-- `download(ctx: context, blob_id: string) -> bytes`
-- `delete(ctx: context, blob_id: string)`
-- `exists(ctx: context, blob_id: string) -> bool`
-- `metadata(ctx: context, blob_id: string) -> option<blob-metadata>`
-- `list_blobs(ctx: context, prefix: string) -> list<string>`
-- `copy(ctx: context, source_id: string, dest_id: string) -> string`
+- `upload(ctx: context, bucket: string, key: string, data: payload, content-type: option<string>) -> result<blob-metadata, actor-error>`
+- `download(ctx: context, blob-id: string, bucket: string, key: string) -> result<payload, actor-error>`
+- `delete(ctx, blob-id, bucket, key)`, `exists(ctx, blob-id, bucket, key) -> result<bool, actor-error>`
+- `metadata(ctx, blob-id, bucket, key) -> result<blob-metadata, actor-error>`
+- `list-blobs(ctx: context, bucket: string, prefix: string, limit: u32) -> result<list<blob-metadata>, actor-error>`
+- `copy(ctx, source-blob-id, source-bucket, source-key, dest-bucket, dest-key) -> result<blob-metadata, actor-error>`
 
 **Use Cases**: File storage, media files, large data objects
 
 #### 5. **Channels** (`channels.wit`)
 Queues and pub/sub:
-- `send_to_queue(ctx: context, queue: string, message: bytes)`
-- `receive_from_queue(ctx: context, queue: string, timeout: duration-ms) -> option<bytes>`
-- `publish_to_topic(ctx: context, topic: string, message: bytes)`
-- `subscribe_to_topic(ctx: context, topic: string)`
-- `create_queue(ctx: context, queue: string)`
-- `queue_depth(ctx: context, queue: string) -> u32`
+- `channel-send(ctx: string, channel-name: string, msg-type: string, payload: payload) -> result<message-id, actor-error>` (and `channel-send-with-options`)
+- `channel-receive(ctx: string, channel-name: string, timeout-ms: duration-ms) -> result<option<channel-message>, actor-error>`
+- `channel-publish(ctx, channel-name, msg-type, payload)`, `channel-subscribe(ctx, channel-name, filter)`, `channel-unsubscribe(subscription-id)`
+- `channel-create`, `channel-delete`, `channel-depth(ctx, channel-name) -> result<u64, actor-error>`
+- `channel-ack` and `channel-nack` return `not-supported` (delivery is at-most-once)
 
 **Use Cases**: Task queues, event streaming, pub/sub patterns
 
@@ -134,33 +136,34 @@ At the SDK layer, most application-facing channel consumers should be modeled as
 - fan-out delivery: publish with process-group broadcast to a set of `event_actor` instances
 - framework queues and topics remain host/service capabilities rather than a second actor model in the SDK
 
-#### 6. **Durability** (`durability.wit`)
+#### 6. **Durability** (`durability.wit`, native world; `actor-world` guests use `host-durability.wit`)
+For `actor-world` guests (Go, Python, TypeScript, Rust SDKs) see [Durability: guest event log and side effects](durability.md#guest-event-log-and-side-effects-host-durability). The native-world interface below:
 State persistence and recovery:
-- `persist(ctx: context, key: string, value: bytes)`
-- `persist_batch(ctx: context, entries: list<tuple<string, bytes>>)`
-- `checkpoint(ctx: context)`
-- `get_sequence(ctx: context) -> u64`
-- `is_replaying(ctx: context) -> bool`
-- `read_journal(ctx: context, from: u64, to: u64) -> list<bytes>`
+- `persist(ctx: context, event-type: string, payload: payload) -> result<u64, actor-error>`
+- `persist-batch(ctx: context, events: list<tuple<string, payload>>)`
+- `checkpoint(ctx: context) -> result<u64, actor-error>`
+- `get-sequence`, `get-checkpoint-sequence`, `is-replaying`, `cache-side-effect(ctx, key, result-value)`, `compact(ctx, up-to-sequence)`
+- `read-journal(ctx, from-sequence: u64, to-sequence: u64, limit: u32) -> result<list<journal-entry>, actor-error>`
 
 **Use Cases**: Fault tolerance, state recovery, event sourcing
 
 #### 7. **Locks** (`locks.wit`)
 Distributed locking:
-- `acquire(ctx: context, lock_id: string, timeout: duration-ms) -> bool`
-- `release(ctx: context, lock_id: string)`
-- `renew(ctx: context, lock_id: string, duration: duration-ms)`
-- `try_acquire(ctx: context, lock_id: string) -> bool`
+- `acquire(ctx: context, lock-key: string, holder-id: string, lease-duration-ms: duration-ms) -> result<lock, actor-error>`
+- `try-acquire(ctx, lock-key, holder-id, lease-duration-ms) -> result<option<lock>, actor-error>`
+- `renew(ctx, lock-key, holder-id, version, lease-duration-ms) -> result<lock, actor-error>`
+- `release(ctx, lock-key, holder-id, version, delete-lock: bool)`
+- `get-lock(ctx, lock-key) -> result<option<lock>, actor-error>`
 
 **Use Cases**: Mutual exclusion, distributed coordination
 
 #### 8. **Process Groups** (`process-groups.wit`)
 Actor group management:
-- `create_group(ctx: context, group_name: string)`
-- `join_group(ctx: context, group_name: string)`
-- `leave_group(ctx: context, group_name: string)`
-- `get_members(ctx: context, group_name: string) -> list<actor-id>`
-- `publish_to_group(ctx: context, group_name: string, message: bytes)`
+- `create-group(ctx: context, group-name: string, namespace: string)`, `delete-group(ctx, group-name)`
+- `join-group(ctx: context, group-name: string, namespace: string, topics: list<string>)`
+- `leave-group(ctx: context, group-name: string)`
+- `get-members(ctx, group-name)` and `get-local-members(ctx, group-name)` `-> result<list<actor-id>, actor-error>`, `list-groups(ctx)`
+- `publish-to-group(ctx: context, group-name: string, topic: option<string>, message: payload) -> result<list<actor-id>, actor-error>`
 
 **Use Cases**: Actor clustering, group messaging, sharding
 
@@ -179,12 +182,12 @@ The host always uses the actor's deployed tenant and namespace; a namespace name
 
 #### 10. **Workflow** (`workflow.wit`)
 Durable orchestration:
-- `start_workflow(ctx: context, workflow_id: string, input: bytes)`
-- `signal_workflow(ctx: context, workflow_id: string, signal: string, data: bytes)`
-- `query_workflow(ctx: context, workflow_id: string) -> bytes`
-- `await_workflow(ctx: context, workflow_id: string, timeout: duration-ms) -> bytes`
-- `schedule_activity(ctx: context, activity: string, input: bytes) -> bytes`
-- `sleep(ctx: context, duration: duration-ms)`
+- `start-workflow(ctx: context, workflow-type: string, workflow-id: option<string>, input: payload, options: workflow-options) -> result<string, actor-error>`
+- `signal-workflow(ctx, workflow-id, signal-name, payload)`
+- `query-workflow(ctx, workflow-id, query-type) -> result<payload, actor-error>`
+- `await-workflow(ctx, workflow-id, timeout-ms) -> result<payload, actor-error>`
+- `schedule-activity(ctx, activity-type, input, options: activity-options) -> result<payload, actor-error>`
+- `sleep(duration-ms)`, `get-workflow-context()`
 
 **Use Cases**: Long-running workflows, orchestration, state machines
 
@@ -205,6 +208,7 @@ record context {
 - The host **ignores** `tenant-id` and `namespace` for key-value, blob, lock, process-group, registry, channel and durability calls: every call runs in the tenant and namespace the actor was deployed under, so a guest cannot read or write another tenant's data by naming it. The fields remain in the WIT contract for compatibility and may be left empty.
 - The tenant and namespace are the application's, derived by the host (tenant from the deployment, namespace from the deployed application): registry requests that name another namespace are answered as if they named the deployed one, and a registration naming another namespace is refused. Locks, key-value entries and blobs are scoped to the application's namespace and shared by all actors of the application, not private to the calling actor; prefix keys to separate actors.
 - Messages always carry the calling actor's own id as the sender; a sender id supplied by the guest is overwritten.
+- A guest may message and spawn only in the application's own namespace and the extra namespaces its `allowed_namespaces` lists (see [WASM deployment](wasm-deployment.md#app-configtoml-keys)); links and monitors stay in the own namespace. A refused send, spawn or process-group call reaches the guest as the fixed message `namespace is not allowed for this caller`, the same for an existing and a missing target.
 - `host-http.http-fetch` only reaches the service links the application declared in `required_service_links` (see [WASM deployment](wasm-deployment.md)).
 
 ## Core Functionality Patterns
@@ -216,16 +220,19 @@ record context {
 **Python Example**:
 ```python
 # calculator_actor.py
-def handle_message(from_actor: str, message_type: str, payload: bytes) -> bytes:
-    """Basic actor - handles messages asynchronously"""
-    import json
-    
-    if message_type == "calculate":
-        request = json.loads(payload.decode('utf-8'))
-        result = request.get('a', 0) + request.get('b', 0)
-        return json.dumps({'result': result}).encode('utf-8')
-    
-    return b'{"error": "unknown message type"}'
+from plexspaces import event_actor, state, handler
+
+
+@event_actor
+class Calculator:
+    """Event actor: handlers process messages asynchronously (cast)."""
+
+    last_result: float = state(default=0)
+
+    @handler("calculate")
+    def calculate(self, a: float = 0, b: float = 0) -> dict:
+        self.last_result = a + b
+        return {"result": self.last_result}
 ```
 
 **TypeScript Example (with SDK)**:
@@ -271,32 +278,31 @@ export const actor = {
 **Python Example**:
 ```python
 # calculator_actor.py - GenServer behavior
-def handle_request(from_actor: str, message_type: str, payload: bytes) -> bytes:
-    """
-    GenServer behavior - request-reply pattern.
-    MUST return a response (unlike handle_message which is fire-and-forget).
-    """
-    import json
-    
-    request = json.loads(payload.decode('utf-8'))
-    operation = request.get('operation', '')
-    operands = request.get('operands', [])
-    
-    # Perform calculation
-    if operation == 'add':
-        result = sum(operands)
-    elif operation == 'multiply':
+from plexspaces import gen_server_actor, state, handler
+
+
+@gen_server_actor
+class Calculator:
+    """Request-reply actor: every `call` handler returns a value."""
+
+    last_result: float = state(default=0)
+
+    @handler("add")  # GenServer handlers default to call (request-reply)
+    def add(self, operands: list = None) -> dict:
+        result = sum(operands or [])
+        self.last_result = result
+        return {"result": result, "operation": "add"}
+
+    @handler("multiply")
+    def multiply(self, operands: list = None) -> dict:
         result = 1
-        for op in operands:
+        for op in operands or []:
             result *= op
-    else:
-        return json.dumps({'error': f'Unknown operation: {operation}'}).encode('utf-8')
-    
-    # Return result (required for GenServer)
-    return json.dumps({'result': result, 'operation': operation}).encode('utf-8')
+        self.last_result = result
+        return {"result": result, "operation": "multiply"}
 ```
 
-**Key Difference**: `handle_request()` returns a value (GenServer), while `handle_message()` is fire-and-forget (Actor).
+**Key Difference**: a `call` handler (`@handler("op")` on a GenServer, or `@handler("op", "call")`) returns a value to the caller (`host.ask`), while a `cast` handler (`@handler("op", "cast")`, or any handler of an `@event_actor`) is fire-and-forget (`host.send`).
 
 **See**: `examples/python/apps/calculator/calculator_actor.py`
 
@@ -307,52 +313,38 @@ def handle_request(from_actor: str, message_type: str, payload: bytes) -> bytes:
 **Python Example**:
 ```python
 # durable_calculator_actor.py
-_calculator_state = {
-    'last_operation': None,
-    'last_result': 0.0,
-    'operation_count': 0,
-    'history': []
-}
+from plexspaces import actor, state, handler, init_handler
 
-def init(initial_state: bytes) -> tuple[None, str | None]:
-    """Initialize actor with persisted state (called on recovery)"""
-    global _calculator_state
-    if initial_state:
-        import json
-        _calculator_state = json.loads(initial_state.decode('utf-8'))
-    return None, None
 
-def handle_request(from_actor: str, message_type: str, payload: bytes) -> tuple[bytes, str | None]:
-    """Handle requests - state is automatically journaled"""
-    global _calculator_state
-    import json
-    
-    request = json.loads(payload.decode('utf-8'))
-    operation = request.get('operation', '')
-    operands = request.get('operands', [])
-    
-    # Perform calculation
-    result = sum(operands) if operation == 'add' else 0
-    
-    # Update state (automatically journaled by DurabilityFacet)
-    _calculator_state['last_operation'] = operation
-    _calculator_state['last_result'] = result
-    _calculator_state['operation_count'] += 1
-    _calculator_state['history'].append({'operation': operation, 'result': result})
-    
-    return json.dumps({'result': result, 'durable': True}).encode('utf-8'), None
+@actor(facets=["durability"])
+class DurableCalculator:
+    """Fields declared with state() are saved and restored by the runtime."""
 
-def snapshot_state() -> tuple[bytes, str | None]:
-    """Snapshot state for checkpointing"""
-    global _calculator_state
-    import json
-    return json.dumps(_calculator_state).encode('utf-8'), None
+    last_operation: str = state(default=None)
+    last_result: float = state(default=0.0)
+    operation_count: int = state(default=0)
+    history: list = state(default_factory=list)
+
+    @init_handler
+    def on_init(self, config: dict):
+        """Runs when the actor starts, with the saved state under config["state"] on recovery."""
+        saved = config.get("state") or {}
+        self.operation_count = saved.get("operation_count", 0)
+
+    @handler("add")
+    def add(self, operands: list = None) -> dict:
+        result = sum(operands or [])
+        self.last_operation = "add"
+        self.last_result = result
+        self.operation_count += 1
+        self.history.append({"operation": "add", "result": result})
+        return {"result": result, "durable": True}
 ```
 
 **Features**:
-- `init()` restores state from checkpoint
-- `snapshot_state()` serializes state for persistence
-- State automatically journaled by framework
+- `state()` fields are the persisted state; the SDK serializes them for checkpointing (`get_state` / `set_state` are generated)
+- `facets=["durability"]` declares that the actor expects durability; enable it with `durability_enabled` in the WASM config of the deployment (`WasmConfig.durability_enabled`)
+- The explicit event-log API for guests is in [Durability](durability.md) and the [SDK guide](sdk.md)
 
 **See**: `examples/python/apps/bank_account/account_actor.py` (durable actor using the Python SDK `@actor(facets=["durability"])`)
 
@@ -363,36 +355,22 @@ def snapshot_state() -> tuple[bytes, str | None]:
 **Python Example**:
 ```python
 # tuplespace_calculator_actor.py
-def handle_request(from_actor: str, message_type: str, payload: bytes) -> tuple[bytes, str | None]:
-    """Use TupleSpace for distributed coordination"""
-    import json
-    
-    request = json.loads(payload.decode('utf-8'))
-    operation = request.get('operation', '')
-    operands = request.get('operands', [])
-    
-    # Perform calculation
-    result = sum(operands) if operation == 'add' else 0
-    
-    # Write result to TupleSpace (using WIT host function)
-    # Note: Actual WIT binding would be: host.tuplespace_write(ctx, tuple_fields)
-    tuple_fields = [
-        {"string-val": "calculator_result"},
-        {"string-val": operation},
-        {"float-val": result},
-        {"string-val": from_actor},
-    ]
-    # host.tuplespace_write(ctx, tuple_fields)  # Bound via WIT
-    
-    # Read results from other actors
-    pattern = [
-        {"exact": {"string-val": "calculator_result"}},
-        {"any": None},  # Match any operation
-        {"any": None},  # Match any result
-    ]
-    # results = host.tuplespace_read(ctx, pattern)  # Bound via WIT
-    
-    return json.dumps({'result': result, 'tuplespace_used': True}).encode('utf-8'), None
+from plexspaces import actor, handler, host
+
+
+@actor
+class TupleSpaceCalculator:
+    @handler("add")
+    def add(self, operands: list = None) -> dict:
+        result = sum(operands or [])
+
+        # Write the result as a tuple (a list of JSON values)
+        host.ts.write(["calculator_result", "add", result])
+
+        # Read the results of other actors; None is a wildcard
+        others = host.ts.read_all(["calculator_result", None, None])
+
+        return {"result": result, "results_seen": len(others)}
 ```
 
 **Use Cases**: Result sharing, distributed coordination, pattern matching
@@ -406,36 +384,35 @@ def handle_request(from_actor: str, message_type: str, payload: bytes) -> tuple[
 **Python Example**:
 ```python
 # workflow_actor.py
-def handle_request(from_actor: str, message_type: str, payload: bytes) -> tuple[bytes, str | None]:
-    """Orchestrate multi-step workflow"""
-    import json
-    
-    if message_type == "start_workflow":
-        request = json.loads(payload.decode('utf-8'))
-        workflow_id = request.get('workflow_id')
-        input_data = request.get('input')
-        
-        # Step 1: Start workflow (using WIT host function)
-        # host.workflow_start_workflow(ctx, workflow_id, json.dumps(input_data).encode())
-        
-        # Step 2: Schedule activities
-        # result1 = host.workflow_schedule_activity(ctx, "step1", input_data)
-        # result2 = host.workflow_schedule_activity(ctx, "step2", result1)
-        
-        # Step 3: Wait for completion
-        # final_result = host.workflow_await_workflow(ctx, workflow_id, timeout_ms=60000)
-        
-        return json.dumps({'workflow_id': workflow_id, 'status': 'started'}).encode('utf-8'), None
-    
-    elif message_type == "query_workflow":
-        request = json.loads(payload.decode('utf-8'))
-        workflow_id = request.get('workflow_id')
-        
-        # Query workflow state
-        # state = host.workflow_query_workflow(ctx, workflow_id)
-        
-        return json.dumps({'workflow_id': workflow_id, 'state': 'running'}).encode('utf-8'), None
+from plexspaces import workflow_actor, state, run_handler, signal_handler, query_handler, host
+
+
+@workflow_actor
+class Pipeline:
+    """Durable orchestration: steps call other actors with host.ask."""
+
+    status: str = state(default="idle")
+    result: dict = state(default_factory=dict)
+
+    @run_handler
+    def run(self, payload: dict = None) -> dict:
+        payload = payload or {}
+        self.status = "running"
+        step1 = host.ask(payload["worker1"], "step1", payload.get("input"), timeout_ms=60000)
+        self.result = host.ask(payload["worker2"], "step2", step1, timeout_ms=60000)
+        self.status = "done"
+        return {"status": self.status, "result": self.result}
+
+    @signal_handler("cancel")
+    def cancel(self) -> None:
+        self.status = "cancelled"
+
+    @query_handler("status")
+    def get_status(self) -> dict:
+        return {"status": self.status}
 ```
+
+The Python SDK has no `host` wrapper for the `workflow.wit` start, signal, query and activity functions; a `@workflow_actor` expresses the same shape with the run, signal and query handlers above.
 
 **Use Cases**: Multi-step processes, long-running tasks, state machines
 
@@ -448,88 +425,62 @@ def handle_request(from_actor: str, message_type: str, payload: bytes) -> tuple[
 **Python Example - Key-Value Store**:
 ```python
 # service_actor.py
-def handle_request(from_actor: str, message_type: str, payload: bytes) -> tuple[bytes, str | None]:
-    """Use Key-Value store for state management"""
-    import json
-    
-    ctx = {"tenant-id": "", "namespace": ""}  # Default context
-    
-    if message_type == "store":
-        request = json.loads(payload.decode('utf-8'))
-        key = request.get('key')
-        value = request.get('value')
-        
-        # Store value (using WIT host function)
-        # host.keyvalue_put(ctx, key, json.dumps(value).encode())
-        
-        return json.dumps({'status': 'stored'}).encode('utf-8'), None
-    
-    elif message_type == "retrieve":
-        request = json.loads(payload.decode('utf-8'))
-        key = request.get('key')
-        
-        # Retrieve value
-        # value_bytes = host.keyvalue_get(ctx, key)
-        # value = json.loads(value_bytes.decode()) if value_bytes else None
-        
-        return json.dumps({'key': key, 'value': None}).encode('utf-8'), None
+from plexspaces import actor, handler, host
+
+
+@actor
+class KeyValueActor:
+    @handler("store")
+    def store(self, key: str = "", value: dict = None) -> dict:
+        host.kv_put_json(key, value)
+        return {"status": "stored"}
+
+    @handler("retrieve")
+    def retrieve(self, key: str = "") -> dict:
+        return {"key": key, "value": host.kv_get_json(key)}
 ```
 
 **Python Example - Blob Storage**:
 ```python
-def handle_request(from_actor: str, message_type: str, payload: bytes) -> tuple[bytes, str | None]:
+from plexspaces import actor, handler, host
+
+
+@actor
+class BlobActor:
     """Use Blob storage for large objects"""
-    import json
-    
-    ctx = {"tenant-id": "", "namespace": ""}
-    
-    if message_type == "upload":
-        request = json.loads(payload.decode('utf-8'))
-        blob_id = request.get('blob_id')
-        data = request.get('data').encode()
-        
-        # Upload blob
-        # blob_id = host.blob_upload(ctx, blob_id, data, metadata)
-        
-        return json.dumps({'blob_id': blob_id}).encode('utf-8'), None
-    
-    elif message_type == "download":
-        request = json.loads(payload.decode('utf-8'))
-        blob_id = request.get('blob_id')
-        
-        # Download blob
-        # data = host.blob_download(ctx, blob_id)
-        
-        return json.dumps({'blob_id': blob_id, 'size': 0}).encode('utf-8'), None
+
+    @handler("upload")
+    def upload(self, blob_id: str = "", data: str = "") -> dict:
+        host.blob.upload(blob_id, data.encode(), "application/octet-stream")
+        return {"blob_id": blob_id}
+
+    @handler("download")
+    def download(self, blob_id: str = "") -> dict:
+        return {"blob_id": blob_id, "size": len(host.blob.download(blob_id))}
 ```
 
 **Python Example - Channels (Queues)**:
 ```python
-def handle_request(from_actor: str, message_type: str, payload: bytes) -> tuple[bytes, str | None]:
+from plexspaces import actor, handler, host
+
+CTX = {"tenant-id": "", "namespace": ""}  # ignored by the host: the deployed tenant and namespace apply
+
+
+@actor
+class QueueActor:
     """Use Channels for task queues"""
-    import json
-    
-    ctx = {"tenant-id": "", "namespace": ""}
-    
-    if message_type == "enqueue":
-        request = json.loads(payload.decode('utf-8'))
-        queue = request.get('queue')
-        message = request.get('message')
-        
-        # Send to queue
-        # host.channels_send_to_queue(ctx, queue, json.dumps(message).encode())
-        
-        return json.dumps({'status': 'enqueued'}).encode('utf-8'), None
-    
-    elif message_type == "dequeue":
-        request = json.loads(payload.decode('utf-8'))
-        queue = request.get('queue')
-        
-        # Receive from queue
-        # message_bytes = host.channels_receive_from_queue(ctx, queue, timeout_ms=5000)
-        # message = json.loads(message_bytes.decode()) if message_bytes else None
-        
-        return json.dumps({'queue': queue, 'message': None}).encode('utf-8'), None
+
+    @handler("enqueue")
+    def enqueue(self, queue: str = "", message: dict = None) -> dict:
+        host.channel.send(CTX, queue, "task", message)
+        return {"status": "enqueued"}
+
+    @handler("dequeue")
+    def dequeue(self, queue: str = "") -> dict:
+        message, ok, _err = host.channel.receive(CTX, queue, timeout_ms=5000)
+        if ok:
+            host.channel.ack(CTX, queue, message["id"])
+        return {"queue": queue, "message": message if ok else None}
 ```
 
 **See**: [Examples](../examples/README.md) for service examples across Python, Go, TypeScript, and Rust
@@ -551,62 +502,24 @@ pip install componentize-py
 #### Complete Example: Calculator Actor with GenServer
 
 ```python
-# calculator_actor.py
-"""
-Calculator Actor - Demonstrates GenServer behavior (request-reply pattern).
-See: examples/python/apps/calculator/calculator_actor.py
-"""
+# calculator_actor.py (abridged; see examples/python/apps/calculator/calculator_actor.py)
+from plexspaces import actor, state, handler
 
-def handle_request(from_actor: str, message_type: str, payload: bytes) -> bytes:
-    """
-    GenServer behavior - request-reply pattern.
-    Returns response synchronously.
-    """
-    import json
-    
-    try:
-        request = json.loads(payload.decode('utf-8'))
-        operation = request.get('operation', '')
-        operands = request.get('operands', [])
-        
-        # Perform calculation
-        if operation == 'add':
-            result = sum(operands)
-        elif operation == 'multiply':
-            result = 1
-            for op in operands:
-                result *= op
-        else:
-            return json.dumps({'error': f'Unknown operation: {operation}'}).encode('utf-8')
-        
-        # Return result (required for GenServer)
-        return json.dumps({'result': result, 'operation': operation}).encode('utf-8')
-        
-    except Exception as e:
-        return json.dumps({'error': str(e)}).encode('utf-8')
+@actor
+class Calculator:
+    last_result: float = state(default=None)
 
-def snapshot_state() -> bytes:
-    """Snapshot state for checkpointing"""
-    import json
-    return json.dumps({'last_operation': None}).encode('utf-8')
-
-# componentize-py expects an Actor class
-class Actor:
-    @staticmethod
-    def handle_request(from_actor: str, message_type: str, payload: bytes) -> bytes:
-        return handle_request(from_actor, message_type, payload)
-    
-    @staticmethod
-    def snapshot_state() -> bytes:
-        return snapshot_state()
+    @handler("add")
+    def add(self, operands: list = None) -> dict:
+        self.last_result = sum(operands or [])
+        return {"result": self.last_result, "operation": "add"}
 ```
 
 #### Building
 
 ```bash
-componentize-py calculator_actor.py \
-    -o calculator_actor.wasm \
-    --wit ../../../wit/plexspaces-actor/actor.wit
+plexspaces-py build calculator_actor.py -o calculator_actor.wasm \
+    --wit-dir ../../../wit/plexspaces-actor
 ```
 
 **See**: 
@@ -616,47 +529,19 @@ componentize-py calculator_actor.py \
 
 ### TypeScript/JavaScript
 
-**Compiler**: `javy`  
+**Compiler**: `jco componentize`  
 **WASM Size**: 500KB-2MB  
 **Best For**: Web integration, rapid development
 
 #### Setup
 
 ```bash
-# Install Javy
-cargo install javy-cli
-
-# Or download from GitHub releases
-curl -L https://github.com/bytecodealliance/javy/releases/download/v8.0.0/javy-arm-macos-v8.0.0.gz | gunzip > ~/.local/bin/javy
-chmod +x ~/.local/bin/javy
+npm install --save-dev @bytecodealliance/jco esbuild
 ```
 
 #### Example Actor
 
-```typescript
-// greeter.ts
-export function init(initialState: Uint8Array): void {
-    // Initialize actor state
-}
-
-export function handleMessage(
-    fromActor: string,
-    messageType: string,
-    payload: Uint8Array
-): Uint8Array {
-    if (messageType === "greet") {
-        const name = new TextDecoder().decode(payload);
-        const greeting = `Hello, ${name}!`;
-        return new TextEncoder().encode(greeting);
-    }
-    return new TextEncoder().encode('{"error": "unknown message type"}');
-}
-
-export function snapshotState(): Uint8Array {
-    // Serialize state for checkpointing
-    return new TextEncoder().encode('{}');
-}
-```
+See the `CalculatorActor` example under [Basic Actor](#1-basic-actor-message-handling): extend `PlexSpacesActor`, implement `getDefaultState()` and `on<Op>(payload)` handlers.
 
 #### Building
 
@@ -671,7 +556,7 @@ tsc -p .
 node build-bundle.mjs  # Uses esbuild
 
 # Build WASM component with jco (not Javy)
-jco componentize actor_bundle.mjs --wit wit/plexspaces-actor -o actor.wasm --disable all
+jco componentize actor_bundle.mjs --wit wit/plexspaces-actor -n actor-world -o actor.wasm --disable all
 ```
 
 **SDK Simplification**: 
@@ -684,50 +569,51 @@ jco componentize actor_bundle.mjs --wit wit/plexspaces-actor -o actor.wasm --dis
 
 ### Rust
 
-**Compiler**: `cargo` (wasm32-wasip2 target)  
+**Compiler**: `cargo` (wasm32-wasip1 target), then `wasm-tools` to build the component  
 **WASM Size**: 100KB-1MB  
 **Best For**: Production, performance-critical
 
 #### Setup
 
 ```bash
-rustup target add wasm32-wasip2
+rustup target add wasm32-wasip1
+cargo install wasm-tools
 ```
 
 #### Example Actor
 
 ```rust
-// calculator_actor.rs
-use std::collections::HashMap;
+use plexspaces_sdk::{gen_server_actor, plexspaces_handlers};
 
-#[export_name = "init"]
-pub extern "C" fn init(initial_state: *const u8, len: usize) {
-    // Initialize actor state
-}
+#[gen_server_actor(wasm)]
+#[derive(Default)]
+struct CounterActor;
 
-#[export_name = "handle_message"]
-pub extern "C" fn handle_message(
-    from: *const u8, from_len: usize,
-    msg_type: *const u8, msg_type_len: usize,
-    payload: *const u8, payload_len: usize,
-) -> *const u8 {
-    // Handle incoming messages
-    // Use WIT host functions via wasmtime::component::bindgen! macro
-}
-
-#[export_name = "snapshot_state"]
-pub extern "C" fn snapshot_state() -> *const u8 {
-    // Serialize state for checkpointing
+#[plexspaces_handlers(wasm)]
+impl CounterActor {
+    // WASM-mode handlers are byte-oriented: (&mut self, from_actor, payload) -> bytes.
+    #[handler("get")]
+    fn get(&mut self, _from_actor: &str, _payload: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(br#"{"value":0}"#.to_vec())
+    }
 }
 ```
+
+`#[plexspaces_handlers(wasm)]` implements `plexspaces_sdk::simple_actor::ActorWorldHandlers` (`init`, `handle_operation`) for the struct. The guest itself implements the `Guest` trait that `wit_bindgen::generate!` produces for `actor-world` (`init`, `handle`, `get_state`, `set_state`), calls `handle_operation`, and ends with `export!`. Because the host re-instantiates the guest after each call, keep mutable state in a `static`, as `examples/rust/apps/calculator/src/lib.rs` does. See the [Rust SDK](sdk.md#rust-sdk).
 
 #### Building
 
 ```bash
-cargo build --target wasm32-wasip2 --release
+cargo build --release --target wasm32-wasip1
+wasm-tools component embed wit/plexspaces-actor -w actor-world \
+    target/wasm32-wasip1/release/counter_wasm.wasm -o counter_embedded.wasm
+wasm-tools component new counter_embedded.wasm \
+    --adapt wasi_snapshot_preview1=<wasi_snapshot_preview1.reactor.wasm> -o counter.wasm
 ```
 
-**See**: `examples/rust/apps/nbody/` for Rust WASM; [WASM Deployment](wasm-deployment.md) for deploy steps
+The adapter is the `wasi_snapshot_preview1.reactor.wasm` file shipped with `@bytecodealliance/jco` (`lib/`). `examples/rust/apps/calculator/build.sh` runs these steps.
+
+**See**: `examples/rust/apps/calculator/` and `examples/rust/apps/nbody/` for Rust WASM; [WASM Deployment](wasm-deployment.md) for deploy steps
 
 ### Go
 
@@ -749,10 +635,7 @@ cargo build --target wasm32-wasip2 --release
 ```go
 package main
 
-import (
-    "encoding/json"
-    "github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
-)
+import "github.com/bhatti/PlexSpaces/sdks/go/plexspaces"
 
 // Counter implements a simple counter actor.
 type Counter struct {
@@ -810,14 +693,19 @@ host := plexspaces.NewHost()
 host.Send("other-actor", "ping", map[string]any{"data": "hello"})
 resp, err := host.Ask("other-actor", "get_balance", nil, 5000)
 host.PG().Join("workers")
-host.KVPut("key", "value")
+host.KV().Put("key", "value")
 ```
 
 #### Building
 
 ```bash
-tinygo build -target=wasi -o counter.wasm .
+tinygo build -target=wasi -o counter_core.wasm .
+wasm-tools component embed wit/plexspaces-actor -w actor-world counter_core.wasm -o counter_embedded.wasm
+wasm-tools component new counter_embedded.wasm \
+    --adapt wasi_snapshot_preview1=<wasi_snapshot_preview1.reactor.wasm> -o counter.wasm
 ```
+
+`examples/go/apps/chat_room/build.sh` runs these steps.
 
 **See**: `examples/go/apps/migrating_erlang_otp/` for a complete Go WASM example (rate limiter)
 
@@ -880,8 +768,9 @@ type WASMStateful interface {
 ```
 
 **`plexspaces.SafeMarshal`** handles these types safely: `bool`, `int`, `int32`, `int64`,
-`uint32`, `uint64`, `float32`, `float64`, `string`, `map[string]any`, `map[string]string`,
-`[]string`, `[]int`, `[]int64`, `[]float64`. Unknown types emit `null`.
+`uint`, `uint32`, `uint64`, `float32`, `float64`, `string`, `map[string]any`, `map[string]string`,
+`[]any`, `[]map[string]any`, `[]string`, `[]int`, `[]int64`, `[]float64`, `[][]int64`, `[][]float64`.
+Unknown types emit `null`.
 
 **Read-side helpers** (`WasmJSONFindObject`, `WasmJSONExtractStr`, `WasmJSONExtractInt`,
 `WasmJSONFindArray`) parse JSON via byte-level scanning — no reflection, no allocations.
@@ -895,8 +784,8 @@ For large WASM files (>5MB), use HTTP multipart upload:
 ```bash
 zip -j /tmp/calculator-app.zip calculator_actor.wasm app-config.toml
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
+  -H "Authorization: Bearer $TOKEN" \
   -F "application_id=calculator-app" \
-  -F "name=calculator" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/calculator-app.zip"
 ```
@@ -909,7 +798,6 @@ For small WASM files (<5MB), use the CLI:
 ./target/release/plexspaces deploy \
   --node localhost:8000 \
   --app-id calculator-app \
-  --name calculator \
   --version 1.0.0 \
   --wasm calculator_actor.wasm
 ```
@@ -920,21 +808,20 @@ See [WASM Deployment Guide](wasm-deployment.md) for complete deployment instruct
 
 ## Multi-Tenancy
 
-All WIT host functions support multi-tenancy via the `context` parameter:
+Every host call runs in the tenant and namespace the application was deployed under (see [Context Parameter](#context-parameter)); the `context` argument of the WIT functions is ignored by the host:
 
 ```python
-# Python example
-ctx = {"tenant-id": "tenant-123", "namespace": "production"}
+# Python example: the fields may be left empty
+ctx = {"tenant-id": "", "namespace": ""}
 
-# Use context in host function calls
 # host.keyvalue_put(ctx, "key", "value")
 # host.tuplespace_write(ctx, tuple_data)
 ```
 
 **Best Practices**:
-- Use empty strings for default/internal context
-- Use explicit tenant/namespace for multi-tenant isolation
-- All operations are scoped to the provided context
+- Leave `tenant-id` and `namespace` empty; naming another tenant or namespace has no effect
+- To reach other namespaces of the same tenant, declare `allowed_namespaces` in `app-config.toml`
+- Test tenant isolation by deploying under two tenants
 
 ## Examples
 
@@ -1030,15 +917,19 @@ except Exception as e:
 pip install componentize-py
 ```
 
-**TypeScript (`javy` not found)**:
+**TypeScript (`jco` not found)**:
 ```bash
-cargo install javy-cli
-# Or download from GitHub releases
+npm install --save-dev @bytecodealliance/jco
 ```
 
 **Rust (target not installed)**:
 ```bash
-rustup target add wasm32-wasip2
+rustup target add wasm32-wasip1
+```
+
+**Rust (`wasm-tools` not found)**:
+```bash
+cargo install wasm-tools
 ```
 
 **Go (`tinygo` not found)**:
@@ -1070,6 +961,6 @@ brew install tinygo
 - [WASM Deployment Guide](wasm-deployment.md) - Complete deployment instructions
 - [WIT Specification](https://github.com/WebAssembly/component-model/blob/main/design/mvp/WIT.md) - WebAssembly Interface Types
 - [componentize-py](https://github.com/bytecodealliance/componentize-py) - Python to WASM compiler
-- [Javy](https://github.com/bytecodealliance/javy) - JavaScript/TypeScript to WASM compiler
+- [jco](https://bytecodealliance.github.io/jco/) - JavaScript/TypeScript to WASM component compiler
 - [TinyGo](https://tinygo.org/) - Go to WASM compiler
 - [wasmtime](https://docs.wasmtime.dev/) - WASM runtime documentation

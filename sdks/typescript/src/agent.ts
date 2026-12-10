@@ -31,6 +31,8 @@
 //   }
 
 /** Step kind in an OODA agent trajectory. */
+import { newUlid } from "./ulid.js";
+
 export type AgentStepKind =
   | 'observe'
   | 'orient'
@@ -152,20 +154,6 @@ function nowMs(): number {
   return Date.now();
 }
 
-/** Generate a lightweight unique ID. Uses Math.random for WASM portability. */
-function newStepId(): string {
-  const ts = nowMs().toString(36);
-  const rnd = Math.random().toString(36).slice(2, 9);
-  return `step-${ts}-${rnd}`;
-}
-
-/** Generate a trajectory ID with different prefix. */
-function newTrajectoryId(): string {
-  const ts = nowMs().toString(36);
-  const rnd = Math.random().toString(36).slice(2, 9);
-  return `traj-${ts}-${rnd}`;
-}
-
 // ─── AgentLoop ────────────────────────────────────────────────────────────────
 
 /**
@@ -199,7 +187,7 @@ export class AgentLoop {
     this.config = { ...config };
     this.agentActorId = agentActorId;
     this.trajectory = {
-      trajectoryId: newTrajectoryId(),
+      trajectoryId: newUlid(),
       agentActorId,
       evalRunId: config.evalRunId,
       scenarioId: config.scenarioId,
@@ -279,7 +267,7 @@ export class AgentLoop {
   ): unknown {
     const started = nowMs();
     const step: AgentStep = {
-      stepId: newStepId(),
+      stepId: newUlid(),
       kind: 'tool_call',
       method: `tool:${toolName}`,
       input: { name: toolName, arguments: args },
@@ -376,7 +364,7 @@ export class AgentLoop {
   ): unknown {
     const started = nowMs();
     const step: AgentStep = {
-      stepId: newStepId(),
+      stepId: newUlid(),
       kind,
       method,
       input,

@@ -798,8 +798,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(decode(Some(&encode(&message))).unwrap(), message);
-        assert!(decode(None).is_err());
-        assert!(decode(Some(&[0xff, 0xff])).is_err());
+        assert!(matches!(
+            decode(None),
+            Err(ChannelError::SerializationError(m)) if m == "Kafka record without payload"
+        ));
+        assert!(matches!(
+            decode(Some(&[0xff, 0xff])),
+            Err(ChannelError::SerializationError(m)) if m.starts_with("Failed to decode message")
+        ));
     }
 
     #[test]

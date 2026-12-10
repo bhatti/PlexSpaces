@@ -18,8 +18,8 @@ All four SDKs expose the same ergonomics helpers over the WIT host functions:
 | Helper | Python | TypeScript | Go | Rust WASM |
 |--------|--------|------------|----|-----------|
 | First group member | `host.process_groups.first(g)` | `host.processGroups.first(g)` | `host.PG().First(g)` | `pg_first(g)` |
-| KV read JSON | `host.kv_get_json(key)` | `host.kvGetJson<T>(key)` | `host.KVGetJSON(key, &v)` | `kv_get_json(key)` |
-| KV write JSON | `host.kv_put_json(key, v)` | `host.kvPutJson(key, v)` | `host.KVPutJSON(key, v)` | `kv_put_json(key, &v)` |
+| KV read JSON | `host.kv.get_json(key)` | `host.kv.getJson<T>(key)` | `host.KV().GetJSON(key, &v)` | `kv_get_json(key)` |
+| KV write JSON | `host.kv.put_json(key, v)` | `host.kv.putJson(key, v)` | `host.KV().PutJSON(key, v)` | `kv_put_json(key, &v)` |
 | Increment one counter | `host.incr_counter(app, name)` | `host.incrCounter(app, name)` | `b.IncrCounter(host, name)` | `incr_counter(app, name)` |
 | Increment N counters | `host.incr_counters(app, {…})` | `host.incrCounters(app, {…})` | `b.IncrCounters(host, map)` | `incr_counters(app, &[…])` |
 | EventLog append | `log.append(host, prefix, e)` | `log.append(host, prefix, e)` | `log.Append(host, prefix, e)` | `log.append(prefix, &e)` |
@@ -39,7 +39,7 @@ Details: [docs/sdk.md](../docs/sdk.md) (sections *Proto generation and typed SDK
 
 ## Tests
 
-Repository root **`make test`** runs the full Cargo workspace **and** `go test ./...` (under `sdks/go`), **`npm test`** (under `sdks/typescript`), and **`pytest`** for `sdks/python` when a suitable Python environment is configured (`VENV_PATH` / system pytest). See [docs/testing.md](../docs/testing.md).
+Repository root **`make test`** runs the full Cargo workspace **and** `go test ./...` (under `sdks/go`), **`npm test`** (under `sdks/typescript`), and **`pytest`** for `sdks/python` in the virtualenv at `VENV_PATH` (default `~/venv`; the target fails when it is missing). `SKIP_SDK_TESTS=1` skips the three SDK suites. See [docs/testing.md](../docs/testing.md).
 
 ## Design Philosophy
 

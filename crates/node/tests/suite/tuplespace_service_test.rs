@@ -108,7 +108,7 @@ async fn test_write_tuple_via_grpc() {
             .build()
             .await,
     );
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Create write request
     let tuple = create_int_tuple(vec![1, 2, 3]);
@@ -166,7 +166,7 @@ async fn test_read_tuple_via_grpc() {
         .space(NO_AUTH_TENANT_ID, "");
     let _: Result<(), _> = tuplespace.write(tuple).await;
 
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Create read request
     let pattern = create_exact_pattern(vec![
@@ -231,7 +231,7 @@ async fn test_take_tuple_via_grpc() {
         .space(NO_AUTH_TENANT_ID, "");
     let _: Result<(), _> = tuplespace.write(tuple).await;
 
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Create take request
     let pattern = create_exact_pattern(vec![
@@ -286,7 +286,7 @@ async fn test_tuplespace_service_does_not_use_internal_context() {
             .build()
             .await,
     );
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Create request with valid tenant context (using defaults when auth disabled)
     let request = Request::new(WriteRequest {
@@ -354,7 +354,7 @@ async fn test_count_tuples_via_grpc() {
         let _: Result<(), _> = tuplespace.write(tuple).await;
     }
 
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Create count request
     let pattern = create_exact_pattern(vec![
@@ -402,7 +402,7 @@ async fn test_exists_tuples_via_grpc() {
         .space(NO_AUTH_TENANT_ID, "");
     let _: Result<(), _> = tuplespace.write(tuple).await;
 
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Test 1: Exists (should be true)
     let pattern_exists = create_exact_pattern(vec![
@@ -475,7 +475,7 @@ async fn test_read_with_wildcard_pattern() {
         ]))
         .await;
 
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Pattern: ("user", ?, ?)
     let mut pattern = ProtoTuple::default();
@@ -523,7 +523,7 @@ async fn test_read_no_match() {
             .await,
     );
 
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Pattern that won't match
     let pattern = create_exact_pattern(vec![tuple_field::Value::String("nonexistent".to_string())]);
@@ -561,7 +561,7 @@ async fn test_write_multiple_tuples() {
             .await,
     );
 
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Create batch
     let tuples = vec![
@@ -600,7 +600,7 @@ async fn test_write_with_missing_template() {
             .await,
     );
 
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Request with no template
     let request = Request::new(ReadRequest {
@@ -618,7 +618,6 @@ async fn test_write_with_missing_template() {
     let response = service.read(request).await;
 
     // Assert
-    assert!(response.is_err());
     let err = response.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("template") || err.message().contains("required"));
@@ -636,7 +635,7 @@ async fn test_take_with_missing_template() {
             .await,
     );
 
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Request with no template
     let request = Request::new(ReadRequest {
@@ -654,7 +653,6 @@ async fn test_take_with_missing_template() {
     let response = service.take(request).await;
 
     // Assert
-    assert!(response.is_err());
     let err = response.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("template") || err.message().contains("required"));
@@ -672,7 +670,7 @@ async fn test_count_with_missing_template() {
             .await,
     );
 
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Request with no template
     let request = Request::new(CountRequest {
@@ -686,7 +684,6 @@ async fn test_count_with_missing_template() {
     let response = service.count(request).await;
 
     // Assert
-    assert!(response.is_err());
     let err = response.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("template") || err.message().contains("required"));
@@ -704,7 +701,7 @@ async fn test_exists_with_missing_template() {
             .await,
     );
 
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Request with no template
     let request = Request::new(ExistsRequest {
@@ -717,7 +714,6 @@ async fn test_exists_with_missing_template() {
     let response = service.exists(request).await;
 
     // Assert
-    assert!(response.is_err());
     let err = response.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("template") || err.message().contains("required"));
@@ -747,7 +743,7 @@ async fn test_clear_tuplespace() {
             .await;
     }
 
-    let service = TupleSpaceServiceImpl::new(node.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(node.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
     // Act
     let request = Request::new(Empty {});
@@ -820,7 +816,7 @@ async fn test_persistent_tuplespace_survives_restart_and_isolates_tenants() {
     let db_path = dir.path().join("plexspaces.db");
 
     let first = node_with_persistent_tuplespace("persist-node-1", &db_path).await;
-    let service = TupleSpaceServiceImpl::new(first.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(first.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
     service
         .write(as_tenant(
             Request::new(WriteRequest {
@@ -837,7 +833,7 @@ async fn test_persistent_tuplespace_survives_restart_and_isolates_tenants() {
     drop(first);
 
     let second = node_with_persistent_tuplespace("persist-node-2", &db_path).await;
-    let service = TupleSpaceServiceImpl::new(second.service_locator().clone());
+    let service = TupleSpaceServiceImpl::new(second.service_locator().clone(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
     let read_as = |tenant: &'static str| {
         service.read(as_tenant(Request::new(read_all_request()), tenant, "ns"))
     };

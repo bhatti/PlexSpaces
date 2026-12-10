@@ -12,6 +12,7 @@ description = "Protocol buffer definitions and generated code for PlexSpaces"
 [dependencies]
 # gRPC and Protocol Buffers
 tonic = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 
@@ -26,14 +27,10 @@ async-trait = { workspace = true, optional = true }
 
 [features]
 default = ["grpc"]
-grpc = ["dep:async-trait", "dep:tokio", "dep:tonic"]
+grpc = ["dep:async-trait", "dep:tokio", "dep:tonic", "dep:tonic-prost"]
 
 [dev-dependencies]
 ulid = { workspace = true }
-
-[build-dependencies]
-tonic-build = { version = "0.12", features = ["prost"] }
-prost-build = { workspace = true }
 
 [lib]
 name = "plexspaces_proto"

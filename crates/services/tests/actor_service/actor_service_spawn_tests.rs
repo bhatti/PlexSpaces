@@ -57,21 +57,29 @@ impl plexspaces_actor::Actor for IdleActor {
     }
 }
 
-/// Registers an [`IdleActor`] behavior for each of `actor_types`, so spawning them succeeds.
+/// Registers an [`IdleActor`] behavior for each of `actor_types` in every scope the tests of this
+/// file spawn in (the registry is keyed by tenant and namespace), so spawning them succeeds.
 async fn register_idle_behaviors(
     service_locator: &plexspaces_services::ServiceLocatorImpl,
     actor_types: &[&str],
 ) {
-    use plexspaces_actor::InitializableServiceLocator;
-    let registry = plexspaces_actor::behavior_factory::BehaviorRegistry::new();
-    for actor_type in actor_types {
-        registry
-            .register(actor_type.to_string(), |_| {
-                Box::pin(async { Ok(Box::new(IdleActor) as Box<dyn plexspaces_actor::Actor>) })
-            })
-            .await;
+    use plexspaces_actor::ServiceLocator;
+    let registry = service_locator.get_behavior_registry().await.unwrap();
+    for (tenant, namespace) in [
+        ("test-tenant", "test-namespace"),
+        ("tenant-a", "ns"),
+        ("tenant-b", "ns"),
+    ] {
+        let scope = RequestContext::new_without_auth(tenant.to_string(), namespace.to_string());
+        for actor_type in actor_types {
+            registry
+                .register(&scope, "test", actor_type.to_string(), |_scope, _| {
+                    Box::pin(async { Ok(Box::new(IdleActor) as Box<dyn plexspaces_actor::Actor>) })
+                })
+                .await
+                .unwrap();
+        }
     }
-    service_locator.register_behavior_registry(Arc::new(registry)).await;
 }
 
 // Helper to wrap ObjectRegistry for ActorRegistry
@@ -95,7 +103,7 @@ async fn test_spawn_actor_always_uses_local_node_id() {
     // Create ServiceLocator and register services
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     service_locator
-        .register_service(actor_registry.clone())
+        .register_actor_registry(actor_registry.clone())
         .await;
 
     // Register ActorFactory (required for spawn_actor to work)
@@ -106,15 +114,15 @@ async fn test_spawn_actor_always_uses_local_node_id() {
         FacetManager::new(),
     )));
     service_locator
-        .register_service(virtual_actor_manager)
+        .register_virtual_actor_manager(virtual_actor_manager)
         .await;
-    service_locator.register_service(facet_manager).await;
+    service_locator.register_facet_manager(facet_manager).await;
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None, None
     )
     .await;
     service_locator
-        .register_service(actor_factory.clone())
+        .register_actor_factory_impl(actor_factory.clone())
         .await;
     let factory_trait: Arc<dyn plexspaces_actor::ActorFactory> = actor_factory.clone();
     service_locator.register_actor_factory(factory_trait).await;
@@ -182,7 +190,7 @@ async fn test_spawn_actor_rejects_remote_node_id() {
     // Create ServiceLocator and register services
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     service_locator
-        .register_service(actor_registry.clone())
+        .register_actor_registry(actor_registry.clone())
         .await;
 
     let actor_service = ActorServiceImpl::new(service_locator, "local-node".to_string());
@@ -198,7 +206,6 @@ async fn test_spawn_actor_rejects_remote_node_id() {
         HashMap::new(),
     );
     let result = CoreActorSpawnService::spawn_actor(&actor_service, &ctx, &spec).await;
-    assert!(result.is_err());
     let err_msg = result.unwrap_err().to_string();
     assert!(
         err_msg.contains("Cannot spawn actor on remote node"),
@@ -229,7 +236,7 @@ async fn test_spawn_actor_design_principle() {
     // Create ServiceLocator and register services
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     service_locator
-        .register_service(actor_registry.clone())
+        .register_actor_registry(actor_registry.clone())
         .await;
 
     // Register ActorFactory (required for spawn_actor to work)
@@ -240,15 +247,15 @@ async fn test_spawn_actor_design_principle() {
         FacetManager::new(),
     )));
     service_locator
-        .register_service(virtual_actor_manager)
+        .register_virtual_actor_manager(virtual_actor_manager)
         .await;
-    service_locator.register_service(facet_manager).await;
+    service_locator.register_facet_manager(facet_manager).await;
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None, None
     )
     .await;
     service_locator
-        .register_service(actor_factory.clone())
+        .register_actor_factory_impl(actor_factory.clone())
         .await;
     let factory_trait: Arc<dyn plexspaces_actor::ActorFactory> = actor_factory.clone();
     service_locator.register_actor_factory(factory_trait).await;
@@ -285,22 +292,22 @@ async fn test_spawn_actor_with_callback() {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
     service_locator
-        .register_service(actor_registry.clone())
+        .register_actor_registry(actor_registry.clone())
         .await;
 
     // Register ActorFactory (required for spawn_actor)
     use plexspaces_actor::actor_factory_impl::ActorFactoryImpl;
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None, None
     )
     .await;
     service_locator
-        .register_service(actor_factory.clone())
+        .register_actor_factory_impl(actor_factory.clone())
         .await;
     let factory_trait: Arc<dyn plexspaces_actor::ActorFactory> = actor_factory.clone();
     service_locator.register_actor_factory(factory_trait).await;
 
-    // Without a behavior registry the factory is found but cannot build the actor.
+    // Without the class in the registry the factory is found but cannot build the actor.
     let actor_service = ActorServiceImpl::new(service_locator.clone(), "test-node".to_string());
     let ctx =
         RequestContext::new_without_auth("test-tenant".to_string(), "test-namespace".to_string());
@@ -309,7 +316,7 @@ async fn test_spawn_actor_with_callback() {
         .await
         .expect_err("no behavior is registered for the actor type");
     assert!(
-        err.to_string().contains("No BehaviorRegistry registered"),
+        err.to_string().contains("Behavior class 'test-type' is not registered"),
         "the factory was reached, so the failure is the missing behavior: {err}"
     );
 
@@ -342,12 +349,12 @@ async fn locator_with_factory() -> (Arc<plexspaces_services::ServiceLocatorImpl>
         Arc::new(plexspaces_actor::NoMetricScopes),
     ));
     let service_locator = create_default_service_locator(Some("test-node".to_string()), None).await;
-    service_locator.register_service(actor_registry.clone()).await;
+    service_locator.register_actor_registry(actor_registry.clone()).await;
     let actor_factory = ActorFactoryImpl::new_arc(
-        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+        service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>, None, None,
     )
     .await;
-    service_locator.register_service(actor_factory.clone()).await;
+    service_locator.register_actor_factory_impl(actor_factory.clone()).await;
     let factory_trait: Arc<dyn plexspaces_actor::ActorFactory> = actor_factory.clone();
     service_locator.register_actor_factory(factory_trait).await;
     (service_locator, actor_registry)
@@ -429,22 +436,22 @@ async fn spawn_from_spec_refuses_a_spec_naming_another_tenant() {
 /// naming the caller's own tenant creates exactly one.
 #[tokio::test]
 async fn a_refused_spec_never_calls_the_behavior_factory() {
-    use plexspaces_actor::InitializableServiceLocator;
+    use plexspaces_actor::ServiceLocator;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (service_locator, _registry) = locator_with_factory().await;
     let created = Arc::new(AtomicUsize::new(0));
-    let behaviors = plexspaces_actor::behavior_factory::BehaviorRegistry::new();
+    let behaviors = service_locator.get_behavior_registry().await.unwrap();
     let counter = created.clone();
+    let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "ns".to_string());
     behaviors
-        .register("test-type".to_string(), move |_| {
+        .register(&ctx, "test", "test-type".to_string(), move |_scope, _| {
             counter.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(Box::new(IdleActor) as Box<dyn plexspaces_actor::Actor>) })
         })
-        .await;
-    service_locator.register_behavior_registry(Arc::new(behaviors)).await;
+        .await
+        .unwrap();
     let service = ActorServiceImpl::new(service_locator, "test-node".to_string());
-    let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "ns".to_string());
 
     let mut foreign = spawn_spec_for_test(&ctx, "foreign-actor", "test-type", None, HashMap::new());
     foreign.tenant_id = "tenant-b".to_string();

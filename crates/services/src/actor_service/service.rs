@@ -65,6 +65,14 @@ pub struct ActorServiceImpl {
     /// groups created in its own scope, so equal group ids in different scopes never collide.
     pub(super) shard_groups:
         Arc<tokio::sync::RwLock<std::collections::HashMap<partition::ShardGroupKey, ShardGroup>>>,
+
+    /// Group keys whose shards are being spawned: a concurrent create of the same key is refused
+    /// before it spawns anything (see `partition::create`).
+    pub(super) groups_being_created:
+        Arc<std::sync::Mutex<std::collections::HashSet<partition::ShardGroupKey>>>,
+
+    /// The local shard stops still running, one per actor (see `partition::create::LocalStops`).
+    pub(super) local_stops: partition::create::LocalStops,
 }
 
 impl ActorServiceImpl {
@@ -89,6 +97,8 @@ impl ActorServiceImpl {
             service_locator,
             local_node_id,
             shard_groups: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            groups_being_created: Default::default(),
+            local_stops: Default::default(),
         }
     }
 
@@ -224,9 +234,22 @@ impl ActorServiceImpl {
             .expect("ActorRegistry must be registered in ServiceLocator")
     }
 
+    /// The longest ask timeout a caller may request; a longer one is clamped, so a request
+    /// cannot pin a reply-tracker entry and a task for good.
+    pub(super) const MAX_ASK_TIMEOUT: Duration = Duration::from_secs(3600);
+
+    /// A request duration; absent, negative or malformed is `None` (the caller's default).
     pub(super) fn duration_from_proto(duration: Option<prost_types::Duration>) -> Option<Duration> {
-        duration
-            .map(|d| Duration::from_secs(d.seconds as u64) + Duration::from_nanos(d.nanos as u64))
+        let d = duration?;
+        let seconds = u64::try_from(d.seconds).ok()?;
+        let nanos = u32::try_from(d.nanos).ok().filter(|n| *n < 1_000_000_000)?;
+        Some(Duration::new(seconds, nanos).min(Self::MAX_ASK_TIMEOUT))
+    }
+
+    /// The name of an actor spawned without one: a ULID, unique even when two spawns share a
+    /// clock tick.
+    pub(super) fn anonymous_actor_name() -> String {
+        format!("actor-{}", ulid::Ulid::new())
     }
 
     /// The metadata of an actor message built from a request: the request headers without
@@ -296,5 +319,35 @@ impl ActorServiceImpl {
 impl plexspaces_actor::Service for ActorServiceImpl {
     fn service_name(&self) -> String {
         "ActorServiceImpl".to_string()
+    }
+}
+
+#[cfg(test)]
+mod request_value_tests {
+    use super::*;
+
+    fn secs(seconds: i64, nanos: i32) -> Option<prost_types::Duration> {
+        Some(prost_types::Duration { seconds, nanos })
+    }
+
+    #[test]
+    fn a_request_duration_that_is_negative_or_malformed_falls_back_and_a_long_one_is_clamped() {
+        let parse = ActorServiceImpl::duration_from_proto;
+        assert_eq!(parse(None), None);
+        assert_eq!(parse(secs(2, 500_000_000)), Some(Duration::new(2, 500_000_000)));
+        // `-1 s + 1e9 ns` used to wrap to `u64::MAX` seconds and panic on the addition.
+        assert_eq!(parse(secs(-1, 1_000_000_000)), None);
+        assert_eq!(parse(secs(-1, 0)), None);
+        assert_eq!(parse(secs(1, -1)), None);
+        assert_eq!(parse(secs(1, 1_000_000_000)), None);
+        assert_eq!(parse(secs(i64::MAX, 0)), Some(ActorServiceImpl::MAX_ASK_TIMEOUT));
+    }
+
+    #[test]
+    fn anonymous_actor_names_are_unique_ulids() {
+        let (a, b) = (ActorServiceImpl::anonymous_actor_name(), ActorServiceImpl::anonymous_actor_name());
+        assert_ne!(a, b);
+        let ulid = a.strip_prefix("actor-").expect("prefix");
+        assert!(ulid.parse::<ulid::Ulid>().is_ok(), "{a}");
     }
 }

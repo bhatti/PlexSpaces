@@ -118,28 +118,30 @@ mod tests {
         assert_eq!(key("").unwrap_err().code(), Code::InvalidArgument);
         assert_eq!(key(&"k".repeat(1025)).unwrap_err().code(), Code::InvalidArgument);
         // Bytes, not characters: 513 two-byte characters exceed the limit.
-        assert!(key(&"é".repeat(513)).is_err());
+        assert_eq!(key(&"é".repeat(513)).unwrap_err().code(), Code::InvalidArgument);
         assert!(prefix("").is_ok());
-        assert!(prefix(&"p".repeat(1025)).is_err());
+        assert_eq!(prefix(&"p".repeat(1025)).unwrap_err().code(), Code::InvalidArgument);
     }
 
     #[test]
     fn request_ids_are_at_most_40_characters() {
         assert!(request_id(&"i".repeat(40)).is_ok());
-        assert!(request_id(&"i".repeat(41)).is_err());
+        assert_eq!(request_id(&"i".repeat(41)).unwrap_err().code(), Code::InvalidArgument);
     }
 
     #[test]
     fn batches_have_one_to_1000_valid_entries() {
         let many = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>();
         assert!(keys(&many(1)).is_ok() && keys(&many(1000)).is_ok());
-        assert!(keys(&[]).is_err() && keys(&many(1001)).is_err());
-        assert!(keys(&["".to_string()]).is_err());
+        assert_eq!(keys(&[]).unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(keys(&many(1001)).unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(keys(&["".to_string()]).unwrap_err().code(), Code::InvalidArgument);
         let pair = |k: &str| KeyValuePair { key: k.into(), value: vec![] };
         assert!(pairs(&[pair("a")]).is_ok());
-        assert!(pairs(&[]).is_err());
-        assert!(pairs(&[pair("a"), pair("")]).is_err());
-        assert!(pairs(&many(1001).iter().map(|k| pair(k)).collect::<Vec<_>>()).is_err());
+        assert_eq!(pairs(&[]).unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(pairs(&[pair("a"), pair("")]).unwrap_err().code(), Code::InvalidArgument);
+        let too_many = many(1001).iter().map(|k| pair(k)).collect::<Vec<_>>();
+        assert_eq!(pairs(&too_many).unwrap_err().code(), Code::InvalidArgument);
     }
 
     #[test]

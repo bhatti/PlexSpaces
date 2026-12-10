@@ -87,7 +87,7 @@ async fn create_test_registry_with_remote_actors(
     let service_locator =
         create_default_service_locator(Some(local_node_id.to_string()), None).await;
     service_locator
-        .register_service(actor_registry.clone())
+        .register_actor_registry(actor_registry.clone())
         .await;
     // ActorFactory is already registered by create_default_service_locator
 
@@ -106,6 +106,11 @@ async fn create_test_registry_with_remote_actors(
         node_registry: None,
         grpc_address: String::new(),
         blob_http_port: 0,
+        max_thin_sessions_per_tenant: 0,
+        max_thin_sessions: 0,
+        actor_quota: None,
+        supervision_limits: None,
+        scheduling_limits: None,
     };
     service_locator.register_node_config(node_config).await;
 
@@ -125,13 +130,13 @@ async fn create_test_registry_with_remote_actors(
         FacetManager::new(),
     )));
     service_locator
-        .register_service(virtual_actor_manager)
+        .register_virtual_actor_manager(virtual_actor_manager)
         .await;
-    service_locator.register_service(facet_manager).await;
+    service_locator.register_facet_manager(facet_manager).await;
 
-    let actor_factory = Arc::new(ActorFactoryImpl::new(service_locator.clone()));
+    let actor_factory = Arc::new(ActorFactoryImpl::new(service_locator.clone(), None, None));
     service_locator
-        .register_service(actor_factory.clone())
+        .register_actor_factory_impl(actor_factory.clone())
         .await;
 
     // Register actors with local node ID to ensure local routing works.
@@ -173,7 +178,7 @@ async fn create_test_registry_with_remote_actors(
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
 
         // Also register a canonical alias with the requested node_id for lookup.
         if alias_actor_id != local_actor_id {
@@ -189,7 +194,7 @@ async fn create_test_registry_with_remote_actors(
                         behavior_kind: None,
                     },
                 )
-                .await;
+                .await.unwrap();
         }
     }
 
@@ -331,15 +336,11 @@ async fn test_actor_not_found_remote() {
     });
 
     let result = ActorServiceTrait::send_message(&service, request).await;
-    assert!(
-        result.is_err(),
-        "Should return error for non-existent actor"
-    );
-    let status = result.unwrap_err();
-    assert!(
-        status.code() == tonic::Code::NotFound || status.code() == tonic::Code::Internal,
-        "Should return NotFound or Internal, got: {:?}",
-        status.code()
+    let status = result.expect_err("Should return error for non-existent actor");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+    assert_eq!(
+        status.message(),
+        "Actor not found: nonexistent//test_actor::default@node1"
     );
 }
 
@@ -477,16 +478,10 @@ async fn test_node_not_found() {
     });
 
     let result = ActorServiceTrait::send_message(&service, request).await;
-    assert!(
-        result.is_err(),
-        "Should return error for non-existent actor"
-    );
-    let status = result.unwrap_err();
-    assert!(
-        status.code() == tonic::Code::NotFound
-            || status.code() == tonic::Code::Internal
-            || status.code() == tonic::Code::Unavailable,
-        "Should return NotFound, Internal, or Unavailable, got: {:?}",
-        status.code()
+    let status = result.expect_err("Should return error for non-existent actor");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+    assert_eq!(
+        status.message(),
+        "Actor not found: does-not-exist//test_actor::default@node1"
     );
 }

@@ -73,7 +73,7 @@ impl Supervisor {
             };
 
             result.push(ChildInfo {
-                child_id: id.clone(),
+                child_id: id.to_string(),
                 role: "supervisor".to_string(),
                 status: status as i32,
                 restart_count: supervised.restart_count,
@@ -81,6 +81,14 @@ impl Supervisor {
         }
 
         result
+    }
+
+    /// The types of the facets attached to the live instance of worker `id`, or `None` when
+    /// there is no such worker. Shows what the supervisor attached from the child spec.
+    pub async fn child_facet_types(&self, id: &ActorId) -> Option<Vec<String>> {
+        let actor = self.children.read().await.get(id)?.actor.clone();
+        let facets = actor.read().await.list_facets().await;
+        Some(facets)
     }
 
     /// Count children by type
@@ -114,24 +122,15 @@ impl Supervisor {
     /// ## Returns
     /// Some(ChildSpec) if child exists, None otherwise
     pub async fn get_childspec(&self, child_id: &str) -> Option<crate::child_spec::ChildSpec> {
-        let actor_id = ActorId::from(child_id.to_string());
+        // An id that is not canonical names no child.
+        let actor_id = ActorId::from_canonical(child_id).ok()?;
 
-        // Check actor children - ChildSpec is stored directly
-        let children = self.children.read().await;
-        if let Some(child) = children.get(&actor_id) {
+        if let Some(child) = self.children.read().await.get(&actor_id) {
             return Some(child.spec.clone());
         }
-        drop(children);
 
-        // Check supervisor children
-        let child_supervisors = self.child_supervisors.read().await;
-        if child_supervisors.contains_key(child_id) {
-            // For supervisor children, we don't have full ChildSpec stored
-            // Return a minimal spec
-            let actor_id = ActorId::from_canonical(child_id).unwrap_or_else(|_| {
-                ActorId::new(child_id, "supervisor", "default", "localhost")
-                    .expect("placeholder supervisor child id")
-            });
+        // A nested supervisor keeps no spec of its own: a read-only one carries its id.
+        if self.child_supervisors.read().await.contains_key(&actor_id) {
             return Some(crate::child_spec::ChildSpec::supervisor(
                 actor_id,
                 Arc::new(|| {

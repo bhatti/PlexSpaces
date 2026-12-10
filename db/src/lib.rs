@@ -294,9 +294,12 @@ mod tests {
                 .await
                 .expect("the same message id may exist in another scope");
         }
+        let duplicate = insert_channel_row(&pool, "t1", "ns").await.unwrap_err();
         assert!(
-            insert_channel_row(&pool, "t1", "ns").await.is_err(),
-            "an id is unique within its channel"
+            duplicate
+                .as_database_error()
+                .is_some_and(|e| e.is_unique_violation()),
+            "an id is unique within its channel: {duplicate:?}"
         );
         let claim_columns: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM pragma_table_info('channel_messages') WHERE name IN ('visible_at', 'claim_token', 'delivery_count')",

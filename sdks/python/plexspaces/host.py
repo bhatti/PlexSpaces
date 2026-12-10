@@ -28,7 +28,7 @@ Usage:
 
 import dataclasses
 import json
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 from .decorators import _desanitize_from_wasm
 from .shard_types import (
     NodePlacement,
@@ -82,6 +82,12 @@ from .proto_wire import (
     decode_application_get_status_response,
     decode_http_fetch_response,
     encode_http_fetch_request,
+)
+from .wire_journal import (
+    ActorEvent,
+    JournalReadResponse,
+    decode_journal_read_response,
+    encode_journal_read_response,
 )
 
 # Global reference to actual host module (set by runtime)
@@ -158,10 +164,18 @@ except ImportError:
     _wit_host_http = None
     _host_http_is_wit = False
 
+try:
+    from wit_world.imports import host_durability as _wit_host_durability
+    _host_durability_is_wit = True
+except ImportError:
+    _wit_host_durability = None
+    _host_durability_is_wit = False
+
 _host_is_wit = (
     _host_logging_is_wit or _host_actor_is_wit or _host_kv_is_wit
     or _host_ts_is_wit or _host_locks_is_wit or _host_blob_is_wit
     or _host_pool_is_wit or _host_shard_is_wit or _host_http_is_wit
+    or _host_durability_is_wit
 )
 
 _channels_impl = None
@@ -293,6 +307,13 @@ def _get_host_http():
     return _get_mock_host()
 
 
+def _get_host_durability():
+    """Get the host_durability WIT module, or mock."""
+    if _wit_host_durability is not None:
+        return _wit_host_durability
+    return _get_mock_host()
+
+
 def _get_channels():
     """Get the channels WIT import (real or mock fallback to _get_host_actor())."""
     global _channels_impl
@@ -335,6 +356,11 @@ class _MockHost:
         self._channel_nacked: Dict[str, bool] = {}
         self._channel_subs: Dict[str, str] = {}
         self._channel_sub_counter: int = 0
+        self._journal: List[ActorEvent] = []
+        self._effects: Dict[str, Any] = {}
+        self._replaying = False
+        # When set, every host-durability call fails with this host error text.
+        self._durability_error: Optional[str] = None
 
     def _matches_tuple(self, tuple_value: List[Any], pattern: List[Any]) -> bool:
         if len(tuple_value) != len(pattern):
@@ -753,6 +779,102 @@ class _MockHost:
             "headers": {},
             "body": "",
         })
+
+    # ========================================================================
+    # host-durability mock: in-memory journal; effects replay once recorded
+    # ========================================================================
+
+    def _durability_check(self) -> None:
+        if self._durability_error is not None:
+            raise RuntimeError(self._durability_error)
+
+    def _last_sequence(self) -> int:
+        return self._journal[-1].sequence if self._journal else 0
+
+    def journal_append(self, event_type: str, data: bytes) -> int:
+        return self.journal_append_batch([(event_type, data)])
+
+    # The host's append limits (crates/wasm-runtime/src/guest_journal.rs), so a guest that
+    # exceeds one fails under test as it would on a node.
+    _MAX_EVENT_DATA_BYTES = 256 * 1024
+    _MAX_EVENT_TYPE_BYTES = 256
+    _MAX_APPEND_BATCH = 100
+    _MAX_LOG_EVENTS = 10_000
+
+    def _check_append(self, events: list) -> None:
+        if not events:
+            raise RuntimeError("invalid-argument: no events")
+        if len(events) > self._MAX_APPEND_BATCH:
+            raise RuntimeError(
+                f"limit-exceeded: a batch holds at most {self._MAX_APPEND_BATCH} events")
+        for event_type, data in events:
+            if not event_type or len(event_type.encode()) > self._MAX_EVENT_TYPE_BYTES:
+                raise RuntimeError(
+                    f"invalid-argument: event-type must be 1 to {self._MAX_EVENT_TYPE_BYTES} bytes")
+            if len(data) > self._MAX_EVENT_DATA_BYTES:
+                raise RuntimeError(
+                    f"limit-exceeded: an event holds at most {self._MAX_EVENT_DATA_BYTES} bytes")
+
+    def journal_append_batch(self, events: list) -> int:
+        self._durability_check()
+        self._check_append(events)
+        if not self._replaying:
+            if len(self._journal) + len(events) > self._MAX_LOG_EVENTS:
+                raise RuntimeError(
+                    f"limit-exceeded: the event log holds at most {self._MAX_LOG_EVENTS} "
+                    "events: compact it")
+            for event_type, data in events:
+                self._journal.append(ActorEvent(
+                    id=f"mock-{self._last_sequence() + 1}",
+                    actor_id=self._self_id,
+                    sequence=self._last_sequence() + 1,
+                    event_type=event_type,
+                    event_data=data,
+                ))
+        return self._last_sequence()
+
+    def journal_read(self, from_sequence: int, limit: int) -> bytes:
+        self._durability_check()
+        if limit == 0:
+            raise RuntimeError("invalid-argument: limit must be at least 1")
+        limit = min(limit, 100)  # the host's read cap
+        matching = [e for e in self._journal if e.sequence >= from_sequence]
+        page = JournalReadResponse(events=matching[:limit])
+        if len(matching) > limit:
+            page.next_sequence = matching[limit].sequence
+        return encode_journal_read_response(page)
+
+    def journal_last_sequence(self) -> int:
+        self._durability_check()
+        return self._last_sequence()
+
+    def journal_compact(self, through_sequence: int) -> int:
+        self._durability_check()
+        if through_sequence >= self._last_sequence():
+            raise RuntimeError("invalid-argument: through-sequence must be below the newest event")
+        before = len(self._journal)
+        self._journal = [e for e in self._journal if e.sequence > through_sequence]
+        return before - len(self._journal)
+
+    def is_replaying(self) -> bool:
+        return self._replaying
+
+    def side_effect_lookup(self, name: str) -> Optional[bytes]:
+        self._durability_check()
+        if name not in self._effects:
+            return None
+        succeeded, value = self._effects[name]
+        if not succeeded:
+            raise RuntimeError(f"side-effect-failed: {value}")
+        return value
+
+    def side_effect_record(self, name: str, outcome: bytes) -> None:
+        self._durability_check()
+        self._effects[name] = (True, outcome)
+
+    def side_effect_record_failure(self, name: str, message: str) -> None:
+        self._durability_check()
+        self._effects[name] = (False, message)
 
     # ========================================================================
     # Channel (queue + pub/sub) mock
@@ -1813,6 +1935,67 @@ class BlobClient:
         return _get_host_blob().blob_list(prefix) or []
 
 
+class DurabilityClient:
+    """Durable event log and replay-safe side effects (WIT ``host-durability``).
+
+    Host errors (``not-configured``, ``invalid-argument``, ``limit-exceeded``, ``conflict``,
+    ``storage``, ``side-effect-failed``, ``side-effect-diverged``) propagate unchanged.
+    """
+
+    def journal_append(self, event_type: str, data: bytes) -> int:
+        """Append an event; returns its sequence (the last one while replaying)."""
+        return _get_host_durability().journal_append(event_type, data)
+
+    def journal_append_batch(self, events: List[Any]) -> int:
+        """Append up to 100 ``(event_type, data)`` pairs atomically; returns the last sequence."""
+        if _wit_host_durability is not None:
+            events = [_wit_host_durability.JournalEvent(t, d) for t, d in events]
+        return _get_host_durability().journal_append_batch(events)
+
+    def journal_read(self, from_sequence: int, limit: int) -> JournalReadResponse:
+        """Events with sequence >= from_sequence, at most limit (the host caps it)."""
+        raw = _get_host_durability().journal_read(from_sequence, limit)
+        return decode_journal_read_response(bytes(raw))
+
+    def journal_last_sequence(self) -> int:
+        """Sequence of the newest event, 0 when the log is empty."""
+        return _get_host_durability().journal_last_sequence()
+
+    def journal_compact(self, through_sequence: int) -> int:
+        """Delete events up to through_sequence (the newest is kept); returns the count."""
+        return _get_host_durability().journal_compact(through_sequence)
+
+    def is_replaying(self) -> bool:
+        """True during crash replay or instance re-creation (appends are suppressed)."""
+        return _get_host_durability().is_replaying()
+
+    def side_effect_lookup(self, name: str) -> Optional[bytes]:
+        """The journaled outcome of the next effect, or None when it must be run."""
+        result = _get_host_durability().side_effect_lookup(name)
+        return None if result is None else bytes(result)
+
+    def side_effect_record(self, name: str, outcome: bytes) -> None:
+        """Journal the outcome of the effect the last lookup asked to run."""
+        _get_host_durability().side_effect_record(name, outcome)
+
+    def side_effect_record_failure(self, name: str, message: str) -> None:
+        """Journal that the effect failed; a replay reports the same failure."""
+        _get_host_durability().side_effect_record_failure(name, message)
+
+    def run_side_effect(self, name: str, effect: Callable[[], bytes]) -> bytes:
+        """Run ``effect`` once across replays: a journaled outcome (or failure) wins."""
+        journaled = self.side_effect_lookup(name)
+        if journaled is not None:
+            return journaled
+        try:
+            outcome = effect()
+        except Exception as error:
+            self.side_effect_record_failure(name, str(error))
+            raise
+        self.side_effect_record(name, outcome)
+        return outcome
+
+
 class ActorRef:
     """Lightweight handle to a named virtual actor.
 
@@ -1873,6 +2056,7 @@ class Host:
         self.alarm = AlarmClient()
         self.locks = LockClient()
         self.blob = BlobClient()
+        self.durability = DurabilityClient()
 
     def send(self, to: str, msg_type: str, payload: Optional[Union[str, Dict[str, Any], List[Any]]] = None) -> str:
         """

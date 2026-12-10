@@ -35,7 +35,7 @@
 use plexspaces_actor::ServiceLocator as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
+use tokio::time::Duration;
 
 use async_trait::async_trait;
 use plexspaces::ActorId;
@@ -74,6 +74,25 @@ fn test_actor_id_string(name: &str) -> String {
 
 fn supervision_test_ctx() -> RequestContext {
     RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string())
+}
+
+/// Waits for the next event of one of the `wanted` types and returns it. The supervisor's own
+/// event is the signal that a restart happened, so no test waits on the clock; the guard only
+/// turns an event that never comes into a failure instead of a hang.
+async fn next_event_of(
+    events: &mut tokio::sync::mpsc::Receiver<plexspaces_actor::SupervisorEvent>,
+    wanted: &[SupervisorEventType],
+) -> plexspaces_actor::SupervisorEvent {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let event = events.recv().await.expect("the supervisor outlives the test");
+            if wanted.iter().any(|kind| event.event_type == kind.clone() as i32) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("the awaited supervisor event arrives")
 }
 
 // ============================================================================
@@ -182,7 +201,7 @@ impl ActorTrait for CounterWorker {
 async fn test_one_for_one_restart() {
     // Create supervisor with ONE_FOR_ONE strategy
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("one-for-one-supervisor"), SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("one-for-one-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
@@ -256,7 +275,7 @@ async fn test_one_for_one_restart() {
     )
     .await;
 
-    let faulty_ref = supervisor
+    let _faulty_ref = supervisor
         .add_child(faulty_spec)
         .await
         .expect("Failed to add faulty worker");
@@ -269,36 +288,26 @@ async fn test_one_for_one_restart() {
     let _ = event_rx.recv().await; // faulty started
     let _ = event_rx.recv().await; // stable started
 
-    // Send messages to faulty worker to trigger crash
-    let ctx = supervision_test_ctx();
-    for _ in 0..3 {
-        let _ = faulty_ref
-            .tell(&ctx, create_test_message(b"test".to_vec()))
-            .await;
-        sleep(Duration::from_millis(10)).await;
+    // A message error does not end an actor, so the failure is reported to the supervisor
+    // as an exit would be: the strategies are what is under test, not the actor loop.
+    supervisor
+        .handle_failure(&test_actor_id("faulty-worker"), "crash".to_string(), None)
+        .await
+        .expect("the failure is handled");
+
+    // ONE_FOR_ONE restarts only the faulty worker
+    let restarted = next_event_of(&mut event_rx, &[SupervisorEventType::SupervisorEventChildRestarted]).await;
+    assert!(restarted.actor_id.contains("faulty-worker"), "{}", restarted.actor_id);
+
+    // Everything the supervisor published meanwhile is queued: the stable worker never failed.
+    while let Ok(event) = event_rx.try_recv() {
+        assert!(
+            !(event.event_type == SupervisorEventType::SupervisorEventChildFailed as i32
+                && event.actor_id.contains("stable-worker")),
+            "Stable worker should not fail in ONE_FOR_ONE"
+        );
     }
 
-    // Wait for restart event (ONE_FOR_ONE should restart only faulty worker)
-    sleep(Duration::from_millis(100)).await;
-
-    // Verify the stable worker never fails
-
-    while let Ok(event) = tokio::time::timeout(Duration::from_millis(100), event_rx.recv()).await {
-        if let Some(event) = event {
-            let event_type = SupervisorEventType::try_from(event.event_type)
-                .unwrap_or(SupervisorEventType::SupervisorEventUnspecified);
-            match event_type {
-                SupervisorEventType::SupervisorEventChildFailed
-                    if event.actor_id == "stable-worker" =>
-                {
-                    panic!("Stable worker should not fail in ONE_FOR_ONE");
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // The only assertion is that the stable worker is never reported as failed.
 }
 
 // ============================================================================
@@ -309,7 +318,7 @@ async fn test_one_for_one_restart() {
 async fn test_one_for_all_restart() {
     // Create supervisor with ONE_FOR_ALL strategy
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("one-for-all-supervisor"), SupervisionStrategy::OneForAll {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("one-for-all-supervisor"), SupervisionStrategy::OneForAll {
             max_restarts: 3,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
@@ -381,7 +390,7 @@ async fn test_one_for_all_restart() {
     )
     .await;
 
-    let worker1_ref = supervisor
+    let _worker1_ref = supervisor
         .add_child(worker1_spec)
         .await
         .expect("Failed to add worker1");
@@ -394,19 +403,20 @@ async fn test_one_for_all_restart() {
     let _ = event_rx.recv().await;
     let _ = event_rx.recv().await;
 
-    // Trigger crash in worker1
-    let ctx = supervision_test_ctx();
-    let _ = worker1_ref
-        .tell(&ctx, create_test_message(b"crash".to_vec()))
-        .await;
-    let _ = worker1_ref
-        .tell(&ctx, create_test_message(b"crash".to_vec()))
-        .await;
+    // Worker1 fails
+    supervisor
+        .handle_failure(&test_actor_id("worker1"), "crash".to_string(), None)
+        .await
+        .expect("the failure is handled");
 
-    sleep(Duration::from_millis(100)).await;
-
-    // ONE_FOR_ALL should restart ALL children when one fails
-    // This test documents expected behavior
+    // ONE_FOR_ALL restarts every child when one fails
+    let mut restarted = std::collections::BTreeSet::new();
+    while restarted.len() < 2 {
+        let event =
+            next_event_of(&mut event_rx, &[SupervisorEventType::SupervisorEventChildRestarted]).await;
+        restarted.insert(if event.actor_id.contains("worker1") { "worker1" } else { "worker2" });
+    }
+    assert_eq!(restarted.len(), 2, "both workers were restarted");
 }
 
 // ============================================================================
@@ -417,7 +427,7 @@ async fn test_one_for_all_restart() {
 async fn test_rest_for_one_restart() {
     // Create supervisor with REST_FOR_ONE strategy
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("rest-for-one-supervisor"), SupervisionStrategy::RestForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("rest-for-one-supervisor"), SupervisionStrategy::RestForOne {
             max_restarts: 3,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
@@ -483,7 +493,7 @@ async fn test_rest_for_one_restart() {
 async fn test_restart_limits() {
     // Create supervisor with low restart limit
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("limited-supervisor"), SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("limited-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 2, 
             within_seconds: 10,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
@@ -522,25 +532,35 @@ async fn test_restart_limits() {
     )
     .await;
 
-    let crasher_ref = supervisor
+    let _crasher_ref = supervisor
         .add_child(spec)
         .await
         .expect("Failed to add crasher");
     let _ = event_rx.recv().await; // Started event
 
-    // Trigger multiple crashes
-    let ctx = supervision_test_ctx();
-    for _ in 0..5 {
-        let _ = crasher_ref
-            .tell(&ctx, create_test_message(b"crash".to_vec()))
+    // Each reported failure takes a restart until the budget is spent.
+    let mut crashes = 0;
+    loop {
+        let _ = supervisor
+            .handle_failure(&test_actor_id("crasher"), "crash".to_string(), None)
             .await;
-        sleep(Duration::from_millis(50)).await;
+        crashes += 1;
+        let event = next_event_of(
+            &mut event_rx,
+            &[
+                SupervisorEventType::SupervisorEventChildRestarted,
+                SupervisorEventType::SupervisorEventMaxRestartsExceeded,
+            ],
+        )
+        .await;
+        if event.event_type == SupervisorEventType::SupervisorEventMaxRestartsExceeded as i32 {
+            break;
+        }
+        assert!(crashes < 10, "the supervisor never gave up");
     }
 
-    sleep(Duration::from_millis(200)).await;
-
-    // After max_restarts is exceeded, supervisor should give up
-    // This test documents expected behavior
+    // max_restarts is 2: the third crash exceeds it
+    assert_eq!(crashes, 3, "the supervisor gave up on the third crash");
 }
 
 // ============================================================================
@@ -551,13 +571,13 @@ async fn test_restart_limits() {
 async fn test_hierarchical_supervision() {
     // Create root supervisor (held for the duration of the test)
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (_root_supervisor, _root_events) = Supervisor::new(test_actor_id_string("root-supervisor"), SupervisionStrategy::OneForOne {
+    let (_root_supervisor, _root_events) = Supervisor::new(test_actor_id("root-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // Create child supervisor
-    let (child_supervisor, mut child_events) = Supervisor::new(test_actor_id_string("child-supervisor"), SupervisionStrategy::OneForOne {
+    let (child_supervisor, mut child_events) = Supervisor::new(test_actor_id("child-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
@@ -613,7 +633,7 @@ async fn test_hierarchical_supervision() {
 #[tokio::test]
 async fn test_permanent_restart_policy() {
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("policy-supervisor"), SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("policy-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
@@ -664,7 +684,7 @@ async fn test_permanent_restart_policy() {
 #[tokio::test]
 async fn test_temporary_restart_policy() {
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("temp-supervisor"), SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("temp-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
@@ -715,7 +735,7 @@ async fn test_temporary_restart_policy() {
 #[tokio::test]
 async fn test_transient_restart_policy() {
     let service_locator = plexspaces_node::create_default_service_locator(None, None).await;
-    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id_string("transient-supervisor"), SupervisionStrategy::OneForOne {
+    let (supervisor, mut event_rx) = Supervisor::new(test_actor_id("transient-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());

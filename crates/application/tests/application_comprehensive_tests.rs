@@ -50,7 +50,7 @@ impl Application for TestApplication {
         }
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
         if self.stop_fails {
             Err(ApplicationError::ShutdownFailed(
                 "shutdown error".to_string(),
@@ -85,7 +85,6 @@ async fn test_application_start_failure() {
     };
 
     let result = app.start(node).await;
-    assert!(result.is_err());
     match result.unwrap_err() {
         ApplicationError::StartupFailed(msg) => {
             assert!(msg.contains("startup error"));
@@ -104,8 +103,7 @@ async fn test_application_stop_failure() {
         health_status: HealthStatus::HealthStatusHealthy,
     };
 
-    let result = app.stop().await;
-    assert!(result.is_err());
+    let result = app.stop(std::time::Duration::from_secs(5)).await;
     match result.unwrap_err() {
         ApplicationError::ShutdownFailed(msg) => {
             assert!(msg.contains("shutdown error"));

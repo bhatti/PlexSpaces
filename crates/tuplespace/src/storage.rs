@@ -160,14 +160,12 @@ pub trait TupleSpaceStorage: Send + Sync {
     /// - SerializationError if tuple can't be serialized
     async fn write(&self, tuple: Tuple) -> Result<String, TupleSpaceError>;
 
-    /// Write multiple tuples atomically (if supported)
+    /// Write multiple tuples; SQL: one transaction, Redis: one atomic pipeline, DynamoDB:
+    /// chunked and NOT atomic
     ///
     /// ## Returns
     /// Vector of tuple IDs
     ///
-    /// ## Notes
-    /// - Some backends (PostgreSQL, Redis) support atomic writes
-    /// - Others (Memory, SQLite) may write sequentially
     async fn write_batch(&self, tuples: Vec<Tuple>) -> Result<Vec<String>, TupleSpaceError>;
 
     /// Read tuples matching pattern (non-destructive)

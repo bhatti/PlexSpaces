@@ -35,56 +35,31 @@
 //!
 //! ## Who is electable
 //!
-//! The ring is built from the object registry's node entries, not from the cluster listing of
-//! the node registry, so it covers every cluster (namespace) sharing the registry: one failure
-//! per stale node per interval, however many clusters run. The entries are paged with a keyset
-//! cursor ([`LIVE_NODES_PAGE_SIZE`] at a time), so a large registry is neither truncated nor
-//! held in memory at once. A node is electable when it
-//! - is HEALTHY (a DEAD or DEGRADED node is not; the registry filters on it),
-//! - sent a heartbeat younger than [`ELECTABLE_FRESHNESS_HEARTBEATS`] intervals, so a node that
-//!   died just now leaves the ring within about 1.5 intervals instead of waiting for the full
-//!   stale threshold (3 intervals) to pass, and a stale peer is never left without a recorder
-//!   for that long,
-//! - runs a scan: thin nodes (see [`is_thin_node_id`]) and `_unknown_` placeholder ids do
-//!   not,
-//! - is not in the stale set of this scan.
+//! The ring is built from the object registry's node entries (every cluster sharing the
+//! registry), paged with a keyset cursor ([`MAX_PAGE_SIZE`] at a time). A node is electable when
+//! it is HEALTHY, sent a heartbeat younger than [`ELECTABLE_FRESHNESS_HEARTBEATS`] intervals
+//! (so a dead node leaves the ring in about 1.5 intervals, not 3), runs a scan (thin nodes, see
+//! [`is_thin_node_id`], and `_unknown_` ids do not) and is not in this scan's stale set. The
+//! ring is built only when a stale peer exists; freshness is judged on this node's clock, so
+//! skew shifts the bound by the skew.
 //!
-//! The scanning node is always in its own ring unless it is stale itself: the freshness rule is
-//! applied to peers only. The ring is only built when at least one stale peer exists. Freshness
-//! compares the heartbeat written by the peer with this node's clock, so clock skew between
-//! nodes shifts the bound by the skew.
+//! Decision: the scanning node always counts itself in the ring, whatever its own heartbeat age,
+//! so the rings of two nodes can differ for up to 1.5 intervals and a stale node can be elected
+//! twice. Rejected: applying the freshness rule to self too (a lone survivor, or a node whose
+//! own row is absent, would never record and never declare its peers dead).
 //!
-//! Decision: the scanning node always counts itself in the ring, whatever its own heartbeat age.
-//! A node whose own heartbeat is between [`ELECTABLE_FRESHNESS_HEARTBEATS`] and
-//! [`STALE_THRESHOLD_HEARTBEATS`] intervals old therefore still counts itself while its peers
-//! already leave it out, the rings differ for up to 1.5 intervals, and a stale node can be
-//! elected twice in one interval. Rejected alternative: applying the freshness rule to self
-//! too. With a single node, or a node registered late, nobody would record, and the
-//! registration scanned for self may be absent (the unregistered-local tests rely on this), so
-//! a lone survivor could never declare its peers dead.
-//!
-//! The duplicate is harmless because recording is idempotent: the registry counts a failure
-//! at most once per (heartbeat the scanner observed, interval slot), where the slot is the
-//! number of whole heartbeat intervals since that heartbeat (see [`stale_observation`] and
-//! `ObjectRegistry::record_stale_heartbeat_failure`). The second recorder of an interval, or
-//! one that raced a heartbeat, gets `AlreadyRecorded` and does nothing. Rejected alternative:
-//! a compare-and-set on the failure count, which does not stop a recorder that reads after the
-//! first one wrote.
-//!
-//! Other windows: two nodes can disagree about the ring for one interval while membership
-//! changes (both or neither record once; a gap leaves that interval's failure unrecorded and
-//! death is delayed, never skipped, because slots only grow). Slots are computed from each
-//! scanner's own clock: skew across a slot boundary between two recorders can still record
-//! twice in one interval.
+//! The duplicate is harmless: the registry counts a failure at most once per (observed
+//! heartbeat, interval slot), see [`stale_observation`] and
+//! `ObjectRegistry::record_stale_heartbeat_failure`; later recorders get `AlreadyRecorded`.
+//! Rejected: a compare-and-set on the failure count (it does not stop a recorder that reads
+//! after the first write). A ring gap delays a death but never skips it, because slots only grow;
+//! skew across a slot boundary can still record twice in one interval.
 //!
 //! ## Time
 //!
-//! One `Clock` serves the whole path: the node registry stamps heartbeats from it, the object
-//! registry stamps its own and judges staleness with it, and the scan judges electability with
-//! it (`ServiceLocator::clock()`, injected through `Node::new_with_clock` /
-//! `NodeBuilder::with_clock`). Rejected alternative: each registry reading the system clock,
-//! which made the election untestable without an hour-long interval and a frozen real-time
-//! hack. Tests share one `ManualClock` and age heartbeats against it.
+//! One injected `Clock` (`ServiceLocator::clock()`) serves the node registry, the object registry
+//! and the electability check. Rejected: each registry reading the system clock (the election
+//! was untestable without an hour-long interval). Tests share one `ManualClock`.
 
 use super::definition::Node;
 use super::error::NodeError;
@@ -93,11 +68,13 @@ use plexspaces_actor::{
     RequestContext, RequestContextExt, ServiceLocator as _, StaleObservation,
 };
 use plexspaces_actor::object_registrations::is_system_node_row;
+use plexspaces_common::{Clock, MAX_PAGE_SIZE};
 use plexspaces_proto::node::v1::NodeCapacity;
 use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectType};
-use plexspaces_services::node_registry::{is_thin_node_id, NodeRegistry};
+use plexspaces_common::is_thin_node_id;
+use plexspaces_services::node_registry::NodeRegistry;
 use plexspaces_services::ServiceLocatorImpl;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 type RegistryError = Box<dyn std::error::Error + Send + Sync>;
@@ -105,12 +82,6 @@ type RegistryError = Box<dyn std::error::Error + Send + Sync>;
 /// Counter of idempotent failure records by `outcome` (`recorded` or `already_recorded`, a
 /// fixed set): a rising `already_recorded` share means the election rings disagree.
 const STALE_FAILURES_METRIC: &str = "plexspaces_node_stale_heartbeat_failures_total";
-
-/// Most stale node registrations one scan reads; the next scan reads the rest.
-const STALE_SCAN_LIMIT: usize = 1000;
-
-/// Node entries read from the object registry per page while building the ring of live nodes.
-const LIVE_NODES_PAGE_SIZE: usize = 1000;
 
 /// Heartbeat intervals without a heartbeat before a node registration is stale.
 pub(super) const STALE_THRESHOLD_HEARTBEATS: u64 = 3;
@@ -140,19 +111,24 @@ fn elected_recorder<'a>(live_node_ids: &'a [String], stale_node_id: &str) -> Opt
         .map(String::as_str)
 }
 
+/// Milliseconds since the last heartbeat of `entry`; `None` when it never sent one. A heartbeat
+/// ahead of this clock (skew) counts as age zero.
+fn heartbeat_age_ms(entry: &ObjectRegistration, now_ms: i64) -> Option<i64> {
+    entry.last_heartbeat.as_ref().map(|heartbeat| {
+        let heartbeat_ms = heartbeat
+            .seconds
+            .saturating_mul(1000)
+            .saturating_add(i64::from(heartbeat.nanos) / 1_000_000);
+        now_ms.saturating_sub(heartbeat_ms).max(0)
+    })
+}
+
 /// Whether the node entry `entry` can be elected at `now_ms`: a row of the node table (the
 /// system tenant), HEALTHY, heartbeat fresher than [`ELECTABLE_FRESHNESS_HEARTBEATS`] intervals
 /// (a missing heartbeat is not fresh), and a node that runs a scan.
 fn is_electable(entry: &ObjectRegistration, now_ms: i64, interval_ms: u64) -> bool {
     let max_age_ms = (interval_ms as f64 * ELECTABLE_FRESHNESS_HEARTBEATS) as i64;
-    let fresh = entry.last_heartbeat.as_ref().is_some_and(|heartbeat| {
-        let heartbeat_ms = heartbeat
-            .seconds
-            .saturating_mul(1000)
-            .saturating_add(i64::from(heartbeat.nanos) / 1_000_000);
-        // A heartbeat ahead of this clock (skew) counts as age zero.
-        now_ms.saturating_sub(heartbeat_ms).max(0) < max_age_ms
-    });
+    let fresh = heartbeat_age_ms(entry, now_ms).is_some_and(|age| age < max_age_ms);
     is_system_node_row(entry)
         && entry.health_status == HealthStatus::HealthStatusHealthy as i32
         && fresh
@@ -220,6 +196,37 @@ async fn live_node_ids(
 }
 
 impl Node {
+    /// Removes the thin-node rows this node or a dead node left behind (see
+    /// [`sweep_orphaned_thin_nodes`]); a failure is logged and the node still starts, because the
+    /// rows only show a stale connected client until the next restart.
+    pub(super) async fn sweep_orphaned_thin_nodes(&self) {
+        let Some(object_registry) = self.service_locator.get_object_registry().await else {
+            return;
+        };
+        let interval_ms = super::config::heartbeat_interval_ms(&self.config);
+        match sweep_orphaned_thin_nodes(
+            self.id.as_str(),
+            &object_registry,
+            self.service_locator.clock().as_ref(),
+            interval_ms,
+            MAX_PAGE_SIZE,
+            // Cancelled with the rest of the startup when a shutdown begins (`Node::start`).
+            || tokio::time::sleep(std::time::Duration::from_millis(interval_ms)),
+        )
+        .await
+        {
+            Ok(removed) if removed > 0 => {
+                tracing::info!(node_id = %self.id.as_str(), removed, "Removed orphaned thin-node rows");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                node_id = %self.id.as_str(),
+                error = %error,
+                "Could not sweep orphaned thin-node rows"
+            ),
+        }
+    }
+
     /// Send heartbeat with node capacity through NodeRegistry.
     pub(super) async fn send_heartbeat_with_capacity(&self) -> Result<(), NodeError> {
         // Use same context as registration (internal context, cluster_name as namespace if defined)
@@ -289,7 +296,7 @@ pub(super) async fn scan_stale_node_registrations(
         &object_registry,
         service_locator.clock().now_ms(),
         heartbeat_interval_ms,
-        LIVE_NODES_PAGE_SIZE,
+        MAX_PAGE_SIZE,
     )
     .await;
 }
@@ -311,7 +318,7 @@ async fn scan_with_registry(
     // cannot crowd nodes out. The tenant and thin-node filters below run after the limit, so a
     // NODE row of a tenant or a thin node can use up part of one scan; the next scan sees the rest.
     let stale = match object_registry
-        .find_stale_heartbeats(&admin_ctx, threshold_secs, Some(ObjectType::ObjectTypeNode), STALE_SCAN_LIMIT)
+        .find_stale_heartbeats(&admin_ctx, threshold_secs, Some(ObjectType::ObjectTypeNode), MAX_PAGE_SIZE)
         .await
     {
         // A thin node's liveness is its socket (the WsRegistry), its row's heartbeat is never
@@ -363,6 +370,198 @@ async fn scan_with_registry(
             record_stale_heartbeat(local_node_id, object_registry, reg, observed).await;
         }
     }
+}
+
+/// Removes the thin-node rows `local_node_id` cannot be serving: those it owned before a restart,
+/// those without an owner and those whose owner is gone. Run once before the node serves; a row of
+/// a live peer, or written after the sweep started, stays.
+///
+/// Decision: a peer owner is gone only when stale on two looks, one `between_looks` apart, with
+/// an unchanged heartbeat (a skewed clock still advances it). Rejected: one look.
+/// docs/security.md, "Thin node registration".
+pub(super) async fn sweep_orphaned_thin_nodes<W, Fut>(
+    local_node_id: &str,
+    object_registry: &Arc<dyn ObjectRegistry>,
+    clock: &dyn Clock,
+    heartbeat_interval_ms: u64,
+    page_size: usize,
+    between_looks: W,
+) -> Result<usize, RegistryError>
+where
+    W: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let sweep_started_ms = clock.now_ms();
+    let mut removed = 0;
+    let mut live_owners = HashSet::new();
+    let mut suspects = BTreeMap::new();
+    let mut cursor = Some(DiscoverCursor::First);
+    while let Some(at) = cursor {
+        let (rows, next) = thin_rows_page(object_registry, at, page_size).await?;
+        for row in rows.iter().filter(|row| !written_after(row, sweep_started_ms)) {
+            let owner = row.owner_node_id.as_str();
+            if owner.is_empty() || owner == local_node_id {
+                remove_thin_row(object_registry, row).await?;
+                removed += 1;
+            } else if !live_owners.contains(owner) && !suspects.contains_key(owner) {
+                match look_at_owner(object_registry, owner, clock.now_ms(), heartbeat_interval_ms)
+                    .await?
+                {
+                    OwnerLook::Live => {
+                        live_owners.insert(owner.to_string());
+                    }
+                    OwnerLook::Stale { heartbeat } => {
+                        suspects.insert(owner.to_string(), heartbeat);
+                    }
+                }
+            }
+        }
+        cursor = next;
+    }
+    if suspects.is_empty() {
+        return Ok(removed);
+    }
+
+    between_looks().await;
+    let mut gone = BTreeSet::new();
+    for (owner, first_heartbeat) in suspects {
+        let look = look_at_owner(object_registry, &owner, clock.now_ms(), heartbeat_interval_ms)
+            .await?;
+        if look == (OwnerLook::Stale { heartbeat: first_heartbeat }) {
+            gone.insert(owner);
+        }
+    }
+    let mut cursor = Some(DiscoverCursor::First);
+    while let Some(at) = cursor {
+        let (rows, next) = thin_rows_page(object_registry, at, page_size).await?;
+        for row in rows.iter().filter(|row| !written_after(row, sweep_started_ms)) {
+            if gone.contains(row.owner_node_id.as_str()) {
+                remove_thin_row(object_registry, row).await?;
+                removed += 1;
+            }
+        }
+        cursor = next;
+    }
+    Ok(removed)
+}
+
+/// The thin-node rows of one page of node rows from `cursor`, and the cursor of the next page
+/// (none after the last).
+async fn thin_rows_page(
+    object_registry: &Arc<dyn ObjectRegistry>,
+    cursor: DiscoverCursor,
+    page_size: usize,
+) -> Result<(Vec<ObjectRegistration>, Option<DiscoverCursor>), RegistryError> {
+    // system-scope: the sweep reads thin-node rows of every tenant and serves no request.
+    let page = object_registry
+        .discover(
+            &RequestContext::system_admin(),
+            DiscoverOptions {
+                object_type: Some(ObjectType::ObjectTypeNode),
+                cursor: Some(cursor),
+                limit: page_size,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let next = match page.last() {
+        Some(last) if page.len() >= page_size => Some(DiscoverCursor::after(last)),
+        _ => None,
+    };
+    let thin = page.into_iter().filter(|row| is_thin_node_id(&row.object_id)).collect();
+    Ok((thin, next))
+}
+
+/// Whether `row` was created or updated after `instant_ms`.
+fn written_after(row: &ObjectRegistration, instant_ms: i64) -> bool {
+    let millis = |stamp: &prost_types::Timestamp| {
+        stamp.seconds.saturating_mul(1000).saturating_add(i64::from(stamp.nanos) / 1_000_000)
+    };
+    [row.created_at.as_ref(), row.updated_at.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|stamp| millis(stamp) > instant_ms)
+}
+
+/// Longest heartbeat age, in ms, below which the sweep never calls an owner gone.
+const SWEEP_MIN_STALE_MS: i64 = 30_000;
+
+/// What one look at the node row of a thin-node owner found.
+#[derive(Clone, Debug, PartialEq)]
+enum OwnerLook {
+    /// The owner has a row that is not DEAD and whose heartbeat is no older than
+    /// max([`STALE_THRESHOLD_HEARTBEATS`] intervals, [`SWEEP_MIN_STALE_MS`]).
+    Live,
+    /// No such row; `heartbeat` is the newest heartbeat the owner's rows carry, if any.
+    Stale { heartbeat: Option<prost_types::Timestamp> },
+}
+
+/// Looks at the full node `owner`, which serves the sockets of its thin rows if it is
+/// [`OwnerLook::Live`]. An empty owner serves nothing. Every call reads the registry.
+async fn look_at_owner(
+    object_registry: &Arc<dyn ObjectRegistry>,
+    owner: &str,
+    now_ms: i64,
+    heartbeat_interval_ms: u64,
+) -> Result<OwnerLook, RegistryError> {
+    if owner.is_empty() {
+        return Ok(OwnerLook::Stale { heartbeat: None });
+    }
+    // system-scope: the owner's node row lives in its cluster's namespace, whichever tenant's
+    // session the row being swept belongs to.
+    let rows = object_registry
+        .discover(
+            &RequestContext::system_admin(),
+            DiscoverOptions {
+                object_type: Some(ObjectType::ObjectTypeNode),
+                node_id: Some(owner.to_string()),
+                limit: plexspaces_common::MAX_PAGE_SIZE,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let stale_after_ms =
+        ((heartbeat_interval_ms * STALE_THRESHOLD_HEARTBEATS) as i64).max(SWEEP_MIN_STALE_MS);
+    let owner_rows: Vec<_> =
+        rows.iter().filter(|row| is_system_node_row(row) && !is_thin_node_id(&row.node_id)).collect();
+    let live = owner_rows.iter().any(|row| {
+        row.health_status != HealthStatus::HealthStatusDead as i32
+            && heartbeat_age_ms(row, now_ms).is_some_and(|age| age <= stale_after_ms)
+    });
+    if live {
+        return Ok(OwnerLook::Live);
+    }
+    let heartbeat = owner_rows
+        .iter()
+        .filter_map(|row| row.last_heartbeat.clone())
+        .max_by_key(|stamp| (stamp.seconds, stamp.nanos));
+    Ok(OwnerLook::Stale { heartbeat })
+}
+
+/// Removes the thin-node `row` under its own scope, then marks the objects of the node dead.
+///
+/// Decision: unregister first, so a failure between the two steps never leaves dead objects
+/// behind a row that still shows the node connected; a row already gone is not an error, so a
+/// retry finishes the second step.
+async fn remove_thin_row(
+    object_registry: &Arc<dyn ObjectRegistry>,
+    row: &ObjectRegistration,
+) -> Result<(), RegistryError> {
+    // tenant-source: the tenant and namespace of the registry row being removed.
+    let row_scope =
+        RequestContext::new_without_auth(row.tenant_id.clone(), row.namespace.clone()).with_admin(true);
+    match object_registry
+        .unregister(&row_scope, ObjectType::ObjectTypeNode, &row.object_id)
+        .await
+    {
+        Err(error) if !crate::actor_liveness::is_not_found(error.as_ref()) => return Err(error),
+        Ok(()) | Err(_) => {}
+    }
+    // system-scope: a thin node's objects are node-wide, across tenants and namespaces.
+    object_registry
+        .mark_objects_dead_by_node(&RequestContext::system_admin(), &row.object_id)
+        .await?;
+    Ok(())
 }
 
 /// What this scan saw of the stale registration `reg`: the heartbeat it read and how many
@@ -446,7 +645,8 @@ async fn record_stale_heartbeat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plexspaces_common::{Clock as _, ManualClock};
+    use plexspaces_common::ManualClock;
+    use plexspaces_test_utils::faulty_object_registry::FaultyObjectRegistry;
 
     fn ids(ids: &[&str]) -> Vec<String> {
         ids.iter().map(|id| id.to_string()).collect()
@@ -597,113 +797,14 @@ mod tests {
         );
     }
 
-    /// Delegates to a real registry and counts the pages read; can be told to fail listings.
-    struct CountingRegistry {
-        inner: Arc<dyn ObjectRegistry>,
-        discovers: std::sync::atomic::AtomicUsize,
+    /// An in-memory registry that counts the pages read; `fail_discover` makes listings fail.
+    async fn counting_registry(
+        clock: &Arc<ManualClock>,
         fail_discover: bool,
-    }
-
-    impl CountingRegistry {
-        async fn new(clock: &Arc<ManualClock>, fail_discover: bool) -> Arc<Self> {
-            Arc::new(Self {
-                inner: plexspaces_actor::in_memory_object_registry_with_clock(clock.clone()).await,
-                discovers: std::sync::atomic::AtomicUsize::new(0),
-                fail_discover,
-            })
-        }
-
-        fn discovers(&self) -> usize {
-            self.discovers.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ObjectRegistry for CountingRegistry {
-        async fn lookup(
-            &self,
-            ctx: &RequestContext,
-            object_id: &str,
-            object_type: Option<ObjectType>,
-        ) -> Result<Option<ObjectRegistration>, RegistryError> {
-            self.inner.lookup(ctx, object_id, object_type).await
-        }
-
-        async fn lookup_full(
-            &self,
-            ctx: &RequestContext,
-            object_type: ObjectType,
-            object_id: &str,
-        ) -> Result<Option<ObjectRegistration>, RegistryError> {
-            self.inner.lookup_full(ctx, object_type, object_id).await
-        }
-
-        async fn register(
-            &self,
-            ctx: &RequestContext,
-            registration: ObjectRegistration,
-        ) -> Result<(), RegistryError> {
-            self.inner.register(ctx, registration).await
-        }
-
-        async fn discover(
-            &self,
-            ctx: &RequestContext,
-            opts: DiscoverOptions,
-        ) -> Result<Vec<ObjectRegistration>, RegistryError> {
-            self.discovers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.fail_discover {
-                return Err("registry unavailable".into());
-            }
-            self.inner.discover(ctx, opts).await
-        }
-
-        async fn unregister(
-            &self,
-            ctx: &RequestContext,
-            object_type: ObjectType,
-            object_id: &str,
-        ) -> Result<(), RegistryError> {
-            self.inner.unregister(ctx, object_type, object_id).await
-        }
-
-        async fn heartbeat(
-            &self,
-            ctx: &RequestContext,
-            object_type: ObjectType,
-            object_id: &str,
-        ) -> Result<(), RegistryError> {
-            self.inner.heartbeat(ctx, object_type, object_id).await
-        }
-
-        async fn record_heartbeat_failure(
-            &self,
-            ctx: &RequestContext,
-            object_type: ObjectType,
-            object_id: &str,
-        ) -> Result<HealthStatus, RegistryError> {
-            self.inner.record_heartbeat_failure(ctx, object_type, object_id).await
-        }
-
-        async fn record_stale_heartbeat_failure(
-            &self,
-            ctx: &RequestContext,
-            object_type: ObjectType,
-            object_id: &str,
-            observed: StaleObservation,
-        ) -> Result<HeartbeatFailureOutcome, RegistryError> {
-            self.inner.record_stale_heartbeat_failure(ctx, object_type, object_id, observed).await
-        }
-
-        async fn find_stale_heartbeats(
-            &self,
-            ctx: &RequestContext,
-            threshold_seconds: i64,
-            object_type: Option<ObjectType>,
-            limit: usize,
-        ) -> Result<Vec<ObjectRegistration>, RegistryError> {
-            self.inner.find_stale_heartbeats(ctx, threshold_seconds, object_type, limit).await
-        }
+    ) -> Arc<FaultyObjectRegistry> {
+        let inner = plexspaces_actor::in_memory_object_registry_with_clock(clock.clone()).await;
+        let registry = FaultyObjectRegistry::over(inner);
+        Arc::new(if fail_discover { registry.failing_discover() } else { registry })
     }
 
     /// The scope of a cluster: node registrations live in the system tenant, one namespace per
@@ -713,7 +814,7 @@ mod tests {
     }
 
     async fn register_in(
-        registry: &CountingRegistry,
+        registry: &FaultyObjectRegistry,
         cluster: &str,
         id: &str,
         health: HealthStatus,
@@ -729,16 +830,16 @@ mod tests {
             .unwrap();
     }
 
-    async fn register_live(registry: &CountingRegistry, cluster: &str, id: &str, now: i64) {
+    async fn register_live(registry: &FaultyObjectRegistry, cluster: &str, id: &str, now: i64) {
         register_in(registry, cluster, id, HealthStatus::HealthStatusHealthy, RECENT_SECS, now).await;
     }
 
-    async fn register_stale(registry: &CountingRegistry, cluster: &str, id: &str, now: i64) {
+    async fn register_stale(registry: &FaultyObjectRegistry, cluster: &str, id: &str, now: i64) {
         register_in(registry, cluster, id, HealthStatus::HealthStatusHealthy, STALE_AGE_SECS, now)
             .await;
     }
 
-    async fn failures_in(registry: &CountingRegistry, cluster: &str, id: &str) -> u32 {
+    async fn failures_in(registry: &FaultyObjectRegistry, cluster: &str, id: &str) -> u32 {
         registry
             .lookup_full(&cluster_scope(cluster), ObjectType::ObjectTypeNode, id)
             .await
@@ -748,7 +849,7 @@ mod tests {
     }
 
     /// One scan of `node_id`.
-    async fn scan(registry: &Arc<CountingRegistry>, node_id: &str, now: i64, page_size: usize) {
+    async fn scan(registry: &Arc<FaultyObjectRegistry>, node_id: &str, now: i64, page_size: usize) {
         let registry: Arc<dyn ObjectRegistry> = registry.clone();
         scan_with_registry(node_id, &registry, now, INTERVAL_MS, page_size).await;
     }
@@ -757,7 +858,7 @@ mod tests {
     /// (which refuses a tenant's NODE row).
     async fn registry_with_repository(
         clock: &Arc<ManualClock>,
-    ) -> (Arc<CountingRegistry>, Arc<plexspaces_actor::object_registry::SqliteObjectRegistryRepository>)
+    ) -> (Arc<FaultyObjectRegistry>, Arc<plexspaces_actor::object_registry::SqliteObjectRegistryRepository>)
     {
         let repository = Arc::new(
             plexspaces_actor::object_registry::SqliteObjectRegistryRepository::new(
@@ -769,11 +870,7 @@ mod tests {
         );
         let inner: Arc<dyn ObjectRegistry> =
             Arc::new(plexspaces_actor::object_registry::ObjectRegistryImpl::new(repository.clone()));
-        let registry = Arc::new(CountingRegistry {
-            inner,
-            discovers: std::sync::atomic::AtomicUsize::new(0),
-            fail_discover: false,
-        });
+        let registry = Arc::new(FaultyObjectRegistry::over(inner));
         (registry, repository)
     }
 
@@ -812,8 +909,8 @@ mod tests {
         // leave the stale node unrecorded.
         put_tenant_node_row(&repository, "a2", RECENT_SECS, now).await;
 
-        scan(&registry, "a1", now, LIVE_NODES_PAGE_SIZE).await;
-        scan(&registry, "a3", now, LIVE_NODES_PAGE_SIZE).await;
+        scan(&registry, "a1", now, MAX_PAGE_SIZE).await;
+        scan(&registry, "a3", now, MAX_PAGE_SIZE).await;
 
         assert_eq!(failures_in(&registry, "east", "a15").await, 1);
     }
@@ -826,7 +923,7 @@ mod tests {
         register_live(&registry, "east", "a1", now).await;
         let tenant = put_tenant_node_row(&repository, "ghost", STALE_AGE_SECS, now).await;
 
-        scan(&registry, "a1", now, LIVE_NODES_PAGE_SIZE).await;
+        scan(&registry, "a1", now, MAX_PAGE_SIZE).await;
 
         let row = registry
             .lookup_full(&tenant, ObjectType::ObjectTypeNode, "ghost")
@@ -859,17 +956,289 @@ mod tests {
             .await
             .unwrap();
 
-        scan(&registry, "a1", now, LIVE_NODES_PAGE_SIZE).await;
+        scan(&registry, "a1", now, MAX_PAGE_SIZE).await;
 
         assert_eq!(failures_in(&registry, "east", "thin:t:c1").await, 0);
         assert_eq!(registry.discovers(), 0, "no full node is stale");
+    }
+
+    async fn register_thin(
+        registry: &FaultyObjectRegistry,
+        id: &str,
+        owner_node_id: &str,
+        now: i64,
+    ) {
+        let mut row = node_entry(
+            id,
+            HealthStatus::HealthStatusHealthy,
+            Some(STALE_AGE_SECS),
+            &format!("ws://{id}"),
+            now,
+        );
+        row.owner_node_id = owner_node_id.to_string();
+        registry.register(&cluster_scope("east"), row).await.unwrap();
+    }
+
+    /// A sweep by `a1` whose wait between the two looks does nothing.
+    async fn sweep(
+        shared: &Arc<dyn ObjectRegistry>,
+        clock: &ManualClock,
+        page_size: usize,
+    ) -> Result<usize, RegistryError> {
+        sweep_orphaned_thin_nodes("a1", shared, clock, INTERVAL_MS, page_size, || async {}).await
+    }
+
+    async fn is_registered(registry: &FaultyObjectRegistry, id: &str) -> bool {
+        registry
+            .lookup_full(&cluster_scope("east"), ObjectType::ObjectTypeNode, id)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn the_startup_sweep_removes_thin_rows_of_this_node_and_of_dead_owners_only() {
+        let clock = test_clock();
+        let now = clock.now_ms();
+        let (registry, repository) = registry_with_repository(&clock).await;
+        register_live(&registry, "east", "a1", now).await;
+        register_live(&registry, "east", "a2", now).await;
+        register_thin(&registry, "thin:t:restarted", "a1", now).await;
+        register_thin(&registry, "thin:t:orphaned", "gone", now).await;
+        register_thin(&registry, "thin:t:no-owner", "", now).await;
+        register_thin(&registry, "thin:t:held-by-a-peer", "a2", now).await;
+        put_tenant_node_row(&repository, "a-tenants-node-row", RECENT_SECS, now).await;
+
+        let shared: Arc<dyn ObjectRegistry> = registry.clone();
+        let removed = sweep(&shared, &clock, MAX_PAGE_SIZE).await.unwrap();
+
+        assert_eq!(removed, 3);
+        for gone in ["thin:t:restarted", "thin:t:orphaned", "thin:t:no-owner"] {
+            assert!(!is_registered(&registry, gone).await, "{gone} stayed");
+        }
+        for kept in ["thin:t:held-by-a-peer", "a1", "a2"] {
+            assert!(is_registered(&registry, kept).await, "{kept} was removed");
+        }
+        let tenant = RequestContext::new_without_auth("tenant-a".to_string(), "east".to_string());
+        let tenants_row = registry
+            .lookup_full(&tenant, ObjectType::ObjectTypeNode, "a-tenants-node-row")
+            .await
+            .unwrap();
+        assert!(tenants_row.is_some(), "another tenant's row stays");
+    }
+
+    #[tokio::test]
+    async fn the_startup_sweep_pages_through_every_thin_row() {
+        let clock = test_clock();
+        let now = clock.now_ms();
+        let (registry, _repository) = registry_with_repository(&clock).await;
+        register_live(&registry, "east", "a1", now).await;
+        for index in 0..5 {
+            register_thin(&registry, &format!("thin:t:c{index}"), "gone", now).await;
+        }
+
+        let shared: Arc<dyn ObjectRegistry> = registry.clone();
+        let removed = sweep(&shared, &clock, 2).await.unwrap();
+
+        assert_eq!(removed, 5);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_keeps_the_rows_of_an_owner_that_is_silent_but_not_yet_stale() {
+        let clock = test_clock();
+        let now = clock.now_ms();
+        let (registry, _repository) = registry_with_repository(&clock).await;
+        register_live(&registry, "east", "a1", now).await;
+        // Past the election freshness bound (15 s), under the stale threshold (30 s).
+        register_in(&registry, "east", "slow", HealthStatus::HealthStatusHealthy, SILENT_SECS, now)
+            .await;
+        register_in(&registry, "east", "lost", HealthStatus::HealthStatusHealthy, STALE_AGE_SECS, now)
+            .await;
+        register_thin(&registry, "thin:t:of-slow", "slow", now).await;
+        register_thin(&registry, "thin:t:of-lost", "lost", now).await;
+
+        let shared: Arc<dyn ObjectRegistry> = registry.clone();
+        let removed = sweep(&shared, &clock, MAX_PAGE_SIZE).await.unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(is_registered(&registry, "thin:t:of-slow").await, "a peer under the threshold");
+        assert!(!is_registered(&registry, "thin:t:of-lost").await, "a peer past the threshold");
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_not_gone_on_one_stale_look_but_on_two() {
+        let clock = test_clock();
+        let now = clock.now_ms();
+        let (registry, _repository) = registry_with_repository(&clock).await;
+        register_live(&registry, "east", "a1", now).await;
+        register_in(&registry, "east", "lost", HealthStatus::HealthStatusHealthy, STALE_AGE_SECS, now)
+            .await;
+        register_thin(&registry, "thin:t:of-lost", "lost", now).await;
+        let shared: Arc<dyn ObjectRegistry> = registry.clone();
+
+        // The wait ends before the second look: the rows are only suspect after the first look.
+        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let removed_at_wait = sweep_orphaned_thin_nodes(
+            "a1",
+            &shared,
+            &*clock,
+            INTERVAL_MS,
+            MAX_PAGE_SIZE,
+            || async {
+                looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    is_registered(&registry, "thin:t:of-lost").await,
+                    "nothing is deleted before the second look"
+                );
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(looks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(removed_at_wait, 1, "stale on both looks");
+        assert!(!is_registered(&registry, "thin:t:of-lost").await);
+    }
+
+    #[tokio::test]
+    async fn an_owner_that_recovers_between_the_looks_keeps_its_rows() {
+        let clock = test_clock();
+        let now = clock.now_ms();
+        let (registry, _repository) = registry_with_repository(&clock).await;
+        register_live(&registry, "east", "a1", now).await;
+        register_in(&registry, "east", "lagging", HealthStatus::HealthStatusHealthy, STALE_AGE_SECS, now)
+            .await;
+        register_thin(&registry, "thin:t:of-lagging", "lagging", now).await;
+        let shared: Arc<dyn ObjectRegistry> = registry.clone();
+
+        let removed = sweep_orphaned_thin_nodes(
+            "a1",
+            &shared,
+            &*clock,
+            INTERVAL_MS,
+            MAX_PAGE_SIZE,
+            || async {
+                // The owner heartbeats between the looks.
+                register_live(&registry, "east", "lagging", now).await;
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(removed, 0);
+        assert!(is_registered(&registry, "thin:t:of-lagging").await);
+    }
+
+    #[tokio::test]
+    async fn the_stale_bound_is_at_least_thirty_seconds_whatever_the_interval() {
+        let clock = test_clock();
+        let now = clock.now_ms();
+        let (registry, _repository) = registry_with_repository(&clock).await;
+        // 5 s interval: three intervals are 15 s, under the 30 s floor.
+        register_in(&registry, "east", "quiet", HealthStatus::HealthStatusHealthy, 20, now).await;
+        let shared: Arc<dyn ObjectRegistry> = registry.clone();
+
+        let live = look_at_owner(&shared, "quiet", now, 5_000).await.unwrap();
+        let stale = look_at_owner(&shared, "quiet", now + 11_000, 5_000).await.unwrap();
+        assert_eq!(live, OwnerLook::Live);
+        assert!(matches!(stale, OwnerLook::Stale { heartbeat: Some(_) }));
+    }
+
+    #[tokio::test]
+    async fn an_owner_whose_heartbeat_advances_but_stays_stale_keeps_its_rows() {
+        let clock = test_clock();
+        let now = clock.now_ms();
+        let (registry, _repository) = registry_with_repository(&clock).await;
+        register_live(&registry, "east", "a1", now).await;
+        register_in(&registry, "east", "skewed", HealthStatus::HealthStatusHealthy, STALE_AGE_SECS + 5, now)
+            .await;
+        register_thin(&registry, "thin:t:of-skewed", "skewed", now).await;
+        let shared: Arc<dyn ObjectRegistry> = registry.clone();
+
+        let removed = sweep_orphaned_thin_nodes(
+            "a1",
+            &shared,
+            &*clock,
+            INTERVAL_MS,
+            MAX_PAGE_SIZE,
+            || async {
+                // A live owner whose clock lags: its heartbeat moves but still reads as stale.
+                register_in(&registry, "east", "skewed", HealthStatus::HealthStatusHealthy, STALE_AGE_SECS, now)
+                    .await;
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(removed, 0);
+        assert!(is_registered(&registry, "thin:t:of-skewed").await);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_skips_a_row_written_after_it_started() {
+        let clock = test_clock();
+        let now = clock.now_ms();
+        let (registry, _repository) = registry_with_repository(&clock).await;
+        register_live(&registry, "east", "a1", now).await;
+        register_thin(&registry, "thin:t:fresh", "a1", now).await;
+
+        let shared: Arc<dyn ObjectRegistry> = registry.clone();
+        let started_before_the_row = ManualClock::at(now - 1_000);
+        let removed = sweep(&shared, &started_before_the_row, MAX_PAGE_SIZE).await.unwrap();
+
+        assert_eq!(removed, 0);
+        assert!(is_registered(&registry, "thin:t:fresh").await);
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_the_row_is_removed_leaves_no_dead_objects_behind_a_live_row() {
+        let clock = test_clock();
+        let now = clock.now_ms();
+        let (registry, _repository) = registry_with_repository(&clock).await;
+        register_live(&registry, "east", "a1", now).await;
+        register_thin(&registry, "thin:t:orphaned", "gone", now).await;
+        registry.set_marking_fails(true);
+
+        let shared: Arc<dyn ObjectRegistry> = registry.clone();
+        let failed = sweep(&shared, &clock, MAX_PAGE_SIZE).await;
+
+        assert_eq!(failed.unwrap_err().to_string(), "registry unavailable");
+        assert!(registry.marked_dead().is_empty(), "nothing was marked dead");
+        assert!(!is_registered(&registry, "thin:t:orphaned").await, "the row was removed first");
+
+        // The retry finds the row gone and the marking works again: nothing to remove.
+        registry.set_marking_fails(false);
+        let retried = sweep(&shared, &clock, MAX_PAGE_SIZE).await;
+        assert_eq!(retried.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn removing_a_row_that_is_already_gone_still_marks_its_objects_dead() {
+        let clock = test_clock();
+        let now = clock.now_ms();
+        let (registry, _repository) = registry_with_repository(&clock).await;
+        register_thin(&registry, "thin:t:half-done", "gone", now).await;
+        let shared: Arc<dyn ObjectRegistry> = registry.clone();
+        let row = registry
+            .lookup_full(&cluster_scope("east"), ObjectType::ObjectTypeNode, "thin:t:half-done")
+            .await
+            .unwrap()
+            .unwrap();
+        registry
+            .unregister(&cluster_scope("east"), ObjectType::ObjectTypeNode, "thin:t:half-done")
+            .await
+            .unwrap();
+
+        remove_thin_row(&shared, &row).await.unwrap();
+
+        assert_eq!(registry.marked_dead(), ["thin:t:half-done"]);
     }
 
     #[tokio::test]
     async fn the_ring_is_complete_whatever_the_page_size() {
         let clock = test_clock();
         let now = clock.now_ms();
-        let registry = CountingRegistry::new(&clock, false).await;
+        let registry = counting_registry(&clock, false).await;
         let mut expected = vec!["me".to_string()];
         for n in 0..7 {
             let (cluster, id) = (if n % 2 == 0 { "east" } else { "west" }, format!("n{n}"));
@@ -895,7 +1264,7 @@ mod tests {
     async fn assert_one_failure_for_two_clusters(live_per_cluster: usize) {
         let clock = test_clock();
         let now = clock.now_ms();
-        let registry = CountingRegistry::new(&clock, false).await;
+        let registry = counting_registry(&clock, false).await;
         let mut live_ids = Vec::new();
         for cluster in ["east", "west"] {
             for n in 1..=live_per_cluster {
@@ -907,7 +1276,7 @@ mod tests {
         }
 
         for id in &live_ids {
-            scan(&registry, id, now, LIVE_NODES_PAGE_SIZE).await;
+            scan(&registry, id, now, MAX_PAGE_SIZE).await;
         }
 
         for cluster in ["east", "west"] {
@@ -941,13 +1310,13 @@ mod tests {
     async fn a_stale_node_registered_in_two_clusters_counts_one_failure_per_row() {
         let clock = test_clock();
         let now = clock.now_ms();
-        let registry = CountingRegistry::new(&clock, false).await;
+        let registry = counting_registry(&clock, false).await;
         for cluster in ["east", "west"] {
             register_live(&registry, cluster, "live", now).await;
             register_stale(&registry, cluster, "twin", now).await;
         }
 
-        scan(&registry, "live", now, LIVE_NODES_PAGE_SIZE).await;
+        scan(&registry, "live", now, MAX_PAGE_SIZE).await;
 
         for cluster in ["east", "west"] {
             assert_eq!(failures_in(&registry, cluster, "twin").await, 1, "{cluster}");
@@ -958,7 +1327,7 @@ mod tests {
     async fn another_node_records_when_the_elected_recorder_has_just_gone_silent() {
         let clock = test_clock();
         let now = clock.now_ms();
-        let registry = CountingRegistry::new(&clock, false).await;
+        let registry = counting_registry(&clock, false).await;
         register_live(&registry, "east", "a1", now).await;
         register_live(&registry, "east", "a3", now).await;
         // Between the stale peer "a15" and "a3" on the ring: it would be elected, but its
@@ -968,8 +1337,8 @@ mod tests {
         assert!(SILENT_SECS > FRESHNESS_SECS && SILENT_SECS < STALE_SECS);
 
         // The silent node runs no scan.
-        scan(&registry, "a1", now, LIVE_NODES_PAGE_SIZE).await;
-        scan(&registry, "a3", now, LIVE_NODES_PAGE_SIZE).await;
+        scan(&registry, "a1", now, MAX_PAGE_SIZE).await;
+        scan(&registry, "a3", now, MAX_PAGE_SIZE).await;
 
         assert_eq!(failures_in(&registry, "east", "a15").await, 1);
     }
@@ -978,14 +1347,14 @@ mod tests {
     async fn a_dead_node_is_not_elected_even_with_a_recent_heartbeat() {
         let clock = test_clock();
         let now = clock.now_ms();
-        let registry = CountingRegistry::new(&clock, false).await;
+        let registry = counting_registry(&clock, false).await;
         register_live(&registry, "east", "a1", now).await;
         register_live(&registry, "east", "a3", now).await;
         register_in(&registry, "east", "a2", HealthStatus::HealthStatusDead, RECENT_SECS, now).await;
         register_stale(&registry, "east", "a15", now).await;
 
-        scan(&registry, "a1", now, LIVE_NODES_PAGE_SIZE).await;
-        scan(&registry, "a3", now, LIVE_NODES_PAGE_SIZE).await;
+        scan(&registry, "a1", now, MAX_PAGE_SIZE).await;
+        scan(&registry, "a3", now, MAX_PAGE_SIZE).await;
 
         assert_eq!(failures_in(&registry, "east", "a15").await, 1);
     }
@@ -994,11 +1363,11 @@ mod tests {
     async fn nothing_is_recorded_when_the_live_nodes_cannot_be_listed() {
         let clock = test_clock();
         let now = clock.now_ms();
-        let registry = CountingRegistry::new(&clock, true).await;
+        let registry = counting_registry(&clock, true).await;
         register_live(&registry, "east", "a1", now).await;
         register_stale(&registry, "east", "peer", now).await;
 
-        scan(&registry, "a1", now, LIVE_NODES_PAGE_SIZE).await;
+        scan(&registry, "a1", now, MAX_PAGE_SIZE).await;
 
         assert_eq!(registry.discovers(), 1, "the listing was attempted");
         assert_eq!(failures_in(&registry, "east", "peer").await, 0);
@@ -1008,16 +1377,16 @@ mod tests {
     async fn the_live_nodes_are_not_listed_while_no_peer_is_stale() {
         let clock = test_clock();
         let now = clock.now_ms();
-        let registry = CountingRegistry::new(&clock, false).await;
+        let registry = counting_registry(&clock, false).await;
         register_live(&registry, "east", "a1", now).await;
         register_live(&registry, "west", "b1", now).await;
 
-        scan(&registry, "a1", now, LIVE_NODES_PAGE_SIZE).await;
+        scan(&registry, "a1", now, MAX_PAGE_SIZE).await;
         assert_eq!(registry.discovers(), 0, "no stale node at all");
 
         // A scanning node's own stale registration is nobody's peer either.
         register_stale(&registry, "east", "a2", now).await;
-        scan(&registry, "a2", now, LIVE_NODES_PAGE_SIZE).await;
+        scan(&registry, "a2", now, MAX_PAGE_SIZE).await;
         assert_eq!(registry.discovers(), 0, "only the node's own registration is stale");
         assert_eq!(failures_in(&registry, "east", "a2").await, 0);
     }

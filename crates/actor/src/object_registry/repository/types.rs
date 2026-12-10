@@ -325,7 +325,10 @@ mod keyset_tests {
         assert_eq!(keyset_cursor(&ctx, &filter, 5).unwrap(), None);
         filter.cursor = Some(DiscoverCursor::First);
         assert_eq!(keyset_cursor(&ctx, &filter, 0).unwrap(), Some(&DiscoverCursor::First));
-        assert!(keyset_cursor(&ctx, &filter, 1).is_err());
+        assert!(matches!(
+            keyset_cursor(&ctx, &filter, 1),
+            Err(RepositoryError::InvalidInput(m)) if m == "offset and cursor are mutually exclusive"
+        ));
         filter.cursor = Some(DiscoverCursor::After(ObjectKey {
             tenant_id: "other".into(),
             namespace: "ns".into(),

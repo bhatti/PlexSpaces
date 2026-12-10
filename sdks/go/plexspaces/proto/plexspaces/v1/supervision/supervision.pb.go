@@ -107,6 +107,8 @@
 //  └─ ... (can have thousands of identical workers)
 //
 // Use when: Many identical workers (e.g., connection pool, request handlers)
+// Runtime: restarts like ONE_FOR_ONE; the identical-worker template lives in the ChildSpec,
+// there is no separate dynamic-start behavior.
 // ```
 //
 // ## Restart Intensity Example
@@ -134,7 +136,7 @@ package supervisionv1
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
-	v1 "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1"
+	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
 	mailbox "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/mailbox"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
@@ -165,7 +167,7 @@ const (
 	SupervisionStrategy_SUPERVISION_STRATEGY_ONE_FOR_ALL SupervisionStrategy = 2
 	// Restart failed child and all children started after it
 	SupervisionStrategy_SUPERVISION_STRATEGY_REST_FOR_ONE SupervisionStrategy = 3
-	// Simple one-for-one: all children are identical (worker pools)
+	// Simple one-for-one: all children are identical (worker pools); restarts like ONE_FOR_ONE
 	SupervisionStrategy_SUPERVISION_STRATEGY_SIMPLE_ONE_FOR_ONE SupervisionStrategy = 4
 	// Adaptive: learns from failure patterns and adapts strategy automatically
 	SupervisionStrategy_SUPERVISION_STRATEGY_ADAPTIVE SupervisionStrategy = 5
@@ -441,6 +443,10 @@ const (
 	SupervisorEventType_SUPERVISOR_EVENT_CHILD_FAILED          SupervisorEventType = 4
 	SupervisorEventType_SUPERVISOR_EVENT_MAX_RESTARTS_EXCEEDED SupervisorEventType = 5
 	SupervisorEventType_SUPERVISOR_EVENT_STRATEGY_ADAPTED      SupervisorEventType = 6
+	// The replacement of a crashed child could not be started or registered (start/init error, or
+	// the tenant is at its actor cap). `reason` carries the error. The child is left without an
+	// instance, which CHILD_FAILED alone does not tell a subscriber.
+	SupervisorEventType_SUPERVISOR_EVENT_CHILD_RESTART_FAILED SupervisorEventType = 7
 )
 
 // Enum value maps for SupervisorEventType.
@@ -453,6 +459,7 @@ var (
 		4: "SUPERVISOR_EVENT_CHILD_FAILED",
 		5: "SUPERVISOR_EVENT_MAX_RESTARTS_EXCEEDED",
 		6: "SUPERVISOR_EVENT_STRATEGY_ADAPTED",
+		7: "SUPERVISOR_EVENT_CHILD_RESTART_FAILED",
 	}
 	SupervisorEventType_value = map[string]int32{
 		"SUPERVISOR_EVENT_UNSPECIFIED":           0,
@@ -462,6 +469,7 @@ var (
 		"SUPERVISOR_EVENT_CHILD_FAILED":          4,
 		"SUPERVISOR_EVENT_MAX_RESTARTS_EXCEEDED": 5,
 		"SUPERVISOR_EVENT_STRATEGY_ADAPTED":      6,
+		"SUPERVISOR_EVENT_CHILD_RESTART_FAILED":  7,
 	}
 )
 
@@ -648,7 +656,7 @@ func (x *AdaptiveConfig) GetLearningRate() float64 {
 type ChildSpec struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Instance name + behavior class for this supervised process.
-	ActorIdentity *v1.ActorIdentity `protobuf:"bytes,1,opt,name=actor_identity,json=actorIdentity,proto3" json:"actor_identity,omitempty"`
+	ActorIdentity *common.ActorIdentity `protobuf:"bytes,1,opt,name=actor_identity,json=actorIdentity,proto3" json:"actor_identity,omitempty"`
 	// Role of this child within the application (e.g. "worker", "leader", "supervisor").
 	// Used for BehaviorRegistry dispatch when multiple children share the same actor_type.
 	Role string `protobuf:"bytes,2,opt,name=role,proto3" json:"role,omitempty"`
@@ -666,7 +674,7 @@ type ChildSpec struct {
 	// Facet configuration (for automatic attachment during actor creation)
 	// Facets are attached in priority order (high priority first) before actor.init() is called
 	// All facets are automatically restored during supervisor restart
-	Facets []*v1.Facet `protobuf:"bytes,7,rep,name=facets,proto3" json:"facets,omitempty"`
+	Facets []*common.Facet `protobuf:"bytes,7,rep,name=facets,proto3" json:"facets,omitempty"`
 	// OTP-style behavior kind for logging and observability (e.g. "GenServer", "GenEvent").
 	// When set, process_message spans and actor registration logs show this instead of the child id.
 	BehaviorKind *string `protobuf:"bytes,8,opt,name=behavior_kind,json=behaviorKind,proto3,oneof" json:"behavior_kind,omitempty"`
@@ -674,7 +682,7 @@ type ChildSpec struct {
 	// Can include: "start_module", "start_function", "supervisor_strategy"
 	Metadata map[string]string `protobuf:"bytes,10,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Exponential backoff config (when restart = RESTART_POLICY_EXPONENTIAL_BACKOFF)
-	ExponentialBackoff *v1.RetryPolicy `protobuf:"bytes,11,opt,name=exponential_backoff,json=exponentialBackoff,proto3,oneof" json:"exponential_backoff,omitempty"`
+	ExponentialBackoff *common.RetryPolicy `protobuf:"bytes,11,opt,name=exponential_backoff,json=exponentialBackoff,proto3,oneof" json:"exponential_backoff,omitempty"`
 	// Per-actor mailbox configuration. When unset, inherits the node default (IN_MEMORY).
 	// Set channel_provider = SQLITE or POSTGRES to use the shared node DB pool for
 	// a durable, DB-backed mailbox (no per-actor pool; uses node-wide shared connection).
@@ -713,7 +721,7 @@ func (*ChildSpec) Descriptor() ([]byte, []int) {
 	return file_plexspaces_v1_supervision_supervision_proto_rawDescGZIP(), []int{1}
 }
 
-func (x *ChildSpec) GetActorIdentity() *v1.ActorIdentity {
+func (x *ChildSpec) GetActorIdentity() *common.ActorIdentity {
 	if x != nil {
 		return x.ActorIdentity
 	}
@@ -755,7 +763,7 @@ func (x *ChildSpec) GetSupervisor() *SupervisorSpec {
 	return nil
 }
 
-func (x *ChildSpec) GetFacets() []*v1.Facet {
+func (x *ChildSpec) GetFacets() []*common.Facet {
 	if x != nil {
 		return x.Facets
 	}
@@ -776,7 +784,7 @@ func (x *ChildSpec) GetMetadata() map[string]string {
 	return nil
 }
 
-func (x *ChildSpec) GetExponentialBackoff() *v1.RetryPolicy {
+func (x *ChildSpec) GetExponentialBackoff() *common.RetryPolicy {
 	if x != nil {
 		return x.ExponentialBackoff
 	}
@@ -1588,7 +1596,7 @@ var File_plexspaces_v1_supervision_supervision_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_supervision_supervision_proto_rawDesc = "" +
 	"\n" +
-	"+plexspaces/v1/supervision/supervision.proto\x12\x19plexspaces.supervision.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1aplexspaces/v1/common.proto\x1a#plexspaces/v1/mailbox/mailbox.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"5\n" +
+	"+plexspaces/v1/supervision/supervision.proto\x12\x19plexspaces.supervision.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!plexspaces/v1/common/common.proto\x1a#plexspaces/v1/mailbox/mailbox.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"5\n" +
 	"\x0eAdaptiveConfig\x12#\n" +
 	"\rlearning_rate\x18\x01 \x01(\x01R\flearningRate\"\xbc\a\n" +
 	"\tChildSpec\x12J\n" +
@@ -1705,7 +1713,7 @@ const file_plexspaces_v1_supervision_supervision_proto_rawDesc = "" +
 	"\x10EventPropagation\x12!\n" +
 	"\x1dEVENT_PROPAGATION_FORWARD_ALL\x10\x00\x12%\n" +
 	"!EVENT_PROPAGATION_FILTER_CRITICAL\x10\x01\x12\x1a\n" +
-	"\x16EVENT_PROPAGATION_NONE\x10\x02*\x9b\x02\n" +
+	"\x16EVENT_PROPAGATION_NONE\x10\x02*\xc6\x02\n" +
 	"\x13SupervisorEventType\x12 \n" +
 	"\x1cSUPERVISOR_EVENT_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1eSUPERVISOR_EVENT_CHILD_STARTED\x10\x01\x12\"\n" +
@@ -1713,7 +1721,8 @@ const file_plexspaces_v1_supervision_supervision_proto_rawDesc = "" +
 	" SUPERVISOR_EVENT_CHILD_RESTARTED\x10\x03\x12!\n" +
 	"\x1dSUPERVISOR_EVENT_CHILD_FAILED\x10\x04\x12*\n" +
 	"&SUPERVISOR_EVENT_MAX_RESTARTS_EXCEEDED\x10\x05\x12%\n" +
-	"!SUPERVISOR_EVENT_STRATEGY_ADAPTED\x10\x06*\xc8\x02\n" +
+	"!SUPERVISOR_EVENT_STRATEGY_ADAPTED\x10\x06\x12)\n" +
+	"%SUPERVISOR_EVENT_CHILD_RESTART_FAILED\x10\a*\xc8\x02\n" +
 	"\x14SupervisionErrorCode\x12!\n" +
 	"\x1dSUPERVISION_ERROR_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fCHILD_NOT_FOUND\x10\x01\x12\x18\n" +
@@ -1730,7 +1739,7 @@ const file_plexspaces_v1_supervision_supervision_proto_rawDesc = "" +
 	"\x15SUPERVISOR_NOT_ACTIVE\x10\vB\x90\x05\x92A\xf6\x02\x12\x9a\x01\n" +
 	"\x1aPlexSpaces Supervision API\x12CErlang/OTP-style supervision trees for fault-tolerant actor systems\"2\n" +
 	"\n" +
-	"PlexSpaces\x12$https://github.com/bhatti/plexspaces2\x031.0*\x02\x02\x012\x10application/json:\x10application/jsonR9\n" +
+	"PlexSpaces\x12$https://github.com/bhatti/PlexSpaces2\x031.0*\x02\x02\x012\x10application/json:\x10application/jsonR9\n" +
 	"\x03400\x122\n" +
 	"\x0fInvalid request\x12\x1f\n" +
 	"\x1d\x1a\x1b.plexspaces.common.v1.ErrorR3\n" +
@@ -1779,10 +1788,10 @@ var file_plexspaces_v1_supervision_supervision_proto_goTypes = []any{
 	nil,                           // 19: plexspaces.supervision.v1.SupervisorSpec.MetadataEntry
 	nil,                           // 20: plexspaces.supervision.v1.SupervisorStats.FailurePatternsEntry
 	nil,                           // 21: plexspaces.supervision.v1.SupervisionError.ContextEntry
-	(*v1.ActorIdentity)(nil),      // 22: plexspaces.common.v1.ActorIdentity
+	(*common.ActorIdentity)(nil),  // 22: plexspaces.common.v1.ActorIdentity
 	(*durationpb.Duration)(nil),   // 23: google.protobuf.Duration
-	(*v1.Facet)(nil),              // 24: plexspaces.common.v1.Facet
-	(*v1.RetryPolicy)(nil),        // 25: plexspaces.common.v1.RetryPolicy
+	(*common.Facet)(nil),          // 24: plexspaces.common.v1.Facet
+	(*common.RetryPolicy)(nil),    // 25: plexspaces.common.v1.RetryPolicy
 	(*mailbox.MailboxConfig)(nil), // 26: plexspaces.mailbox.v1.MailboxConfig
 	(*timestamppb.Timestamp)(nil), // 27: google.protobuf.Timestamp
 }

@@ -20,193 +20,51 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// `make proto-buf` generates and post-processes the code; a build must never write sources
+// (read-only and vendored checkouts), so this only verifies that step ran.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Get the crate directory (where Cargo.toml is)
-    let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
-
-    // Output directory (relative to crate, not build dir)
-    let out_dir = crate_dir.join("src/generated");
-
-    // Check if generated files already exist
-    // If they do, skip proto compilation (use committed files)
-    // BUT always run post-processing to fix Copy trait issues
-    let files_exist = out_dir.exists() && out_dir.read_dir()?.next().is_some();
-    if files_exist {
-        println!("cargo:warning=Proto files already generated, skipping compilation");
-        println!("cargo:warning=To regenerate: run 'make proto-vendor && make proto-buf'");
-        // Still run post-processing to fix any Copy trait issues
-        println!("cargo:warning=Running post-processing on existing files...");
-        let generated_files = find_rust_files(&out_dir)?;
-        for file_path in generated_files {
-            let mut content = fs::read_to_string(&file_path)?;
-            let original_content = content.clone();
-            content = post_process(content);
-            if content != original_content {
-                fs::write(&file_path, content)?;
-            }
-        }
-        return Ok(());
-    }
-
-    println!("cargo:warning=Generating proto files from source...");
-
-    // Check if PROTOC is set
-    if env::var("PROTOC").is_err() {
-        println!("cargo:warning=PROTOC environment variable not set!");
-        println!("cargo:warning=To regenerate proto files, install protoc:");
-        println!("cargo:warning=  https://grpc.io/docs/protoc-installation/");
-        println!("cargo:warning=For now, using committed proto files.");
-        return Ok(());
-    }
-
-    // Get workspace root (two levels up from crates/proto/)
-    let workspace_root = crate_dir.parent().unwrap().parent().unwrap();
-
-    // Proto directory is at workspace_root/proto
-    let proto_dir = workspace_root.join("proto");
-    let vendor_dir = proto_dir.join("vendor");
-
-    // Create output directory if it doesn't exist
-    fs::create_dir_all(&out_dir)?;
-
-    // Find all .proto files in the main proto directory (excluding vendor)
-    let mut proto_files = Vec::new();
-    find_proto_files(&proto_dir, &mut proto_files, &vendor_dir)?;
-
-    // Sort for deterministic builds
-    proto_files.sort();
-
-    println!("Found {} proto files to compile", proto_files.len());
-
-    // Include directories for compilation
-    let include_dirs = vec![proto_dir.clone(), vendor_dir.clone()];
-
-    // Configure prost
-    let mut config = prost_build::Config::new();
-
-    // Compile well-known types from vendored dependencies
-    config.compile_well_known_types();
-
-    // Map google.protobuf to prost_types
-    config.extern_path(".google.protobuf", "::prost_types");
-
-    // Build with tonic
-    tonic_build::configure()
-        .build_server(true)
-        .build_client(true)
-        .out_dir(&out_dir)
-        .file_descriptor_set_path(out_dir.join("descriptor.bin"))
-        .emit_rerun_if_changed(true)
-        .compile_protos_with_config(config, &proto_files, &include_dirs)?;
-
+    let out_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("src/generated");
     let generated_files = find_rust_files(&out_dir)?;
+    if generated_files.is_empty() {
+        return Err(format!(
+            "no generated protobuf code in {}: run `make proto`",
+            out_dir.display()
+        )
+        .into());
+    }
+
     for file_path in generated_files {
-        let mut content = fs::read_to_string(&file_path)?;
-        let original_content = content.clone();
-        content = post_process(content);
-        if content != original_content {
-            fs::write(&file_path, content)?;
+        let content = fs::read_to_string(&file_path)?;
+        if let Some(problem) = unprocessed(&content) {
+            return Err(format!("{}: {problem}: run `make proto`", file_path.display()).into());
         }
     }
 
-    // Tell cargo to rerun if proto files change
-    println!("cargo:rerun-if-changed={}", proto_dir.display());
-
+    // Only the package tree: other files in generated/ (descriptor.bin) must not rebuild every crate.
     println!(
-        "Proto generation complete! Generated {} proto files",
-        proto_files.len()
+        "cargo:rerun-if-changed={}",
+        out_dir.join("plexspaces").display()
     );
-
     Ok(())
 }
 
-/// Post-process a generated Rust file: remove `Copy` derives and gate tonic includes.
-fn post_process(mut content: String) -> String {
-    let replacements = [
-        (
-            "#[derive(Clone, Copy, PartialEq, ::prost::Message)]",
-            "#[derive(Clone, PartialEq, ::prost::Message)]",
-        ),
-        (
-            "#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]",
-            "#[derive(Clone, PartialEq, Eq, ::prost::Message)]",
-        ),
-        (
-            "#[derive(Clone,Copy,PartialEq,::prost::Message)]",
-            "#[derive(Clone,PartialEq,::prost::Message)]",
-        ),
-        (
-            "#[derive(Clone, Copy, PartialEq, ::prost::Oneof)]",
-            "#[derive(Clone, PartialEq, ::prost::Oneof)]",
-        ),
-        (
-            "#[derive(Clone, Copy, PartialEq, Eq, ::prost::Oneof)]",
-            "#[derive(Clone, PartialEq, Eq, ::prost::Oneof)]",
-        ),
-        (
-            "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]",
-            "#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]",
-        ),
-        (
-            "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]",
-            "#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]",
-        ),
-        (", Copy,", ","),
-        (", Copy)", ")"),
-        ("(Copy,", "("),
-        ("(Copy)", "()"),
-        ("::prost_types::Empty", "()"),
-    ];
-    for (from, to) in replacements {
-        content = content.replace(from, to);
+/// What `scripts/postprocess-proto.sh` would still change in `content`, if anything.
+fn unprocessed(content: &str) -> Option<&'static str> {
+    if content.contains("::prost_types::Empty") {
+        return Some("contains ::prost_types::Empty");
     }
-    gate_tonic_includes(content)
-}
-
-/// Gate tonic client/server includes behind the grpc feature so message-only users
-/// can consume generated protobuf models without pulling transport dependencies.
-///
-/// Runs on already-processed files every build, so it must be idempotent: it adds the gate only
-/// when absent and collapses repeated gates.
-fn gate_tonic_includes(content: String) -> String {
-    const GATE: &str = "#[cfg(feature = \"grpc\")]";
-    let mut out = String::with_capacity(content.len());
     let mut previous_is_gate = false;
     for line in content.lines() {
-        let is_gate = line.trim() == GATE;
-        if is_gate && previous_is_gate {
-            continue;
+        let trimmed = line.trim();
+        if trimmed.starts_with("#[derive(") && trimmed.contains("Copy") {
+            return Some("derives Copy");
         }
-        if line.trim_start().starts_with("include!(\"plexspaces.") && !previous_is_gate {
-            out.push_str(GATE);
-            out.push('\n');
+        if trimmed.starts_with("include!(\"plexspaces.") && !previous_is_gate {
+            return Some("tonic include is not behind the grpc feature gate");
         }
-        out.push_str(line);
-        out.push('\n');
-        previous_is_gate = is_gate;
+        previous_is_gate = trimmed == "#[cfg(feature = \"grpc\")]";
     }
-    out
-}
-
-/// Recursively find all .proto files in a directory, excluding a path.
-fn find_proto_files(dir: &Path, files: &mut Vec<PathBuf>, exclude: &Path) -> std::io::Result<()> {
-    if dir.is_dir() {
-        // Skip the vendor directory
-        if dir.canonicalize()? == exclude.canonicalize()? {
-            return Ok(());
-        }
-
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                find_proto_files(&path, files, exclude)?;
-            } else if path.extension().and_then(|s| s.to_str()) == Some("proto") {
-                files.push(path);
-            }
-        }
-    }
-    Ok(())
+    None
 }
 
 /// Recursively find all .rs files in a directory.

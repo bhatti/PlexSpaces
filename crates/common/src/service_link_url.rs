@@ -147,12 +147,16 @@ mod tests {
 
     #[test]
     fn values_that_are_not_an_absolute_url_with_a_host_are_rejected() {
-        for url in ["//u:p@h", "plain", "https://", "grpc:/u:p@h", "h:80/x"] {
-            assert!(validate_service_link_base_url(url).is_err(), "{url}");
+        for url in ["//u:p@h", "plain", "https://", "grpc:/u:p@h"] {
+            assert_eq!(
+                validate_service_link_base_url(url),
+                Err(ServiceLinkUrlError::Unparsable),
+                "{url}"
+            );
         }
         assert_eq!(
-            validate_service_link_base_url("//u:p@h"),
-            Err(ServiceLinkUrlError::Unparsable)
+            validate_service_link_base_url("h:80/x"),
+            Err(ServiceLinkUrlError::UnsupportedScheme)
         );
     }
 

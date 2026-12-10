@@ -28,7 +28,7 @@
 //! The actors of a node that died are nobody's to judge here: the node-death cascade
 //! (`mark_objects_dead_by_node`, driven by the stale node registration) marks them DEAD.
 //!
-//! The sweep pages through the registry with a keyset cursor ([`PAGE_SIZE`] entries at a time,
+//! The sweep pages through the registry with a keyset cursor ([`MAX_PAGE_SIZE`] entries at a time,
 //! checked with bounded concurrency), handling the failures of each page before reading the
 //! next, so its memory does not grow with the number of actors. The registry filters by owner
 //! and health on the server, so other nodes' entries and DEAD, STOPPING and STARTING entries
@@ -50,8 +50,7 @@ use plexspaces_actor::{
 };
 use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectType};
 
-/// Registrations read from the object registry per page.
-const PAGE_SIZE: usize = 1000;
+use plexspaces_common::MAX_PAGE_SIZE;
 
 /// Liveness checks (local lookups, registry updates) in flight at once.
 const CHECK_CONCURRENCY: usize = 16;
@@ -77,7 +76,7 @@ pub(crate) async fn check_actor_liveness(
             node_id: Some(local_node_id.to_string()),
             health_statuses: vec![HealthStatus::HealthStatusHealthy, HealthStatus::HealthStatusDegraded],
             cursor: Some(cursor),
-            limit: PAGE_SIZE,
+            limit: MAX_PAGE_SIZE,
             ..Default::default()
         };
         let page = match object_registry.discover(&system, options).await {
@@ -94,7 +93,7 @@ pub(crate) async fn check_actor_liveness(
         let dead =
             check_page(local_node_id, actor_registry, object_registry, unowned_scopes, page).await;
         record_failures(object_registry, dead).await;
-        if read < PAGE_SIZE {
+        if read < MAX_PAGE_SIZE {
             return;
         }
         cursor = next;
@@ -348,7 +347,7 @@ mod tests {
         let registry = new_object_registry().await;
         let mut owned = Vec::new();
         let mut foreign = Vec::new();
-        for n in 0..2 * PAGE_SIZE + 10 {
+        for n in 0..2 * MAX_PAGE_SIZE + 10 {
             let (id, node, bucket) = if n % 2 == 0 {
                 (format!("a{n}//worker::ns@local"), "local", &mut owned)
             } else {
@@ -357,7 +356,7 @@ mod tests {
             register_actor_with(&registry, "tenant-a", &id, node, HealthStatus::HealthStatusHealthy, 5).await;
             bucket.push(id);
         }
-        assert!(owned.len() > PAGE_SIZE, "the owned entries span more than one page");
+        assert!(owned.len() > MAX_PAGE_SIZE, "the owned entries span more than one page");
 
         sweep(&local_actor_registry().await, &registry).await;
 
@@ -461,7 +460,7 @@ mod tests {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
 
         sweep(&actors, &registry).await;
 
@@ -489,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn the_sweep_marks_dead_every_local_actor_across_pages() {
         let registry = new_object_registry().await;
-        let ids: Vec<String> = (0..PAGE_SIZE + 5).map(|n| format!("a{n}//worker::ns@local")).collect();
+        let ids: Vec<String> = (0..MAX_PAGE_SIZE + 5).map(|n| format!("a{n}//worker::ns@local")).collect();
         for id in &ids {
             register_actor(&registry, "tenant-a", id, "local").await;
         }
@@ -550,7 +549,7 @@ mod tests {
     #[tokio::test]
     async fn healthy_and_degraded_entries_across_pages_each_count_one_miss() {
         let registry = new_object_registry().await;
-        let ids: Vec<String> = (0..PAGE_SIZE + 5).map(|n| format!("a{n}//worker::ns@local")).collect();
+        let ids: Vec<String> = (0..MAX_PAGE_SIZE + 5).map(|n| format!("a{n}//worker::ns@local")).collect();
         for (n, id) in ids.iter().enumerate() {
             let health = if n % 2 == 0 {
                 HealthStatus::HealthStatusHealthy

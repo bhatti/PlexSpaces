@@ -6,7 +6,7 @@
 use super::common::*;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use metrics_util::MetricKind;
-use plexspaces_channel::mailbox::{mailbox_config_default, BackpressureStrategy, Mailbox, OrderingStrategy};
+use plexspaces_channel::mailbox::{mailbox_config_default, BackpressureStrategy, Mailbox, MailboxError, OrderingStrategy};
 use std::collections::BTreeMap;
 
 type Series = BTreeMap<(String, Vec<(String, String)>), u64>;
@@ -56,7 +56,7 @@ async fn enqueue_counters_use_outcome_tenant_namespace_and_backend_labels_only()
             .await
             .unwrap();
     mailbox.enqueue(msg("a")).await.unwrap();
-    assert!(mailbox.enqueue(msg("b")).await.is_err());
+    assert!(matches!(mailbox.enqueue(msg("b")).await, Err(MailboxError::Full { .. })));
     mailbox.enqueue(typed("sig", "__DOWN__")).await.unwrap();
     mailbox.enqueue(typed("sig", "__user_defined_unbounded_type__")).await.unwrap();
     rx.dequeue().await.unwrap();

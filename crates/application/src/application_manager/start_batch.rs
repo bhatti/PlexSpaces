@@ -105,7 +105,7 @@ impl ApplicationManagerImpl {
     ) -> Result<StartReport, ApplicationError> {
         let mut keys = Vec::with_capacity(targets.len());
         for (ctx, name) in targets {
-            keys.push(self.resolve_key(ctx, name).await);
+            keys.push(Self::key(ctx, name));
         }
         let manager = self.clone();
         self.run_owned(async move { manager.start_batch(&keys, false).await }).await
@@ -313,6 +313,7 @@ impl ApplicationManagerImpl {
         let deadline = Instant::now() + ROLLBACK_TOTAL_TIMEOUT;
         let mut results: Vec<Result<(), String>> = started.iter().map(|_| Ok(())).collect();
         for (at, key) in started.iter().enumerate().rev() {
+            // A stop never outlives its limit, so the whole rollback stays within the total.
             let limit = deadline
                 .saturating_duration_since(Instant::now())
                 .min(ROLLBACK_STOP_TIMEOUT);
@@ -320,7 +321,7 @@ impl ApplicationManagerImpl {
                 results[at] = Err("not attempted: the rollback budget was used up".to_string());
                 continue;
             }
-            if let Err(error) = self.stop_key(key, limit).await {
+            if let Err(error) = self.stop_key(key, limit, false).await {
                 tracing::warn!(
                     application = %key.name,
                     tenant_id = %key.tenant_id,

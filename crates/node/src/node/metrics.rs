@@ -25,7 +25,7 @@
 use super::definition::Node;
 use plexspaces_proto::node::v1::NodeMetrics;
 use plexspaces_proto::{common::v1::ResourceSpec, node::v1::NodeCapacity};
-use plexspaces_services::node_registry::list_registered_nodes;
+use plexspaces_actor::list_all_nodes;
 use std::sync::Arc;
 
 // Note: NodeMetrics is from proto crate, so we can't add methods to it
@@ -82,9 +82,9 @@ impl Node {
     pub async fn metrics(&self) -> NodeMetrics {
         self.update_metrics_with_system_info().await;
         let mut m = self.metrics.read().await.clone();
-        let sl: Arc<dyn plexspaces_actor::ServiceLocator> = self.service_locator.clone();
-        if let Some(renderer) = sl.get_metrics_prometheus_renderer().await {
-            let text = renderer.render_prometheus_text();
+        if let Some(metrics) = self.service_locator.metrics_service().await {
+            use plexspaces_actor::MetricsServiceAccess as _;
+            let text = metrics.export_prometheus_text().await;
             plexspaces_actor::overlay_node_operational_counters_from_exposition(
                 &text,
                 self.id.as_str(),
@@ -138,7 +138,7 @@ impl Node {
                 .await;
             let local_node_id = self.id().as_str().to_string();
             // List nodes from registry (excluding self)
-            match list_registered_nodes(node_registry.as_ref(), &ctx).await {
+            match list_all_nodes(node_registry.as_ref(), &ctx, None).await {
                 Ok(nodes) => nodes.iter().filter(|n| n.node_id != local_node_id).count() as u32,
                 Err(_) => 0,
             }

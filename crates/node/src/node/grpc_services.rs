@@ -33,6 +33,7 @@ use plexspaces_services::application_service::ApplicationServiceImpl;
 use plexspaces_services::keyvalue_service::KeyValueServiceImpl;
 use plexspaces_services::metrics_service::MetricsServiceImpl;
 use plexspaces_services::node_service::NodeServiceImpl;
+use plexspaces_services::pool_service::PoolServiceImpl;
 use plexspaces_services::process_group_service::{ProcessGroupServiceGrpc, ProcessGroupServiceImpl};
 use plexspaces_services::system_service::SystemServiceImpl;
 use plexspaces_services::tracing_control_service::TracingControlServiceImpl;
@@ -44,6 +45,7 @@ pub(super) struct WorkloadServices {
     pub(super) actor: Arc<ActorServiceImpl>,
     pub(super) tuplespace: TupleSpaceServiceImpl,
     pub(super) keyvalue: KeyValueServiceImpl,
+    pub(super) pools: PoolServiceImpl,
     pub(super) scheduling: plexspaces_scheduler::SchedulingServiceImpl,
     pub(super) wasm_runtime: plexspaces_wasm_runtime::grpc_service::WasmRuntimeServiceImpl,
     pub(super) application: Arc<ApplicationServiceImpl>,
@@ -72,19 +74,17 @@ pub(super) struct GrpcServices {
 /// Handles that outlive the gRPC server assembly.
 pub(super) struct SharedServices {
     pub(super) actor: Arc<ActorServiceImpl>,
+    /// The instance the gRPC server hosts; the HTTP deploy routes share it.
+    pub(super) application: Arc<ApplicationServiceImpl>,
     pub(super) node: Arc<NodeServiceImpl>,
+    /// The node's one metrics service; the HTTP `/metrics` route reads its text.
+    pub(super) metrics: Arc<MetricsServiceImpl>,
     pub(super) tracing_control: Arc<TracingControlServiceImpl>,
     /// Dashboard instance behind the HTTP gateway.
     pub(super) dashboard_http:
         Option<Arc<plexspaces_services::dashboard_service::DashboardServiceImpl>>,
     /// Number of dependency health checkers registered at startup.
     pub(super) startup_health_checkers: usize,
-    /// Created with the other services and kept alive for as long as the node serves, but not
-    /// registered on the gRPC server.
-    #[cfg(feature = "firecracker")]
-    _firecracker_service: plexspaces_proto::firecracker::v1::firecracker_vm_service_server::FirecrackerVmServiceServer<
-        plexspaces_services::firecracker_service::FirecrackerVmServiceImpl,
-    >,
 }
 
 impl SharedServices {
@@ -97,15 +97,12 @@ impl SharedServices {
     ) -> Self {
         SharedServices {
             actor: workload.actor.clone(),
+            application: workload.application.clone(),
             node: platform.node.clone(),
+            metrics: platform.metrics.clone(),
             tracing_control: platform.tracing_control.clone(),
             dashboard_http,
             startup_health_checkers,
-            #[cfg(feature = "firecracker")]
-            _firecracker_service:
-                plexspaces_proto::firecracker::v1::firecracker_vm_service_server::FirecrackerVmServiceServer::new(
-                    plexspaces_services::firecracker_service::FirecrackerVmServiceImpl::new(),
-                ),
         }
     }
 }
@@ -149,12 +146,8 @@ impl Node {
 
     /// Creates every gRPC service of the node.
     ///
-    /// Must run after the health service exists. Marks startup complete after the platform
-    /// services (standard health, system, metrics, tracing control, process group) are created
-    /// and BEFORE the workload services (WASM runtime, node, application) and the dashboard
-    /// are. If a workload service fails to be created afterwards, startup stays marked
-    /// complete, but this function returns the error and `Node::start` propagates it before the
-    /// server is assembled (see `start.rs`), so the node never serves with the mark set.
+    /// Must run after the health service exists. Marks startup complete only once every service
+    /// is created, so a failed creation never leaves the mark set.
     ///
     /// ## Errors
     /// [`NodeError::ConfigError`] when a service that service initialization should have created
@@ -183,10 +176,9 @@ impl Node {
         let metrics = self.lookup_metrics_service().await?;
         let tracing_control = self.create_tracing_control_service().await;
 
-        // Mark startup complete after services are registered
-        health_reporter.mark_startup_complete(None).await;
-
-        let (workload, node) = self.create_workload_services(actor, scheduling).await?;
+        let (workload, node) = self
+            .create_workload_services(actor, scheduling, metrics.clone())
+            .await?;
         // Opened once: the runner and the dashboard share the storage
         let workflow_storage = self.start_workflow_runner(health_reporter).await?;
         let node_started_at = self.recorded_start_time().await?;
@@ -197,8 +189,10 @@ impl Node {
             self.process_sampler.clone(),
             workflow_storage,
             node_started_at,
+            metrics.clone(),
         )
         .await;
+        health_reporter.mark_startup_complete(None).await;
 
         let platform = PlatformServices {
             standard_health,
@@ -228,17 +222,23 @@ impl Node {
         &self,
         actor: Arc<ActorServiceImpl>,
         scheduling: plexspaces_scheduler::SchedulingServiceImpl,
+        metrics: Arc<MetricsServiceImpl>,
     ) -> Result<(WorkloadServices, Arc<NodeServiceImpl>), NodeError> {
         let wasm_runtime = self.create_wasm_runtime_service().await?;
-        let node = self.create_node_service().await?;
+        let node = self.create_node_service(metrics.clone()).await?;
         let application = Arc::new(ApplicationServiceImpl::new(
             self.service_locator(),
             Some(node.clone() as Arc<dyn plexspaces_actor::NodeConnectivity>),
-        ));
+            self.configured_shutdown_grace().await,
+            metrics.clone(),
+        ).with_durability(self.guest_durability().await));
         let workload = WorkloadServices {
             actor,
-            tuplespace: TupleSpaceServiceImpl::new(self.service_locator.clone()),
+            tuplespace: TupleSpaceServiceImpl::new(self.service_locator.clone(), metrics),
             keyvalue: KeyValueServiceImpl::new(
+                self.service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
+            ),
+            pools: PoolServiceImpl::new(
                 self.service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator>,
             ),
             scheduling,
@@ -251,12 +251,9 @@ impl Node {
     /// The process-group service is created by service initialization (the facet registry
     /// needs it); the gRPC layer wraps the same instance.
     async fn create_process_group_grpc(&self) -> Result<ProcessGroupServiceGrpc, NodeError> {
-        use plexspaces_common::ServiceNameExt;
         let process_group_impl: Arc<ProcessGroupServiceImpl> = self
             .service_locator
-            .get_service_by_name(
-                plexspaces_actor::ServiceName::ServiceNameProcessGroupService.as_str(),
-            )
+            .process_group_service()
             .await
             .ok_or_else(|| {
                 NodeError::ConfigError("ProcessGroupService is not initialized".to_string())
@@ -291,6 +288,141 @@ impl Node {
             .unwrap_or_default()
     }
 
+    /// Hosts from `runtime.grpc.served_hosts`; empty means loopback only (WebSocket origins).
+    pub(super) async fn served_hosts(&self) -> Vec<String> {
+        self.service_locator
+            .get_runtime_config()
+            .await
+            .and_then(|runtime| runtime.grpc)
+            .map(|grpc| grpc.served_hosts)
+            .unwrap_or_default()
+    }
+
+    /// Connection limits of `runtime.grpc` for the node's listeners (defaults when it is unset).
+    pub(super) async fn serve_limits(&self) -> crate::http_serve::ServeLimits {
+        self.service_locator
+            .get_runtime_config()
+            .await
+            .and_then(|runtime| runtime.grpc)
+            .map_or_else(Default::default, |grpc| {
+                crate::http_serve::ServeLimits::new(
+                    grpc.max_connections,
+                    grpc.keepalive_interval_seconds,
+                )
+            })
+    }
+
+    /// The TLS the node's listeners terminate, from `runtime.security.mtls.inbound_tls_mode`;
+    /// `None` is plain TCP. The certificate, key and CA come from the same paths as the outbound
+    /// connections (config first, then `PLEXSPACES_MTLS_*`), so a node has one identity. The
+    /// reloader re-reads the files on an interval and feeds the acceptor the listeners share.
+    ///
+    /// # Errors
+    /// [`NodeError::ConfigError`] naming the key when TLS is requested without a certificate or
+    /// key (and, for mutual TLS, a CA), or when a file cannot be read or is not valid PEM.
+    pub(super) async fn inbound_tls(
+        &self,
+    ) -> Result<Option<(super::tls_reload::TlsReloader, crate::http_serve::ReloadableAcceptor)>, NodeError> {
+        use plexspaces_common::security_validator::MtlsFilePaths;
+        use plexspaces_proto::security::v1::InboundTlsMode;
+
+        let mtls = self
+            .service_locator
+            .get_runtime_config()
+            .await
+            .and_then(|runtime| runtime.security)
+            .and_then(|security| security.mtls);
+        let Some(mtls) = mtls else { return Ok(None) };
+        let mode = InboundTlsMode::try_from(mtls.inbound_tls_mode).map_err(|_| {
+            NodeError::ConfigError(format!(
+                "runtime.security.mtls.inbound_tls_mode {} is unknown",
+                mtls.inbound_tls_mode
+            ))
+        })?;
+        if mode == InboundTlsMode::InboundTlsModeOff {
+            return Ok(None);
+        }
+        let paths = MtlsFilePaths::resolve(&mtls);
+        let need = |value: &str, what: &str| {
+            if value.is_empty() {
+                Err(NodeError::ConfigError(format!(
+                    "inbound TLS ({}) needs {what}: set it under runtime.security.mtls or in the \
+                     PLEXSPACES_MTLS_* environment",
+                    mode.as_str_name()
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        need(&paths.certificate, "server_certificate_path")?;
+        need(&paths.private_key, "server_key_path")?;
+        let client_ca = (mode == InboundTlsMode::InboundTlsModeMtls).then_some(paths.ca_certificate.as_str());
+        if let Some(ca) = client_ca {
+            need(ca, "ca_certificate_path")?;
+        }
+        if client_ca.is_none() && !mtls.crl_paths.is_empty() {
+            return Err(NodeError::ConfigError(
+                "inbound TLS: crl_paths only apply to mode mtls (clients present certificates); \
+                 remove them or set inbound_tls to mtls"
+                    .to_string(),
+            ));
+        }
+        let source = super::tls_reload::TlsSource {
+            cert: paths.certificate.clone(),
+            key: paths.private_key.clone(),
+            client_ca: client_ca.map(str::to_string),
+            crls: mtls.crl_paths.clone(),
+        };
+        let interval = super::tls_reload::interval_of(mtls.certificate_rotation_interval.as_ref());
+        super::tls_reload::TlsReloader::start(source, interval)
+            .map(Some)
+            .map_err(|e| NodeError::ConfigError(format!("inbound TLS ({}): {e}", mode.as_str_name())))
+    }
+
+    /// `runtime.grpc.tcp_backlog`; 0 selects the server default.
+    pub(super) async fn tcp_backlog(&self) -> u32 {
+        self.service_locator
+            .get_runtime_config()
+            .await
+            .and_then(|runtime| runtime.grpc)
+            .map_or(0, |grpc| grpc.tcp_backlog)
+    }
+
+    /// The per-tenant call limiter of `runtime.grpc.rate_limit`; `None` when it is not set.
+    pub(super) async fn tenant_rate_limiter(
+        &self,
+    ) -> Option<Arc<super::grpc_rate_limit_layer::TenantRateLimiter>> {
+        let config = self
+            .service_locator
+            .get_runtime_config()
+            .await
+            .and_then(|runtime| runtime.grpc)
+            .and_then(|grpc| grpc.rate_limit)?;
+        Some(Arc::new(super::grpc_rate_limit_layer::TenantRateLimiter::new(
+            &config,
+            self.service_locator.clock(),
+        )))
+    }
+
+    /// The OTLP tracer of `runtime.grpc.tracing`; `None` when it is not set.
+    ///
+    /// ## Errors
+    /// [`NodeError::ConfigError`] when the exporter cannot be built.
+    pub(super) async fn grpc_tracer(
+        &self,
+    ) -> Result<Option<Arc<super::grpc_tracing::GrpcTracer>>, NodeError> {
+        let Some(config) = self
+            .service_locator
+            .get_runtime_config()
+            .await
+            .and_then(|runtime| runtime.grpc)
+            .and_then(|grpc| grpc.tracing)
+        else {
+            return Ok(None);
+        };
+        super::grpc_tracing::GrpcTracer::start(&config).map(|tracer| Some(Arc::new(tracer)))
+    }
+
     /// Register built-in dependencies (Redis, PostgreSQL, Kafka) if enabled.
     /// These are automatically detected from environment variables.
     ///
@@ -308,12 +440,9 @@ impl Node {
 
     /// The metrics service is created by service initialization (the actor registry admits
     /// scopes into it as actors register); the gRPC layer wraps the same instance.
-    async fn lookup_metrics_service(&self) -> Result<Arc<MetricsServiceImpl>, NodeError> {
-        use plexspaces_common::ServiceNameExt;
+    pub(super) async fn lookup_metrics_service(&self) -> Result<Arc<MetricsServiceImpl>, NodeError> {
         self.service_locator
-            .get_service_by_name(
-                plexspaces_actor::ServiceName::ServiceNameMetricsService.as_str(),
-            )
+            .metrics_service()
             .await
             .ok_or_else(|| {
                 NodeError::ConfigError("MetricsService is not initialized".to_string())
@@ -343,7 +472,10 @@ impl Node {
     }
 
     /// Create NodeService first so we can inject it into ApplicationService for seed_nodes on deploy.
-    async fn create_node_service(&self) -> Result<Arc<NodeServiceImpl>, NodeError> {
+    async fn create_node_service(
+        &self,
+        metrics: Arc<MetricsServiceImpl>,
+    ) -> Result<Arc<NodeServiceImpl>, NodeError> {
         let mut effective_spec = self.release_spec.read().await.clone().unwrap_or_default();
         if let Some(node_config) = self.service_locator.get_node_config().await {
             effective_spec.node = Some(node_config);
@@ -356,6 +488,7 @@ impl Node {
             started_at,
             self.host_metrics.clone(),
             self.process_sampler.clone(),
+            metrics,
         ));
         node_service
             .register_node_connectivity(
@@ -363,6 +496,15 @@ impl Node {
             )
             .await;
         Ok(node_service)
+    }
+
+    /// The journal storage and reminder wake handle the guests of deployed WASM applications
+    /// share; read once service initialization has created them.
+    pub(super) async fn guest_durability(&self) -> plexspaces_application::GuestDurability {
+        plexspaces_application::GuestDurability {
+            journal_storage: self.service_locator.get_journal_storage().await,
+            reminder_wake: self.service_locator.get_reminder_wake_handle().await,
+        }
     }
 
     /// The instant `start()` recorded; the services of the node all take their uptime from it.

@@ -26,15 +26,52 @@
 //! all capabilities implement the standard `Facet` trait. If namespace/contract information
 //! is needed, it can be stored in facet metadata/config.
 
+pub mod blob_storage;
 pub mod http_client;
 pub mod keyvalue;
 pub mod locks;
 pub mod process_groups;
 pub mod registry;
+pub mod secrets;
+pub mod stateless_worker;
+pub mod streaming;
+pub mod transaction;
 
 use serde_json::Value;
 
 use crate::FacetError;
+
+/// Keys the facet container or node adds to a capability facet's config; they are not the
+/// actor's settings.
+const RESERVED_KEYS: [&str; 3] = ["priority", "_tenant_id", "_namespace"];
+
+/// Whether `key` is one the container or node adds (not a setting of the actor).
+pub(crate) fn is_container_key(key: &str) -> bool {
+    RESERVED_KEYS.contains(&key)
+}
+
+/// Parses the actor's own settings of a capability facet: the container's keys are removed
+/// first and any other unknown key is refused (a typo must not silently drop a limit). A null
+/// config is the defaults.
+///
+/// ## Errors
+/// [`FacetError::InvalidConfig`] naming `facet`.
+pub(crate) fn parse_settings<T>(facet: &str, config: &Value) -> Result<T, FacetError>
+where
+    T: Default + serde::de::DeserializeOwned,
+{
+    let mut own = config.clone();
+    if let Some(keys) = own.as_object_mut() {
+        RESERVED_KEYS.iter().for_each(|key| {
+            keys.remove(*key);
+        });
+    }
+    if own.is_null() {
+        return Ok(T::default());
+    }
+    serde_json::from_value(own)
+        .map_err(|e| FacetError::InvalidConfig(format!("{facet} config: {e}")))
+}
 
 /// Reads the actor's tenant and namespace from a capability facet's attach config.
 ///
@@ -45,7 +82,7 @@ use crate::FacetError;
 ///
 /// ## Errors
 /// [`FacetError::InvalidConfig`] naming `facet` and the missing key.
-pub(crate) fn attach_scope(facet: &str, config: &Value) -> Result<(String, String), FacetError> {
+pub fn attach_scope(facet: &str, config: &Value) -> Result<(String, String), FacetError> {
     let key = |name: &str| {
         config.get(name).and_then(Value::as_str).ok_or_else(|| {
             FacetError::InvalidConfig(format!(

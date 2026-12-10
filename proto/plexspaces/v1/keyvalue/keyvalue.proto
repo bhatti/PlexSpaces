@@ -41,9 +41,9 @@ import "buf/validate/validate.proto";
 import "google/api/annotations.proto";
 import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/keyvalue/keyvalue;plexspaces_keyvalue_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/keyvalue/keyvalue;plexspaces_keyvalue_v1";
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.keyvalue.v1";
 
@@ -490,4 +490,6 @@ enum KeyValueStoreErrorCode {
   KEY_VALUE_STORE_ERROR_CAS_CONFLICT = 4;
   // Operation not permitted (e.g., read-only backend)
   KEY_VALUE_STORE_ERROR_PERMISSION_DENIED = 5;
+  // The request context carries no tenant, so the key has no owner scope
+  KEY_VALUE_STORE_ERROR_TENANT_REQUIRED = 6;
 }

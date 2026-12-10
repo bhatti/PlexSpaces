@@ -65,10 +65,9 @@ pub fn reserve_free_port() -> u16 {
 /// returns on the first attempt that succeeds.
 ///
 /// # Why it polls
-/// The node has no readiness notification yet, so a test that starts a node on another task
-/// cannot await a signal that it serves. The only sleep is the pause after a refused connect,
-/// inside the deadline. Replace this with an await on `Node::ready` once that exists; every test
-/// that needs it goes through here, so that is the one place to change.
+/// A server that is not a `Node` (a bare tonic server, a harness) signals nothing when it
+/// serves. The only sleep is the pause after a refused connect, inside the deadline. A test that
+/// starts a `Node` awaits `Node::wait_ready` instead.
 ///
 /// # Examples
 /// ```rust,no_run

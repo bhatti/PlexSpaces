@@ -85,7 +85,11 @@ async fn a_message_whose_key_already_completed_is_acked_and_never_delivered() {
 
     let batch = claimed(&rig.channel, message("m1", "order-7")).await;
     assert_eq!(rig.pump.forward(batch).await, Some(false));
-    assert!(rig.lane.try_recv().is_err(), "the handler must not run for a completed key");
+    assert_eq!(
+        rig.lane.try_recv().unwrap_err(),
+        mpsc::error::TryRecvError::Empty,
+        "the handler must not run for a completed key"
+    );
     assert!(matches!(rig.channel.ack("m1").await, Err(ChannelError::MessageNotFound(_))), "already acked by the pump");
     assert_eq!(rig.channel.get_stats().await.unwrap().messages_pending, 0);
     assert_eq!(rig.pump.queue.depth(), 0);
@@ -300,3 +304,13 @@ async fn a_closed_channel_fails_the_link_and_the_writer_discards_what_is_still_s
     assert!(rig.pump.queue.is_closed_and_drained(), "shutdown would not wait on discarded messages");
 }
 
+
+#[test]
+fn the_redelivery_backoff_grows_with_the_delivery_count_up_to_the_cap() {
+    let first = redelivery_backoff(0);
+    assert!(first >= Duration::from_millis(50) && first <= Duration::from_millis(100), "{first:?}");
+    let third = redelivery_backoff(2);
+    assert!(third >= Duration::from_millis(200) && third <= Duration::from_millis(400), "{third:?}");
+    assert!(redelivery_backoff(40) <= Duration::from_secs(30));
+    assert!(redelivery_backoff(u32::MAX) <= Duration::from_secs(30));
+}

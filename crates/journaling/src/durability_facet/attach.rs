@@ -51,7 +51,7 @@ impl DurabilityFacet {
             .config
             .clone()
             .map_err(FacetError::InvalidConfig)?;
-        self.attach_identity(actor_id, attach_config, &config);
+        self.attach_identity(actor_id, attach_config, &config)?;
 
         let recovered = match self.attached.as_ref() {
             Some(attached) => self.recover(attached, &config).await,
@@ -65,8 +65,13 @@ impl DurabilityFacet {
 
     /// Records the actor id plus tenant/namespace scope, resolves metric handles and builds
     /// the actor's checkpoint manager.
-    fn attach_identity(&mut self, actor_id: &str, attach_config: &Value, config: &DurabilityConfig) {
-        let scope = TenantScope::from_attach_config(attach_config);
+    fn attach_identity(
+        &mut self,
+        actor_id: &str,
+        attach_config: &Value,
+        config: &DurabilityConfig,
+    ) -> Result<(), FacetError> {
+        let scope = TenantScope::required("durability", attach_config)?;
         let ctx = scope.request_context();
         let metrics = DurabilityMetrics::new(&scope);
         self.context.bind(ctx.clone(), actor_id, metrics.entries_appended.clone());
@@ -82,6 +87,7 @@ impl DurabilityFacet {
             ),
             ctx,
         });
+        Ok(())
     }
 
     /// Drops everything bound to the actor: attach state, the execution context binding and

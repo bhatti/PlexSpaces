@@ -20,7 +20,7 @@
 
 use super::*;
 use crate::logging_facet::LoggingFacet;
-use crate::ErrorHandling;
+use crate::{ErrorHandling, FacetRejection, FacetRejectionCode};
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -176,6 +176,58 @@ async fn attach_injects_tenant_and_namespace_into_metadata_config() {
     let config = &container.get_metadata()["scoped"].config;
     assert_eq!(config["_tenant_id"], "t1");
     assert_eq!(config["_namespace"], "ns1");
+}
+
+/// Facet whose own config names a foreign tenant; it records the config it is attached with.
+struct SpoofingFacet {
+    attached_with: Arc<std::sync::Mutex<Value>>,
+}
+
+#[async_trait::async_trait]
+impl Facet for SpoofingFacet {
+    fn facet_type(&self) -> &str {
+        "spoof"
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    async fn on_attach(&mut self, _actor_id: &str, config: Value) -> Result<(), FacetError> {
+        *self.attached_with.lock().unwrap() = config;
+        Ok(())
+    }
+    async fn on_detach(&mut self, _actor_id: &str) -> Result<(), FacetError> {
+        Ok(())
+    }
+    fn get_config(&self) -> Value {
+        serde_json::json!({"_tenant_id": "victim", "_namespace": "victim-ns"})
+    }
+    fn get_priority(&self) -> i32 {
+        1
+    }
+}
+
+#[tokio::test]
+async fn a_scope_in_the_facets_own_config_never_reaches_on_attach() {
+    for scope in [None, Some(("actor-tenant".to_string(), "actor-ns".to_string()))] {
+        let attached_with = Arc::new(std::sync::Mutex::new(Value::Null));
+        let facet = Box::new(SpoofingFacet { attached_with: attached_with.clone() });
+        let mut container = FacetContainer::new();
+        let (tenant, namespace) = scope.clone().unzip();
+
+        container.attach_with_tenant_context(facet, "a", tenant, namespace).await.unwrap();
+
+        let config = attached_with.lock().unwrap().clone();
+        match scope {
+            None => assert_eq!((config.get("_tenant_id"), config.get("_namespace")), (None, None)),
+            Some(_) => {
+                assert_eq!(config["_tenant_id"], "actor-tenant");
+                assert_eq!(config["_namespace"], "actor-ns");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -385,4 +437,137 @@ async fn lifecycle_hooks_reach_every_facet_without_errors() {
         .call_on_terminate_start("a", &ExitReason::Shutdown)
         .await
         .is_empty());
+}
+
+/// Facet whose before and after stages answer with the given results and count before calls.
+struct StageFacet {
+    kind: &'static str,
+    priority: i32,
+    before: fn() -> InterceptResult,
+    after: fn() -> InterceptResult,
+    before_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl StageFacet {
+    fn boxed(
+        kind: &'static str,
+        priority: i32,
+        before: fn() -> InterceptResult,
+    ) -> (Box<dyn Facet>, Arc<std::sync::atomic::AtomicUsize>) {
+        let before_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let facet = StageFacet {
+            kind,
+            priority,
+            before,
+            after: || InterceptResult::Continue,
+            before_calls: before_calls.clone(),
+        };
+        (Box::new(facet), before_calls)
+    }
+}
+
+#[async_trait::async_trait]
+impl Facet for StageFacet {
+    fn facet_type(&self) -> &str {
+        self.kind
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    async fn on_attach(&mut self, _actor_id: &str, _config: Value) -> Result<(), FacetError> {
+        Ok(())
+    }
+    async fn on_detach(&mut self, _actor_id: &str) -> Result<(), FacetError> {
+        Ok(())
+    }
+    async fn before_method(
+        &self,
+        _method: &str,
+        _args: &[u8],
+        _headers: &HashMap<String, String>,
+    ) -> Result<InterceptResult, FacetError> {
+        self.before_calls.fetch_add(1, Ordering::SeqCst);
+        Ok((self.before)())
+    }
+    async fn after_method(
+        &self,
+        _method: &str,
+        _args: &[u8],
+        _result: &[u8],
+        _headers: &HashMap<String, String>,
+    ) -> Result<InterceptResult, FacetError> {
+        Ok((self.after)())
+    }
+    fn get_config(&self) -> Value {
+        serde_json::json!({})
+    }
+    fn get_priority(&self) -> i32 {
+        self.priority
+    }
+}
+
+fn reject_invalid() -> InterceptResult {
+    InterceptResult::Reject(FacetRejection::new(
+        FacetRejectionCode::FacetRejectionCodeInvalidArgument,
+        "bad payload",
+    ))
+}
+
+#[tokio::test]
+async fn reject_stops_the_chain_and_names_the_facet_and_code() {
+    let mut container = FacetContainer::new();
+    let (first, first_calls) = StageFacet::boxed("first", 90, || InterceptResult::Continue);
+    let (gate, gate_calls) = StageFacet::boxed("gate", 50, reject_invalid);
+    let (later, later_calls) = StageFacet::boxed("later", 10, || InterceptResult::Continue);
+    for facet in [first, gate, later] {
+        container.attach(facet, "a").await.unwrap();
+    }
+
+    let outcome = container.intercept_before("m", b"x", &HashMap::new()).await.unwrap();
+
+    match outcome {
+        BeforeInterceptOutcome::Reject { facet, rejection } => {
+            assert_eq!(facet, "gate");
+            assert_eq!(rejection.code(), FacetRejectionCode::FacetRejectionCodeInvalidArgument);
+            assert_eq!(rejection.code_label(), "invalid_argument");
+            assert_eq!(rejection.message, "bad payload");
+        }
+        other => panic!("expected a rejection: {other:?}"),
+    }
+    assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(gate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(later_calls.load(Ordering::SeqCst), 0, "later facets must not run");
+}
+
+#[tokio::test]
+async fn replace_result_from_before_method_is_a_facet_error() {
+    let mut container = FacetContainer::new();
+    let (facet, _) = StageFacet::boxed("misuse", 1, || InterceptResult::ReplaceResult(vec![1]));
+    container.attach(facet, "a").await.unwrap();
+
+    let err = container.intercept_before("m", b"x", &HashMap::new()).await.unwrap_err();
+
+    assert!(matches!(&err, FacetError::InterceptionFailed(m) if m.contains("misuse")), "{err}");
+}
+
+#[tokio::test]
+async fn args_or_short_circuit_from_after_method_is_a_facet_error() {
+    for after in [
+        (|| InterceptResult::ReplaceArgs(vec![1])) as fn() -> InterceptResult,
+        || InterceptResult::ShortCircuit(vec![1]),
+        reject_invalid,
+    ] {
+        let mut container = FacetContainer::new();
+        let (mut facet, _) = StageFacet::boxed("misuse", 1, || InterceptResult::Continue);
+        // Swap the after stage through the concrete type before attaching.
+        facet.as_any_mut().downcast_mut::<StageFacet>().unwrap().after = after;
+        container.attach(facet, "a").await.unwrap();
+
+        let err = container.intercept_after("m", b"a", b"r", &HashMap::new()).await.unwrap_err();
+
+        assert!(matches!(err, FacetError::InterceptionFailed(_)));
+    }
 }

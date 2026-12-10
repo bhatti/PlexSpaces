@@ -41,6 +41,9 @@ class KeyValueStoreErrorCode(betterproto.Enum):
     KEY_VALUE_STORE_ERROR_PERMISSION_DENIED = 5
     """Operation not permitted (e.g., read-only backend)"""
 
+    KEY_VALUE_STORE_ERROR_TENANT_REQUIRED = 6
+    """The request context carries no tenant, so the key has no owner scope"""
+
 
 @dataclass(eq=False, repr=False)
 class GetRequest(betterproto.Message):

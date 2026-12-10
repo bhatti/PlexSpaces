@@ -94,7 +94,5 @@ plexspaces-db = { path = "../../db" }  # Applies the PostgreSQL migrations in th
 plexspaces-node = { path = "../node" }
 plexspaces-actor = { path = "../actor", features = ["test-support"] }
 plexspaces-channel = { workspace = true, features = ["mailbox"] }  # mailbox pairs for actor replay tests
-# Test helpers: AWS local env setup and DynamoDB Local endpoint
-plexspaces-common = { path = "../common", features = ["test-helpers"] }
 # Paused-clock tests (start_paused, time::advance) for timer and virtual actor facets
 tokio = { workspace = true, features = ["test-util"] }

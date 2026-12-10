@@ -31,6 +31,7 @@
 //! used to build the HTTP gateway router.
 
 use std::collections::HashMap;
+use plexspaces_grpc_middleware::JwtClaimsExt as _;
 use std::sync::Arc;
 
 use axum::{
@@ -47,7 +48,9 @@ use plexspaces_services::actor_service::ActorServiceImpl;
 use plexspaces_services::dashboard_service::DashboardServiceImpl;
 
 use crate::http_jwt::JwtClaims;
-use plexspaces_grpc_middleware::jwt::forward_identity;
+use crate::http_routes::policy_gate;
+use plexspaces_common::{AuthDecision, CountedAuthFailure, RouteAccess, RouteDecl};
+use plexspaces_grpc_middleware::jwt::{forward_identity, RejectionKind};
 
 /// Maximum body size for HTTP requests (100MB for WASM uploads)
 pub const MAX_BODY_SIZE: usize = 100 * 1024 * 1024;
@@ -127,117 +130,103 @@ pub(crate) fn identity_of(claims: Option<&JwtClaims>) -> HeaderMap {
     claims.map(JwtClaims::identity_headers).unwrap_or_default()
 }
 
-/// A route that needs no credentials, with the reason it is public.
-pub(crate) struct PublicRoute {
-    /// The method that is public; any other method of the same pattern is authenticated.
-    pub(crate) method: Method,
-    /// The route pattern as registered with the router (`MatchedPath`), e.g. `/dashboard/node/:node_id`.
-    pub(crate) pattern: &'static str,
-    /// Why the route is public; logged once when the gateway is assembled.
-    pub(crate) reason: &'static str,
+const APP_CONTENT: RouteAccess =
+    RouteAccess::Public { reason: "application content; per-application auth is not built" };
+
+const fn node_public_route(
+    method: Method,
+    path: &'static str,
+    reason: &'static str,
+    handler: &'static str,
+    source: &'static str,
+) -> RouteDecl {
+    RouteDecl { method, path, access: RouteAccess::Public { reason }, handler, source }
 }
 
-/// Every route that needs no credentials. Everything else registered with the router is
-/// authenticated (default deny), whatever its path.
+/// The public routes this crate registers. The other routes of the node are not declared yet:
+/// they are listed in `http_routes::policy_gate` and every one not listed here needs a token.
+/// The dashboard crate declares its own routes in `DASHBOARD_HTTP_ROUTES`.
 ///
-/// Decision: entries are matched by method and registered pattern, exactly, never by prefix, so
-/// a route or method added later is protected until listed (docs/security.md, "HTTP gateway").
-pub(crate) const PUBLIC_ROUTES: [PublicRoute; 19] = [
-    PublicRoute { method: Method::GET, pattern: "/", reason: "landing page" },
-    PublicRoute {
+/// Decision: a route is public by a row (method, registered pattern, reason), matched exactly
+/// and never by prefix, so a route or method added later is protected until declared
+/// (docs/security.md, "Route tables" and "HTTP gateway").
+pub(crate) static NODE_PUBLIC_ROUTES: [RouteDecl; 7] = [
+    node_public_route(
+        Method::GET,
+        policy_gate::JWKS.path,
+        "public verification keys",
+        "jwks_endpoint",
+        "node/src/http_routes/auth_routes.rs",
+    ),
+    node_public_route(
+        Method::POST,
+        policy_gate::AUTH_LOGOUT.path,
+        "clears the session cookie",
+        "logout",
+        "node/src/http_routes/auth_routes.rs",
+    ),
+    node_public_route(
+        Method::GET,
+        policy_gate::OIDC_LOGIN.path,
+        "starts the sign-in",
+        "oidc_login",
+        "node/src/http_routes/auth_routes.rs",
+    ),
+    node_public_route(
+        Method::GET,
+        policy_gate::OIDC_CALLBACK.path,
+        "completes the sign-in",
+        "oidc_callback",
+        "node/src/http_routes/auth_routes.rs",
+    ),
+    RouteDecl {
         method: Method::GET,
-        pattern: "/.well-known/jwks.json",
-        reason: "public verification keys",
+        path: policy_gate::APPS_REDIRECT.path,
+        access: APP_CONTENT,
+        handler: "redirect_to_slash",
+        source: "node/src/http_routes/mod.rs",
     },
-    PublicRoute {
-        method: Method::POST,
-        pattern: "/api/v1/auth/logout",
-        reason: "clears the session cookie",
-    },
-    PublicRoute { method: Method::GET, pattern: "/api/v1/auth/oidc/login", reason: "starts the sign-in" },
-    PublicRoute {
+    RouteDecl {
         method: Method::GET,
-        pattern: "/api/v1/auth/oidc/callback",
-        reason: "completes the sign-in",
+        path: policy_gate::APPS_INDEX.path,
+        access: APP_CONTENT,
+        handler: "serve_index",
+        source: "node/src/http_routes/mod.rs",
     },
-    PublicRoute {
+    RouteDecl {
         method: Method::GET,
-        pattern: "/dashboard",
-        reason: "static page; its data calls carry the session",
-    },
-    PublicRoute { method: Method::GET, pattern: "/dashboard/node/:node_id", reason: "static page" },
-    PublicRoute { method: Method::GET, pattern: "/dashboard/metrics", reason: "static page" },
-    PublicRoute {
-        method: Method::GET,
-        pattern: "/dashboard/metrics/:node_id",
-        reason: "static page",
-    },
-    PublicRoute {
-        method: Method::GET,
-        pattern: "/dashboard/application/:name",
-        reason: "static page",
-    },
-    PublicRoute {
-        method: Method::GET,
-        pattern: "/dashboard/tenant/:tenant_id",
-        reason: "static page",
-    },
-    PublicRoute { method: Method::GET, pattern: "/dashboard/users", reason: "static page" },
-    PublicRoute { method: Method::GET, pattern: "/dashboard/tokens", reason: "static page" },
-    PublicRoute { method: Method::GET, pattern: "/static/dashboard.css", reason: "dashboard asset" },
-    PublicRoute { method: Method::GET, pattern: "/static/dashboard.js", reason: "dashboard asset" },
-    PublicRoute {
-        method: Method::GET,
-        pattern: "/static/dashboard/layout.js",
-        reason: "dashboard asset",
-    },
-    PublicRoute {
-        method: Method::GET,
-        pattern: "/apps/:app_id",
-        reason: "application content; per-application auth is not built",
-    },
-    PublicRoute {
-        method: Method::GET,
-        pattern: "/apps/:app_id/",
-        reason: "application content; per-application auth is not built",
-    },
-    PublicRoute {
-        method: Method::GET,
-        pattern: "/apps/:app_id/*filepath",
-        reason: "application content; per-application auth is not built",
+        path: policy_gate::APPS_FILE.path,
+        access: APP_CONTENT,
+        handler: "serve_static",
+        source: "node/src/http_routes/mod.rs",
     },
 ];
 
+/// Every route that needs no credentials: the node's own and the dashboard's. Everything else
+/// registered with the router is authenticated (default deny), whatever its path.
+pub(crate) fn public_routes() -> impl Iterator<Item = &'static RouteDecl> {
+    let routes = NODE_PUBLIC_ROUTES.iter();
+    #[cfg(feature = "dashboard")]
+    let routes = routes.chain(plexspaces_dashboard::DASHBOARD_HTTP_ROUTES.iter());
+    routes.filter(|route| !route.requires_token())
+}
+
 /// Whether `method` on `pattern` is public. A `HEAD` request is the `GET` of the same route.
 fn is_public_route(method: &Method, pattern: &str) -> bool {
-    PUBLIC_ROUTES.iter().any(|route| {
-        route.pattern == pattern
-            && (route.method == *method || (route.method == Method::GET && *method == Method::HEAD))
-    })
+    public_routes().any(|route| route.is_public_for(method, pattern))
 }
 
 /// Logs each public route with its reason; the gateway calls this once when it is assembled.
 pub(crate) fn log_public_routes() {
-    for route in &PUBLIC_ROUTES {
-        tracing::info!(
-            method = %route.method,
-            pattern = route.pattern,
-            reason = route.reason,
-            "HTTP route is public (no credentials required)"
-        );
-    }
-}
-
-/// Removes the identity headers a client may send. On a public route no verification stamps
-/// them, so a handler that trusts them would trust the caller (docs/security.md, "HTTP gateway").
-fn strip_client_identity_headers(headers: &mut HeaderMap) {
-    for name in [
-        plexspaces_common::TENANT_HEADER,
-        plexspaces_common::ADMIN_HEADER,
-        plexspaces_common::ALLOWED_NAMESPACES_HEADER,
-        plexspaces_common::USER_ID_HEADER,
-    ] {
-        headers.remove(name);
+    for route in public_routes() {
+        if let RouteAccess::Public { reason } = route.access {
+            tracing::info!(
+                method = %route.method,
+                pattern = route.path,
+                reason = reason,
+                "HTTP route is public (no credentials required)"
+            );
+        }
     }
 }
 
@@ -248,7 +237,8 @@ fn strip_client_identity_headers(headers: &mut HeaderMap) {
 /// and sets `Extension(JwtClaims)` for downstream handlers.
 ///
 /// ## Behavior
-/// - Skips validation for the routes listed in `PUBLIC_ROUTES` (matched by registered pattern)
+/// - Skips validation for the `Public` rows of the route tables ([`public_routes`], matched by
+///   registered pattern)
 /// - Lets a URL no route matches fall through to the router's 404
 /// - Skips validation when auth_disabled is true
 /// - Returns 503 if no JWT key is configured
@@ -270,29 +260,37 @@ pub async fn http_auth_middleware(
         .get::<axum::extract::MatchedPath>()
         .map(|matched| matched.as_str().to_string())
     else {
+        AuthDecision::report(req.extensions(), false);
+        // Authentication does not run here, so no identity header is trusted.
+        if auth_disabled {
+            crate::grpc_auth::strip_privileged_headers(req.headers_mut());
+        } else {
+            crate::grpc_auth::strip_identity_headers(req.headers_mut());
+        }
         return next.run(req).await;
     };
 
-    // Default deny: only the routes listed in `PUBLIC_ROUTES` skip authentication. The dashboard
+    // Default deny: only the `Public` rows of the route tables skip authentication. The dashboard
     // pages are static HTML; their data calls under /api/ carry the session cookie.
     if is_public_route(req.method(), &pattern) {
-        strip_client_identity_headers(req.headers_mut());
+        AuthDecision::report(req.extensions(), false);
+        // No verification stamps the identity headers on a public route, so none is trusted.
+        crate::grpc_auth::strip_identity_headers(req.headers_mut());
         return next.run(req).await;
     }
 
     if auth_disabled {
+        AuthDecision::report(req.extensions(), false);
+        crate::grpc_auth::strip_privileged_headers(req.headers_mut());
         return next.run(req).await;
     }
 
     let is_ws_upgrade = path == crate::http_routes::ws_routes::WS_UPGRADE_PATH;
 
     let verified = if is_ws_upgrade {
-        // Decision: the WebSocket upgrade is verified here, by the same `authenticate_claims`
-        // as every other route, so a revoked API token and an oversized credential are refused
-        // the same way. The token may also come from `?token=` (browsers cannot set headers on a
-        // WebSocket); a cookie is not accepted (`BearerOnly`), or a cross-site page could open a
-        // session with the user's cookie. Rejected alternative: the handler validating the
-        // token itself, which would repeat revocation and the size bound.
+        // Decision: verified here like every route; `?token=` is accepted (browsers set no
+        // WebSocket headers) but a cookie is not (cross-site hijack). Rejected: the handler
+        // validating the token itself. docs/security.md, "Thin node registration".
         let headers = ws_upgrade_headers(req.headers(), req.uri());
         authenticate_claims(&headers, &path, &jwt_key_pair, &token_repo, Credentials::BearerOnly)
             .await
@@ -301,11 +299,21 @@ pub async fn http_auth_middleware(
     } else {
         verify_request_claims(req.headers(), &path, &jwt_key_pair, &token_repo).await
     };
+    // The limiter's open-request slot is released here, not when the response ends.
+    AuthDecision::report(
+        req.extensions(),
+        verified
+            .as_ref()
+            .err()
+            .is_some_and(|response| response.extensions().get::<CountedAuthFailure>().is_some()),
+    );
     match verified {
         Ok(claims) => {
             if let Err(response) = check_request_namespaces(&claims, &path, req.headers()) {
                 return response;
             }
+            // The call-kind marker is not an identity header, so a client's value goes too.
+            crate::grpc_auth::strip_identity_headers(req.headers_mut());
             claims.stamp_identity_headers(req.headers_mut());
             req.extensions_mut().insert(claims);
             next.run(req).await
@@ -317,15 +325,10 @@ pub async fn http_auth_middleware(
 /// Refuses (403) a request that names a namespace the verified token does not reach, in its
 /// `x-namespace` header or in the `/api/v1/actors/{namespace}/{type}` path.
 ///
-/// Decision: tier 1 of the namespace check for every HTTP surface, run by the auth layers
-/// before any handler (the same rule as `grpc_auth::authorize_namespace_header`). It decides
-/// from the token and the name alone, so a refusal is identical for an existing and a missing
-/// resource, and the message never lists the allowed set. Rejected alternative: per-handler
-/// checks only, where one forgotten route is an open door. A header that is not text is
-/// refused, because a reader that cannot parse it would fall back to another source. The path
-/// is checked as sent: a percent-encoded name never equals an allowed name (the charset has no
-/// `%`), so it fails closed. Names in the body, labels and actor ids are checked by the
-/// services through the request context.
+/// Decision: tier 1 of the namespace check, run by the auth layers before any handler, from the
+/// token and the name alone so a refusal never tells a missing resource from an existing one.
+/// Rejected: per-handler checks only (a forgotten route is open). Non-text headers and
+/// percent-encoded names are refused; the services check body names. docs/security.md.
 pub(crate) fn check_request_namespaces(
     claims: &JwtClaims,
     path: &str,
@@ -335,8 +338,15 @@ pub(crate) fn check_request_namespaces(
         .get_all(plexspaces_common::NAMESPACE_HEADER)
         .iter()
         .any(|value| value.to_str().map_or(true, |ns| !claims.reaches_named_namespace(ns)));
-    let path_denied = parse_actor_path(path)
-        .is_ok_and(|target| !claims.reaches_named_namespace(&target.namespace));
+    // A path that does not parse may still match a route (`/b/ask` is type `ask` of `b`), so
+    // it is judged by its first segment rather than skipped.
+    let path_denied = path.strip_prefix(ACTOR_PATH_PREFIX).is_some_and(|rest| {
+        let namespace = match parse_actor_path(path) {
+            Ok(target) => target.namespace,
+            Err(_) => rest.split('/').next().unwrap_or_default().to_string(),
+        };
+        !claims.reaches_named_namespace(&namespace)
+    });
     if !(header_denied || path_denied) {
         return Ok(());
     }
@@ -369,6 +379,9 @@ pub(crate) struct AuthFailure {
     pub status: StatusCode,
     /// Safe to return to the caller; never contains the token.
     pub message: String,
+    /// Whether the failure counts toward the failed-auth limiter: a bad-signature, bad-format
+    /// or revoked token. Expired, missing and unavailable are not guesses.
+    pub counts_against_limiter: bool,
 }
 
 /// The configured JWT key, or a 503: with auth enabled and no key the server cannot verify
@@ -382,17 +395,19 @@ fn require_key_pair<'a>(
         AuthFailure {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: "Auth enabled but JWT key not configured. Set PLEXSPACES_JWT_PRIVATE_KEY_FILE. For local testing, set PLEXSPACES_DISABLE_AUTH=1.".to_string(),
+            counts_against_limiter: false,
         }
     })
 }
 
-/// The credential to validate as an `Authorization` value, and whether the request carried a
-/// `Bearer` header. With [`Credentials::BearerOrCookie`] a missing or non-bearer header falls
-/// back to the `plexspaces_token` session cookie.
+/// The credential to validate as an `Authorization` value, whether the request carried a
+/// `Bearer` header, and whether the credential came from the cookie. With
+/// [`Credentials::BearerOrCookie`] a missing or non-bearer header falls back to the
+/// `plexspaces_token` session cookie.
 fn bearer_or_cookie_credential(
     headers: &HeaderMap,
     credentials: Credentials,
-) -> (Option<String>, bool) {
+) -> (Option<String>, bool, bool) {
     let auth_header = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -403,7 +418,7 @@ fn bearer_or_cookie_credential(
         .unwrap_or(false);
 
     if credentials != Credentials::BearerOrCookie || (auth_header.is_some() && has_bearer) {
-        return (auth_header, has_bearer);
+        return (auth_header, has_bearer, false);
     }
     let from_cookie = headers
         .get_all("cookie")
@@ -415,7 +430,8 @@ fn bearer_or_cookie_credential(
             c.strip_prefix("plexspaces_token=")
                 .map(|token| format!("Bearer {}", token))
         });
-    (from_cookie.or(auth_header), has_bearer)
+    let used_cookie = from_cookie.is_some();
+    (from_cookie.or(auth_header), has_bearer, used_cookie)
 }
 
 /// Validate the caller's Bearer token (falling back to the `plexspaces_token` session cookie)
@@ -433,7 +449,12 @@ pub(crate) async fn authenticate_claims(
     credentials: Credentials,
 ) -> Result<JwtClaims, AuthFailure> {
     let kp = require_key_pair(jwt_key_pair, path)?;
-    let (auth_header, has_bearer) = bearer_or_cookie_credential(headers, credentials);
+    let (auth_header, has_bearer, from_cookie) = bearer_or_cookie_credential(headers, credentials);
+    // Decision: a failure of the session cookie is never counted. A browser resends it on its
+    // own, and it goes stale when the signing key rotates; it is not a guess. Rejected: counting
+    // it (a rotation would lock out every browser behind one NAT). docs/security.md,
+    // "Failed-auth limiter".
+    let counts = |failure: bool| failure && !from_cookie;
 
     // Bound the work an unauthenticated caller can make us do (signature parsing, base64) with
     // an oversized credential. The token may also come from the cookie, so check what was
@@ -443,30 +464,36 @@ pub(crate) async fn authenticate_claims(
         return Err(AuthFailure {
             status: StatusCode::UNAUTHORIZED,
             message: "authorization header too large".to_string(),
+            counts_against_limiter: false,
         });
     }
 
     match crate::http_jwt::validate_bearer_token_with_keypair(kp, auth_header.as_deref()) {
         Ok(claims) => {
             if let Some(jti) = &claims.jti {
-                reject_if_revoked(jti, token_repo, path).await?;
+                reject_if_revoked(jti, token_repo, path).await.map_err(|mut failure| {
+                    failure.counts_against_limiter = counts(failure.counts_against_limiter);
+                    failure
+                })?;
             }
             Ok(claims)
         }
         Err(e) => {
-            let has_cookie = auth_header.as_ref().map_or(false, |h| h.len() > 7);
+            // What came in is a bearer header or a cookie; only that a credential was sent is logged.
+            let credential_sent = auth_header.as_ref().map_or(false, |h| h.len() > 7);
             // Debug level: an unauthenticated caller controls how often this happens.
             metrics::counter!("plexspaces_auth_token_rejections_total").increment(1);
             tracing::debug!(
                 path = %path,
                 has_bearer = %has_bearer,
-                has_cookie = %has_cookie,
+                credential_sent = %credential_sent,
                 error = %e,
                 "Auth: JWT validation failed (401)"
             );
             Err(AuthFailure {
                 status: StatusCode::UNAUTHORIZED,
-                message: e,
+                message: e.to_string(),
+                counts_against_limiter: counts(e.kind() == RejectionKind::BadToken),
             })
         }
     }
@@ -477,6 +504,9 @@ pub(crate) async fn authenticate_claims(
 /// A token that cannot be proved unrevoked is refused: with no revocation repository (the user
 /// database was unreachable at startup) or when the lookup fails, the answer is 503, never
 /// acceptance. Accepting on error would let a revoked token work for as long as the database is down.
+///
+/// An unrevoked token also has its use recorded (`last_used_at`), best effort: a failure is
+/// logged and never fails the request.
 async fn reject_if_revoked(
     jti: &str,
     token_repo: &Option<Arc<dyn plexspaces_services::user_service::ApiTokenRepository>>,
@@ -488,6 +518,7 @@ async fn reject_if_revoked(
         AuthFailure {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: "Token revocation status is unavailable; try again later".to_string(),
+            counts_against_limiter: false,
         }
     };
     let Some(repo) = token_repo else {
@@ -495,10 +526,17 @@ async fn reject_if_revoked(
         return Err(unavailable("no_repository"));
     };
     match repo.is_revoked(jti).await {
-        Ok(false) => Ok(()),
+        Ok(false) => {
+            // Best effort: "last used" is informational and must never fail a valid request.
+            if let Err(e) = repo.record_use(jti).await {
+                tracing::warn!(token_id = %jti, error = %e, "auth.api_token.record_use_failed");
+            }
+            Ok(())
+        }
         Ok(true) => Err(AuthFailure {
             status: StatusCode::UNAUTHORIZED,
             message: "Token has been revoked".to_string(),
+            counts_against_limiter: true,
         }),
         Err(e) => {
             tracing::error!(path = %path, error = %e, "Auth: revocation lookup failed (503)");
@@ -536,16 +574,21 @@ pub(crate) fn claims_with_claimable_tenant(claims: JwtClaims) -> Result<JwtClaim
     plexspaces_common::validate_tenant_name(&claims.tenant_id, true).map_err(|e| AuthFailure {
         status: StatusCode::UNAUTHORIZED,
         message: format!("token tenant: {e}"),
+        counts_against_limiter: false,
     })?;
     Ok(claims)
 }
 
 /// The ready-to-send JSON response for an [`AuthFailure`].
 fn auth_failure_response(f: AuthFailure) -> Response {
-    json_error(
+    let mut response = json_error(
         f.status,
         serde_json::json!({ "code": f.status.as_u16(), "message": f.message }),
-    )
+    );
+    if f.counts_against_limiter {
+        response.extensions_mut().insert(CountedAuthFailure);
+    }
+    response
 }
 
 /// The headers to authenticate a WebSocket upgrade with: `headers`, with the `?token=` query
@@ -718,13 +761,16 @@ impl ActorTarget {
     }
 }
 
+/// The path prefix of the actor HTTP routes.
+const ACTOR_PATH_PREFIX: &str = "/api/v1/actors/";
+
 /// Splits `/api/v1/actors/{[tenant/]namespace}/{actor_type}[/ask]` (the raw path, as sent) into
 /// namespace, actor type and whether the `/ask` suffix is present. A leading tenant segment is
 /// accepted but ignored: the tenant comes from the verified identity. Used by the auth
 /// middleware for the tier-1 namespace check.
 fn parse_actor_path(path: &str) -> Result<ActorTarget, (StatusCode, Json<Value>)> {
     let path_parts: Vec<&str> = path
-        .strip_prefix("/api/v1/actors/")
+        .strip_prefix(ACTOR_PATH_PREFIX)
         .unwrap_or("")
         .split('/')
         .collect();
@@ -1090,6 +1136,35 @@ pub(crate) mod test_support {
         Arc::new(JwtKeyPair::generate_es256().unwrap())
     }
 
+    /// Auth route state over in-memory user, tenant and API token tables, signing with `key`.
+    pub(crate) async fn auth_route_state(key: &Arc<JwtKeyPair>) -> crate::http_routes::AuthRouteState {
+        use plexspaces_services::user_service::{
+            SqlApiTokenRepository, SqlTenantRepository, SqlUserRepository,
+        };
+        use sqlx::sqlite::SqlitePoolOptions;
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for migration in [
+            include_str!("../../../db/migrations/sqlite/016_users.up.sql"),
+            include_str!("../../../db/migrations/sqlite/017_tenants.up.sql"),
+            include_str!("../../../db/migrations/sqlite/018_api_tokens.up.sql"),
+        ] {
+            sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+        }
+        crate::http_routes::AuthRouteState {
+            user_repo: Arc::new(SqlUserRepository::new(pool.clone())),
+            tenant_repo: Arc::new(SqlTenantRepository::new(pool.clone(), true)),
+            token_repo: Arc::new(SqlApiTokenRepository::new(pool)),
+            service_locator: Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
+            oidc: None,
+            jwt_key_pair: Some(key.clone()),
+        }
+    }
+
     /// The JWT of an API token of `tenant` (user `user-1`, id `token-1`) that reaches every
     /// namespace of its tenant (`"*"`), signed by `key`, valid for 600 seconds.
     pub(crate) fn signed_api_token(key: &JwtKeyPair, tenant: &str, is_admin: bool) -> String {
@@ -1177,6 +1252,10 @@ pub(crate) mod test_support {
             self.0.map_err(|e| ApiTokenRepositoryError::Database(e.into()))
         }
 
+        async fn record_use(&self, _: &str) -> Result<(), ApiTokenRepositoryError> {
+            Ok(())
+        }
+
         async fn revoke(&self, _: &RequestContext, _: &str) -> Result<(), ApiTokenRepositoryError> {
             unreachable!("not used by authentication")
         }
@@ -1206,8 +1285,8 @@ mod tests {
         assert_eq!(MAX_WASM_FILE_SIZE, 100 * 1024 * 1024);
     }
 
-    /// Tests of the default-deny gateway: a registered route is public only when its pattern is
-    /// in `PUBLIC_ROUTES`.
+    /// Tests of the default-deny gateway: a registered route is public only when a `Public` row
+    /// of a route table names its method and pattern.
     mod default_deny {
         use super::super::test_support::{behind_auth, bearer, gateway_state, request, test_key};
         use super::super::*;
@@ -1231,11 +1310,11 @@ mod tests {
         /// The request path that matches the route `pattern`.
         fn concrete(pattern: &str) -> String {
             pattern
-                .replace("/*filepath", "/a/b")
-                .replace(":app_id", "app")
-                .replace(":node_id", "n1")
-                .replace(":name", "app")
-                .replace(":tenant_id", "t1")
+                .replace("/{*filepath}", "/a/b")
+                .replace("{app_id}", "app")
+                .replace("{node_id}", "n1")
+                .replace("{name}", "app")
+                .replace("{tenant_id}", "t1")
         }
 
         #[tokio::test]
@@ -1250,8 +1329,8 @@ mod tests {
                 response.headers_mut().insert("x-pattern", pattern.parse().unwrap());
                 response
             }
-            let first = Router::new().route("/a/:id", get(ok));
-            let second = Router::new().route("/b/*rest", get(ok));
+            let first = Router::new().route("/a/{id}", get(ok));
+            let second = Router::new().route("/b/{*rest}", get(ok));
             let router = first.merge(second).layer(axum::middleware::from_fn(record));
 
             let pattern = |uri: &'static str| {
@@ -1263,8 +1342,8 @@ mod tests {
                     (response.status(), seen)
                 }
             };
-            assert_eq!(pattern("/a/1").await, (StatusCode::OK, "/a/:id".to_string()));
-            assert_eq!(pattern("/b/x/y").await, (StatusCode::OK, "/b/*rest".to_string()));
+            assert_eq!(pattern("/a/1").await, (StatusCode::OK, "/a/{id}".to_string()));
+            assert_eq!(pattern("/b/x/y").await, (StatusCode::OK, "/b/{*rest}".to_string()));
             // A URL no route matches has no pattern and is the router's own 404.
             assert_eq!(pattern("/c").await, (StatusCode::NOT_FOUND, String::new()));
         }
@@ -1317,20 +1396,21 @@ mod tests {
 
         #[tokio::test]
         async fn every_allow_listed_route_answers_without_a_token_by_its_method_only() {
-            for route in PUBLIC_ROUTES {
+            for route in public_routes() {
                 let router = behind_auth(
-                    Router::new().route(route.pattern, axum::routing::any(ok)),
+                    Router::new().route(route.path, axum::routing::any(ok)),
                     gateway_state(Some(test_key()), Ok(false)),
                 );
-                let uri = concrete(route.pattern);
+                let uri = concrete(route.path);
                 let own = status_as(&router, route.method.as_str(), &uri).await;
-                assert_eq!(own, StatusCode::OK, "{}", route.pattern);
-                assert!(!route.reason.is_empty(), "{} names no reason", route.pattern);
+                assert_eq!(own, StatusCode::OK, "{}", route.path);
+                let RouteAccess::Public { reason } = route.access else { unreachable!() };
+                assert!(!reason.is_empty(), "{} names no reason", route.path);
                 // Any other method of the same pattern is authenticated.
                 for other in ["GET", "POST", "PUT", "DELETE", "PATCH"] {
                     if other != route.method.as_str() {
                         let status = status_as(&router, other, &uri).await;
-                        assert_eq!(status, StatusCode::UNAUTHORIZED, "{other} {}", route.pattern);
+                        assert_eq!(status, StatusCode::UNAUTHORIZED, "{other} {}", route.path);
                     }
                 }
             }
@@ -1360,26 +1440,24 @@ mod tests {
 
         #[tokio::test]
         async fn a_public_route_never_sees_client_supplied_identity_headers() {
+            use plexspaces_grpc_middleware::jwt::IDENTITY_HEADERS;
             async fn echo(headers: HeaderMap) -> String {
-                [
-                    plexspaces_common::TENANT_HEADER,
-                    plexspaces_common::ADMIN_HEADER,
-                    plexspaces_common::ALLOWED_NAMESPACES_HEADER,
-                    plexspaces_common::USER_ID_HEADER,
-                ]
-                .iter()
-                .filter(|name| headers.contains_key(**name))
-                .map(|name| name.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
+                IDENTITY_HEADERS
+                    .iter()
+                    .chain([&plexspaces_actor::NODE_CALL_KIND_HEADER])
+                    .filter(|name| headers.contains_key(**name))
+                    .map(|name| name.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
             }
             let router = behind_auth(
                 Router::new().route("/dashboard", get(echo)),
                 gateway_state(Some(test_key()), Ok(false)),
             );
             let mut forged = request("GET", "/dashboard", None, None);
-            for name in ["x-tenant-id", "x-admin", "x-allowed-namespaces", "x-user-id"] {
-                forged.headers_mut().insert(name, "forged".parse().unwrap());
+            let forgeable = IDENTITY_HEADERS.iter().chain([&plexspaces_actor::NODE_CALL_KIND_HEADER]);
+            for name in forgeable {
+                forged.headers_mut().insert(*name, "forged".parse().unwrap());
             }
             forged.headers_mut().insert("x-namespace", "kept".parse().unwrap());
 
@@ -1387,6 +1465,28 @@ mod tests {
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 
             assert_eq!(body.as_ref(), b"", "the forged identity headers reached the handler");
+        }
+
+        #[tokio::test]
+        async fn an_authenticated_route_never_sees_a_client_supplied_call_kind() {
+            async fn call_kind(headers: HeaderMap) -> String {
+                let kind = headers.get(plexspaces_actor::NODE_CALL_KIND_HEADER);
+                kind.map(|value| value.to_str().unwrap().to_string()).unwrap_or_default()
+            }
+            let key = test_key();
+            let router = behind_auth(
+                Router::new().route("/api/v1/probe", get(call_kind)),
+                gateway_state(Some(key.clone()), Ok(false)),
+            );
+            let mut forged = request("GET", "/api/v1/probe", Some(&bearer(&key, false)), None);
+            forged
+                .headers_mut()
+                .insert(plexspaces_actor::NODE_CALL_KIND_HEADER, "internal".parse().unwrap());
+
+            let response = router.oneshot(forged).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+            assert_eq!(body.as_ref(), b"", "the forged call kind reached the handler");
         }
 
         #[tokio::test]
@@ -1425,6 +1525,52 @@ mod tests {
                     status(&router, "/api/v1/nothing-here", authorization).await,
                     StatusCode::NOT_FOUND
                 );
+            }
+        }
+
+        async fn headers_reaching(router: Router, uri: &str) -> String {
+            use plexspaces_grpc_middleware::jwt::IDENTITY_HEADERS;
+            let mut forged = request("GET", uri, None, None);
+            for name in IDENTITY_HEADERS.iter().chain([&plexspaces_actor::NODE_CALL_KIND_HEADER]) {
+                forged.headers_mut().insert(*name, "forged".parse().unwrap());
+            }
+            let response = router.oneshot(forged).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        }
+
+        async fn echo_identity(headers: HeaderMap) -> String {
+            use plexspaces_grpc_middleware::jwt::IDENTITY_HEADERS;
+            let mut seen: Vec<&str> = IDENTITY_HEADERS
+                .iter()
+                .chain([&plexspaces_actor::NODE_CALL_KIND_HEADER])
+                .filter(|name| headers.contains_key(**name))
+                .copied()
+                .collect();
+            seen.sort_unstable();
+            seen.join(",")
+        }
+
+        #[tokio::test]
+        async fn without_authentication_only_the_tenant_and_user_headers_reach_a_route() {
+            let mut state = gateway_state(None, Ok(false));
+            state.1 = true;
+            let router = behind_auth(Router::new().route("/api/v1/probe", get(echo_identity)), state);
+
+            assert_eq!(headers_reaching(router, "/api/v1/probe").await, "x-tenant-id,x-user-id");
+        }
+
+        #[tokio::test]
+        async fn an_unmatched_url_reaches_a_fallback_without_identity_headers() {
+            for auth_off in [false, true] {
+                let mut state = gateway_state(Some(test_key()), Ok(false));
+                state.1 = auth_off;
+                let router = behind_auth(Router::new().fallback(echo_identity), state);
+
+                let seen = headers_reaching(router, "/nothing-here").await;
+
+                let expected = if auth_off { "x-tenant-id,x-user-id" } else { "" };
+                assert_eq!(seen, expected, "auth off: {auth_off}");
             }
         }
     }
@@ -1619,7 +1765,7 @@ mod tests {
 
         /// One route that every path matches, so the middleware sees a registered route.
         fn any_path() -> Router {
-            Router::new().route("/*rest", axum::routing::get(echo))
+            Router::new().route("/{*rest}", axum::routing::get(echo))
         }
 
         struct Reply {
@@ -1673,6 +1819,21 @@ mod tests {
                     assert_eq!(call(admin, grant, &path, &[]).await.status, expected, "{name} path {ns}");
                     let with_ask = format!("/api/v1/actors/{ns}/counter/ask");
                     assert_eq!(call(admin, grant, &with_ask, &[]).await.status, expected, "{name} ask {ns}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn an_actor_path_that_does_not_parse_is_judged_by_its_first_segment() {
+            // `/b/ask` reads as the namespace plus the `/ask` suffix, so it names no target, yet
+            // the router may serve it as namespace `b`: the check must not be skipped.
+            for (name, grant, admin, inside, outside) in CALLERS {
+                for (ns, expected) in [("a", inside), ("zzz", outside)] {
+                    for shape in [format!("{ns}/ask"), ns.to_string(), format!("{ns}/t/u/v/w")] {
+                        let path = format!("/api/v1/actors/{shape}");
+                        let reply = call(admin, grant, &path, &[]).await;
+                        assert_eq!(reply.status, expected, "{name} {path}");
+                    }
                 }
             }
         }
@@ -1870,7 +2031,8 @@ mod tests {
     mod revocation {
         use super::super::test_support::FixedRevocation;
         use super::super::*;
-        use plexspaces_services::user_service::ApiTokenRepository;
+        use plexspaces_proto::security::v1::ApiToken;
+        use plexspaces_services::user_service::{ApiTokenRepository, ApiTokenRepositoryError};
 
         fn repo(result: Result<bool, &'static str>) -> Option<Arc<dyn ApiTokenRepository>> {
             Some(Arc::new(FixedRevocation(result)))
@@ -1911,6 +2073,81 @@ mod tests {
         async fn a_revoked_api_token_is_unauthorized() {
             let failure = authenticate(&key(), repo(Ok(true))).await.unwrap_err();
             assert_eq!(failure.status, StatusCode::UNAUTHORIZED);
+        }
+
+        /// Reports a fixed revocation answer and records the tokens whose use was recorded.
+        struct UseRecorder {
+            revoked: bool,
+            record_fails: bool,
+            used: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ApiTokenRepository for UseRecorder {
+            async fn create(&self, _: &ApiToken) -> Result<ApiToken, ApiTokenRepositoryError> {
+                unreachable!("not used by authentication")
+            }
+
+            async fn is_revoked(&self, _: &str) -> Result<bool, ApiTokenRepositoryError> {
+                Ok(self.revoked)
+            }
+
+            async fn record_use(&self, token_id: &str) -> Result<(), ApiTokenRepositoryError> {
+                self.used.lock().unwrap().push(token_id.to_string());
+                if self.record_fails {
+                    return Err(ApiTokenRepositoryError::Database("down".into()));
+                }
+                Ok(())
+            }
+
+            async fn revoke(
+                &self,
+                _: &plexspaces_common::RequestContext,
+                _: &str,
+            ) -> Result<(), ApiTokenRepositoryError> {
+                unreachable!("not used by authentication")
+            }
+
+            async fn list_for_user(
+                &self,
+                _: &str,
+                _: i32,
+                _: i32,
+            ) -> Result<(Vec<ApiToken>, i32), ApiTokenRepositoryError> {
+                unreachable!("not used by authentication")
+            }
+        }
+
+        async fn authenticate_with(
+            recorder: &Arc<UseRecorder>,
+        ) -> Result<JwtClaims, AuthFailure> {
+            let repository: Arc<dyn ApiTokenRepository> = recorder.clone();
+            authenticate(&key(), Some(repository)).await
+        }
+
+        fn recorder(revoked: bool, record_fails: bool) -> Arc<UseRecorder> {
+            Arc::new(UseRecorder { revoked, record_fails, used: Default::default() })
+        }
+
+        #[tokio::test]
+        async fn an_accepted_api_token_has_its_use_recorded() {
+            let recorder = recorder(false, false);
+            authenticate_with(&recorder).await.unwrap();
+            assert_eq!(*recorder.used.lock().unwrap(), vec!["token-1".to_string()]);
+        }
+
+        #[tokio::test]
+        async fn a_revoked_api_token_has_no_use_recorded() {
+            let recorder = recorder(true, false);
+            authenticate_with(&recorder).await.unwrap_err();
+            assert!(recorder.used.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_failed_use_record_does_not_fail_the_request() {
+            let recorder = recorder(false, true);
+            authenticate_with(&recorder).await.unwrap();
+            assert_eq!(recorder.used.lock().unwrap().len(), 1);
         }
 
         #[tokio::test]
@@ -1972,11 +2209,24 @@ mod tests {
         use axum::Router;
 
         fn ws_routes(state: &HttpGatewayState) -> Router {
+            ws_routes_listing(state, &[])
+        }
+
+        fn ws_routes_listing(state: &HttpGatewayState, origins: &[&str]) -> Router {
+            ws_routes_serving(state, origins, &[], false)
+        }
+
+        fn ws_routes_serving(
+            state: &HttpGatewayState,
+            origins: &[&str],
+            served_hosts: &[&str],
+            loopback_bind: bool,
+        ) -> Router {
             let (actor_service, auth_disabled, key, locator, _, token_repo) = state.clone();
             ws_router(WsRouteState {
                 actor_service,
                 ws_registry: Arc::new(crate::ws_registry::WsRegistry::new()),
-                pending_asks: Arc::new(crate::ws_transport_client::PendingAsks::new()),
+                pending_asks: Arc::new(crate::ws_transport_client::WsPendingAsks::new()),
                 service_locator: locator,
                 node_registry: None,
                 auth_disabled,
@@ -1984,6 +2234,9 @@ mod tests {
                 sysinfo_cache: Arc::new(tokio::sync::RwLock::new(CachedSysinfo::new())),
                 token_repo,
                 clock: Arc::new(plexspaces_common::SystemClock),
+                cors_allowed_origins: origins.iter().map(|origin| origin.to_string()).collect(),
+                served_hosts: served_hosts.iter().map(|host| host.to_string()).collect(),
+                loopback_bind,
             })
         }
 
@@ -2037,6 +2290,142 @@ mod tests {
             assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE);
         }
 
+        const LISTED: &str = "https://console.example.com";
+        const FOREIGN: &str = "https://evil.example";
+
+        /// The status of an upgrade attempt with a valid token, the given `Origin` and `Host`
+        /// headers, on a node listing only `LISTED` (or nothing) and serving `node.example:8080`.
+        async fn upgrade_status(origin: Option<&str>, host: Option<&str>, list: bool) -> StatusCode {
+            let origins: &[&str] = if list { &[LISTED] } else { &[] };
+            upgrade_status_serving(origin, host, origins, &["node.example:8080"], false).await
+        }
+
+        /// The status of an upgrade attempt with a valid token on a node with the given lists
+        /// and bind.
+        async fn upgrade_status_serving(
+            origin: Option<&str>,
+            host: Option<&str>,
+            origins: &[&str],
+            served_hosts: &[&str],
+            loopback_bind: bool,
+        ) -> StatusCode {
+            let state = gateway_state(Some(test_key()), Ok(false));
+            let uri = token_uri(state.2.as_ref().unwrap());
+            let mut req = request("GET", &uri, None, None);
+            for (name, value) in [("origin", origin), ("host", host)] {
+                if let Some(value) = value {
+                    req.headers_mut().insert(name, value.parse().unwrap());
+                }
+            }
+            let routes = ws_routes_serving(&state, origins, served_hosts, loopback_bind);
+            status_of(behind_auth(routes, state), req).await
+        }
+
+        /// DNS rebinding: the attacker page is both Origin and Host, so only a configured host
+        /// or a loopback host on a loopback bind may take the same-authority shortcut.
+        #[tokio::test]
+        async fn a_rebinding_origin_equal_to_an_unlisted_host_is_forbidden() {
+            for (served, loopback_bind) in [(&[][..], false), (&[][..], true), (&["node.example"][..], false)] {
+                let status = upgrade_status_serving(
+                    Some("http://evil.example"),
+                    Some("evil.example"),
+                    &[],
+                    served,
+                    loopback_bind,
+                )
+                .await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{served:?} {loopback_bind}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_served_host_passes_with_its_port_and_ignoring_case() {
+            for (origin, host) in [
+                ("http://node.example:8080", "node.example:8080"),
+                ("http://NODE.example:8080", "Node.Example:8080"),
+            ] {
+                let status =
+                    upgrade_status_serving(Some(origin), Some(host), &[], &["node.example:8080"], false)
+                        .await;
+                assert_ne!(status, StatusCode::FORBIDDEN, "{origin}");
+            }
+            let wrong_port = upgrade_status_serving(
+                Some("http://node.example:9090"),
+                Some("node.example:9090"),
+                &[],
+                &["node.example:8080"],
+                false,
+            )
+            .await;
+            assert_eq!(wrong_port, StatusCode::FORBIDDEN);
+        }
+
+        #[tokio::test]
+        async fn a_loopback_host_passes_only_on_a_loopback_bind() {
+            for loopback_bind in [true, false] {
+                let status = upgrade_status_serving(
+                    Some("http://localhost:8000"),
+                    Some("localhost:8000"),
+                    &[],
+                    &[],
+                    loopback_bind,
+                )
+                .await;
+                assert_eq!(status == StatusCode::FORBIDDEN, !loopback_bind, "{status}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_null_origin_is_forbidden_even_on_a_loopback_bind() {
+            let status =
+                upgrade_status_serving(Some("null"), Some("localhost:8000"), &["null"], &[], true).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        #[tokio::test]
+        async fn a_listed_cors_origin_passes_whatever_the_host() {
+            let status =
+                upgrade_status_serving(Some(LISTED), Some("evil.example"), &[LISTED], &[], false).await;
+            assert_ne!(status, StatusCode::FORBIDDEN);
+        }
+
+        #[tokio::test]
+        async fn a_foreign_origin_with_a_valid_token_is_forbidden() {
+            for list in [true, false] {
+                let status = upgrade_status(Some(FOREIGN), Some("node.example:8080"), list).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "list {list}");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_empty_list_refuses_every_foreign_origin() {
+            assert_eq!(upgrade_status(Some(LISTED), None, false).await, StatusCode::FORBIDDEN);
+        }
+
+        #[tokio::test]
+        async fn a_foreign_origin_without_a_token_is_unauthorized_not_forbidden() {
+            let state = gateway_state(Some(test_key()), Ok(false));
+            let mut req = request("GET", "/ws", None, None);
+            req.headers_mut().insert("origin", FOREIGN.parse().unwrap());
+            let status = status_of(behind_auth(ws_routes(&state), state), req).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        /// The handler's upgrade extractor then refuses the plain GET, with neither status.
+        #[tokio::test]
+        async fn a_listed_origin_the_nodes_own_host_and_no_origin_pass_the_origin_check() {
+            for (origin, host, list) in [
+                (Some(LISTED), Some("node.example:8080"), true),
+                (Some("http://node.example:8080"), Some("node.example:8080"), false),
+                (None, Some("node.example:8080"), false),
+                (None, None, true),
+            ] {
+                let status = upgrade_status(origin, host, list).await;
+                assert_ne!(status, StatusCode::FORBIDDEN, "{origin:?} {host:?} {list}");
+                assert_ne!(status, StatusCode::UNAUTHORIZED, "{origin:?} {host:?} {list}");
+            }
+        }
+
         /// Without the middleware layer nothing in front of the route authenticates the request,
         /// so it is not turned away as unauthorized. This only shows that the layered tests
         /// above depend on the layer; it does not prove that the node's assembly adds it. The
@@ -2057,7 +2446,8 @@ mod tests {
             assert_eq!(failure.status, StatusCode::UNAUTHORIZED, "{reserved}");
         }
         for invalid in ["", "a/b", "default"] {
-            assert!(claims_with_claimable_tenant(claims(invalid)).is_err(), "{invalid:?}");
+            let failure = claims_with_claimable_tenant(claims(invalid)).unwrap_err();
+            assert_eq!(failure.status, StatusCode::UNAUTHORIZED, "{invalid:?}");
         }
         assert_eq!(claims_with_claimable_tenant(claims("tenant-a")).unwrap().tenant_id, "tenant-a");
     }

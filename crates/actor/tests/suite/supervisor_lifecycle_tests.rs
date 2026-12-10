@@ -104,7 +104,7 @@ impl plexspaces_actor::Actor for TestActor {
 async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    Supervisor::new(test_actor_id("test-supervisor").to_string(), SupervisionStrategy::OneForOne {
+    Supervisor::new(test_actor_id("test-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone())
@@ -112,7 +112,7 @@ async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<Su
 
 #[tokio::test]
 async fn test_start_child() {
-    let (mut supervisor, _event_rx) = create_test_supervisor().await;
+    let (supervisor, _event_rx) = create_test_supervisor().await;
 
     let child_id = "worker1".to_string();
     let actor_id = test_actor_id(&child_id).to_string();
@@ -152,7 +152,7 @@ async fn test_start_child() {
 
 #[tokio::test]
 async fn test_delete_child() {
-    let (mut supervisor, _event_rx) = create_test_supervisor().await;
+    let (supervisor, _event_rx) = create_test_supervisor().await;
 
     // Add a child first
     let child_id = "worker1".to_string();
@@ -187,7 +187,9 @@ async fn test_delete_child() {
         .expect("start_child should succeed");
 
     // Delete the child
-    let result = supervisor.delete_child(&actor_id).await;
+    let result = supervisor
+        .delete_child(&plexspaces_actor::ActorId::from_canonical(&actor_id).unwrap())
+        .await;
     assert!(result.is_ok(), "delete_child should succeed");
 
     // Verify child is removed
@@ -198,7 +200,7 @@ async fn test_delete_child() {
 
 #[tokio::test]
 async fn test_which_children() {
-    let (mut supervisor, _event_rx) = create_test_supervisor().await;
+    let (supervisor, _event_rx) = create_test_supervisor().await;
 
     // Add multiple children
     for i in 1..=3 {
@@ -246,7 +248,7 @@ async fn test_which_children() {
 
 #[tokio::test]
 async fn test_count_children() {
-    let (mut supervisor, _event_rx) = create_test_supervisor().await;
+    let (supervisor, _event_rx) = create_test_supervisor().await;
 
     // Initially empty
     let count = supervisor.count_children().await;
@@ -295,7 +297,7 @@ async fn test_count_children() {
 
 #[tokio::test]
 async fn test_get_childspec() {
-    let (mut supervisor, _event_rx) = create_test_supervisor().await;
+    let (supervisor, _event_rx) = create_test_supervisor().await;
 
     let child_id = "worker1".to_string();
     let actor_id = test_actor_id(&child_id).to_string();
@@ -339,7 +341,7 @@ async fn test_get_childspec() {
 
 #[tokio::test]
 async fn test_restart_child() {
-    let (mut supervisor, _event_rx) = create_test_supervisor().await;
+    let (supervisor, _event_rx) = create_test_supervisor().await;
 
     // Add a child using ChildSpec
     let child_id = "worker1".to_string();
@@ -383,7 +385,9 @@ async fn test_restart_child() {
         .expect("add_child should succeed");
 
     // Restart the child
-    let result = supervisor.restart_child(&actor_id).await;
+    let result = supervisor
+        .restart_child(&plexspaces_actor::ActorId::from_canonical(&actor_id).unwrap())
+        .await;
     assert!(result.is_ok(), "restart_child should succeed");
 
     // Verify child is still present

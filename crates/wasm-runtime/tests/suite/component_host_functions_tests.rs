@@ -146,20 +146,17 @@ mod tests {
         let ask_result = messaging
             .ask("target".to_string(), "msg".to_string(), vec![], 1000)
             .await;
-        assert!(
-            ask_result.is_err(),
-            "ask should fail when message sender not configured"
+        // actor-error is a JSON string: the code and the host's fixed message
+        assert_eq!(
+            ask_result.unwrap_err(),
+            r#"{"code":"internal","message":"Message sender not configured for ask"}"#
         );
-        if let Err(e) = ask_result {
-            // actor-error is now a string (JSON), not a record
-            assert!(!e.is_empty(), "error message should not be empty");
-        }
     }
 
     #[tokio::test]
     async fn test_messaging_impl_ask_with_mock_sender() {
         // ARRANGE: Create mock message sender that handles ask/reply
-        use plexspaces_wasm_runtime::MessageSender;
+        use plexspaces_wasm_runtime::GuestMessageSender;
         use std::collections::HashMap;
         use std::sync::Arc;
         use tokio::sync::RwLock;
@@ -169,7 +166,7 @@ mod tests {
         }
 
         #[async_trait::async_trait]
-        impl MessageSender for MockMessageSender {
+        impl GuestMessageSender for MockMessageSender {
             async fn send_message(
                 &self,
                 _from: &str,
@@ -244,12 +241,7 @@ mod tests {
                 Ok(1)
             }
 
-            async fn demonitor_actor(
-                &self,
-                _from: &str,
-                _actor_id: &str,
-                _monitor_ref: u64,
-            ) -> Result<(), String> {
+            async fn demonitor_actor(&self, _from: &str, _monitor_ref: u64) -> Result<(), String> {
                 Ok(())
             }
         }
@@ -287,12 +279,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_messaging_impl_ask_timeout() {
         // ARRANGE: Create mock sender that simulates timeout
-        use plexspaces_wasm_runtime::MessageSender;
+        use plexspaces_wasm_runtime::GuestMessageSender;
 
         struct TimeoutMessageSender;
 
         #[async_trait::async_trait]
-        impl MessageSender for TimeoutMessageSender {
+        impl GuestMessageSender for TimeoutMessageSender {
             async fn send_message(
                 &self,
                 _from: &str,
@@ -361,12 +353,7 @@ mod tests {
                 Ok(1)
             }
 
-            async fn demonitor_actor(
-                &self,
-                _from: &str,
-                _actor_id: &str,
-                _monitor_ref: u64,
-            ) -> Result<(), String> {
+            async fn demonitor_actor(&self, _from: &str, _monitor_ref: u64) -> Result<(), String> {
                 Ok(())
             }
         }
@@ -388,7 +375,8 @@ mod tests {
             .await;
 
         // ASSERT: Should timeout
-        assert!(ask_result.is_err(), "ask should timeout");
+        let error = ask_result.expect_err("ask should timeout");
+        assert!(error.starts_with(r#"{"code":"timeout""#), "{error}");
     }
 
     #[tokio::test]
@@ -398,23 +386,105 @@ mod tests {
         let mut tuplespace = TuplespaceImpl::new(None, actor_id);
 
         // ACT & ASSERT: Without a tuplespace provider, operations return errors
+        const NO_PROVIDER: &str =
+            r#"{"code":"not-implemented","message":"TupleSpaceProvider not available"}"#;
         let write_result = tuplespace.write(test_context("", ""), vec![]).await;
-        assert!(
-            write_result.is_err(),
-            "write should fail without tuplespace provider"
-        );
+        assert_eq!(write_result.err().as_deref(), Some(NO_PROVIDER));
 
         let read_result = tuplespace.read(test_context("", ""), vec![]).await;
-        assert!(
-            read_result.is_err(),
-            "read should fail without tuplespace provider"
-        );
+        assert_eq!(read_result.err().as_deref(), Some(NO_PROVIDER));
 
         let count_result = tuplespace.count(test_context("", ""), vec![]).await;
-        assert!(
-            count_result.is_err(),
-            "count should fail without tuplespace provider"
-        );
+        assert_eq!(count_result.err().as_deref(), Some(NO_PROVIDER));
+    }
+
+    /// A channel service whose every call fails with one code.
+    struct FailingChannels(plexspaces_proto::channel::v1::ChannelErrorCode);
+
+    impl FailingChannels {
+        fn error(&self) -> plexspaces_common::channel_service::ChannelServiceError {
+            plexspaces_common::channel_service::ChannelServiceError::new(self.0.clone(), "failed")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl plexspaces_common::channel_service::ChannelService for FailingChannels {
+        async fn send_to_queue(
+            &self,
+            _: &plexspaces_actor::RequestContext,
+            _: &str,
+            _: plexspaces_proto::common::v1::Message,
+        ) -> Result<String, plexspaces_common::channel_service::ChannelServiceError> {
+            Err(self.error())
+        }
+        async fn publish_to_topic(
+            &self,
+            _: &plexspaces_actor::RequestContext,
+            _: &str,
+            _: plexspaces_proto::common::v1::Message,
+        ) -> Result<String, plexspaces_common::channel_service::ChannelServiceError> {
+            Err(self.error())
+        }
+        async fn subscribe_to_topic(
+            &self,
+            _: &plexspaces_actor::RequestContext,
+            _: &str,
+        ) -> Result<
+            plexspaces_common::channel_service::MessageStream,
+            plexspaces_common::channel_service::ChannelServiceError,
+        > {
+            Err(self.error())
+        }
+        async fn receive_from_queue(
+            &self,
+            _: &plexspaces_actor::RequestContext,
+            _: &str,
+            _: Option<std::time::Duration>,
+        ) -> Result<
+            Option<plexspaces_proto::common::v1::Message>,
+            plexspaces_common::channel_service::ChannelServiceError,
+        > {
+            Err(self.error())
+        }
+        async fn shutdown(&self) {}
+    }
+
+    /// The guest-visible error code of a failed call (`{"code":"...","message":"..."}`).
+    fn guest_code(error: &str) -> String {
+        serde_json::from_str::<serde_json::Value>(error).unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_failed_channel_call_reaches_the_guest_with_a_typed_code() {
+        use plexspaces_proto::channel::v1::ChannelErrorCode as Code;
+        for (code, expected) in [
+            (Code::ChannelErrorFull, "resource-exhausted"),
+            (Code::ChannelErrorTimeout, "timeout"),
+            (Code::ChannelErrorPayloadTooLarge, "invalid-message"),
+            (Code::ChannelErrorInvalidConfiguration, "invalid-message"),
+            (Code::ChannelErrorClosed, "delivery-failed"),
+            (Code::ChannelErrorNotSupported, "not-supported"),
+            (Code::ChannelErrorInternal, "internal"),
+            (Code::ChannelErrorNotFound, "internal"),
+        ] {
+            let host = Arc::new(HostFunctions::with_channel_service(Arc::new(FailingChannels(code.clone()))));
+            let mut channels = ChannelsImpl::new(host);
+            let send = channels
+                .channel_send(String::new(), "q".into(), "t".into(), vec![1])
+                .await
+                .unwrap_err();
+            let receive = channels.channel_receive(String::new(), "q".into(), 0).await.unwrap_err();
+            let publish = channels
+                .channel_publish(String::new(), "topic".into(), "t".into(), vec![1])
+                .await
+                .unwrap_err();
+            for (call, error) in [("send", send), ("receive", receive), ("publish", publish)] {
+                assert_eq!(guest_code(&error), expected, "{call} with {code:?}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -430,10 +500,7 @@ mod tests {
             .await;
 
         // ASSERT: Should fail without channel service configured
-        assert!(
-            result.is_err(),
-            "send_to_queue should fail without channel service"
-        );
+        assert_eq!(result.err().map(|e| e.message).as_deref(), Some("Channel service not configured"));
     }
 
     #[tokio::test]
@@ -449,10 +516,7 @@ mod tests {
             .await;
 
         // ASSERT: Should fail without channel service configured
-        assert!(
-            result.is_err(),
-            "receive_from_queue should fail without channel service"
-        );
+        assert_eq!(result.err().map(|e| e.message).as_deref(), Some("Channel service not configured"));
     }
 
     #[tokio::test]
@@ -468,10 +532,7 @@ mod tests {
             .await;
 
         // ASSERT: Should fail without channel service configured
-        assert!(
-            result.is_err(),
-            "publish_to_topic should fail without channel service"
-        );
+        assert_eq!(result.err().map(|e| e.message).as_deref(), Some("Channel service not configured"));
     }
 
     /// `ChannelsImpl` on a real channel service, deployed for tenant `tenant-1` / `ns-1`.
@@ -554,17 +615,13 @@ mod tests {
         let persist_result = durability
             .persist(test_context("", ""), "test-event".to_string(), vec![])
             .await;
-        assert!(
-            persist_result.is_err(),
-            "persist should fail without journal storage"
-        );
+        const NO_STORAGE: &str =
+            r#"{"code":"internal","message":"Journal storage not configured"}"#;
+        assert_eq!(persist_result.err().as_deref(), Some(NO_STORAGE));
 
         // checkpoint returns error without storage
         let checkpoint_result = durability.checkpoint(test_context("", "")).await;
-        assert!(
-            checkpoint_result.is_err(),
-            "checkpoint should fail without journal storage"
-        );
+        assert_eq!(checkpoint_result.err().as_deref(), Some(NO_STORAGE));
 
         // is_replaying returns false (default) even without storage
         let is_replaying_result = durability.is_replaying(test_context("", "")).await;
@@ -587,11 +644,11 @@ mod tests {
             .ask("target".to_string(), "msg".to_string(), vec![], 1000)
             .await;
 
-        assert!(ask_result.is_err());
-        if let Err(e) = ask_result {
-            // actor-error is now a string (JSON), not a record
-            assert!(!e.is_empty(), "error message should not be empty");
-        }
+        // actor-error is a JSON string
+        assert_eq!(
+            ask_result.unwrap_err(),
+            r#"{"code":"internal","message":"Message sender not configured for ask"}"#
+        );
     }
 
     #[tokio::test]
@@ -613,21 +670,21 @@ mod tests {
         let spawn_result = messaging
             .spawn("worker@1.0.0".to_string(), vec![], spawn_options)
             .await;
-        assert!(
-            spawn_result.is_err(),
-            "spawn should fail when message sender not configured"
+        assert_eq!(
+            spawn_result.err().as_deref(),
+            Some(r#"{"code":"internal","message":"Message sender not configured for spawn_actor"}"#)
         );
     }
 
     #[tokio::test]
     async fn test_messaging_impl_spawn_with_mock_sender() {
         // ARRANGE: Create mock message sender that handles spawn
-        use plexspaces_wasm_runtime::MessageSender;
+        use plexspaces_wasm_runtime::GuestMessageSender;
 
         struct MockSpawnSender;
 
         #[async_trait::async_trait]
-        impl MessageSender for MockSpawnSender {
+        impl GuestMessageSender for MockSpawnSender {
             async fn send_message(
                 &self,
                 _from: &str,
@@ -697,12 +754,7 @@ mod tests {
                 Ok(1)
             }
 
-            async fn demonitor_actor(
-                &self,
-                _from: &str,
-                _actor_id: &str,
-                _monitor_ref: u64,
-            ) -> Result<(), String> {
+            async fn demonitor_actor(&self, _from: &str, _monitor_ref: u64) -> Result<(), String> {
                 Ok(())
             }
         }
@@ -750,21 +802,21 @@ mod tests {
 
         // ACT & ASSERT: stop should return error when message sender not configured
         let stop_result = messaging.stop("target-actor".to_string(), 5000).await;
-        assert!(
-            stop_result.is_err(),
-            "stop should fail when message sender not configured"
+        assert_eq!(
+            stop_result.err().as_deref(),
+            Some(r#"{"code":"internal","message":"Message sender not configured for stop_actor"}"#)
         );
     }
 
     #[tokio::test]
     async fn test_messaging_impl_stop_with_mock_sender() {
         // ARRANGE: Create mock message sender that handles stop
-        use plexspaces_wasm_runtime::MessageSender;
+        use plexspaces_wasm_runtime::GuestMessageSender;
 
         struct MockStopSender;
 
         #[async_trait::async_trait]
-        impl MessageSender for MockStopSender {
+        impl GuestMessageSender for MockStopSender {
             async fn send_message(
                 &self,
                 _from: &str,
@@ -834,12 +886,7 @@ mod tests {
                 Ok(1)
             }
 
-            async fn demonitor_actor(
-                &self,
-                _from: &str,
-                _actor_id: &str,
-                _monitor_ref: u64,
-            ) -> Result<(), String> {
+            async fn demonitor_actor(&self, _from: &str, _monitor_ref: u64) -> Result<(), String> {
                 Ok(())
             }
         }

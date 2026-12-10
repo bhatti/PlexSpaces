@@ -18,7 +18,7 @@ This automatically creates a default configuration in memory with:
 - Node ID: `node-1` (or your custom value)
 - Listen address: `0.0.0.0:8000` (or your custom value)
 - JWT: Enabled (requires an ES256 key, `PLEXSPACES_JWT_PRIVATE_KEY_FILE` or `PLEXSPACES_JWT_PRIVATE_KEY`, if auth is enabled)
-- mTLS startup check: Enabled with auto-generation (development certificates are written to `/app/certs`; they are used for outbound node-to-node TLS only when `PLEXSPACES_MTLS_*` point at them, and inbound mTLS is not enforced)
+- mTLS startup check: Enabled with auto-generation (development certificates are written to `/app/certs`; they are used for outbound node-to-node TLS only when `PLEXSPACES_MTLS_*` point at them, and inbound TLS/mTLS is opt-in via `runtime.security.mtls.inbound_tls`, default `off`)
 
 ## Option 2: Start with Configuration File
 
@@ -101,8 +101,9 @@ For local development and testing:
 # Disable auth validation
 export PLEXSPACES_DISABLE_AUTH=1
 
-# Start server
-plexspaces start --node-id test-node
+# Start server. A node without auth refuses a non-loopback listen address (the default
+# 0.0.0.0:8000) unless PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1 is also set.
+plexspaces start --node-id test-node --listen-addr 127.0.0.1:8000
 ```
 
 ## Command Reference
@@ -186,6 +187,7 @@ plexspaces generate-mtls \
 - `PLEXSPACES_MTLS_SERVER_KEY`: Path to its private key
 - `PLEXSPACES_MTLS_CERT_DIR`: Directory for auto-generated certificates (default: `/app/certs`)
 - `PLEXSPACES_DISABLE_AUTH`: Disable auth validation (testing only, never in production)
+- `PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND`: Let a node with auth disabled listen on a non-loopback address (development only)
 - `RUST_LOG`: Log level (debug, info, warn, error)
 
 ## Troubleshooting

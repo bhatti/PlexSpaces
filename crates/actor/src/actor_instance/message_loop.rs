@@ -47,6 +47,7 @@ use super::metrics::{ActorHotMetrics, ActorLabels};
 use super::shutdown::TerminateReason;
 use super::state::{ActorDiagnostics, ActorRuntimeHandle, ShutdownSignal, Teardown};
 use super::ActorState;
+use crate::pending_asks::PendingAsks;
 use crate::virtual_actor_manager::AccessHandle;
 use crate::{Actor as ActorTrait, ActorContext, ActorId, ExitReason};
 
@@ -123,6 +124,9 @@ pub(super) struct MessageLoop {
     pub(super) access: Option<AccessHandle>,
     /// Completion of the actor's teardown, which the loop can start itself on an EXIT signal.
     pub(super) teardown: Arc<Teardown>,
+    /// The node's table of in-flight asks (`None` without a registry), to fail the ask of a
+    /// message this loop is stopped before it answers.
+    pub(super) pending_asks: Option<Arc<PendingAsks>>,
 }
 
 impl MessageLoop {
@@ -156,8 +160,16 @@ impl MessageLoop {
                 biased;
                 signal = self.shutdown_rx.recv() => match signal {
                     Some(signal) => self.drain(signal, &cancel).await,
-                    // The sender is gone: nobody waits for a drain, so leave at once.
-                    None => LoopControl::Exit,
+                    // Owner gone: run the stop teardown. Links hear `Error`, not a clean
+                    // shutdown, so a supervisor applies its restart rules.
+                    None => {
+                        // Intake closes first, as in a stop: later sends are handed back and
+                        // what is still queued is failed by `drop_undelivered`.
+                        self.mailbox.close_intake();
+                        let reason = ExitReason::Error("owner dropped".to_string());
+                        self.terminate_self(TerminateReason::OwnerDropped, reason).await;
+                        LoopControl::Exit
+                    }
                 },
                 Some(message) = self.receiver.dequeue() => self.handle_dequeued(message, &cancel).await,
             };
@@ -166,7 +178,7 @@ impl MessageLoop {
                 // what is left. Covers every way a stop ends the loop (drain deadline, handler
                 // cancelled after the grace period).
                 if self.mailbox.is_intake_closed() {
-                    self.drop_undelivered();
+                    self.drop_undelivered().await;
                 }
                 break;
             }
@@ -210,15 +222,29 @@ impl MessageLoop {
         }
     }
 
-    /// Counts and logs the data messages the drain deadline cut off. A durable mailbox keeps
-    /// them in its backend for the actor's next incarnation, so only an in-memory one loses any.
-    fn drop_undelivered(&self) {
+    /// Fails the asks of, counts and logs the data messages the drain deadline cut off. A durable
+    /// mailbox keeps them in its backend for the actor's next incarnation, so only an in-memory
+    /// one loses any, and only those asks fail: the asker is told `ActorStopped` now instead of
+    /// waiting out its own timeout for a reply that cannot come.
+    async fn drop_undelivered(&mut self) {
         if !self.mailbox.is_in_memory() {
             return;
         }
         let dropped = self.mailbox.size();
         if dropped == 0 {
             return;
+        }
+        // A zero wait takes what is already queued; control messages go first and are dropped
+        // with the loop anyway.
+        while self.mailbox.size() > 0 {
+            let Some(message) =
+                self.receiver.dequeue_with_timeout(Some(std::time::Duration::ZERO)).await
+            else {
+                break;
+            };
+            if let Some(asks) = self.pending_asks.as_ref().filter(|_| !message.correlation_id.is_empty()) {
+                asks.cancel_for_tenant(&message.correlation_id, &self.context.tenant_id);
+            }
         }
         self.count_dropped(dropped);
         tracing::warn!(
@@ -324,7 +350,8 @@ impl MessageLoop {
     /// Processes a message, settles it with the mailbox, and ends the loop if the failure shows
     /// the instance can no longer run or the stopper cancelled the handler.
     async fn process_and_settle(&mut self, message: &Message, cancel: &Notify) -> LoopControl {
-        self.mailbox.begin_processing();
+        let in_flight =
+            InFlight::begin(&self.mailbox, self.pending_asks.as_ref(), &self.context.tenant_id, message);
         let processed = tokio::select! {
             biased;
             _ = cancel.notified() => None,
@@ -332,19 +359,20 @@ impl MessageLoop {
         };
         let Some(result) = processed else {
             self.settle_cancelled(message).await;
-            self.mailbox.end_processing();
+            // The handler never answered: its asker is told now instead of at its timeout.
+            drop(in_flight);
             return LoopControl::Exit;
         };
         let Err(failure) = result else {
             self.settle(message, None).await;
-            self.mailbox.end_processing();
+            in_flight.end();
             return LoopControl::Continue;
         };
 
         // Formatted once: the text feeds the nack reason and the exit reason.
         let text = safe_error_text(&failure.error);
         self.settle(message, Some(&text)).await;
-        self.mailbox.end_processing();
+        in_flight.end();
         if failure.poisons_instance {
             tracing::error!(
                 actor_id = %self.actor_id,
@@ -420,6 +448,51 @@ impl MessageLoop {
             loop_handle: None,
             facets: Arc::clone(&self.facets),
             teardown: Arc::clone(&self.teardown),
+        }
+    }
+}
+
+/// A message the loop is processing, counted in the mailbox until it ends.
+///
+/// The count must end on every path out of the processing: a loop task aborted by the stop
+/// backstop drops this guard, so the mailbox flush that follows is not left waiting out its whole
+/// drain timeout for a message that will never finish. Dropping the guard without [`Self::end`]
+/// also fails the ask waiting on the message (its reply will never come), so the asker gets
+/// [`crate::ActorRegistryError::ActorStopped`] at once instead of at its own timeout. `end` is for
+/// the paths that answered, or that go on to tear the actor down, which waits for the count to
+/// reach zero.
+pub(super) struct InFlight {
+    mailbox: Option<Arc<Mailbox>>,
+    ask: Option<(Arc<PendingAsks>, String, String)>,
+}
+
+impl InFlight {
+    pub(super) fn begin(
+        mailbox: &Arc<Mailbox>,
+        pending_asks: Option<&Arc<PendingAsks>>,
+        tenant_id: &str,
+        message: &Message,
+    ) -> Self {
+        mailbox.begin_processing();
+        let ask = pending_asks.filter(|_| !message.correlation_id.is_empty()).map(|asks| {
+            (Arc::clone(asks), message.correlation_id.clone(), tenant_id.to_string())
+        });
+        Self { mailbox: Some(Arc::clone(mailbox)), ask }
+    }
+
+    /// The message was processed to the end: its count ends, its ask is the reply's to resolve.
+    pub(super) fn end(mut self) {
+        self.ask = None;
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some((asks, correlation_id, tenant_id)) = self.ask.take() {
+            asks.cancel_for_tenant(&correlation_id, &tenant_id);
+        }
+        if let Some(mailbox) = self.mailbox.take() {
+            mailbox.end_processing();
         }
     }
 }

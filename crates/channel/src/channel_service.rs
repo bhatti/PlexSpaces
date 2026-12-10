@@ -17,7 +17,7 @@
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
 //! `ChannelServiceImpl` — the node-wide implementation of
-//! `plexspaces_service_traits::ChannelService` on top of the `Channel` trait, so any provider
+//! `plexspaces_common::channel_service::ChannelService` on top of the `Channel` trait, so any provider
 //! (InMemory, SQL, Redis, …) can back actor and WASM messaging.
 //!
 //! ## Purpose
@@ -29,7 +29,7 @@
 //! ActorContext / WASM HostFunctions   (each call carries the caller's RequestContext)
 //!         │
 //!         ▼
-//! ChannelServiceImpl  ◄── plexspaces_service_traits::ChannelService
+//! ChannelServiceImpl  ◄── plexspaces_common::channel_service::ChannelService
 //!         │  registry: tenant → namespace → channel name → channel
 //!         ▼
 //! Arc<dyn Channel>    ◄── InMemoryChannel | SqlChannel | RedisChannel | …
@@ -62,7 +62,7 @@
 //!   first, and only a scope that is below its own quota may evict another scope's idle
 //!   channel. If nothing is idle, creation fails with [`ChannelError::ChannelFull`].
 //! * **Bounded messages**: a message larger than [`DEFAULT_MAX_MESSAGE_BYTES`] (encoded size,
-//!   including metadata) is rejected with [`ChannelServiceError::MessageTooLarge`].
+//!   including metadata) is rejected with [`ChannelErrorCode::ChannelErrorPayloadTooLarge`].
 //! * **Closed** when evicted and on [`ChannelService::shutdown`] (node shutdown), which closes
 //!   every channel, empties the registry and makes every later call fail with
 //!   [`ChannelError::ChannelClosed`] instead of silently reopening channels.
@@ -91,17 +91,16 @@ use futures::stream::BoxStream;
 use futures::StreamExt;
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::channel::v1::{
-    channel_config, ChannelConfig, ChannelProvider, DeliveryGuarantee, InMemoryConfig,
+    channel_config, ChannelConfig, ChannelErrorCode, ChannelProvider, DeliveryGuarantee,
+    InMemoryConfig,
 };
 use plexspaces_proto::common::v1::Message;
-use plexspaces_service_traits::ChannelService;
+use plexspaces_common::channel_service::{ChannelService, ChannelServiceError};
 use prost::Message as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
-
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Default upper bound on the number of channels one service keeps open.
 pub const DEFAULT_MAX_CHANNELS: usize = 10_000;
@@ -117,23 +116,6 @@ pub const DEFAULT_CHANNEL_CAPACITY: u64 = 10_000;
 
 /// Default time a sender waits for room in a full default (InMemory) channel.
 pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Typed rejection raised by the service itself, before any backend is involved. It travels
-/// inside the `Box<dyn Error>` of [`ChannelService`] and is recovered with `downcast_ref`;
-/// closed, full and tenant-less requests use [`ChannelError::ChannelClosed`],
-/// [`ChannelError::ChannelFull`] and [`ChannelError::InvalidConfiguration`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum ChannelServiceError {
-    /// The message exceeds the service's maximum encoded size.
-    #[error("message of {size} bytes exceeds the limit of {max} bytes")]
-    MessageTooLarge {
-        /// Encoded size of the rejected message.
-        size: usize,
-        /// Configured maximum.
-        max: usize,
-    },
-}
 
 /// Queue limits of the channels the default provider builds.
 #[derive(Debug, Clone, Copy)]
@@ -546,10 +528,10 @@ impl ChannelServiceImpl {
     fn check_size(&self, message: &Message) -> Result<(), ChannelServiceError> {
         let size = message.encoded_len();
         if size > self.max_message_bytes {
-            return Err(ChannelServiceError::MessageTooLarge {
-                size,
-                max: self.max_message_bytes,
-            });
+            return Err(ChannelServiceError::new(
+                ChannelErrorCode::ChannelErrorPayloadTooLarge,
+                format!("message of {size} bytes exceeds the limit of {} bytes", self.max_message_bytes),
+            ));
         }
         Ok(())
     }
@@ -569,7 +551,7 @@ impl ChannelServiceImpl {
 
 #[async_trait]
 impl ChannelService for ChannelServiceImpl {
-    async fn send_to_queue(&self, ctx: &RequestContext, queue_name: &str, message: Message) -> Result<String, BoxError> {
+    async fn send_to_queue(&self, ctx: &RequestContext, queue_name: &str, message: Message) -> Result<String, ChannelServiceError> {
         self.check_size(&message)?;
         let entry = self.entry(ctx.tenant_id(), ctx.namespace(), queue_name).await?;
         let id = entry.channel.send(message).await?;
@@ -577,7 +559,7 @@ impl ChannelService for ChannelServiceImpl {
         Ok(id)
     }
 
-    async fn publish_to_topic(&self, ctx: &RequestContext, topic_name: &str, message: Message) -> Result<String, BoxError> {
+    async fn publish_to_topic(&self, ctx: &RequestContext, topic_name: &str, message: Message) -> Result<String, ChannelServiceError> {
         self.check_size(&message)?;
         let entry = self.entry(ctx.tenant_id(), ctx.namespace(), topic_name).await?;
         // The subscriber count is returned as the "message id"; callers that need an id use
@@ -589,7 +571,7 @@ impl ChannelService for ChannelServiceImpl {
         &self,
         ctx: &RequestContext,
         topic_name: &str,
-    ) -> Result<BoxStream<'static, Message>, BoxError> {
+    ) -> Result<BoxStream<'static, Message>, ChannelServiceError> {
         let entry = self.entry(ctx.tenant_id(), ctx.namespace(), topic_name).await?;
         let stream = entry.channel.subscribe(None).await?;
         // The stream keeps its entry referenced, so a subscribed channel is never idle.
@@ -606,7 +588,7 @@ impl ChannelService for ChannelServiceImpl {
         ctx: &RequestContext,
         queue_name: &str,
         timeout: Option<Duration>,
-    ) -> Result<Option<Message>, BoxError> {
+    ) -> Result<Option<Message>, ChannelServiceError> {
         let entry = self.entry(ctx.tenant_id(), ctx.namespace(), queue_name).await?;
         let received = match timeout {
             // A zero timeout is a poll: never wait for a sender.
@@ -793,7 +775,9 @@ mod tests {
         let svc = ChannelServiceImpl::new_with_provider(Box::new(|_, _| {
             Box::pin(async { Err(ChannelError::BackendError("down".to_string())) })
         }));
-        assert!(svc.send_to_queue(&ctx("t", "ns"), "q", make_msg(b"x")).await.is_err());
+        let err = svc.send_to_queue(&ctx("t", "ns"), "q", make_msg(b"x")).await.unwrap_err();
+        // Backend detail is logged, not returned to the caller.
+        assert_eq!(err, ChannelServiceError::new(ChannelErrorCode::ChannelErrorInternal, "Internal error"));
         assert_eq!(svc.channel_count(), 0);
     }
 
@@ -835,7 +819,7 @@ mod tests {
         let c = ctx("t", "ns");
         svc.send_to_queue(&c, "q", make_msg(b"1")).await.unwrap();
         let err = svc.send_to_queue(&c, "q", make_msg(b"2")).await.unwrap_err();
-        assert!(matches!(err.downcast_ref::<ChannelError>(), Some(ChannelError::Timeout(_))), "{err}");
+        assert_eq!(err.code, ChannelErrorCode::ChannelErrorTimeout, "{err}");
         // The rejected message was not queued and the queue still works.
         assert_eq!(receive(&svc, &c, "q").await.unwrap().payload, b"1");
         svc.send_to_queue(&c, "q", make_msg(b"3")).await.unwrap();
@@ -892,7 +876,9 @@ mod tests {
     async fn full_registry_never_evicts_a_subscribed_topic() {
         let (svc, c) = (ChannelServiceImpl::new().with_max_channels(1), ctx("t", "ns"));
         let stream = svc.subscribe_to_topic(&c, "events").await.unwrap();
-        assert!(svc.send_to_queue(&c, "q", make_msg(b"x")).await.is_err());
+        let err = svc.send_to_queue(&c, "q", make_msg(b"x")).await.unwrap_err();
+        assert_eq!(err.code, ChannelErrorCode::ChannelErrorFull, "{err}");
+        assert!(err.message.starts_with("Channel full: channel registry holds 1 busy"), "{err}");
         drop(stream);
         svc.send_to_queue(&c, "q", make_msg(b"x")).await.unwrap();
         assert_eq!(svc.channel_count(), 1);
@@ -913,7 +899,7 @@ mod tests {
     async fn calls_after_shutdown_fail_with_a_closed_error_and_open_no_channel() {
         let (svc, c) = (ChannelServiceImpl::new(), ctx("t", "ns"));
         svc.shutdown().await;
-        let is_closed = |err: &BoxError| matches!(err.downcast_ref::<ChannelError>(), Some(ChannelError::ChannelClosed(_)));
+        let is_closed = |err: &ChannelServiceError| err.code == ChannelErrorCode::ChannelErrorClosed;
         assert!(is_closed(&svc.send_to_queue(&c, "q", make_msg(b"x")).await.unwrap_err()));
         assert!(is_closed(&svc.publish_to_topic(&c, "q", make_msg(b"x")).await.unwrap_err()));
         assert!(is_closed(&svc.subscribe_to_topic(&c, "q").await.map(|_| ()).unwrap_err()));
@@ -945,7 +931,8 @@ mod tests {
             .await
             .expect("shutdown must wake a blocked receiver")
             .unwrap();
-        assert!(outcome.is_err(), "a receive interrupted by shutdown is an error, not a message");
+        let err = outcome.expect_err("a receive interrupted by shutdown is an error, not a message");
+        assert_eq!(err.code, ChannelErrorCode::ChannelErrorClosed, "{err}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -984,8 +971,8 @@ mod tests {
         sender.await.unwrap();
     }
 
-    fn is_full(err: &BoxError) -> bool {
-        matches!(err.downcast_ref::<ChannelError>(), Some(ChannelError::ChannelFull(_)))
+    fn is_full(err: &ChannelServiceError) -> bool {
+        err.code == ChannelErrorCode::ChannelErrorFull
     }
 
     #[tokio::test]
@@ -1074,14 +1061,18 @@ mod tests {
         .with_scope_quota(1);
         let c = ctx("t", "ns");
         svc.send_to_queue(&c, "q1", make_msg(b"x")).await.unwrap();
-        assert!(svc.send_to_queue(&c, "q2", make_msg(b"x")).await.is_err());
+        let err = svc.send_to_queue(&c, "q2", make_msg(b"x")).await.unwrap_err();
+        assert_eq!(err.code, ChannelErrorCode::ChannelErrorFull, "{err}");
+        assert!(err.message.contains("scope t/ns holds 1 busy"), "{err}");
         assert_eq!(*calls.lock().unwrap(), 1, "admission is checked before the backend is touched");
     }
 
     #[tokio::test]
     async fn oversized_messages_are_rejected_with_a_typed_error() {
         let (svc, c) = (ChannelServiceImpl::new().with_max_message_bytes(64), ctx("t", "ns"));
-        let too_big = |err: BoxError| matches!(err.downcast_ref::<ChannelServiceError>(), Some(ChannelServiceError::MessageTooLarge { max: 64, .. }));
+        let too_big = |err: ChannelServiceError| {
+            err.code == ChannelErrorCode::ChannelErrorPayloadTooLarge && err.message.contains("64 bytes")
+        };
         assert!(too_big(svc.send_to_queue(&c, "q", make_msg(&[0; 128])).await.unwrap_err()));
         assert!(too_big(svc.publish_to_topic(&c, "q", make_msg(&[0; 128])).await.unwrap_err()));
         // Rejection happens before a channel is opened, and a small message still passes.
@@ -1094,9 +1085,14 @@ mod tests {
         let svc = ChannelServiceImpl::new();
         let c = ctx("", "ns");
         let err = svc.send_to_queue(&c, "q", make_msg(b"x")).await.unwrap_err();
-        assert!(matches!(err.downcast_ref::<ChannelError>(), Some(ChannelError::InvalidConfiguration(_))), "{err}");
-        assert!(svc.receive_from_queue(&c, "q", Some(Duration::ZERO)).await.is_err());
-        assert!(svc.channel_in_scope(&ChannelScope::new("", "ns"), "q").await.is_err());
+        assert_eq!(err.code, ChannelErrorCode::ChannelErrorInvalidConfiguration, "{err}");
+        let err = svc.receive_from_queue(&c, "q", Some(Duration::ZERO)).await.unwrap_err();
+        assert_eq!(err.code, ChannelErrorCode::ChannelErrorInvalidConfiguration, "{err}");
+        assert!(matches!(
+            svc.channel_in_scope(&ChannelScope::new("", "ns"), "q").await,
+            Err(ChannelError::InvalidConfiguration(m))
+                if m == "channel operations require a tenant id"
+        ));
         assert_eq!(svc.channel_count(), 0);
     }
 

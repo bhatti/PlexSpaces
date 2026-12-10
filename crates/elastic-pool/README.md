@@ -19,25 +19,30 @@ See [Architecture](../../docs/architecture.md) and the [Elastic pool section of 
 ## Usage
 
 ```rust,no_run
-use plexspaces_elastic_pool::ElasticPool;
-use plexspaces_proto::pool::v1::PoolConfig;
+use plexspaces_elastic_pool::{ElasticPool, WorkerHost};
+use plexspaces_proto::pool::v1::{ActorConfig, PoolConfig};
+use plexspaces_service_traits::PoolServiceError;
 use std::time::Duration;
 
-# async fn run() -> Result<(), plexspaces_elastic_pool::ElasticPoolError> {
-let pool = ElasticPool::new(PoolConfig {
-    name: "workers".into(),
-    min_size: 2,
-    max_size: 10,
-    initial_size: 5,
-    scaling_threshold: 0.8,
-    scale_down_threshold: 0.3,
-    ..Default::default()
-})
+# async fn run(host: WorkerHost) -> Result<(), PoolServiceError> {
+let pool = ElasticPool::new(
+    PoolConfig {
+        name: "workers".into(),
+        min_size: 2,
+        max_size: 10,
+        initial_size: 5,
+        scaling_threshold: 0.8,
+        scale_down_threshold: 0.3,
+        actor_config: Some(ActorConfig { actor_type: "Worker".into(), ..Default::default() }),
+        ..Default::default()
+    },
+    host, // the actor factory and the scope the workers run in
+)
 .await?;
 
 let handle = pool.checkout(Duration::from_secs(5)).await?;
 // ... use the worker ...
-pool.checkin(handle).await?;
+pool.checkin(handle, true).await?;
 # Ok(())
 # }
 ```
@@ -52,8 +57,8 @@ cargo test -p plexspaces-elastic-pool
 
 ## Status
 
-TODO: the node does not yet register a `PoolRegistry` as the `ElasticPoolService`, so the WASM host pool functions get `None` on a running node.
+Available on a node: the node registers a `PoolRegistry` built from `runtime.pools` and `runtime.pool_quota` ([Installation](../../docs/installation.md#worker-pools)). Pools are scoped by tenant and namespace, workers are real actors spawned through the node's actor factory, and a checkin must name its checkout. Not built yet: the `PoolService` gRPC server and a `pool-create` host call. Design and rejected alternatives: [Detailed design](../../docs/detailed-design.md#elastic-pool).
 
 ## Dependencies / dependents
 
-Depends on `plexspaces-proto` and `plexspaces-service-traits`. Consumed through the `ElasticPoolService` trait by the WASM host and SDK.
+Depends on `plexspaces-proto`, `plexspaces-common` and `plexspaces-service-traits`. Consumed through the `ElasticPoolService` trait by the WASM host and SDK.

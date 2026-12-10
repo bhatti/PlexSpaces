@@ -36,6 +36,7 @@
 
 pub mod builder;
 pub mod restart;
+mod shutdown_wait;
 mod state;
 mod strategy;
 pub mod tree;
@@ -43,10 +44,14 @@ pub mod tree;
 #[cfg(test)]
 mod tests;
 
-pub use builder::{SupervisorBuilder, SupervisorError};
+pub use builder::{StopTaskFailure, SupervisorBuilder, SupervisorError};
 pub use restart::RestartPolicy;
+pub use shutdown_wait::sleep_unless_shut_down;
 pub use state::Supervisor;
-use state::{ActorShutdownInfo, SupervisedActor, SupervisedSupervisor, SupervisorShutdownInfo};
+use state::{
+    ActorShutdownEntry, ActorShutdownInfo, SupervisedActor, SupervisedSupervisor,
+    SupervisorShutdownEntry, SupervisorShutdownInfo,
+};
 pub use strategy::SupervisionStrategy;
 pub use tree::SupervisedChild;
 

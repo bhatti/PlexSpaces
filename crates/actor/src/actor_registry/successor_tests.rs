@@ -76,7 +76,7 @@ async fn draining_actor() -> Fixture {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
     f
 }
 

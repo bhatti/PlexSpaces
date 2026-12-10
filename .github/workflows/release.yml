@@ -74,12 +74,12 @@ jobs:
 
             **Rust** (via git tag — no crates.io required):
             ```toml
-            plexspaces-sdk = { git = "https://github.com/plexobject/plexspaces", tag = "${{ github.ref_name }}" }
+            plexspaces-sdk = { git = "https://github.com/bhatti/PlexSpaces", tag = "${{ github.ref_name }}" }
             ```
 
             **Go** (via Go module proxy):
             ```go
-            require github.com/plexobject/plexspaces/sdks/go ${{ github.ref_name }}
+            require github.com/bhatti/PlexSpaces/sdks/go ${{ github.ref_name }}
             ```
 
             **Python**:

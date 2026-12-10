@@ -18,13 +18,13 @@ use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::Message;
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext,
-    ActorRegistry, BehaviorError, BehaviorType, InitializableServiceLocator, NodeRegistryTrait,
+    ActorRegistry, BehaviorError, BehaviorType, NodeRegistryTrait,
     RequestContext, RequestContextExt, ServiceLocator,
 };
 use plexspaces_proto::actor::v1::ActorSpawnSpec;
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService as ActorServiceTrait, CreateShardGroupRequest,
-    DataParallelConfig, DeleteShardGroupRequest, GetShardGroupRequest, ListShardGroupsRequest,
+    AskReplyRequest, DataParallelConfig, DeleteShardGroupRequest, SendMessageRequest, GetShardGroupRequest, ListShardGroupsRequest,
     MapShardGroupRequest, PartitionStrategy, RebalancePolicy, ScatterGatherRequest,
     SendToShardRequest, ShardGroupAggregationStrategy, ShardGroupState, SpawnActorRequest,
 };
@@ -38,6 +38,11 @@ use ulid::Ulid;
 
 fn test_request<T>(inner: T) -> Request<T> {
     test_request_with_ns(inner, "test")
+}
+
+/// The tenant and namespace of [`test_request`]: the scope its behavior classes are registered in.
+fn test_scope() -> RequestContext {
+    RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string())
 }
 
 fn test_request_with_ns<T>(inner: T, namespace: &str) -> Request<T> {
@@ -392,6 +397,28 @@ impl NodeRegistryTrait for MockNodeRegistry {
     }
 }
 
+/// Makes `node_ids` the members of the cluster `heat` that `node1` belongs to, so an explicit
+/// placement may name them.
+async fn join_cluster(locator: &plexspaces_services::ServiceLocatorImpl, node_ids: &[&str]) {
+    let nodes = node_ids
+        .iter()
+        .map(|node_id| NodeRegistration {
+            node_id: node_id.to_string(),
+            node_address: "127.0.0.1:9001".to_string(),
+            capabilities: HashMap::from([("cluster".to_string(), "heat".to_string())]),
+            ..Default::default()
+        })
+        .collect();
+    locator.register_node_registry(Arc::new(MockNodeRegistry { nodes })).await;
+    locator
+        .register_node_config(plexspaces_proto::node::v1::NodeConfig {
+            id: "node1".to_string(),
+            cluster_name: "heat".to_string(),
+            ..Default::default()
+        })
+        .await;
+}
+
 /// Helper to create test ActorService with registry and auth disabled
 async fn create_test_actor_service(
     node_id: &str,
@@ -413,11 +440,56 @@ async fn create_test_actor_service_with_gate(
     Arc<ActorRegistry>,
     Arc<plexspaces_services::ServiceLocatorImpl>,
 ) {
+    create_configured_test_actor_service(node_id, gate, None).await
+}
+
+/// Like [`create_test_actor_service`] on a node whose release config caps every tenant at
+/// `max_actors` registered actors.
+async fn create_test_actor_service_with_actor_cap(
+    node_id: &str,
+    max_actors: u32,
+) -> (
+    Arc<ActorServiceImpl>,
+    Arc<ActorRegistry>,
+    Arc<plexspaces_services::ServiceLocatorImpl>,
+) {
+    create_test_actor_service_with_actor_quota(node_id, max_actors, HashMap::new()).await
+}
+
+/// Like [`create_test_actor_service_with_actor_cap`], with per-tenant caps that replace the default.
+async fn create_test_actor_service_with_actor_quota(
+    node_id: &str,
+    default_max_actors: u32,
+    tenant_overrides: HashMap<String, u32>,
+) -> (
+    Arc<ActorServiceImpl>,
+    Arc<ActorRegistry>,
+    Arc<plexspaces_services::ServiceLocatorImpl>,
+) {
+    let release = plexspaces_proto::node::v1::ReleaseSpec {
+        node: Some(plexspaces_proto::node::v1::NodeConfig {
+            actor_quota: Some(plexspaces_proto::node::v1::ActorQuota { default_max_actors, tenant_overrides }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    create_configured_test_actor_service(node_id, Arc::new(tokio::sync::Semaphore::new(0)), Some(release)).await
+}
+
+async fn create_configured_test_actor_service(
+    node_id: &str,
+    gate: Arc<tokio::sync::Semaphore>,
+    release: Option<plexspaces_proto::node::v1::ReleaseSpec>,
+) -> (
+    Arc<ActorServiceImpl>,
+    Arc<ActorRegistry>,
+    Arc<plexspaces_services::ServiceLocatorImpl>,
+) {
     use plexspaces_node::create_default_service_locator;
 
     // create_default_service_locator calls initialize_services which creates a fully-wired
     // ActorRegistry (with ActorFactory, ReplyWaiterRegistry, VirtualActorManager, etc.)
-    let service_locator = create_default_service_locator(Some(node_id.to_string()), None).await;
+    let service_locator = create_default_service_locator(Some(node_id.to_string()), release).await;
 
     // Retrieve the ActorRegistry that initialize_services already created and wired
     let actor_registry: Arc<ActorRegistry> = service_locator
@@ -426,29 +498,46 @@ async fn create_test_actor_service_with_gate(
         .expect("ActorRegistry should be created by initialize_services");
 
     // Register BehaviorRegistry and behavior for "counter" actor type
-    use plexspaces_actor::behavior_factory::BehaviorRegistry;
-    let behavior_registry = BehaviorRegistry::new();
-    behavior_registry
-        .register_simple("counter", || {
-            Box::pin(async move {
-                Ok(Box::new(CounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
-            })
-        })
-        .await;
-    behavior_registry
-        .register_simple("gated", move || {
+    use plexspaces_actor::ServiceLocator;
+    let behavior_registry = service_locator.get_behavior_registry().await.unwrap();
+    // The registry is keyed by scope: register the classes in every tenant and namespace the
+    // tests of this file spawn in.
+    for tenant in ["test-tenant", "owner", "intruder", "tenant-a", "tenant-b"] {
+        for namespace in [
+            "test",
+            "ns",
+            "other-ns",
+            "ns-alpha",
+            "ns-beta",
+            "default",
+            "prod",
+            "deploy-ns",
+            "heat-diffusion-rust",
+        ] {
+            let scope = RequestContext::new_without_auth(tenant.to_string(), namespace.to_string());
+            behavior_registry
+                .register_simple(&scope, "test", "counter", || {
+                    Box::pin(async move {
+                        Ok(Box::new(CounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
+                    })
+                })
+                .await
+                .unwrap();
             let gate = gate.clone();
-            Box::pin(async move {
-                Ok(Box::new(GatedActor {
-                    gate,
-                    counter: CounterActor::new(),
-                }) as Box<dyn plexspaces_actor::Actor>)
-            })
-        })
-        .await;
-    service_locator
-        .register_behavior_registry(Arc::new(behavior_registry))
-        .await;
+            behavior_registry
+                .register_simple(&scope, "test", "gated", move || {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        Ok(Box::new(GatedActor {
+                            gate,
+                            counter: CounterActor::new(),
+                        }) as Box<dyn plexspaces_actor::Actor>)
+                    })
+                })
+                .await
+                .unwrap();
+        }
+    }
 
     // Disable auth for tests
     let config = plexspaces_proto::node::v1::SecurityConfig {
@@ -461,16 +550,18 @@ async fn create_test_actor_service_with_gate(
     // Register gRPC transport clients so remote actor routing works in multi-node tests.
     // GrpcConnectionManager is already registered by initialize_services above.
     {
-        let (grpc_actor, grpc_node) = service_locator
-            .grpc_transport_clients()
+        use plexspaces_actor::ServiceLocator as _;
+        let clients = service_locator
+            .get_clients_manager()
             .await
-            .expect("transport clients need the initialized services");
-        service_locator
+            .expect("clients are created by initialize_services");
+        let (grpc_actor, grpc_node) = clients.grpc_transport_clients();
+        clients
             .register_actor_transport_client(
                 grpc_actor as Arc<dyn plexspaces_service_traits::ActorTransportClient>,
             )
             .await;
-        service_locator
+        clients
             .register_node_transport_client(
                 grpc_node as Arc<dyn plexspaces_service_traits::NodeTransportClient>,
             )
@@ -559,7 +650,8 @@ async fn test_create_shard_group_duplicate_id() {
         HashMap::new(),
     ));
     let result = service.create_shard_group(req2).await;
-    assert!(result.is_err(), "Duplicate group_id should fail");
+    let status = result.expect_err("Duplicate group_id should fail");
+    assert!(status.message().contains("ShardGroup duplicate-group already exists"), "{status:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -582,7 +674,88 @@ async fn test_create_shard_group_invalid_shard_count() {
     });
 
     let result = service.create_shard_group(req).await;
-    assert!(result.is_err(), "shard_count=0 should fail");
+    let status = result.expect_err("shard_count=0 should fail");
+    assert!(status.message().contains("config.shard_count must be >= 1"), "{status:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_create_shard_group_bounds_the_shard_count_and_the_placement_nodes() {
+    let (service, _registry, _locator) = create_test_actor_service("test-node").await;
+
+    let too_many_shards = test_request(new_create_shard_group_request(
+        "huge-group",
+        "counter",
+        1_000_000_000,
+        HashMap::new(),
+    ));
+    let status = service.create_shard_group(too_many_shards).await.unwrap_err();
+    assert!(status.message().contains("shard_count must be <="), "{status:?}");
+
+    let node_ids = (0..10_001).map(|n| format!("node-{n}")).collect();
+    let too_many_nodes = test_request(new_create_shard_group_request_with_node_ids(
+        "wide-group",
+        "counter",
+        2,
+        node_ids,
+    ));
+    let status = service.create_shard_group(too_many_nodes).await.unwrap_err();
+    assert!(status.message().contains("node_ids must hold at most"), "{status:?}");
+}
+
+/// A guest context reaches the in-process trait directly; the reply addresses of its messages
+/// are authorized there, not only in the gRPC handlers.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_in_process_shard_group_calls_refuse_a_reply_address_outside_the_grant() {
+    use plexspaces_actor::actor_context::ActorService;
+    let (service, _registry, _locator) = create_test_actor_service("test-node").await;
+    let guest = RequestContext::deployed_code("test-tenant".to_string(), "own".to_string(), &[]);
+    let foreign =
+        plexspaces_actor::ActorId::new("victim", "worker", "other", "test-node").unwrap().to_string();
+    let forged = || ProtoMessage { sender_id: foreign.clone(), ..Default::default() };
+    let refused = |error: Box<dyn std::error::Error + Send + Sync>| {
+        let status = error.downcast::<tonic::Status>().expect("a refusal stays a Status");
+        assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status:?}");
+    };
+
+    refused(
+        ActorService::broadcast_shard_group(
+            &*service,
+            &guest,
+            plexspaces_proto::actor::v1::BroadcastShardGroupRequest {
+                group_id: "g".to_string(),
+                message: Some(forged()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err(),
+    );
+    refused(
+        ActorService::scatter_gather(
+            &*service,
+            &guest,
+            plexspaces_proto::actor::v1::ScatterGatherRequest {
+                group_id: "g".to_string(),
+                query: Some(forged()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err(),
+    );
+    refused(
+        ActorService::bulk_update_shard_group(
+            &*service,
+            &guest,
+            plexspaces_proto::actor::v1::BulkUpdateShardGroupRequest {
+                group_id: "g".to_string(),
+                updates: HashMap::from([("0".to_string(), forged())]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err(),
+    );
 }
 
 // ========================================================================
@@ -625,7 +798,8 @@ async fn test_get_shard_group_not_found() {
         group_id: "nonexistent-group".to_string(),
     });
     let result = service.get_shard_group(req).await;
-    assert!(result.is_err(), "Non-existent group should return error");
+    let status = result.expect_err("Non-existent group should return error");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
 }
 
 // ========================================================================
@@ -730,7 +904,8 @@ async fn test_delete_shard_group_success() {
         group_id: "delete-test-group".to_string(),
     });
     let result = service.get_shard_group(get_req).await;
-    assert!(result.is_err(), "Deleted group should not be found");
+    let status = result.expect_err("Deleted group should not be found");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -773,6 +948,7 @@ async fn test_send_to_shard_success() {
         message: Some(create_test_proto_message(b"increment".to_vec())),
         wait_for_response: false,
         timeout: None,
+        load_balancing: 0,
     });
 
     let result = service.send_to_shard(send_req).await;
@@ -803,6 +979,7 @@ async fn test_send_to_shard_same_key_routes_to_same_shard() {
         message: Some(create_test_proto_message(b"test".to_vec())),
         wait_for_response: false,
         timeout: None,
+        load_balancing: 0,
     });
     let result1 = service.send_to_shard(send_req1).await.unwrap().into_inner();
     let shard_id1 = result1.shard_id;
@@ -814,6 +991,7 @@ async fn test_send_to_shard_same_key_routes_to_same_shard() {
         message: Some(create_test_proto_message(b"test".to_vec())),
         wait_for_response: false,
         timeout: None,
+        load_balancing: 0,
     });
     let result2 = service.send_to_shard(send_req2).await.unwrap().into_inner();
     let shard_id2 = result2.shard_id;
@@ -835,10 +1013,217 @@ async fn test_send_to_shard_group_not_found() {
         message: Some(create_test_proto_message(b"test".to_vec())),
         wait_for_response: false,
         timeout: None,
+        load_balancing: 0,
     });
 
     let result = service.send_to_shard(req).await;
-    assert!(result.is_err(), "Non-existent group should fail");
+    let status = result.expect_err("Non-existent group should fail");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+}
+
+// SendToShard by load balancing: the task router picks the shard instead of a partition key.
+
+/// The router every node installs at start; tests of this section install it before the group
+/// is created so the group is registered with it.
+async fn install_task_router(locator: &plexspaces_services::ServiceLocatorImpl) {
+    let router = plexspaces_scheduler::TaskRouter::new(|_scope, _name| async {
+        Err("these tests select shards only; no channel is used".to_string())
+    });
+    locator.register_task_router(Arc::new(router)).await;
+}
+
+async fn send_balanced(
+    service: &ActorServiceImpl,
+    group_id: &str,
+    strategy: plexspaces_proto::actor::v1::LoadBalancingStrategy,
+) -> Result<plexspaces_proto::actor::v1::SendToShardResponse, tonic::Status> {
+    let mut message = create_test_proto_message(b"work".to_vec());
+    message.message_type = "cast".to_string();
+    service
+        .send_to_shard(test_request(SendToShardRequest {
+            group_id: group_id.to_string(),
+            message: Some(message),
+            load_balancing: strategy as i32,
+            ..Default::default()
+        }))
+        .await
+        .map(|response| response.into_inner())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_to_shard_requires_exactly_one_of_key_and_load_balancing() {
+    use plexspaces_proto::actor::v1::LoadBalancingStrategy;
+    let (service, _registry, locator) = create_test_actor_service("test-node").await;
+    install_task_router(&locator).await;
+    service
+        .create_shard_group(test_request(new_create_shard_group_request(
+            "exactly-one",
+            "counter",
+            2,
+            HashMap::new(),
+        )))
+        .await
+        .expect("group is created");
+
+    for (key, strategy) in [
+        (b"user-1".to_vec(), LoadBalancingStrategy::LoadBalancingRoundRobin as i32),
+        (Vec::new(), LoadBalancingStrategy::LoadBalancingUnspecified as i32),
+    ] {
+        let status = service
+            .send_to_shard(test_request(SendToShardRequest {
+                group_id: "exactly-one".to_string(),
+                partition_key: key,
+                message: Some(create_test_proto_message(b"work".to_vec())),
+                load_balancing: strategy,
+                ..Default::default()
+            }))
+            .await
+            .expect_err("both or neither must be rejected");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_to_shard_round_robin_cycles_through_the_shards() {
+    use plexspaces_proto::actor::v1::LoadBalancingStrategy::LoadBalancingRoundRobin;
+    let (service, _registry, locator) = create_test_actor_service("test-node").await;
+    install_task_router(&locator).await;
+    service
+        .create_shard_group(test_request(new_create_shard_group_request(
+            "balanced-rr",
+            "counter",
+            3,
+            HashMap::new(),
+        )))
+        .await
+        .expect("group is created");
+    let ids = shard_ids(&service, "balanced-rr").await;
+
+    let mut picked = Vec::new();
+    for _ in 0..4 {
+        let response = send_balanced(&service, "balanced-rr", LoadBalancingRoundRobin)
+            .await
+            .expect("one shard takes the message");
+        assert_eq!(response.shard_actor_id, ids[response.shard_id as usize]);
+        picked.push(response.shard_id);
+    }
+    assert_eq!(picked, [0, 1, 2, 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_to_shard_random_reaches_one_shard_of_the_group() {
+    use plexspaces_proto::actor::v1::LoadBalancingStrategy::LoadBalancingRandom;
+    let (service, _registry, locator) = create_test_actor_service("test-node").await;
+    install_task_router(&locator).await;
+    service
+        .create_shard_group(test_request(new_create_shard_group_request(
+            "balanced-random",
+            "counter",
+            3,
+            HashMap::new(),
+        )))
+        .await
+        .expect("group is created");
+    let ids = shard_ids(&service, "balanced-random").await;
+
+    for _ in 0..10 {
+        let response = send_balanced(&service, "balanced-random", LoadBalancingRandom)
+            .await
+            .expect("one shard takes the message");
+        assert_eq!(response.shard_actor_id, ids[response.shard_id as usize]);
+    }
+}
+
+/// A shard whose mailbox holds queued messages is not picked while another is idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_to_shard_least_loaded_avoids_the_shard_with_a_queue() {
+    use plexspaces_proto::actor::v1::LoadBalancingStrategy::LoadBalancingLeastLoaded;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (service, registry, locator) =
+        create_test_actor_service_with_gate("test-node", gate.clone()).await;
+    install_task_router(&locator).await;
+    service
+        .create_shard_group(test_request(new_create_shard_group_request(
+            "balanced-least",
+            "gated",
+            2,
+            HashMap::new(),
+        )))
+        .await
+        .expect("group is created");
+    let ids = shard_ids(&service, "balanced-least").await;
+
+    // The first message parks shard 0 in its handler (gate closed), so the second stays queued.
+    let ctx = test_scope();
+    let busy = plexspaces_actor::ActorId::from_canonical(&ids[0]).expect("canonical id");
+    for _ in 0..2 {
+        let mut message = create_test_proto_message(b"{}".to_vec());
+        message.receiver_id = ids[0].clone();
+        message.message_type = "call".to_string();
+        registry.tell(&ctx, &busy, message).await.expect("message is queued");
+    }
+    assert!(registry.queue_depth(&ctx, &busy).await.expect("local mailbox") >= 1);
+
+    let response = send_balanced(&service, "balanced-least", LoadBalancingLeastLoaded)
+        .await
+        .expect("the idle shard takes the message");
+    assert_eq!((response.shard_id, response.shard_actor_id), (1, ids[1].clone()));
+
+    gate.add_permits(8);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_to_shard_load_balancing_unknown_group_and_other_tenant_are_not_found() {
+    use plexspaces_proto::actor::v1::LoadBalancingStrategy::LoadBalancingRoundRobin;
+    let (service, _registry, locator) = create_test_actor_service("test-node").await;
+    install_task_router(&locator).await;
+    let status = send_balanced(&service, "nonexistent-group", LoadBalancingRoundRobin)
+        .await
+        .expect_err("unknown group");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+
+    service
+        .create_shard_group(request_in(
+            new_create_shard_group_request("owned", "counter", 2, HashMap::new()),
+            "owner",
+            "ns",
+        ))
+        .await
+        .expect("owner creates the group");
+    let status = service
+        .send_to_shard(request_in(
+            SendToShardRequest {
+                group_id: "owned".to_string(),
+                message: Some(create_test_proto_message(b"work".to_vec())),
+                load_balancing: LoadBalancingRoundRobin as i32,
+                ..Default::default()
+            },
+            "intruder",
+            "ns",
+        ))
+        .await
+        .expect_err("another tenant cannot select the group's shards");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_to_shard_load_balancing_without_a_task_router_is_failed_precondition() {
+    use plexspaces_proto::actor::v1::LoadBalancingStrategy::LoadBalancingRoundRobin;
+    let (service, _registry, _locator) = create_test_actor_service("test-node").await;
+    service
+        .create_shard_group(test_request(new_create_shard_group_request(
+            "no-router",
+            "counter",
+            2,
+            HashMap::new(),
+        )))
+        .await
+        .expect("group is created");
+
+    let status = send_balanced(&service, "no-router", LoadBalancingRoundRobin)
+        .await
+        .expect_err("selection needs the router");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
 }
 
 // ========================================================================
@@ -896,7 +1281,8 @@ async fn test_scatter_gather_group_not_found() {
     });
 
     let result = service.scatter_gather(req).await;
-    assert!(result.is_err(), "Non-existent group should fail");
+    let status = result.expect_err("Non-existent group should fail");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
 }
 
 // ========================================================================
@@ -1101,7 +1487,7 @@ async fn test_scatter_gather_partial_failures() {
     // Register failing actor behavior
     let behavior_registry = locator.get_behavior_registry().await.unwrap();
     behavior_registry
-        .register("failing-counter", |_initial_state| {
+        .register(&test_scope(), "test", "failing-counter", |_scope, _initial_state| {
             Box::pin(async move {
                 Ok(
                     Box::new(FailingActor::new().with_fail_on("fail".to_string()))
@@ -1109,7 +1495,8 @@ async fn test_scatter_gather_partial_failures() {
                 )
             })
         })
-        .await;
+        .await
+        .unwrap();
 
     // Create group with 4 shards
     let create_req = test_request(CreateShardGroupRequest {
@@ -1165,12 +1552,13 @@ async fn test_scatter_gather_timeout() {
     // Register slow actor behavior
     let behavior_registry = locator.get_behavior_registry().await.unwrap();
     behavior_registry
-        .register("slow-counter", |_initial_state| {
+        .register(&test_scope(), "test", "slow-counter", |_scope, _initial_state| {
             Box::pin(async move {
                 Ok(Box::new(SlowActor::new(2000)) as Box<dyn ActorTrait>) // 2 second delay
             })
         })
-        .await;
+        .await
+        .unwrap();
 
     // Create group
     let create_req = test_request(CreateShardGroupRequest {
@@ -1234,7 +1622,7 @@ async fn test_scatter_gather_min_responses_threshold() {
     // Register failing actor behavior
     let behavior_registry = locator.get_behavior_registry().await.unwrap();
     behavior_registry
-        .register("failing-counter-2", |_initial_state| {
+        .register(&test_scope(), "test", "failing-counter-2", |_scope, _initial_state| {
             Box::pin(async move {
                 Ok(
                     Box::new(FailingActor::new().with_fail_on("fail".to_string()))
@@ -1242,7 +1630,8 @@ async fn test_scatter_gather_min_responses_threshold() {
                 )
             })
         })
-        .await;
+        .await
+        .unwrap();
 
     // Create group with 4 shards
     let create_req = test_request(new_create_shard_group_request(
@@ -1291,7 +1680,7 @@ async fn test_map_shard_group_partial_failures() {
     // Register failing actor behavior
     let behavior_registry = locator.get_behavior_registry().await.unwrap();
     behavior_registry
-        .register("failing-counter-3", |_initial_state| {
+        .register(&test_scope(), "test", "failing-counter-3", |_scope, _initial_state| {
             Box::pin(async move {
                 Ok(
                     Box::new(FailingActor::new().with_fail_on("fail".to_string()))
@@ -1299,7 +1688,8 @@ async fn test_map_shard_group_partial_failures() {
                 )
             })
         })
-        .await;
+        .await
+        .unwrap();
 
     // Create group
     let create_req = test_request(new_create_shard_group_request(
@@ -1377,7 +1767,7 @@ async fn test_scatter_gather_concat_aggregation_edge_cases() {
 // ========================================================================
 
 /// In-process two-node test: CreateShardGroup with node_ids places one shard on node1 and one on node2.
-/// Node2 runs on a local gRPC server; node1's ObjectRegistry is updated so get_actor_service_client("node2")
+/// Node2 runs on a local gRPC server; node1's ObjectRegistry is updated so ClientsManager::actor_service_client("node2")
 /// resolves and remote SpawnActor succeeds. Validates multi-node spawn and that shard_actor_ids reflect both nodes.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_create_shard_group_multi_node_scatter_gather() {
@@ -1410,7 +1800,8 @@ async fn test_create_shard_group_multi_node_scatter_gather() {
         .get_object_registry()
         .await
         .expect("node1 ObjectRegistry");
-    let ctx = RequestContext::new_without_auth(String::new(), String::new());
+    // system-scope: only the system scope registers node rows.
+    let ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
     let registration = ObjectRegistration {
         object_type: ObjectType::ObjectTypeNode as i32,
         object_id: "node2".to_string(),
@@ -1422,6 +1813,7 @@ async fn test_create_shard_group_multi_node_scatter_gather() {
         .register(&ctx, registration)
         .await
         .expect("register node2");
+    join_cluster(&node1_locator, &["node1", "node2"]).await;
 
     let create_req = test_request(new_create_shard_group_request_with_node_ids(
         "multi-node-group",
@@ -1465,6 +1857,602 @@ async fn test_create_shard_group_multi_node_scatter_gather() {
     let stats = scatter_resp.stats.as_ref().expect("stats");
     assert_eq!(stats.shards_queried, 2);
     assert_eq!(stats.shards_responded, 2, "both shards should reply");
+}
+
+/// The third shard is placed on a node whose address cannot be resolved: the create fails, and the
+/// shards already spawned on this node and on node2 are stopped, so no group and no shard remain.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_failed_create_stops_local_and_remote_shards_spawned_before_the_failure() {
+    use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
+    use plexspaces_proto::ActorServiceServer;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+
+    let (node2_service, node2_registry, _node2_locator) = create_test_actor_service("node2").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let node2_addr = format!("http://127.0.0.1:{}", listener.local_addr().expect("local_addr").port());
+    tokio::spawn({
+        let svc = ActorServiceWrapper::new(node2_service.clone());
+        async move {
+            Server::builder()
+                .add_service(ActorServiceServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .expect("node2 server");
+        }
+    });
+
+    let (node1_service, node1_registry, node1_locator) = create_test_actor_service("node1").await;
+    let ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+    node1_locator
+        .get_object_registry()
+        .await
+        .expect("node1 ObjectRegistry")
+        .register(
+            &ctx,
+            ObjectRegistration {
+                object_type: ObjectType::ObjectTypeNode as i32,
+                object_id: "node2".to_string(),
+                grpc_address: node2_addr,
+                object_category: "Node".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("register node2");
+    join_cluster(&node1_locator, &["node1", "node2", "node3"]).await;
+
+    let result = node1_service
+        .create_shard_group(test_request(new_create_shard_group_request_with_node_ids(
+            "failing-group",
+            "counter",
+            3,
+            vec!["node1".to_string(), "node2".to_string(), "node3".to_string()],
+        )))
+        .await;
+
+    let status = result.expect_err("the third shard cannot be placed");
+    assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+    let listed = node1_service
+        .list_shard_groups(test_request(ListShardGroupsRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(listed.groups.is_empty());
+    assert!(node1_registry.registered_actor_ids().await.is_empty(), "the local shard is stopped");
+    assert!(node2_registry.registered_actor_ids().await.is_empty(), "the remote shard is stopped");
+}
+
+/// Deleting a group stops its shards on this node and on the other nodes of the group.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_delete_shard_group_stops_local_and_remote_shards() {
+    use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
+    use plexspaces_proto::ActorServiceServer;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+
+    let (node2_service, node2_registry, _node2_locator) = create_test_actor_service("node2").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let node2_addr = format!("http://127.0.0.1:{}", listener.local_addr().expect("local_addr").port());
+    tokio::spawn({
+        let svc = ActorServiceWrapper::new(node2_service.clone());
+        async move {
+            Server::builder()
+                .add_service(ActorServiceServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .expect("node2 server");
+        }
+    });
+
+    let (node1_service, node1_registry, node1_locator) = create_test_actor_service("node1").await;
+    let ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+    node1_locator
+        .get_object_registry()
+        .await
+        .expect("node1 ObjectRegistry")
+        .register(
+            &ctx,
+            ObjectRegistration {
+                object_type: ObjectType::ObjectTypeNode as i32,
+                object_id: "node2".to_string(),
+                grpc_address: node2_addr,
+                object_category: "Node".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("register node2");
+    join_cluster(&node1_locator, &["node1", "node2"]).await;
+
+    node1_service
+        .create_shard_group(test_request(new_create_shard_group_request_with_node_ids(
+            "deleted-group",
+            "counter",
+            2,
+            vec!["node1".to_string(), "node2".to_string()],
+        )))
+        .await
+        .expect("create across two nodes");
+    assert!(!node1_registry.registered_actor_ids().await.is_empty());
+    assert!(!node2_registry.registered_actor_ids().await.is_empty());
+
+    node1_service
+        .delete_shard_group(test_request(DeleteShardGroupRequest {
+            request_id: Ulid::new().to_string(),
+            group_id: "deleted-group".to_string(),
+            force: false,
+            shutdown_timeout: None,
+        }))
+        .await
+        .expect("delete");
+
+    assert!(node1_registry.registered_actor_ids().await.is_empty(), "the local shard is stopped");
+    assert!(node2_registry.registered_actor_ids().await.is_empty(), "the remote shard is stopped");
+}
+
+/// Shards that were already stopped (a guest stopped one on each node) count as stopped, and two
+/// deletes at once both finish and leave no group.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_concurrent_deletes_of_a_group_with_shards_already_stopped_both_succeed() {
+    use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
+    use plexspaces_proto::ActorServiceServer;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+
+    let (node2_service, node2_registry, node2_locator) = create_test_actor_service("node2").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let node2_addr = format!("http://127.0.0.1:{}", listener.local_addr().expect("local_addr").port());
+    tokio::spawn({
+        let svc = ActorServiceWrapper::new(node2_service.clone());
+        async move {
+            Server::builder()
+                .add_service(ActorServiceServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .expect("node2 server");
+        }
+    });
+    let (node1_service, node1_registry, node1_locator) = create_test_actor_service("node1").await;
+    let ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+    node1_locator
+        .get_object_registry()
+        .await
+        .expect("node1 ObjectRegistry")
+        .register(
+            &ctx,
+            ObjectRegistration {
+                object_type: ObjectType::ObjectTypeNode as i32,
+                object_id: "node2".to_string(),
+                grpc_address: node2_addr,
+                object_category: "Node".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("register node2");
+    join_cluster(&node1_locator, &["node1", "node2"]).await;
+    let created = node1_service
+        .create_shard_group(test_request(new_create_shard_group_request_with_node_ids(
+            "gone-group",
+            "counter",
+            2,
+            vec!["node1".to_string(), "node2".to_string()],
+        )))
+        .await
+        .expect("create across two nodes")
+        .into_inner();
+    for (locator, shard) in [(&node1_locator, 0), (&node2_locator, 1)] {
+        let id = plexspaces_actor::ActorId::from_canonical(&created.group.as_ref().unwrap().shard_actor_ids[shard])
+            .expect("shard id");
+        locator
+            .get_actor_factory()
+            .await
+            .expect("factory")
+            .stop_actor(&test_scope(), &id)
+            .await
+            .expect("the guest stops its shard");
+    }
+    assert!(node1_registry.registered_actor_ids().await.is_empty());
+    assert!(node2_registry.registered_actor_ids().await.is_empty());
+
+    let delete = || {
+        node1_service.delete_shard_group(test_request(DeleteShardGroupRequest {
+            group_id: "gone-group".to_string(),
+            ..Default::default()
+        }))
+    };
+    let (first, second) = tokio::join!(delete(), delete());
+
+    first.expect("the first delete finishes");
+    second.expect("the second delete finishes");
+    let listed = node1_service
+        .list_shard_groups(test_request(ListShardGroupsRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(listed.groups.is_empty(), "the group is removed");
+}
+
+/// A listener in front of `target` that forwards while the returned sender holds `true`; while it
+/// holds `false` new connections are closed at once and the forwarded ones are cut. The port stays
+/// held for the whole test, so a node "coming back" cannot lose it to another process.
+async fn switchable_proxy(target: std::net::SocketAddr) -> (String, tokio::sync::watch::Sender<bool>) {
+    let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = format!("http://{}", front.local_addr().expect("local_addr"));
+    let (up, up_rx) = tokio::sync::watch::channel(true);
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = front.accept().await {
+            let mut state = up_rx.clone();
+            if !*state.borrow() {
+                continue;
+            }
+            tokio::spawn(async move {
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await else { return };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    _ = state.wait_for(|up| !*up) => {}
+                }
+            });
+        }
+    });
+    (addr, up)
+}
+
+/// Starts node2 behind a real gRPC server, registers it with node1 and creates the 3-shard group
+/// `group_id` on node2, node1, node2. Returns node1's service and node2's locator.
+async fn serve_node2_with_group(
+    group_id: &str,
+) -> (Arc<ActorServiceImpl>, Arc<plexspaces_services::ServiceLocatorImpl>) {
+    use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
+    use plexspaces_proto::ActorServiceServer;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+
+    let (node2_service, _node2_registry, node2_locator) = create_test_actor_service("node2").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let node2_addr = format!("http://127.0.0.1:{}", listener.local_addr().expect("local_addr").port());
+    tokio::spawn({
+        let svc = ActorServiceWrapper::new(node2_service.clone());
+        async move {
+            Server::builder()
+                .add_service(ActorServiceServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .expect("node2 server");
+        }
+    });
+    let (node1_service, _node1_registry, node1_locator) = create_test_actor_service("node1").await;
+    let ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+    node1_locator
+        .get_object_registry()
+        .await
+        .expect("node1 ObjectRegistry")
+        .register(
+            &ctx,
+            ObjectRegistration {
+                object_type: ObjectType::ObjectTypeNode as i32,
+                object_id: "node2".to_string(),
+                grpc_address: node2_addr,
+                object_category: "Node".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("register node2");
+    join_cluster(&node1_locator, &["node1", "node2"]).await;
+    node1_service
+        .create_shard_group(test_request(new_create_shard_group_request_with_node_ids(
+            group_id,
+            "counter",
+            3,
+            vec!["node2".to_string(), "node1".to_string(), "node2".to_string()],
+        )))
+        .await
+        .expect("create across two nodes");
+    (node1_service, node2_locator)
+}
+
+/// How the stop of [`ScriptedStopFactory`] ends.
+#[derive(Clone, Copy)]
+enum StopOutcome {
+    /// The stop never finishes.
+    Never,
+    /// The stop fails at once.
+    Fails,
+}
+
+/// The factory of a node whose stop ends as scripted; it reports each stop it is asked for.
+struct ScriptedStopFactory {
+    inner: Arc<dyn plexspaces_actor::ActorFactory>,
+    stops: tokio::sync::mpsc::UnboundedSender<()>,
+    outcome: StopOutcome,
+}
+
+#[async_trait::async_trait]
+impl plexspaces_actor::ActorFactory for ScriptedStopFactory {
+    async fn activate_virtual_actor(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &plexspaces_actor::ActorId,
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
+        self.inner.activate_virtual_actor(ctx, actor_id).await
+    }
+
+    async fn spawn_actor(
+        &self,
+        ctx: &RequestContext,
+        spec: &plexspaces_actor::ActorSpawnSpec,
+        facets: Vec<Box<dyn plexspaces_facet::Facet>>,
+    ) -> Result<
+        Arc<dyn plexspaces_actor::MessageSender>,
+        plexspaces_service_traits::ActorFactoryError,
+    > {
+        self.inner.spawn_actor(ctx, spec, facets).await
+    }
+
+    async fn stop_actor(
+        &self,
+        _ctx: &RequestContext,
+        _actor_id: &plexspaces_actor::ActorId,
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
+        self.stops.send(()).ok();
+        match self.outcome {
+            StopOutcome::Never => std::future::pending().await,
+            StopOutcome::Fails => Err("the stop failed".into()),
+        }
+    }
+}
+
+/// A failing remote stop ends the node's turn: the node's other shards are not tried, the delete
+/// fails with UNAVAILABLE and the group is kept in STOPPING.
+#[tokio::test]
+async fn test_delete_shard_group_with_a_remote_stop_that_fails_skips_the_nodes_other_shards() {
+    let (node1_service, node2_locator) = serve_node2_with_group("failing-group").await;
+    let (stops, mut stop_started) = tokio::sync::mpsc::unbounded_channel();
+    let real = node2_locator.get_actor_factory().await.expect("node2 factory");
+    node2_locator
+        .register_actor_factory(Arc::new(ScriptedStopFactory { inner: real, stops, outcome: StopOutcome::Fails }))
+        .await;
+
+    let refused = node1_service
+        .delete_shard_group(test_request(DeleteShardGroupRequest {
+            group_id: "failing-group".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("node2 fails its stop");
+
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    stop_started.try_recv().expect("node2 was asked to stop its first shard");
+    assert_eq!(
+        stop_started.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
+        "the second shard of the node was not tried"
+    );
+    let listed = node1_service
+        .list_shard_groups(test_request(ListShardGroupsRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.groups.len(), 1, "the group is kept");
+    assert_eq!(listed.groups[0].state, ShardGroupState::ShardGroupStateStopping as i32);
+}
+
+/// A peer that accepts the stop and never answers fails the delete at the bound with UNAVAILABLE,
+/// keeps the group, and costs one bound per node: the node's other shards are not tried.
+#[tokio::test]
+async fn test_delete_shard_group_with_a_peer_that_never_answers_keeps_the_group_after_one_bound() {
+    let (node1_service, node2_locator) = serve_node2_with_group("hung-group").await;
+
+    let (stops, mut stop_started) = tokio::sync::mpsc::unbounded_channel();
+    let real = node2_locator.get_actor_factory().await.expect("node2 factory");
+    node2_locator
+        .register_actor_factory(Arc::new(ScriptedStopFactory { inner: real, stops, outcome: StopOutcome::Never }))
+        .await;
+
+    let delete = tokio::spawn({
+        let node1_service = node1_service.clone();
+        async move {
+            node1_service
+                .delete_shard_group(test_request(DeleteShardGroupRequest {
+                    group_id: "hung-group".to_string(),
+                    ..Default::default()
+                }))
+                .await
+        }
+    });
+    // The stop has reached the peer; from here the bound is crossed by moving the clock.
+    stop_started.recv().await.expect("node2 was asked to stop a shard");
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+
+    let refused = delete.await.expect("delete task").expect_err("the peer never answered");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        stop_started.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
+        "the second shard of the node was not tried"
+    );
+    let listed = node1_service
+        .list_shard_groups(test_request(ListShardGroupsRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.groups.len(), 1, "the group is kept");
+    assert_eq!(listed.groups[0].state, ShardGroupState::ShardGroupStateStopping as i32);
+}
+
+/// A delete that cannot reach a peer fails with the fixed text and keeps the group with the shard
+/// that still runs; once the peer is back a retry stops it and removes the group.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_delete_shard_group_with_an_unreachable_peer_keeps_the_group_until_a_retry_stops_it() {
+    use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
+    use plexspaces_proto::ActorServiceServer;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+
+    let (node2_service, node2_registry, _node2_locator) = create_test_actor_service("node2").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (node2_addr, peer_up) = switchable_proxy(listener.local_addr().expect("local_addr")).await;
+    tokio::spawn({
+        let svc = ActorServiceWrapper::new(node2_service.clone());
+        async move {
+            Server::builder()
+                .add_service(ActorServiceServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .expect("node2 server");
+        }
+    });
+
+    let (node1_service, node1_registry, node1_locator) = create_test_actor_service("node1").await;
+    let ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+    node1_locator
+        .get_object_registry()
+        .await
+        .expect("node1 ObjectRegistry")
+        .register(
+            &ctx,
+            ObjectRegistration {
+                object_type: ObjectType::ObjectTypeNode as i32,
+                object_id: "node2".to_string(),
+                grpc_address: node2_addr,
+                object_category: "Node".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("register node2");
+    join_cluster(&node1_locator, &["node1", "node2"]).await;
+    node1_service
+        .create_shard_group(test_request(new_create_shard_group_request_with_node_ids(
+            "kept-group",
+            "counter",
+            2,
+            vec!["node1".to_string(), "node2".to_string()],
+        )))
+        .await
+        .expect("create across two nodes");
+
+    peer_up.send(false).expect("take node2 down");
+
+    let delete = || {
+        node1_service.delete_shard_group(test_request(DeleteShardGroupRequest {
+            request_id: Ulid::new().to_string(),
+            group_id: "kept-group".to_string(),
+            force: false,
+            shutdown_timeout: None,
+        }))
+    };
+    let refused = delete().await.expect_err("node2 is unreachable");
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert_eq!(refused.message(), "Some shards of the ShardGroup could not be stopped; retry the delete");
+    assert!(node1_registry.registered_actor_ids().await.is_empty(), "the local shard is stopped");
+    assert!(!node2_registry.registered_actor_ids().await.is_empty(), "the remote shard still runs");
+    let listed = node1_service
+        .list_shard_groups(test_request(ListShardGroupsRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.groups.len(), 1, "the group is kept");
+    assert_eq!(listed.groups[0].state, ShardGroupState::ShardGroupStateStopping as i32);
+    let get = node1_service
+        .get_shard_group(test_request(GetShardGroupRequest {
+            group_id: "kept-group".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("a group being stopped is refused");
+    assert_eq!(get.code(), tonic::Code::FailedPrecondition);
+
+    peer_up.send(true).expect("node2 is back");
+    delete().await.expect("the retry finishes the stop");
+    assert!(node2_registry.registered_actor_ids().await.is_empty(), "the remote shard is stopped");
+    let listed = node1_service
+        .list_shard_groups(test_request(ListShardGroupsRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(listed.groups.is_empty(), "the group is removed");
+}
+
+/// A shard on a node the registry no longer lists counts as stopped, so the delete does not dial
+/// the dead node and removes the group (the unreachable-but-listed peer above keeps it).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_delete_shard_group_with_a_shard_on_a_node_the_registry_no_longer_lists_removes_the_group() {
+    use plexspaces_proto::object_registry::v1::{ObjectRegistration, ObjectType};
+    use plexspaces_proto::ActorServiceServer;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+
+    let (node2_service, node2_registry, _node2_locator) = create_test_actor_service("node2").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let (node2_addr, peer_up) = switchable_proxy(listener.local_addr().expect("local_addr")).await;
+    tokio::spawn({
+        let svc = ActorServiceWrapper::new(node2_service.clone());
+        async move {
+            Server::builder()
+                .add_service(ActorServiceServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .expect("node2 server");
+        }
+    });
+    let (node1_service, node1_registry, node1_locator) = create_test_actor_service("node1").await;
+    let ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
+    node1_locator
+        .get_object_registry()
+        .await
+        .expect("node1 ObjectRegistry")
+        .register(
+            &ctx,
+            ObjectRegistration {
+                object_type: ObjectType::ObjectTypeNode as i32,
+                object_id: "node2".to_string(),
+                grpc_address: node2_addr,
+                object_category: "Node".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("register node2");
+    join_cluster(&node1_locator, &["node1", "node2"]).await;
+    node1_service
+        .create_shard_group(test_request(new_create_shard_group_request_with_node_ids(
+            "dead-node-group",
+            "counter",
+            2,
+            vec!["node1".to_string(), "node2".to_string()],
+        )))
+        .await
+        .expect("create across two nodes");
+
+    // node2 dies and leaves the registry; its shard is gone with it from the cluster's view.
+    peer_up.send(false).expect("take node2 down");
+    join_cluster(&node1_locator, &["node1"]).await;
+
+    node1_service
+        .delete_shard_group(test_request(DeleteShardGroupRequest {
+            group_id: "dead-node-group".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .expect("a shard on an unlisted node counts as stopped");
+    assert!(node1_registry.registered_actor_ids().await.is_empty(), "the local shard is stopped");
+    assert!(!node2_registry.registered_actor_ids().await.is_empty(), "the dead node was never asked");
+    let listed = node1_service
+        .list_shard_groups(test_request(ListShardGroupsRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(listed.groups.is_empty(), "the group is removed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1573,7 +2561,8 @@ async fn test_create_shard_group_from_registry_ignores_stale_node_ids() {
     });
 
     let (node1_service, _node1_registry, node1_locator) = create_test_actor_service("node1").await;
-    let ctx = RequestContext::new_without_auth(String::new(), String::new());
+    // system-scope: only the system scope registers node rows.
+    let ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
     node1_locator
         .get_object_registry()
         .await
@@ -1608,6 +2597,14 @@ async fn test_create_shard_group_from_registry_ignores_stale_node_ids() {
         ],
     });
     node1_locator.register_node_registry(mock_registry).await;
+    // A registry placement stays in the cluster of the node it is created on.
+    node1_locator
+        .register_node_config(plexspaces_proto::node::v1::NodeConfig {
+            id: "node1".to_string(),
+            cluster_name: "heat".to_string(),
+            ..Default::default()
+        })
+        .await;
 
     let create_req = test_request(new_create_shard_group_request_from_registry(
         "from-registry-group",
@@ -1678,12 +2675,13 @@ async fn test_bulk_update_initializes_remote_shards_before_scatter_gather() {
         .get_behavior_registry()
         .await
         .expect("node2 behavior registry")
-        .register("init-aware-metrics", |_initial_state| {
+        .register(&test_scope(), "test", "init-aware-metrics", |_scope, _initial_state| {
             Box::pin(
                 async move { Ok(Box::new(InitAwareMetricsActor::new()) as Box<dyn ActorTrait>) },
             )
         })
-        .await;
+        .await
+        .unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("local_addr").port();
@@ -1705,14 +2703,16 @@ async fn test_bulk_update_initializes_remote_shards_before_scatter_gather() {
         .get_behavior_registry()
         .await
         .expect("node1 behavior registry")
-        .register("init-aware-metrics", |_initial_state| {
+        .register(&test_scope(), "test", "init-aware-metrics", |_scope, _initial_state| {
             Box::pin(
                 async move { Ok(Box::new(InitAwareMetricsActor::new()) as Box<dyn ActorTrait>) },
             )
         })
-        .await;
+        .await
+        .unwrap();
 
-    let ctx = RequestContext::new_without_auth(String::new(), String::new());
+    // system-scope: only the system scope registers node rows.
+    let ctx = RequestContext::new_without_auth(String::new(), String::new()).with_admin(true);
     node1_locator
         .get_object_registry()
         .await
@@ -1729,6 +2729,7 @@ async fn test_bulk_update_initializes_remote_shards_before_scatter_gather() {
         )
         .await
         .expect("register node2");
+    join_cluster(&node1_locator, &["node1", "node2"]).await;
 
     let create_req = test_request(new_create_shard_group_request_with_node_ids(
         "bulk-update-remote-init-group",
@@ -1913,7 +2914,8 @@ async fn test_broadcast_shard_group_not_found() {
     });
 
     let result = service.broadcast_shard_group(req).await;
-    assert!(result.is_err(), "Non-existent group should fail");
+    let status = result.expect_err("Non-existent group should fail");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1947,19 +2949,9 @@ async fn test_reduce_shard_group_no_reducible_values() {
 
     let result = service.reduce_shard_group(req).await;
     // Reduce correctly fails when shard responses don't contain reducible values
-    assert!(
-        result.is_err(),
-        "Reduce should fail when actors return empty payloads"
-    );
-    let status = result.unwrap_err();
-    assert!(
-        status
-            .message()
-            .contains("No values available for reduction")
-            || status.message().contains("reduction"),
-        "Error should indicate reduction failure: {}",
-        status.message()
-    );
+    let status = result.expect_err("Reduce should fail when actors return empty payloads");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+    assert_eq!(status.message(), "SUM reduction requires numeric values");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1980,7 +2972,8 @@ async fn test_reduce_shard_group_not_found() {
     });
 
     let result = service.reduce_shard_group(req).await;
-    assert!(result.is_err(), "Non-existent group should fail");
+    let status = result.expect_err("Non-existent group should fail");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2012,16 +3005,9 @@ async fn test_all_reduce_shard_group_no_reducible_values() {
     });
 
     let result = service.all_reduce_shard_group(req).await;
-    assert!(
-        result.is_err(),
-        "AllReduce should fail when actors return empty payloads"
-    );
-    let status = result.unwrap_err();
-    assert!(
-        status.message().contains("reduction") || status.message().contains("reduce"),
-        "Error should indicate reduction failure: {}",
-        status.message()
-    );
+    let status = result.expect_err("AllReduce should fail when actors return empty payloads");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+    assert_eq!(status.message(), "SUM reduction requires numeric values");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2042,7 +3028,8 @@ async fn test_all_reduce_shard_group_not_found() {
     });
 
     let result = service.all_reduce_shard_group(req).await;
-    assert!(result.is_err(), "Non-existent group should fail");
+    let status = result.expect_err("Non-existent group should fail");
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2745,7 +3732,8 @@ async fn test_barrier_across_nodes_collects_remote_acks() {
         .await
         .expect("node1 ObjectRegistry")
         .register(
-            &RequestContext::new_without_auth(String::new(), String::new()),
+            // system-scope: only the system scope registers node rows.
+            &RequestContext::new_without_auth(String::new(), String::new()).with_admin(true),
             ObjectRegistration {
                 object_type: ObjectType::ObjectTypeNode as i32,
                 object_id: "node2".to_string(),
@@ -2756,6 +3744,7 @@ async fn test_barrier_across_nodes_collects_remote_acks() {
         )
         .await
         .expect("register node2");
+    join_cluster(&node1_locator, &["node1", "node2"]).await;
     node1_service
         .create_shard_group(test_request(new_create_shard_group_request_with_node_ids(
             "barrier-remote",
@@ -2866,6 +3855,7 @@ async fn test_shard_group_operations_do_not_cross_tenant_or_namespace() {
                     message: message(),
                     wait_for_response: false,
                     timeout: None,
+                    load_balancing: 0,
                 },
                 tenant,
                 namespace,
@@ -2945,4 +3935,237 @@ async fn test_barrier_rounds_are_per_scope() {
         .expect("tenant-b starts at round 1")
         .into_inner();
     assert_eq!(b.round, 1);
+}
+
+// ========================================================================
+// A failed hop to another node: restricted callers never see the transport text
+// ========================================================================
+
+const FIXED_HOP_TEXT: &str = "Send failed: remote node is unavailable";
+const GHOST_TARGET: &str = "ghost-actor//counter::test@ghost-node";
+
+fn as_admin<T>(mut request: Request<T>) -> Request<T> {
+    request
+        .metadata_mut()
+        .insert(plexspaces_common::ADMIN_HEADER, "true".parse().unwrap());
+    request
+}
+
+/// An auth-enabled caller that is not an admin, and the same caller as an admin.
+fn restricted_and_admin_contexts() -> (RequestContext, RequestContext) {
+    let restricted = RequestContext {
+        auth_enabled: true,
+        ..RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string())
+    };
+    let admin = RequestContext {
+        admin: true,
+        ..restricted.clone()
+    };
+    (restricted, admin)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_message_to_an_unreachable_node_hides_the_transport_text_from_every_caller() {
+    let (service, _registry, _locator) = create_test_actor_service("test-node").await;
+    let request = || SendMessageRequest {
+        namespace: "test".to_string(),
+        actor_type: GHOST_TARGET.to_string(),
+        payload: b"{}".to_vec(),
+        ..Default::default()
+    };
+
+    let restricted = ActorServiceTrait::send_message(&*service, test_request(request()))
+        .await
+        .expect_err("the node does not exist");
+    assert_eq!((restricted.code(), restricted.message()), (tonic::Code::Internal, FIXED_HOP_TEXT));
+
+    let admin = ActorServiceTrait::send_message(&*service, as_admin(test_request(request())))
+        .await
+        .expect_err("the node does not exist");
+    assert_eq!((admin.code(), admin.message()), (tonic::Code::Internal, FIXED_HOP_TEXT));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ask_reply_to_an_unreachable_node_hides_the_transport_text_from_every_caller() {
+    let (service, _registry, _locator) = create_test_actor_service("test-node").await;
+    let request = || AskReplyRequest {
+        namespace: "test".to_string(),
+        actor_type: GHOST_TARGET.to_string(),
+        payload: b"{}".to_vec(),
+        http_method: "POST".to_string(),
+        ..Default::default()
+    };
+
+    let restricted = ActorServiceTrait::ask_reply(&*service, test_request(request()))
+        .await
+        .expect_err("the node does not exist");
+    assert_eq!((restricted.code(), restricted.message()), (tonic::Code::Internal, FIXED_HOP_TEXT));
+
+    let admin = ActorServiceTrait::ask_reply(&*service, as_admin(test_request(request())))
+        .await
+        .expect_err("the node does not exist");
+    assert_eq!((admin.code(), admin.message()), (tonic::Code::Internal, FIXED_HOP_TEXT));
+}
+
+/// The four supervision hops fail alike when the target's node has no client.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_supervision_hops_to_an_unknown_node_hide_the_lookup_error_from_every_caller() {
+    use plexspaces_actor::ActorService as InProcess;
+
+    let (service, _registry, _locator) = create_test_actor_service("test-node").await;
+    let (restricted, admin) = restricted_and_admin_contexts();
+    let other = "other//counter::test@ghost-node";
+
+    for ctx in [&restricted, &admin] {
+        let errors = [
+            InProcess::monitor_actor(&*service, ctx, GHOST_TARGET, "sup", "cb").await.map(drop),
+            InProcess::demonitor_actor(&*service, ctx, GHOST_TARGET, "sup", "ref").await,
+            InProcess::peer_link_actor(&*service, ctx, GHOST_TARGET, other).await,
+            InProcess::peer_unlink_actor(&*service, ctx, GHOST_TARGET, other).await,
+        ];
+        for result in errors {
+            let text = result.expect_err("the node has no client").to_string();
+            assert_eq!(text, FIXED_HOP_TEXT);
+        }
+    }
+}
+
+fn counter_spawn_spec(name: &str) -> plexspaces_proto::actor::v1::ActorSpawnSpec {
+    plexspaces_proto::actor::v1::ActorSpawnSpec {
+        identity: Some(plexspaces_proto::common::v1::ActorIdentity {
+            name: name.to_string(),
+            actor_type: "counter".to_string(),
+        }),
+        namespace: "test".to_string(),
+        ..Default::default()
+    }
+}
+
+fn create_group_request(group_id: &str, shards: u32) -> tonic::Request<CreateShardGroupRequest> {
+    test_request(new_create_shard_group_request(group_id, "counter", shards, HashMap::new()))
+}
+
+/// A group whose node share does not fit the tenant's cap fails before its first shard starts,
+/// with RESOURCE_EXHAUSTED and the fixed text.
+#[tokio::test]
+async fn test_a_shard_group_over_the_actor_cap_is_refused_before_any_shard_starts() {
+    let (service, registry, _locator) = create_test_actor_service_with_actor_cap("node1", 2).await;
+
+    let refused = service
+        .create_shard_group(create_group_request("too-big", 3))
+        .await
+        .expect_err("3 shards over a cap of 2");
+
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(refused.message(), "the actor limit of the tenant is reached");
+    assert!(registry.registered_actor_ids().await.is_empty(), "no shard was started");
+}
+
+/// The pre-check, not the cleanup after a failed create, refuses the group: no behavior is even
+/// built (a create that started shards and stopped them again would also leave the registry empty).
+#[tokio::test]
+async fn test_a_shard_group_over_the_actor_cap_builds_no_behavior() {
+    use plexspaces_actor::ServiceLocator;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (service, _registry, locator) = create_test_actor_service_with_actor_cap("node1", 2).await;
+    let built = Arc::new(AtomicUsize::new(0));
+    let scope = RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string());
+    let counted = built.clone();
+    locator
+        .get_behavior_registry()
+        .await
+        .unwrap()
+        .register_simple(&scope, "test", "counted", move || {
+            let counted = counted.clone();
+            Box::pin(async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(CounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
+            })
+        })
+        .await
+        .unwrap();
+
+    let refused = service
+        .create_shard_group(test_request(new_create_shard_group_request("too-big", "counted", 3, HashMap::new())))
+        .await
+        .expect_err("3 shards over a cap of 2");
+
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(built.load(Ordering::SeqCst), 0, "refused before any shard was built");
+}
+
+/// A per-tenant cap of the release config replaces the default for that tenant only, through the
+/// node's own initialization (not just the config conversion).
+#[tokio::test]
+async fn test_a_tenant_override_of_the_release_config_replaces_the_default_cap() {
+    let (_service, registry, locator) =
+        create_test_actor_service_with_actor_quota("node1", 1, HashMap::from([("owner".to_string(), 3)])).await;
+    let factory = locator.get_actor_factory().await.expect("factory");
+
+    for (tenant, allowed) in [("test-tenant", 1), ("owner", 3)] {
+        let ctx = RequestContext::new_without_auth(tenant.to_string(), "test".to_string());
+        for i in 0..allowed {
+            factory
+                .spawn_actor(&ctx, &counter_spawn_spec(&format!("{tenant}-{i}")), vec![])
+                .await
+                .unwrap_or_else(|error| panic!("{tenant} actor {i} is within its cap: {error}"));
+        }
+        let refusal = factory
+            .spawn_actor(&ctx, &counter_spawn_spec(&format!("{tenant}-over")), vec![])
+            .await
+            .err()
+            .expect("over the cap");
+        assert!(
+            matches!(refusal, plexspaces_actor::ActorFactoryError::LimitReached(_)),
+            "{tenant}"
+        );
+    }
+    assert_eq!(registry.registered_actor_ids().await.len(), 4);
+}
+
+/// The cap counts the shards that run, and deleting a group frees their slots.
+#[tokio::test]
+async fn test_shards_hold_slots_until_their_group_is_deleted() {
+    let (service, _registry, _locator) = create_test_actor_service_with_actor_cap("node1", 2).await;
+    service.create_shard_group(create_group_request("first", 2)).await.expect("fits the cap");
+
+    let refused = service
+        .create_shard_group(create_group_request("second", 1))
+        .await
+        .expect_err("the cap is full");
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+
+    service
+        .delete_shard_group(test_request(DeleteShardGroupRequest {
+            group_id: "first".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .expect("delete");
+    service.create_shard_group(create_group_request("second", 1)).await.expect("the slots are free again");
+}
+
+/// Each spawn enforces the cap on its own: concurrent direct spawns at a cap of 3 start exactly 3
+/// actors, whatever the group pre-check saw.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_concurrent_spawns_never_exceed_the_actor_cap() {
+    let (_service, registry, locator) = create_test_actor_service_with_actor_cap("node1", 3).await;
+    let factory = locator.get_actor_factory().await.expect("factory");
+    let ctx = RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string());
+
+    let attempts = (0..12).map(|i| {
+        let (factory, ctx) = (factory.clone(), ctx.clone());
+        tokio::spawn(async move { factory.spawn_actor(&ctx, &counter_spawn_spec(&format!("a{i}")), vec![]).await })
+    });
+    let mut refused = 0;
+    for attempt in attempts {
+        if let Err(error) = attempt.await.expect("task") {
+            assert!(matches!(error, plexspaces_actor::ActorFactoryError::LimitReached(_)));
+            refused += 1;
+        }
+    }
+
+    assert_eq!(refused, 9);
+    assert_eq!(registry.registered_actor_ids().await.len(), 3);
 }

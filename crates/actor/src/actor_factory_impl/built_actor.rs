@@ -191,9 +191,10 @@ impl ActorFactoryImpl {
         facet_manager
             .store_facets(ctx.tenant_id(), actor_id.namespace(), actor_id.to_string(), facets)
             .await;
-        actor
-            .register_started(registry, spawn_visibility.clone())
-            .await;
+        if let Err(refusal) = actor.register_started(registry, spawn_visibility.clone()).await {
+            facet_manager.remove_facets(ctx.tenant_id(), actor_id.namespace(), actor_id.to_string()).await;
+            return Err(refusal.into());
+        }
 
         let actor_ref = ActorRef::local(
             actor_id.clone(),

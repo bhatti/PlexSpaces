@@ -327,7 +327,7 @@ async fn deploy_app_to_node(node_addr: &str, vm_id: &str, wasm_path: &Path) -> R
 
     // Same client as `plexspaces deploy`: 5 MiB message limits (this call used tonic's 4 MiB
     // default before; a module between 4 and 5 MiB now deploys).
-    let mut client = crate::application::connect_app_client(node_addr).await?;
+    let mut client = crate::application::connect_deploy_client(node_addr).await?;
     let response = client
         .deploy_application(tonic::Request::new(request))
         .await

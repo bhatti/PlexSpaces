@@ -38,11 +38,11 @@
 use std::sync::{Arc, Mutex};
 
 use jsonwebtoken::{decode, encode, Header, Validation};
-use plexspaces_actor::NodeTokenSource;
+use plexspaces_actor::{NodeTokenError, NodeTokenSource};
 use plexspaces_common::{Clock, SystemClock};
 use serde::Serialize;
 
-use crate::jwt::JwtClaims;
+use crate::jwt::{JwtClaims, JwtRejection, RejectionKind};
 use crate::jwt_keys::JwtKeyPair;
 
 /// Issuer of node tokens. User tokens are issued as `plexspaces`.
@@ -90,10 +90,13 @@ pub fn peek_issuer(token: &str) -> Option<String> {
 /// ## Errors
 /// The token is not signed by the key, is expired or not yet valid (no leeway), lacks or
 /// mismatches the node issuer, audience, `node:` key id or subject prefix.
-pub fn validate_node_token(key_pair: &JwtKeyPair, token: &str) -> Result<JwtClaims, String> {
-    let header = jsonwebtoken::decode_header(token).map_err(|e| format!("Invalid node token: {e}"))?;
+pub fn validate_node_token(key_pair: &JwtKeyPair, token: &str) -> Result<JwtClaims, JwtRejection> {
+    let bad_token = |detail: &dyn std::fmt::Display| {
+        JwtRejection::new(RejectionKind::BadToken, format_args!("node token: {detail}"))
+    };
+    let header = jsonwebtoken::decode_header(token).map_err(|e| bad_token(&e))?;
     if !header.kid.as_deref().is_some_and(|k| k.starts_with(NODE_KID_PREFIX)) {
-        return Err("Invalid node token: key id".to_string());
+        return Err(bad_token(&"key id"));
     }
     let mut validation = Validation::new(key_pair.algorithm());
     validation.leeway = 0;
@@ -103,10 +106,10 @@ pub fn validate_node_token(key_pair: &JwtKeyPair, token: &str) -> Result<JwtClai
     validation.set_issuer(&[NODE_TOKEN_ISSUER]);
     validation.set_required_spec_claims(&["exp", "nbf", "aud", "iss", "sub"]);
     let claims = decode::<JwtClaims>(token, key_pair.decoding_key(), &validation)
-        .map_err(|e| format!("Invalid node token: {e}"))?
+        .map_err(|e| JwtRejection::from_decode(&e))?
         .claims;
     if !claims.sub.starts_with(NODE_SUBJECT_PREFIX) {
-        return Err("Invalid node token: subject".to_string());
+        return Err(JwtRejection::new(RejectionKind::Refused, "node token: subject"));
     }
     Ok(claims)
 }
@@ -169,9 +172,9 @@ impl NodeTokenMinter {
 }
 
 impl NodeTokenSource for NodeTokenMinter {
-    fn bearer_token(&self) -> Result<String, String> {
+    fn bearer_token(&self) -> Result<String, NodeTokenError> {
         let now = self.clock.now_ms().div_euclid(1000);
-        let mut cached = self.cached.lock().map_err(|_| "token cache poisoned".to_string())?;
+        let mut cached = self.cached.lock().map_err(|_| NodeTokenError::CachePoisoned)?;
         if let Some(c) = cached.as_ref() {
             if now + self.ttl_secs / 2 < c.expires_at {
                 return Ok(c.token.clone());
@@ -190,7 +193,7 @@ impl NodeTokenSource for NodeTokenMinter {
         let mut header = Header::new(self.key_pair.algorithm());
         header.kid = Some(format!("{NODE_KID_PREFIX}{}", self.key_pair.kid()));
         let token = encode(&header, &claims, self.key_pair.encoding_key())
-            .map_err(|e| format!("Failed to sign node token: {e}"))?;
+            .map_err(|e| NodeTokenError::Sign(Box::new(e)))?;
         *cached = Some(CachedToken {
             token: token.clone(),
             expires_at,
@@ -273,7 +276,9 @@ mod tests {
     fn a_node_token_is_not_accepted_as_a_user_token() {
         let key = key();
         let token = minter_at(key.clone(), clock_at(0)).bearer_token().unwrap();
-        assert!(validate_jwt_token_with_keypair(&key, &token).is_err());
+        let rejection = validate_jwt_token_with_keypair(&key, &token).unwrap_err();
+        assert_eq!(rejection.kind(), RejectionKind::Refused);
+        assert_eq!(rejection.message(), "invalid credential");
     }
 
     #[test]
@@ -285,7 +290,9 @@ mod tests {
             user_token(&key, NODE_TOKEN_ISSUER, vec![]),
             user_token(&key, NODE_TOKEN_ISSUER, vec![NODE_TOKEN_AUDIENCE.into()]),
         ] {
-            assert!(validate_node_token(&key, &token).is_err());
+            let rejection = validate_node_token(&key, &token).unwrap_err();
+            assert_eq!(rejection.kind(), RejectionKind::BadToken);
+            assert_eq!(rejection.message(), "invalid credential");
         }
     }
 
@@ -293,7 +300,9 @@ mod tests {
     fn user_validation_rejects_the_node_audience_whatever_the_issuer() {
         let key = key();
         let token = user_token(&key, "plexspaces", vec![NODE_TOKEN_AUDIENCE.into()]);
-        assert!(validate_jwt_token_with_keypair(&key, &token).is_err());
+        let rejection = validate_jwt_token_with_keypair(&key, &token).unwrap_err();
+        assert_eq!(rejection.kind(), RejectionKind::Refused);
+        assert_eq!(rejection.message(), "invalid credential");
     }
 
     #[test]
@@ -312,14 +321,16 @@ mod tests {
         let key = key();
         // Expired one second ago: a 60 second user-token leeway would still accept it.
         let token = minter_at(key.clone(), clock_at(-NODE_TOKEN_TTL_SECS - 1)).bearer_token().unwrap();
-        assert!(validate_node_token(&key, &token).is_err());
+        let rejection = validate_node_token(&key, &token).unwrap_err();
+        assert_eq!(rejection.kind(), RejectionKind::Expired);
     }
 
     #[test]
     fn a_token_that_is_not_yet_valid_is_rejected() {
         let key = key();
         let token = minter_at(key.clone(), clock_at(30)).bearer_token().unwrap();
-        assert!(validate_node_token(&key, &token).is_err());
+        let rejection = validate_node_token(&key, &token).unwrap_err();
+        assert_eq!(rejection.kind(), RejectionKind::Expired);
     }
 
     #[test]
@@ -330,7 +341,8 @@ mod tests {
         assert!(validate_node_token(&key, &token).is_ok());
         // Past the skew the token is still premature.
         let token = minter_at(key.clone(), clock_at(NODE_TOKEN_NBF_SKEW_SECS + 3)).bearer_token().unwrap();
-        assert!(validate_node_token(&key, &token).is_err());
+        let rejection = validate_node_token(&key, &token).unwrap_err();
+        assert_eq!(rejection.kind(), RejectionKind::Expired);
     }
 
     #[test]
@@ -345,7 +357,8 @@ mod tests {
     #[test]
     fn a_token_signed_with_another_key_is_rejected() {
         let token = minter_at(key(), clock_at(0)).bearer_token().unwrap();
-        assert!(validate_node_token(&key(), &token).is_err());
+        let rejection = validate_node_token(&key(), &token).unwrap_err();
+        assert_eq!(rejection.kind(), RejectionKind::BadToken);
     }
 
     #[test]
@@ -354,7 +367,22 @@ mod tests {
         let ok = forge(&key, "node:k", node_claims("node:n1").into());
         assert!(validate_node_token(&key, &ok).is_ok());
         let bad = forge(&key, "node:k", node_claims("n1").into());
-        assert_eq!(validate_node_token(&key, &bad).unwrap_err(), "Invalid node token: subject");
+        let rejection = validate_node_token(&key, &bad).unwrap_err();
+        assert_eq!(rejection.message(), "invalid credential");
+        assert_eq!(rejection.kind(), RejectionKind::Refused);
+    }
+
+    #[test]
+    fn a_poisoned_token_cache_is_a_typed_error_not_a_token() {
+        let minter = Arc::new(minter_at(key(), clock_at(0)));
+        let holder = minter.clone();
+        let poisoner = std::thread::spawn(move || {
+            let _guard = holder.cached.lock().unwrap();
+            panic!("poison the cache lock");
+        });
+        let panic = poisoner.join().unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"poison the cache lock"));
+        assert!(matches!(minter.bearer_token(), Err(NodeTokenError::CachePoisoned)));
     }
 
     #[test]
@@ -363,14 +391,18 @@ mod tests {
         let mut claims = node_claims("node:n1");
         claims.remove("nbf");
         let token = forge(&key, "node:k", claims.into());
-        assert!(validate_node_token(&key, &token).is_err());
+        let rejection = validate_node_token(&key, &token).unwrap_err();
+        assert_eq!(rejection.kind(), RejectionKind::BadToken);
+        assert_eq!(rejection.message(), "invalid credential");
     }
 
     #[test]
     fn a_token_whose_key_id_is_not_a_node_key_id_is_rejected() {
         let key = key();
         let token = forge(&key, "user:k", node_claims("node:n1").into());
-        assert_eq!(validate_node_token(&key, &token).unwrap_err(), "Invalid node token: key id");
+        let rejection = validate_node_token(&key, &token).unwrap_err();
+        assert_eq!(rejection.message(), "invalid credential");
+        assert_eq!(rejection.kind(), RejectionKind::BadToken);
     }
 
     #[test]
@@ -385,7 +417,9 @@ mod tests {
         header["kid"] = "node:other".into();
         parts[0] = engine.encode(serde_json::to_vec(&header).unwrap());
         // The signature covers the header, so the node-looking kid does not verify.
-        assert!(validate_node_token(&key, &parts.join(".")).is_err());
+        let rejection = validate_node_token(&key, &parts.join(".")).unwrap_err();
+        assert_eq!(rejection.kind(), RejectionKind::BadToken);
+        assert_eq!(rejection.message(), "invalid credential");
     }
 
     #[test]

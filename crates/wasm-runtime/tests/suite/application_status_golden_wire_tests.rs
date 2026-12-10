@@ -137,9 +137,14 @@ fn application_status_golden_vectors_match_what_prost_emits_and_reads() {
                 assert_eq!(decoded.error, expected.error, "{name}: error");
             }
             "rejects" => {
-                assert!(
-                    GetApplicationStatusResponse::decode(wire.as_slice()).is_err(),
-                    "{name}: prost accepts bytes the vector marks as truncated"
+                // The vector ends inside field 5 (`node_id`): a buffer underflow on that field.
+                let error = GetApplicationStatusResponse::decode(wire.as_slice())
+                    .expect_err("prost accepts bytes the vector marks as truncated");
+                assert_eq!(
+                    error.to_string(),
+                    "failed to decode Protobuf message: \
+                     GetApplicationStatusResponse.node_id: buffer underflow",
+                    "{name}"
                 );
             }
             other => panic!("{name}: unknown host check {other}"),

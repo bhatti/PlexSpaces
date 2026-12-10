@@ -92,6 +92,18 @@ impl BlobError {
         }
     }
 
+    /// The message a caller may see: client-caused errors keep theirs; internal ones are logged
+    /// at error level and reported as a generic text, so backend details never leave the node.
+    pub fn caller_message(&self) -> String {
+        match self.code() {
+            BlobErrorCode::BlobErrorInternal | BlobErrorCode::BlobErrorUnspecified => {
+                tracing::error!(error = %self, "Blob request failed");
+                "Internal error".to_string()
+            }
+            _ => self.to_string(),
+        }
+    }
+
     /// The gRPC status every blob RPC reports for this error (see [`BlobError::transport`]).
     #[cfg(feature = "server")]
     pub fn to_status(&self) -> tonic::Status {
@@ -112,6 +124,7 @@ impl BlobError {
     pub(crate) fn transport(&self) -> (tonic::Code, axum::http::StatusCode, String) {
         use axum::http::StatusCode;
         let code = self.code();
+        let message = self.caller_message();
         let (grpc, http) = match code {
             BlobErrorCode::BlobErrorNotFound => (tonic::Code::NotFound, StatusCode::NOT_FOUND),
             BlobErrorCode::BlobErrorInvalidInput => {
@@ -127,15 +140,16 @@ impl BlobError {
                 (tonic::Code::PermissionDenied, StatusCode::FORBIDDEN)
             }
             BlobErrorCode::BlobErrorInternal | BlobErrorCode::BlobErrorUnspecified => {
-                tracing::error!(error = %self, "Blob request failed");
-                return (
-                    tonic::Code::Internal,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal error".to_string(),
-                );
+                return (tonic::Code::Internal, StatusCode::INTERNAL_SERVER_ERROR, message);
             }
         };
-        (grpc, http, self.to_string())
+        (grpc, http, message)
+    }
+}
+
+impl From<BlobError> for plexspaces_common::blob::BlobServiceError {
+    fn from(error: BlobError) -> Self {
+        Self::new(error.code(), error.caller_message())
     }
 }
 
@@ -154,6 +168,19 @@ impl From<String> for BlobError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_service_contract_error_keeps_client_text_and_hides_backend_detail() {
+        use plexspaces_common::blob::BlobServiceError;
+        let client: BlobServiceError = BlobError::NotFound("a.txt".into()).into();
+        assert_eq!(client.code, BlobErrorCode::BlobErrorNotFound);
+        assert_eq!(client.message, "Blob not found: a.txt");
+        assert!(client.is_not_found());
+
+        let backend: BlobServiceError = BlobError::StorageError("bucket b at 10.0.0.1".into()).into();
+        assert_eq!(backend.code, BlobErrorCode::BlobErrorInternal);
+        assert_eq!(backend.message, "Internal error");
+    }
 
     fn every_variant() -> Vec<(BlobError, BlobErrorCode)> {
         use BlobErrorCode::*;

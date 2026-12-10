@@ -325,8 +325,7 @@ mod sqlite_integration_tests {
         let result = new_facet.on_attach(actor_id, crate::suite::attach_config()).await;
 
         // Should fail with schema version error
-        assert!(result.is_err(), "Should fail with schema version mismatch");
-        let error_msg = format!("{}", result.unwrap_err());
+        let error_msg = format!("{}", result.expect_err("Should fail with schema version mismatch"));
         assert!(
             error_msg.contains("Incompatible checkpoint schema version"),
             "Error should mention schema version"
@@ -584,7 +583,10 @@ mod sqlite_integration_tests {
 
         // Verify no checkpoint exists
         let checkpoint_result = storage.get_latest_checkpoint(&test_ctx(), actor_id).await;
-        assert!(checkpoint_result.is_err(), "Should have no checkpoint");
+        assert!(
+            matches!(checkpoint_result, Err(JournalError::CheckpointNotFound(_))),
+            "Should have no checkpoint"
+        );
 
         // Restart - should replay from beginning
         facet.on_detach(actor_id).await.unwrap();

@@ -52,7 +52,7 @@ impl Application for TestApplication {
         Ok(())
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
         *self.stop_called.lock().unwrap() = true;
         Ok(())
     }
@@ -93,7 +93,7 @@ async fn test_application_lifecycle() {
 
     assert_eq!(app.health_check().await, HealthStatus::HealthStatusHealthy);
 
-    app.stop().await.unwrap();
+    app.stop(std::time::Duration::from_secs(5)).await.unwrap();
     assert!(*stop_called.lock().unwrap());
 }
 

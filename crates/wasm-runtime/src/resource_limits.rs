@@ -24,7 +24,6 @@ mod tests {
             max_fuel: 10_000_000_000,
             max_execution_time: None,
             max_table_elements: 10_000,
-            max_pooled_instances: 10,
         };
         assert_eq!(limits.max_memory_bytes, 16 * 1024 * 1024);
         assert_eq!(limits.max_fuel, 10_000_000_000);

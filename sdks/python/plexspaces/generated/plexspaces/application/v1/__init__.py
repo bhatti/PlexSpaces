@@ -180,6 +180,13 @@ class ApplicationErrorCode(betterproto.Enum):
     APPLICATION_ERROR_ACTOR_SPAWN_FAILED = 7
     APPLICATION_ERROR_ACTOR_STOP_FAILED = 8
     APPLICATION_ERROR_OTHER = 9
+    APPLICATION_ERROR_ALREADY_REGISTERED = 10
+    """An application of this name is already registered for the tenant."""
+
+    APPLICATION_ERROR_INVALID_STATE = 11
+    """
+    The application's state does not allow the operation (e.g. start while running).
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -317,6 +324,50 @@ class ApplicationSpec(betterproto.Message):
      start: a plain start, a dependency started for another application, and a restart.
     """
 
+    allowed_namespaces: List[str] = betterproto.string_field(17)
+    """
+    Namespaces of the application's own tenant, beyond its own namespace, that the
+     application's actors may send to. Spawns, links and monitors stay inside the
+     application's own namespace. Deployed code runs with exactly its own namespace plus
+     these; there is no wildcard ("*" is rejected) and the
+     tenant is never part of the grant. Each name must be a valid namespace and, for an API
+     deployment, within the deployer's own namespace authority; operator-owned specs (apps
+     directory, release YAML) may name any namespace of the application's tenant. The name
+     charset is validated by plexspaces-common (scope_names), not duplicated here.
+    """
+
+    restart_policy: Optional["ApplicationRestartPolicy"] = betterproto.message_field(
+        18, optional=True
+    )
+    """
+    What the node does when the supervision tree of this running application loses a child for
+     good (a restart budget of the tree is spent or a replacement cannot start). Unset: the
+     application is marked failed and stays so until it is redeployed.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class ApplicationRestartPolicy(betterproto.Message):
+    """
+    Restart budget of one application: the node stops the application (and the applications
+     running on it) and starts them again, at most `max_restarts` times within `window`; the
+     failure after that leaves it failed. Declarative like a Kubernetes restart policy: the tree's
+     own restart budgets handle single child crashes, this handles the loss of the whole tree.
+    """
+
+    max_restarts: int = betterproto.uint32_field(1)
+    """Restarts allowed within `window`. 0 means never restart."""
+
+    window: timedelta = betterproto.message_field(2)
+    """
+    Sliding window the restarts are counted in. Unset or 0 means 60 s; at most 3600 s.
+    """
+
+    backoff: timedelta = betterproto.message_field(3)
+    """
+    Wait between the stop and the start. Unset or 0 means 1 s; at most 3600 s.
+    """
+
 
 @dataclass(eq=False, repr=False)
 class ApplicationServiceLinkRequirement(betterproto.Message):
@@ -424,14 +475,11 @@ class DeployApplicationRequest(betterproto.Message):
     """Application identifier (unique per node)"""
 
     application_id: str = betterproto.string_field(2)
-    name: str = betterproto.string_field(3)
-    """Application name"""
-
-    version: str = betterproto.string_field(4)
+    version: str = betterproto.string_field(3)
     """Application version"""
 
     wasm_module: Optional["__wasm_v1__.WasmModule"] = betterproto.message_field(
-        5, optional=True
+        4, optional=True
     )
     """
     WASM module (if WASM application)
@@ -439,13 +487,13 @@ class DeployApplicationRequest(betterproto.Message):
      If not provided, application must be pre-registered (native Rust).
     """
 
-    config: "ApplicationSpec" = betterproto.message_field(6)
+    config: "ApplicationSpec" = betterproto.message_field(5)
     """
     Application configuration
      Defines supervision tree, dependencies, environment variables, etc.
     """
 
-    initial_state: bytes = betterproto.bytes_field(7)
+    initial_state: bytes = betterproto.bytes_field(6)
     """
     Initial state (optional, for stateful applications)
      Passed to application's start() method.
@@ -664,7 +712,7 @@ class GetApplicationStatusResponse(betterproto.Message):
     """Node address that served this status response."""
 
 
-class ApplicationServiceStub(betterproto.ServiceStub):
+class ApplicationDeployServiceStub(betterproto.ServiceStub):
     async def deploy_application(
         self,
         deploy_application_request: "DeployApplicationRequest",
@@ -674,7 +722,7 @@ class ApplicationServiceStub(betterproto.ServiceStub):
         metadata: Optional["MetadataLike"] = None
     ) -> "DeployApplicationResponse":
         return await self._unary_unary(
-            "/plexspaces.application.v1.ApplicationService/DeployApplication",
+            "/plexspaces.application.v1.ApplicationDeployService/DeployApplication",
             deploy_application_request,
             DeployApplicationResponse,
             timeout=timeout,
@@ -682,6 +730,8 @@ class ApplicationServiceStub(betterproto.ServiceStub):
             metadata=metadata,
         )
 
+
+class ApplicationServiceStub(betterproto.ServiceStub):
     async def undeploy_application(
         self,
         undeploy_application_request: "UndeployApplicationRequest",
@@ -734,12 +784,33 @@ class ApplicationServiceStub(betterproto.ServiceStub):
         )
 
 
-class ApplicationServiceBase(ServiceBase):
+class ApplicationDeployServiceBase(ServiceBase):
 
     async def deploy_application(
         self, deploy_application_request: "DeployApplicationRequest"
     ) -> "DeployApplicationResponse":
         raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
+
+    async def __rpc_deploy_application(
+        self,
+        stream: "grpclib.server.Stream[DeployApplicationRequest, DeployApplicationResponse]",
+    ) -> None:
+        request = await stream.recv_message()
+        response = await self.deploy_application(request)
+        await stream.send_message(response)
+
+    def __mapping__(self) -> Dict[str, grpclib.const.Handler]:
+        return {
+            "/plexspaces.application.v1.ApplicationDeployService/DeployApplication": grpclib.const.Handler(
+                self.__rpc_deploy_application,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                DeployApplicationRequest,
+                DeployApplicationResponse,
+            ),
+        }
+
+
+class ApplicationServiceBase(ServiceBase):
 
     async def undeploy_application(
         self, undeploy_application_request: "UndeployApplicationRequest"
@@ -755,14 +826,6 @@ class ApplicationServiceBase(ServiceBase):
         self, get_application_status_request: "GetApplicationStatusRequest"
     ) -> "GetApplicationStatusResponse":
         raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
-
-    async def __rpc_deploy_application(
-        self,
-        stream: "grpclib.server.Stream[DeployApplicationRequest, DeployApplicationResponse]",
-    ) -> None:
-        request = await stream.recv_message()
-        response = await self.deploy_application(request)
-        await stream.send_message(response)
 
     async def __rpc_undeploy_application(
         self,
@@ -790,12 +853,6 @@ class ApplicationServiceBase(ServiceBase):
 
     def __mapping__(self) -> Dict[str, grpclib.const.Handler]:
         return {
-            "/plexspaces.application.v1.ApplicationService/DeployApplication": grpclib.const.Handler(
-                self.__rpc_deploy_application,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                DeployApplicationRequest,
-                DeployApplicationResponse,
-            ),
             "/plexspaces.application.v1.ApplicationService/UndeployApplication": grpclib.const.Handler(
                 self.__rpc_undeploy_application,
                 grpclib.const.Cardinality.UNARY_UNARY,

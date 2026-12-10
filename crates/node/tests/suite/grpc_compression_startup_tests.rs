@@ -7,6 +7,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use plexspaces_test_utils::net::reserve_free_port;
+
 use plexspaces_node::grpc_auth::classified_paths;
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::node::v1::{
@@ -27,13 +29,6 @@ struct StartedNode {
     _db: TestDb,
 }
 
-fn reserve_free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
-}
-
 /// Starts a node with authentication off and the given `runtime.grpc.compression`.
 async fn start_node(name: &str, mode: GrpcCompressionMode) -> StartedNode {
     let db = TestDb::new();
@@ -45,15 +40,12 @@ async fn start_node(name: &str, mode: GrpcCompressionMode) -> StartedNode {
             .build()
             .await,
     );
-    node.service_locator()
-        .register_security_config(SecurityConfig {
-            disable_auth: true,
-            ..Default::default()
-        })
-        .await;
     node.set_release_spec(ReleaseSpec {
         name: name.to_string(),
         runtime: Some(RuntimeConfig {
+            // The private database: a spec without one makes the node open the home database.
+            db: db.release_spec().runtime.and_then(|runtime| runtime.db),
+            security: Some(SecurityConfig { disable_auth: true, ..Default::default() }),
             grpc: Some(GrpcConfig {
                 compression: Some(GrpcCompressionConfig {
                     mode: mode as i32,
@@ -122,4 +114,43 @@ async fn every_registered_service_accepts_compressed_requests_when_enabled() {
         still_refusing.is_empty(),
         "services that did not accept compressed requests: {still_refusing:?}"
     );
+}
+
+/// A compressed request that inflates past the 5 MiB limit of the service is refused while it is
+/// decompressed: a few KiB on the wire must not make the node allocate the inflated body.
+/// `ApplicationService` is the service the limit is set for (the module-hosting services have
+/// their own, larger one).
+#[tokio::test]
+async fn a_compressed_request_that_inflates_past_the_service_limit_is_refused() {
+    use plexspaces_proto::application::v1::application_service_client::ApplicationServiceClient;
+    use plexspaces_proto::application::v1::ListApplicationsRequest;
+    use tonic::codec::CompressionEncoding;
+
+    const SERVICE_LIMIT: usize = 5 * 1024 * 1024;
+    let node = start_node("compression-bound", GrpcCompressionMode::GrpcCompressionModeAcceptOnly).await;
+    let mut client = ApplicationServiceClient::connect(format!("http://127.0.0.1:{}", node.port))
+        .await
+        .expect("the node accepts connections")
+        .send_compressed(CompressionEncoding::Gzip);
+
+    // Control: under the limit the body is decoded (whatever the handler then says), so the
+    // refusal below comes from the bound and not from compression being unusable.
+    let under = ListApplicationsRequest {
+        request_id: "a".repeat(SERVICE_LIMIT / 2),
+        ..Default::default()
+    };
+    // Decoded: the handler answers, or request validation refuses the oversized id.
+    let decoded = client.list_applications(under).await;
+    assert!(
+        matches!(&decoded, Ok(_)) || matches!(&decoded, Err(s) if s.code() == tonic::Code::InvalidArgument),
+        "{decoded:?}"
+    );
+
+    let inflated = ListApplicationsRequest {
+        request_id: "a".repeat(SERVICE_LIMIT + 1024 * 1024),
+        ..Default::default()
+    };
+    let refusal = client.list_applications(inflated).await.expect_err("the inflated body is refused");
+
+    assert_eq!(refusal.code(), tonic::Code::ResourceExhausted, "{refusal:?}");
 }

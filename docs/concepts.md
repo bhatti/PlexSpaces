@@ -160,17 +160,16 @@ impl Counter {
 
 **Facets** add dynamic capabilities to actors at runtime. They follow the "Static for core, Dynamic for extensions" principle:
 
-- **Infrastructure Facets**: VirtualActorFacet, DurabilityFacet, MobilityFacet
+- **Infrastructure Facets**: VirtualActorFacet, DurabilityFacet
 - **Capability Facets**: 
   - **LockFacet**: Distributed lock coordination (task queues, resource coordination)
   - **ProcessGroupFacet**: Distributed pub/sub and group messaging (Erlang pg2-style)
   - **RegistryFacet**: Service discovery and object registration
   - **HttpClientFacet**: HTTP client capabilities
   - **KeyValueFacet**: Key-value store operations
-  - **BlobStorageFacet**: Blob storage operations
 - **Timer/Reminder Facets**: TimerFacet, ReminderFacet
-- **Observability Facets**: MetricsFacet, TracingFacet, LoggingFacet
-- **Security Facets**: AuthenticationFacet, AuthorizationFacet
+- **Observability Facets**: MetricsFacet, LoggingFacet, ExecutionTraceFacet
+- **Safety Facets**: SchemaValidationFacet
 - **Event Facets**: EventEmitterFacet
 
 ### Capability Facets (Message Interception Pattern)
@@ -233,8 +232,8 @@ let actor_ref = spawn_with_facets(
 - **Spatial Decoupling**: Actors don't need to know each other
 - **Temporal Decoupling**: Actors don't need to be active simultaneously
 - **Pattern Matching**: Flexible tuple retrieval with wildcards
-- **Blocking Operations**: `read()` and `take()` wait for matching tuples
-- **Non-blocking Operations**: `read_if_exists()` and `take_if_exists()` for non-blocking access
+- **Non-blocking Operations**: the in-process `TupleSpace::read()` and `take()` return `Option<Tuple>` (`None` when nothing matches)
+- **Blocking Operations**: the gRPC `Read` and `Take` RPCs take `blocking` and a `timeout` (at most 1 hour) in `ReadRequest`
 
 ### Example
 
@@ -247,7 +246,7 @@ let tuple = Tuple::new(vec![
 ]);
 ctx.tuplespace().write(tuple).await?;
 
-// Read tuple (blocking)
+// Read tuple (non-destructive; None when nothing matches)
 let pattern = Pattern::new(vec![
     PatternField::Exact(TupleField::String("order".to_string())),
     PatternField::Wildcard,
@@ -260,7 +259,7 @@ let tuple = ctx.tuplespace().read(pattern).await?;
 
 **Workflows** are durable, long-running processes with automatic recovery:
 
-- **Exactly-Once Execution**: Guaranteed execution semantics
+- **At-Least-Once Recovery**: a step in flight at a crash runs again; completed steps are skipped on resume
 - **Automatic Recovery**: Resume from last checkpoint on failure
 - **Step-by-Step Execution**: Sequential or parallel steps
 - **Signals and Queries**: External control and read-only queries
@@ -341,16 +340,17 @@ impl OrderWorkflow {
 
 **Supervision** provides fault tolerance through hierarchical supervision trees:
 
-- **Supervision Strategies**: OneForOne, OneForAll, RestForOne, SimpleOneForOne
-- **Restart Policies**: Always, Transient, Temporary
+- **Supervision Strategies**: OneForOne, OneForAll, RestForOne, Adaptive (a proto `SimpleOneForOne` spec runs as OneForOne)
+- **Restart Policies**: Permanent, Transient, Temporary
 - **Restart Intensity**: Maximum restarts within a time window
 - **"Let It Crash"**: Failure isolation and automatic recovery
 
 ### Example
 
 ```rust
+// The supervisor's own id must not equal the id of any of its children.
 let (supervisor, events) = Supervisor::new(
-    root_supervisor_id.to_string(),
+    root_supervisor_id,
     SupervisionStrategy::OneForOne {
         max_restarts: 5,
         within_seconds: 60,
@@ -428,7 +428,7 @@ let reply = actor_ref
 - **Event Sourcing**: Complete audit trail of all state changes
 - **Checkpointing**: Periodic snapshots for fast recovery
 - **Deterministic Replay**: Replay from any point in history
-- **Exactly-Once Semantics**: Guaranteed message processing
+- **Durable Side Effects**: a completed `ctx.run` step is returned from the journal on replay; the message in flight at a crash is delivered at least once
 - **Time-Travel Debugging**: Replay past executions
 - **Channel-Based Mailbox**: Durable channels (Kafka, Redis, SQLite, NATS) as actor mailboxes with ACK/NACK
 - **Dead Letter Queue (DLQ)**: Automatic handling of poisonous messages
@@ -439,7 +439,7 @@ let reply = actor_ref
 ```rust
 use plexspaces_journaling::{DurabilityFacet, SqliteJournalStorage};
 
-let storage = SqliteJournalStorage::new(":memory:").await?;
+let storage = Arc::new(SqliteJournalStorage::new(":memory:").await?);
 let durability_facet = Box::new(DurabilityFacet::new(
     storage,
     serde_json::json!({
@@ -476,6 +476,7 @@ PlexSpaces supports multiple channel backends:
 - **NATS**: Lightweight distributed pub/sub
 - **ProcessGroup**: Distributed pub/sub using Erlang pg/pg2-style process groups (no external dependencies)
 - **SQLite**: Single-node durability for testing
+- **PostgreSQL**: Durable queues (`FOR UPDATE SKIP LOCKED`) and `LISTEN/NOTIFY` pub/sub, on the node's shared pool
 - **UDP**: Multicast pub/sub within cluster
 - **SQS**: AWS SQS integration
 
@@ -483,12 +484,13 @@ PlexSpaces supports multiple channel backends:
 - **Redis**: Distributed, durable (competing consumers with leases)
 - **Kafka**: High-throughput, durable (production-grade)
 - **SQLite**: File-based, durable (single-node persistence)
+- **PostgreSQL**: Durable, distributed (competing consumers via the shared database)
 - **NATS**: Lightweight pub/sub (multi-node)
 - **UDP**: Low-latency multicast (best-effort, cluster-wide messaging)
 
 ### Channel Features
 
-- **Durability**: Durable backends (Redis, Kafka, SQLite) persist messages across restarts
+- **Durability**: Durable backends (Redis, Kafka, SQLite, PostgreSQL) persist messages across restarts
 - **ACK/NACK**: Acknowledge successful processing or requeue failed messages
 - **Dead Letter Queue (DLQ)**: Automatic handling of messages that fail repeatedly
 - **Graceful Shutdown**: Stop accepting new messages but complete in-progress work
@@ -513,10 +515,7 @@ let udp_config = UdpConfig {
     multicast_address: "239.255.0.1".to_string(),
     multicast_port: 9999,
     bind_address: "0.0.0.0".to_string(),
-    ttl: 1, // Local network only
-    max_message_size: 1400, // Ethernet MTU
-    cluster_name: "my-cluster".to_string(), // Required
-    ..Default::default()
+    message_ttl_seconds: 60, // how long a message stays deliverable
 };
 ```
 
@@ -546,8 +545,9 @@ Channels can serve as actor mailboxes, providing durable message processing:
 ```rust
 use plexspaces_channel::mailbox::MailboxBuilder;
 
-// Create mailbox with Redis channel backend
-let mailbox = MailboxBuilder::new()
+// Create mailbox with Redis channel backend (a durable backend needs a tenant and namespace)
+let (mailbox, receiver) = MailboxBuilder::new()
+    .with_scope("tenant-1", "default")
     .with_redis("redis://localhost:6379".to_string())
     .build("actor-mailbox".to_string())
     .await?;
@@ -619,9 +619,10 @@ curl -X PUT "http://localhost:8080/api/v1/actors/default/counter" \
 ```
 
 - Request body becomes message payload
-- HTTP headers preserved as message metadata
-- Delivered through `SendMessage`
-- Actor's `handle_message()` called (fire-and-forget)
+- HTTP headers are preserved as message headers (credential and identity headers are withheld)
+- Delivered through `SendMessage` as a `cast` message
+- A GenServer routes it to `handle_request()` and ignores the result; a GenEvent or FSM actor
+  receives it in `handle_message()` (fire-and-forget)
 - Response returns immediately
 - `message.uri_path` and `message.uri_method` populated
 
@@ -649,8 +650,8 @@ Actors are discovered by `actor_type` using efficient O(1) hashmap lookup:
 For advanced routing, actors receive:
 
 - **URI Path**: Available in `message.uri_path` (full HTTP path)
-- **URI Method**: Available in `message.uri_method` (GET, POST, PUT, DELETE)
-- **Subpath**: Available in `message.metadata["http_subpath"]` (everything after actor_type)
+- **URI Method**: Available in `message.uri_method` (GET, POST or PUT; `DELETE` on the base path stops the actor and is never delivered as a message)
+- **Subpath**: Available in `message.headers["http_subpath"]` when the request carries a `subpath` (the HTTP gateway sends none)
 
 This enables custom routing within actors (e.g., `/metrics`, `/health`, `/actions/{name}`).
 
@@ -686,7 +687,7 @@ When multiple actors of the same type exist, the system uses:
 
 - **Random Selection**: Picks one actor randomly from discovered actors
 - **Load Distribution**: Natural load balancing across actor instances
-- **Type-Based Lookup**: `ActorRegistry::discover_actors_by_type(tenant_id, namespace, actor_type)`
+- **Type-Based Lookup**: `ActorRegistry::discover_actors_by_type(&ctx, actor_type)` (the `RequestContext` carries tenant and namespace)
 
 **Example**:
 ```rust
@@ -714,19 +715,18 @@ Actors can implement custom routing based on HTTP path:
 
 ```rust
 async fn handle_request(&mut self, ctx: &ActorContext, msg: Message) -> Result<(), BehaviorError> {
-    if let Some(path) = &msg.uri_path {
-        if path.ends_with("/metrics") {
-            return self.handle_metrics(ctx, msg).await;
-        }
-        if path.ends_with("/health") {
-            return self.handle_health(ctx, msg).await;
-        }
-        if let Some(subpath) = msg.metadata.get("http_subpath") {
-            // Handle custom subpath routing
-            if subpath.starts_with("/actions/") {
-                let action = subpath.strip_prefix("/actions/").unwrap();
-                return self.handle_action(ctx, msg, action).await;
-            }
+    // `uri_path` and `uri_method` are plain strings (empty when the message did not come over HTTP)
+    let path = msg.uri_path.clone();
+    if path.ends_with("/metrics") {
+        return self.handle_metrics(ctx, msg).await;
+    }
+    if path.ends_with("/health") {
+        return self.handle_health(ctx, msg).await;
+    }
+    if let Some(subpath) = msg.headers.get("http_subpath").cloned() {
+        // Handle custom subpath routing
+        if let Some(action) = subpath.strip_prefix("/actions/") {
+            return self.handle_action(ctx, msg, action).await;
         }
     }
     // Default handling
@@ -778,39 +778,37 @@ PlexSpaces implements **two-level isolation** for multi-tenancy:
 ### Example
 
 ```rust
-// Register actor with type, tenant_id, and namespace for AskReply/SendMessage lookup
-actor_registry.register_actor(
-    actor_id.clone(),
-    sender,
-    "counter".to_string(),        // actor_type
-    Some("tenant-1".to_string()),  // tenant_id (from RequestContext or node config)
-    Some("ns-1".to_string()),     // namespace (from RequestContext or node config, can be empty)
-).await;
+// Register actor with its type for AskReply/SendMessage lookup. The tenant and namespace come
+// from the RequestContext.
+actor_registry
+    .register_actor(
+        &ctx,
+        ActorRegistrationParams {
+            actor_id: actor_id.clone(),
+            sender,
+            actor_type: "counter".to_string(),
+            config: None,
+            instance: None,
+            behavior_kind: None,
+        },
+    )
+    .await?;
 
 // Actor can access URI path and method
 async fn handle_request(&mut self, ctx: &ActorContext, msg: Message) -> Result<(), BehaviorError> {
-    // Access URI information directly from message
-    if let Some(uri_path) = &msg.uri_path {
-        if uri_path.contains("/metrics") {
-            // Handle metrics endpoint
-        }
+    // Access URI information directly from the message
+    if msg.uri_path.contains("/metrics") {
+        // Handle metrics endpoint
     }
-    
+
     // Access HTTP method
-    if let Some(method) = &msg.uri_method {
-        match method.as_str() {
-            "GET" => self.handle_get(ctx, msg).await?,
-            "POST" => self.handle_post(ctx, msg).await?,
-            "PUT" => self.handle_put(ctx, msg).await?,
-            "DELETE" => self.handle_delete(ctx, msg).await?,
-            _ => {}
-        }
+    match msg.uri_method.as_str() {
+        "GET" => self.handle_get(ctx, msg).await?,
+        "POST" => self.handle_post(ctx, msg).await?,
+        "PUT" => self.handle_put(ctx, msg).await?,
+        _ => {}
     }
-    
-    if let Some(subpath) = msg.metadata.get("http_subpath") {
-        // Custom routing based on subpath
-    }
-    
+
     Ok(())
 }
 ```

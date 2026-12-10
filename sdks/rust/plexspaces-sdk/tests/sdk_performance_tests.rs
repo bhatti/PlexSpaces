@@ -57,7 +57,7 @@ impl SdkPerfCounter {
 /// `call_message` + `ask` round-trips. Asserts completion in < 10 s and
 /// prints throughput.
 #[tokio::test]
-#[ignore]
+#[ignore = "benchmark: run with --include-ignored"]
 async fn perf_call_message_ask_1k() {
     const N: u64 = 1_000;
 

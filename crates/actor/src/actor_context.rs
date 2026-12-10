@@ -40,11 +40,10 @@ use std::future::Future;
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 
 use crate::{ActorId, RequestContext, RequestContextExt, ServiceLocator};
-// self_ref uses the lightweight service-traits ActorRef (no mailbox required).
+// self_ref uses the lightweight service-traits SpawnedActorRef (no mailbox required).
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::v1::journaling::SideEffectType;
-use plexspaces_service_traits::{ActorRef, SideEffectError, SideEffectOpError, SideEffectRecorder};
-
+use plexspaces_service_traits::{SpawnedActorRef, SideEffectError, SideEffectOpError, SideEffectRecorder};
 // ObjectRegistry, TupleSpaceProvider, ObjectRegistration live in service-traits.
 pub use plexspaces_service_traits::object_registry::{
     DiscoverOptions, HealthStatus as ObjectRegistryHealthStatus, HeartbeatFailureOutcome,
@@ -52,8 +51,8 @@ pub use plexspaces_service_traits::object_registry::{
 };
 pub use plexspaces_service_traits::TupleSpaceProvider;
 
-// ChannelService is defined in plexspaces-service-traits to break the
-// actor → journaling → mailbox → channel → actor cycle.
+// ChannelService is defined in plexspaces-common (the facet crate below the actor crate uses it
+// too) and re-exported by plexspaces-service-traits.
 pub use plexspaces_service_traits::{ChannelService, MessageStream};
 
 /// Trait for process group operations (Erlang pg/pg2-style pub/sub)
@@ -86,7 +85,7 @@ pub use plexspaces_service_traits::ProcessGroupService;
 // ActorService is re-exported from plexspaces-service-traits.
 // The canonical definition lives there so that plexspaces-journaling can depend
 // on it without pulling in the full plexspaces-actor crate.
-pub use plexspaces_service_traits::ActorService;
+pub use plexspaces_service_traits::{ActorSendError, ActorService};
 
 /// Enhanced ActorContext with service locator access
 ///
@@ -144,7 +143,7 @@ pub struct ActorContext {
     pub config: Option<plexspaces_proto::v1::actor::ActorConfig>,
 
     /// Service locator for accessing system services (Akka-style)
-    /// Actors can get services on-demand via service_locator.get_service::<T>().await
+    /// Actors can get services on-demand through the typed getters of the locator (e.g. `get_channel_service()`)
     pub service_locator: Arc<dyn ServiceLocator>,
 
     /// Trap exit flag (Erlang process_flag(trap_exit, true))
@@ -164,7 +163,7 @@ pub struct ActorContext {
     /// - Sending messages to self
     /// - Linking/monitoring other actors
     /// - Getting actor ID
-    pub self_ref: Option<ActorRef>,
+    pub self_ref: Option<SpawnedActorRef>,
 
     /// Recorder behind [`ActorContext::run`], installed by the durability facet.
     ///
@@ -221,8 +220,8 @@ impl ActorContext {
     }
 
     /// The installed recorder, if any. The runtime reads it to restore the previous recorder
-    /// when a durability facet fails to attach.
-    pub(crate) fn side_effect_recorder(&self) -> Option<Arc<dyn SideEffectRecorder>> {
+    /// when a durability facet fails to attach, and the WASM host hands it to the guest.
+    pub fn side_effect_recorder(&self) -> Option<Arc<dyn SideEffectRecorder>> {
         self.side_effect_recorder
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -298,7 +297,7 @@ impl ActorContext {
     ///
     /// The runtime must set this before `init()`, facet lifecycle hooks, or message
     /// handling run so `ctx.actor_id()` and `ctx.self_ref()` are always available.
-    pub fn with_self_ref(mut self, self_ref: ActorRef) -> Self {
+    pub fn with_self_ref(mut self, self_ref: SpawnedActorRef) -> Self {
         self.self_ref = Some(self_ref);
         self
     }
@@ -320,8 +319,8 @@ impl ActorContext {
         self.trap_exit
     }
 
-    /// Get self ActorRef
-    pub fn self_ref(&self) -> Option<&ActorRef> {
+    /// Get self SpawnedActorRef
+    pub fn self_ref(&self) -> Option<&SpawnedActorRef> {
         self.self_ref.as_ref()
     }
 
@@ -381,6 +380,8 @@ impl ActorContext {
         let target = ActorId::from_canonical(sender_id)
             .map_err(|e| format!("Invalid sender_id '{}': {}", sender_id, e))?;
         // tenant-source: the actor's own tenant and namespace; the reply is sent as the actor.
+        // Unrestricted on purpose: a reply goes to the caller that already addressed us, and the
+        // origin refuses a forged `sender_id` outside the sender's grant (see actor_visibility).
         let ctx = RequestContext::new_without_auth(self.tenant_id.clone(), self.namespace.clone());
 
         registry
@@ -410,12 +411,7 @@ impl ActorContext {
     /// `Some(Arc<dyn ChannelService>)` if registered, `None` otherwise
     ///
     /// ## Note
-    /// Uses ServiceLocator's generic service lookup. The service must be registered
-    /// via `service_locator.register_service(channel_service).await`.
-    ///
-    /// ## Implementation
-    /// Since ChannelService is a trait, we need to look it up by type name.
-    /// The service must be registered as a concrete type that implements ChannelService.
+    /// Reads the locator's typed channel-service slot, which node startup fills.
     pub async fn get_channel_service(&self) -> Option<Arc<dyn ChannelService>> {
         self.service_locator.get_channel_service().await
     }
@@ -430,7 +426,7 @@ impl ActorContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plexspaces_service_traits::SideEffectOp;
+    use plexspaces_service_traits::{SideEffectClaim, SideEffectStep};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
 
@@ -455,14 +451,19 @@ mod tests {
 
     #[async_trait::async_trait]
     impl SideEffectRecorder for ReplayingRecorder {
-        async fn run<'a>(
-            &'a self,
-            name: &'a str,
-            _effect_type: SideEffectType,
-            _op: SideEffectOp<'a>,
-        ) -> Result<Vec<u8>, SideEffectError> {
+        async fn claim(&self, name: &str) -> Result<SideEffectClaim, SideEffectError> {
             self.names.lock().unwrap().push(name.to_string());
-            Ok(b"journaled".to_vec())
+            Ok(SideEffectClaim::Replayed(Ok(b"journaled".to_vec())))
+        }
+
+        async fn record(
+            &self,
+            _step: SideEffectStep,
+            _name: &str,
+            _effect_type: SideEffectType,
+            _outcome: Result<Vec<u8>, String>,
+        ) -> Result<(), SideEffectError> {
+            unreachable!("a replayed step is never recorded")
         }
     }
 

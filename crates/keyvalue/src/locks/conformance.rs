@@ -66,6 +66,30 @@ fn release(key: &str, holder: &str, version: &str, delete: bool) -> ReleaseLockO
     }
 }
 
+/// Every operation refuses a context without a tenant, with the typed error, and stores nothing.
+pub async fn empty_tenant_is_refused(manager: Manager) {
+    let (none, key) = (ctx(""), unique("k"));
+    let refused = |what: &str, result: Result<(), LockError>| {
+        assert!(matches!(result, Err(LockError::TenantRequired)), "{what}: {result:?}");
+    };
+    refused("try_acquire_lock", manager.try_acquire_lock(&none, acquire(&key, "h")).await.map(drop));
+    refused("acquire_lock", manager.acquire_lock(&none, acquire(&key, "h")).await.map(drop));
+    refused("renew_lock", manager.renew_lock(&none, renew(&key, "h", "v")).await.map(drop));
+    refused("release_lock", manager.release_lock(&none, release(&key, "h", "v", true)).await);
+    refused("get_lock", manager.get_lock(&none, &key).await.map(drop));
+}
+
+/// The system scope (an admin context without a tenant) holds locks of its own, apart from the
+/// tenants' even when the key is the same.
+pub async fn the_system_scope_has_its_own_lock_space(manager: Manager) {
+    let (system, tenant, key) = (RequestContext::system_admin(), ctx(&unique("tenant")), unique("k"));
+    manager.try_acquire_lock(&system, acquire(&key, "node-process")).await.unwrap();
+
+    let held = manager.get_lock(&system, &key).await.unwrap().expect("the system scope holds it");
+    assert_eq!(held.holder_id, "node-process");
+    assert!(manager.get_lock(&tenant, &key).await.unwrap().is_none(), "no tenant sees it");
+}
+
 /// Acquiring creates a lock that `get_lock` returns; a different holder is refused, naming the
 /// current holder; the same holder gets the existing lock back unchanged.
 pub async fn acquire_and_contend(manager: Manager) {
@@ -282,10 +306,12 @@ pub async fn metadata_follows_the_holding(manager: Manager) {
         .release_lock(&ctx, release(&key, "node-1", &replaced.version, false))
         .await
         .unwrap();
-    assert!(manager
-        .renew_lock(&ctx, renew(&key, "node-1", &replaced.version))
-        .await
-        .is_err());
+    assert!(matches!(
+        manager
+            .renew_lock(&ctx, renew(&key, "node-1", &replaced.version))
+            .await,
+        Err(LockError::LockExpired(expired)) if expired == key
+    ));
 
     let next = manager.acquire_lock(&ctx, acquire(&key, "node-2")).await.unwrap();
     assert!(next.metadata.is_empty(), "metadata must not leak between holders");
@@ -293,6 +319,8 @@ pub async fn metadata_follows_the_holding(manager: Manager) {
 
 /// Runs every scenario.
 pub async fn all(manager: Manager) {
+    empty_tenant_is_refused(Arc::clone(&manager)).await;
+    the_system_scope_has_its_own_lock_space(Arc::clone(&manager)).await;
     acquire_and_contend(Arc::clone(&manager)).await;
     renew_rules(Arc::clone(&manager)).await;
     release_rules(Arc::clone(&manager)).await;

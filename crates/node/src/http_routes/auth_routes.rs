@@ -15,7 +15,7 @@ use axum::{
     body::Body,
     extract::{Path, Query, State},
     http::StatusCode,
-    response::{Json, Response},
+    response::{IntoResponse, Json, Response},
     routing::{delete, get},
     Router,
 };
@@ -25,6 +25,7 @@ use serde_json::Value;
 use plexspaces_actor::ServiceLocator;
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::security::v1::ApiToken;
+use plexspaces_services::user_service::token_request::{self, TokenRequestError};
 use plexspaces_services::user_service::{
     resolve_tenant_filter, ApiTokenRepository, ApiTokenRepositoryError, TenantRepository,
     TenantScopeViolation, UserRepository,
@@ -72,7 +73,7 @@ impl AuthRouteState {
 /// - `/api/v1/auth/tenants`            GET    – list tenants (tenant admin: own tenant; auth off = all)
 /// - `/api/v1/auth/tokens`             GET    – list API tokens for current user
 /// - `/api/v1/auth/tokens`             POST   – create API token
-/// - `/api/v1/auth/tokens/:token_id`   DELETE – revoke API token
+/// - `/api/v1/auth/tokens/{token_id}`   DELETE – revoke API token
 /// - `/api/v1/auth/oidc/login`         GET    – OIDC login redirect (only when OIDC configured)
 /// - `/api/v1/auth/oidc/callback`      GET    – OIDC callback (only when OIDC configured)
 pub fn auth_router(state: AuthRouteState) -> Router {
@@ -148,6 +149,13 @@ fn http_error(status: StatusCode, message: impl Into<String>) -> (StatusCode, Js
     )
 }
 
+/// A storage failure as a 500: the cause goes to the log, never to the client, because a
+/// storage error can carry SQL, table names and file paths.
+fn internal_error(operation: &str, error: &dyn std::error::Error) -> (StatusCode, Json<Value>) {
+    tracing::error!(%error, operation, "auth request failed");
+    http_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+}
+
 /// A request that names a tenant other than the caller's.
 fn forbidden(e: TenantScopeViolation) -> (StatusCode, Json<Value>) {
     http_error(StatusCode::FORBIDDEN, e.to_string())
@@ -220,16 +228,17 @@ async fn get_current_user(
 
 // ─── Logout ─────────────────────────────────────────────────────────────────
 
-async fn logout() -> Response {
-    Response::builder()
-        .status(StatusCode::SEE_OTHER)
-        .header("location", "/dashboard")
-        .header(
-            "set-cookie",
-            "plexspaces_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
-        )
-        .body(Body::empty())
-        .unwrap()
+async fn logout() -> impl IntoResponse {
+    (
+        StatusCode::SEE_OTHER,
+        [
+            ("location", "/dashboard"),
+            (
+                "set-cookie",
+                "plexspaces_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
+            ),
+        ],
+    )
 }
 
 // ─── JWKS endpoint ──────────────────────────────────────────────────────────
@@ -283,12 +292,7 @@ async fn list_users(
         .user_repo
         .list_users(tenant_filter.as_deref(), offset, limit)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "code": 500, "message": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| internal_error("auth storage", &e))?;
 
     let users_json: Vec<Value> = users
         .iter()
@@ -344,24 +348,14 @@ async fn list_tenants(
             .tenant_repo
             .list_tenants(offset, limit)
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "code": 500, "message": e.to_string() })),
-                )
-            })?
+            .map_err(|e| internal_error("auth storage", &e))?
     } else {
         // A tenant admin (the gate admits no other user): single-item list of its own tenant.
         let tenant = state
             .tenant_repo
             .get_tenant(&claims.tenant_id)
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "code": 500, "message": e.to_string() })),
-                )
-            })?;
+            .map_err(|e| internal_error("auth storage", &e))?;
         let list: Vec<_> = tenant.into_iter().collect();
         let count = list.len() as i32;
         (list, count)
@@ -443,12 +437,7 @@ async fn list_api_tokens(
         .token_repo
         .list_for_user(&claims.sub, offset, limit)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "code": 500, "message": e.to_string() })),
-            )
-        })?;
+        .map_err(|e| internal_error("auth storage", &e))?;
 
     let tokens_json: Vec<Value> = tokens
         .iter()
@@ -532,7 +521,7 @@ async fn token_subject(
     let target = user_repo
         .find_by_id(other)
         .await
-        .map_err(|e| http_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| internal_error("auth storage", &e))?
         .filter(|user| {
             requested_tenant
                 .as_deref()
@@ -547,23 +536,9 @@ async fn token_subject(
     })
 }
 
-/// Token lifetime when the request names none.
-const DEFAULT_TOKEN_TTL_SECS: i64 = 90 * 24 * 3600;
-/// Longest API token lifetime a request may ask for.
-const MAX_TOKEN_TTL_SECS: i64 = 365 * 24 * 3600;
-
-/// The token lifetime to use: the default when none is requested, otherwise the request's value
-/// if it lies in `1..=MAX_TOKEN_TTL_SECS`. An unbounded value would overflow the expiry
-/// arithmetic or mint a token that is effectively immortal.
-fn validated_ttl_seconds(requested: Option<i64>) -> Result<i64, (StatusCode, Json<Value>)> {
-    match requested {
-        None => Ok(DEFAULT_TOKEN_TTL_SECS),
-        Some(ttl) if (1..=MAX_TOKEN_TTL_SECS).contains(&ttl) => Ok(ttl),
-        Some(_) => Err(http_error(
-            StatusCode::BAD_REQUEST,
-            format!("ttl_seconds must be between 1 and {MAX_TOKEN_TTL_SECS} (365 days)"),
-        )),
-    }
+/// A refused token request as the HTTP answer: 400 with the rule that was broken.
+fn token_request_refused(error: TokenRequestError) -> (StatusCode, Json<Value>) {
+    http_error(StatusCode::BAD_REQUEST, error.to_string())
 }
 
 async fn create_api_token(
@@ -591,21 +566,15 @@ fn validate_token_request<'a>(
     state: &'a AuthRouteState,
     body: &CreateTokenRequest,
 ) -> Result<ValidatedTokenRequest<'a>, (StatusCode, Json<Value>)> {
-    if body.name.is_empty() {
-        return Err(http_error(StatusCode::BAD_REQUEST, "name is required"));
-    }
+    // The limits both doors share (gRPC `CreateApiToken` calls the same function).
+    let checked = token_request::validate_token_request(&body.name, &body.scopes, body.ttl_seconds)
+        .map_err(token_request_refused)?;
     let jwt_key_pair = state.jwt_key_pair.as_deref().ok_or_else(|| {
         http_error(StatusCode::SERVICE_UNAVAILABLE, "JWT signing not configured")
     })?;
-    let scopes = if body.scopes.is_empty() {
-        vec!["read".into(), "write".into()]
-    } else {
-        body.scopes.clone()
-    };
-    let ttl_secs = validated_ttl_seconds(body.ttl_seconds)?;
     plexspaces_common::validate_namespace_entries(&body.namespaces)
         .map_err(|e| http_error(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(ValidatedTokenRequest { jwt_key_pair, scopes, ttl_secs })
+    Ok(ValidatedTokenRequest { jwt_key_pair, scopes: checked.scopes, ttl_secs: checked.ttl_secs })
 }
 
 /// Namespaces the new token may carry: every requested entry must be allowed by the caller and,
@@ -660,7 +629,7 @@ async fn mint_api_token(
         .token_repo
         .create(&record)
         .await
-        .map_err(|e| http_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| internal_error("auth storage", &e))?;
 
     let jwt = jwt_key_pair
         .sign_api_token(&record, ttl_secs as u64)
@@ -698,9 +667,18 @@ async fn delete_api_token(
                 ApiTokenRepositoryError::PermissionDenied(_) => StatusCode::FORBIDDEN,
                 ApiTokenRepositoryError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
+            // A database failure keeps its text in the log; NotFound and PermissionDenied are
+            // the caller's own business and are safe to say.
+            let message = match &e {
+                ApiTokenRepositoryError::Database(_) => {
+                    tracing::error!(error = %e, "api token request failed");
+                    "internal error".to_string()
+                }
+                other => other.to_string(),
+            };
             (
                 status,
-                Json(serde_json::json!({ "code": status.as_u16(), "message": e.to_string() })),
+                Json(serde_json::json!({ "code": status.as_u16(), "message": message })),
             )
         })?;
 
@@ -710,6 +688,10 @@ async fn delete_api_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plexspaces_services::user_service::token_request::{
+        DEFAULT_TOKEN_TTL_SECS, MAX_TOKEN_TTL_SECS,
+    };
+    use crate::http_gateway::test_support::auth_route_state;
     use plexspaces_proto::security::v1::GetOrCreateByEmailRequest;
     use plexspaces_services::user_service::SqlUserRepository;
     use sqlx::sqlite::SqlitePoolOptions;
@@ -728,11 +710,12 @@ mod tests {
 
     #[test]
     fn token_lifetime_defaults_and_is_bounded() {
-        assert_eq!(validated_ttl_seconds(None).unwrap(), DEFAULT_TOKEN_TTL_SECS);
-        assert_eq!(validated_ttl_seconds(Some(1)).unwrap(), 1);
-        assert_eq!(validated_ttl_seconds(Some(MAX_TOKEN_TTL_SECS)).unwrap(), MAX_TOKEN_TTL_SECS);
+        let ttl = |requested| token_request::validate_token_request("n", &[], requested).map(|ok| ok.ttl_secs);
+        assert_eq!(ttl(None).unwrap(), DEFAULT_TOKEN_TTL_SECS);
+        assert_eq!(ttl(Some(1)).unwrap(), 1);
+        assert_eq!(ttl(Some(MAX_TOKEN_TTL_SECS)).unwrap(), MAX_TOKEN_TTL_SECS);
         for bad in [0, -1, MAX_TOKEN_TTL_SECS + 1, i64::MAX, i64::MIN] {
-            let (status, body) = validated_ttl_seconds(Some(bad)).unwrap_err();
+            let (status, body) = token_request_refused(ttl(Some(bad)).unwrap_err());
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
             assert_eq!(body.0["code"], 400);
         }
@@ -831,32 +814,6 @@ mod tests {
         assert_eq!((subject.user_id, subject.tenant_id), (user_b, "tenant-b".to_string()));
     }
 
-    /// Token-minting state over in-memory user, tenant and API token tables.
-    async fn minting_state(key: &Arc<plexspaces_grpc_middleware::JwtKeyPair>) -> AuthRouteState {
-        use plexspaces_services::user_service::{SqlApiTokenRepository, SqlTenantRepository};
-
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in [
-            include_str!("../../../../db/migrations/sqlite/016_users.up.sql"),
-            include_str!("../../../../db/migrations/sqlite/017_tenants.up.sql"),
-            include_str!("../../../../db/migrations/sqlite/018_api_tokens.up.sql"),
-        ] {
-            sqlx::raw_sql(migration).execute(&pool).await.unwrap();
-        }
-        AuthRouteState {
-            user_repo: Arc::new(SqlUserRepository::new(pool.clone())),
-            tenant_repo: Arc::new(SqlTenantRepository::new(pool.clone(), true)),
-            token_repo: Arc::new(SqlApiTokenRepository::new(pool)),
-            service_locator: Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
-            oidc: None,
-            jwt_key_pair: Some(key.clone()),
-        }
-    }
-
     async fn user_with(state: &AuthRouteState, email: &str, allowed: &[&str]) -> String {
         let (user, _) = state
             .user_repo
@@ -899,7 +856,7 @@ mod tests {
     #[tokio::test]
     async fn a_minted_token_stores_and_signs_the_requested_namespaces_sorted() {
         let key = crate::http_gateway::test_support::test_key();
-        let state = minting_state(&key).await;
+        let state = auth_route_state(&key).await;
         let sub = user_with(&state, "m@example.com", &[]).await;
 
         let Json(minted) = mint(
@@ -919,7 +876,7 @@ mod tests {
     #[tokio::test]
     async fn a_token_requesting_no_namespaces_reaches_none() {
         let key = crate::http_gateway::test_support::test_key();
-        let state = minting_state(&key).await;
+        let state = auth_route_state(&key).await;
         let sub = user_with(&state, "m@example.com", &[]).await;
 
         let Json(minted) = mint(
@@ -936,7 +893,7 @@ mod tests {
     #[tokio::test]
     async fn minting_more_namespaces_than_the_caller_holds_is_forbidden() {
         let key = crate::http_gateway::test_support::test_key();
-        let state = minting_state(&key).await;
+        let state = auth_route_state(&key).await;
         let sub = user_with(&state, "m@example.com", &[]).await;
         let caller = minter(&sub, false, &["a"]);
 
@@ -953,7 +910,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_namespace_entries_are_a_bad_request() {
         let key = crate::http_gateway::test_support::test_key();
-        let state = minting_state(&key).await;
+        let state = auth_route_state(&key).await;
         let sub = user_with(&state, "m@example.com", &[]).await;
 
         for bad in ["a/b", ""] {
@@ -971,7 +928,7 @@ mod tests {
     #[tokio::test]
     async fn a_tenant_admin_may_mint_the_wildcard_and_a_wildcard_holder_too() {
         let key = crate::http_gateway::test_support::test_key();
-        let state = minting_state(&key).await;
+        let state = auth_route_state(&key).await;
         let sub = user_with(&state, "m@example.com", &[]).await;
 
         for caller in [minter(&sub, true, &[]), minter(&sub, false, &["*"])] {
@@ -989,7 +946,7 @@ mod tests {
     #[tokio::test]
     async fn a_token_minted_for_another_user_is_capped_by_that_users_namespaces() {
         let key = crate::http_gateway::test_support::test_key();
-        let state = minting_state(&key).await;
+        let state = auth_route_state(&key).await;
         let admin = user_with(&state, "admin@example.com", &[]).await;
         let target = user_with(&state, "t@example.com", &["a"]).await;
         let caller = minter(&admin, true, &[]);
@@ -1069,6 +1026,31 @@ mod tests {
         assert_eq!(directory_statuses(&router, Some(&member)).await, vec![StatusCode::FORBIDDEN; 2]);
         let admin = bearer(&key, true);
         assert_eq!(directory_statuses(&router, Some(&admin)).await, vec![StatusCode::OK; 2]);
+    }
+
+    #[tokio::test]
+    async fn logout_through_the_assembled_router_clears_the_cookie_with_or_without_a_token() {
+        use crate::http_gateway::test_support::{bearer, request, test_key};
+        use tower::ServiceExt;
+        let key = test_key();
+        let router = guarded_auth_router(&key, true).await;
+        let valid = bearer(&key, false);
+        for authorization in [None, Some("Bearer not-a-token"), Some(valid.as_str())] {
+            let req = request("POST", policy_gate::AUTH_LOGOUT.path, authorization, None);
+            let response = router.clone().oneshot(req).await.unwrap();
+
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{authorization:?}");
+            assert_eq!(response.headers()["location"], "/dashboard", "{authorization:?}");
+            let cookie = response.headers()["set-cookie"].to_str().unwrap().to_string();
+            assert!(cookie.starts_with("plexspaces_token=;"), "{cookie}");
+            assert!(cookie.contains("Max-Age=0") && cookie.contains("HttpOnly"), "{cookie}");
+        }
+        // Only the POST is public: a GET needs a token like any other route, and with one it
+        // finds no GET handler.
+        let get = request("GET", policy_gate::AUTH_LOGOUT.path, None, None);
+        assert_eq!(router.clone().oneshot(get).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let get = request("GET", policy_gate::AUTH_LOGOUT.path, Some(&valid), None);
+        assert_eq!(router.oneshot(get).await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     #[tokio::test]

@@ -45,10 +45,9 @@
 //! The clock is `tokio::time::Instant`, so tests move it with paused time.
 
 use plexspaces_common::release_config::{
-    normalize_shutdown_config, DEFAULT_SHUTDOWN_GLOBAL_TIMEOUT_SECONDS,
+    normalize_shutdown_config, positive_duration, DEFAULT_SHUTDOWN_GLOBAL_TIMEOUT_SECONDS,
     DEFAULT_SHUTDOWN_GRACE_PERIOD_SECONDS, DEFAULT_SHUTDOWN_GRPC_DRAIN_TIMEOUT_SECONDS,
 };
-use plexspaces_proto::application::v1::ApplicationSpec;
 use plexspaces_proto::node::v1::{ReleaseSpec, ShutdownConfig};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -175,15 +174,6 @@ fn default_limits() -> ShutdownConfig {
 /// gets and the supervision tree stop that follows.
 const SHORT_STOP_LIMIT: Duration = Duration::from_secs(10);
 
-/// The application's own stop limit; `None` (unset or 0) means no own limit, so the application
-/// gets what is left of the grace period.
-pub(super) fn own_stop_limit(app: &ApplicationSpec) -> Option<Duration> {
-    app.shutdown_timeout
-        .clone()
-        .and_then(|limit| Duration::try_from(limit).ok())
-        .filter(|limit| !limit.is_zero())
-}
-
 /// Settings of the release that make a shutdown likely to abandon applications. They are legal,
 /// so they are warned about at startup instead of rejected.
 pub(super) fn limit_warnings(spec: Option<&ReleaseSpec>) -> Vec<String> {
@@ -223,7 +213,9 @@ pub(super) fn limit_warnings(spec: Option<&ReleaseSpec>) -> Vec<String> {
         ));
     }
     for app in spec.map_or(&[][..], |spec| &spec.applications[..]) {
-        if let Some(own) = own_stop_limit(app).filter(|own| *own < SHORT_STOP_LIMIT) {
+        // The spec's value: the same one the manager records at registration.
+        let own = positive_duration(app.shutdown_timeout.as_ref());
+        if let Some(own) = own.filter(|own| *own < SHORT_STOP_LIMIT) {
             warnings.push(format!(
                 "application '{}': shutdown_timeout_seconds ({}) is below {} s",
                 app.name,
@@ -238,6 +230,7 @@ pub(super) fn limit_warnings(spec: Option<&ReleaseSpec>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plexspaces_proto::application::v1::ApplicationSpec;
 
     const fn secs(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
@@ -369,11 +362,9 @@ mod tests {
     }
 
     #[test]
-    fn an_application_limit_of_zero_or_unset_is_no_own_limit() {
-        assert_eq!(own_stop_limit(&app("a", None)), None);
-        assert_eq!(own_stop_limit(&app("a", Some(0))), None);
-        assert_eq!(own_stop_limit(&app("a", Some(-3))), None);
-        assert_eq!(own_stop_limit(&app("a", Some(7))), Some(secs(7)));
+    fn an_application_limit_of_zero_unset_or_negative_is_no_own_limit_and_draws_no_warning() {
+        let apps = vec![app("a", None), app("b", Some(0)), app("c", Some(-3))];
+        assert!(limit_warnings(Some(&release(Some(config(60, 40, 10)), apps))).is_empty());
     }
 
     #[test]

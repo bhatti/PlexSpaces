@@ -11,7 +11,7 @@ use plexspaces_common::KeyValueStore;
 use std::sync::Arc;
 
 use crate::blob_service::BlobServiceTrait;
-use crate::channel_service::ChannelService;
+use crate::ChannelService;
 use crate::journal_storage::JournalStorage;
 use crate::object_registry::ObjectRegistry;
 use crate::outbound_http::OutboundHttpClient;
@@ -54,6 +54,7 @@ pub trait WasmRuntimeTrait: Send + Sync {
         journal_storage: Option<Arc<dyn JournalStorage>>,
         blob_service: Option<Arc<dyn BlobServiceTrait>>,
         outbound_http_client: Option<Arc<dyn OutboundHttpClient>>,
+        elastic_pool_service: Option<Arc<dyn crate::elastic_pool::ElasticPoolService>>,
     ) -> Result<Arc<dyn std::any::Any + Send + Sync>, Box<dyn std::error::Error + Send + Sync>>;
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
 }

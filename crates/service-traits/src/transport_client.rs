@@ -50,10 +50,7 @@ use async_trait::async_trait;
 use plexspaces_proto::actor::v1::{
     AskReplyRequest, AskReplyResponse, SendMessageRequest, SendMessageResponse,
 };
-use plexspaces_proto::node::v1::{
-    PingReqRequest, PingReqResponse, PingRequest, PingResponse, SyncMembershipRequest,
-    SyncMembershipResponse,
-};
+use plexspaces_proto::node::v1::{PingReqRequest, PingReqResponse, PingRequest, PingResponse};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ActorTransportClient
@@ -121,15 +118,6 @@ pub trait NodeTransportClient: Send + Sync {
         request: PingReqRequest,
         timeout: Duration,
     ) -> Result<PingReqResponse, Box<dyn std::error::Error + Send + Sync>>;
-
-    /// Perform a full membership state exchange with a peer node.
-    async fn sync_membership(
-        &self,
-        node_id: &str,
-        address: &str,
-        request: SyncMembershipRequest,
-        timeout: Duration,
-    ) -> Result<SyncMembershipResponse, Box<dyn std::error::Error + Send + Sync>>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -175,18 +163,6 @@ impl NodeTransportClient for Arc<dyn NodeTransportClient> {
         timeout: Duration,
     ) -> Result<PingReqResponse, Box<dyn std::error::Error + Send + Sync>> {
         (**self).ping_req(node_id, address, request, timeout).await
-    }
-
-    async fn sync_membership(
-        &self,
-        node_id: &str,
-        address: &str,
-        request: SyncMembershipRequest,
-        timeout: Duration,
-    ) -> Result<SyncMembershipResponse, Box<dyn std::error::Error + Send + Sync>> {
-        (**self)
-            .sync_membership(node_id, address, request, timeout)
-            .await
     }
 }
 

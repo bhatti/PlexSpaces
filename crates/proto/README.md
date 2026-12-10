@@ -16,7 +16,6 @@ This crate is the **source of truth** for all data structures and gRPC service d
 - `processgroups::v1`: Process group types
 - `node::v1`: Node types
 - `supervision::v1`: Supervision types
-- `grpc::v1`: gRPC middleware types
 - `metrics::v1`: Metrics types
 - `system::v1`: System types
 - `application::v1`: Application types
@@ -54,17 +53,27 @@ This crate is the **source of truth** for all data structures and gRPC service d
 
 All data structures are defined in `.proto` files:
 1. Define in `.proto` file
-2. Generate Rust code with `buf generate`
+2. Generate Rust code with `make proto-buf`
 3. Use generated types in Rust code
 
 ## Generation
 
 ```bash
-# Generate Rust code from proto files
-buf generate
+# Generate Rust code from proto files (buf, pinned community prost/tonic plugins v0.5.0);
+# `make proto` runs this step and the Python/TypeScript/Go ones
+make proto-buf
 
-# Generated files are in crates/proto/src/generated/
+# Generated files are in crates/proto/src/generated/plexspaces/<package path>/ (one nested
+# directory per package: plexspaces.<package>.rs and plexspaces.<package>.tonic.rs).
 ```
+
+`make proto-buf` then runs `scripts/postprocess-proto.sh`, which removes the `Copy` derives prost
+adds (message types hold non-`Copy` fields), maps `::prost_types::Empty` to `()` and gates the tonic
+includes behind the `grpc` feature. `build.rs` generates and rewrites nothing; it fails the build
+with "run `make proto`" when no generated code exists or a file was not post-processed.
+
+buf is the only Rust generator, so the checked-in code cannot drift from a second one in
+`build.rs`; see [Proto generation and gRPC transport](../../docs/detailed-design.md).
 
 `make proto-buf` also writes the descriptor set of the protos (`buf build --exclude-source-info -o
 crates/proto/src/generated/descriptor.bin`), exported as `plexspaces_proto::FILE_DESCRIPTOR_SET`.
@@ -83,10 +92,11 @@ added to an existing message is not noticed: `make proto-buf` is the supported w
 ## Dependencies
 
 This crate depends on:
-- `prost`: Protocol buffer runtime
+- `prost` 0.14: Protocol buffer runtime
 - `prost-types`: Protocol buffer standard types
 - `serde`, `serde_json`, `bytes`: serialization and byte buffers
-- `tonic`, `tokio`, `async-trait` (optional, feature `grpc`, on by default): generated gRPC services
+- `tonic` 0.14, `tonic-prost` (the codec the generated services call), `tokio`, `async-trait`
+  (optional, feature `grpc`, on by default): generated gRPC services
 
 ## Dependents
 
@@ -98,4 +108,5 @@ This crate is used by:
 - Proto files: `proto/plexspaces/v1/`
 - Generated code: `crates/proto/src/generated/`
 - Buf configuration: `buf.yaml`
+- [Architecture](../../docs/architecture.md)
 

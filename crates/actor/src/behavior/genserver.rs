@@ -153,14 +153,15 @@ pub trait GenServer: Actor {
     ///
     /// ## Default Implementation
     /// Routes based on MessageType:
-    /// - `MessageType::Call` → `handle_request()` (sync, needs reply)
-    /// - `MessageType::Cast` or `MessageType::Info` → Error (use GenEvent for events)
+    /// - `MessageType::Call` → `handle_request()` (the reply is sent for the caller)
+    /// - `MessageType::Cast` → `handle_request()` (fire-and-forget: the result is ignored)
+    /// - `MessageType::Info` → `UnsupportedMessage` (use GenEvent for events)
     ///
     /// ## Go-Style Signature
     /// Context is the first parameter (Go convention), followed by the message.
     ///
     /// ## Note
-    /// GenServer only handles Call messages. For Cast/Info, use GenEvent instead.
+    /// GenServer handles Call and Cast messages. For events (Info), use GenEvent instead.
     async fn route_message(
         &mut self,
         ctx: &crate::ActorContext,

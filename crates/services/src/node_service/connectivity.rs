@@ -386,19 +386,15 @@ impl NodeServiceImpl {
         )
     }
 
-    /// Returns true if the string looks like a node address (host:port or URL), false if likely a node_id.
-    pub(super) fn looks_like_address(s: &str) -> bool {
-        s.contains(':') || s.starts_with("http://") || s.starts_with("https://")
-    }
-
-    /// Lookup a node by address using registry list_nodes (exact address match; no scheme normalization).
+    /// Lookup a node by address over every registered node (canonical key match: the scheme is
+    /// ignored and loopback aliases are equal).
     async fn lookup_node_by_address(
         node_registry: &dyn NodeRegistryTrait,
         ctx: &RequestContext,
         address: &str,
     ) -> Result<Option<NodeRegistration>, Box<dyn std::error::Error + Send + Sync>> {
         let normalized_address = dialable_node_address(address);
-        let (nodes, _) = node_registry.list_nodes(ctx, None, 0, "").await?;
+        let nodes = plexspaces_actor::list_all_nodes(node_registry, ctx, None).await?;
         for reg in nodes {
             if node_addresses_equivalent(&reg.node_address, &normalized_address) {
                 return Ok(Some(reg));
@@ -506,6 +502,7 @@ impl NodeServiceImpl {
     /// Connects one seed entry (a node id or an address): a registered node is adopted, an
     /// unknown address is registered, anything else fails. Entries that end up under a
     /// placeholder id are appended to `placeholders` for [`Self::probe_placeholders`].
+    // Why: the three out-maps are the caller's result accumulators; bundling them would only rename the arguments.
     #[allow(clippy::too_many_arguments)]
     async fn connect_entry(
         &self,
@@ -517,7 +514,7 @@ impl NodeServiceImpl {
         failed: &mut HashMap<String, String>,
         placeholders: &mut Vec<PlaceholderSeed>,
     ) {
-        let already = if Self::looks_like_address(entry) {
+        let already = if plexspaces_actor::looks_like_node_address(entry) {
             Self::lookup_node_by_address(node_registry, ctx, entry).await
         } else {
             node_registry.lookup_node(ctx, entry).await
@@ -547,7 +544,7 @@ impl NodeServiceImpl {
     /// Whether a seed entry is an address of this node itself, which must not be registered as
     /// a remote seed.
     fn is_local_seed_entry(&self, entry: &str, local_address_keys: &[String]) -> bool {
-        if !Self::looks_like_address(entry) {
+        if !plexspaces_actor::looks_like_node_address(entry) {
             return false;
         }
         let address_key = canonical_node_address_key(entry);
@@ -593,6 +590,7 @@ impl NodeServiceImpl {
     /// Handles a seed entry the registry does not know: an address is registered under a
     /// placeholder id (the SWIM probe later learns the real one) and queued for the reachability
     /// probe, a node id is a failure.
+    // Why: the three out-maps are the caller's result accumulators; bundling them would only rename the arguments.
     #[allow(clippy::too_many_arguments)]
     async fn register_unknown_entry(
         &self,
@@ -604,7 +602,7 @@ impl NodeServiceImpl {
         failed: &mut HashMap<String, String>,
         placeholders: &mut Vec<PlaceholderSeed>,
     ) {
-        if !Self::looks_like_address(entry) {
+        if !plexspaces_actor::looks_like_node_address(entry) {
             failed.insert(entry.to_string(), "node_id not in registry".to_string());
             metrics::counter!(
                 "plexspaces_node_connect_failures_total",
@@ -667,7 +665,10 @@ impl NodeServiceImpl {
         if placeholders.is_empty() {
             return;
         }
-        let transport = self.service_locator.get_node_transport_client().await;
+        let transport = match self.service_locator.get_clients_manager().await {
+            Some(clients) => clients.node_transport_client().await,
+            None => None,
+        };
         let probes = placeholders
             .iter()
             .map(|seed| self.ping_seed(transport.as_deref(), seed, timeout));

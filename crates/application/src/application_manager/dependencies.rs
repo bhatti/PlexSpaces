@@ -181,7 +181,7 @@ impl ApplicationManagerImpl {
         });
         match owned.await {
             Ok(result) => result,
-            Err(error) => Err(ApplicationError::Other(format!(
+            Err(error) => Err(ApplicationError::LifecycleTaskFailed(format!(
                 "application lifecycle task ended abnormally: {error}"
             ))),
         }
@@ -311,7 +311,7 @@ impl ApplicationManagerImpl {
         ctx: &RequestContext,
         name: &str,
     ) -> Result<Vec<String>, ApplicationError> {
-        let key = self.resolve_key(ctx, name).await;
+        let key = Self::key(ctx, name);
         let plan = self.cascade_plan(&key, name).await?;
         Ok(plan.into_iter().map(|key| key.name).collect())
     }

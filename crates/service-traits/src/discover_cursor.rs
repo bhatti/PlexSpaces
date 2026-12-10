@@ -210,8 +210,19 @@ mod tests {
     fn malformed_tokens_are_rejected() {
         let valid = DiscoverCursor::After(key()).to_token();
         let truncated = &valid[..valid.len() - 1];
-        for token in ["garbage", "v2.00", "v1.zz", "v1.0", truncated, "v1.ff", "v1.3100"] {
-            assert!(DiscoverCursor::from_token(token).is_err(), "{token}");
+        for token in ["garbage", "v2.00"] {
+            assert_eq!(
+                DiscoverCursor::from_token(token),
+                Err(PageTokenError::UnknownVersion),
+                "{token}"
+            );
+        }
+        for token in ["v1.zz", "v1.0", truncated, "v1.ff", "v1.3100"] {
+            assert_eq!(
+                DiscoverCursor::from_token(token),
+                Err(PageTokenError::Malformed),
+                "{token}"
+            );
         }
         let oversized = format!("v1.{}", "0".repeat(MAX_TOKEN_LEN));
         assert_eq!(DiscoverCursor::from_token(&oversized), Err(PageTokenError::TooLong));
@@ -220,7 +231,7 @@ mod tests {
     #[test]
     fn non_numeric_type_is_rejected() {
         let hex: String = "x\0t\0n\0id".bytes().map(|b| format!("{b:02x}")).collect();
-        assert!(DiscoverCursor::from_token(&format!("v1.{hex}")).is_err());
+        assert_eq!(DiscoverCursor::from_token(&format!("v1.{hex}")), Err(PageTokenError::Malformed));
     }
 
     #[test]

@@ -26,8 +26,7 @@ pub(super) use plexspaces_actor::ActorRef;
 pub(super) use plexspaces_actor::ActorRegistrationParams;
 pub(super) use plexspaces_actor::ExitReason;
 pub(super) use plexspaces_actor::{
-    ActorRegistry, ApplicationManager as ApplicationManagerTrait, InitializableServiceLocator,
-    RequestContext, RequestContextExt, ServiceLocator as ServiceLocatorTrait,
+    ActorRegistry, ApplicationManager as ApplicationManagerTrait, RequestContext, RequestContextExt, ServiceLocator as ServiceLocatorTrait,
 };
 pub(super) use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox};
 pub(super) use plexspaces_proto::actor::v1::ActorVisibility;
@@ -129,5 +128,5 @@ pub(super) async fn register_actor_for_test(node: &Node, actor_id: &ActorId, mai
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 }

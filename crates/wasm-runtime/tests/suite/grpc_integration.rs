@@ -174,8 +174,7 @@ async fn test_grpc_deploy_missing_module() {
     let result = client.deploy_module(request).await;
 
     // Verify error
-    assert!(result.is_err(), "Should return error for missing module");
-    let err = result.unwrap_err();
+    let err = result.expect_err("Should return error for missing module");
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("module field is required"));
 }
@@ -214,8 +213,7 @@ async fn test_grpc_deploy_empty_name() {
     let result = client.deploy_module(request).await;
 
     // Verify error
-    assert!(result.is_err(), "Should return error for empty name");
-    let err = result.unwrap_err();
+    let err = result.expect_err("Should return error for empty name");
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("name cannot be empty"));
 }

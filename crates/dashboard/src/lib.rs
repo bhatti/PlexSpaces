@@ -31,7 +31,7 @@
 
 pub mod dashboard_handlers;
 
-pub use dashboard_handlers::create_dashboard_router;
+pub use dashboard_handlers::{create_dashboard_router, DASHBOARD_HTTP_ROUTES};
 pub use plexspaces_services::dashboard_service::{
     open_workflow_storage, DashboardServiceImpl, HealthReporterAccess,
 };

@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use plexspaces_actor::InitializableServiceLocator;
+use plexspaces_services::ServiceLocatorImpl;
 use plexspaces_proto::storage::v1::BlobConfig as ProtoBlobConfig;
 use sqlx::any::AnyPoolOptions;
 
@@ -45,7 +45,7 @@ pub fn blob_config_from_release_spec(
 ///   node's existing HTTP port (typically `grpc_port + 100`) so TLS and existing port-management
 ///   apply uniformly. Pass `0` to fall back to the OS default (not recommended for production).
 pub async fn create_and_register_blob_service(
-    service_locator: Arc<dyn InitializableServiceLocator + Send + Sync>,
+    service_locator: Arc<ServiceLocatorImpl>,
     db_url: &str,
     mut blob_config: ProtoBlobConfig,
     embedded_port: u16,

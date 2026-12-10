@@ -80,16 +80,7 @@ fn spawn_shard_asks(
             let result = registry_clone
                 .ask_with_sender(&ctx_task, &shard_actor_id_parsed, msg, timeout, correlation_id)
                 .await
-                .map_err(|e| match e {
-                    plexspaces_actor::ActorRegistryError::ActorNotFound(id) => {
-                        ActorRefError::ActorNotFound(id.into())
-                    }
-                    plexspaces_actor::ActorRegistryError::Timeout => ActorRefError::Timeout,
-                    plexspaces_actor::ActorRegistryError::VisibilityDenied(m) => {
-                        ActorRefError::VisibilityDenied(m)
-                    }
-                    other => ActorRefError::SendFailed(other.to_string()),
-                });
+                .map_err(|e| e.into_ref_error(&shard_actor_id_parsed));
             (shard_id as u32, sid, request_start, result)
         }));
     }

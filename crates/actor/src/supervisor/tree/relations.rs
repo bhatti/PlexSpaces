@@ -26,11 +26,6 @@ use super::super::Supervisor;
 use crate::{ActorId, RequestContext, RequestContextExt};
 
 impl Supervisor {
-    /// The supervisor's own id as an actor id (its label is the id's canonical form).
-    fn own_actor_id(&self) -> ActorId {
-        ActorId::from(self.id.clone())
-    }
-
     /// Publishes a supervisor event about `actor_id`.
     pub(crate) fn emit(&self, event_type: SupervisorEventType, actor_id: String) {
         self.publish(SupervisorEvent {
@@ -44,14 +39,14 @@ impl Supervisor {
     /// must never stall behind a slow or absent subscriber. An event that does not fit is
     /// dropped and counted; a closed channel (nobody listening) is not an error.
     pub(crate) fn publish(&self, event: SupervisorEvent) {
-        publish_event(&self.event_tx, &self.scope, event);
+        publish_event(&self.event_tx, &self.scope(), event);
     }
 
     /// Records `child` under this supervisor in the actor registry's hierarchy, within `scope`
     /// (the scope the child is registered under).
     pub(super) async fn register_child_relationship(&self, scope: &RequestContext, child: &ActorId) {
         self.actor_registry
-            .register_parent_child(scope, &self.own_actor_id(), child)
+            .register_parent_child(scope, &self.id, child)
             .await;
         if tracing::enabled!(tracing::Level::TRACE) {
             trace!(supervisor_id = %self.id, child_id = %child, "Registered parent-child relationship in ActorRegistry");
@@ -65,7 +60,7 @@ impl Supervisor {
         child: &ActorId,
     ) {
         self.actor_registry
-            .unregister_parent_child(scope, &self.own_actor_id(), child)
+            .unregister_parent_child(scope, &self.id, child)
             .await;
         if tracing::enabled!(tracing::Level::DEBUG) {
             debug!(supervisor_id = %self.id, child_id = %child, "Unregistered parent-child relationship in ActorRegistry");

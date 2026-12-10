@@ -21,6 +21,7 @@
 
 use plexspaces_actor::{BoundedScopes, ScopeLabels, ServiceLocator};
 use plexspaces_proto::application::v1::{
+    application_deploy_service_server::ApplicationDeployService,
     application_service_server::ApplicationService, DeployApplicationRequest,
     DeployApplicationResponse, GetApplicationStatusRequest, GetApplicationStatusResponse,
     ListApplicationsRequest, ListApplicationsResponse, UndeployApplicationRequest,
@@ -39,6 +40,14 @@ pub struct ApplicationServiceImpl {
     /// application deployed or undeployed in it for an authenticated tenant; application names
     /// and ids are never labels.
     pub(super) metric_scopes: Arc<BoundedScopes<ScopeLabels>>,
+    /// The node's configured grace period for stopping applications: what an undeploy may take
+    /// when neither the request nor the application states a limit.
+    pub(super) shutdown_grace: std::time::Duration,
+    /// The metrics service a scope is admitted to after a successful deploy or undeploy.
+    pub(super) metric_admission: Arc<dyn plexspaces_actor::MetricScopeAdmission>,
+    /// The journal and reminder wake handed to the guests of the WASM applications this
+    /// service deploys (empty until [`Self::with_durability`]).
+    pub(super) durability: plexspaces_application::GuestDurability,
 }
 
 impl ApplicationServiceImpl {
@@ -47,15 +56,30 @@ impl ApplicationServiceImpl {
     /// ## Arguments
     /// * `service_locator` - ServiceLocator for ApplicationManager, WASM runtime, etc.
     /// * `node_connectivity` - Optional; when set (e.g. by node), deploy will connect to spec.seed_nodes.
+    /// * `shutdown_grace` - The node's configured grace period, the undeploy limit of last resort.
+    /// * `metric_admission` - The metrics service that gives an established scope its own series.
     pub fn new(
         service_locator: Arc<dyn ServiceLocator>,
         node_connectivity: Option<Arc<dyn plexspaces_actor::NodeConnectivity>>,
+        shutdown_grace: std::time::Duration,
+        metric_admission: Arc<dyn plexspaces_actor::MetricScopeAdmission>,
     ) -> Self {
         Self {
             service_locator,
             node_connectivity,
             metric_scopes: Arc::new(BoundedScopes::new(ScopeLabels::new)),
+            shutdown_grace,
+            metric_admission,
+            durability: plexspaces_application::GuestDurability::default(),
         }
+    }
+
+    /// Hands the node's journal storage and reminder wake handle to the guests of the
+    /// applications this service deploys. The node calls it once; a service without it deploys
+    /// guests that have no durable journal.
+    pub fn with_durability(mut self, durability: plexspaces_application::GuestDurability) -> Self {
+        self.durability = durability;
+        self
     }
 
     /// Get ApplicationManager from ServiceLocator (as concrete type)
@@ -92,15 +116,33 @@ impl ApplicationServiceImpl {
     }
 }
 
+/// The admin-only deploy endpoint: the single method of its own gRPC service, so the service's
+/// module-sized decode limit does not apply to the other application methods. All logic and
+/// checks are those of [`ApplicationServiceImpl::deploy`].
+#[derive(Clone)]
+pub struct ApplicationDeployServiceImpl {
+    application: ApplicationServiceImpl,
+}
+
+impl ApplicationDeployServiceImpl {
+    /// Creates the deploy service on top of the application service whose state it shares.
+    pub fn new(application: ApplicationServiceImpl) -> Self {
+        Self { application }
+    }
+}
+
 #[tonic::async_trait]
-impl ApplicationService for ApplicationServiceImpl {
+impl ApplicationDeployService for ApplicationDeployServiceImpl {
     async fn deploy_application(
         &self,
         request: Request<DeployApplicationRequest>,
     ) -> Result<Response<DeployApplicationResponse>, Status> {
-        self.deploy(request).await
+        self.application.deploy(request).await
     }
+}
 
+#[tonic::async_trait]
+impl ApplicationService for ApplicationServiceImpl {
     async fn undeploy_application(
         &self,
         request: Request<UndeployApplicationRequest>,

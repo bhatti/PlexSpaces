@@ -27,6 +27,7 @@ module, never from here:
 - ``wire_primitives``: varints, length-delimited fields, Duration/Timestamp/Message
 - ``wire_tuplespace``: ts-write / ts-read
 - ``wire_http_fetch``: host.http-fetch
+- ``wire_journal``: host-durability journal-read
 - ``wire_lock``: lock results
 - ``wire_shard_group_encode`` / ``wire_shard_group_decode``: shard groups and collectives
 - ``wire_application``: application metrics and status
@@ -47,6 +48,12 @@ from .wire_http_fetch import (
     decode_http_fetch_response,
     encode_http_fetch_request,
     encode_http_fetch_response,
+)
+from .wire_journal import (
+    ActorEvent,
+    JournalReadResponse,
+    decode_journal_read_response,
+    encode_journal_read_response,
 )
 from .wire_lock import decode_lock_response
 from .wire_shard_group_encode import (

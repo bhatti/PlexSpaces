@@ -17,10 +17,16 @@ plexspaces-keyvalue = { path = "../keyvalue" }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
+# `BoxStream` of topic subscriptions and ULID message ids (streaming facet)
+futures = { workspace = true }
+ulid = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 metrics = "0.23"
+
+[dev-dependencies]
+chrono = { workspace = true }
 
 [lib]
 name = "plexspaces_facet"

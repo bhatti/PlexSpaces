@@ -121,7 +121,7 @@ impl StartReport {
     /// applications rolled back (last started first) and those that could not be.
     pub(super) fn into_single_result(self) -> Result<(), ApplicationError> {
         if let Some(message) = self.abnormal {
-            return Err(ApplicationError::Other(message));
+            return Err(ApplicationError::LifecycleTaskFailed(message));
         }
         let Some(group) = self.groups.into_iter().next() else {
             return Ok(());
@@ -230,7 +230,7 @@ mod tests {
             abnormal: Some("panicked".to_string()),
         };
         assert!(!report.is_success());
-        assert!(matches!(report.into_single_result(), Err(ApplicationError::Other(message)) if message == "panicked"));
+        assert!(matches!(report.into_single_result(), Err(ApplicationError::LifecycleTaskFailed(message)) if message == "panicked"));
     }
 
     #[test]

@@ -161,7 +161,8 @@ async fn test_no_registration_when_init_fails() {
 
     // Start should fail (init() fails)
     let result = actor.start().await;
-    assert!(result.is_err(), "Actor start should fail when init() fails");
+    let error = result.expect_err("Actor start should fail when init() fails");
+    assert!(matches!(&error, ActorError::InvalidState(m) if m == "init failed"), "{error:?}");
 
     // Actor should be in Failed state
     let state = actor.state().await;
@@ -281,7 +282,7 @@ async fn test_no_memory_leak_on_init_failure() {
 
     // Start should fail
     let result = actor.start().await;
-    assert!(result.is_err());
+    assert!(matches!(result, Err(ActorError::InvalidState(ref text)) if text == "init failed"));
 
     // Actor should be in Failed state (not registered)
     let state = actor.state().await;

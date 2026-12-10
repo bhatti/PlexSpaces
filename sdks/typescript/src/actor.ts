@@ -20,7 +20,7 @@
  * to keep the SDK simple. The virtual import works at runtime without types.
  */
 import { log as hostLog } from 'plexspaces:actor/host-logging@0.1.0';
-import { getActorDefinition } from './decorators.js';
+import { applyStaticFsm, getActorDefinition } from './decorators.js';
 import { decodeWitPayloadUtf8, encodeWitPayloadUtf8 } from './wit-payload.js';
 
 /**
@@ -76,6 +76,7 @@ export abstract class PlexSpacesActor<TState extends object = Record<string, unk
   private cachedStateJson: string | null = null;
 
   constructor() {
+    applyStaticFsm(this.constructor);
     this.state = this.getDefaultState();
     // Don't serialize state in constructor — defer to getState()
     // The framework re-instantiates after every handle(), so caching here is wasted

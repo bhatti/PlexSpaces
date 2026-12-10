@@ -38,7 +38,7 @@ async fn test_wasm_component_instantiation() {
     let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
     let module = load_calculator(&runtime).await;
 
-    let instance = instantiate(&runtime, module, "test-calculator-actor", false).await;
+    let instance = instantiate(&runtime, module, "test-calculator-actor").await;
 
     assert!(
         instance.actor_id().contains("test-calculator-actor"),
@@ -78,8 +78,7 @@ async fn test_component_init_function() {
         &runtime,
         module,
         "test-calculator-init",
-        false,
-        br#"{"application_id":"test-app"}"#,
+                br#"{"application_id":"test-app"}"#,
     )
     .await;
 
@@ -93,7 +92,7 @@ async fn test_component_init_function() {
 async fn test_component_handle_message() {
     let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
     let module = load_calculator(&runtime).await;
-    let instance = instantiate(&runtime, module, "test-calculator-handle", false).await;
+    let instance = instantiate(&runtime, module, "test-calculator-handle").await;
 
     // The calculator answers a non-JSON payload with an error reply, not a trap.
     let reply: serde_json::Value =
@@ -133,7 +132,7 @@ async fn test_component_empty_initial_state() {
     let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
     let module = load_calculator(&runtime).await;
 
-    let instance = instantiate(&runtime, module, "test-empty-state", false).await;
+    let instance = instantiate(&runtime, module, "test-empty-state").await;
 
     assert_sum(&add(&instance, 2, 2).await, 2, 2);
 }
@@ -144,7 +143,7 @@ async fn test_component_empty_initial_state() {
 async fn test_component_observability() {
     let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
     let module = load_calculator(&runtime).await;
-    let instance = instantiate(&runtime, module, "test-observability", false).await;
+    let instance = instantiate(&runtime, module, "test-observability").await;
 
     assert_sum(&add(&instance, 4, 5).await, 4, 5);
 
@@ -159,7 +158,7 @@ async fn test_component_observability() {
 async fn test_component_different_message_types() {
     let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
     let module = load_calculator(&runtime).await;
-    let instance = instantiate(&runtime, module, "test-message-types", false).await;
+    let instance = instantiate(&runtime, module, "test-message-types").await;
 
     // With an empty payload "call"/"cast" carry no `op`; any other type is taken as the op name.
     for msg_type in ["call", "cast", "info", "custom-type"] {

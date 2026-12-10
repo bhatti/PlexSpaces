@@ -22,14 +22,9 @@ use super::ApplicationServiceImpl;
 use plexspaces_actor::RequestContextExt;
 use tonic::Status;
 
-// Decision: an application id IS a namespace (its actors, journal state and object registrations
-// live in the namespace of that name, and undeploy purges it), so every RPC that names one
-// authorizes it against the caller's grant (`authorize` where nothing is derived, `derive`
-// where the application's context is used) before any read or side effect, even for RPCs only a
-// tenant admin can reach (an admin covers its tenant's namespaces, so the check costs nothing
-// there and cannot be forgotten later). The decision uses the grant and the name only: it is
-// identical for an existing and a missing application. Rejected alternative: a one-line wrapper
-// over `derive` (it hid that deploy discarded the derived context).
+// Decision: an application id IS a namespace, so every RPC naming one authorizes it against the
+// caller's grant before any side effect, even for admin-only RPCs (it cannot be forgotten later
+// and answers the same for an existing and a missing application).
 
 impl ApplicationServiceImpl {
     /// The request context of the caller of an RPC (the verified tenant and namespace), for
@@ -51,43 +46,26 @@ impl ApplicationServiceImpl {
         })
     }
 
-    /// The request context a deployment runs under, and whether it came from an API call.
-    ///
-    /// An API call (a request the auth layer processed, so it carries its
-    /// [`plexspaces_actor::AuthLayerApplied`] marker) belongs to the tenant the request context
-    /// extraction resolves: the authenticated one, rejected when missing with auth enabled, or
-    /// `NO_AUTH_TENANT_ID` with auth disabled. A file-copy or startup deploy runs in process
-    /// without the marker; its tenant is the `tenant_id` of the operator-supplied
-    /// app-config.toml (`spec_tenant`). Without one it belongs to `NO_AUTH_TENANT_ID` when auth
-    /// is disabled and is rejected when auth is enabled, so no deployment ever has an empty
-    /// tenant.
-    ///
-    /// Decision: the marker decides, not the presence of identity headers. The headers are
-    /// client-controlled input until the layer vouches for them, so a header-based test would
-    /// let a caller that skipped the layer pick the "API" or the "file-copy" path by what it
-    /// sends. Rejected alternative: the header test (it also sent a layer-processed request on an
-    /// authentication-off node that carried no headers down the file-copy path, with the tenant
-    /// of the application's own config).
-    pub(super) async fn deployment_context(
+    /// The origin of a `DeployApplication` RPC: the caller's context, `Unauthenticated` without
+    /// the [`plexspaces_actor::AuthLayerApplied`] marker. Rejected: "no marker = operator" (one
+    /// forgotten layer would turn every caller into the operator).
+    pub(super) async fn api_deploy_origin(
         &self,
         metadata: &tonic::metadata::MetadataMap,
         extensions: &tonic::codegen::http::Extensions,
-        spec_tenant: &str,
-    ) -> Result<(plexspaces_actor::RequestContext, bool), Status> {
-        let is_api_deployment = plexspaces_actor::AuthLayerApplied::of(extensions).is_some();
-        if is_api_deployment {
-            let ctx = crate::request_context_from_grpc_request(
-                metadata,
-                extensions,
-                &std::collections::HashMap::new(),
-                &self.service_locator,
-            )
-            .await
-            .map_err(|e| {
-                plexspaces_actor::request_context_status(&e, plexspaces_actor::FallbackStatus::InvalidArgument, "Invalid request context: ")
-            })?;
-            return Ok((ctx, true));
+    ) -> Result<DeployOrigin, Status> {
+        if plexspaces_actor::AuthLayerApplied::of(extensions).is_none() {
+            return Err(Status::unauthenticated("the request did not pass the authentication layer"));
         }
+        Ok(DeployOrigin::Api(self.caller_context(metadata, extensions).await?))
+    }
+
+    /// The origin of an operator deploy of `spec_tenant`: `NO_AUTH_TENANT_ID` when empty with
+    /// auth off, rejected when empty with auth on, so no deployment has an empty tenant.
+    pub(super) async fn operator_deploy_origin(
+        &self,
+        spec_tenant: &str,
+    ) -> Result<DeployOrigin, Status> {
         let Some(tenant) = plexspaces_common::unauthenticated_deploy_tenant(
             spec_tenant,
             self.service_locator.is_auth_disabled().await,
@@ -96,12 +74,38 @@ impl ApplicationServiceImpl {
                 "deploying without an authenticated tenant requires `tenant_id` in the application config",
             ));
         };
-        Ok((
-            // system-scope: a file-copy or startup deploy has no caller; its tenant comes from
-            // the operator-supplied app-config.toml, so there is no grant to apply.
-            plexspaces_actor::RequestContext::new_without_auth(tenant, String::new()),
-            false,
-        ))
+        // system-scope: the operator scope of the tenant has no caller and so no grant.
+        Ok(DeployOrigin::Operator(plexspaces_actor::RequestContext::new_without_auth(
+            tenant,
+            String::new(),
+        )))
+    }
+}
+
+/// Who deploys, with the context the deployment runs under. The origin decides whether the
+/// application starts at once, so an API deploy that defers or an operator deploy that starts
+/// at once cannot be built. The deployer's grant is checked at API deploy time only, not at
+/// restart or on revocation.
+pub(super) enum DeployOrigin {
+    /// A caller the auth layer processed; the context is theirs. Registers and starts.
+    Api(plexspaces_actor::RequestContext),
+    /// The node operator (apps directory, release config), with the operator scope of the
+    /// tenant. Registers only: the loader starts the applications together in dependency order.
+    Operator(plexspaces_actor::RequestContext),
+}
+
+impl DeployOrigin {
+    /// Whether this is an API deployment: saved to the apps directory when configured, and started
+    /// by the deploy itself (an operator deploy is started later by the loader).
+    pub(super) fn is_api(&self) -> bool {
+        matches!(self, Self::Api(_))
+    }
+
+    /// The context the deployment runs under.
+    pub(super) fn context(&self) -> &plexspaces_actor::RequestContext {
+        match self {
+            Self::Api(ctx) | Self::Operator(ctx) => ctx,
+        }
     }
 }
 
@@ -133,54 +137,59 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        ApplicationServiceImpl::new(service_locator, None)
+        ApplicationServiceImpl::new(service_locator, None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes))
     }
 
     #[tokio::test]
-    async fn a_file_deploy_without_a_tenant_belongs_to_the_no_auth_tenant_when_auth_is_off() {
+    async fn an_operator_deploy_without_a_tenant_belongs_to_the_no_auth_tenant_when_auth_is_off() {
         let service = service_with_auth(true).await;
-        let metadata = tonic::metadata::MetadataMap::new();
 
-        let (ctx, is_api) = service.deployment_context(&metadata, &no_marker(), "").await.unwrap();
-        assert_eq!(ctx.tenant_id(), plexspaces_common::NO_AUTH_TENANT_ID);
-        assert!(!is_api);
+        let origin = service.operator_deploy_origin("").await.unwrap();
+        assert_eq!(origin.context().tenant_id(), plexspaces_common::NO_AUTH_TENANT_ID);
+        assert!(matches!(origin, DeployOrigin::Operator(_)));
 
-        let (ctx, _) = service.deployment_context(&metadata, &no_marker(), "acme").await.unwrap();
-        assert_eq!(ctx.tenant_id(), "acme", "the operator's app-config.toml tenant wins");
+        let origin = service.operator_deploy_origin("acme").await.unwrap();
+        assert_eq!(origin.context().tenant_id(), "acme", "the operator's tenant wins");
     }
 
     #[tokio::test]
-    async fn a_file_deploy_without_a_tenant_is_rejected_when_auth_is_on() {
+    async fn an_operator_deploy_without_a_tenant_is_rejected_when_auth_is_on() {
         let service = service_with_auth(false).await;
-        let metadata = tonic::metadata::MetadataMap::new();
 
-        let status = service.deployment_context(&metadata, &no_marker(), "").await.unwrap_err();
+        let status = service.operator_deploy_origin("").await.err().unwrap();
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
 
-        let (ctx, _) = service.deployment_context(&metadata, &no_marker(), "acme").await.unwrap();
-        assert_eq!(ctx.tenant_id(), "acme");
+        let origin = service.operator_deploy_origin("acme").await.unwrap();
+        assert_eq!(origin.context().tenant_id(), "acme");
     }
 
     #[tokio::test]
-    async fn an_api_deploy_takes_the_request_tenant_and_ignores_the_spec() {
+    async fn an_api_deploy_takes_the_request_tenant() {
         let service = service_with_auth(false).await;
         let mut metadata = tonic::metadata::MetadataMap::new();
         metadata.insert("x-tenant-id", MetadataValue::from_static("from-jwt"));
 
-        let (ctx, is_api) = service.deployment_context(&metadata, &layer_marker(), "from-spec").await.unwrap();
-        assert_eq!(ctx.tenant_id(), "from-jwt");
-        assert!(is_api);
+        let origin = service.api_deploy_origin(&metadata, &layer_marker()).await.unwrap();
+        assert_eq!(origin.context().tenant_id(), "from-jwt");
+        assert!(matches!(origin, DeployOrigin::Api(_)));
 
         let mut no_tenant = tonic::metadata::MetadataMap::new();
         no_tenant.insert("x-namespace", MetadataValue::from_static("ns"));
-        let status = service.deployment_context(&no_tenant, &layer_marker(), "from-spec").await.unwrap_err();
+        let status = service.api_deploy_origin(&no_tenant, &layer_marker()).await.err().unwrap();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
 
-        // A request that skipped the layer is an in-process deploy: the headers it carries are
-        // not read, so they cannot choose the tenant.
-        let (ctx, is_api) = service.deployment_context(&metadata, &no_marker(), "from-spec").await.unwrap();
-        assert_eq!(ctx.tenant_id(), "from-spec");
-        assert!(!is_api);
+    #[tokio::test]
+    async fn a_request_without_the_layer_marker_is_unauthenticated_never_an_operator() {
+        for disable_auth in [false, true] {
+            let service = service_with_auth(disable_auth).await;
+            let mut metadata = tonic::metadata::MetadataMap::new();
+            metadata.insert("x-tenant-id", MetadataValue::from_static("acme"));
+
+            let status = service.api_deploy_origin(&metadata, &no_marker()).await.err().unwrap();
+
+            assert_eq!(status.code(), tonic::Code::Unauthenticated, "disable_auth {disable_auth}");
+        }
     }
 
     #[tokio::test]
@@ -189,12 +198,12 @@ mod tests {
         let mut marked = tonic::codegen::http::Extensions::new();
         marked.insert(plexspaces_actor::AuthLayerApplied::new(false));
 
-        let (ctx, is_api) = service
-            .deployment_context(&tonic::metadata::MetadataMap::new(), &marked, "from-spec")
+        let origin = service
+            .api_deploy_origin(&tonic::metadata::MetadataMap::new(), &marked)
             .await
             .unwrap();
 
-        assert_eq!(ctx.tenant_id(), plexspaces_common::NO_AUTH_TENANT_ID);
-        assert!(is_api);
+        assert_eq!(origin.context().tenant_id(), plexspaces_common::NO_AUTH_TENANT_ID);
+        assert!(matches!(origin, DeployOrigin::Api(_)));
     }
 }

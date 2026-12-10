@@ -12,7 +12,9 @@ use plexspaces_service_traits::JournalStorage;
 use plexspaces_actor::{
     ChannelService, LockManager, RequestContext, RequestContextExt,
 };
-use plexspaces_common::KeyValueStore;
+use plexspaces_common::channel_service::ChannelServiceError;
+use plexspaces_common::{AppGrant, KeyValueStore};
+use plexspaces_proto::channel::v1::ChannelErrorCode;
 use plexspaces_service_traits::elastic_pool::ElasticPoolService;
 use plexspaces_proto::actor::v1::{
     AllReduceShardGroupRequest, AllReduceShardGroupResponse, BarrierShardGroupRequest,
@@ -28,7 +30,7 @@ use plexspaces_proto::wasm::v1::HttpFetchRequest;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use plexspaces_blob::BlobService;
+use plexspaces_common::blob::BlobServiceTrait;
 
 /// Trait for sending messages from WASM actors to other actors
 ///
@@ -41,7 +43,7 @@ use plexspaces_blob::BlobService;
 /// - Can be implemented by any message routing system
 /// - Supports both local and remote actors
 #[async_trait]
-pub trait MessageSender: Send + Sync {
+pub trait GuestMessageSender: Send + Sync {
     /// Send a message to an actor
     ///
     /// ## Arguments
@@ -172,17 +174,18 @@ pub trait MessageSender: Send + Sync {
     ///
     /// ## Arguments
     /// * `from` - Actor doing the demonitoring
-    /// * `actor_id` - Actor being monitored
-    /// * `monitor_ref` - Monitor reference returned from monitor_actor
+    /// * `monitor_ref` - Monitor reference returned from monitor_actor; the sender knows which
+    ///   actor it watches
     ///
     /// ## Returns
-    /// Success or error
-    async fn demonitor_actor(
-        &self,
-        from: &str,
-        actor_id: &str,
-        monitor_ref: u64,
-    ) -> Result<(), String>;
+    /// Success or error; the reference stays valid after an error so the call can be retried
+    async fn demonitor_actor(&self, from: &str, monitor_ref: u64) -> Result<(), String>;
+
+    /// Drops every monitor reference `from` holds, called when that actor stops or is undeployed.
+    /// A sender that keeps no per-actor state needs no override.
+    async fn forget_actor_monitors(&self, from: &str) {
+        let _ = from;
+    }
 
     /// Create a shard group via the framework actor service.
     async fn create_shard_group(
@@ -401,7 +404,7 @@ pub struct HostFunctions {
     /// is what an application registration of the guest is pinned to.
     pub node_grpc_address: String,
     /// Message sender for routing messages (optional)
-    message_sender: Option<Arc<dyn MessageSender>>,
+    message_sender: Option<Arc<dyn GuestMessageSender>>,
     /// Channel service for queue/topic patterns (optional)
     channel_service: Option<Arc<dyn ChannelService>>,
     /// Key-value store for state/config/registry (optional)
@@ -418,15 +421,16 @@ pub struct HostFunctions {
     /// its next poll tick. Alarms are delivered only by that service.
     reminder_wake: Option<Arc<tokio::sync::Notify>>,
     /// Blob service for object storage (optional)
-    blob_service: Option<Arc<BlobService>>,
+    blob_service: Option<Arc<dyn BlobServiceTrait>>,
     /// Elastic pool service for checkout/checkin (optional)
     elastic_pool_service: Option<Arc<dyn ElasticPoolService>>,
     /// Resilient outbound HTTP client for named service links (optional).
     /// Populated from RuntimeConfig.service_links via ServiceLocator.
     outbound_http_client: Option<Arc<dyn plexspaces_actor::OutboundHttpClient>>,
-    /// Service links the application declared in `required_service_links`; `http_fetch`
-    /// rejects every other link, so the empty set allows none.
-    allowed_service_links: std::collections::HashSet<String>,
+    /// What the application declared: `http_fetch` rejects every service link outside
+    /// `allowed_service_links` (the empty set allows none), and the request context of the guest
+    /// reaches its own namespace plus `allowed_namespaces`.
+    grant: AppGrant,
     /// Pending-timer limit and timer id source of this actor.
     timers: TimerState,
     /// Shared send_after timer handles for this actor across all re-instantiations.
@@ -440,6 +444,9 @@ pub struct HostFunctions {
     /// Request context and metric handles of this actor's channel calls, built on first use
     /// for the injected tenant and namespace (see [`HostFunctions::request_context`]).
     channel_state: ChannelHostState,
+    /// The guest's event log and side effects; refuses every call unless the application
+    /// declared the durability facet (see [`HostFunctions::with_durability`]).
+    guest_journal: crate::guest_journal::GuestJournal,
 }
 
 /// Per-actor state that channel host calls would otherwise rebuild on every call.
@@ -470,12 +477,13 @@ impl HostFunctions {
             blob_service: None,
             elastic_pool_service: None,
             outbound_http_client: None,
-            allowed_service_links: Default::default(),
+            grant: AppGrant::default(),
             timers: TimerState::default(),
             timer_handles: Arc::new(Mutex::new(Vec::new())),
             is_replaying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             outbox_scopes: None,
             channel_state: ChannelHostState::default(),
+            guest_journal: crate::guest_journal::GuestJournal::new(None),
         }
     }
 
@@ -491,13 +499,13 @@ impl HostFunctions {
         self
     }
 
-    /// Set the service links `http_fetch` may reach: the ones the application declared in
-    /// `required_service_links`. Without this call no link is allowed.
-    pub fn with_allowed_service_links(
-        mut self,
-        links: std::collections::HashSet<String>,
-    ) -> Self {
-        self.allowed_service_links = links;
+    /// Set what the application declared: the service links `http_fetch` may reach and the
+    /// extra namespaces the guest may address. Without this call no link and no namespace
+    /// besides the own one is allowed. Like the tenant, the grant fixes the cached request
+    /// context, so it is reset here.
+    pub fn with_grant(mut self, grant: AppGrant) -> Self {
+        self.grant = grant;
+        self.channel_state = ChannelHostState::default();
         self
     }
 
@@ -534,6 +542,19 @@ impl HostFunctions {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Enables the guest journal over the journal storage when the application declared the
+    /// durability facet; otherwise every `host-durability` call is `not-configured`.
+    pub fn with_durability(mut self, enabled: bool) -> Self {
+        let storage = self.journal_storage.clone().filter(|_| enabled);
+        self.guest_journal = crate::guest_journal::GuestJournal::new(storage);
+        self
+    }
+
+    /// The guest's event log and side effects.
+    pub fn guest_journal(&self) -> &crate::guest_journal::GuestJournal {
+        &self.guest_journal
+    }
+
     /// Inject the wake handle of the node's reminder service (`alarm_set` raises it).
     pub fn with_reminder_wake(mut self, wake: Option<Arc<tokio::sync::Notify>>) -> Self {
         self.reminder_wake = wake;
@@ -565,7 +586,7 @@ impl HostFunctions {
     }
 
     /// Create with message sender for multi-node coordination
-    pub fn with_message_sender(sender: Arc<dyn MessageSender>) -> Self {
+    pub fn with_message_sender(sender: Arc<dyn GuestMessageSender>) -> Self {
         Self {
             message_sender: Some(sender),
             ..Self::new()
@@ -582,7 +603,7 @@ impl HostFunctions {
 
     /// Create with both message sender and channel service
     pub fn with_services(
-        sender: Option<Arc<dyn MessageSender>>,
+        sender: Option<Arc<dyn GuestMessageSender>>,
         channel_service: Option<Arc<dyn ChannelService>>,
     ) -> Self {
         Self {
@@ -593,16 +614,17 @@ impl HostFunctions {
     }
 
     /// Create with all services
+    // Why: one optional service per argument, and tests pass `None` for the ones they skip.
     #[allow(clippy::too_many_arguments)]
     pub fn with_all_services(
-        sender: Option<Arc<dyn MessageSender>>,
+        sender: Option<Arc<dyn GuestMessageSender>>,
         channel_service: Option<Arc<dyn ChannelService>>,
         keyvalue_store: Option<Arc<dyn KeyValueStore>>,
         process_group_registry: Option<Arc<ProcessGroupRegistry>>,
         lock_manager: Option<Arc<dyn LockManager + Send + Sync>>,
         object_registry: Option<Arc<dyn ObjectRegistry>>,
         journal_storage: Option<Arc<dyn JournalStorage>>,
-        blob_service: Option<Arc<BlobService>>,
+        blob_service: Option<Arc<dyn BlobServiceTrait>>,
         elastic_pool_service: Option<Arc<dyn ElasticPoolService>>,
         outbound_http_client: Option<Arc<dyn plexspaces_actor::OutboundHttpClient>>,
         shared_timer_pool: Option<Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>>,
@@ -624,22 +646,23 @@ impl HostFunctions {
             blob_service,
             elastic_pool_service,
             outbound_http_client,
-            allowed_service_links: Default::default(),
+            grant: AppGrant::default(),
             timers: TimerState::default(),
             timer_handles,
             is_replaying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             outbox_scopes: None,
             channel_state: ChannelHostState::default(),
+            guest_journal: crate::guest_journal::GuestJournal::new(None),
         }
     }
 
     /// Get blob service if available
-    pub fn blob_service(&self) -> Option<&Arc<BlobService>> {
+    pub fn blob_service(&self) -> Option<&Arc<dyn BlobServiceTrait>> {
         self.blob_service.as_ref()
     }
 
     /// Get message sender if available
-    pub fn message_sender(&self) -> Option<&Arc<dyn MessageSender>> {
+    pub fn message_sender(&self) -> Option<&Arc<dyn GuestMessageSender>> {
         self.message_sender.as_ref()
     }
 
@@ -699,14 +722,14 @@ impl HostFunctions {
         request: HttpFetchRequest,
     ) -> Result<plexspaces_actor::OutboundHttpResponse, HttpFetchError> {
         use plexspaces_actor::OutboundHttpRequest;
-        if !self.allowed_service_links.contains(link_name) {
+        if !self.grant.allowed_service_links.contains(link_name) {
             return Err(HttpFetchError::LinkNotDeclared(link_name.to_string()));
         }
         let client = self
             .outbound_http_client
             .as_ref()
             .ok_or(HttpFetchError::ClientNotConfigured)?;
-        if !client.link_allows_tenant(link_name, &self.tenant_id) {
+        if !client.link_allows_tenant(link_name, &self.tenant_id).await {
             return Err(HttpFetchError::TenantNotAllowed(link_name.to_string()));
         }
 
@@ -1285,32 +1308,42 @@ impl HostFunctions {
     }
 
     /// Demonitor an actor via message sender if available
-    pub async fn demonitor_actor(
-        &self,
-        from: &str,
-        actor_id: &str,
-        monitor_ref: u64,
-    ) -> Result<(), String> {
+    pub async fn demonitor_actor(&self, from: &str, monitor_ref: u64) -> Result<(), String> {
         if let Some(sender) = &self.message_sender {
-            sender.demonitor_actor(from, actor_id, monitor_ref).await
+            sender.demonitor_actor(from, monitor_ref).await
         } else {
             Err("Message sender not configured for demonitor_actor".to_string())
+        }
+    }
+
+    /// Drops the monitor references of `from` when it stops (no-op without a message sender).
+    pub async fn forget_actor_monitors(&self, from: &str) {
+        if let Some(sender) = &self.message_sender {
+            sender.forget_actor_monitors(from).await;
         }
     }
 
     /// Request context of the actor these host functions serve.
     ///
     /// Carries the tenant and default namespace injected at deploy time (never values supplied
-    /// by the guest), so every channel operation is isolated to the actor's own scope.
+    /// by the guest), so every channel operation is isolated to the actor's own scope. It is
+    /// the deployed-code context: restricted to the own namespace plus the declared extras.
     ///
-    /// Built once per actor: the tenant and namespace are fixed at deploy time, so the context
-    /// need not be rebuilt (two string clones) on every channel call.
+    /// Built once per actor: the tenant, namespace and grant are fixed at deploy time, so the
+    /// context need not be rebuilt on every channel call.
     pub fn request_context(&self) -> &RequestContext {
         self.channel_state.context.get_or_init(|| {
-            // tenant-source: the deploy-time tenant and default namespace, never guest values
-            // (see the function doc).
-            RequestContext::new_without_auth(self.tenant_id.clone(), self.default_namespace.clone())
+            RequestContext::deployed_code(
+                self.tenant_id.clone(),
+                self.default_namespace.clone(),
+                &self.grant.allowed_namespaces,
+            )
         })
+    }
+
+    /// The extra namespaces the application declared (`allowed_namespaces`), besides its own.
+    pub(crate) fn allowed_namespaces(&self) -> &[String] {
+        &self.grant.allowed_namespaces
     }
 
     /// Cached counter handles of this actor's channel series.
@@ -1349,7 +1382,7 @@ impl HostFunctions {
         queue_name: &str,
         message_type: &str,
         payload: Vec<u8>,
-    ) -> Result<String, String> {
+    ) -> Result<String, ChannelServiceError> {
         if let Some(channel_service) = &self.channel_service {
             let message = Message {
                 id: ulid::Ulid::new().to_string(),
@@ -1360,9 +1393,8 @@ impl HostFunctions {
             channel_service
                 .send_to_queue(self.request_context(), queue_name, message)
                 .await
-                .map_err(|e| e.to_string())
         } else {
-            Err("Channel service not configured".to_string())
+            Err(channel_not_configured())
         }
     }
 
@@ -1372,7 +1404,7 @@ impl HostFunctions {
         topic_name: &str,
         message_type: &str,
         payload: Vec<u8>,
-    ) -> Result<String, String> {
+    ) -> Result<String, ChannelServiceError> {
         if let Some(channel_service) = &self.channel_service {
             let message = Message {
                 id: ulid::Ulid::new().to_string(),
@@ -1383,9 +1415,8 @@ impl HostFunctions {
             channel_service
                 .publish_to_topic(self.request_context(), topic_name, message)
                 .await
-                .map_err(|e| e.to_string())
         } else {
-            Err("Channel service not configured".to_string())
+            Err(channel_not_configured())
         }
     }
 
@@ -1397,7 +1428,7 @@ impl HostFunctions {
         &self,
         queue_name: &str,
         timeout_ms: u64,
-    ) -> Result<Option<(String, Vec<u8>)>, String> {
+    ) -> Result<Option<(String, Vec<u8>)>, ChannelServiceError> {
         if let Some(channel_service) = &self.channel_service {
             let timeout = std::time::Duration::from_millis(timeout_ms);
             match channel_service
@@ -1409,10 +1440,10 @@ impl HostFunctions {
                     Ok(Some((message_type, message.payload.clone())))
                 }
                 Ok(None) => Ok(None),
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(e),
             }
         } else {
-            Err("Channel service not configured".to_string())
+            Err(channel_not_configured())
         }
     }
 
@@ -1420,16 +1451,17 @@ impl HostFunctions {
     pub async fn subscribe_to_topic(
         &self,
         topic_name: &str,
-    ) -> Result<plexspaces_actor::actor_context::MessageStream, String> {
-        let channel_service = self
-            .channel_service
-            .as_ref()
-            .ok_or_else(|| "Channel service not configured".to_string())?;
+    ) -> Result<plexspaces_actor::actor_context::MessageStream, ChannelServiceError> {
+        let channel_service = self.channel_service.as_ref().ok_or_else(channel_not_configured)?;
         channel_service
             .subscribe_to_topic(self.request_context(), topic_name)
             .await
-            .map_err(|e| e.to_string())
     }
+}
+
+/// The error of a channel call on a node without a channel service.
+fn channel_not_configured() -> ChannelServiceError {
+    ChannelServiceError::new(ChannelErrorCode::ChannelErrorNotSupported, "Channel service not configured")
 }
 
 impl Default for HostFunctions {
@@ -1507,7 +1539,7 @@ mod tests {
             .send_to_queue("test-queue", "test-type", b"test payload".to_vec())
             .await;
 
-        assert_eq!(result.unwrap_err(), "Channel service not configured");
+        assert_eq!(result.unwrap_err().message, "Channel service not configured");
     }
 
     #[tokio::test]
@@ -1538,7 +1570,7 @@ mod tests {
             .publish_to_topic("test-topic", "event-type", b"event data".to_vec())
             .await;
 
-        assert_eq!(result.unwrap_err(), "Channel service not configured");
+        assert_eq!(result.unwrap_err().message, "Channel service not configured");
     }
 
     #[tokio::test]
@@ -1591,7 +1623,7 @@ mod tests {
 
         let result = host_functions.receive_from_queue("test-queue", 1000).await;
 
-        assert_eq!(result.unwrap_err(), "Channel service not configured");
+        assert_eq!(result.unwrap_err().message, "Channel service not configured");
     }
 
     #[tokio::test]
@@ -1650,10 +1682,10 @@ mod tests {
     }
 
     /// The error text of a failed host call; panics when the call succeeded.
-    fn error_of<T>(result: Result<T, String>) -> String {
+    fn error_of<T>(result: Result<T, ChannelServiceError>) -> String {
         match result {
             Ok(_) => panic!("expected the host call to fail"),
-            Err(error) => error,
+            Err(error) => error.message,
         }
     }
 
@@ -1676,6 +1708,31 @@ mod tests {
         assert_eq!((ctx.tenant_id(), ctx.namespace()), (TENANT, NAMESPACE));
         // Built once and reused by every channel call.
         assert!(std::ptr::eq(ctx, host_functions.request_context()));
+    }
+
+    #[test]
+    fn test_request_context_is_restricted_to_the_own_namespace_and_the_declared_extras() {
+        let host_functions = HostFunctions::new()
+            .with_tenant(TENANT.to_string(), NAMESPACE.to_string())
+            .with_grant(AppGrant {
+                allowed_namespaces: vec!["extra".to_string()],
+                ..Default::default()
+            });
+        let ctx = host_functions.request_context();
+        assert!(ctx.is_restricted());
+        assert!(ctx.authorize_namespace(NAMESPACE).is_ok());
+        assert!(ctx.authorize_namespace("extra").is_ok());
+        assert!(matches!(
+            ctx.authorize_namespace("other"),
+            Err(plexspaces_common::RequestContextError::NamespaceNotAllowed)
+        ));
+
+        // Without a declaration only the own namespace is reachable.
+        let bare = HostFunctions::new().with_tenant(TENANT.to_string(), NAMESPACE.to_string());
+        assert!(matches!(
+            bare.request_context().authorize_namespace("extra"),
+            Err(plexspaces_common::RequestContextError::NamespaceNotAllowed)
+        ));
     }
 
     async fn alarm_host(wake: Option<Arc<tokio::sync::Notify>>) -> HostFunctions {
@@ -1786,9 +1843,10 @@ mod tests {
 
     #[tokio::test]
     async fn http_fetch_checks_the_declared_links_before_anything_else() {
-        let undeclared = HostFunctions::new().with_allowed_service_links(
-            ["declared".to_string()].into_iter().collect(),
-        );
+        let undeclared = HostFunctions::new().with_grant(AppGrant {
+            allowed_service_links: ["declared".to_string()].into_iter().collect(),
+            ..Default::default()
+        });
         // No outbound client is configured, yet the undeclared link is what is reported.
         let error = undeclared
             .http_fetch("other", "GET", "/", HttpFetchRequest::default())
@@ -1831,7 +1889,7 @@ mod tests {
             })
         }
 
-        fn link_allows_tenant(&self, link_name: &str, tenant_id: &str) -> bool {
+        async fn link_allows_tenant(&self, link_name: &str, tenant_id: &str) -> bool {
             link_name != "restricted" || tenant_id == "acme"
         }
     }
@@ -1839,9 +1897,12 @@ mod tests {
     fn host_of(tenant: &str) -> HostFunctions {
         let mut host = HostFunctions::new()
             .with_tenant(tenant.to_string(), "ns".to_string())
-            .with_allowed_service_links(
-                ["restricted".to_string(), "open".to_string()].into_iter().collect(),
-            );
+            .with_grant(AppGrant {
+                allowed_service_links: ["restricted".to_string(), "open".to_string()]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            });
         host.outbound_http_client = Some(Arc::new(AclClient));
         host
     }

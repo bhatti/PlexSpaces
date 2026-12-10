@@ -7,47 +7,22 @@
 
 use plexspaces_proto::ActorServiceClient;
 use std::path::PathBuf;
-use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU16, Ordering};
+use tokio::process::{Child, Command};
 use tonic::transport::Channel;
 
-/// Global atomic counter to assign unique base ports across concurrent tests.
-/// Starts at 19001 and increments by 10 per harness (room for 10 nodes per test).
-static NEXT_BASE_PORT: AtomicU16 = AtomicU16::new(19001);
-
-/// Locate node_runner binary (next to test binary in target/debug or target/debug/deps).
-fn find_node_runner_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    // Current exe is e.g. target/debug/deps/integration_tests-<hash> or target/debug/integration_tests-<hash>
-    let current_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {}", e))?;
-    let target_debug = current_exe
-        .parent()
-        .and_then(|p| {
-            if p.file_name().and_then(|n| n.to_str()) == Some("deps") {
-                p.parent()
-            } else {
-                Some(p)
-            }
-        })
-        .ok_or("cannot get target/debug from current exe")?;
-    let exe_name = format!("node_runner{}", std::env::consts::EXE_SUFFIX);
-    let candidate = target_debug.join(&exe_name);
-    if candidate.exists() {
-        return Ok(candidate);
-    }
-    // Fallback: workspace root relative (e.g. cwd when running from repo root)
-    for rel in ["target/debug", "../../target/debug"] {
-        let p = std::path::Path::new(rel).join(&exe_name);
-        if p.exists() {
-            return Ok(p.canonicalize().unwrap_or_else(|_| p));
-        }
-    }
-    Err("node_runner binary not found. Run 'cargo build --bin node_runner -p plexspaces-services' first (or 'make build' with binaries).".into())
+/// The `node_runner` binary Cargo built for this test run.
+///
+/// Design decision: the path comes from `CARGO_BIN_EXE_node_runner`, set at compile time, so
+/// Cargo builds the binary before the test and the harness can never run a stale one found by a
+/// directory search. The test target requires the `test-support` feature (see Cargo.toml), which
+/// `node_runner` needs; there is no runtime fallback and nothing to skip.
+fn node_runner_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_node_runner"))
 }
 
 /// Test harness that manages multiple node processes
 pub struct TestHarness {
     nodes: Vec<NodeProcess>,
-    base_port: u16,
     disable_auth: bool,
 }
 
@@ -55,27 +30,23 @@ pub struct TestHarness {
 pub struct NodeProcess {
     pub node_id: String,
     pub port: u16,
-    pub process: Child,
+    pub process: ChildGuard,
     pub client: ActorServiceClient<Channel>,
 }
 
 impl TestHarness {
-    /// Create a new test harness with a unique base port to avoid conflicts between concurrent tests.
+    /// Create a new test harness. Each node gets a port reserved from the operating system.
     pub fn new() -> Self {
-        let base_port = NEXT_BASE_PORT.fetch_add(10, Ordering::Relaxed);
         TestHarness {
             nodes: vec![],
-            base_port,
             disable_auth: false,
         }
     }
 
     /// Create a test harness with authentication disabled for testing.
     pub fn new_with_auth_disabled() -> Self {
-        let base_port = NEXT_BASE_PORT.fetch_add(10, Ordering::Relaxed);
         TestHarness {
             nodes: vec![],
-            base_port,
             disable_auth: true,
         }
     }
@@ -91,33 +62,42 @@ impl TestHarness {
         &mut self,
         node_id: &str,
     ) -> Result<&NodeProcess, Box<dyn std::error::Error>> {
-        let port = self.base_port + self.nodes.len() as u16;
+        let port = plexspaces_test_utils::net::reserve_free_port();
 
         println!("Spawning node {} on port {}...", node_id, port);
 
-        // Find node_runner binary: same target/debug as this test binary (workspace or package target)
-        let binary_path = find_node_runner_binary()?;
+        let binary_path = node_runner_binary();
 
         println!("Using node_runner at: {}", binary_path.display());
 
         // Spawn node_runner binary
         let mut cmd = Command::new(&binary_path);
         cmd.arg(node_id).arg(port.to_string());
+        // A panicking test or a dropped future still ends the child (see `ChildGuard`).
+        cmd.kill_on_drop(true);
         if self.disable_auth {
             cmd.env("PLEXSPACES_DISABLE_AUTH", "1");
         }
-        let process = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn node_runner: {}", e))?;
+        let mut process = ChildGuard(
+            cmd.spawn()
+                .map_err(|e| format!("Failed to spawn node_runner: {}", e))?,
+        );
 
         let addr = format!("http://127.0.0.1:{}", port);
-        if !plexspaces_test_utils::net::wait_until_listening(
+        // The guard kills the child on every early return and when this future is dropped.
+        let listening = plexspaces_test_utils::net::wait_until_listening(
             ("127.0.0.1", port),
             plexspaces_test_utils::wait::HANG_GUARD,
-        )
-        .await
-        {
-            return Err(format!("Node {node_id} never listened on {addr}").into());
+        );
+        tokio::select! {
+            listening = listening => {
+                if !listening {
+                    return Err(format!("Node {node_id} never listened on {addr}").into());
+                }
+            }
+            exit = process.exited() => {
+                return Err(format!("Node {node_id} exited before it listened on {addr}: {exit:?}").into());
+            }
         }
         let client = ActorServiceClient::connect(addr.clone())
             .await
@@ -155,26 +135,59 @@ impl TestHarness {
                 node.node_id,
                 node.process.id()
             );
-            let _ = node.process.kill();
-            let _ = node.process.wait(); // Clean up zombie process
+            node.process.kill().await;
         }
         self.nodes.clear();
         println!("All nodes shut down");
     }
 }
 
-impl Drop for TestHarness {
-    fn drop(&mut self) {
-        // Ensure all processes are killed even if test panics
-        for node in &mut self.nodes {
-            let _ = node.process.kill();
-        }
+/// A `node_runner` child. It is spawned with `kill_on_drop`, so a panicking test, a cancelled
+/// spawn or an early return signals the child and tokio reaps it in the background; `kill` ends
+/// and reaps it synchronously for the tests that must observe the exit.
+pub struct ChildGuard(Child);
+
+impl ChildGuard {
+    /// The operating system process id, `None` once the child has been reaped.
+    pub fn id(&self) -> Option<u32> {
+        self.0.id()
+    }
+
+    /// Resolves with the exit status once the child has exited.
+    async fn exited(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.wait().await
+    }
+
+    /// Kills the child and waits until it is reaped.
+    pub async fn kill(&mut self) {
+        let _ = self.0.kill().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_child_that_exits_is_reported_with_its_status() {
+        let mut child = ChildGuard(Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap());
+
+        let status = child.exited().await.unwrap();
+
+        assert_eq!(status.code(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn killing_the_guard_ends_a_running_child_and_reaps_it() {
+        let mut child = ChildGuard(Command::new("sleep").arg("600").kill_on_drop(true).spawn().unwrap());
+        let pid = child.id().unwrap();
+
+        child.kill().await;
+
+        // A reaped child leaves no process behind, so signal 0 finds nothing.
+        let alive = std::process::Command::new("kill").args(["-0", &pid.to_string()]).output().unwrap().status.success();
+        assert!(!alive);
+    }
 
     #[tokio::test]
     async fn test_harness_spawn_and_shutdown() {

@@ -1,7 +1,9 @@
 export { PlexSpacesActor, WorkflowActor } from "./actor.js";
 export { decodeWitPayloadUtf8, encodeWitPayloadUtf8 } from "./wit-payload.js";
 export { actor, gen_server_actor, event_actor, fsm_actor, workflow_actor, handler, init_handler, run_handler, signal_handler, query_handler, getActorDefinition, } from "./decorators.js";
-export { Host, ProcessGroups, TupleSpace, Channel, Outbox, host, pgFirst, pgFirstOrThrow, ServiceHttpClient, ActorRef, getActorRef, RegistryObjectType } from "./host.js";
+export { Host, ProcessGroups, TupleSpace, Channel, Outbox, host, pgFirst, pgFirstOrThrow, ServiceHttpClient, EventLog, ActorRef, getActorRef, RegistryObjectType } from "./host.js";
+export { Durability } from "./durability.js";
+export type { ActorEvent, DurabilityImports, JournalEvent, JournalReadResponse } from "./durability.js";
 export type { ChannelMessage, DiscoverOptions, DiscoverPage, ObjectRegistration } from "./host.js";
 export { ActorRouter } from "./router.js";
 export { defaultRetryConfig, withRetry, type RetryConfig, } from "./workflow.js";

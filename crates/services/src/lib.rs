@@ -48,7 +48,7 @@ pub use plexspaces_actor::{
     apply_request_context_to_grpc_metadata, request_context_from_grpc_call,
     request_context_from_grpc_request,
 };
-pub use service_locator::{ServiceLocatorImpl, ServiceStorage};
+pub use service_locator::ServiceLocatorImpl;
 // ActorFactory is now in core crate - use ServiceLocator methods directly:
 // Example: service_locator.get_actor_factory().await
 // Re-export Service trait from core
@@ -66,12 +66,14 @@ pub mod dashboard_service;
 #[cfg(feature = "firecracker")]
 pub mod firecracker_service;
 pub mod host_metrics;
+mod internal_failure;
 pub mod keyvalue_service;
 pub mod metrics_service;
 pub mod node_address;
 pub mod node_registry;
 pub mod node_service;
 pub mod object_registry_service;
+pub mod pool_service;
 pub mod process_group_service;
 pub mod service_link_service;
 pub mod system_service;

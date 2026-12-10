@@ -66,20 +66,15 @@ impl ApplicationManagerImpl {
         Some(Self::application_info(key, instance))
     }
 
-    fn application_info(
-        key: &AppKey,
-        instance: &ApplicationInstance,
-    ) -> plexspaces_proto::application::v1::ApplicationInfo {
-        use plexspaces_proto::application::v1::ApplicationInfo;
-        use prost_types::Timestamp;
-
-        let name = key.name.as_str();
-
+    /// Maps the lifecycle state to the proto status. Owns the state-to-status table.
+    fn proto_status(
+        state: &ApplicationState,
+    ) -> plexspaces_proto::application::v1::ApplicationStatus {
         // Convert ApplicationState to ApplicationStatus
         // Note: Applications are considered "Active" (Running) when created since we haven't implemented activate/deactivate
         // Once an application is registered, it's in active state
         use plexspaces_proto::application::v1::ApplicationStatus as ProtoApplicationStatus;
-        let status = match instance.state {
+        match state {
             ApplicationState::ApplicationStateUnspecified => {
                 ProtoApplicationStatus::ApplicationStatusUnspecified
             }
@@ -101,7 +96,43 @@ impl ApplicationManagerImpl {
             ApplicationState::ApplicationStateFailed => {
                 ProtoApplicationStatus::ApplicationStatusFailed
             }
+        }
+    }
+
+    /// The reported metrics: stored ones with uptime recomputed from the monotonic clock, or
+    /// defaults built from the tracked counts.
+    fn info_metrics(
+        instance: &ApplicationInstance,
+    ) -> plexspaces_proto::application::v1::ApplicationMetrics {
+        let current_uptime = if let Some(started_at) = instance.started_at {
+            started_at.elapsed().as_secs()
+        } else {
+            instance.deployed_at.elapsed().unwrap_or_default().as_secs()
         };
+        match instance.metrics.clone() {
+            Some(mut m) => {
+                m.uptime_seconds = current_uptime;
+                m
+            }
+            None => Self::default_application_metrics(
+                instance.tracked_actor_count,
+                instance.tracked_supervisor_count,
+                current_uptime,
+            ),
+        }
+    }
+
+    /// Builds the proto info of one registered application.
+    fn application_info(
+        key: &AppKey,
+        instance: &ApplicationInstance,
+    ) -> plexspaces_proto::application::v1::ApplicationInfo {
+        use plexspaces_proto::application::v1::ApplicationInfo;
+        use prost_types::Timestamp;
+
+        let name = key.name.as_str();
+
+        let status = Self::proto_status(&instance.state);
 
         // Calculate deployed_at timestamp from wall-clock time
         let deployed_at = instance
@@ -113,29 +144,10 @@ impl ApplicationManagerImpl {
                 nanos: d.subsec_nanos() as i32,
             });
 
-        // Build metrics — always recompute uptime_seconds from monotonic clock
-        let current_uptime = if let Some(started_at) = instance.started_at {
-            started_at.elapsed().as_secs()
-        } else {
-            instance.deployed_at.elapsed().unwrap_or_default().as_secs()
-        };
-        let metrics = instance
-            .metrics
-            .clone()
-            .map(|mut m| {
-                m.uptime_seconds = current_uptime;
-                m
-            })
-            .or_else(|| {
-                Some(Self::default_application_metrics(
-                    instance.tracked_actor_count,
-                    instance.tracked_supervisor_count,
-                    current_uptime,
-                ))
-            });
+        let metrics = Some(Self::info_metrics(instance));
 
         ApplicationInfo {
-            application_id: instance.application_id.clone(),
+            application_id: name.to_string(),
             name: name.to_string(),
             tenant_id: key.tenant_id.clone(),
             version: instance.version.clone(),
@@ -158,7 +170,9 @@ impl ApplicationManagerTrait for ApplicationManagerImpl {
         ctx: &RequestContext,
         name: &str,
     ) -> Option<plexspaces_proto::v1::application::ApplicationState> {
-        let key = self.resolve_key(ctx, name).await;
+        // The namespace grant applies to every read, as `list_application_infos` applies it.
+        ctx.authorize_namespace(name).ok()?;
+        let key = Self::key(ctx, name);
         let apps = self.applications.read().await;
         apps.get(&key).map(|inst| inst.state.clone())
     }
@@ -172,6 +186,7 @@ impl ApplicationManagerTrait for ApplicationManagerImpl {
         let apps = self.applications.read().await;
         apps.keys()
             .filter(|key| key.tenant_id == tenant_id)
+            .filter(|key| ctx.authorize_namespace(&key.name).is_ok())
             .map(|key| key.name.clone())
             .collect()
     }
@@ -185,7 +200,8 @@ impl ApplicationManagerTrait for ApplicationManagerImpl {
         ctx: &RequestContext,
         name: &str,
     ) -> Option<plexspaces_proto::application::v1::ApplicationInfo> {
-        let key = self.resolve_key(ctx, name).await;
+        ctx.authorize_namespace(name).ok()?;
+        let key = Self::key(ctx, name);
         let info = self.get_application_info_impl(&key).await?;
         // The name comes from the caller, so it is never a label; the bounded scope is.
         let scope = self.scope(&key);
@@ -202,7 +218,8 @@ impl ApplicationManagerTrait for ApplicationManagerImpl {
         ctx: &RequestContext,
         name: &str,
     ) -> Option<plexspaces_proto::application::v1::ApplicationMetrics> {
-        let key = self.resolve_key(ctx, name).await;
+        ctx.authorize_namespace(name).ok()?;
+        let key = Self::key(ctx, name);
         self.get_application_info_impl(&key)
             .await
             .and_then(|info| info.metrics)
@@ -214,7 +231,7 @@ impl ApplicationManagerTrait for ApplicationManagerImpl {
         name: &str,
         metrics: plexspaces_proto::application::v1::ApplicationMetrics,
     ) -> Result<(), String> {
-        let key = self.resolve_key(ctx, name).await;
+        let key = Self::key(ctx, name);
         self.merge_metrics(ctx, &key.name, metrics)
             .await
             .map(|_| ())
@@ -224,8 +241,30 @@ impl ApplicationManagerTrait for ApplicationManagerImpl {
     async fn get_node_context(
         &self,
     ) -> Option<std::sync::Arc<dyn plexspaces_actor::ApplicationNode>> {
-        // The stored context is this crate's ApplicationNode, a distinct type from the core
-        // trait this method must return, so it cannot be handed out.
-        None
+        ApplicationManagerImpl::get_node_context(self).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plexspaces_proto::application::v1::ApplicationStatus as Status;
+
+    #[test]
+    fn every_lifecycle_state_maps_to_its_proto_status() {
+        let table = [
+            (ApplicationState::ApplicationStateUnspecified, Status::ApplicationStatusUnspecified),
+            // Created reads as running: a registered application is active by default.
+            (ApplicationState::ApplicationStateCreated, Status::ApplicationStatusRunning),
+            (ApplicationState::ApplicationStateStarting, Status::ApplicationStatusStarting),
+            (ApplicationState::ApplicationStateRunning, Status::ApplicationStatusRunning),
+            (ApplicationState::ApplicationStateStopping, Status::ApplicationStatusStopping),
+            (ApplicationState::ApplicationStateStopped, Status::ApplicationStatusStopped),
+            (ApplicationState::ApplicationStateFailed, Status::ApplicationStatusFailed),
+        ];
+
+        for (state, status) in table {
+            assert_eq!(ApplicationManagerImpl::proto_status(&state), status, "{state:?}");
+        }
     }
 }

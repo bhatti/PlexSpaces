@@ -23,8 +23,8 @@
 
 #[cfg(feature = "ddb-backend")]
 mod ddb_tests {
-    use plexspaces_blob::{BlobRepository, DynamoDBBlobRepository, ListFilters};
-    use plexspaces_common::test_helpers::dynamodb_local_available;
+    use plexspaces_blob::{BlobError, BlobRepository, DynamoDBBlobRepository, ListFilters};
+    use plexspaces_test_utils::service_guards::dynamodb_local_available;
     use plexspaces_common::{RequestContext, RequestContextExt};
     use plexspaces_proto::storage::v1::BlobMetadata;
     use prost_types::Timestamp;
@@ -41,8 +41,8 @@ mod ddb_tests {
 
     /// Helper to create DynamoDB repository for testing
     async fn create_ddb_repository() -> DynamoDBBlobRepository {
-        plexspaces_common::test_helpers::setup_aws_local_env();
-        let endpoint = plexspaces_common::test_helpers::get_dynamodb_endpoint();
+        plexspaces_test_utils::env::setup_aws_local_env();
+        let endpoint = plexspaces_test_utils::service_guards::get_dynamodb_endpoint();
 
         DynamoDBBlobRepository::new(
             "us-east-1".to_string(),
@@ -329,10 +329,17 @@ mod ddb_tests {
         assert_eq!(total, 3);
         let ids: Vec<_> = page.iter().map(|m| m.blob_id.as_str()).collect();
         assert_eq!(ids, ["blob-mid", "blob-old"]);
-        assert!(repo
+        let negative_offset = repo
             .list(&ctx, &ListFilters::default(), 2, -1)
             .await
-            .is_err());
+            .unwrap_err();
+        assert!(
+            matches!(
+                &negative_offset,
+                BlobError::InvalidInput(m) if m.starts_with("offset must be")
+            ),
+            "{negative_offset:?}"
+        );
     }
 
     #[tokio::test]

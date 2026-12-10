@@ -6,10 +6,10 @@
 // ListConnectedNodes (and from_registry placement) see it under that cluster.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use plexspaces_actor::{
-    GrpcConnectionManager, GrpcNodeTransportClient, InitializableServiceLocator, NodeRegistryTrait,
+    GrpcConnectionManager, GrpcNodeTransportClient, NodeRegistryTrait,
     ObjectRegistry as CoreObjectRegistry, ServiceLocator,
 };
 use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
@@ -17,7 +17,7 @@ use plexspaces_proto::node::v1::{
     node_service_client::NodeServiceClient, node_service_server::NodeServiceServer,
     ConnectNodesRequest, ListConnectedNodesRequest, NodeConfig, ReleaseSpec, SecurityConfig,
 };
-use plexspaces_services::node_registry::{NodeRegistry, NodeRegistryConfig};
+use plexspaces_services::node_registry::{NodeRegistry, NodeRegistryRuntimeConfig};
 use plexspaces_services::node_service::NodeServiceImpl;
 use plexspaces_services::ServiceLocatorImpl;
 use tokio::net::TcpListener;
@@ -49,14 +49,13 @@ async fn spawn_gossip_node(
     let object_registry: Arc<dyn CoreObjectRegistry> =
         Arc::new(ObjectRegistryImpl::new(object_repo));
 
-    let mut nr_config = NodeRegistryConfig::default();
+    let mut nr_config = NodeRegistryRuntimeConfig::default();
     nr_config.gossip_enabled = true;
     nr_config.swim_config.protocol_period = Duration::from_millis(20);
     nr_config.swim_config.probe_timeout = Duration::from_secs(2);
-    nr_config.swim_config.anti_entropy_interval = Duration::from_secs(3600);
 
     let node_registry = Arc::new(NodeRegistry::new(
-        object_registry,
+        object_registry.clone(),
         node_id.to_string(),
         local_http_addr.clone(),
         nr_config,
@@ -80,15 +79,19 @@ async fn spawn_gossip_node(
         .register_node_registry(node_registry.clone())
         .await;
 
-    let grpc_node = Arc::new(GrpcNodeTransportClient::new(
-        service_locator
-            .get_grpc_connection_manager()
-            .await
-            .expect("connection manager registered above"),
+    let connections = service_locator
+        .get_grpc_connection_manager()
+        .await
+        .expect("connection manager registered above");
+    let clients = Arc::new(plexspaces_actor::ClientsManager::new(
+        object_registry.clone(),
+        node_registry.clone(),
+        connections.clone(),
     ));
-    service_locator
-        .register_node_transport_client(grpc_node)
+    clients
+        .register_node_transport_client(Arc::new(GrpcNodeTransportClient::new(connections)))
         .await;
+    service_locator.register_clients_manager(clients).await;
 
     let node_config = NodeConfig {
         id: node_id.to_string(),
@@ -98,10 +101,7 @@ async fn spawn_gossip_node(
     };
     service_locator.register_node_config(node_config).await;
 
-    let host_metrics = Arc::new(plexspaces_services::host_metrics::HostMetricsSampler::new());
-    let process_sampler = Arc::new(std::sync::Mutex::new(
-        plexspaces_actor::ProcessResourceSampler::new().expect("current process"),
-    ));
+    let (host_metrics, process_sampler) = plexspaces_services::host_metrics::test_samplers();
     let node_service: NodeServiceImpl = if let Some(cluster) = release_cluster {
         let release = ReleaseSpec {
             name: "integration".into(),
@@ -121,7 +121,7 @@ async fn spawn_gossip_node(
             release,
             tokio::time::Instant::now(),
             host_metrics,
-            process_sampler,
+            process_sampler, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
         )
     } else {
         NodeServiceImpl::new(
@@ -129,7 +129,7 @@ async fn spawn_gossip_node(
             node_id.to_string(),
             tokio::time::Instant::now(),
             host_metrics,
-            process_sampler,
+            process_sampler, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
         )
     };
 
@@ -183,29 +183,33 @@ async fn swim_reconcile_stamps_local_cluster_when_peer_ping_omits_cluster_name(
 
     observer.node_registry.start_gossip_protocol();
 
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let mut ok = false;
-    while Instant::now() < deadline {
-        let list = client
-            .list_connected_nodes(Request::new(ListConnectedNodesRequest {
-                request_id: ulid::Ulid::new().to_string(),
-                cluster: "heat".into(),
-                page_size: 100,
-                page_token: String::new(),
-                include_health: false,
-            }))
-            .await?
-            .into_inner();
-
-        if list.nodes.iter().any(|n| {
-            n.node_id == "node-b"
-                && n.capabilities.get("cluster").map(String::as_str) == Some("heat")
-        }) {
-            ok = true;
-            break;
+    // Wake on membership changes instead of polling; the deadline only bounds a hang.
+    let mut changes = observer.node_registry.swim().subscribe_changes();
+    let ok = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let list = client
+                .list_connected_nodes(Request::new(ListConnectedNodesRequest {
+                    request_id: ulid::Ulid::new().to_string(),
+                    cluster: "heat".into(),
+                    page_size: 100,
+                    page_token: String::new(),
+                    include_health: false,
+                }))
+                .await?
+                .into_inner();
+            if list.nodes.iter().any(|n| {
+                n.node_id == "node-b"
+                    && n.capabilities.get("cluster").map(String::as_str) == Some("heat")
+            }) {
+                return Ok::<bool, tonic::Status>(true);
+            }
+            if changes.changed().await.is_err() {
+                return Ok(false);
+            }
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
+    })
+    .await
+    .unwrap_or(Ok(false))?;
 
     assert!(
         ok,

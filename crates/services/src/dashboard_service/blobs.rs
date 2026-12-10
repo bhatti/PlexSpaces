@@ -65,23 +65,22 @@ impl DashboardServiceImpl {
             .await
             .ok_or_else(|| Status::unavailable("Blob service not available"))?;
 
-        let (offset, limit) = Self::page_window(req.page.as_ref());
-        let kind_filter = if req.kind.is_empty() {
-            None
-        } else {
-            Some(req.kind.as_str())
+        let (offset, limit) = Self::page_window(req.page.as_ref())?;
+        let filters = plexspaces_common::blob::ListFilters {
+            name_prefix: (!req.prefix.is_empty()).then(|| req.prefix.clone()),
+            kind: (!req.kind.is_empty()).then(|| req.kind.clone()),
+            ..Default::default()
         };
-
-        let (blobs, has_next) = blob_svc
-            .list_metadata(ctx, &req.prefix, kind_filter, offset, limit)
+        let (blobs, total) = blob_svc
+            .list_blobs(ctx, &filters, limit as i64, offset as i64)
             .await
             .map_err(|e| Self::local_failure("Blob list", &e))?;
+        let has_next = has_next_page(offset as i64, blobs.len(), total);
 
-        // The store pages with a look-ahead and does not count its blobs: the total is unknown.
         let page_response = plexspaces_proto::common::v1::PageResponse {
             request_id: ulid::Ulid::new().to_string(),
-            total_size: 0,
-            total_size_known: false,
+            total_size: i32::try_from(total).unwrap_or(i32::MAX),
+            total_size_known: true,
             offset: offset as i32,
             limit: limit as i32,
             has_next,
@@ -108,7 +107,7 @@ impl DashboardServiceImpl {
             .await?;
         let mut client =
             plexspaces_actor::grpc_client!(plexspaces_proto::storage::v1::blob_service_client::BlobServiceClient, channel);
-        let (offset, limit) = Self::page_window(req.page.as_ref());
+        let (offset, limit) = Self::page_window(req.page.as_ref())?;
         let list_req = plexspaces_proto::storage::v1::ListBlobsRequest {
             name_prefix: req.prefix,
             kind: req.kind,
@@ -169,7 +168,7 @@ impl DashboardServiceImpl {
                 ctx,
                 &req.blob_id,
                 "GET",
-                std::time::Duration::from_secs(3600),
+                chrono::Duration::seconds(3600),
             )
             .await
         {
@@ -255,5 +254,23 @@ impl DashboardServiceImpl {
                 }))
             }
         }
+    }
+}
+
+/// Whether rows follow a page of `len` rows that starts at `offset`, out of `total`.
+fn has_next_page(offset: i64, len: usize, total: i64) -> bool {
+    offset.saturating_add(len as i64) < total
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::has_next_page;
+
+    #[test]
+    fn a_page_has_a_next_one_only_while_rows_remain_after_it() {
+        assert!(has_next_page(0, 2, 3));
+        assert!(!has_next_page(0, 3, 3));
+        assert!(!has_next_page(2, 1, 3));
+        assert!(!has_next_page(5, 0, 3), "an offset past the end is an empty last page");
     }
 }

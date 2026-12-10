@@ -64,12 +64,13 @@ pub use actor_id::{
     wasm_root_supervisor_actor_type_from_application_name,
     wasm_worker_actor_type_from_application_name, ActorId, ActorIdError,
 };
-pub use actor_ref::ActorRef;
-pub use actor_service::{ActorFactory, ActorService};
+pub use actor_ref::SpawnedActorRef;
+pub use actor_service::{ActorFactory, ActorFactoryError, ActorSendError, ActorService};
 pub use actor_state_checker::ActorStateChecker;
 pub use actor_state_handle::ActorStateHandle;
-pub use blob_service::BlobServiceTrait;
-pub use channel_service::{ChannelService, MessageStream, ProcessGroupService};
+pub use blob_service::{BlobServiceError, BlobServiceTrait};
+pub use channel_service::{ProcessGroupService, PublishOutcome};
+pub use plexspaces_common::channel_service::{ChannelService, ChannelServiceError, MessageStream};
 pub use elastic_pool::{ElasticPoolService, PoolServiceError};
 pub use health::{
     run_health_check, HealthCheckContext, HealthCheckError, HealthCheckResult, HealthChecker,
@@ -78,7 +79,10 @@ pub use health::{
 pub use idempotency_store::{
     IdempotencyClaim, IdempotencyError, IdempotencyResult, IdempotencyStatus, IdempotencyStore,
 };
-pub use journal_storage::{JournalError, JournalResult, JournalStorage};
+pub use journal_storage::{
+    CheckpointStore, EventStore, JournalEntryStore, JournalError, JournalResult, JournalStorage,
+    ReminderStore, ScopedPurge,
+};
 pub use message_sender::MessageSender;
 pub use metrics::{MetricScopeAdmission, MetricsServiceAccess, NoMetricScopes};
 pub use node_connectivity::{ConnectNodesResult, NodeConnectivity};
@@ -86,7 +90,8 @@ pub use node_shutdown::NodeShutdown;
 pub use discover_cursor::{DiscoverCursor, ObjectKey, MAX_KEY_FIELD_LEN, MAX_TOKEN_LEN};
 pub use discover_page::{DiscoverPage, DiscoverQuery, InvalidDiscoverRequest};
 pub use object_registry::{
-    HeartbeatFailureOutcome, ObjectRegistration, ObjectRegistry, RegisterResult, StaleObservation,
+    HeartbeatFailureOutcome, ObjectRegistration, ObjectRegistry, RegisterResult,
+    StaleObservation,
 };
 pub use outbound_http::{
     HttpHeader, OutboundHttpClient, OutboundHttpClientError, OutboundHttpRequest,
@@ -95,7 +100,8 @@ pub use outbound_http::{
 pub use process_group_error::ProcessGroupError;
 pub use service_link_access::ServiceLinkAccess;
 pub use side_effect::{
-    SideEffectError, SideEffectOp, SideEffectOpError, SideEffectRecorder,
+    SideEffectClaim, SideEffectError, SideEffectOp, SideEffectOpError, SideEffectRecorder,
+    SideEffectStep,
 };
 pub use transport_client::{ActorTransportClient, NodeTransportClient};
 pub use plexspaces_tuplespace::{TupleSpaceFactory, TupleSpaceProvider};

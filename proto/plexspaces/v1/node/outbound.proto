@@ -14,10 +14,10 @@ import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/empty.proto";
 import "plexspaces/prv/circuitbreaker/circuitbreaker.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
 
 // Wire transport for an external service link (HTTP implemented first; GRPC/CHANNEL reserved).
 enum OutboundTransport {

@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: all hygiene build build-fast build-fast-minimal build-cli build-cli-release build-sdks build-examples build-wasm run-examples test test-fast test-bench test-filter test-package test-examples test-wasm clean clean-examples clean-all proto proto-build proto-buf proto-python proto-typescript proto-go proto-polyglot proto-install-deps fmt fmt-rust fmt-proto fmt-paths fmt-check lint doc install-tools coverage coverage-report test-coverage check-coverage coverage-crate bench help check load-test load-test-build load-test-baseline ci
+.PHONY: all hygiene build build-fast build-fast-minimal build-cli build-cli-release build-sdks build-examples build-wasm run-examples test test-fast test-bench test-filter test-package test-examples test-wasm clean clean-examples clean-all proto proto-buf proto-python proto-typescript proto-go proto-polyglot proto-install-deps fmt fmt-rust fmt-proto fmt-paths fmt-check lint doc install-tools coverage coverage-report test-coverage check-coverage coverage-crate bench help check load-test load-test-build load-test-baseline ci quick test-byzantine test-crate install-openapi-tools release run-workspace-examples run-standalone-examples run-all-standalone-examples test-integration test-e2e test-e2e-sql test-e2e-quick test-e2e-coverage lint-rust lint-proto proto-breaking proto-openapi doc-open clean-target watch audit new-crate pre-commit run-example setup update-deps check-deps check-licenses sbom profile validate init-hooks stats wasm test-all-examples wasm-check docker-build docker-build-firecracker docker-build-sqlite docker-build-postgres docker-build-hybrid docker-build-wasm docker-build-all docker-push docker-compose-up docker-compose-down docker-compose-logs docker-compose-restart docker-compose-aws-local-up docker-compose-aws-local-down docker-compose-aws-local-logs docker-compose-aws-local-restart test-aws-local k8s-deploy k8s-undeploy k8s-status k8s-logs logs health metrics backup restore gen-certs gen-certs-force
 
 # Variables
 CARGO = cargo
@@ -38,8 +38,8 @@ VENV_PATH ?= $(HOME)/venv
 all: proto build build-examples test test-examples hygiene
 
 # Hygiene gate (scripts/hygiene-check.sh). Blocks (non-zero exit) on new-without-auth, spdx,
-# allow-no-reason, eprintln and doc-links; only REPORTS the counts of fn-length, test-time,
-# bare-is-err and removed-names, which become blocking one by one as their backlogs clear (move
+# allow-no-reason, eprintln, doc-links and bare-is-err; only REPORTS the counts of fn-length,
+# test-time and removed-names, which become blocking one by one as their backlogs clear (move
 # the check into BLOCKING_CHECKS in the script). The fixture self-test runs first, so a broken
 # check cannot pass the gate by finding nothing.
 hygiene:
@@ -59,7 +59,6 @@ help:
 	@echo "  make proto-python         - Generate Python models (buf + betterproto)"
 	@echo "  make proto-typescript     - Generate TypeScript models (buf + ts-proto)"
 	@echo "  make proto-go             - Generate Go models (buf + protoc-gen-go)"
-	@echo "  make proto-build          - Generate proto using tonic-build (no external deps)"
 	@echo "  make build            - cargo build --workspace --all-targets + SDKs (linked artifacts)"
 	@echo "  make build-fast       - check --workspace --all-targets + SDKs; optional link plexspaces CLI (CARGO_BUILD_FAST_CLI=0 to skip)"
 	@echo "  make build-fast-minimal - cargo check --workspace only + SDKs (skip tests/benches/examples)"
@@ -81,14 +80,15 @@ help:
 	@echo "  make test-package PACKAGE='name' - Run tests for specific package (ignored tests included, benchmarks excluded)"
 	@echo "  make test-bench       - Run ONLY the benchmark tests (bench_*, ignored with reason 'benchmark'); PACKAGE='name' to narrow, e.g. make test-bench PACKAGE=plexspaces-actor"
 	@echo "  make test-examples    - Run all example tests"
-	@echo "  make hygiene          - Hygiene gate: blocks on new-without-auth/spdx/allow-no-reason/eprintln/doc-links, reports the rest"
+	@echo "  make hygiene          - Hygiene gate: blocks on new-without-auth/spdx/allow-no-reason/eprintln/doc-links/bare-is-err, reports the rest"
 	@echo "  make test-wasm        - Compile-check the Rust WASM example apps (runtime tests: each app's test.sh)"
 	@echo "  make test-all-examples - Run all example tests (inc. WASM)"
-	@echo "  make test-quick       - Run quick unit tests (dev loop)"
 	@echo "  make test-e2e         - Run comprehensive E2E tests"
 	@echo "  make test-e2e-quick   - Run E2E tests (quick mode)"
 	@echo "  make test-e2e-sql     - Run E2E tests with SQL backend"
 	@echo "  make test-byzantine   - Run Byzantine Generals tests"
+	@echo "  make quick            - Run the plexspaces-actor lib tests"
+	@echo "  make test-crate CRATE=<pkg> - Run the lib tests of one crate"
 	@echo "  make test-coverage    - Run tests with coverage report"
 	@echo "  make check-coverage   - Check 90% coverage requirement"
 	@echo ""
@@ -203,21 +203,9 @@ install-openapi-tools:
 	@echo "protoc-gen-openapiv2 installed at $$(go env GOPATH)/bin/protoc-gen-openapiv2"
 	@echo "Add to PATH: export PATH=\$$PATH:$$(go env GOPATH)/bin"
 
-# Generate code from proto files (using tonic-build via cargo)
-# This is the RECOMMENDED approach. It relies on build.rs.
-# NOTE: proto-vendor removed as it was causing issues - use committed generated files
-proto-build:
-	@echo "Generating proto files using tonic-build (build.rs)..."
-	@echo "  → Cleaning old generated files"
-	@rm -rf crates/proto/src/generated
-	@echo "  → Running cargo build for proto crate (triggers build.rs)"
-	@$(CARGO) build -p plexspaces-proto
-	@echo "Proto generation complete! ✓"
-	@echo "Generated files: $$(ls -1 crates/proto/src/generated/*.rs 2>/dev/null | wc -l) Rust files"
-
 # Generate code from proto files (using buf)
-# NOTE: build.rs handles Copy trait removal, but only runs during cargo build
-# So we need to trigger it after buf generate to remove Copy attributes
+# scripts/postprocess-proto.sh edits the generated files once after buf generate;
+# crates/proto/build.rs only verifies that step ran.
 proto-buf:
 	@echo "Linting proto files..."
 	@if [ -z "$$BUF_LINT_SKIP" ]; then \
@@ -236,10 +224,12 @@ proto-buf:
 	fi
 	@echo "Exporting the proto descriptor set (read by the namespace guard test)..."
 	@$(BUF) build --exclude-source-info -o crates/proto/src/generated/descriptor.bin
-	@echo "Post-processing: Running cargo build to trigger build.rs (removes Copy traits)..."
-	@$(CARGO) build -p plexspaces-proto > /dev/null 2>&1 || $(CARGO) build -p plexspaces-proto 2>&1 | tail -5
+	@echo "Post-processing generated code (Copy derives, tonic feature gates)..."
+	@bash scripts/postprocess-proto.sh crates/proto/src/generated
+	@echo "Verifying the generated crate compiles..."
+	@$(CARGO) check -p plexspaces-proto
 	@echo "Proto generation complete! ✓"
-	@echo "Generated files: $$(ls -1 crates/proto/src/generated/*.rs 2>/dev/null | wc -l) Rust files"
+	@echo "Generated files: $$(find crates/proto/src/generated -name '*.rs' 2>/dev/null | wc -l | tr -d ' ') Rust files"
 
 # ── Proto generation ─────────────────────────────────────────────────────────
 # Single entry point: `make proto` generates ALL languages (Rust + Python + TypeScript + Go).
@@ -326,10 +316,11 @@ proto-go:
 		exit 1; \
 	fi
 	@PATH="$(PATH):$$(go env GOPATH 2>/dev/null)/bin" $(BUF) generate proto --template buf.gen.go.yaml \
-		--path proto/plexspaces/v1/common.proto \
+		--path proto/plexspaces/v1/common/common.proto \
 		--path proto/plexspaces/v1/actors/actor_runtime.proto \
 		--path proto/plexspaces/v1/workflow/workflow.proto \
 		--path proto/plexspaces/v1/application/application.proto \
+		--path proto/plexspaces/v1/transport/websocket.proto \
 		--include-imports
 	@cd sdks/go && go mod tidy > /dev/null 2>&1 || true
 	@echo "  ✓ Go: $$(find sdks/go/plexspaces/proto -name '*.go' 2>/dev/null | wc -l | tr -d ' ') files → sdks/go/plexspaces/proto/"
@@ -1115,17 +1106,7 @@ test-e2e-coverage:
 # Run Byzantine Generals tests
 test-byzantine:
 	@echo "Running Byzantine Generals tests..."
-	@cd examples/byzantine && cargo test --no-fail-fast
-
-# Run Byzantine Generals with distributed TupleSpace
-test-byzantine-distributed:
-	@echo "Running Byzantine Generals distributed tests..."
-	@cd examples/byzantine && cargo test --test distributed_tuplespace_test --no-fail-fast
-
-# Run quick unit tests only (for dev loop)
-test-quick:
-	@echo "Running quick tests..."
-	@./scripts/test_quick.sh
+	@cd examples/rust/embedded/byzantine && cargo test --no-fail-fast
 
 # Load test targets
 load-test-build:
@@ -1375,7 +1356,8 @@ profile:
 	@CARGO_PROFILE_RELEASE_DEBUG=true $(CARGO) run --release --example benchmark
 
 # Quick test for development
-quick: fmt build test-crate CRATE=actor
+quick:
+	@$(MAKE) test-crate CRATE=plexspaces-actor
 	@echo "Quick test complete!"
 
 # Full validation before push

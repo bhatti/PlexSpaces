@@ -33,7 +33,7 @@
 #[cfg(test)]
 mod tests {
     use plexspaces_proto::v1::journaling::Checkpoint;
-    use plexspaces_service_traits::JournalStorage;
+    use plexspaces_service_traits::CheckpointStore;
     use plexspaces_actor::ActorId;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_common::{RequestContext, RequestContextExt};
@@ -161,7 +161,6 @@ mod tests {
             .get_latest_checkpoint(&test_ctx(), &canonical_actor_id("nonexistent-actor"))
             .await;
 
-        assert!(result.is_err());
         match result {
             Err(plexspaces_service_traits::JournalError::CheckpointNotFound(_)) => {
                 // Expected error
@@ -256,7 +255,10 @@ mod tests {
 
         // A tenant that never saved sees nothing.
         let tenant_c = RequestContext::new_without_auth("tenant-c".to_string(), "default".to_string());
-        assert!(storage.get_latest_checkpoint(&tenant_c, &actor_id).await.is_err());
+        assert!(matches!(
+            storage.get_latest_checkpoint(&tenant_c, &actor_id).await,
+            Err(plexspaces_service_traits::JournalError::CheckpointNotFound(id)) if id == actor_id
+        ));
     }
 
     /// Test: State schema versioning
@@ -354,7 +356,7 @@ mod tests {
 #[cfg(test)]
 mod restart_scenario_tests {
     use plexspaces_proto::v1::journaling::Checkpoint;
-    use plexspaces_service_traits::JournalStorage;
+    use plexspaces_service_traits::CheckpointStore;
     use plexspaces_actor::ActorId;
     use plexspaces_journaling::sql::SqliteJournalStorage;
     use plexspaces_common::{RequestContext, RequestContextExt};
@@ -390,8 +392,12 @@ mod restart_scenario_tests {
         // Simulate actor init - no checkpoint exists
         let init_result = storage.get_latest_checkpoint(&test_ctx(), &actor_id).await;
         assert!(
-            init_result.is_err(),
-            "Should have no checkpoint on first run"
+            matches!(
+                &init_result,
+                Err(plexspaces_service_traits::JournalError::CheckpointNotFound(id))
+                    if *id == actor_id
+            ),
+            "Should have no checkpoint on first run: {init_result:?}"
         );
 
         // Simulate operations: deposit $1000, withdraw $200

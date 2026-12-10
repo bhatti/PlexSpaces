@@ -50,7 +50,7 @@ fn registration(
 async fn attached_facet() -> TimerFacet {
     let mut facet = TimerFacet::new(serde_json::json!({}), 75, Arc::new(MockActorService));
     facet
-        .on_attach("actor-1", serde_json::json!({}))
+        .on_attach("actor-1", serde_json::json!({"_tenant_id": "t1", "_namespace": "ns1"}))
         .await
         .unwrap();
     facet
@@ -195,7 +195,11 @@ async fn periodic_timer_fires_repeatedly_until_unregistered() {
 
     facet.unregister_timer("tick").await.unwrap();
     tokio::time::advance(Duration::from_secs(10)).await;
-    assert!(received.try_recv().is_err(), "unregistered timer must not fire");
+    assert_eq!(
+        received.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
+        "unregistered timer must not fire"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -206,13 +210,21 @@ async fn register_once_waits_for_the_delay_then_fires_exactly_once() {
     tokio::task::yield_now().await;
 
     tokio::time::advance(Duration::from_secs(9)).await;
-    assert!(received.try_recv().is_err(), "must not fire before the delay");
+    assert_eq!(
+        received.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
+        "must not fire before the delay"
+    );
 
     tokio::time::advance(Duration::from_secs(1)).await;
     received.recv().await.unwrap();
 
     tokio::time::advance(Duration::from_secs(600)).await;
-    assert!(received.try_recv().is_err(), "one-shot fires once");
+    assert_eq!(
+        received.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
+        "one-shot fires once"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -222,7 +234,11 @@ async fn register_periodic_first_fires_after_one_interval() {
     tokio::task::yield_now().await;
 
     tokio::time::advance(Duration::from_secs(4)).await;
-    assert!(received.try_recv().is_err(), "must not fire at registration");
+    assert_eq!(
+        received.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
+        "must not fire at registration"
+    );
 
     tokio::time::advance(Duration::from_secs(1)).await;
     received.recv().await.unwrap();
@@ -265,7 +281,11 @@ async fn detach_and_exit_cancel_pending_timers() {
     facet.on_detach("actor-1").await.unwrap();
 
     tokio::time::advance(Duration::from_secs(120)).await;
-    assert!(received.try_recv().is_err(), "cancelled timers must not fire");
+    assert_eq!(
+        received.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
+        "cancelled timers must not fire"
+    );
 }
 
 #[tokio::test]

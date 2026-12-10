@@ -29,9 +29,6 @@ mod tests {
         add, assert_sum, instantiate, load_calculator,
     };
 
-    /// Pooling is enabled so the concurrent-instantiation limit is actually reachable.
-    const POOLING: bool = true;
-
     /// Runs `add(a, b)` for every pair concurrently on one actor and checks each reply.
     async fn assert_concurrent_adds(instance: &Arc<WasmInstance>, pairs: Vec<(u64, u64)>) {
         let handles: Vec<_> = pairs
@@ -59,7 +56,7 @@ mod tests {
     async fn test_concurrent_messages_same_actor() {
         let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
         let module = load_calculator(&runtime).await;
-        let instance = instantiate(&runtime, module, "test-actor-1", POOLING).await;
+        let instance = instantiate(&runtime, module, "test-actor-1").await;
 
         let pairs: Vec<(u64, u64)> = (0..20).map(|i| (i, i + 1)).collect();
         assert_concurrent_adds(&instance, pairs).await;
@@ -78,7 +75,7 @@ mod tests {
         let mut instances = Vec::new();
         for i in 0..5 {
             let name = format!("test-actor-{i}");
-            instances.push(instantiate(&runtime, module.clone(), &name, POOLING).await);
+            instances.push(instantiate(&runtime, module.clone(), &name).await);
         }
 
         // Two messages per actor, all actors in flight together; operands differ per actor so a
@@ -98,16 +95,41 @@ mod tests {
     /// Test: Re-instantiation lock prevents Wasmtime concurrent limit errors
     ///
     /// This test verifies that even with many concurrent messages to the same actor,
-    /// we don't hit Wasmtime's concurrent instantiation limit (default: 10 per memory stripe).
+    /// we stay within the runtime's instantiation cap (default 7).
     #[tokio::test(flavor = "multi_thread")]
     async fn test_reinstantiation_lock_prevents_concurrent_limit() {
         let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
         let module = load_calculator(&runtime).await;
-        let instance = instantiate(&runtime, module, "test-actor-lock", POOLING).await;
+        let instance = instantiate(&runtime, module, "test-actor-lock").await;
 
-        // 50 concurrent calls exceed max_pooled_instances (10); none may answer an error.
+        // 50 concurrent calls exceed the instantiation cap (7); none may answer an error.
         let pairs: Vec<(u64, u64)> = (0..50).map(|i| (i, i + 1)).collect();
         assert_concurrent_adds(&instance, pairs).await;
+    }
+
+    /// Test: with a cap of one, many actors still activate and re-instantiate to completion
+    ///
+    /// The permit covers only the instantiate call, so a guest `init()` or a queued message never
+    /// waits on a permit its own actor holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cap_of_one_still_completes_every_actor_and_message() {
+        use plexspaces_wasm_runtime::WasmConfig;
+        let runtime = WasmRuntime::with_config(WasmConfig {
+            max_concurrent_instantiations: Some(1),
+            ..Default::default()
+        })
+        .await
+        .expect("Failed to create runtime");
+        let module = load_calculator(&runtime).await;
+
+        let mut actors = Vec::new();
+        for i in 0..4 {
+            actors.push(instantiate(&runtime, module.clone(), &format!("capped-{i}")).await);
+        }
+        for instance in &actors {
+            let pairs: Vec<(u64, u64)> = (0..5).map(|i| (i, i + 1)).collect();
+            assert_concurrent_adds(instance, pairs).await;
+        }
     }
 
     /// Test: every response matches its own request despite concurrent arrival
@@ -117,7 +139,7 @@ mod tests {
     async fn test_each_concurrent_response_matches_its_own_request() {
         let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
         let module = load_calculator(&runtime).await;
-        let instance = instantiate(&runtime, module, "test-actor-order", POOLING).await;
+        let instance = instantiate(&runtime, module, "test-actor-order").await;
 
         let pairs: Vec<(u64, u64)> = (0..10).map(|i| (i, 1000 + i)).collect();
         assert_concurrent_adds(&instance, pairs).await;

@@ -446,7 +446,9 @@ mod tests {
     #[tokio::test]
     async fn test_process_groups_impl_create_join_leave() {
         // ARRANGE
-        let actor_id = ActorId::new("test-actor", "wasm", "default", "test-node").unwrap();
+        // The actor lives in the namespace of the host's deployed-code context, which only
+        // reaches its own namespace.
+        let actor_id = ActorId::new("test-actor", "wasm", "test", "test-node").unwrap();
         let host_functions = create_test_host_functions_with_services().await;
         let mut pg = ProcessGroupsImpl {
             actor_id: actor_id.clone(),
@@ -518,7 +520,7 @@ mod tests {
     #[tokio::test]
     async fn test_process_groups_impl_publish_to_group() {
         // ARRANGE
-        let actor_id = ActorId::new("test-actor", "wasm", "default", "test-node").unwrap();
+        let actor_id = ActorId::new("test-actor", "wasm", "test", "test-node").unwrap();
         let host_functions = create_test_host_functions_with_services().await;
         let mut pg = ProcessGroupsImpl {
             actor_id: actor_id.clone(),
@@ -826,8 +828,10 @@ mod tests {
             None, // elastic_pool_service
             None, // outbound_http_client
             None, // shared_timer_pool
-        ));
-        let ctx_leader = test_context("", "leader-election");
+        )
+        .with_tenant("test-tenant".to_string(), "leader-election".to_string())
+        );
+        let ctx_leader = test_context("test-tenant", "leader-election");
         let lock_key = "leader".to_string();
         let holder_term1 = "LeaderElection:leader-election-term1@test-node".to_string();
         let holder_term2 = "LeaderElection:leader-election-term2@test-node".to_string();
@@ -1106,6 +1110,25 @@ mod tests {
             decode_lookup_response(result.unwrap()).is_none(),
             "object should not be found after unregister"
         );
+    }
+
+    #[tokio::test]
+    async fn a_guest_registration_cannot_carry_the_canonical_id_of_a_foreign_namespace() {
+        let actor_id = ActorId::new("test-actor", "wasm", "default", "test-node").unwrap();
+        let host_functions = create_test_host_functions_with_services().await;
+        let mut registry = RegistryImpl { actor_id, host_functions };
+        let actor_type = plexspaces_proto::object_registry::v1::ObjectType::ObjectTypeActor as i32;
+        let register = |object_id: &str| {
+            encode_register_request(object_id, actor_type, "http://test:8000", "", vec![], vec![])
+        };
+
+        // A canonical id names its namespace; a plain id names none.
+        let own = ActorId::new("worker", "wasm", "test", "test-node").unwrap().to_string();
+        let foreign = ActorId::new("worker", "wasm", "other", "test-node").unwrap().to_string();
+        registry.register(register(&own)).await.unwrap();
+        registry.register(register("plain-id")).await.unwrap();
+        let denied = registry.register(register(&foreign)).await.unwrap_err();
+        assert!(denied.contains(plexspaces_common::NAMESPACE_NOT_ALLOWED_MESSAGE), "{denied:?}");
     }
 
     #[tokio::test]

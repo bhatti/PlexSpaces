@@ -160,7 +160,6 @@ async fn test_get_facet_not_found() {
     let ctx = test_ctx();
 
     let result = manager.get_facet(&ctx, &test_actor_id("nonexistent")).await;
-    assert!(result.is_err());
     match result.unwrap_err() {
         VirtualActorError::ActorNotFound(_) => {}
         _ => panic!("Expected ActorNotFound error"),
@@ -196,7 +195,6 @@ async fn test_get_facet_type_level_registration() {
     // get_facet() should fail for type-level registrations — no facet instance exists yet,
     // only type-level config. The registry returns ActorNotFound (not ActivationFailed).
     let result = manager.get_facet(&ctx, &actor_id).await;
-    assert!(result.is_err());
     match result.unwrap_err() {
         VirtualActorError::ActorNotFound(_) => {}
         _ => panic!(
@@ -236,7 +234,6 @@ async fn test_mark_activated_not_virtual() {
     let actor_id = ActorId::new("not-virtual", "gen_server", "namespace", "node-1").unwrap();
 
     let result = manager.mark_activated(&ctx, &actor_id).await;
-    assert!(result.is_err());
     match result.unwrap_err() {
         VirtualActorError::ActorNotFound(_) => {}
         _ => panic!("Expected ActorNotFound error"),

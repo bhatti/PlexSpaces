@@ -140,7 +140,6 @@ package mailboxv1
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
-	v1 "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1"
 	channel "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/channel"
 	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
@@ -472,7 +471,7 @@ type MailboxConfig struct {
 	// Override via env: PLEXSPACES_MAILBOX_MAX_CAPACITY
 	MaxCapacity uint32 `protobuf:"varint,3,opt,name=max_capacity,json=maxCapacity,proto3" json:"max_capacity,omitempty"`
 	// Backpressure strategy when queue is full
-	BackpressureStrategy v1.BackpressureStrategy `protobuf:"varint,4,opt,name=backpressure_strategy,json=backpressureStrategy,proto3,enum=plexspaces.common.v1.BackpressureStrategy" json:"backpressure_strategy,omitempty"`
+	BackpressureStrategy common.BackpressureStrategy `protobuf:"varint,4,opt,name=backpressure_strategy,json=backpressureStrategy,proto3,enum=plexspaces.common.v1.BackpressureStrategy" json:"backpressure_strategy,omitempty"`
 	// How long (ms) to suggest callers wait before retrying after RESOURCE_EXHAUSTED.
 	// Sent in the `retry-after-ms` gRPC trailing metadata field.
 	// Default 0 → 100 ms. Override via env: PLEXSPACES_MAILBOX_RETRY_AFTER_MS
@@ -552,11 +551,11 @@ func (x *MailboxConfig) GetMaxCapacity() uint32 {
 	return 0
 }
 
-func (x *MailboxConfig) GetBackpressureStrategy() v1.BackpressureStrategy {
+func (x *MailboxConfig) GetBackpressureStrategy() common.BackpressureStrategy {
 	if x != nil {
 		return x.BackpressureStrategy
 	}
-	return v1.BackpressureStrategy(0)
+	return common.BackpressureStrategy(0)
 }
 
 func (x *MailboxConfig) GetRetryAfterMs() uint64 {
@@ -1165,7 +1164,7 @@ var File_plexspaces_v1_mailbox_mailbox_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_mailbox_mailbox_proto_rawDesc = "" +
 	"\n" +
-	"#plexspaces/v1/mailbox/mailbox.proto\x12\x15plexspaces.mailbox.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a#plexspaces/v1/channel/channel.proto\x1a\x1aplexspaces/v1/common.proto\x1a&plexspaces/v1/common/idempotency.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xac\t\n" +
+	"#plexspaces/v1/mailbox/mailbox.proto\x12\x15plexspaces.mailbox.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a#plexspaces/v1/channel/channel.proto\x1a!plexspaces/v1/common/common.proto\x1a&plexspaces/v1/common/idempotency.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xac\t\n" +
 	"\rMailboxConfig\x12J\n" +
 	"\fmailbox_type\x18\x01 \x01(\x0e2\".plexspaces.mailbox.v1.MailboxTypeB\x03\xe0A\x01R\vmailboxType\x12)\n" +
 	"\bcapacity\x18\x02 \x01(\rB\r\xe0A\x01\xbaH\a*\x05\x18\x80\xad\xe2\x04R\bcapacity\x120\n" +
@@ -1295,7 +1294,7 @@ var file_plexspaces_v1_mailbox_mailbox_proto_goTypes = []any{
 	(*ListMailboxesResponse)(nil),      // 11: plexspaces.mailbox.v1.ListMailboxesResponse
 	(*MailboxInfo)(nil),                // 12: plexspaces.mailbox.v1.MailboxInfo
 	nil,                                // 13: plexspaces.mailbox.v1.MailboxConfig.MetadataEntry
-	(v1.BackpressureStrategy)(0),       // 14: plexspaces.common.v1.BackpressureStrategy
+	(common.BackpressureStrategy)(0),   // 14: plexspaces.common.v1.BackpressureStrategy
 	(*durationpb.Duration)(nil),        // 15: google.protobuf.Duration
 	(channel.ChannelProvider)(0),       // 16: plexspaces.channel.v1.ChannelProvider
 	(*channel.ChannelConfig)(nil),      // 17: plexspaces.channel.v1.ChannelConfig

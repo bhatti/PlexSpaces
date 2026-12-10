@@ -84,6 +84,8 @@ pub struct ActorRegistry {
     /// This includes actors that are known to the system even when no live sender
     /// currently exists, such as passivated virtual actors retained for discovery.
     pub(super) registered_actor_entries: Arc<RwLock<HashSet<ScopedActorKey>>>,
+    /// Per-tenant cap on the inventory above (see `quota`).
+    pub(super) actor_quota: super::quota::TenantActorQuota,
     /// ActorService for routing messages to remote actors.
     /// Initialized with `LocalOnlyActorService`; replaced by `set_actor_service()` during
     /// node startup once a real service is available.  Always non-None so routing code
@@ -102,6 +104,9 @@ pub struct ActorRegistry {
 
     /// Supervision hierarchy: child -> parent (quick parent lookup for cascading shutdown).
     pub(super) child_to_parent: Arc<RwLock<HashMap<ScopedActorKey, ActorId>>>,
+
+    /// Actor pairs with a link or unlink in flight on this node (see `links_monitors`).
+    pub(super) pairs_in_flight: super::links_monitors::PairsInFlight,
 }
 
 /// Registry key: an actor id scoped to its tenant.
@@ -188,6 +193,7 @@ impl ActorRegistry {
             lifecycle_subscribers: Default::default(),
             actor_configs: Arc::new(RwLock::new(HashMap::new())),
             registered_actor_entries: Arc::new(RwLock::new(HashSet::new())),
+            actor_quota: Default::default(),
             watchers: Default::default(),
             scoped_metrics: Default::default(),
             metric_scope_admission,
@@ -195,6 +201,7 @@ impl ActorRegistry {
             actor_type_index: Arc::new(RwLock::new(HashMap::new())),
             parent_to_children: Arc::new(RwLock::new(HashMap::new())),
             child_to_parent: Arc::new(RwLock::new(HashMap::new())),
+            pairs_in_flight: Default::default(),
             actor_factory: Arc::new(RwLock::new(None)),
             virtual_actor_manager: Arc::new(std::sync::RwLock::new(None)),
             object_registry,
@@ -203,6 +210,40 @@ impl ActorRegistry {
             ) as Arc<dyn ActorService>)),
             local_listen_addr: Arc::new(RwLock::new(String::new())),
         }
+    }
+
+    /// Sets the per-tenant actor caps; call before the first spawn. A registry built without it
+    /// uses [`DEFAULT_MAX_ACTORS_PER_TENANT`](super::DEFAULT_MAX_ACTORS_PER_TENANT).
+    #[must_use]
+    pub fn with_actor_quota(mut self, limits: super::ActorQuotaLimits) -> Self {
+        self.actor_quota = super::quota::TenantActorQuota::new(limits);
+        self
+    }
+
+    /// Refuses, holding nothing, when starting actors with `actor_ids` would exceed the cap of
+    /// the tenant of `ctx`; an id already in the inventory (a restart, the activation of a
+    /// passivated virtual actor) counts as no new entry. A fast failure before any work starts:
+    /// the enforcement is the admission in registration, which no path can skip.
+    ///
+    /// # Errors
+    /// `LimitReached` (RESOURCE_EXHAUSTED, fixed text).
+    pub async fn ensure_actor_capacity_for(
+        &self,
+        ctx: &RequestContext,
+        actor_ids: &[ActorId],
+    ) -> Result<(), super::ActorRegistryError> {
+        let inventory = self.registered_actor_entries.read().await;
+        let new_entries = actor_ids.iter().filter(|id| !inventory.contains(&ScopedActorKey::new(ctx, id))).count();
+        self.actor_quota.check(ctx.tenant_id(), new_entries)
+    }
+
+    /// Like [`Self::ensure_actor_capacity_for`] for `new_actors` actors whose ids do not exist yet
+    /// (the shards of a group).
+    ///
+    /// # Errors
+    /// `LimitReached` (RESOURCE_EXHAUSTED, fixed text).
+    pub fn ensure_actor_capacity(&self, ctx: &RequestContext, new_actors: usize) -> Result<(), super::ActorRegistryError> {
+        self.actor_quota.check(ctx.tenant_id(), new_actors)
     }
 
     /// Sets the local node's public HTTP/gRPC listen base used in cross-node monitor RPCs.

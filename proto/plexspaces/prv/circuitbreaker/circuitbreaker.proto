@@ -49,7 +49,7 @@ import "google/api/annotations.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/prv/circuitbreaker/circuitbreaker;plexspaces_circuitbreaker_prv";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/prv/circuitbreaker/circuitbreaker;plexspaces_circuitbreaker_prv";
 
 // Circuit breaker state
 enum CircuitState {

@@ -7,11 +7,29 @@
 use crate::{ShardGroupClientTrait, UnifiedShardGroupClient};
 use anyhow::Result;
 use plexspaces_proto::actor::v1::{
-    ConsistencyLevel, PartitionStrategy, ShardGroupAggregationStrategy,
+    ConsistencyLevel, NodePlacement, NodePlacementStrategy, PartitionStrategy,
+    ShardGroupAggregationStrategy,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Node placement that selects nodes from the registry whose labels match all `labels`;
+/// no labels means no placement constraint (`None`: the shard group's default placement).
+fn placement_from_labels(labels: HashMap<String, String>) -> Option<NodePlacement> {
+    if labels.is_empty() {
+        return None;
+    }
+    Some(NodePlacement {
+        strategy: NodePlacementStrategy::NodePlacementStrategyFromRegistry as i32,
+        cluster: String::new(),
+        node_ids: Vec::new(),
+        required_labels: labels,
+        avoid_node_ids: Vec::new(),
+        resource_requirements: None,
+        affinity_labels: HashMap::new(),
+    })
+}
 
 /// Parallel processing client over ShardGroup (map/reduce, scatter-gather).
 /// Uses ServiceLocator for local access; gRPC for remote can be added separately.
@@ -20,16 +38,22 @@ pub struct ParallelClient {
 }
 
 impl ParallelClient {
-    /// Connect to a node via gRPC (requires `grpc` feature).
+    /// Connect to a node via gRPC (requires `grpc` feature); `config` carries token and TLS.
     #[cfg(feature = "grpc")]
-    pub async fn connect(node_addr: &str) -> Result<Self> {
-        let shard_client = UnifiedShardGroupClient::from_node_addr(node_addr).await?;
+    pub async fn connect(node_addr: &str, config: &crate::GrpcClientConfig) -> Result<Self> {
+        let shard_client = UnifiedShardGroupClient::from_node_addr(node_addr, config).await?;
         Ok(Self { shard_client })
     }
 
-    /// Create parallel client from ServiceLocator (in-process / embedded).
-    pub async fn from_service_locator(service_locator: Arc<dyn plexspaces_actor::ServiceLocator>) -> Result<Self> {
-        let shard_client = UnifiedShardGroupClient::from_service_locator(service_locator).await?;
+    /// Create parallel client from ServiceLocator (in-process / embedded), scoped to
+    /// `tenant`/`namespace` (the tenant must not be empty).
+    pub async fn from_service_locator(
+        service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
+        tenant: impl Into<String>,
+        namespace: impl Into<String>,
+    ) -> Result<Self> {
+        let shard_client =
+            UnifiedShardGroupClient::from_service_locator(service_locator, tenant, namespace).await?;
         Ok(Self { shard_client })
     }
 
@@ -57,7 +81,7 @@ impl ParallelClient {
                 actor_type.to_string(),
                 worker_count,
                 partition_strategy,
-                labels,
+                placement_from_labels(labels),
             )
             .await?;
         Ok(group
@@ -79,11 +103,11 @@ impl ParallelClient {
         task: Value,
     ) -> Result<Vec<Value>> {
         let map_resp = self.shard_client.map(pool_id.to_string(), task).await?;
-        
+
         let mut results = Vec::new();
         let mut failed_count = 0;
         let mut error_details = Vec::new();
-        
+
         let total_shards = map_resp.shard_results.len();
         for shard_resp in map_resp.shard_results {
             if shard_resp.success {
@@ -104,7 +128,7 @@ impl ParallelClient {
                 error_details.push(format!("Shard {} ({}): {}", shard_resp.shard_id, shard_resp.shard_actor_id, shard_resp.error));
             }
         }
-        
+
         // Log detailed error information if any failures occurred
         if failed_count > 0 {
             tracing::warn!(
@@ -113,26 +137,22 @@ impl ParallelClient {
                 failed = failed_count,
                 total = total_shards,
                 errors = ?error_details,
-                "Parallel map completed with {} failures out of {} shards",
-                failed_count,
-                total_shards
+                "Parallel map completed with failures"
             );
         }
-        
+
         // Log stats if available
         if let Some(stats) = map_resp.stats {
-            tracing::info!(
+            tracing::debug!(
                 pool_id = %pool_id,
                 shards_queried = stats.shards_queried,
                 shards_responded = stats.shards_responded,
                 shards_failed = stats.shards_failed,
                 max_latency_ms = stats.max_latency.as_ref().map(|d| d.seconds * 1000 + d.nanos as i64 / 1_000_000).unwrap_or(0),
-                "Parallel map stats: {}/{} shards responded",
-                stats.shards_responded,
-                stats.shards_queried
+                "Parallel map stats"
             );
         }
-        
+
         Ok(results)
     }
 
@@ -153,11 +173,11 @@ impl ParallelClient {
             .shard_client
             .scatter_gather(pool_id.to_string(), query, aggregation, min_responses)
             .await?;
-        
+
         if let Some(result) = scatter_resp.result {
             // Parse payload - handle concatenated JSON objects from Concat aggregation
             let payload_str = String::from_utf8_lossy(&result.payload);
-            
+
             // Try parsing as single JSON value first
             match serde_json::from_str::<Value>(&payload_str) {
                 Ok(payload) => Ok(payload),
@@ -167,11 +187,11 @@ impl ParallelClient {
                     use serde_json::Deserializer;
                     let mut stream = Deserializer::from_str(&payload_str).into_iter::<Value>();
                     let mut results = Vec::new();
-                    
+
                     while let Some(Ok(value)) = stream.next() {
                         results.push(value);
                     }
-                    
+
                     if results.is_empty() {
                         // If streaming parser also failed, log error and return context
                         tracing::warn!(
@@ -191,7 +211,7 @@ impl ParallelClient {
                 }
             }
         } else {
-            Ok(json!({ "error": "No results from workers" }))
+            Err(anyhow::anyhow!("No results from workers"))
         }
     }
 
@@ -212,21 +232,20 @@ impl ParallelClient {
             .shard_client
             .bulk_update(pool_id.to_string(), updates, consistency, wait_for_responses)
             .await?;
-        
+
         let mut stats = HashMap::new();
         stats.insert("updates_sent".to_string(), bulk_resp.updates_sent);
         stats.insert("updates_succeeded".to_string(), bulk_resp.updates_succeeded);
         stats.insert("updates_failed".to_string(), bulk_resp.updates_failed);
-        
+
         Ok(stats)
     }
 
     /// Map-Reduce: High-level parallel map/reduce operation
     ///
     /// ## Unified API Design
-    /// Combines parallel_map + parallel_reduce for complete map-reduce pattern:
-    /// 1. Map: Apply function to all workers in parallel
-    /// 2. Reduce: Aggregate results using specified strategy
+    /// Runs `map_task` once on every worker (scatter-gather) and aggregates the replies with
+    /// the given strategy; see [`Self::parallel_reduce`].
     ///
     /// Aligns with:
     /// - ShardGroup (data-parallel sharding)
@@ -239,14 +258,28 @@ impl ParallelClient {
         reduce_aggregation: ShardGroupAggregationStrategy,
         min_responses: u32,
     ) -> Result<Value> {
-        // Step 1: Map (parallel execution)
-        let _map_results = self.parallel_map(pool_id, map_task.clone()).await?;
-        
-        // Step 2: Reduce (aggregate results)
-        // For reduce, we can either:
-        // a) Use scatter_gather directly (more efficient)
-        // b) Aggregate map results client-side (more flexible)
-        // Using scatter_gather for efficiency
+        // One scatter-gather runs the task once per shard and aggregates on the shards' side;
+        // calling `parallel_map` first would run the task twice.
         self.parallel_reduce(pool_id, map_task, reduce_aggregation, min_responses).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_labels_means_no_placement_constraint() {
+        assert!(placement_from_labels(HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn labels_become_required_labels_over_registry_nodes() {
+        let labels = HashMap::from([("gpu".to_string(), "true".to_string())]);
+
+        let placement = placement_from_labels(labels.clone()).unwrap();
+
+        assert_eq!(placement.strategy, NodePlacementStrategy::NodePlacementStrategyFromRegistry as i32);
+        assert_eq!(placement.required_labels, labels);
     }
 }

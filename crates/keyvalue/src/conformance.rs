@@ -320,25 +320,28 @@ pub async fn key_shapes_and_expired_keys(store: Store) {
     assert_eq!(store.increment(&ctx, &counter, 4).await.unwrap(), 4);
 }
 
-/// Every operation refuses a context without a tenant and leaves nothing behind.
+/// Every operation refuses a context without a tenant, with the typed error, and leaves nothing
+/// behind.
 pub async fn empty_tenant_is_refused(store: Store) {
     let (none, key) = (ctx("", "ns"), unique("k"));
-    let refused = |what: &str, ok: bool| assert!(!ok, "{what} must refuse an empty tenant");
+    let refused = |what: &str, result: Result<(), KeyValueStoreError>| {
+        assert!(matches!(result, Err(KeyValueStoreError::TenantRequired)), "{what}: {result:?}");
+    };
 
-    refused("get", store.get(&none, &key).await.is_ok());
-    refused("put", store.put(&none, &key, b"v".to_vec()).await.is_ok());
+    refused("get", store.get(&none, &key).await.map(drop));
+    refused("put", store.put(&none, &key, b"v".to_vec()).await);
     refused(
         "put_with_ttl",
-        store.put_with_ttl(&none, &key, b"v".to_vec(), Duration::from_secs(60)).await.is_ok(),
+        store.put_with_ttl(&none, &key, b"v".to_vec(), Duration::from_secs(60)).await,
     );
-    refused("delete", store.delete(&none, &key).await.is_ok());
-    refused("exists", store.exists(&none, &key).await.is_ok());
-    refused("list_keys", store.list_keys(&none, "").await.is_ok());
-    refused("cas", store.cas(&none, &key, None, b"v".to_vec()).await.is_ok());
-    refused("increment", store.increment(&none, &key, 1).await.is_ok());
-    refused("get_ttl", store.get_ttl(&none, &key).await.is_ok());
-    refused("multi_get", store.multi_get(&none, &[key.as_str()]).await.is_ok());
-    refused("multi_put", store.multi_put(&none, &[(key.as_str(), b"v".to_vec())]).await.is_ok());
+    refused("delete", store.delete(&none, &key).await);
+    refused("exists", store.exists(&none, &key).await.map(drop));
+    refused("list_keys", store.list_keys(&none, "").await.map(drop));
+    refused("cas", store.cas(&none, &key, None, b"v".to_vec()).await.map(drop));
+    refused("increment", store.increment(&none, &key, 1).await.map(drop));
+    refused("get_ttl", store.get_ttl(&none, &key).await.map(drop));
+    refused("multi_get", store.multi_get(&none, &[key.as_str()]).await.map(drop));
+    refused("multi_put", store.multi_put(&none, &[(key.as_str(), b"v".to_vec())]).await);
 }
 
 /// Runs every scenario.

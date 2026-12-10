@@ -29,8 +29,8 @@ use crate::mpi_ops::{broadcast_vector, gather_results, scatter_rows};
 use crate::worker_actor::WorkerActor;
 use crate::MatrixVectorConfig;
 use anyhow::{anyhow, Context, Result};
-use plexspaces_actor::behavior_factory::{BehaviorFactoryError, BehaviorRegistry};
-use plexspaces_actor::{Actor, InitializableServiceLocator};
+use plexspaces_actor::behavior_factory::BehaviorFactoryError;
+use plexspaces_actor::{Actor, ServiceLocator};
 use plexspaces_proto::actor::v1::PartitionStrategy;
 use plexspaces_sdk::{cast_message, json, RequestContext, RequestContextExt, ShardGroupClientLocal, ShardGroupClientTrait};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -50,22 +50,21 @@ pub const COMPUTE_BARRIER: &str = "compute";
 
 /// Register the worker behavior in the node's behavior registry so that the framework can
 /// create the shards of the worker group. Each shard created gets the next worker id.
-pub async fn register_worker_behavior(service_locator: &Arc<dyn InitializableServiceLocator>) -> Result<()> {
-    let registry = match service_locator.get_behavior_registry().await {
-        Some(registry) => registry,
-        None => {
-            let registry = Arc::new(BehaviorRegistry::new());
-            service_locator.register_behavior_registry(registry.clone()).await;
-            registry
-        }
-    };
+pub async fn register_worker_behavior(service_locator: &Arc<dyn ServiceLocator>) -> Result<()> {
+    let registry = service_locator
+        .get_behavior_registry()
+        .await
+        .ok_or_else(|| anyhow!("the service locator has no behavior registry"))?;
     let next_worker_id = Arc::new(AtomicUsize::new(0));
+    // The registry is keyed by the scope the shard group spawns in.
+    let scope = RequestContext::new_without_auth(TENANT.to_string(), NAMESPACE.to_string());
     registry
-        .register_simple(WORKER_ACTOR_TYPE, move || {
+        .register_simple(&scope, "matrix_vector_mpi", WORKER_ACTOR_TYPE, move || {
             let worker_id = next_worker_id.fetch_add(1, Ordering::SeqCst);
             async move { Ok::<_, BehaviorFactoryError>(Box::new(WorkerActor::new(worker_id)) as Box<dyn Actor>) }
         })
-        .await;
+        .await
+        .map_err(|e| anyhow!("failed to register the worker behavior: {e}"))?;
     Ok(())
 }
 
@@ -75,7 +74,7 @@ pub async fn register_worker_behavior(service_locator: &Arc<dyn InitializableSer
 /// per-worker compute (the critical path of the parallel phase); barrier time is the rest of
 /// the dispatch-to-barrier wall time.
 pub async fn multiply(
-    service_locator: Arc<dyn InitializableServiceLocator>,
+    service_locator: Arc<dyn ServiceLocator>,
     config: &MatrixVectorConfig,
     matrix: &[Vec<f64>],
     vector: &[f64],
@@ -93,9 +92,7 @@ pub async fn multiply(
         .get_actor_service()
         .await
         .context("node has no actor service")?;
-    let mut shard_groups = ShardGroupClientLocal::new(service_locator.clone())
-        .await?
-        .with_namespace(TENANT, NAMESPACE);
+    let mut shard_groups = ShardGroupClientLocal::new(service_locator.clone(), TENANT, NAMESPACE).await?;
 
     let group = shard_groups
         .create_shard_group(

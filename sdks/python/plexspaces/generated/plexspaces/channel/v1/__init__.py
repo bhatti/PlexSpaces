@@ -198,6 +198,12 @@ class ChannelErrorCode(betterproto.Enum):
     The backend does not implement the requested capability (for example dead-lettering)
     """
 
+    CHANNEL_ERROR_PAYLOAD_TOO_LARGE = 9
+    """The message is larger than the service allows"""
+
+    CHANNEL_ERROR_INTERNAL = 10
+    """The backend failed; the detail is logged, not returned to callers"""
+
 
 class KafkaConfigCompressionType(betterproto.Enum):
     """Compression type"""

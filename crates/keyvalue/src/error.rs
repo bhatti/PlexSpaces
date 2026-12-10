@@ -38,13 +38,11 @@ pub(crate) fn storage_error<E: Display>(context: &'static str) -> impl Fn(E) -> 
 /// set it.
 ///
 /// # Errors
-/// [`KeyValueStoreError::StorageError`] when the context carries no tenant.
+/// [`KeyValueStoreError::TenantRequired`] when the context carries no tenant.
 #[cfg(any(feature = "sql-backend", feature = "redis-backend", feature = "ddb-backend", feature = "blob-backend"))]
 pub(crate) fn require_tenant(ctx: &RequestContext) -> Result<(), KeyValueStoreError> {
     if ctx.tenant_id().is_empty() {
-        return Err(KeyValueStoreError::StorageError(
-            "key-value access requires a non-empty tenant_id".to_string(),
-        ));
+        return Err(KeyValueStoreError::TenantRequired);
     }
     Ok(())
 }
@@ -104,7 +102,10 @@ mod tests {
     #[test]
     fn counters_round_trip_and_reject_other_lengths() {
         assert_eq!(decode_counter(&(-7i64).to_be_bytes()).unwrap(), -7);
-        assert!(decode_counter(b"abc").is_err());
+        assert!(matches!(
+            decode_counter(b"abc"),
+            Err(KeyValueStoreError::SerializationError(m)) if m == "expected an 8-byte counter, found 3 bytes"
+        ));
     }
 
     #[test]

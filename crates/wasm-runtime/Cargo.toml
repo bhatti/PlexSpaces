@@ -21,7 +21,6 @@ plexspaces-tuplespace = { path = "../tuplespace" }
 plexspaces-channel = { workspace = true, features = ["mailbox", "outbox"] }
 plexspaces-journaling = { path = "../journaling" }
 plexspaces-keyvalue = { path = "../keyvalue" }
-plexspaces-blob = { path = "../blob" }
 plexspaces-common = { path = "../common" }
 
 # WASM runtime (User Decision A1: wasmtime)
@@ -68,7 +67,7 @@ ulid = { workspace = true }
 [dev-dependencies]
 # Testing
 tokio = { workspace = true, features = ["test-util"] }  # start_paused for backoff tests
-tokio-stream = { version = "0.1", features = ["net"] }  # For gRPC integration tests
+tokio-stream = { workspace = true }  # For gRPC integration tests
 # Tests exercise the host functions against the real, tenant-scoped ChannelServiceImpl
 # (owned by this workspace) instead of hand-written mocks that could bypass scoping.
 plexspaces-channel = { workspace = true, features = ["channel-service"] }

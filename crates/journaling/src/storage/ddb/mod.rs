@@ -89,7 +89,7 @@ use aws_sdk_dynamodb::Client as DynamoDbClient;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::{PageRequest, PageResponse};
 use plexspaces_proto::timer::v1::ReminderState;
-use plexspaces_service_traits::{JournalResult, JournalStorage};
+use plexspaces_service_traits::{JournalResult, CheckpointStore, EventStore, JournalEntryStore, ReminderStore, ScopedPurge};
 use std::time::SystemTime;
 
 /// DynamoDB JournalStorage implementation.
@@ -132,7 +132,7 @@ impl DynamoDBJournalStorage {
 }
 
 #[async_trait]
-impl JournalStorage for DynamoDBJournalStorage {
+impl JournalEntryStore for DynamoDBJournalStorage {
     async fn append_entry(&self, ctx: &RequestContext, entry: &JournalEntry) -> JournalResult<u64> {
         let scope = Scope::of(ctx)?;
         self.metrics.append.time(self.put_entry(scope, entry)).await
@@ -160,6 +160,32 @@ impl JournalStorage for DynamoDBJournalStorage {
             .await
     }
 
+    async fn truncate_to(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        sequence: u64,
+    ) -> JournalResult<u64> {
+        let key = ActorKey::new(Scope::of(ctx)?, actor_id);
+        self.delete_entries_through(&key, sequence).await
+    }
+
+    async fn get_stats(
+        &self,
+        ctx: &RequestContext,
+        actor_id: Option<&str>,
+    ) -> JournalResult<JournalStats> {
+        self.collect_stats(Scope::of(ctx)?, actor_id).await
+    }
+
+    async fn flush(&self) -> JournalResult<()> {
+        // DynamoDB writes are durable when acknowledged; there is nothing to flush.
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for DynamoDBJournalStorage {
     async fn get_latest_checkpoint(
         &self,
         ctx: &RequestContext,
@@ -195,30 +221,10 @@ impl JournalStorage for DynamoDBJournalStorage {
         Scope::of(ctx)?;
         Ok(0)
     }
+}
 
-    async fn truncate_to(
-        &self,
-        ctx: &RequestContext,
-        actor_id: &str,
-        sequence: u64,
-    ) -> JournalResult<u64> {
-        let key = ActorKey::new(Scope::of(ctx)?, actor_id);
-        self.delete_entries_through(&key, sequence).await
-    }
-
-    async fn get_stats(
-        &self,
-        ctx: &RequestContext,
-        actor_id: Option<&str>,
-    ) -> JournalResult<JournalStats> {
-        self.collect_stats(Scope::of(ctx)?, actor_id).await
-    }
-
-    async fn flush(&self) -> JournalResult<()> {
-        // DynamoDB writes are durable when acknowledged; there is nothing to flush.
-        Ok(())
-    }
-
+#[async_trait]
+impl ScopedPurge for DynamoDBJournalStorage {
     async fn purge_actor(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
         let key = ActorKey::new(Scope::of(ctx)?, actor_id);
         self.purge_actor_rows(&key).await
@@ -226,6 +232,24 @@ impl JournalStorage for DynamoDBJournalStorage {
 
     async fn purge_namespace(&self, ctx: &RequestContext) -> JournalResult<u64> {
         self.purge_scope_rows(Scope::of(ctx)?).await
+    }
+}
+
+#[async_trait]
+impl EventStore for DynamoDBJournalStorage {
+    async fn last_event_sequence(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
+        let key = ActorKey::new(Scope::of(ctx)?, actor_id);
+        self.last_event_sequence_of(&key).await
+    }
+
+    async fn truncate_events_to(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        sequence: u64,
+    ) -> JournalResult<u64> {
+        let key = ActorKey::new(Scope::of(ctx)?, actor_id);
+        self.delete_events_through(&key, sequence).await
     }
 
     async fn append_event(&self, ctx: &RequestContext, event: &ActorEvent) -> JournalResult<u64> {
@@ -287,7 +311,10 @@ impl JournalStorage for DynamoDBJournalStorage {
         let key = ActorKey::new(Scope::of(ctx)?, actor_id);
         self.read_history_page(&key, page_request).await
     }
+}
 
+#[async_trait]
+impl ReminderStore for DynamoDBJournalStorage {
     async fn register_reminder(
         &self,
         ctx: &RequestContext,

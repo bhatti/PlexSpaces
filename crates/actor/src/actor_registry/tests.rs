@@ -114,7 +114,7 @@ async fn register_worker(registry: &ActorRegistry, ctx: &RequestContext, name: &
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 }
 
 /// Sender of an actor that is draining for a graceful stop: it hands every message back.
@@ -153,7 +153,7 @@ async fn a_message_refused_by_a_draining_actor_that_cannot_be_reactivated_fails_
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // No virtual actor manager: there is no next incarnation to take the message, so the sender
     // is told instead of the message being dropped.
@@ -212,7 +212,11 @@ fn virtual_actor_tenant_check_rejects_cross_tenant_access() {
 #[test]
 fn virtual_actor_tenant_check_rejects_tenantless_caller_for_tenant_actor() {
     let ctx = RequestContext::new_without_auth(String::new(), "ns".to_string());
-    assert!(check_virtual_actor_tenant(&ctx, "t2").is_err());
+    let err = check_virtual_actor_tenant(&ctx, "t2").unwrap_err();
+    assert!(matches!(
+        err,
+        ActorRegistryError::SendFailed(m) if m.contains("unauthenticated caller")
+    ));
     assert!(check_virtual_actor_tenant(&ctx, "").is_ok());
 }
 
@@ -242,7 +246,7 @@ async fn registering_an_actor_admits_its_scope_to_the_metrics_service() {
     register_worker(&registry, &ctx, "a").await;
     registry
         .register_virtual_actor_index(&ctx, worker_id("v", "virtual-ns"), "worker".to_string())
-        .await;
+        .await.unwrap();
 
     assert_eq!(
         *admission.0.lock().unwrap(),

@@ -36,12 +36,12 @@
 //!   for the port to be listening before the WebSocket is upgraded.
 //! - All nodes run with auth disabled.
 
-use std::net::TcpListener as StdTcpListener;
+use plexspaces_test_utils::net::reserve_free_port;
 use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_test_utils::wait::{wait_for, wait_until, HANG_GUARD};
 use std::sync::Arc;
 
-use futures_util::{SinkExt, StreamExt};
+use futures::{SinkExt, StreamExt};
 use plexspaces_actor::{RequestContext, RequestContextExt, ServiceLocator};
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::node::v1::{NodeRegistration, PingRequest, SendHeartbeatRequest};
@@ -52,14 +52,6 @@ use tokio_tungstenite::{connect_async, tungstenite::Message as TungsteniteMessag
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Reserve a free TCP port, then release it for the node to bind.
-fn reserve_free_port() -> u16 {
-    let l = StdTcpListener::bind("127.0.0.1:0").expect("bind port 0");
-    let port = l.local_addr().unwrap().port();
-    drop(l);
-    port
-}
 
 /// Build a node on `port` with auth disabled, start it in background, and wait
 /// until the port is accepting TCP connections.
@@ -80,10 +72,10 @@ async fn start_node_on_port(name: &str, port: u16) -> (TestDb, Arc<Node>) {
         let _ = node_clone.start().await;
     });
 
-    assert!(
-        plexspaces_test_utils::net::wait_until_listening(&addr, HANG_GUARD).await,
-        "Node {name} never listened on {addr}"
-    );
+    tokio::time::timeout(HANG_GUARD, node.wait_ready())
+        .await
+        .unwrap_or_else(|_| panic!("Node {name} never became ready on {addr}"))
+        .unwrap_or_else(|e| panic!("Node {name} failed to start on {addr}: {e}"));
 
     (test_db, node)
 }
@@ -429,7 +421,9 @@ async fn test_ws_connect_registers_in_node_registry() {
         .get_node_registry()
         .await
         .expect("NodeRegistry must be available");
-    let ctx = RequestContext::new_without_auth("default".into(), String::new());
+    // tenant-source: the empty tenant of a session opened with auth off and no tenant header; a
+    // context owns only the thin nodes of its own tenant.
+    let ctx = RequestContext::new_without_auth(String::new(), String::new());
 
     // Registration is synchronous on the server side, so the first check normally holds; the
     // wait covers scheduling only.
@@ -532,7 +526,9 @@ async fn test_ws_heartbeat_keeps_node_alive_in_registry() {
         .get_node_registry()
         .await
         .expect("NodeRegistry");
-    let ctx = RequestContext::new_without_auth("default".into(), String::new());
+    // tenant-source: the empty tenant of a session opened with auth off and no tenant header; a
+    // context owns only the thin nodes of its own tenant.
+    let ctx = RequestContext::new_without_auth(String::new(), String::new());
     let reg = nr
         .lookup_node(&ctx, &node_id)
         .await
@@ -559,7 +555,9 @@ async fn test_ws_disconnect_unregisters_from_node_registry() {
         .get_node_registry()
         .await
         .expect("NodeRegistry");
-    let ctx = RequestContext::new_without_auth("default".into(), String::new());
+    // tenant-source: the empty tenant of a session opened with auth off and no tenant header; a
+    // context owns only the thin nodes of its own tenant.
+    let ctx = RequestContext::new_without_auth(String::new(), String::new());
     let initial = nr
         .lookup_node(&ctx, &node_id)
         .await
@@ -735,7 +733,11 @@ async fn test_ws_upgrade_refuses_an_invalid_tenant_header() {
     request.headers_mut().insert("x-tenant-id", "a:b".parse().unwrap());
 
     let refused = connect_async(request).await;
-    assert!(refused.is_err(), "an id-forging tenant must not open a session");
+    assert!(
+        matches!(&refused, Err(tokio_tungstenite::tungstenite::Error::Http(response))
+            if response.status() == 400),
+        "an id-forging tenant must not open a session: {refused:?}"
+    );
 }
 
 /// A session that ends leaves its id free, and the next session of the same id is registered and

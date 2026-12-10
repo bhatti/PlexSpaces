@@ -19,6 +19,9 @@
 //! ShardGroup RPCs (data-parallel sharding). Each handler resolves the caller's context and
 //! delegates to the `*_internal` operation in `partition`; this file owns the gRPC mapping.
 
+use std::collections::HashMap;
+
+use plexspaces_scheduler::{RoutingStrategy, TaskRouterError};
 use tonic::{Request, Response, Status};
 
 use plexspaces_actor::parallel::shard_group_config;
@@ -28,7 +31,8 @@ use plexspaces_proto::actor::v1::{
     BarrierShardGroupResponse, BroadcastShardGroupRequest, BroadcastShardGroupResponse,
     BulkUpdateShardGroupRequest, BulkUpdateShardGroupResponse, CreateShardGroupRequest,
     CreateShardGroupResponse, DeleteShardGroupRequest, GetShardGroupRequest,
-    GetShardGroupResponse, ListShardGroupsRequest, ListShardGroupsResponse, MapShardGroupRequest,
+    GetShardGroupResponse, ListShardGroupsRequest, ListShardGroupsResponse, LoadBalancingStrategy,
+    MapShardGroupRequest,
     MapShardGroupResponse, ReduceShardGroupRequest, ReduceShardGroupResponse,
     ScaleShardGroupRequest, ScaleShardGroupResponse, ScatterGatherRequest, ScatterGatherResponse,
     SendToShardRequest, SendToShardResponse, ShardGroup, ShardGroupState, SpawnActorsRequest,
@@ -40,11 +44,55 @@ use super::partition;
 use super::service::ActorServiceImpl;
 
 /// Maps a ShardGroup operation error to a gRPC status: a `Status` raised by the operation
-/// (NOT_FOUND, FAILED_PRECONDITION, ...) is passed through; anything else is INTERNAL.
+/// (NOT_FOUND, FAILED_PRECONDITION, ...), a registry error (its fixed texts) and a reduction
+/// error (the shards' data cannot be reduced as asked: FAILED_PRECONDITION) are passed through;
+/// anything else is INTERNAL.
 fn shard_group_status(operation: &str, error: Box<dyn std::error::Error + Send + Sync>) -> Status {
-    match error.downcast::<Status>() {
-        Ok(status) => *status,
-        Err(error) => Status::internal(format!("Failed to {operation}: {error}")),
+    let error = match error.downcast::<Status>() {
+        Ok(status) => return *status,
+        Err(error) => error,
+    };
+    let error = match error.downcast::<plexspaces_actor::ActorRegistryError>() {
+        Ok(registry_error) => return Status::from(*registry_error),
+        Err(error) => error,
+    };
+    match error.downcast::<plexspaces_actor::parallel::ReductionError>() {
+        Ok(reduction) => Status::failed_precondition(reduction.to_string()),
+        Err(error) => crate::internal_failure::internal_failure(operation, &error),
+    }
+}
+
+/// How a `SendToShard` request names its shard.
+#[derive(Debug, PartialEq)]
+enum ShardSelector {
+    /// The partition key, through the group's partition strategy.
+    PartitionKey,
+    /// A load-balancing strategy, through the task router.
+    LoadBalancing(RoutingStrategy),
+}
+
+/// The selector of a `SendToShard` request: exactly one of a non-empty partition key and a
+/// load-balancing strategy. A request that names both would have two answers, and one that
+/// names neither none, so both are `INVALID_ARGUMENT`.
+fn send_to_shard_selector(req: &SendToShardRequest) -> Result<ShardSelector, Status> {
+    let strategy = LoadBalancingStrategy::try_from(req.load_balancing).map_err(|_| {
+        Status::invalid_argument(format!("Unknown load_balancing value {}", req.load_balancing))
+    })?;
+    let routing = match strategy {
+        LoadBalancingStrategy::LoadBalancingUnspecified => None,
+        LoadBalancingStrategy::LoadBalancingRoundRobin => Some(RoutingStrategy::RoundRobin),
+        LoadBalancingStrategy::LoadBalancingLeastLoaded => Some(RoutingStrategy::LeastLoaded),
+        LoadBalancingStrategy::LoadBalancingRandom => Some(RoutingStrategy::Random),
+    };
+    match (req.partition_key.is_empty(), routing) {
+        (false, None) => Ok(ShardSelector::PartitionKey),
+        (true, Some(strategy)) => Ok(ShardSelector::LoadBalancing(strategy)),
+        (false, Some(_)) => Err(Status::invalid_argument(
+            "Set either partition_key or load_balancing, not both",
+        )),
+        (true, None) => Err(Status::invalid_argument(
+            "One of partition_key and load_balancing is required",
+        )),
     }
 }
 
@@ -90,7 +138,6 @@ impl ActorServiceImpl {
             .caller_context(request.metadata(), request.extensions(), &Default::default())
             .await?;
         let req = request.into_inner();
-        Self::authorize_messages(&ctx, req.updates.values())?;
         let resp = self
             .bulk_update_shard_group_internal(&ctx, req)
             .await
@@ -107,7 +154,6 @@ impl ActorServiceImpl {
             .caller_context(request.metadata(), request.extensions(), &Default::default())
             .await?;
         let req = request.into_inner();
-        Self::authorize_messages(&ctx, req.map_function.iter())?;
         let group_id = req.group_id.clone();
         let resp = self
             .map_shard_group_internal(&ctx, req)
@@ -129,7 +175,6 @@ impl ActorServiceImpl {
             .caller_context(request.metadata(), request.extensions(), &Default::default())
             .await?;
         let req = request.into_inner();
-        Self::authorize_messages(&ctx, req.query.iter())?;
         let resp = self
             .scatter_gather_internal(&ctx, req)
             .await
@@ -146,7 +191,6 @@ impl ActorServiceImpl {
             .caller_context(request.metadata(), request.extensions(), &Default::default())
             .await?;
         let req = request.into_inner();
-        Self::authorize_messages(&ctx, req.message.iter())?;
         let resp = self
             .broadcast_shard_group_internal(&ctx, req)
             .await
@@ -163,7 +207,6 @@ impl ActorServiceImpl {
             .caller_context(request.metadata(), request.extensions(), &Default::default())
             .await?;
         let req = request.into_inner();
-        Self::authorize_messages(&ctx, req.map_function.iter())?;
         let resp = self
             .reduce_shard_group_internal(&ctx, req)
             .await
@@ -180,7 +223,6 @@ impl ActorServiceImpl {
             .caller_context(request.metadata(), request.extensions(), &Default::default())
             .await?;
         let req = request.into_inner();
-        Self::authorize_messages(&ctx, req.map_function.iter())?;
         let resp = self
             .all_reduce_shard_group_internal(&ctx, req)
             .await
@@ -215,20 +257,22 @@ impl ActorServiceImpl {
 
         let req = request.into_inner();
 
-        // Get group
+        // The group turns STOPPING before any shard is stopped, so no operation uses a group
+        // that is half stopped. Every attempt unregisters it (idempotent), so a dropped first
+        // attempt or a failed unregistration cannot leave the group routable.
         let group_key = partition::ShardGroupKey::new(&ctx, &req.group_id);
         let group = {
-            let groups = self.shard_groups.read().await;
-            groups.get(&group_key).cloned()
-        };
-
-        let group = match group {
-            Some(g) => g,
-            None => {
+            let mut groups = self.shard_groups.write().await;
+            match groups.get_mut(&group_key) {
+                Some(group) => {
+                    group.state = ShardGroupState::ShardGroupStateStopping as i32;
+                    group.clone()
+                }
                 // Idempotent: succeed if group doesn't exist
-                return Ok(Response::new(Empty {}));
+                None => return Ok(Response::new(Empty {})),
             }
         };
+        self.unregister_from_task_router(&ctx, &req.group_id).await;
 
         // Stop all shard actors
         let actor_factory = self
@@ -237,19 +281,17 @@ impl ActorServiceImpl {
             .await
             .ok_or_else(|| Status::internal("Actor factory not available"))?;
 
-        for shard_actor_id in &group.shard_actor_ids {
-            if let Ok(shard_actor_id) = self.parse_canonical_actor_id(shard_actor_id) {
-                let _ = actor_factory.stop_actor(&ctx, &shard_actor_id).await;
-            }
+        let running = self
+            .stop_spawned_shards(&ctx, &actor_factory, &group.shard_actor_ids)
+            .await;
+        if !running.is_empty() {
+            // Keep the group STOPPING with its whole shard list so a retry stops what still runs;
+            // rejected: removing it (the running shards would have nothing that names them).
+            tracing::warn!(group_id = %req.group_id, shards_running = running.len(), "Delete left shards running");
+            return Err(Status::unavailable(partition::create::SHARDS_NOT_STOPPED));
         }
 
-        // Remove from registry
-        {
-            let mut groups = self.shard_groups.write().await;
-            groups.remove(&group_key);
-        }
-
-        self.unregister_from_task_router(&ctx, &req.group_id).await;
+        self.shard_groups.write().await.remove(&group_key);
 
         tracing::info!(group_id = %req.group_id, "Deleted ShardGroup");
 
@@ -282,6 +324,70 @@ impl ActorServiceImpl {
             .ok_or_else(|| Status::internal(format!("Invalid shard_id {}", shard_id)))?
             .clone();
         Ok((shard_id, shard_actor_id))
+    }
+
+    /// The shard (id and actor) the task router selects for `strategy`, with the real mailbox
+    /// depth of the group's members on this node as the load of `LeastLoaded`.
+    async fn shard_for_load_balancing(
+        &self,
+        ctx: &plexspaces_actor::RequestContext,
+        group_id: &str,
+        strategy: RoutingStrategy,
+    ) -> Result<(u32, String), Status> {
+        let group = self.scoped_shard_group(ctx, group_id).await?;
+        let router = self
+            .service_locator
+            .get_task_router()
+            .await
+            .ok_or_else(|| Status::failed_precondition("The task router is not available"))?;
+        let queue_depths = if strategy == RoutingStrategy::LeastLoaded {
+            self.local_queue_depths(ctx, &group.shard_actor_ids).await
+        } else {
+            HashMap::new()
+        };
+        let shard_actor_id = router
+            .select_shard_actor(ctx, group_id, strategy, &queue_depths)
+            .await
+            .map_err(|e| match e {
+                TaskRouterError::GroupNotFound(_) | TaskRouterError::NoActorsInGroup(_) => {
+                    Status::failed_precondition(format!(
+                        "The ShardGroup is not routable by load balancing: {e}"
+                    ))
+                }
+                other => crate::internal_failure::internal_failure("task router selection", &other),
+            })?;
+        let shard_id = group
+            .shard_actor_ids
+            .iter()
+            .position(|id| *id == shard_actor_id)
+            .ok_or_else(|| Status::internal("The task router selected an unknown shard"))?;
+        Ok((shard_id as u32, shard_actor_id))
+    }
+
+    /// Mailbox depth of each shard actor that lives on this node and has a live mailbox. A
+    /// shard on another node is left out: its depth is not readable here (the router then uses
+    /// the last depth reported for it, else 0).
+    async fn local_queue_depths(
+        &self,
+        ctx: &plexspaces_actor::RequestContext,
+        shard_actor_ids: &[String],
+    ) -> HashMap<String, u32> {
+        let Some(registry) = self.service_locator.actor_registry().await else {
+            return HashMap::new();
+        };
+        let mut depths = HashMap::new();
+        for shard_actor_id in shard_actor_ids {
+            let Ok(id) = plexspaces_actor::ActorId::from_canonical(shard_actor_id) else {
+                continue;
+            };
+            if id.node_id() != self.local_node_id {
+                continue;
+            }
+            if let Some(depth) = registry.queue_depth(ctx, &id).await {
+                depths.insert(shard_actor_id.clone(), u32::try_from(depth).unwrap_or(u32::MAX));
+            }
+        }
+        depths
     }
 
     /// Unregister from TaskRouter (if registered); a failure is only logged.
@@ -366,12 +472,19 @@ impl ActorServiceImpl {
                 true
             })
             .cloned()
+            .map(|mut group| {
+                // The state is observable; the shards of a group being stopped are not.
+                if partition::is_stopping(&group) {
+                    group.shard_actor_ids.clear();
+                }
+                group
+            })
             .collect();
 
         // Apply pagination
         let page = req.page.unwrap_or_default();
-        let offset = page.offset as usize;
-        let limit = page.limit as usize;
+        let (offset, limit) = plexspaces_common::page_window(page.offset, page.limit)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let total_size = filtered.len();
         let has_next = offset + limit < total_size;
 
@@ -402,9 +515,14 @@ impl ActorServiceImpl {
         let req = request.into_inner();
         Self::authorize_messages(&ctx, req.message.iter())?;
 
-        let (shard_id, shard_actor_id) = self
-            .shard_for_partition_key(&ctx, &req.group_id, &req.partition_key)
-            .await?;
+        let (shard_id, shard_actor_id) = match send_to_shard_selector(&req)? {
+            ShardSelector::PartitionKey => {
+                self.shard_for_partition_key(&ctx, &req.group_id, &req.partition_key).await?
+            }
+            ShardSelector::LoadBalancing(strategy) => {
+                self.shard_for_load_balancing(&ctx, &req.group_id, strategy).await?
+            }
+        };
 
         // Route message to shard actor
         let mut message = req
@@ -412,10 +530,7 @@ impl ActorServiceImpl {
             .ok_or_else(|| Status::invalid_argument("message is required"))?;
         message.receiver_id = shard_actor_id.clone();
 
-        let timeout = req.timeout.map(|d| {
-            std::time::Duration::from_secs(d.seconds as u64)
-                + std::time::Duration::from_nanos(d.nanos as u64)
-        });
+        let timeout = req.timeout.as_ref().map(plexspaces_actor::parallel::clamp_proto_timeout);
 
         let response_message = if req.wait_for_response {
             let (_, response) = self
@@ -437,5 +552,46 @@ impl ActorServiceImpl {
             shard_actor_id,
             response: response_message,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(partition_key: &[u8], load_balancing: i32) -> SendToShardRequest {
+        SendToShardRequest {
+            partition_key: partition_key.to_vec(),
+            load_balancing,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_key_alone_routes_by_key() {
+        assert_eq!(send_to_shard_selector(&request(b"k", 0)).unwrap(), ShardSelector::PartitionKey);
+    }
+
+    #[test]
+    fn a_strategy_alone_routes_by_load() {
+        for (value, expected) in [
+            (LoadBalancingStrategy::LoadBalancingRoundRobin, RoutingStrategy::RoundRobin),
+            (LoadBalancingStrategy::LoadBalancingLeastLoaded, RoutingStrategy::LeastLoaded),
+            (LoadBalancingStrategy::LoadBalancingRandom, RoutingStrategy::Random),
+        ] {
+            assert_eq!(
+                send_to_shard_selector(&request(b"", value as i32)).unwrap(),
+                ShardSelector::LoadBalancing(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn both_or_neither_or_an_unknown_strategy_is_invalid_argument() {
+        let round_robin = LoadBalancingStrategy::LoadBalancingRoundRobin as i32;
+        for req in [request(b"k", round_robin), request(b"", 0), request(b"", 99)] {
+            let status = send_to_shard_selector(&req).expect_err("must be rejected");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        }
     }
 }

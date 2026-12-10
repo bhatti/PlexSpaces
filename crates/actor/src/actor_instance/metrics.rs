@@ -64,6 +64,7 @@ pub(super) fn facet_error_kind(error: &FacetError) -> &'static str {
         FacetError::AttachmentFailed(_) => "attachment_failed",
         FacetError::DetachmentFailed(_) => "detachment_failed",
         FacetError::InterceptionFailed(_) => "interception_failed",
+        FacetError::NotImplemented(_) => "not_implemented",
     }
 }
 
@@ -202,6 +203,7 @@ struct MessageTypeMetrics {
     processed_ok: Option<Counter>,
     processed_err: Option<Counter>,
     short_circuited: Option<Counter>,
+    processed_rejected: Option<Counter>,
 }
 
 impl MessageTypeMetrics {
@@ -212,6 +214,7 @@ impl MessageTypeMetrics {
             processed_ok: None,
             processed_err: None,
             short_circuited: None,
+            processed_rejected: None,
         }
     }
 }
@@ -327,6 +330,28 @@ impl ActorHotMetrics {
         entry
             .short_circuited
             .get_or_insert_with(|| labels.message_counter("plexspaces_actor_messages_short_circuited_total", label, None))
+            .increment(1);
+    }
+
+    /// Counts a message a facet refused: processed with outcome `rejected` (so received equals the
+    /// outcome sum) and, by rejecting facet and code, in the rejection counter. Neither is an
+    /// ok or an error outcome: the handler never ran and the actor did not fail.
+    pub(super) fn record_rejected(&mut self, slot: MessageSlot, facet: &str, code: &'static str) {
+        let labels = &self.labels;
+        let entry = &mut self.types[slot.0];
+        let label = entry.label.as_str();
+        entry
+            .processed_rejected
+            .get_or_insert_with(|| {
+                labels.message_counter("plexspaces_actor_messages_processed_total", label, Some("rejected"))
+            })
+            .increment(1);
+        labels
+            .counter_with2(
+                "plexspaces_actor_messages_rejected_total",
+                ("facet", facet.to_string()),
+                ("code", code),
+            )
             .increment(1);
     }
 

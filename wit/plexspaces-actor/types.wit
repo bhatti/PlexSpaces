@@ -114,13 +114,14 @@ interface types {
         supervisor: option<actor-id>,
     }
 
-    /// Request context for multi-tenancy and auth header propagation
+    /// Request context argument of the host functions that take one.
     ///
-    /// All WASM host functions require a context parameter as the first argument
-    /// to ensure proper tenant/namespace isolation. Empty strings use default/internal context.
+    /// The host IGNORES the guest-supplied tenant-id, namespace and headers: every call runs in
+    /// the scope the host set for the actor (the deployment's tenant and the application's
+    /// namespace), so a guest cannot choose another scope. The record stays for ABI stability.
     ///
-    /// The optional `headers` field carries HTTP-style headers through the call chain,
-    /// following OpenAPI securitySchemes patterns:
+    /// The `headers` field below is accepted but unused; the table lists the header names
+    /// the field was designed for, following OpenAPI securitySchemes patterns:
     ///
     /// | Header              | OpenAPI Equivalent                          |
     /// |---------------------|---------------------------------------------|
@@ -129,13 +130,11 @@ interface types {
     /// | apikey-query:<name> | apiKey (in: query)                          |
     /// | any custom header   | custom securityScheme                       |
     record context {
-        /// Tenant ID (empty string for default/internal context)
+        /// Ignored by the host; the actor's own tenant applies.
         tenant-id: string,
-        /// Namespace (empty string for default/internal context)
+        /// Ignored by the host; the actor's own namespace applies.
         namespace: string,
-        /// HTTP-style headers for auth/credential propagation (optional)
-        /// Header names should be lowercase (HTTP/2 convention).
-        /// Common: ("authorization", "Bearer <token>"), ("x-api-key", "<key>")
+        /// Ignored by the host. Header names are lowercase (HTTP/2 convention).
         headers: list<tuple<string, string>>,
     }
 }

@@ -71,7 +71,7 @@ pub struct ProcessGroupConfig {
 
 /// Trait for process group registry implementations (to avoid circular dependency)
 #[async_trait]
-pub trait ProcessGroupRegistry: Send + Sync {
+pub trait ProcessGroupBackend: Send + Sync {
     /// Create a new process group
     async fn create_group(&self, ctx: &RequestContext, group_name: &str) -> Result<(), String>;
 
@@ -190,7 +190,7 @@ pub struct ProcessGroupFacet {
     /// Facet priority (immutable)
     priority: i32,
     /// Process group registry implementation
-    process_group_registry: Arc<dyn ProcessGroupRegistry>,
+    process_group_registry: Arc<dyn ProcessGroupBackend>,
     /// Configuration (parsed from config_value)
     config: ProcessGroupConfig,
     /// Tenant/namespace scope of the actor this facet is attached to (set in `on_attach`)
@@ -201,11 +201,11 @@ impl ProcessGroupFacet {
     /// Create a new process group facet
     ///
     /// ## Arguments
-    /// * `process_group_registry` - Process group registry backend (implements ProcessGroupRegistry trait)
+    /// * `process_group_registry` - Process group registry backend (implements ProcessGroupBackend trait)
     /// * `config` - Facet configuration JSON
     /// * `priority` - Facet priority
     pub fn new(
-        process_group_registry: Arc<dyn ProcessGroupRegistry>,
+        process_group_registry: Arc<dyn ProcessGroupBackend>,
         config: Value,
         priority: i32,
     ) -> Self {
@@ -432,7 +432,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl ProcessGroupRegistry for TestProcessGroupRegistry {
+    impl ProcessGroupBackend for TestProcessGroupRegistry {
         async fn create_group(
             &self,
             ctx: &RequestContext,

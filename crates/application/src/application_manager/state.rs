@@ -60,6 +60,65 @@ pub(super) fn not_found(name: &str) -> ApplicationError {
 /// `&mut self` and can be slow, so they run on this handle after the table lock is released.
 pub(super) type SharedApplication = Arc<tokio::sync::Mutex<Box<dyn Application>>>;
 
+/// The restarts an application may make when its tree loses a child for good, with the ones it
+/// has made. Read from `ApplicationSpec.restart_policy` at registration.
+pub(super) struct RestartBudget {
+    max_restarts: u32,
+    window: std::time::Duration,
+    /// Wait between the stop and the start.
+    pub(super) backoff: std::time::Duration,
+    /// When the restarts inside the window began.
+    taken: Vec<tokio::time::Instant>,
+}
+
+impl RestartBudget {
+    const DEFAULT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+    const DEFAULT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+    const MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    /// The budget `declared` describes; `None` when the application declares none or allows no
+    /// restart. A duration that is negative, has a fraction of a second or exceeds an hour is a
+    /// `ConfigError`, so a bad value fails the registration and not a restart hours later.
+    pub(super) fn resolve(
+        application: &str,
+        declared: Option<&plexspaces_proto::application::v1::ApplicationRestartPolicy>,
+    ) -> Result<Option<Self>, ApplicationError> {
+        let Some(declared) = declared.filter(|d| d.max_restarts > 0) else {
+            return Ok(None);
+        };
+        let duration = |field: &str, value: Option<&prost_types::Duration>, default| {
+            let Some(value) = value else { return Ok(default) };
+            let valid = value.nanos == 0
+                && (0..=Self::MAX_DURATION.as_secs() as i64).contains(&value.seconds);
+            if !valid {
+                return Err(ApplicationError::ConfigError(format!(
+                    "application '{application}': restart_policy {field} must be a whole number \
+                     of seconds between 0 and {}",
+                    Self::MAX_DURATION.as_secs()
+                )));
+            }
+            let value = std::time::Duration::from_secs(value.seconds as u64);
+            Ok(if value.is_zero() { default } else { value })
+        };
+        Ok(Some(Self {
+            max_restarts: declared.max_restarts,
+            window: duration("window", declared.window.as_ref(), Self::DEFAULT_WINDOW)?,
+            backoff: duration("backoff", declared.backoff.as_ref(), Self::DEFAULT_BACKOFF)?,
+            taken: Vec::new(),
+        }))
+    }
+
+    /// Takes one restart if the window has room, and says whether it did.
+    pub(super) fn take(&mut self, now: tokio::time::Instant) -> bool {
+        self.taken.retain(|at| now.saturating_duration_since(*at) < self.window);
+        if self.taken.len() >= self.max_restarts as usize {
+            return false;
+        }
+        self.taken.push(now);
+        true
+    }
+}
+
 /// Application instance wrapper
 pub(super) struct ApplicationInstance {
     /// Application implementation
@@ -71,12 +130,18 @@ pub(super) struct ApplicationInstance {
     pub(super) dependencies: Vec<String>,
     /// Limit for one start, resolved at registration from the spec or the default.
     pub(super) start_timeout: std::time::Duration,
+    /// The application's own stop limit, read at registration; `None` when it declares none.
+    pub(super) shutdown_timeout: Option<std::time::Duration>,
+    /// Restarts after the loss of the supervision tree; `None` when the application declares none.
+    pub(super) restart_budget: Option<RestartBudget>,
     /// Why the application is `Failed`; set with that state, cleared when it runs again.
     pub(super) failure: Option<crate::FailureCause>,
-    /// Identifier the application is also reachable by (see `resolve_key`).
-    pub(super) application_id: String,
-    /// Registration order, so shutdown can stop the last registered application first.
+    /// Registration order, so shutdown can stop the last registered application first. A new
+    /// registration of the same name gets a new one, which tells it apart from the old.
     pub(super) sequence: u64,
+    /// Set while a restart after a tree loss waits out its backoff for this application; a
+    /// stop or a start of it clears it, which cancels the pending restart.
+    pub(super) restart_pending: bool,
     /// Current state
     pub(super) state: ApplicationState,
     /// When the application was deployed (registered)
@@ -107,11 +172,12 @@ pub struct ApplicationManagerImpl {
     pub(super) node_context: Arc<RwLock<Option<Arc<dyn ApplicationNode>>>>,
     /// Bounded `tenant_id`/`namespace` metric labels; a namespace is the application name.
     pub(super) metric_scopes: Arc<BoundedScopes<ScopeLabels>>,
+    /// The node's metrics service, which gives a registered application's scope its own series.
+    /// Set once by the node after service initialization (the manager is built before the
+    /// metrics service exists); until then, and in tests, no scope is admitted.
+    pub(super) metric_admission: Arc<std::sync::OnceLock<Arc<dyn plexspaces_actor::MetricScopeAdmission>>>,
     /// Last gauge values published per application, in `GAUGE_NAMES` order.
     pub(super) published_gauges: Arc<std::sync::Mutex<HashMap<AppKey, [f64; GAUGE_NAMES.len()]>>>,
-    /// `(tenant, application_id)` -> key, for applications whose id differs from their name.
-    /// Locked only while holding (or after releasing) the table lock, never before it.
-    pub(super) ids: Arc<std::sync::Mutex<HashMap<AppKey, AppKey>>>,
     /// Source of [`ApplicationInstance::sequence`].
     pub(super) next_sequence: Arc<AtomicU64>,
     /// Counter bumped whenever a start or stop settles, so a start that finds a dependency
@@ -136,8 +202,8 @@ impl ApplicationManagerImpl {
             batches: Arc::new(tokio::sync::watch::channel(0).0),
             node_context: Arc::new(RwLock::new(None)),
             metric_scopes: Arc::new(BoundedScopes::new(ScopeLabels::new)),
+            metric_admission: Arc::new(std::sync::OnceLock::new()),
             published_gauges: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            ids: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_sequence: Arc::new(AtomicU64::new(0)),
             state_changes: Arc::new(tokio::sync::watch::channel(0).0),
         }
@@ -171,15 +237,10 @@ impl ApplicationManagerImpl {
         AppKey::new(ctx.tenant_id(), name)
     }
 
-    /// Like [`Self::key`], but `id` may also be the `application_id` of a WASM application of
-    /// the same tenant. Only that tenant's applications are searched.
-    pub(super) async fn resolve_key(&self, ctx: &RequestContext, id: &str) -> AppKey {
-        let key = Self::key(ctx, id);
-        if self.applications.read().await.contains_key(&key) {
-            return key;
-        }
-        let ids = self.ids.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        ids.get(&key).cloned().unwrap_or(key)
+    /// Sets the metrics service that admits the scope of every registered application. The
+    /// node calls it once the metrics service exists; a later call is ignored.
+    pub fn set_metric_admission(&self, admission: Arc<dyn plexspaces_actor::MetricScopeAdmission>) {
+        let _ = self.metric_admission.set(admission);
     }
 
     /// Set the node context for the application manager.
@@ -239,5 +300,72 @@ impl ApplicationManagerImpl {
 impl Default for ApplicationManagerImpl {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod restart_budget_tests {
+    use super::*;
+    use plexspaces_proto::application::v1::ApplicationRestartPolicy;
+    use std::time::Duration;
+
+    fn secs(seconds: i64, nanos: i32) -> Option<prost_types::Duration> {
+        Some(prost_types::Duration { seconds, nanos })
+    }
+
+    fn policy(
+        max_restarts: u32,
+        window: Option<prost_types::Duration>,
+        backoff: Option<prost_types::Duration>,
+    ) -> ApplicationRestartPolicy {
+        ApplicationRestartPolicy { max_restarts, window, backoff }
+    }
+
+    #[test]
+    fn no_policy_or_zero_restarts_means_no_budget() {
+        assert!(RestartBudget::resolve("app", None).unwrap().is_none());
+        let none_allowed = policy(0, secs(5, 0), None);
+        assert!(RestartBudget::resolve("app", Some(&none_allowed)).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_missing_or_zero_duration_takes_the_default() {
+        for declared in [policy(1, None, None), policy(1, secs(0, 0), secs(0, 0))] {
+            let budget = RestartBudget::resolve("app", Some(&declared)).unwrap().unwrap();
+            assert_eq!(budget.window, Duration::from_secs(60));
+            assert_eq!(budget.backoff, Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn an_hour_is_accepted_and_a_second_more_is_refused() {
+        let ok = RestartBudget::resolve("app", Some(&policy(1, secs(3600, 0), secs(3600, 0))));
+        assert_eq!(ok.unwrap().unwrap().window, Duration::from_secs(3600));
+        for bad in [policy(1, secs(3601, 0), None), policy(1, None, secs(3601, 0))] {
+            assert!(matches!(
+                RestartBudget::resolve("app", Some(&bad)),
+                Err(ApplicationError::ConfigError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn fractions_and_negative_values_are_refused_naming_the_field() {
+        let nanos = RestartBudget::resolve("app", Some(&policy(1, secs(1, 5), None)));
+        let negative = RestartBudget::resolve("app", Some(&policy(1, None, secs(-1, 0))));
+        assert!(matches!(nanos, Err(ApplicationError::ConfigError(m)) if m.contains("window")));
+        assert!(matches!(negative, Err(ApplicationError::ConfigError(m)) if m.contains("backoff")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restarts_are_taken_until_the_window_is_full_and_again_once_it_slides() {
+        let mut budget =
+            RestartBudget::resolve("app", Some(&policy(2, secs(10, 0), None))).unwrap().unwrap();
+        let start = tokio::time::Instant::now();
+
+        assert!(budget.take(start));
+        assert!(budget.take(start + Duration::from_secs(1)));
+        assert!(!budget.take(start + Duration::from_secs(9)));
+        assert!(budget.take(start + Duration::from_secs(10)));
     }
 }

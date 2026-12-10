@@ -53,9 +53,10 @@ Example::
 from __future__ import annotations
 
 import time
-import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
+
+from .ulid import new_ulid
 
 
 # ---------------------------------------------------------------------------
@@ -65,11 +66,6 @@ from typing import Any, Dict, List, Optional
 def _now_ms() -> int:
     """Current time as integer milliseconds since the Unix epoch."""
     return int(time.time() * 1000)
-
-
-def _new_ulid() -> str:
-    """Generate a new ULID-compatible unique string (UUID4 fallback)."""
-    return str(uuid.uuid4())
 
 
 # ---------------------------------------------------------------------------
@@ -93,7 +89,7 @@ class AgentStep:
     """A single step in an agent's OODA trajectory."""
 
     def __init__(self, kind: str, method: str, input_data: Any = None):
-        self.step_id: str = _new_ulid()
+        self.step_id: str = new_ulid()
         self.kind: str = kind
         self.method: str = method
         self.input: Any = input_data
@@ -167,7 +163,7 @@ class AgentTrajectory:
         eval_run_id: str = "",
         scenario_id: str = "",
     ):
-        self.trajectory_id: str = _new_ulid()
+        self.trajectory_id: str = new_ulid()
         self.agent_actor_id: str = agent_actor_id
         self.eval_run_id: str = eval_run_id
         self.scenario_id: str = scenario_id

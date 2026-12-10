@@ -39,7 +39,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// A request's timeout, or `default` when it carries none.
 pub(super) fn timeout_or(timeout: Option<prost_types::Duration>, default: Duration) -> Duration {
     timeout
-        .map(|d| Duration::from_secs(d.seconds as u64) + Duration::from_nanos(d.nanos as u64))
+        .as_ref()
+        .map(plexspaces_actor::parallel::clamp_proto_timeout)
         .unwrap_or(default)
 }
 
@@ -203,6 +204,7 @@ impl ActorServiceImpl {
         ctx: &RequestContext,
         req: MapShardGroupRequest,
     ) -> Result<MapShardGroupResponse, BoxError> {
+        Self::authorize_messages(ctx, req.map_function.iter())?;
         let start_time = Instant::now();
         let group_id = req.group_id.clone();
         let request_id = req.request_id.clone();
@@ -246,6 +248,7 @@ impl ActorServiceImpl {
         ctx: &RequestContext,
         req: ScatterGatherRequest,
     ) -> Result<ScatterGatherResponse, BoxError> {
+        Self::authorize_messages(ctx, req.query.iter())?;
         let start_time = Instant::now();
         let group_id = req.group_id.clone();
         let request_id = req.request_id.clone();
@@ -400,6 +403,21 @@ fn log_map_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_timeout_is_clamped_to_zero_and_the_shard_maximum() {
+        let default = Duration::from_secs(5);
+        let proto = |seconds, nanos| Some(prost_types::Duration { seconds, nanos });
+        let max = Duration::from_secs(plexspaces_actor::parallel::MAX_SHARD_TIMEOUT_SECS);
+
+        assert_eq!(timeout_or(None, default), default);
+        assert_eq!(timeout_or(proto(2, 500_000_000), default), Duration::from_millis(2_500));
+        assert_eq!(timeout_or(proto(-5, 0), default), Duration::ZERO);
+        assert_eq!(timeout_or(proto(1, -2_000_000_000), default), Duration::ZERO);
+        assert_eq!(timeout_or(proto(0, i32::MAX), default), Duration::from_nanos(i32::MAX as u64));
+        assert_eq!(timeout_or(proto(i64::MAX, 0), default), max);
+        assert_eq!(timeout_or(proto(i64::MIN, i32::MIN), default), Duration::ZERO);
+    }
 
     fn shard(shard_id: u32, millis: u64, success: bool) -> ShardResult {
         (

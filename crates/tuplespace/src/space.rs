@@ -327,10 +327,25 @@ impl TupleSpace {
         rx
     }
 
-    /// Bulk write tuples
+    /// Writes all `tuples` or none, then notifies watchers.
+    ///
+    /// All or nothing on in-memory, SQL and Redis; NOT on DynamoDB (see
+    /// docs/detailed-design.md, "a batch write is all or nothing").
     pub async fn write_batch(&self, tuples: Vec<Tuple>) -> Result<(), TupleSpaceError> {
-        for tuple in tuples {
-            self.write(tuple).await?;
+        if tuples.is_empty() {
+            return Ok(());
+        }
+        match &self.storage {
+            TupleSpaceBackend::InMemory { tuples: stored } => {
+                Self::append_unexpired(&mut *stored.write().await, tuples.iter().cloned());
+            }
+            TupleSpaceBackend::External(storage) => {
+                storage.write_batch(tuples.clone()).await?;
+            }
+        }
+        self.counters.writes.fetch_add(tuples.len() as u64, Ordering::Relaxed);
+        for tuple in &tuples {
+            self.notify_watchers(tuple, WatchEvent::Added, "Added").await;
         }
         Ok(())
     }
@@ -401,13 +416,18 @@ impl TupleSpace {
         Ok(())
     }
 
+    /// The one in-memory append: sweeps expired tuples, then adds `new` (one write lock, so a
+    /// batch is visible whole).
+    fn append_unexpired(stored: &mut Vec<Tuple>, new: impl Iterator<Item = Tuple>) {
+        stored.retain(|t| !t.is_expired());
+        stored.extend(new);
+    }
+
     /// Internal helper for writing tuple to storage (used by both public method and trait)
     async fn write_to_storage(&self, tuple: &Tuple) -> Result<(), TupleSpaceError> {
         match &self.storage {
             TupleSpaceBackend::InMemory { tuples } => {
-                let mut tuples_guard = tuples.write().await;
-                tuples_guard.retain(|t| !t.is_expired());
-                tuples_guard.push(tuple.clone());
+                Self::append_unexpired(&mut *tuples.write().await, std::iter::once(tuple.clone()));
             }
             TupleSpaceBackend::External(storage) => {
                 storage.write(tuple.clone()).await?;
@@ -552,6 +572,10 @@ impl TupleSpaceProvider for TupleSpace {
         TupleSpace::stats(self).await
     }
 
+    async fn write_batch(&self, tuples: Vec<Tuple>) -> Result<(), TupleSpaceError> {
+        TupleSpace::write_batch(self, tuples).await
+    }
+
     async fn take(&self, pattern: &Pattern) -> Result<Option<Tuple>, TupleSpaceError> {
         TupleSpace::take(self, pattern.clone()).await
     }
@@ -620,6 +644,89 @@ mod tests {
             2,
             "the other tuples must stay in storage"
         );
+    }
+
+    #[tokio::test]
+    async fn write_batch_stores_every_tuple_and_counts_them() {
+        let space = TupleSpace::with_tenant_namespace("t", "ns");
+        let batch: Vec<Tuple> = (1..=3_i64).map(|v| Tuple::new(vec![TupleField::Integer(v)])).collect();
+
+        space.write_batch(batch).await.unwrap();
+        space.write_batch(Vec::new()).await.unwrap();
+
+        let stats = TupleSpaceProvider::stats(&space).await.unwrap();
+        assert_eq!(stats.current_size(), 3);
+        assert_eq!(stats.total_writes(), 3);
+    }
+
+    /// A storage whose batch commit always fails, to prove a failed batch counts and tells no one.
+    struct FailingBatchStorage;
+
+    #[async_trait::async_trait]
+    impl crate::storage::TupleSpaceStorage for FailingBatchStorage {
+        fn scoped(&self, _tenant: &str, _namespace: &str) -> Arc<dyn crate::storage::TupleSpaceStorage> {
+            Arc::new(FailingBatchStorage)
+        }
+        async fn write(&self, _tuple: Tuple) -> Result<String, TupleSpaceError> {
+            Err(TupleSpaceError::BackendError("unused".to_string()))
+        }
+        async fn write_batch(&self, _tuples: Vec<Tuple>) -> Result<Vec<String>, TupleSpaceError> {
+            Err(TupleSpaceError::BackendError("commit failed".to_string()))
+        }
+        async fn read(&self, _p: Pattern, _t: Option<std::time::Duration>) -> Result<Vec<Tuple>, TupleSpaceError> {
+            Ok(Vec::new())
+        }
+        async fn take(&self, _p: Pattern, _l: usize, _t: Option<std::time::Duration>) -> Result<Vec<Tuple>, TupleSpaceError> {
+            Ok(Vec::new())
+        }
+        async fn count(&self, _p: Pattern) -> Result<usize, TupleSpaceError> {
+            Ok(0)
+        }
+        async fn exists(&self, _p: Pattern) -> Result<bool, TupleSpaceError> {
+            Ok(false)
+        }
+        async fn renew_lease(
+            &self,
+            _id: &str,
+            _ttl: Option<std::time::Duration>,
+        ) -> Result<chrono::DateTime<chrono::Utc>, TupleSpaceError> {
+            Err(TupleSpaceError::NotSupported("unused".to_string()))
+        }
+        async fn clear(&self) -> Result<(), TupleSpaceError> {
+            Ok(())
+        }
+        async fn stats(&self) -> Result<plexspaces_proto::tuplespace::v1::StorageStats, TupleSpaceError> {
+            Err(TupleSpaceError::NotSupported("unused".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_external_batch_is_not_counted_and_the_error_reaches_the_caller() {
+        let space = TupleSpace::with_storage(Arc::new(FailingBatchStorage), "tenant", "ns");
+        let batch = vec![Tuple::new(vec![TupleField::Integer(1)]), Tuple::new(vec![TupleField::Integer(2)])];
+
+        let result = space.write_batch(batch).await;
+
+        assert!(matches!(result, Err(TupleSpaceError::BackendError(ref m)) if m == "commit failed"), "{result:?}");
+        assert_eq!(space.counters.writes.load(Ordering::Relaxed), 0, "nothing was written, nothing is counted");
+    }
+
+    #[cfg(feature = "sql-backend")]
+    #[tokio::test]
+    async fn external_write_batch_goes_through_the_storage_batch() {
+        use crate::storage::sql::{SqlStorage, SqliteConfig};
+
+        let root = Arc::new(
+            SqlStorage::new_sqlite(SqliteConfig { database_path: ":memory:".to_string() })
+                .await
+                .unwrap(),
+        );
+        let space = TupleSpace::with_storage(root, "tenant", "ns");
+        let batch: Vec<Tuple> = (1..=4_i64).map(|v| Tuple::new(vec![TupleField::Integer(v)])).collect();
+
+        space.write_batch(batch).await.unwrap();
+
+        assert_eq!(TupleSpaceProvider::stats(&space).await.unwrap().current_size(), 4);
     }
 
     #[tokio::test]

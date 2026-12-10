@@ -19,7 +19,10 @@
 //! A [`JournalStorage`] that delegates to an inner store and fails flush or append on demand,
 //! so tests can exercise the facet's error paths against the real storage contract.
 
-use crate::{JournalError, JournalResult, JournalStorage};
+use crate::{
+    CheckpointStore, EventStore, JournalEntryStore, JournalError, JournalResult, JournalStorage,
+    ReminderStore, ScopedPurge,
+};
 use async_trait::async_trait;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::{PageRequest, PageResponse};
@@ -50,7 +53,7 @@ impl FaultyStorage {
 }
 
 #[async_trait]
-impl JournalStorage for FaultyStorage {
+impl JournalEntryStore for FaultyStorage {
     async fn append_entry(&self, ctx: &RequestContext, entry: &JournalEntry) -> JournalResult<u64> {
         if self.fail_append.load(Ordering::SeqCst) {
             return Err(JournalError::Storage("injected append failure".to_string()));
@@ -66,6 +69,24 @@ impl JournalStorage for FaultyStorage {
         self.inner.replay_from(ctx, actor_id, from_sequence).await
     }
 
+    async fn truncate_to(&self, ctx: &RequestContext, actor_id: &str, sequence: u64) -> JournalResult<u64> {
+        self.inner.truncate_to(ctx, actor_id, sequence).await
+    }
+
+    async fn get_stats(&self, ctx: &RequestContext, actor_id: Option<&str>) -> JournalResult<JournalStats> {
+        self.inner.get_stats(ctx, actor_id).await
+    }
+
+    async fn flush(&self) -> JournalResult<()> {
+        if self.fail_flush.load(Ordering::SeqCst) {
+            return Err(JournalError::Storage("injected flush failure".to_string()));
+        }
+        self.inner.flush().await
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for FaultyStorage {
     async fn get_latest_checkpoint(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<Checkpoint> {
         self.inner.get_latest_checkpoint(ctx, actor_id).await
     }
@@ -77,15 +98,10 @@ impl JournalStorage for FaultyStorage {
     async fn prune_checkpoints(&self, ctx: &RequestContext, actor_id: &str, retain: u32) -> JournalResult<u64> {
         self.inner.prune_checkpoints(ctx, actor_id, retain).await
     }
+}
 
-    async fn truncate_to(&self, ctx: &RequestContext, actor_id: &str, sequence: u64) -> JournalResult<u64> {
-        self.inner.truncate_to(ctx, actor_id, sequence).await
-    }
-
-    async fn get_stats(&self, ctx: &RequestContext, actor_id: Option<&str>) -> JournalResult<JournalStats> {
-        self.inner.get_stats(ctx, actor_id).await
-    }
-
+#[async_trait]
+impl ScopedPurge for FaultyStorage {
     async fn purge_actor(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
         self.inner.purge_actor(ctx, actor_id).await
     }
@@ -93,12 +109,16 @@ impl JournalStorage for FaultyStorage {
     async fn purge_namespace(&self, ctx: &RequestContext) -> JournalResult<u64> {
         self.inner.purge_namespace(ctx).await
     }
+}
 
-    async fn flush(&self) -> JournalResult<()> {
-        if self.fail_flush.load(Ordering::SeqCst) {
-            return Err(JournalError::Storage("injected flush failure".to_string()));
-        }
-        self.inner.flush().await
+#[async_trait]
+impl EventStore for FaultyStorage {
+    async fn last_event_sequence(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
+        self.inner.last_event_sequence(ctx, actor_id).await
+    }
+
+    async fn truncate_events_to(&self, ctx: &RequestContext, actor_id: &str, sequence: u64) -> JournalResult<u64> {
+        self.inner.truncate_events_to(ctx, actor_id, sequence).await
     }
 
     async fn append_event(&self, ctx: &RequestContext, event: &ActorEvent) -> JournalResult<u64> {
@@ -139,7 +159,10 @@ impl JournalStorage for FaultyStorage {
             .get_actor_history_paginated(ctx, actor_id, page_request)
             .await
     }
+}
 
+#[async_trait]
+impl ReminderStore for FaultyStorage {
     async fn register_reminder(&self, ctx: &RequestContext, reminder_state: &ReminderState) -> JournalResult<()> {
         self.inner.register_reminder(ctx, reminder_state).await
     }

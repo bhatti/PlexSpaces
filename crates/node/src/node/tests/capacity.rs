@@ -127,7 +127,7 @@ async fn test_register_actor_with_config() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     let config = create_actor_config_with_resources(2.0, 1024 * 1024 * 512, 1024 * 1024 * 1024, 0);
 
@@ -148,7 +148,7 @@ async fn test_register_actor_with_config() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     // Verify config is stored
@@ -228,7 +228,7 @@ async fn test_register_actor_without_config() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // Actor already registered - no need to update config
     let _actor_registry = get_actor_registry(&node).await;
@@ -296,7 +296,7 @@ async fn test_unregister_actor_removes_config() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     let config = create_actor_config_with_resources(1.0, 1024 * 1024 * 256, 0, 0);
 
@@ -317,7 +317,7 @@ async fn test_unregister_actor_removes_config() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     // Verify config is stored
@@ -399,7 +399,7 @@ async fn test_calculate_node_capacity_with_actors() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
     let config1 = create_actor_config_with_resources(2.0, 1024 * 1024 * 512, 1024 * 1024 * 1024, 0);
     let actor_registry = get_actor_registry(&node).await;
     if let Some(sender1) = actor_registry.lookup_actor(&empty_scope(), &actor1_ref.id().clone()).await {
@@ -417,7 +417,7 @@ async fn test_calculate_node_capacity_with_actors() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     // Register second actor with resources
@@ -464,7 +464,7 @@ async fn test_calculate_node_capacity_with_actors() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
     let actor_registry = get_actor_registry(&node).await;
     if let Some(sender2) = actor_registry.lookup_actor(&empty_scope(), &actor2_ref.id().clone()).await {
         // Tenant comes from auth, not config
@@ -481,7 +481,7 @@ async fn test_calculate_node_capacity_with_actors() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     // Calculate capacity
@@ -586,7 +586,7 @@ async fn test_calculate_node_capacity_with_actor_without_resources() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
     let mut config = plexspaces_proto::v1::actor::ActorConfig::default();
     config.resource_requirements = None; // No resource requirements
     config.config_schema_version = 1;
@@ -606,7 +606,7 @@ async fn test_calculate_node_capacity_with_actor_without_resources() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     // Calculate capacity
@@ -665,7 +665,7 @@ async fn test_calculate_node_capacity_after_unregister() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // Verify allocated resources
     let capacity = node.calculate_node_capacity().await;
@@ -772,7 +772,7 @@ async fn test_calculate_node_capacity_with_partial_resource_spec() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
     let actor_registry = get_actor_registry(&node).await;
     if let Some(sender) = actor_registry.lookup_actor(&empty_scope(), &actor_ref.id().clone()).await {
         // Tenant comes from auth, not config
@@ -789,7 +789,7 @@ async fn test_calculate_node_capacity_with_partial_resource_spec() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     // Calculate capacity

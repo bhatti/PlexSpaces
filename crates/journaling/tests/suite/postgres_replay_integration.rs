@@ -292,8 +292,7 @@ mod postgres_integration_tests {
             .on_attach(actor_id, crate::suite::attach_config())
             .await;
 
-        assert!(result.is_err(), "Should fail with schema version mismatch");
-        let error_msg = format!("{}", result.unwrap_err());
+        let error_msg = format!("{}", result.expect_err("Should fail with schema version mismatch"));
         assert!(
             error_msg.contains("Incompatible checkpoint schema version"),
             "Error should mention schema version"

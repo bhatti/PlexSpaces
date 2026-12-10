@@ -39,6 +39,12 @@ impl ActorRegistry {
         self.actors.read().await.get(&key).cloned()
     }
 
+    /// Data messages queued in the mailbox of `actor_id` in the tenant of `ctx`. `None` when the
+    /// actor has no live local mailbox here (unknown, remote, or passivated).
+    pub async fn queue_depth(&self, ctx: &RequestContext, actor_id: &ActorId) -> Option<usize> {
+        self.lookup_actor(ctx, actor_id).await?.queue_depth()
+    }
+
     /// Returns the local runtime/state handle of a live actor, if it exposes one.
     pub async fn get_actor_instance(
         &self,
@@ -163,8 +169,10 @@ impl ActorRegistry {
     /// `ctx`.
     pub async fn is_actor_registered(&self, ctx: &RequestContext, actor_id: &ActorId) -> bool {
         let key = ScopedActorKey::new(ctx, actor_id);
-        self.registered_actor_entries.read().await.contains(&key)
-            || self.actors.read().await.contains_key(&key)
+        // The inventory guard is released before `actors` is awaited: registration takes them in
+        // the opposite order.
+        let in_inventory = self.registered_actor_entries.read().await.contains(&key);
+        in_inventory || self.actors.read().await.contains_key(&key)
     }
 
     /// Discovers actors of `actor_type` in the tenant and namespace of `ctx` (O(1) via the

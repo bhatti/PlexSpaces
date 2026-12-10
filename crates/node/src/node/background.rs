@@ -184,25 +184,16 @@ impl Node {
             return;
         }
         let service_locator = self.service_locator.clone();
-        *running = Some(StoppableTask::spawn(|mut stop| async move {
-            // Delay: a pass that overruns its interval must not be followed by a burst of
-            // catch-up passes.
-            let mut interval = tokio::time::interval(IDLE_PASSIVATION_INTERVAL);
-            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {}
-                    _ = &mut stop => return,
+        *running = Some(StoppableTask::spawn_periodic(
+            tokio::time::Instant::now(),
+            IDLE_PASSIVATION_INTERVAL,
+            move || {
+                let service_locator = service_locator.clone();
+                async move {
+                    run_idle_passivation_pass(&service_locator).await;
                 }
-                // A pass can run as long as the slowest stop. Stopping the node abandons it
-                // instead of waiting: the actors it was stopping finish their teardown on
-                // their own.
-                tokio::select! {
-                    _ = run_idle_passivation_pass(&service_locator) => {}
-                    _ = &mut stop => return,
-                }
-            }
-        }));
+            },
+        ));
     }
 
     /// Stops the idle-passivation loop; a pass in flight is abandoned, not awaited.
@@ -228,22 +219,18 @@ impl Node {
         let node_id = self.id.as_str().to_string();
         let service_locator = self.service_locator.clone();
         let period = stale_scan_interval(heartbeat_interval);
-        *running = Some(StoppableTask::spawn(|mut stop| async move {
-            // The first scan is one period away: a node that has just started has not yet
-            // registered itself or seen its peers' heartbeats.
-            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {}
-                    _ = &mut stop => return,
+        // The first scan is one period away: a node that has just started has not yet
+        // registered itself or seen its peers' heartbeats.
+        *running = Some(StoppableTask::spawn_periodic(
+            tokio::time::Instant::now() + period,
+            period,
+            move || {
+                let (node_id, service_locator) = (node_id.clone(), service_locator.clone());
+                async move {
+                    scan_stale_node_registrations(&node_id, &service_locator, heartbeat_interval).await;
                 }
-                tokio::select! {
-                    _ = scan_stale_node_registrations(&node_id, &service_locator, heartbeat_interval) => {}
-                    _ = &mut stop => return,
-                }
-            }
-        }));
+            },
+        ));
     }
 
     /// Stops the stale-registration scan; a scan in flight is abandoned, not awaited.
@@ -334,6 +321,32 @@ impl StoppableTask {
         }
     }
 
+    /// Runs `pass` at `first_tick` and then every `period` until stopped. Stopping drops a pass
+    /// in flight instead of waiting for it (the slowest pass can outlast the node's shutdown
+    /// budget), so a pass must be safe to cancel.
+    fn spawn_periodic<F, Fut>(first_tick: tokio::time::Instant, period: Duration, pass: F) -> Self
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        Self::spawn(|mut stop| async move {
+            let mut interval = tokio::time::interval_at(first_tick, period);
+            // Delay: a pass that overruns its interval must not be followed by a burst of
+            // catch-up passes.
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = &mut stop => return,
+                }
+                tokio::select! {
+                    () = pass() => {}
+                    _ = &mut stop => return,
+                }
+            }
+        })
+    }
+
     /// Signals the loop and waits until it has returned.
     async fn stop(self) {
         // Err means the loop already ended; the join below reports how.
@@ -379,6 +392,85 @@ mod tests {
         );
         node.stop_idle_timeout_monitor().await;
         assert!(node.idle_passivation.lock().unwrap().is_none());
+    }
+
+    /// Dropped when the future holding it is dropped: proves a pass was abandoned, not awaited.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_abandons_a_pass_that_never_finishes() {
+        let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = abandoned.clone();
+        let task = StoppableTask::spawn_periodic(tokio::time::Instant::now(), IDLE_PASSIVATION_INTERVAL, move || {
+            let started_tx = started_tx.clone();
+            let guard = DropFlag(flag.clone());
+            async move {
+                let _guard = guard;
+                started_tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        started.recv().await.expect("the first pass started");
+
+        // A hang here means the stop waited for the pass; the paused clock fires the timeout.
+        tokio::time::timeout(Duration::from_secs(5), task.stop())
+            .await
+            .expect("stop returns while a pass is still running");
+
+        assert!(abandoned.load(std::sync::atomic::Ordering::SeqCst), "the pass was dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_pass_is_not_followed_by_a_burst_of_catch_up_passes() {
+        let period = IDLE_PASSIVATION_INTERVAL;
+        let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = StoppableTask::spawn_periodic(tokio::time::Instant::now(), period, move || {
+            let started_tx = started_tx.clone();
+            let first = runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            async move {
+                started_tx.send(tokio::time::Instant::now()).unwrap();
+                if first {
+                    // Overruns three intervals; the missed ticks must not be replayed.
+                    tokio::time::sleep(period * 7 / 2).await;
+                }
+            }
+        });
+
+        let mut starts = Vec::new();
+        for _ in 0..4 {
+            starts.push(started.recv().await.expect("a pass started"));
+        }
+        task.stop().await;
+
+        assert_eq!(starts[1] - starts[0], period * 7 / 2, "the slow pass ran to its end");
+        assert!(
+            starts[3] - starts[1] >= period * 2,
+            "passes after the overrun keep one interval apart: {starts:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_pass_waits_for_the_given_start() {
+        let period = IDLE_PASSIVATION_INTERVAL;
+        let begin = tokio::time::Instant::now();
+        let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let task = StoppableTask::spawn_periodic(begin + period, period, move || {
+            let started_tx = started_tx.clone();
+            async move { started_tx.send(tokio::time::Instant::now()).unwrap() }
+        });
+
+        let first = started.recv().await.expect("a pass started");
+        task.stop().await;
+
+        assert_eq!(first - begin, period, "no pass runs before the first tick");
     }
 
     #[tokio::test(start_paused = true)]

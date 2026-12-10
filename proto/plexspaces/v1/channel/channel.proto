@@ -47,10 +47,10 @@ import "buf/validate/validate.proto";
 import "google/api/annotations.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/config/config.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/channel/channel;plexspaces_channel_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/channel/channel;plexspaces_channel_v1";
 
 // Channel provider type determines the underlying transport
 enum ChannelProvider {
@@ -649,4 +649,8 @@ enum ChannelErrorCode {
   CHANNEL_ERROR_ALREADY_EXISTS = 7;
   // The backend does not implement the requested capability (for example dead-lettering)
   CHANNEL_ERROR_NOT_SUPPORTED = 8;
+  // The message is larger than the service allows
+  CHANNEL_ERROR_PAYLOAD_TOO_LARGE = 9;
+  // The backend failed; the detail is logged, not returned to callers
+  CHANNEL_ERROR_INTERNAL = 10;
 }

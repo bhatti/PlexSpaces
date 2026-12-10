@@ -85,6 +85,10 @@ impl MessageSender for ActorRef {
         ActorRef::set_local_state_handle(self, handle).await;
     }
 
+    fn queue_depth(&self) -> Option<usize> {
+        ActorRef::queue_depth(self)
+    }
+
     fn created_at(&self) -> Option<prost_types::Timestamp> {
         self.created_at
     }

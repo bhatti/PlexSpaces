@@ -390,7 +390,7 @@ async fn test_local_actor_calling_ask_of_remote_actor() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // Spawn task to handle messages and reply via ActorRegistry (simpler and more robust)
     let actor_registry1_clone = actor_registry1.clone();
@@ -540,7 +540,7 @@ async fn test_chained_asks_multi_node() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // Spawn task to handle messages and reply via ActorRegistry (simpler and more robust)
     let actor_registry1_clone = actor_registry1.clone();
@@ -688,7 +688,7 @@ async fn test_concurrent_asks_multi_node() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // Spawn task to handle messages and reply via ActorRegistry (simpler and more robust)
     let actor_registry1_clone = actor_registry1.clone();

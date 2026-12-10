@@ -22,6 +22,7 @@ use super::ApplicationServiceImpl;
 use plexspaces_actor::grpc_request_context::{authorize, derive};
 use plexspaces_actor::RequestContextExt;
 use plexspaces_application::ApplicationError as AppError;
+use plexspaces_common::release_config::{bounded_shutdown_limit, positive_duration};
 use plexspaces_proto::application::v1::{UndeployApplicationRequest, UndeployApplicationResponse};
 use std::time::Duration;
 use tonic::{Request, Response, Status};
@@ -49,6 +50,22 @@ async fn authorize_dependents(
         .try_for_each(|name| authorize(caller, name))
 }
 
+/// The time an undeploy may take to stop the application: the request's `timeout` when it is
+/// positive, else the limit the application declares, else the node's grace period; never more
+/// than the shutdown maximum (a request of years would hold the application in `Stopping`).
+///
+/// Decision: the most specific limit wins and the last resort is the node's configured grace
+/// period, handed to the service at build. Rejected: a constant here (it ignored the operator's
+/// settings), a `ServiceLocator` accessor and a `NodeConfig` field (a new member or proto field
+/// for one number the node already owns).
+fn undeploy_limit(
+    request: Option<&prost_types::Duration>,
+    declared: Option<Duration>,
+    node_grace: Duration,
+) -> Duration {
+    bounded_shutdown_limit(positive_duration(request).or(declared).unwrap_or(node_grace))
+}
+
 impl ApplicationServiceImpl {
     pub(super) async fn undeploy(
         &self,
@@ -62,11 +79,9 @@ impl ApplicationServiceImpl {
 
         // OBSERVABILITY: Record metrics and log undeployment attempt
         self.count_application_event("plexspaces_node_application_undeploy_attempts_total", &tenant_id, ctx.namespace());
-        let timeout_seconds = req.timeout.as_ref().map(|d| d.seconds).unwrap_or(30);
         tracing::info!(
             application_id = %req.application_id,
             tenant_id = %tenant_id,
-            timeout_seconds = timeout_seconds,
             "Undeploying application"
         );
 
@@ -83,8 +98,15 @@ impl ApplicationServiceImpl {
         // Get ApplicationManager from ServiceLocator
         let application_manager = self.get_application_manager().await?;
         authorize_dependents(&application_manager, &ctx, &scope, &req.application_id).await?;
-        let timeout =
-            Duration::from_secs(req.timeout.as_ref().map(|d| d.seconds as u64).unwrap_or(30));
+        let declared = application_manager
+            .declared_shutdown_timeout(&scope, &req.application_id)
+            .await;
+        let timeout = undeploy_limit(req.timeout.as_ref(), declared, self.shutdown_grace);
+        tracing::info!(
+            application_id = %req.application_id,
+            timeout_seconds = timeout.as_secs_f64(),
+            "Stopping application for undeploy"
+        );
         let stopped = match self
             .stop_application(&application_manager, &scope, &req.application_id, timeout)
             .await
@@ -186,7 +208,7 @@ impl ApplicationServiceImpl {
                         error = %e,
                         "Undeploy failed: Failed to stop application"
                     );
-                    Status::internal(format!("Failed to stop application: {}", e))
+                    crate::internal_failure::internal_failure("stop application", &e)
                 }
             })?;
         // The manager stops running dependents before the application; they stay registered, and
@@ -219,7 +241,7 @@ impl ApplicationServiceImpl {
                     error = %e,
                     "Undeploy failed: Failed to unregister application"
                 );
-                Status::internal(format!("Failed to unregister application: {}", e))
+                crate::internal_failure::internal_failure("unregister application", &e)
             })
     }
 
@@ -303,7 +325,7 @@ impl ApplicationServiceImpl {
         // object registrations of the dead application behind; the failures are reported together.
         let mut cleanup_errors: Vec<String> = Vec::new();
         let mut purged_records = 0_u64;
-        if let Some(journal_storage) = self.service_locator.get_journal_storage().await {
+        if let Some(journal_storage) = self.service_locator.get_scoped_purge().await {
             // One scoped purge covers every actor of the application's tenant and namespace.
             match journal_storage.purge_namespace(&ctx).await {
                 Ok(purged) => purged_records += purged,
@@ -341,11 +363,10 @@ impl ApplicationServiceImpl {
                 + purged_records
                 + removed_registrations as u64)
         } else {
-            Err(Status::internal(format!(
-                "Undeploy cleanup of '{}' had failed steps: {}",
-                application_id,
-                cleanup_errors.join("; ")
-            )))
+Err(crate::internal_failure::internal_failure(
+                "undeploy cleanup",
+                &format!("'{}' had failed steps: {}", application_id, cleanup_errors.join("; ")),
+            ))
         }
     }
 }
@@ -362,6 +383,109 @@ mod tests {
     use std::sync::Arc;
     use tempfile::TempDir;
     use tonic::metadata::MetadataValue;
+
+    fn proto_secs(seconds: i64) -> Option<prost_types::Duration> {
+        Some(prost_types::Duration { seconds, nanos: 0 })
+    }
+
+    const GRACE: Duration = Duration::from_secs(25);
+
+    #[test]
+    fn a_positive_request_timeout_wins_over_the_spec_and_the_node_grace() {
+        let limit = undeploy_limit(proto_secs(5).as_ref(), Some(Duration::from_secs(40)), GRACE);
+        assert_eq!(limit, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_zero_or_missing_request_timeout_falls_to_the_spec() {
+        let declared = Some(Duration::from_secs(40));
+        assert_eq!(undeploy_limit(proto_secs(0).as_ref(), declared, GRACE), Duration::from_secs(40));
+        assert_eq!(undeploy_limit(proto_secs(-1).as_ref(), declared, GRACE), Duration::from_secs(40));
+        assert_eq!(undeploy_limit(None, declared, GRACE), Duration::from_secs(40));
+    }
+
+    #[test]
+    fn an_unset_spec_limit_falls_to_the_node_grace() {
+        assert_eq!(undeploy_limit(None, None, GRACE), GRACE);
+        assert_eq!(undeploy_limit(proto_secs(0).as_ref(), None, GRACE), GRACE);
+    }
+
+    #[test]
+    fn a_limit_beyond_the_shutdown_maximum_is_cut_to_it() {
+        let maximum =
+            Duration::from_secs(plexspaces_common::release_config::MAX_SHUTDOWN_TIMEOUT_SECONDS);
+        let one_year = 365 * 24 * 60 * 60;
+        for request in [proto_secs(i64::MAX), proto_secs(one_year), proto_secs(1 << 61)] {
+            assert_eq!(undeploy_limit(request.as_ref(), None, GRACE), maximum, "{request:?}");
+        }
+        // A declared or node limit too large for the clamp at its source is cut here as well.
+        assert_eq!(undeploy_limit(None, Some(Duration::MAX), GRACE), maximum);
+        assert_eq!(undeploy_limit(None, None, Duration::MAX), maximum);
+    }
+
+    /// An application that declares `declared` as its stop limit and records the limit it is
+    /// stopped with.
+    struct RecordsStopLimit {
+        name: &'static str,
+        declared: Option<prost_types::Duration>,
+        limits: Arc<std::sync::Mutex<Vec<Duration>>>,
+    }
+    #[async_trait]
+    impl Application for RecordsStopLimit {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn version(&self) -> &str {
+            "1.0.0"
+        }
+        fn settings(&self) -> plexspaces_application::ApplicationSettings<'_> {
+            plexspaces_application::ApplicationSettings {
+                dependencies: &[],
+                start_timeout: None,
+                shutdown_timeout: self.declared.as_ref(),
+                restart_policy: None,
+            }
+        }
+        async fn start(&mut self, _node: Arc<dyn ApplicationNode>) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn stop(&mut self, limit: Duration) -> Result<(), AppError> {
+            self.limits.lock().unwrap().push(limit);
+            Ok(())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn undeploy_stops_the_application_with_the_resolved_limit() {
+        let apps = TempDir::new().unwrap();
+        let (service, manager) = service(apps.path()).await;
+        // (request, declared, expected): the request wins, else the declared limit, else the
+        // grace. The application is handed that limit less a fifth (at most 5 s) kept for its
+        // force-stop.
+        let cases = [
+            ("by-request", proto_secs(7), proto_secs(40), Duration::from_millis(5_600)),
+            ("by-declared", None, proto_secs(40), Duration::from_secs(35)),
+            ("by-grace", None, None, Duration::from_secs(20)),
+        ];
+        for (name, request, declared, expected) in cases {
+            let limits = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let ctx = plexspaces_actor::RequestContext::new_without_auth("acme".to_string(), name.to_string());
+            manager
+                .register(&ctx, Box::new(RecordsStopLimit { name, declared, limits: limits.clone() }))
+                .await
+                .unwrap();
+            manager.start(&ctx, name).await.unwrap();
+            let mut undeploy = undeploy_request("acme", name);
+            undeploy.get_mut().timeout = request;
+
+            service.undeploy_application(undeploy).await.unwrap();
+
+            assert_eq!(*limits.lock().unwrap(), [expected], "{name}");
+        }
+    }
 
     struct NoopNode;
     impl ApplicationNode for NoopNode {
@@ -389,7 +513,7 @@ mod tests {
         ) -> Result<(), AppError> {
             Ok(())
         }
-        async fn stop(&mut self) -> Result<(), AppError> {
+        async fn stop(&mut self, _limit: Duration) -> Result<(), AppError> {
             Err(AppError::ActorStopFailed(
                 "worker".to_string(),
                 "actor worker not found".to_string(),
@@ -403,21 +527,19 @@ mod tests {
     async fn service(apps_dir: &Path) -> (ApplicationServiceImpl, Arc<ApplicationManagerImpl>) {
         let locator = Arc::new(ServiceLocatorImpl::new());
         locator
-            .register_security_config(plexspaces_proto::node::v1::SecurityConfig {
-                disable_auth: true,
-                ..Default::default()
-            })
-            .await;
-        locator
             .register_runtime_config(RuntimeConfig {
                 wasm_apps_directory: apps_dir.to_string_lossy().into_owned(),
+                security: Some(plexspaces_proto::node::v1::SecurityConfig {
+                    disable_auth: true,
+                    ..Default::default()
+                }),
                 ..Default::default()
             })
             .await;
         let manager = Arc::new(ApplicationManagerImpl::new());
         manager.set_node_context(Arc::new(NoopNode)).await;
         locator.register_application_manager(manager.clone()).await;
-        (ApplicationServiceImpl::new(locator, None), manager)
+        (ApplicationServiceImpl::new(locator, None, GRACE, std::sync::Arc::new(plexspaces_actor::NoMetricScopes)), manager)
     }
 
     fn undeploy_request(tenant: &str, application_id: &str) -> Request<UndeployApplicationRequest> {
@@ -531,6 +653,8 @@ mod tests {
             plexspaces_application::ApplicationSettings {
                 dependencies: &self.dependencies,
                 start_timeout: None,
+                shutdown_timeout: None,
+                restart_policy: None,
             }
         }
         async fn start(
@@ -539,7 +663,10 @@ mod tests {
         ) -> Result<(), plexspaces_application::ApplicationError> {
             Ok(())
         }
-        async fn stop(&mut self) -> Result<(), plexspaces_application::ApplicationError> {
+        async fn stop(
+            &mut self,
+            _limit: Duration,
+        ) -> Result<(), plexspaces_application::ApplicationError> {
             Ok(())
         }
         fn as_any(&self) -> &dyn std::any::Any {

@@ -115,11 +115,11 @@ import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/tuplespace/tuplespace_storage.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/tuplespace;plexspaces_tuplespace_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/tuplespace;plexspaces_tuplespace_v1";
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.tuplespace.v1";
 option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {

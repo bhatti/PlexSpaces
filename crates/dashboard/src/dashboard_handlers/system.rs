@@ -135,7 +135,10 @@ pub(super) async fn api_system_info(
         HttpGatewayState,
     >,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let security_config = service_locator.get_security_config().await;
+    let security_config = service_locator
+        .get_runtime_config()
+        .await
+        .and_then(|runtime| runtime.security);
     let mtls_enabled = security_config
         .as_ref()
         .and_then(|sc| sc.mtls.as_ref())

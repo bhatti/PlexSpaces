@@ -26,8 +26,9 @@ use async_trait::async_trait;
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::supervision::v1::SupervisorEventType;
 
-use super::common::{create_child_spec_sync, create_test_supervisor, test_actor_id, test_actor_id_string};
+use super::common::{create_child_spec_sync, create_test_supervisor, test_actor_id};
 use crate::actor_registry::ActorRegistrationParams;
+use crate::supervisor::restart::RETIRE_PHASE_TIMEOUT;
 use crate::supervisor::{RestartPolicy, SupervisionStrategy, Supervisor};
 use crate::{ActorId, ActorRegistry, ActorStateHandle, MessageSender, RequestContext, RequestContextExt};
 
@@ -44,13 +45,13 @@ async fn a_child_supervisor_in_backoff_does_not_hold_the_restart_turn() {
         Arc::new(crate::NoMetricScopes),
     ));
     let (parent, mut parent_events) = Supervisor::new(
-        test_actor_id_string("parent"),
+        test_actor_id("parent"),
         one_for_one(5),
         Arc::clone(&registry),
         Arc::new(plexspaces_facet::FacetRegistry::new()),
     );
     let (child, _child_events) = Supervisor::new(
-        test_actor_id_string("child-supervisor"),
+        test_actor_id("child-supervisor"),
         one_for_one(5),
         Arc::clone(&registry),
         Arc::new(plexspaces_facet::FacetRegistry::new()),
@@ -78,7 +79,7 @@ async fn a_child_supervisor_in_backoff_does_not_hold_the_restart_turn() {
     let failing = parent.clone();
     let handled = tokio::spawn(async move {
         failing
-            .handle_supervisor_failure(&test_actor_id_string("child-supervisor"), "boom".to_string())
+            .handle_supervisor_failure(&test_actor_id("child-supervisor"), "boom".to_string())
             .await
     });
     // On the current-thread runtime the task runs until it waits for the backoff.
@@ -133,6 +134,26 @@ async fn failure_handling_does_not_wait_for_room_in_a_full_event_channel() {
     assert_eq!(queued, 100, "the channel holds its capacity; the rest was dropped");
 }
 
+#[tokio::test]
+async fn the_failure_latch_is_set_although_the_event_channel_is_full() {
+    let (supervisor, _events) = create_test_supervisor("sup".to_string(), one_for_one(1)).await;
+    supervisor
+        .add_child(create_child_spec_sync("worker".to_string(), RestartPolicy::Permanent))
+        .await
+        .unwrap();
+    // The exhaustion event cannot be queued: the latch must not depend on it.
+    for _ in 0..101 {
+        supervisor.emit(SupervisorEventType::SupervisorEventChildStarted, "x".to_string());
+    }
+
+    let id = test_actor_id("worker");
+    supervisor.handle_failure(&id, "boom".to_string(), None).await.unwrap();
+    let spent = supervisor.handle_failure(&id, "boom".to_string(), None).await;
+
+    assert!(matches!(spent, Err(crate::SupervisorError::MaxRestartsExceeded)));
+    assert!(*supervisor.failure().borrow(), "a spent budget latches without an event");
+}
+
 #[test]
 fn dropped_supervisor_events_are_counted_per_scope() {
     use crate::test_metrics::{keys, series_label_keys_async};
@@ -180,6 +201,60 @@ impl MessageSender for UnresponsiveSender {
     }
 }
 
+/// One-for-all over `names`, each child watched by a monitor that never answers, so every
+/// teardown runs into its timeout.
+async fn group_with_stuck_teardowns(names: &[&str]) -> Supervisor {
+    let strategy = SupervisionStrategy::OneForAll { max_restarts: 5, within_seconds: 60 };
+    let (supervisor, _events) = create_test_supervisor("sup".to_string(), strategy).await;
+    let scope = RequestContext::new_without_auth("test-tenant".to_string(), "test".to_string());
+    let observer = ActorId::new("observer", "worker", "default", "test-node").unwrap();
+    supervisor
+        .actor_registry
+        .register_actor(
+            &scope,
+            ActorRegistrationParams {
+                actor_id: observer.clone(),
+                sender: Arc::new(UnresponsiveSender),
+                actor_type: "worker".to_string(),
+                config: None,
+                instance: None,
+                behavior_kind: None,
+            },
+        )
+        .await
+        .unwrap();
+    for name in names {
+        supervisor
+            .add_child(create_child_spec_sync((*name).to_string(), RestartPolicy::Permanent))
+            .await
+            .unwrap();
+        supervisor
+            .actor_registry
+            .local_monitor(&scope, &test_actor_id(name), &observer, format!("monitor-{name}"))
+            .await
+            .unwrap();
+    }
+    supervisor
+}
+
+#[tokio::test]
+async fn a_group_restart_waits_for_stuck_teardowns_within_one_shared_deadline() {
+    let supervisor = group_with_stuck_teardowns(&["a", "b", "c", "d"]).await;
+    // Paused only after setup: the SQLite connect of the object registry needs real time.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+
+    supervisor.handle_failure(&test_actor_id("a"), "boom".to_string(), None).await.unwrap();
+
+    // Four stuck teardowns of 10 s each would hold the restart turn for 40 s; the shared
+    // deadline holds it for exactly one phase timeout (the lower bound shows they were awaited).
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= RETIRE_PHASE_TIMEOUT && elapsed <= RETIRE_PHASE_TIMEOUT + Duration::from_secs(1),
+        "the retire phase ended after {elapsed:?}"
+    );
+}
+
 #[test]
 fn a_teardown_that_never_finishes_does_not_block_the_restart() {
     use crate::test_metrics::{keys, series_label_keys_async};
@@ -206,7 +281,7 @@ fn a_teardown_that_never_finishes_does_not_block_the_restart() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
         supervisor
             .actor_registry
             .local_monitor(&scope, &test_actor_id("watched"), &observer, "monitor-1".to_string())

@@ -70,6 +70,7 @@ impl DashboardServices {
         process_sampler: Arc<std::sync::Mutex<plexspaces_actor::ProcessResourceSampler>>,
         workflow_storage: Option<Arc<dyn plexspaces_workflow::WorkflowStorage>>,
         node_started_at: tokio::time::Instant,
+        metrics: Arc<dyn plexspaces_actor::MetricsServiceAccess>,
     ) -> Self {
         use plexspaces_dashboard::DashboardServiceImpl;
         let health_access = Arc::new(HealthReporterAccessImpl { health_reporter });
@@ -82,6 +83,7 @@ impl DashboardServices {
             process_sampler.clone(),
             workflow_storage.clone(),
             node_started_at,
+            metrics.clone(),
         );
 
         // Create HTTP instance (wrapped in Arc for sharing)
@@ -92,6 +94,7 @@ impl DashboardServices {
             process_sampler,
             workflow_storage,
             node_started_at,
+            metrics,
         ));
 
         DashboardServices {

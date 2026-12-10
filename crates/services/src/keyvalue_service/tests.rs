@@ -20,7 +20,6 @@
 
 use super::*;
 use crate::service_locator::ServiceLocatorImpl;
-use plexspaces_actor::InitializableServiceLocator;
 use plexspaces_keyvalue::sql::SqlKVStore;
 use plexspaces_proto::keyvalue::v1::KeyValuePair;
 use tonic::Code;

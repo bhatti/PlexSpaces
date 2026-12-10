@@ -16,9 +16,8 @@ use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
 use plexspaces_actor::{actor_factory_impl::ActorFactoryImpl, ActorFactory};
 use plexspaces_actor::{
-    behavior_factory::BehaviorRegistry, Actor as ActorTrait, ActorContext, ActorId, ActorRegistry,
-    BehaviorError, BehaviorType, FacetManager, InitializableServiceLocator, Message,
-    VirtualActorManager,
+    Actor as ActorTrait, ActorContext, ActorId, ActorRegistry, BehaviorError, BehaviorType,
+    FacetManager, Message, VirtualActorManager,
 };
 use plexspaces_common::RequestContextExt;
 use plexspaces_channel::mailbox::new_message;
@@ -149,7 +148,7 @@ async fn create_test_registry_with_actors(
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(Some(node_id.to_string()), None).await;
     service_locator
-        .register_service(actor_registry.clone())
+        .register_actor_registry(actor_registry.clone())
         .await;
     // ActorFactory is already registered by create_default_service_locator
 
@@ -178,13 +177,13 @@ async fn create_test_registry_with_actors(
         FacetManager::new(),
     )));
     service_locator
-        .register_service(virtual_actor_manager.clone())
+        .register_virtual_actor_manager(virtual_actor_manager.clone())
         .await;
-    service_locator.register_service(facet_manager).await;
+    service_locator.register_facet_manager(facet_manager).await;
 
-    let actor_factory = Arc::new(ActorFactoryImpl::new(service_locator.clone()));
+    let actor_factory = Arc::new(ActorFactoryImpl::new(service_locator.clone(), None, None));
     service_locator
-        .register_service(actor_factory.clone())
+        .register_actor_factory_impl(actor_factory.clone())
         .await;
     actor_registry
         .set_virtual_actor_manager(virtual_actor_manager.clone())
@@ -193,26 +192,25 @@ async fn create_test_registry_with_actors(
         .set_actor_factory(actor_factory.clone())
         .await;
 
-    let registry = BehaviorRegistry::new();
+    // Register actors with type information using spawn_actor
+    let ctx = plexspaces_actor::RequestContext::new_without_auth(
+        tenant_id.to_string(),
+        "default".to_string(),
+    );
+    let registry = plexspaces_actor::ServiceLocator::get_behavior_registry(&*service_locator)
+        .await
+        .unwrap();
     let module_name = actor_type.to_string();
     registry
-        .register(actor_type.to_string(), move |_args| {
+        .register(&ctx, "test", actor_type.to_string(), move |_scope, _args| {
             let module_name = module_name.clone();
             Box::pin(async move {
                 let _ = module_name;
                 Ok(Box::new(CounterActor::new()) as Box<dyn ActorTrait>)
             })
         })
-        .await;
-    service_locator
-        .register_behavior_registry(Arc::new(registry))
-        .await;
-
-    // Register actors with type information using spawn_actor
-    let ctx = plexspaces_actor::RequestContext::new_without_auth(
-        tenant_id.to_string(),
-        "default".to_string(),
-    );
+        .await
+        .unwrap();
     for i in 0..num_actors {
         let actor_id =
             canonical_actor_id(format!("{actor_type}-{i}"), actor_type, "default", node_id);
@@ -256,7 +254,7 @@ async fn create_test_registry_with_actors(
                     behavior_kind: Some(BehaviorType::GenServer),
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     (actor_registry, service_locator)
@@ -271,20 +269,25 @@ async fn create_test_actor_service(
 }
 
 async fn register_counter_behavior(service_locator: &Arc<ServiceLocatorImpl>, actor_type: &str) {
-    let registry = BehaviorRegistry::new();
+    // The scope the tests of this file ask in.
+    let scope = plexspaces_actor::RequestContext::new_without_auth(
+        "default".to_string(),
+        "default".to_string(),
+    );
+    let registry = plexspaces_actor::ServiceLocator::get_behavior_registry(&**service_locator)
+        .await
+        .unwrap();
     let module_name = actor_type.to_string();
     registry
-        .register(actor_type.to_string(), move |_args| {
+        .register(&scope, "test", actor_type.to_string(), move |_scope, _args| {
             let module_name = module_name.clone();
             Box::pin(async move {
                 let _ = module_name;
                 Ok(Box::new(CounterActor::new()) as Box<dyn ActorTrait>)
             })
         })
-        .await;
-    service_locator
-        .register_behavior_registry(Arc::new(registry))
-        .await;
+        .await
+        .unwrap();
 }
 
 async fn ask_reply_request(
@@ -440,7 +443,7 @@ async fn test_ask_reply_ignores_stale_actor_type_index_entries() {
             stale_actor_id,
             "counter".to_string(),
         )
-        .await;
+        .await.unwrap();
 
     let result = ask_reply_request(
         &service,
@@ -704,9 +707,7 @@ async fn test_ask_reply_not_found() {
         "default",
     )
     .await;
-    assert!(
-        matches!(result, Err(e) if e.code() == tonic::Code::NotFound || e.code() == tonic::Code::InvalidArgument)
-    );
+    assert!(matches!(result, Err(e) if e.code() == tonic::Code::NotFound));
 }
 
 #[tokio::test]

@@ -71,11 +71,22 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// What the CLI is configured to present and trust when it dials a node.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct ConnectSettings {
     pub(crate) token: Option<String>,
     pub(crate) tls_ca_path: Option<PathBuf>,
     pub(crate) allow_plaintext_token: bool,
+}
+
+// Hand-written so a `{:?}` of the settings can never print the bearer token.
+impl std::fmt::Debug for ConnectSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectSettings")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("tls_ca_path", &self.tls_ca_path)
+            .field("allow_plaintext_token", &self.allow_plaintext_token)
+            .finish()
+    }
 }
 
 impl ConnectSettings {
@@ -263,7 +274,8 @@ mod tests {
 
     #[test]
     fn an_unprintable_token_is_an_error() {
-        assert!(BearerToken::from_token(Some("a\nb")).is_err());
+        let err = BearerToken::from_token(Some("a\nb")).err().unwrap();
+        assert_eq!(err.to_string(), format!("{TOKEN_ENV} is not a valid header value"));
     }
 
     fn with_token() -> ConnectSettings {
@@ -309,7 +321,11 @@ mod tests {
             tls_ca_path: Some(PathBuf::from("/nonexistent/ca.pem")),
             ..with_token()
         };
-        assert!(build_endpoint("https://node1.example.com:8000", &unreadable).is_err());
+        let error = build_endpoint("https://node1.example.com:8000", &unreadable).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Cannot read {TLS_CA_ENV} file /nonexistent/ca.pem")
+        );
     }
 
     #[test]
@@ -328,7 +344,12 @@ mod tests {
 
     #[test]
     fn other_schemes_are_rejected() {
-        assert!(build_endpoint("ftp://localhost:8000", &ConnectSettings::default()).is_err());
+        let error =
+            build_endpoint("ftp://localhost:8000", &ConnectSettings::default()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsupported node address scheme Some(\"ftp\"); use http:// or https://"
+        );
     }
 
     #[test]
@@ -346,7 +367,13 @@ mod tests {
         };
         assert!(http_client_with("node1.example.com:8000", &allowed).is_ok());
         assert!(http_client_with("node1.example.com:8000", &ConnectSettings::default()).is_ok());
-        assert!(http_client_with("ftp://localhost:8000", &ConnectSettings::default()).is_err());
+        let error = http_client_with("ftp://localhost:8000", &ConnectSettings::default())
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "unsupported node address scheme Some(\"ftp\"); use http:// or https://"
+        );
     }
 
     #[test]
@@ -372,7 +399,10 @@ mod tests {
             tls_ca_path: Some(ca.clone()),
             ..with_token()
         };
-        assert!(http_client_with("https://node1.example.com:8000", &garbage).is_err());
+        let error = http_client_with("https://node1.example.com:8000", &garbage)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), format!("{TLS_CA_ENV} does not hold a PEM certificate"));
 
         let generated = rcgen::generate_simple_self_signed(vec!["node1.example.com".into()]).unwrap();
         std::fs::write(&ca, generated.cert.pem()).unwrap();
@@ -385,11 +415,23 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_never_contains_the_token() {
+        let settings = ConnectSettings {
+            token: Some("s3cret-token".into()),
+            ..Default::default()
+        };
+        let printed = format!("{settings:?}");
+        assert!(!printed.contains("s3cret-token"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    #[test]
     fn an_unprintable_token_is_refused_by_the_http_client_too() {
         let settings = ConnectSettings {
             token: Some("a\nb".into()),
             ..Default::default()
         };
-        assert!(http_client_with("localhost:8000", &settings).is_err());
+        let error = http_client_with("localhost:8000", &settings).err().unwrap();
+        assert_eq!(error.to_string(), format!("{TOKEN_ENV} is not a valid header value"));
     }
 }

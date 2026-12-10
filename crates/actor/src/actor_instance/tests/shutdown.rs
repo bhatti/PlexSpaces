@@ -211,6 +211,43 @@ async fn messages_still_queued_after_the_drain_deadline_are_dropped_and_counted(
     assert_eq!(held.actor.state().await, ActorState::ActorStateTerminated);
 }
 
+#[tokio::test]
+async fn asks_queued_behind_a_stuck_handler_fail_at_once_when_the_drain_deadline_cuts_them_off() {
+    use tokio::sync::oneshot::error::TryRecvError;
+    // The registry's SQLite pool needs the real clock; time is paused only once it exists.
+    let registry = test_registry().await;
+    tokio::time::pause();
+    let asks = registry.pending_asks_handle();
+    let (entered_tx, mut entered) = mpsc::unbounded_channel();
+    let (release, release_rx) = oneshot::channel();
+    let behavior = HoldFirst {
+        entered: entered_tx,
+        release: Some(release_rx),
+        handled: Arc::new(AtomicUsize::new(0)),
+    };
+    let mut actor = registered_actor("queued-asks", Box::new(behavior), &registry).await;
+    actor.start().await.unwrap();
+    actor.send(create_test_message(b"first".to_vec())).await.unwrap();
+    next_event(&mut entered).await;
+    let mut replies = Vec::new();
+    for id in ["q1", "q2"] {
+        replies.push(asks.register(id.to_string(), TEST_TENANT, Duration::from_secs(600)).unwrap());
+        let queued = Message { correlation_id: id.to_string(), ..create_test_message(b"ask".to_vec()) };
+        actor.send(queued).await.unwrap();
+    }
+    let actor = Arc::new(actor);
+    let stopping = begin_stop(&actor).await;
+
+    tokio::time::advance(MESSAGE_DRAIN_TIMEOUT + Duration::from_secs(1)).await;
+    release.send(()).unwrap();
+    stopping.await.unwrap();
+
+    for mut reply in replies {
+        assert_eq!(reply.try_recv().unwrap_err(), TryRecvError::Closed, "failed now, not at its timeout");
+    }
+    assert!(asks.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_backlog_behind_a_cancelled_handler_is_counted_as_dropped() {
     let recorder = RegistrationRecorder::default();
@@ -310,7 +347,7 @@ async fn a_caller_that_gives_up_waiting_does_not_cut_the_teardown_short() {
 
     // The caller's budget is shorter than the held `terminate` hook; its future is dropped.
     let gave_up = tokio::time::timeout(Duration::from_secs(1), CoreActorStateHandle::stop_actor(&*actor)).await;
-    assert!(gave_up.is_err(), "the caller timed out");
+    let _elapsed: tokio::time::error::Elapsed = gave_up.expect_err("the caller timed out");
     next_event(&mut entered).await;
     assert_eq!(actor.state().await, ActorState::ActorStateStopping, "the teardown is still running");
 
@@ -324,6 +361,61 @@ async fn a_caller_that_gives_up_waiting_does_not_cut_the_teardown_short() {
         actor.state().await,
         ActorState::ActorStateTerminated,
         "the hooks after `terminate` ran and the actor ended Terminated although the first caller left"
+    );
+}
+
+#[tokio::test]
+async fn an_actor_whose_owner_is_dropped_without_a_stop_still_runs_its_teardown() {
+    let terminated = Arc::new(AtomicUsize::new(0));
+    let mut actor = new_actor("orphaned", Box::new(CountingBehavior { terminated: terminated.clone() })).await;
+    let handle = actor.start().await.unwrap();
+
+    // The only sender of the loop's shutdown channel goes with the instance.
+    drop(actor);
+
+    tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("the loop ends once nothing can stop it")
+        .expect("the loop returned normally");
+    assert_eq!(terminated.load(Ordering::SeqCst), 1, "the terminate hook ran");
+}
+
+#[tokio::test]
+async fn asks_queued_when_the_owner_is_dropped_fail_at_once() {
+    use tokio::sync::oneshot::error::TryRecvError;
+    let registry = test_registry().await;
+    let asks = registry.pending_asks_handle();
+    let terminated = Arc::new(AtomicUsize::new(0));
+    let mut actor =
+        registered_actor("orphaned-asks", Box::new(CountingBehavior { terminated }), &registry).await;
+    let handle = actor.start().await.unwrap();
+    // The loop task has not run yet (single-threaded runtime), so these stay queued.
+    let mut reply = asks.register("o1".to_string(), TEST_TENANT, Duration::from_secs(600)).unwrap();
+    actor
+        .send(Message { correlation_id: "o1".to_string(), ..create_test_message(b"ask".to_vec()) })
+        .await
+        .unwrap();
+
+    drop(actor);
+    tokio::time::timeout(Duration::from_secs(10), handle).await.unwrap().unwrap();
+
+    assert_eq!(reply.try_recv().unwrap_err(), TryRecvError::Closed);
+    assert!(asks.is_empty());
+}
+
+#[tokio::test]
+async fn links_hear_an_error_not_a_shutdown_when_the_owner_is_dropped() {
+    let terminated = Arc::new(AtomicUsize::new(0));
+    let mut actor = new_actor("orphaned-reason", Box::new(CountingBehavior { terminated })).await;
+    let handle = actor.start().await.unwrap();
+    let exit_reason = actor.exit_reason();
+
+    drop(actor);
+    tokio::time::timeout(Duration::from_secs(10), handle).await.unwrap().unwrap();
+
+    assert_eq!(
+        *exit_reason.read().await,
+        Some(crate::ExitReason::Error("owner dropped".to_string()))
     );
 }
 
@@ -359,6 +451,23 @@ async fn a_handler_that_outlives_the_grace_period_is_cancelled_and_its_message_n
     handle.await.expect("the loop returned on its own after cancelling the handler");
     assert!(!finished.load(Ordering::SeqCst), "the handler was cancelled, not completed");
     assert_eq!(actor.mailbox().get_stats().total_dropped, 1, "the in-flight message was nacked");
+}
+
+#[tokio::test]
+async fn an_aborted_loop_does_not_leave_its_message_counted_as_in_flight() {
+    let (entered_tx, mut entered) = mpsc::unbounded_channel();
+    let finished = Arc::new(AtomicBool::new(false));
+    let behavior = HoldingHandler { entered: entered_tx, release: None, finished };
+    let mut actor = new_actor("aborted", Box::new(behavior)).await;
+    let handle = actor.start().await.unwrap();
+    actor.send(create_test_message(b"block".to_vec())).await.unwrap();
+    next_event(&mut entered).await;
+    assert_eq!(actor.mailbox().in_flight(), 1, "the handler is running");
+
+    handle.abort();
+    assert!(handle.await.expect_err("aborted").is_cancelled());
+
+    assert_eq!(actor.mailbox().in_flight(), 0, "the abort ended the count the flush waits for");
 }
 
 #[tokio::test]

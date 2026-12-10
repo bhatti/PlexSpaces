@@ -259,7 +259,7 @@ impl ActorServiceImpl {
         let spawned_actor_ref = factory
             .spawn_actor(ctx, spawn_spec, facet_boxes)
             .await
-            .map_err(|e| Status::internal(format!("Failed to spawn actor: {}", e)))?;
+            .map_err(|e| crate::internal_failure::factory_status("spawn actor", &e))?;
 
         // Record metrics for facet attachment
         if facet_count > 0 {
@@ -296,13 +296,8 @@ impl ActorServiceImpl {
                 self.build_canonical_actor_id(name, actor_type, namespace, node_id)
             }
         } else {
-            use std::time::{SystemTime, UNIX_EPOCH};
-            let timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
             self.build_canonical_actor_id(
-                &format!("actor-{}", timestamp),
+                &Self::anonymous_actor_name(),
                 actor_type,
                 namespace,
                 node_id,
@@ -384,7 +379,7 @@ impl ActorServiceImpl {
         if req.actor_id.is_empty() {
             return Err(Status::invalid_argument("actor_id is required"));
         }
-        // A canonical id names its own namespace; the stop below is scoped by tenant only.
+        // A canonical id names its own namespace; the factory checks tenant and namespace again.
         authorize_embedded(&routing_ctx, &req.actor_id)?;
 
         // Resolve name:type shorthand or canonical ID to a fully-qualified canonical ID.
@@ -406,7 +401,7 @@ impl ActorServiceImpl {
         factory
             .stop_actor(&routing_ctx, &actor_id)
             .await
-            .map_err(|e| Status::internal(format!("Failed to stop actor: {}", e)))?;
+            .map_err(|e| crate::internal_failure::factory_status("stop actor", &e))?;
 
         Ok(Response::new(Empty {}))
     }

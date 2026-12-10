@@ -133,6 +133,39 @@ async fn exercise_events(ctx: &RequestContext, storage: &Storage) {
     assert!(empty.events.is_empty() && empty.created_at.is_none() && empty.updated_at.is_none());
 }
 
+/// Truncating the event log removes one actor's events through a sequence and nothing else:
+/// not its journal entries or checkpoints, not another actor's or another scope's events.
+async fn exercise_event_truncation(ctx: &RequestContext, storage: &Storage) {
+    let actor = unique("truncate-events");
+    let neighbour = unique("truncate-neighbour");
+    let other_scope = scope(&unique("tenant"), "contract");
+    for (scope_ctx, id) in [(ctx, &actor), (ctx, &neighbour), (&other_scope, &actor)] {
+        let events: Vec<ActorEvent> = (1..=5).map(|s| event(id, s)).collect();
+        storage.append_events_batch(scope_ctx, &events).await.unwrap();
+    }
+    storage.append_entry(ctx, &entry(&actor, 0)).await.unwrap();
+    storage.save_checkpoint(ctx, &checkpoint(&actor, 1, 9)).await.unwrap();
+    let event_sequences = |events: Vec<ActorEvent>| -> Vec<u64> {
+        events.iter().map(|e| e.sequence).collect()
+    };
+
+    assert_eq!(storage.last_event_sequence(ctx, &actor).await.unwrap(), 5);
+    assert_eq!(storage.last_event_sequence(&other_scope, &unique("none")).await.unwrap(), 0);
+    assert_eq!(storage.truncate_events_to(ctx, &actor, 3).await.unwrap(), 3);
+    assert_eq!(event_sequences(storage.replay_events_from(ctx, &actor, 0).await.unwrap()), [4, 5]);
+    assert_eq!(storage.truncate_events_to(ctx, &actor, 3).await.unwrap(), 0, "repeat is a no-op");
+
+    assert_eq!(storage.replay_events_from(ctx, &neighbour, 0).await.unwrap().len(), 5);
+    assert_eq!(storage.replay_events_from(&other_scope, &actor, 0).await.unwrap().len(), 5);
+    assert_eq!(sequences(&storage.replay_from(ctx, &actor, 0).await.unwrap()), [1]);
+    assert_eq!(storage.get_latest_checkpoint(ctx, &actor).await.unwrap().state_data, vec![9]);
+
+    // Appends continue after the events that remain.
+    assert_eq!(storage.last_event_sequence(ctx, &actor).await.unwrap(), 5);
+    assert_eq!(storage.append_event(ctx, &event(&actor, 0)).await.unwrap(), 6);
+    assert_eq!(storage.truncate_events_to(ctx, &unique("unknown"), 100).await.unwrap(), 0);
+}
+
 async fn exercise_entries_and_stats(ctx: &RequestContext, storage: &Storage) {
     let actor = unique("entries");
     let entries: Vec<JournalEntry> = (1..=4).map(|s| entry(&actor, s)).collect();
@@ -170,7 +203,8 @@ async fn exercise_sequence_assignment(ctx: &RequestContext, storage: &Storage) {
     assert_eq!((stored.len(), stored[0].id.as_str()), (1, original.id.as_str()));
 
     let failing = [entry(&actor, 40), entry(&actor, 30)];
-    assert!(storage.append_batch(ctx, &failing).await.is_err());
+    let rejected = storage.append_batch(ctx, &failing).await.unwrap_err();
+    assert!(matches!(rejected, JournalError::SequenceConflict { sequence: 30, .. }), "{rejected}");
     assert_eq!(sequences(&storage.replay_from(ctx, &actor, 31).await.unwrap()), Vec::<u64>::new());
 
     let events = unique("event-sequences");
@@ -521,6 +555,7 @@ async fn exercise_all(storage: Storage, second: Storage) {
     // A fresh tenant per run keeps repeated runs against a persistent database independent.
     let ctx = scope(&unique("tenant"), "contract");
     exercise_events(&ctx, &storage).await;
+    exercise_event_truncation(&ctx, &storage).await;
     exercise_entries_and_stats(&ctx, &storage).await;
     exercise_sequence_assignment(&ctx, &storage).await;
     exercise_concurrent_appenders(&ctx, &storage, &second).await;
@@ -557,13 +592,13 @@ async fn postgres_satisfies_storage_contract() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DynamoDB Local (docker run -p 8000:8000 amazon/dynamodb-local); run with --ignored"]
 async fn dynamodb_satisfies_storage_contract() {
-    plexspaces_common::test_helpers::setup_aws_local_env();
+    plexspaces_test_utils::env::setup_aws_local_env();
     let connect = || async {
         let storage: Storage = Arc::new(
             DynamoDBJournalStorage::new(
                 "us-east-1".to_string(),
                 "plexspaces-journaling-contract".to_string(),
-                Some(plexspaces_common::test_helpers::get_dynamodb_endpoint()),
+                Some(plexspaces_test_utils::service_guards::get_dynamodb_endpoint()),
             )
             .await
             .unwrap(),
@@ -578,11 +613,11 @@ async fn dynamodb_satisfies_storage_contract() {
 #[tokio::test]
 #[ignore = "requires DynamoDB Local (docker run -p 8000:8000 amazon/dynamodb-local); run with --ignored"]
 async fn dynamodb_reports_its_limits_as_unsupported() {
-    plexspaces_common::test_helpers::setup_aws_local_env();
+    plexspaces_test_utils::env::setup_aws_local_env();
     let storage = DynamoDBJournalStorage::new(
         "us-east-1".to_string(),
         "plexspaces-journaling-contract".to_string(),
-        Some(plexspaces_common::test_helpers::get_dynamodb_endpoint()),
+        Some(plexspaces_test_utils::service_guards::get_dynamodb_endpoint()),
     )
     .await
     .unwrap();

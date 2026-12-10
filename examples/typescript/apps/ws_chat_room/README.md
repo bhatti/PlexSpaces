@@ -44,7 +44,7 @@ ChatRoomActor:{room}  (WASM TypeScript)
   │     → ActorRegistry routes: server actor = direct mailbox
   │                             thin-node actor = WsActorTransportClient
   ▼
-WsActorTransportClient  →  WsRegistry.get_sender(thin_node_id)
+WsActorTransportClient  →  WsRegistry.get_route(thin_node_id)
   │   WsFrame incoming_tell → Browser Tab B WebSocket session
   ▼
 Browser Tab B  WsThinClient.onMessage(actorId, "chat_message", payload)

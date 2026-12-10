@@ -148,8 +148,19 @@ async fn test_detach_clears_actor_and_pending() {
         .intercept_before("m", b"", &HashMap::new())
         .await
         .unwrap();
+    // The container drops the facet on detach, so the test keeps its own handle.
+    let handle = container.get_facet("execution_trace").unwrap();
+    let state = || {
+        let guard = handle.try_read().expect("no writer");
+        let facet = guard.as_any().downcast_ref::<ExecutionTraceFacet>().unwrap();
+        let inner = facet.inner.lock().unwrap();
+        (inner.actor_id.is_some(), inner.trace_id.is_some(), inner.pending.is_some())
+    };
+    assert_eq!(state(), (true, true, true), "the call left state to clear");
 
-    assert!(container.detach("execution_trace", "a1").await.is_ok());
+    container.detach("execution_trace", "a1").await.unwrap();
+
+    assert_eq!(state(), (false, false, false));
 }
 
 #[tokio::test]
@@ -216,6 +227,47 @@ async fn test_x_trace_headers_become_step_metadata() {
     let metadata = &steps(&container).await[0].metadata;
     assert_eq!(metadata.get("x-trace-model").map(String::as_str), Some("m1"));
     assert!(!metadata.contains_key("other"));
+}
+
+#[tokio::test]
+async fn test_step_metadata_is_bounded_in_count_and_size() {
+    let (container, _) = attached(json!({})).await;
+    let mut headers = HashMap::new();
+    for i in 0..MAX_METADATA_ENTRIES * 2 {
+        headers.insert(format!("x-trace-k{i:03}"), "v".repeat(MAX_METADATA_BYTES * 4));
+    }
+
+    call(&container, "m", b"", b"", &headers).await;
+
+    let metadata = &steps(&container).await[0].metadata;
+    assert_eq!(metadata.len(), MAX_METADATA_ENTRIES);
+    assert!(metadata.values().all(|v| v.len() == MAX_METADATA_BYTES));
+    let mut kept: Vec<_> = metadata.keys().cloned().collect();
+    kept.sort();
+    let expected: Vec<_> = (0..MAX_METADATA_ENTRIES).map(|i| format!("x-trace-k{i:03}")).collect();
+    assert_eq!(kept, expected, "the kept entries do not depend on hash order");
+}
+
+#[tokio::test]
+async fn test_oversized_label_and_key_are_cut_on_a_char_boundary() {
+    let (container, _) = attached(json!({})).await;
+    // 3-byte chars: the cut at MAX bytes would fall inside one without the boundary rule.
+    let long = "€".repeat(MAX_METADATA_BYTES);
+    let mut headers = labelled(&long);
+    headers.insert(format!("x-trace-{long}"), long.clone());
+
+    call(&container, "m", b"", b"", &headers).await;
+
+    let step = &steps(&container).await[0];
+    assert!(step.label.len() <= MAX_METADATA_BYTES && long.starts_with(&step.label));
+    // The label header is an `x-trace-*` entry too; pick the long custom key.
+    let (key, value) = step
+        .metadata
+        .iter()
+        .find(|(key, _)| key.starts_with("x-trace-€"))
+        .expect("the custom entry");
+    assert!(key.len() <= MAX_METADATA_BYTES && format!("x-trace-{long}").starts_with(key));
+    assert!(value.len() <= MAX_METADATA_BYTES && long.starts_with(value));
 }
 
 #[tokio::test]
@@ -519,4 +571,26 @@ async fn factory_facets_export_to_the_kv_store_in_the_attached_tenant() {
     assert_eq!(index.len(), 1);
     let stored: ExecutionTrace = kv.get_json(&format!("trace:{}", index[0])).unwrap();
     assert_eq!(stored.steps.len(), 1);
+}
+
+#[tokio::test]
+async fn test_retained_method_and_error_text_are_bounded() {
+    let (container, _) = attached(json!({})).await;
+    let long_method = "m".repeat(MAX_METADATA_BYTES * 4);
+
+    call(&container, &long_method, b"", b"", &HashMap::new()).await;
+    let facet = container.get_facet("execution_trace").unwrap();
+    facet
+        .read()
+        .await
+        .on_error(&long_method, &"e".repeat(MAX_METADATA_BYTES * 4))
+        .await
+        .unwrap();
+
+    let steps = steps(&container).await;
+    assert_eq!(steps.len(), 2);
+    for step in &steps {
+        assert!(step.method.len() <= MAX_METADATA_BYTES, "{}", step.method.len());
+        assert!(step.error.len() <= MAX_METADATA_BYTES, "{}", step.error.len());
+    }
 }

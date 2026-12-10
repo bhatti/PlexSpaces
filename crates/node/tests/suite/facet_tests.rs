@@ -17,7 +17,7 @@ use super::test_helpers::{
 use plexspaces_actor::ActorBuilder;
 use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, InitializableServiceLocator, Message, ServiceLocator,
+    Actor as ActorTrait, ActorContext, Message,
 };
 use plexspaces_journaling::TimerFacet;
 use plexspaces_node::{Node, NodeBuilder};
@@ -79,6 +79,7 @@ async fn test_spawn_actor_no_facets() {
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
+        .with_tenant_id("test-tenant")
         .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
@@ -113,6 +114,7 @@ async fn test_attach_facet_no_spawn() {
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
+        .with_tenant_id("test-tenant")
         .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
@@ -134,6 +136,7 @@ async fn test_spawn_actor_with_facet() {
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
+        .with_tenant_id("test-tenant")
         .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
@@ -172,6 +175,7 @@ async fn test_facet_storage_after_spawn() {
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
+        .with_tenant_id("test-tenant")
         .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
@@ -184,6 +188,9 @@ async fn test_facet_storage_after_spawn() {
 
     let facets = node
         .service_locator()
+        .facet_manager()
+        .await
+        .expect("facet manager registered")
         .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
     if let Some(facets_arc) = facets {
@@ -203,6 +210,7 @@ async fn test_facet_service_get_facet_normal_actor() {
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
+        .with_tenant_id("test-tenant")
         .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
@@ -218,6 +226,9 @@ async fn test_facet_service_get_facet_normal_actor() {
 
     let facets = node
         .service_locator()
+        .facet_manager()
+        .await
+        .expect("facet manager registered")
         .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
     assert!(
@@ -240,20 +251,19 @@ async fn test_facet_service_get_facet_virtual_actor() {
     let (_db, node) = create_test_node().await;
 
     // Register BehaviorRegistry so lazy virtual actor can be activated via registry_tell
-    use plexspaces_actor::behavior_factory::BehaviorRegistry;
-    let registry = BehaviorRegistry::new();
+    use plexspaces_actor::ServiceLocator;
+    let registry = node.service_locator().get_behavior_registry().await.unwrap();
     registry
-        .register_simple("gen_server", || {
+        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", || {
             Box::pin(async move { Ok(Box::new(TestBehavior) as Box<dyn plexspaces_actor::Actor>) })
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(registry))
-        .await;
+        .await
+        .unwrap();
 
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("virtual-actor")
+        .with_tenant_id("test-tenant")
         .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
@@ -272,24 +282,25 @@ async fn test_facet_service_get_facet_virtual_actor() {
     let message = create_test_message(b"activate".to_vec());
     registry_tell(&node, &actor_id, message).await.unwrap();
 
-    let start = std::time::Instant::now();
-    let timeout = std::time::Duration::from_secs(5);
-    let mut facets = None;
-    while start.elapsed() < timeout {
-        tokio::task::yield_now().await;
-        let (exists, is_active, _) =
-            check_virtual_actor_exists_triplet(node.as_ref(), &actor_id).await;
-        if exists && is_active {
-            facets = node
-                .service_locator()
-                .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
-                .await;
-            if facets.is_some() {
-                break;
+    let facets = plexspaces_test_utils::wait::wait_for(
+        plexspaces_test_utils::wait::HANG_GUARD,
+        || async {
+            let (exists, is_active, _) =
+                check_virtual_actor_exists_triplet(node.as_ref(), &actor_id).await;
+            if !(exists && is_active) {
+                return None;
             }
-        }
-        tokio::task::yield_now().await;
-    }
+            node.service_locator()
+                .facet_manager()
+                .await?
+                .facet_container_for_actor(
+                    &super::test_helpers::helper_ctx(&actor_id),
+                    actor_id.as_str(),
+                )
+                .await
+        },
+    )
+    .await;
 
     assert!(
         facets.is_some(),
@@ -322,6 +333,9 @@ async fn test_facet_service_get_facet_not_found() {
 
     let facets = node
         .service_locator()
+        .facet_manager()
+        .await
+        .expect("facet manager registered")
         .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
     if let Some(facets_arc) = facets {
@@ -338,6 +352,7 @@ async fn test_facet_service_facets_cleaned_up_on_unregister() {
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("cleanup-actor")
+        .with_tenant_id("test-tenant")
         .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
@@ -350,6 +365,9 @@ async fn test_facet_service_facets_cleaned_up_on_unregister() {
 
     let facets = node
         .service_locator()
+        .facet_manager()
+        .await
+        .expect("facet manager registered")
         .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
     assert!(facets.is_some(), "Facets should be stored");
@@ -362,6 +380,9 @@ async fn test_facet_service_facets_cleaned_up_on_unregister() {
 
     let facets_after = node
         .service_locator()
+        .facet_manager()
+        .await
+        .expect("facet manager registered")
         .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
     assert!(
@@ -387,6 +408,7 @@ async fn test_facet_storage_direct() {
     let behavior = Box::new(TestBehavior);
     let actor = ActorBuilder::new(behavior)
         .with_name("test-actor")
+        .with_tenant_id("test-tenant")
         .build(std::sync::Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), "unassigned")
         .await
         .unwrap();
@@ -408,6 +430,9 @@ async fn test_facet_storage_direct() {
 
     let facets_arc = node
         .service_locator()
+        .facet_manager()
+        .await
+        .expect("facet manager registered")
         .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
 

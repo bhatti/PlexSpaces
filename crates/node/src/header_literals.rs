@@ -12,7 +12,9 @@ use std::path::Path;
 
 use syn::visit::Visit;
 
-use crate::test_sources::{crates_dir, is_test_only, parse_file_at, rust_files_under};
+use plexspaces_test_utils::source_scan::{
+    crates_dir, is_test_only, parse_file_at, rust_files_under,
+};
 
 /// The header names the auth layers stamp and the services read.
 const IDENTITY_HEADER_NAMES: [&str; 7] = [

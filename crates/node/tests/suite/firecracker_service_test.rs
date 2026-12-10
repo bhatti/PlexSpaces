@@ -78,8 +78,7 @@ mod firecracker_service_tests {
 
         let response = FirecrackerVmService::create_vm(&service, request).await;
 
-        assert!(response.is_err(), "Should fail for missing config");
-        let status = response.unwrap_err();
+        let status = response.expect_err("Should fail for missing config");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 
@@ -96,8 +95,7 @@ mod firecracker_service_tests {
 
         let response = FirecrackerVmService::boot_vm(&service, request).await;
 
-        assert!(response.is_err(), "Should fail for nonexistent VM");
-        let status = response.unwrap_err();
+        let status = response.expect_err("Should fail for nonexistent VM");
         assert_eq!(status.code(), tonic::Code::NotFound);
     }
 
@@ -162,8 +160,7 @@ mod firecracker_service_tests {
 
         let response = FirecrackerVmService::get_vm_state(&service, request).await;
 
-        assert!(response.is_err(), "Should fail for nonexistent VM");
-        let status = response.unwrap_err();
+        let status = response.expect_err("Should fail for nonexistent VM");
         assert_eq!(status.code(), tonic::Code::NotFound);
     }
 
@@ -390,8 +387,7 @@ mod firecracker_service_tests {
 
         let response = FirecrackerVmService::stop_vm(&service, request).await;
 
-        assert!(response.is_err(), "Should fail for nonexistent VM");
-        let status = response.unwrap_err();
+        let status = response.expect_err("Should fail for nonexistent VM");
         assert_eq!(status.code(), tonic::Code::NotFound);
     }
 

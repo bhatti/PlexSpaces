@@ -14,7 +14,6 @@ use plexspaces_actor::{
     ActorBuilder, ActorContext, ActorId, BehaviorError, BehaviorType, Message, RequestContext,
     RequestContextExt,
 };
-use plexspaces_common::service_name_ext::ServiceNameExt;
 use plexspaces_node::NodeBuilder;
 use std::sync::Arc;
 use std::time::Instant;
@@ -86,7 +85,7 @@ async fn spawn_echo_actor(node: &plexspaces_node::Node, name: &str) -> plexspace
 
     let factory_impl: Arc<ActorFactoryImpl> = node
         .service_locator()
-        .get_service_by_name(plexspaces_actor::ServiceName::ServiceNameActorFactoryImpl.as_str())
+        .actor_factory_impl()
         .await
         .expect("ActorFactoryImpl not registered");
 

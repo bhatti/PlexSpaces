@@ -35,7 +35,7 @@ use plexspaces_services::system_service::SystemServiceImpl;
 use std::sync::Arc;
 use tonic::Request;
 
-use super::grpc_auth_startup_tests::reserve_free_port;
+use plexspaces_test_utils::net::reserve_free_port;
 use super::test_helpers::{start_node_until_listening, HANG_GUARD};
 
 /// Helper to create a test node
@@ -142,7 +142,7 @@ async fn test_get_metrics() {
 }
 
 #[tokio::test]
-async fn test_get_config() {
+async fn get_config_is_unimplemented_instead_of_answering_with_no_settings() {
     let (_db, service, _node) = create_system_service_with_node().await;
 
     let request = Request::new(GetConfigRequest {
@@ -151,16 +151,12 @@ async fn test_get_config() {
         include_secrets: false,
     });
 
-    let response = service.get_config(request).await;
-    assert!(response.is_ok());
-
-    let response = response.unwrap();
-    let inner = response.into_inner();
-    let _ = inner.settings; // settings may be empty until node config is wired to SystemServiceImpl
+    let status = service.get_config(request).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
 }
 
 #[tokio::test]
-async fn test_get_config_with_pattern() {
+async fn get_config_with_a_pattern_is_unimplemented_too() {
     let (_db, service, _node) = create_system_service_with_node().await;
 
     let request = Request::new(GetConfigRequest {
@@ -169,12 +165,8 @@ async fn test_get_config_with_pattern() {
         include_secrets: false,
     });
 
-    let response = service.get_config(request).await;
-    assert!(response.is_ok());
-
-    let response = response.unwrap();
-    let inner = response.into_inner();
-    let _ = inner.settings; // settings may be empty until node config is wired to SystemServiceImpl
+    let status = service.get_config(request).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
 }
 
 #[tokio::test]
@@ -268,7 +260,7 @@ async fn test_get_shutdown_status() {
 }
 
 #[tokio::test]
-async fn test_create_backup() {
+async fn create_backup_is_unimplemented_instead_of_inventing_a_backup() {
     let service = create_system_service_without_node();
 
     let request = Request::new(CreateBackupRequest {
@@ -280,12 +272,8 @@ async fn test_create_backup() {
         encrypt: false,
     });
 
-    let response = service.create_backup(request).await;
-    assert!(response.is_ok());
-
-    let response = response.unwrap();
-    let inner = response.into_inner();
-    assert!(inner.backup.is_some());
+    let status = service.create_backup(request).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
 }
 
 #[tokio::test]
@@ -308,7 +296,7 @@ async fn test_list_backups() {
 }
 
 #[tokio::test]
-async fn test_get_logs() {
+async fn get_logs_is_unimplemented_instead_of_answering_with_no_lines() {
     let service = create_system_service_without_node();
 
     let request = Request::new(GetLogsRequest {
@@ -321,8 +309,8 @@ async fn test_get_logs() {
         page_request: None,
     });
 
-    let response = service.get_logs(request).await;
-    assert!(response.is_ok());
+    let status = service.get_logs(request).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
 }
 
 #[tokio::test]

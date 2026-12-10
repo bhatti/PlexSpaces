@@ -47,7 +47,7 @@ use async_trait::async_trait;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::{PageRequest, PageResponse};
 use plexspaces_proto::prost_types::Timestamp;
-use plexspaces_service_traits::{JournalError, JournalResult, JournalStorage};
+use plexspaces_service_traits::{JournalError, JournalResult, CheckpointStore, EventStore, JournalEntryStore, ReminderStore, ScopedPurge};
 use prost::Message;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::{Executor, Pool, Postgres, Row};
@@ -287,7 +287,7 @@ impl PostgresJournalStorage {
 }
 
 #[async_trait]
-impl JournalStorage for PostgresJournalStorage {
+impl JournalEntryStore for PostgresJournalStorage {
     async fn append_entry(&self, ctx: &RequestContext, entry: &JournalEntry) -> JournalResult<u64> {
         let scope = Scope::of(ctx)?;
         retrying(|| Self::insert_entry(&self.pool, scope, entry)).await
@@ -338,6 +338,43 @@ impl JournalStorage for PostgresJournalStorage {
             .collect()
     }
 
+    async fn truncate_to(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        sequence: u64,
+    ) -> JournalResult<u64> {
+        let scope = Scope::of(ctx)?;
+        let result = sqlx::query(
+            "DELETE FROM journal_entries \
+             WHERE tenant_id = $1 AND namespace = $2 AND actor_id = $3 AND sequence <= $4",
+        )
+        .bind(scope.tenant)
+        .bind(scope.namespace)
+        .bind(actor_id)
+        .bind(sequence as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected())
+    }
+
+    async fn get_stats(
+        &self,
+        ctx: &RequestContext,
+        actor_id: Option<&str>,
+    ) -> JournalResult<JournalStats> {
+        collect_stats(&self.pool, &STATS_DIALECT, Scope::of(ctx)?, actor_id).await
+    }
+
+    async fn flush(&self) -> JournalResult<()> {
+        // PostgreSQL commits each statement durably.
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for PostgresJournalStorage {
     async fn get_latest_checkpoint(
         &self,
         ctx: &RequestContext,
@@ -420,41 +457,10 @@ impl JournalStorage for PostgresJournalStorage {
         .map_err(db_err)?;
         Ok(result.rows_affected())
     }
+}
 
-    async fn truncate_to(
-        &self,
-        ctx: &RequestContext,
-        actor_id: &str,
-        sequence: u64,
-    ) -> JournalResult<u64> {
-        let scope = Scope::of(ctx)?;
-        let result = sqlx::query(
-            "DELETE FROM journal_entries \
-             WHERE tenant_id = $1 AND namespace = $2 AND actor_id = $3 AND sequence <= $4",
-        )
-        .bind(scope.tenant)
-        .bind(scope.namespace)
-        .bind(actor_id)
-        .bind(sequence as i64)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(result.rows_affected())
-    }
-
-    async fn get_stats(
-        &self,
-        ctx: &RequestContext,
-        actor_id: Option<&str>,
-    ) -> JournalResult<JournalStats> {
-        collect_stats(&self.pool, &STATS_DIALECT, Scope::of(ctx)?, actor_id).await
-    }
-
-    async fn flush(&self) -> JournalResult<()> {
-        // PostgreSQL commits each statement durably.
-        Ok(())
-    }
-
+#[async_trait]
+impl ScopedPurge for PostgresJournalStorage {
     async fn purge_actor(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
         let scope = Scope::of(ctx)?;
         let mut tx = self.pool.begin().await.map_err(db_err)?;
@@ -492,6 +498,45 @@ impl JournalStorage for PostgresJournalStorage {
         }
         tx.commit().await.map_err(db_err)?;
         Ok(deleted)
+    }
+}
+
+#[async_trait]
+impl EventStore for PostgresJournalStorage {
+    async fn last_event_sequence(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
+        let scope = Scope::of(ctx)?;
+        let last: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), 0)::BIGINT FROM actor_events \
+             WHERE tenant_id = $1 AND namespace = $2 AND actor_id = $3",
+        )
+        .bind(scope.tenant)
+        .bind(scope.namespace)
+        .bind(actor_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(last as u64)
+    }
+
+    async fn truncate_events_to(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        sequence: u64,
+    ) -> JournalResult<u64> {
+        let scope = Scope::of(ctx)?;
+        let result = sqlx::query(
+            "DELETE FROM actor_events \
+             WHERE tenant_id = $1 AND namespace = $2 AND actor_id = $3 AND sequence <= $4",
+        )
+        .bind(scope.tenant)
+        .bind(scope.namespace)
+        .bind(actor_id)
+        .bind(sequence as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected())
     }
 
     async fn append_event(&self, ctx: &RequestContext, event: &ActorEvent) -> JournalResult<u64> {
@@ -543,7 +588,7 @@ impl JournalStorage for PostgresJournalStorage {
         page_request: &PageRequest,
     ) -> JournalResult<(Vec<ActorEvent>, PageResponse)> {
         let scope = Scope::of(ctx)?;
-        let window = PageWindow::from_request(page_request);
+        let window = PageWindow::from_request(page_request)?;
         let rows = sqlx::query(&format!(
             "SELECT {EVENT_COLUMNS} FROM actor_events \
              WHERE tenant_id = $1 AND namespace = $2 AND actor_id = $3 AND sequence >= $4 \
@@ -584,7 +629,10 @@ impl JournalStorage for PostgresJournalStorage {
             .await?;
         Ok(actor_history(actor_id, events, bounds, Some(page)))
     }
+}
 
+#[async_trait]
+impl ReminderStore for PostgresJournalStorage {
     async fn register_reminder(
         &self,
         ctx: &RequestContext,

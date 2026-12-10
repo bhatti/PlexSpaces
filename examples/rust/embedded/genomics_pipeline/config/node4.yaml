@@ -21,7 +21,6 @@ runtime:
     address: 127.0.0.1:8003
     max_connections: 100
     keepalive_interval_seconds: 30
-    middleware: []
 
   health:
     heartbeat_interval_seconds: 5

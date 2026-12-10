@@ -353,13 +353,6 @@ class ResourceLimits(betterproto.Message):
      Default: 10,000 (enough for most actors)
     """
 
-    max_pooled_instances: int = betterproto.uint32_field(6)
-    """
-    Maximum number of instances in instance pool
-    
-     For warm start optimization. Default: 10 per actor type.
-    """
-
 
 @dataclass(eq=False, repr=False)
 class WasmConfig(betterproto.Message):
@@ -391,15 +384,7 @@ class WasmConfig(betterproto.Message):
      Allows reusing configurations across actors.
     """
 
-    enable_pooling: bool = betterproto.bool_field(3)
-    """
-    Enable instance pooling for warm starts
-    
-     If true, pre-instantiate instances for faster spawning.
-     Trade-off: Memory usage vs latency.
-    """
-
-    enable_aot: bool = betterproto.bool_field(4)
+    enable_aot: bool = betterproto.bool_field(3)
     """
     Enable ahead-of-time (AOT) compilation
     
@@ -407,7 +392,7 @@ class WasmConfig(betterproto.Message):
      Trade-off: Deployment time vs execution speed.
     """
 
-    durability_enabled: bool = betterproto.bool_field(5)
+    durability_enabled: bool = betterproto.bool_field(4)
     """
     Enable checkpoint/restore durability (load on init, save on terminate).
     
@@ -415,26 +400,13 @@ class WasmConfig(betterproto.Message):
      journal on init and saved on terminate (Cloudflare Durable Objects pattern).
     """
 
-    use_instance_pool: bool = betterproto.bool_field(6)
+    max_concurrent_instantiations: int = betterproto.uint32_field(5)
     """
-    Use pre-instantiated instance pool (InstancePool) when spawning actors.
+    Maximum concurrent Wasmtime instantiations (initial and re-instantiation) per runtime.
     
-     On by default. When true, runtime may checkout from a per-module pool instead
-     of instantiating each time (faster spawn when pool has capacity). Requires
-     deploy-path integration; until then, only engine-level pooling (enable_pooling)
-     is active for HTTP/deploy.
-    """
-
-    max_concurrent_instantiations: int = betterproto.uint32_field(7)
-    """
-    Maximum concurrent instantiations (initial + re-instantiation) when pooling is enabled.
-    
-     Limits total concurrent Wasmtime instantiations to avoid hitting Wasmtime's memory-stripe
-     limit (default 10). Per-actor re-instantiation lock serializes per actor; this global cap
-     prevents N actors from re-instantiating at once. Default: 8 (stays under Wasmtime's limit
-     with headroom). Only used when enable_pooling is true.
-    
-     When 0 or not set, uses code default of 8.
+     Back-pressure for spawn bursts: extra instantiations wait for a permit instead of
+     exhausting CPU and memory. Per-actor re-instantiation is still serialized separately.
+     When 0, the code default (7) applies.
     """
 
 

@@ -37,6 +37,11 @@ use plexspaces_test_utils::wait::{run_in_virtual_time, wait_until, HANG_GUARD};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
+use plexspaces_workflow::simulated::SimulatedStepDispatcher;
+
+fn executor(storage: &Arc<dyn WorkflowStorage>) -> WorkflowExecutor {
+    WorkflowExecutor::new(storage.clone(), Arc::new(SimulatedStepDispatcher))
+}
 
 /// Starts the execution of `definition_id` (version 1.0) and returns its id with how long it
 /// took. Branches and items are polled inside the execution's own future,
@@ -51,7 +56,7 @@ async fn start_timed(
     let begun = Instant::now();
     let execution_id = tokio::time::timeout(
         HANG_GUARD,
-        WorkflowExecutor::start_execution(storage, ctx, definition_id, "1.0", json!({})),
+        executor(storage).start_execution(ctx, definition_id, "1.0", json!({})),
     )
     .await??;
     Ok((execution_id, begun.elapsed()))
@@ -119,7 +124,7 @@ async fn test_signal_immediate_resolution() -> Result<(), Box<dyn std::error::Er
     storage
         .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
-    WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id).await?;
+    executor(&storage).execute_from_state(&ctx, &execution_id).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -165,8 +170,7 @@ async fn test_signal_timeout() -> Result<(), Box<dyn std::error::Error>> {
 
     // The timeout elapses in virtual time
     let start = Instant::now();
-    let execution_id = run_in_virtual_time(WorkflowExecutor::start_execution(
-        &storage,
+    let execution_id = run_in_virtual_time(executor(&storage).start_execution(
         &ctx,
         "signal-timeout",
         "1.0",
@@ -242,9 +246,10 @@ async fn test_signal_delayed_resolution() -> Result<(), Box<dyn std::error::Erro
             .await
     };
     // The step's poll delays elapse in virtual time, and the run is bounded by it
+    let executor = executor(&storage);
     let (result, sent) = run_in_virtual_time(async {
         tokio::join!(
-            WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id),
+            executor.execute_from_state(&ctx, &execution_id),
             sender
         )
     })
@@ -323,7 +328,7 @@ async fn test_signal_with_payload() -> Result<(), Box<dyn std::error::Error>> {
     storage
         .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
-    WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id).await?;
+    executor(&storage).execute_from_state(&ctx, &execution_id).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -413,7 +418,7 @@ async fn test_multiple_signals_in_sequence() -> Result<(), Box<dyn std::error::E
     storage
         .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
-    WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id).await?;
+    executor(&storage).execute_from_state(&ctx, &execution_id).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -468,7 +473,7 @@ async fn test_signal_no_timeout() -> Result<(), Box<dyn std::error::Error>> {
     storage
         .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
-    WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id).await?;
+    executor(&storage).execute_from_state(&ctx, &execution_id).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -533,7 +538,7 @@ async fn test_signal_merges_input_with_payload() -> Result<(), Box<dyn std::erro
     storage
         .update_execution_status(&ctx, &execution_id, ExecutionStatus::ExecutionStatusRunning)
         .await?;
-    WorkflowExecutor::execute_from_state(&storage, &ctx, &execution_id).await?;
+    executor(&storage).execute_from_state(&ctx, &execution_id).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -592,8 +597,7 @@ async fn test_simple_single_step_workflow() -> Result<(), Box<dyn std::error::Er
 
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id = WorkflowExecutor::start_execution(
-        &storage,
+    let execution_id = executor(&storage).start_execution(
         &ctx,
         "hello-world",
         "1.0",
@@ -780,11 +784,9 @@ async fn test_error_cases() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
 
     let result = storage.get_definition(&ctx, "non-existent", "1.0").await;
-    assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), WorkflowError::NotFound(_)));
 
     let result = storage.get_execution(&ctx, "non-existent-exec").await;
-    assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), WorkflowError::NotFound(_)));
 
     Ok(())
@@ -816,7 +818,7 @@ async fn test_map_over_array() -> Result<(), Box<dyn std::error::Error>> {
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "map-test", "1.0", json!({})).await?;
+        executor(&storage).start_execution(&ctx, "map-test", "1.0", json!({})).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -863,7 +865,7 @@ async fn test_map_empty_array() -> Result<(), Box<dyn std::error::Error>> {
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "map-empty", "1.0", json!({})).await?;
+        executor(&storage).start_execution(&ctx, "map-empty", "1.0", json!({})).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -905,7 +907,7 @@ async fn test_map_with_failure() -> Result<(), Box<dyn std::error::Error>> {
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "map-fail", "1.0", json!({})).await?;
+        executor(&storage).start_execution(&ctx, "map-fail", "1.0", json!({})).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -938,7 +940,7 @@ async fn test_map_preserves_order() -> Result<(), Box<dyn std::error::Error>> {
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "map-order", "1.0", json!({})).await?;
+        executor(&storage).start_execution(&ctx, "map-order", "1.0", json!({})).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1019,7 +1021,7 @@ async fn test_map_item_as_input() -> Result<(), Box<dyn std::error::Error>> {
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "map-input", "1.0", json!({})).await?;
+        executor(&storage).start_execution(&ctx, "map-input", "1.0", json!({})).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1059,7 +1061,7 @@ async fn test_parallel_three_branches() -> Result<(), Box<dyn std::error::Error>
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "parallel-test", "1.0", json!({}))
+        executor(&storage).start_execution(&ctx, "parallel-test", "1.0", json!({}))
             .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -1106,7 +1108,7 @@ async fn test_parallel_with_one_failure() -> Result<(), Box<dyn std::error::Erro
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "parallel-fail", "1.0", json!({}))
+        executor(&storage).start_execution(&ctx, "parallel-fail", "1.0", json!({}))
             .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -1154,7 +1156,7 @@ async fn test_parallel_output_aggregation() -> Result<(), Box<dyn std::error::Er
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "parallel-aggregate", "1.0", json!({}))
+        executor(&storage).start_execution(&ctx, "parallel-aggregate", "1.0", json!({}))
             .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -1198,7 +1200,7 @@ async fn test_parallel_empty_branches() -> Result<(), Box<dyn std::error::Error>
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "parallel-empty", "1.0", json!({}))
+        executor(&storage).start_execution(&ctx, "parallel-empty", "1.0", json!({}))
             .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -1309,7 +1311,7 @@ async fn test_choice_simple_condition() -> Result<(), Box<dyn std::error::Error>
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "choice-simple", "1.0", json!({}))
+        executor(&storage).start_execution(&ctx, "choice-simple", "1.0", json!({}))
             .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -1380,7 +1382,7 @@ async fn test_choice_default_path() -> Result<(), Box<dyn std::error::Error>> {
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "choice-default", "1.0", json!({}))
+        executor(&storage).start_execution(&ctx, "choice-default", "1.0", json!({}))
             .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -1457,7 +1459,7 @@ async fn test_choice_numeric_comparison() -> Result<(), Box<dyn std::error::Erro
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "choice-numeric", "1.0", json!({}))
+        executor(&storage).start_execution(&ctx, "choice-numeric", "1.0", json!({}))
             .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -1526,7 +1528,7 @@ async fn test_choice_boolean() -> Result<(), Box<dyn std::error::Error>> {
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "choice-boolean", "1.0", json!({}))
+        executor(&storage).start_execution(&ctx, "choice-boolean", "1.0", json!({}))
             .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -1585,7 +1587,7 @@ async fn test_choice_no_matching_choice_no_default() -> Result<(), Box<dyn std::
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "choice-no-default", "1.0", json!({}))
+        executor(&storage).start_execution(&ctx, "choice-no-default", "1.0", json!({}))
             .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -1644,8 +1646,7 @@ async fn test_wait_fixed_duration() -> Result<(), Box<dyn std::error::Error>> {
 
     // The wait elapses in virtual time
     let start = Instant::now();
-    let execution_id = run_in_virtual_time(WorkflowExecutor::start_execution(
-        &storage,
+    let execution_id = run_in_virtual_time(executor(&storage).start_execution(
         &ctx,
         "wait-duration",
         "1.0",
@@ -1697,8 +1698,7 @@ async fn test_wait_duration_seconds() -> Result<(), Box<dyn std::error::Error>> 
     storage.save_definition(&ctx, &definition).await?;
 
     let start = Instant::now();
-    let execution_id = run_in_virtual_time(WorkflowExecutor::start_execution(
-        &storage,
+    let execution_id = run_in_virtual_time(executor(&storage).start_execution(
         &ctx,
         "wait-seconds",
         "1.0",
@@ -1748,8 +1748,7 @@ async fn test_wait_until_timestamp() -> Result<(), Box<dyn std::error::Error>> {
     storage.save_definition(&ctx, &definition).await?;
 
     let start = Instant::now();
-    let execution_id = run_in_virtual_time(WorkflowExecutor::start_execution(
-        &storage,
+    let execution_id = run_in_virtual_time(executor(&storage).start_execution(
         &ctx,
         "wait-until",
         "1.0",
@@ -1810,7 +1809,7 @@ async fn test_wait_until_past_timestamp() -> Result<(), Box<dyn std::error::Erro
     // A timestamp in the past waits for nothing: the execution completes without any timer
     // being involved (the zero wait itself is covered by the executor's unit tests)
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "wait-past", "1.0", json!({})).await?;
+        executor(&storage).start_execution(&ctx, "wait-past", "1.0", json!({})).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1845,7 +1844,7 @@ async fn test_wait_zero_duration() -> Result<(), Box<dyn std::error::Error>> {
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "wait-zero", "1.0", json!({})).await?;
+        executor(&storage).start_execution(&ctx, "wait-zero", "1.0", json!({})).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -1899,8 +1898,7 @@ async fn test_wait_passes_input_through() -> Result<(), Box<dyn std::error::Erro
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id = run_in_virtual_time(WorkflowExecutor::start_execution(
-        &storage,
+    let execution_id = run_in_virtual_time(executor(&storage).start_execution(
         &ctx,
         "wait-passthrough",
         "1.0",
@@ -1987,8 +1985,7 @@ async fn test_three_step_sequential_workflow() -> Result<(), Box<dyn std::error:
     );
     storage.save_definition(&ctx, &definition).await?;
 
-    let execution_id = WorkflowExecutor::start_execution(
-        &storage,
+    let execution_id = executor(&storage).start_execution(
         &ctx,
         "three-step",
         "1.0",
@@ -2047,7 +2044,7 @@ async fn test_data_passing_between_steps() -> Result<(), Box<dyn std::error::Err
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "data-flow", "1.0", json!({})).await?;
+        executor(&storage).start_execution(&ctx, "data-flow", "1.0", json!({})).await?;
 
     let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 2);
@@ -2099,7 +2096,7 @@ async fn test_workflow_fails_when_step_fails() -> Result<(), Box<dyn std::error:
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "failing-workflow", "1.0", json!({}))
+        executor(&storage).start_execution(&ctx, "failing-workflow", "1.0", json!({}))
             .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -2147,7 +2144,7 @@ async fn test_step_retry_on_failure() -> Result<(), Box<dyn std::error::Error>> 
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "retry-workflow", "1.0", json!({}))
+        executor(&storage).start_execution(&ctx, "retry-workflow", "1.0", json!({}))
             .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -2175,7 +2172,7 @@ async fn test_empty_workflow() -> Result<(), Box<dyn std::error::Error>> {
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "empty", "1.0", json!({})).await?;
+        executor(&storage).start_execution(&ctx, "empty", "1.0", json!({})).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -2231,7 +2228,7 @@ async fn test_explicit_step_ordering() -> Result<(), Box<dyn std::error::Error>>
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "ordered", "1.0", json!({})).await?;
+        executor(&storage).start_execution(&ctx, "ordered", "1.0", json!({})).await?;
 
     let history = full_history(&*storage, &ctx, &execution_id).await?;
     assert_eq!(history.len(), 3);

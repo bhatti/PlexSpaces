@@ -40,7 +40,9 @@ use async_trait::async_trait;
 use metrics::Counter;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::prost_types;
-use plexspaces_service_traits::{SideEffectError, SideEffectOp, SideEffectRecorder};
+use plexspaces_service_traits::{
+    SideEffectClaim, SideEffectError, SideEffectRecorder, SideEffectStep,
+};
 use plexspaces_proto::v1::journaling::SideEffectType;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,6 +74,8 @@ struct MessageSteps {
     /// True when the original run never finished the message, so steps past the journaled
     /// ones run for the first time instead of being a replay divergence.
     unfinished: bool,
+    /// Live steps claimed and not yet recorded, oldest first: a record must name the oldest.
+    open: VecDeque<(u32, String)>,
 }
 
 /// Mutable state, guarded by a short synchronous lock that is never held across an `.await`.
@@ -81,14 +85,6 @@ struct State {
     request_ctx: Option<Arc<RequestContext>>,
     entries_appended: Option<Counter>,
     message: Option<MessageSteps>,
-}
-
-/// What `run` must do for a step.
-enum Claim {
-    /// Serve the journaled step.
-    Replayed(ReplayedStep),
-    /// Run the effect and journal it.
-    Live,
 }
 
 /// Journal writer, sequence allocator and [`SideEffectRecorder`] of one durable actor.
@@ -180,6 +176,7 @@ impl ExecutionContextImpl {
             replayed: VecDeque::new(),
             replaying: false,
             unfinished: false,
+            open: VecDeque::new(),
         });
     }
 
@@ -197,6 +194,7 @@ impl ExecutionContextImpl {
             replayed: steps.into(),
             replaying: true,
             unfinished,
+            open: VecDeque::new(),
         });
     }
 
@@ -211,7 +209,7 @@ impl ExecutionContextImpl {
     }
 
     /// Decides whether step `name` is served from the journal or runs live.
-    fn claim(&self, name: &str) -> Result<Claim, SideEffectError> {
+    fn claim_step(&self, name: &str) -> Result<SideEffectClaim, SideEffectError> {
         let mut state = self.state();
         let message = state
             .message
@@ -221,7 +219,7 @@ impl ExecutionContextImpl {
         match message.replayed.pop_front() {
             Some(journaled) if journaled.name == name => {
                 message.next_step += 1;
-                Ok(Claim::Replayed(journaled))
+                Ok(SideEffectClaim::Replayed(journaled.outcome))
             }
             Some(journaled) => Err(SideEffectError::Diverged {
                 sequence: message.sequence,
@@ -238,22 +236,64 @@ impl ExecutionContextImpl {
             }
             None => {
                 message.next_step += 1;
-                Ok(Claim::Live)
+                message.open.push_back((step, name.to_string()));
+                Ok(SideEffectClaim::Live(SideEffectStep::new(message.sequence, step)))
             }
         }
     }
 
-    /// Runs the effect and journals its outcome before returning it to the handler.
-    async fn run_live(
+    /// Checks that `step` is the oldest live step of the open message that is still unrecorded,
+    /// and takes it off the list.
+    ///
+    /// Why in claim order: replay matches journal entries to steps by position, so a step
+    /// recorded early, twice or under another name would shift every later step of the message.
+    fn take_open(&self, step: SideEffectStep, name: &str) -> Result<(), SideEffectError> {
+        let mut state = self.state();
+        let message = state
+            .message
+            .as_mut()
+            .ok_or_else(|| SideEffectError::OutsideMessage(name.to_string()))?;
+        if message.sequence != step.sequence() {
+            return Err(SideEffectError::StaleStep {
+                sequence: step.sequence(),
+                step: step.index(),
+                name: name.to_string(),
+            });
+        }
+        match message.open.front() {
+            Some((index, claimed)) if *index == step.index() && claimed == name => {
+                message.open.pop_front();
+                Ok(())
+            }
+            _ => Err(SideEffectError::OutOfOrder { step: step.index(), name: name.to_string() }),
+        }
+    }
+}
+
+#[async_trait]
+impl SideEffectRecorder for ExecutionContextImpl {
+    async fn claim(&self, name: &str) -> Result<SideEffectClaim, SideEffectError> {
+        if !self.cache_side_effects {
+            // Not journaled: no position to claim, the effect just runs.
+            return Ok(SideEffectClaim::Live(SideEffectStep::new(0, 0)));
+        }
+        self.claim_step(name)
+    }
+
+    async fn record(
         &self,
+        step: SideEffectStep,
         name: &str,
         effect_type: SideEffectType,
-        op: SideEffectOp<'_>,
-    ) -> Result<Vec<u8>, SideEffectError> {
-        let outcome = op.await;
-        let (response, error) = match &outcome {
-            Ok(bytes) => (bytes.clone(), String::new()),
-            Err(e) => (Vec::new(), e.to_string()),
+        outcome: Result<Vec<u8>, String>,
+    ) -> Result<(), SideEffectError> {
+        if !self.cache_side_effects {
+            return Ok(());
+        }
+        self.take_open(step, name)?;
+        let (response, error) = match outcome {
+            Ok(bytes) => (bytes, String::new()),
+            Err(message) => (Vec::new(), message),
         };
         self.append(Entry::SideEffectExecuted(SideEffectExecuted {
             effect_id: name.to_string(),
@@ -263,31 +303,6 @@ impl ExecutionContextImpl {
             error,
         }))
         .await?;
-        outcome.map_err(|e| failed(name, e.to_string()))
-    }
-}
-
-fn failed(name: &str, message: String) -> SideEffectError {
-    SideEffectError::Failed {
-        name: name.to_string(),
-        message,
-    }
-}
-
-#[async_trait]
-impl SideEffectRecorder for ExecutionContextImpl {
-    async fn run<'a>(
-        &'a self,
-        name: &'a str,
-        effect_type: SideEffectType,
-        op: SideEffectOp<'a>,
-    ) -> Result<Vec<u8>, SideEffectError> {
-        if !self.cache_side_effects {
-            return op.await.map_err(|e| failed(name, e.to_string()));
-        }
-        match self.claim(name)? {
-            Claim::Replayed(step) => step.outcome.map_err(|message| failed(name, message)),
-            Claim::Live => self.run_live(name, effect_type, op).await,
-        }
+        Ok(())
     }
 }

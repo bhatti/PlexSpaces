@@ -21,7 +21,7 @@
 
 use super::definition::Node;
 use plexspaces_actor::{
-    InitializableServiceLocator, ServiceLocator as ServiceLocatorTrait,
+    ServiceLocator as ServiceLocatorTrait,
 };
 use plexspaces_application::ApplicationNode;
 use std::sync::Arc;
@@ -42,11 +42,6 @@ impl ApplicationNode for Node {
     /// Get ServiceLocator
     fn service_locator(&self) -> Option<Arc<dyn ServiceLocatorTrait>> {
         Some(self.service_locator().clone() as Arc<dyn ServiceLocatorTrait>)
-    }
-
-    /// Get InitializableServiceLocator for startup/initialization code
-    fn initializable_service_locator(&self) -> Option<Arc<dyn InitializableServiceLocator>> {
-        Some(self.service_locator().clone() as Arc<dyn InitializableServiceLocator>)
     }
 
     /// Get BlobService for WASM actors

@@ -182,7 +182,7 @@ impl FacetFactory for VirtualActorFacetFactory {
 
 /// Helper: Register all facet factories in FacetRegistry
 async fn register_all_facet_factories(
-    service_locator: Arc<dyn plexspaces_actor::InitializableServiceLocator>,
+    service_locator: Arc<plexspaces_services::ServiceLocatorImpl>,
 ) {
     use plexspaces_actor::facet_service_wrapper::FacetRegistryServiceWrapper;
 
@@ -231,10 +231,11 @@ async fn test_application_deploy_with_multiple_facet_types() {
         .expect("Failed to initialize services");
 
     // Register all facet factories
-    let service_locator = node.initializable_service_locator().unwrap();
+    let service_locator = node.service_locator();
     register_all_facet_factories(service_locator.clone()).await;
 
     // Create ApplicationSpec with multiple facet types
+    super::test_helpers::register_noop_class(&node, "test-app-multi", "test_wasm_actor").await;
     let app_spec = create_application_spec_with_multiple_facets("test-app-multi", "1.0.0");
 
     // ACT: Deploy application
@@ -311,10 +312,11 @@ async fn test_application_undeploy_with_multiple_facets_cleanup() {
         .expect("Failed to initialize services");
 
     // Register all facet factories
-    let service_locator = node.initializable_service_locator().unwrap();
+    let service_locator = node.service_locator();
     register_all_facet_factories(service_locator.clone()).await;
 
     // Create ApplicationSpec with multiple facet types
+    super::test_helpers::register_noop_class(&node, "test-app-undeploy-multi", "test_wasm_actor").await;
     let app_spec = create_application_spec_with_multiple_facets("test-app-undeploy-multi", "1.0.0");
 
     // ACT: Deploy application
@@ -400,7 +402,7 @@ async fn test_application_with_timer_facet_only() {
         .expect("Failed to initialize services");
 
     // Register TimerFacet factory
-    let service_locator = node.initializable_service_locator().unwrap();
+    let service_locator = node.service_locator();
 
     use plexspaces_actor::facet_service_wrapper::FacetRegistryServiceWrapper;
 
@@ -416,6 +418,7 @@ async fn test_application_with_timer_facet_only() {
     service_locator.register_facet_registry(new_wrapper).await;
 
     // Create ApplicationSpec with TimerFacet only
+    super::test_helpers::register_noop_class(&node, "test-app-timer", "test_wasm_actor").await;
     let app_spec = create_application_spec_with_single_facet("test-app-timer", "1.0.0", "timer");
 
     // ACT: Deploy and undeploy
@@ -496,7 +499,7 @@ async fn test_application_with_reminder_facet_only() {
         .await
         .expect("Failed to initialize services");
 
-    let service_locator = node.initializable_service_locator().unwrap();
+    let service_locator = node.service_locator();
 
     use plexspaces_actor::facet_service_wrapper::FacetRegistryServiceWrapper;
 
@@ -511,6 +514,7 @@ async fn test_application_with_reminder_facet_only() {
 
     let app_spec =
         create_application_spec_with_single_facet("test-app-reminder", "1.0.0", "reminder");
+    super::test_helpers::register_noop_class(&node, "test-app-reminder", "test_wasm_actor").await;
 
     // ACT & ASSERT
     let app_manager = node.application_manager();
@@ -586,7 +590,7 @@ async fn test_application_with_durability_facet_only() {
         .await
         .expect("Failed to initialize services");
 
-    let service_locator = node.initializable_service_locator().unwrap();
+    let service_locator = node.service_locator();
 
     use plexspaces_actor::facet_service_wrapper::FacetRegistryServiceWrapper;
 
@@ -598,6 +602,7 @@ async fn test_application_with_durability_facet_only() {
 
     let app_spec =
         create_application_spec_with_single_facet("test-app-durability", "1.0.0", "durability");
+    super::test_helpers::register_noop_class(&node, "test-app-durability", "test_wasm_actor").await;
 
     let app_manager = node.application_manager();
 
@@ -672,7 +677,7 @@ async fn test_application_with_virtual_actor_facet_only() {
         .await
         .expect("Failed to initialize services");
 
-    let service_locator = node.initializable_service_locator().unwrap();
+    let service_locator = node.service_locator();
 
     use plexspaces_actor::facet_service_wrapper::FacetRegistryServiceWrapper;
 
@@ -687,6 +692,7 @@ async fn test_application_with_virtual_actor_facet_only() {
 
     let app_spec =
         create_application_spec_with_single_facet("test-app-virtual", "1.0.0", "virtual_actor");
+    super::test_helpers::register_noop_class(&node, "test-app-virtual", "test_wasm_actor").await;
 
     let app_manager = node.application_manager();
 
@@ -827,9 +833,11 @@ fn create_application_spec_with_multiple_facets(name: &str, version: &str) -> Ap
         }),
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     }
 }
 
@@ -887,9 +895,11 @@ fn create_application_spec_with_single_facet(
         }),
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     }
 }
 
@@ -939,10 +949,11 @@ async fn test_observability_metrics_for_facet_lifecycle() {
         .expect("Failed to initialize services");
 
     // Register all facet factories
-    let service_locator = node.initializable_service_locator().unwrap();
+    let service_locator = node.service_locator();
     register_all_facet_factories(service_locator.clone()).await;
 
     // Create ApplicationSpec with multiple facet types
+    super::test_helpers::register_noop_class(&node, "test-app-observability", "test_wasm_actor").await;
     let app_spec = create_application_spec_with_multiple_facets("test-app-observability", "1.0.0");
 
     // ACT: Deploy application
@@ -1033,10 +1044,11 @@ async fn test_application_metrics_for_deploy_undeploy() {
         .expect("Failed to initialize services");
 
     // Register all facet factories
-    let service_locator = node.initializable_service_locator().unwrap();
+    let service_locator = node.service_locator();
     register_all_facet_factories(service_locator.clone()).await;
 
     // Create ApplicationSpec
+    super::test_helpers::register_noop_class(&node, "test-app-metrics", "test_wasm_actor").await;
     let app_spec = create_application_spec_with_multiple_facets("test-app-metrics", "1.0.0");
 
     // ACT: Deploy application

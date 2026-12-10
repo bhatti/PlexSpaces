@@ -51,35 +51,6 @@ impl FacetFactory for KeyValueFacetFactory {
     }
 }
 
-/// Factory for creating HttpClientFacet instances
-///
-/// ## Purpose
-/// Creates HttpClientFacet instances. HttpClientFacet is simple and has no dependencies.
-pub struct HttpClientFacetFactory;
-
-#[async_trait]
-impl FacetFactory for HttpClientFacetFactory {
-    async fn create(&self, config: Value) -> Result<Box<dyn Facet>, FacetError> {
-        use plexspaces_facet::capabilities::http_client::{
-            HttpClientFacet, HTTP_CLIENT_FACET_DEFAULT_PRIORITY,
-        };
-
-        let priority = config_priority(&config, HTTP_CLIENT_FACET_DEFAULT_PRIORITY);
-
-        Ok(Box::new(HttpClientFacet::new(config, priority)))
-    }
-
-    fn metadata(&self) -> FacetMetadata {
-        FacetMetadata {
-            facet_type: "http_client".to_string(),
-            attached_at: std::time::Instant::now(),
-            config: serde_json::Value::Null,
-            priority:
-                plexspaces_facet::capabilities::http_client::HTTP_CLIENT_FACET_DEFAULT_PRIORITY,
-        }
-    }
-}
-
 /// Factory for creating EventEmitterFacet instances
 ///
 /// ## Purpose

@@ -49,126 +49,32 @@ pub async fn generate_mtls_certificates(
     let server_cn = server_common_name.unwrap_or_else(|| "PlexSpaces Server".to_string());
     let validity = validity_days.unwrap_or(90);
 
-    // Create directory if it doesn't exist
-    std::fs::create_dir_all(&cert_dir).with_context(|| {
-        format!(
-            "Failed to create certificate directory: {}",
-            cert_dir.display()
-        )
-    })?;
-
     println!("Generating mTLS certificates in: {}", cert_dir.display());
 
-    let ca = write_ca_certificate(&cert_dir, &ca_cn)?;
-    let server_files = write_server_certificate(&cert_dir, &server_cn, validity, &ca)?;
-    print_mtls_usage(&ca.cert_path, &server_files.0, &server_files.1);
+    // The framework's generator writes keys 0600 and replaces the set atomically. Peers verify
+    // a node as `plexspaces.local`, so that name is always in the server certificate.
+    let generator = plexspaces_grpc_middleware::CertificateGenerator::new(&cert_dir)
+        .with_context(|| format!("Failed to prepare {}", cert_dir.display()))?
+        .with_ca_common_name(ca_cn);
+    // The common name joins the SANs only when it can be a host name ("PlexSpaces Server" cannot).
+    let mut sans = vec![PEER_VERIFICATION_NAME.to_string()];
+    if !server_cn.contains(char::is_whitespace) {
+        sans.push(server_cn.clone());
+    }
+    let paths = generator
+        .generate_server_cert(&server_cn, sans, Some(validity))
+        .context("Failed to generate certificates")?;
+
+    println!("    ✓ CA certificate: {}", paths.ca_cert.display());
+    println!("    ✓ CA private key: {}", paths.ca_key.display());
+    println!("    ✓ Server certificate: {}", paths.server_cert.display());
+    println!("    ✓ Server private key: {}", paths.server_key.display());
+    print_mtls_usage(&paths.ca_cert, &paths.server_cert, &paths.server_key);
     Ok(())
 }
 
-/// The generated CA: its signing material and where its certificate was written.
-struct GeneratedCa {
-    cert: rcgen::Certificate,
-    key_pair: rcgen::KeyPair,
-    cert_path: PathBuf,
-}
-
-/// Generates a one-year CA and writes `ca.crt` / `ca.key` into `cert_dir`.
-fn write_ca_certificate(cert_dir: &std::path::Path, ca_cn: &str) -> Result<GeneratedCa> {
-    use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
-    use time::OffsetDateTime;
-
-    println!("  → Generating CA certificate...");
-    let ca_key_pair = KeyPair::generate().context("Failed to generate CA key pair")?;
-
-    let mut ca_params =
-        CertificateParams::new(vec![]).context("Failed to create CA certificate parameters")?;
-    ca_params.distinguished_name = DistinguishedName::new();
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, ca_cn);
-    ca_params
-        .distinguished_name
-        .push(DnType::OrganizationName, "PlexSpaces");
-    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-
-    // rcgen uses time crate, not chrono
-    let now = OffsetDateTime::now_utc();
-    ca_params.not_before = now;
-    ca_params.not_after = now + time::Duration::days(365);
-
-    let ca_cert = ca_params
-        .self_signed(&ca_key_pair)
-        .context("Failed to generate CA certificate")?;
-
-    let ca_cert_path = cert_dir.join("ca.crt");
-    let ca_key_path = cert_dir.join("ca.key");
-
-    std::fs::write(&ca_cert_path, ca_cert.pem().as_bytes())
-        .with_context(|| format!("Failed to write CA certificate: {}", ca_cert_path.display()))?;
-    std::fs::write(&ca_key_path, ca_key_pair.serialize_pem().as_bytes())
-        .with_context(|| format!("Failed to write CA key: {}", ca_key_path.display()))?;
-
-    println!("    ✓ CA certificate: {}", ca_cert_path.display());
-    println!("    ✓ CA private key: {}", ca_key_path.display());
-
-    Ok(GeneratedCa {
-        cert: ca_cert,
-        key_pair: ca_key_pair,
-        cert_path: ca_cert_path,
-    })
-}
-
-/// Generates a server certificate signed by `ca` and writes `server.crt` / `server.key`;
-/// returns their paths.
-fn write_server_certificate(
-    cert_dir: &std::path::Path,
-    server_cn: &str,
-    validity_days: u32,
-    ca: &GeneratedCa,
-) -> Result<(PathBuf, PathBuf)> {
-    use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
-    use time::OffsetDateTime;
-
-    println!("  → Generating server certificate...");
-    let server_key_pair = KeyPair::generate().context("Failed to generate server key pair")?;
-
-    let mut server_params =
-        CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
-            .context("Failed to create server certificate parameters")?;
-    server_params.distinguished_name = DistinguishedName::new();
-    server_params
-        .distinguished_name
-        .push(DnType::CommonName, server_cn);
-    server_params
-        .distinguished_name
-        .push(DnType::OrganizationName, "PlexSpaces");
-
-    // rcgen uses time crate, not chrono
-    let now = OffsetDateTime::now_utc();
-    server_params.not_before = now;
-    server_params.not_after = now + time::Duration::days(validity_days as i64);
-
-    let server_cert = server_params
-        .signed_by(&server_key_pair, &ca.cert, &ca.key_pair)
-        .context("Failed to generate server certificate")?;
-
-    let server_cert_path = cert_dir.join("server.crt");
-    let server_key_path = cert_dir.join("server.key");
-
-    std::fs::write(&server_cert_path, server_cert.pem().as_bytes()).with_context(|| {
-        format!(
-            "Failed to write server certificate: {}",
-            server_cert_path.display()
-        )
-    })?;
-    std::fs::write(&server_key_path, server_key_pair.serialize_pem().as_bytes())
-        .with_context(|| format!("Failed to write server key: {}", server_key_path.display()))?;
-
-    println!("    ✓ Server certificate: {}", server_cert_path.display());
-    println!("    ✓ Server private key: {}", server_key_path.display());
-
-    Ok((server_cert_path, server_key_path))
-}
+/// The name nodes check in a peer's certificate (`GrpcConnectionManager`).
+const PEER_VERIFICATION_NAME: &str = "plexspaces.local";
 
 /// Tells the operator how to point a node at the generated files. The YAML keys are the ones
 /// the release-config loader accepts (it rejects unknown keys).
@@ -316,7 +222,6 @@ fn runtime_yaml(base_dir: &str, addr: &str) -> String {
     address: {addr}
     max_connections: 100
     keepalive_interval_seconds: 30
-    middleware: []
 
   health:
     heartbeat_interval_seconds: 5
@@ -395,6 +300,16 @@ mod tests {
     }
 
     #[test]
+    fn jwt_create_refuses_a_lifetime_that_is_zero_or_overflows() {
+        for hours in [0, u32::MAX] {
+            let mut token = spec(&[]);
+            token.exp_hours = hours;
+            let error = token.into_claims(chrono::Utc::now()).unwrap_err().to_string();
+            assert!(error.contains("--exp-hours"), "{hours}: {error}");
+        }
+    }
+
+    #[test]
     fn jwt_create_without_namespaces_signs_an_empty_claim() {
         let claims = spec(&[]).into_claims(chrono::Utc::now()).unwrap();
         assert!(claims.namespaces.is_empty());
@@ -429,7 +344,8 @@ mod tests {
         }
         let mut empty = spec(&[]);
         empty.tenant_id = String::new();
-        assert!(empty.into_claims(chrono::Utc::now()).is_err());
+        let err = empty.into_claims(chrono::Utc::now()).unwrap_err();
+        assert_eq!(err.root_cause().downcast_ref::<ScopeNameError>(), Some(&ScopeNameError::Empty));
     }
 
     #[test]
@@ -644,7 +560,14 @@ impl JwtTokenSpec {
             .context("Invalid --tenant-id")?;
         plexspaces_common::validate_namespace_entries(&self.namespaces)
             .context("Invalid --namespaces")?;
-        let exp = now + chrono::Duration::hours(self.exp_hours as i64);
+        // A token that is already expired is never wanted, and a huge value must not overflow
+        // chrono's range (that panics).
+        if self.exp_hours == 0 {
+            anyhow::bail!("--exp-hours must be at least 1");
+        }
+        let exp = chrono::Duration::try_hours(i64::from(self.exp_hours))
+            .and_then(|lifetime| now.checked_add_signed(lifetime))
+            .context("--exp-hours is too large")?;
         Ok(plexspaces_grpc_middleware::JwtClaims {
             sub: self.sub,
             exp: exp.timestamp(),

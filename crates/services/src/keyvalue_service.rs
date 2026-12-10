@@ -106,6 +106,7 @@ fn status(error: KeyValueStoreError) -> Status {
         KeyValueStoreError::CasConflict => Status::aborted("compare-and-swap conflict"),
         KeyValueStoreError::SerializationError(message) => Status::failed_precondition(message),
         KeyValueStoreError::StorageError(message) => Status::internal(message),
+        KeyValueStoreError::TenantRequired => Status::unauthenticated("a tenant is required"),
     }
 }
 

@@ -189,6 +189,7 @@ fn actor_series_carry_exactly_the_documented_label_keys() {
         hot.record_ok(slot, Duration::from_millis(1));
         hot.record_err(slot);
         hot.record_short_circuit(slot);
+        hot.record_rejected(slot, "schema_validation", "invalid_argument");
         hot.record_processing_error(slot, "BehaviorError".to_string());
         hot.record_intercept_error(&FacetError::NotFound("f".into()));
     });
@@ -206,6 +207,7 @@ fn actor_series_carry_exactly_the_documented_label_keys() {
         ("plexspaces_actor_messages_received_total", with(&["message_type"])),
         ("plexspaces_actor_messages_processed_total", with(&["message_type", "outcome"])),
         ("plexspaces_actor_messages_short_circuited_total", with(&["message_type"])),
+        ("plexspaces_actor_messages_rejected_total", with(&["facet", "code"])),
         ("plexspaces_actor_message_processing_errors_total", with(&["message_type", "reason"])),
         ("plexspaces_actor_facet_intercept_errors_total", with(&["reason"])),
         ("plexspaces_actor_message_processing_duration_seconds", scope.clone()),

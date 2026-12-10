@@ -19,7 +19,9 @@
 //! Tests of the per-message pipeline: facet hooks, short-circuit, payload replacement and the
 //! behavior-kind label.
 
-use plexspaces_facet::{ErrorHandling, Facet, FacetError, InterceptResult};
+use plexspaces_facet::{
+    ErrorHandling, Facet, FacetError, FacetRejection, FacetRejectionCode, InterceptResult,
+};
 use tokio::sync::mpsc;
 
 use super::common::*;
@@ -77,6 +79,11 @@ impl Facet for ScriptedFacet {
             "short" => Ok(InterceptResult::ShortCircuit(b"cached".to_vec())),
             "rewrite" => Ok(InterceptResult::ReplaceArgs(b"rewritten".to_vec())),
             "reject" => Err(FacetError::InterceptionFailed("rejected".to_string())),
+            "refuse" => Ok(InterceptResult::Reject(FacetRejection::new(
+                FacetRejectionCode::FacetRejectionCodeInvalidArgument,
+                "schema says no",
+            ))),
+            "misuse" => Ok(InterceptResult::ReplaceResult(b"nope".to_vec())),
             _ => Ok(InterceptResult::Continue),
         }
     }
@@ -206,6 +213,76 @@ async fn a_rejecting_before_hook_never_reaches_the_handler_and_is_counted_as_a_f
     h.actor.stop().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_rejected_ask_gets_a_coded_error_reply_and_is_counted_as_rejected_not_ok() {
+    let recorder = RegistrationRecorder::default();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (mut r, mut handled, mut facet_events) = registered_with_facet().await;
+
+    let reply = r.ask(typed_message("refuse", b"x")).await;
+
+    assert_eq!(reply.message_type, "error_reply");
+    let body: serde_json::Value = serde_json::from_slice(&reply.payload).unwrap();
+    assert_eq!(body["error"], "schema says no");
+    assert_eq!(body["code"], "invalid_argument");
+    assert_eq!(body["success"], false);
+    assert_eq!(handled.try_recv().unwrap_err(), mpsc::error::TryRecvError::Empty);
+    // The facet that saw the message open gets the error-path close.
+    loop {
+        let (hook, method, reason) = next_event(&mut facet_events).await;
+        if hook == "error" {
+            assert_eq!(method, "refuse");
+            assert!(reason.contains("schema says no"), "{reason}");
+            break;
+        }
+    }
+    let rejected = &[("facet", "scripted"), ("code", "invalid_argument")];
+    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_rejected_total", rejected), 1);
+    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_processed_total", &[("outcome", "rejected")]), 1);
+    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_processed_total", &[("outcome", "success")]), 0);
+    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_short_circuited_total", &[]), 0);
+    r.actor.stop().await.unwrap();
+    r.handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rejected_cast_is_counted_and_the_actor_keeps_processing() {
+    let recorder = RegistrationRecorder::default();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut h = started_with_facet().await;
+
+    h.actor.send(typed_message("refuse", b"x")).await.unwrap();
+    h.actor.send(typed_message("plain", b"next")).await.unwrap();
+
+    // Mailbox order: the handler sees `plain` only, so the loop survived the rejection.
+    assert_eq!(next_event(&mut h.handled).await.message_type, "plain");
+    let rejected = &[("facet", "scripted"), ("code", "invalid_argument")];
+    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_rejected_total", rejected), 1);
+    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_processed_total", &[("outcome", "success")]), 1);
+    assert_eq!(recorder.counter_sum("plexspaces_actor_messages_processed_total", &[("outcome", "error")]), 0);
+    h.actor.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_facet_returning_replace_result_before_the_handler_is_a_counted_facet_error() {
+    let recorder = RegistrationRecorder::default();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut h = started_with_facet().await;
+
+    h.actor.send(typed_message("misuse", b"x")).await.unwrap();
+    h.actor.send(typed_message("plain", b"next")).await.unwrap();
+
+    assert_eq!(next_event(&mut h.handled).await.message_type, "plain");
+    assert_eq!(
+        recorder.counter_sum(
+            "plexspaces_actor_facet_intercept_errors_total",
+            &[("reason", "interception_failed")]
+        ),
+        1
+    );
+    h.actor.stop().await.unwrap();
+}
+
 /// Registered actor with a scripted facet: the facet reports every hook it sees.
 async fn registered_with_facet() -> (Registered, mpsc::UnboundedReceiver<Message>, mpsc::UnboundedReceiver<FacetEvent>) {
     let registry = test_registry().await;
@@ -227,8 +304,16 @@ async fn a_barrier_ask_is_acked_by_the_runtime_without_facets_or_handler() {
     assert_eq!(ack.payload, request.payload, "the ack echoes barrier id and round");
     assert_eq!(ack.sender_id, r.actor.id().to_string());
     assert!(!ack.correlation_id.is_empty());
-    assert!(handled.try_recv().is_err(), "the handler never sees a barrier");
-    assert!(facet_events.try_recv().is_err(), "facets do not intercept a barrier");
+    assert_eq!(
+        handled.try_recv().unwrap_err(),
+        mpsc::error::TryRecvError::Empty,
+        "the handler never sees a barrier"
+    );
+    assert_eq!(
+        facet_events.try_recv().unwrap_err(),
+        mpsc::error::TryRecvError::Empty,
+        "facets do not intercept a barrier"
+    );
     r.actor.stop().await.unwrap();
     r.handle.await.unwrap();
 }

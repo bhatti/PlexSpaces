@@ -116,9 +116,6 @@ pub const ENV_MTLS_CERT_DIR: &str = "PLEXSPACES_MTLS_CERT_DIR";
 /// Shared database URL (SQLite, PostgreSQL)
 pub const ENV_DATABASE_URL: &str = "PLEXSPACES_DATABASE_URL";
 
-/// Journal database path
-pub const ENV_JOURNAL_DB: &str = "PLEXSPACES_JOURNAL_DB";
-
 /// PostgreSQL URL (for tuplespace, keyvalue, etc.)
 pub const ENV_POSTGRES_URL: &str = "PLEXSPACES_POSTGRES_URL";
 

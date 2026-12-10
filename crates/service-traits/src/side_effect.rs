@@ -77,6 +77,28 @@ pub enum SideEffectError {
         requested: String,
     },
 
+    /// A step was recorded with a token claimed in another message, so it has no position in
+    /// the message being processed.
+    #[error("side effect '{name}' was claimed in message {sequence} (step {step}), which is no longer the open message")]
+    StaleStep {
+        /// Journal sequence of the message the token was claimed in.
+        sequence: u64,
+        /// Zero-based step index of the token.
+        step: u32,
+        /// Name the handler gave the effect.
+        name: String,
+    },
+
+    /// A step was recorded out of claim order, twice, or under another name than it was claimed
+    /// with, which would shift the position of every later step of the message.
+    #[error("side effect '{name}' (step {step}) was recorded out of order or twice")]
+    OutOfOrder {
+        /// Zero-based step index of the token.
+        step: u32,
+        /// Name the handler gave the effect.
+        name: String,
+    },
+
     /// The effect operation itself failed (in the original run or as journaled).
     #[error("side effect '{name}' failed: {message}")]
     Failed {
@@ -100,12 +122,78 @@ pub enum SideEffectError {
 /// each step returns its journaled outcome and the operation is not run.
 #[async_trait]
 pub trait SideEffectRecorder: Send + Sync {
+    /// Decides whether step `name` is served from the journal or must run now.
+    ///
+    /// Two steps (`claim`, `record`) instead of a closure because a WASM guest cannot hand the
+    /// host an operation; it runs the effect itself between the two calls.
+    async fn claim(&self, name: &str) -> Result<SideEffectClaim, SideEffectError>;
+
+    /// Journals the outcome of a live step claimed with [`claim`](Self::claim).
+    ///
+    /// # Errors
+    /// [`SideEffectError::StaleStep`] when `step` belongs to another message,
+    /// [`SideEffectError::OutOfOrder`] when it is not the oldest unrecorded step of this message,
+    /// [`SideEffectError::OutsideMessage`] when its message has ended.
+    async fn record(
+        &self,
+        step: SideEffectStep,
+        name: &str,
+        effect_type: SideEffectType,
+        outcome: Result<Vec<u8>, String>,
+    ) -> Result<(), SideEffectError>;
+
     /// Runs `op` once for this step and returns its result, or returns the journaled result
-    /// when replaying.
+    /// when replaying. Built on `claim` and `record`, so the step logic exists once.
     async fn run<'a>(
         &'a self,
         name: &'a str,
         effect_type: SideEffectType,
         op: SideEffectOp<'a>,
-    ) -> Result<Vec<u8>, SideEffectError>;
+    ) -> Result<Vec<u8>, SideEffectError> {
+        let failed = |message: String| SideEffectError::Failed { name: name.to_string(), message };
+        match self.claim(name).await? {
+            SideEffectClaim::Replayed(outcome) => outcome.map_err(failed),
+            SideEffectClaim::Live(step) => {
+                let outcome = op.await.map_err(|e| e.to_string());
+                self.record(step, name, effect_type, outcome.clone()).await?;
+                outcome.map_err(failed)
+            }
+        }
+    }
+}
+
+/// What a step must do, as decided by [`SideEffectRecorder::claim`].
+#[derive(Debug)]
+pub enum SideEffectClaim {
+    /// The step was journaled by an earlier run: its result, or its journaled failure message.
+    Replayed(Result<Vec<u8>, String>),
+    /// Run the effect, then pass the token to [`SideEffectRecorder::record`].
+    Live(SideEffectStep),
+}
+
+/// Token of a claimed live step: the message and the position within it.
+///
+/// Opaque so a caller cannot journal into a step it did not claim; `record` checks it against
+/// the message being processed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SideEffectStep {
+    sequence: u64,
+    index: u32,
+}
+
+impl SideEffectStep {
+    /// A token for step `index` of the message journaled at `sequence`.
+    pub fn new(sequence: u64, index: u32) -> Self {
+        Self { sequence, index }
+    }
+
+    /// Journal sequence of the message the step belongs to.
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Zero-based position within the message.
+    pub fn index(&self) -> u32 {
+        self.index
+    }
 }

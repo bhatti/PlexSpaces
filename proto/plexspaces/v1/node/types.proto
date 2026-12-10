@@ -36,7 +36,7 @@ syntax = "proto3";
 
 package plexspaces.node.v1;
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
 
 // Health check error codes
 enum HealthCheckErrorCode {
@@ -107,9 +107,6 @@ enum TaskRouterErrorCode {
   // Internal channel error
   TASK_ROUTER_ERROR_CHANNEL_ERROR = 3;
 
-  // Routing strategy is not valid for this request
-  TASK_ROUTER_ERROR_INVALID_STRATEGY = 4;
-
   // The request context carries no tenant id
-  TASK_ROUTER_ERROR_MISSING_TENANT = 5;
+  TASK_ROUTER_ERROR_MISSING_TENANT = 4;
 }

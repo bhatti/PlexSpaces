@@ -157,7 +157,7 @@ impl DynamoDBJournalStorage {
     }
 
     /// Highest stored sequence of the actor for this kind of row, 0 when there is none.
-    async fn last_sequence<R: AppendRow>(&self, table: &str, key: &ActorKey<'_>) -> JournalResult<u64> {
+    pub(super) async fn last_sequence<R: AppendRow>(&self, table: &str, key: &ActorKey<'_>) -> JournalResult<u64> {
         let page = self
             .sequence_range(table, key, R::PREFIX, 0, u64::MAX)
             .scan_index_forward(false)

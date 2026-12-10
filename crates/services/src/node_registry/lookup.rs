@@ -24,46 +24,15 @@ use std::collections::HashMap;
 use tracing::warn;
 
 use plexspaces_actor::RequestContext;
+use plexspaces_common::{is_thin_node_id, thin_node_address};
 use plexspaces_proto::node::v1::NodeRegistration;
 use plexspaces_proto::object_registry::v1::ObjectRegistration;
 
+use super::ownership::context_owns_node;
 use super::registry::NodeRegistry;
-use super::swim::SwimMember;
 use crate::node_address::canonical_node_address_key;
 
 type RegistryResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-/// Nodes fetched per page by [`list_registered_nodes`].
-const LIST_NODES_PAGE_SIZE: u32 = 1000;
-
-/// Every node `registry` lists for `ctx`, fetched page by page so a large cluster is not
-/// silently truncated.
-pub async fn list_registered_nodes(
-    registry: &dyn plexspaces_actor::NodeRegistryTrait,
-    ctx: &RequestContext,
-) -> RegistryResult<Vec<NodeRegistration>> {
-    list_all_nodes(registry, ctx, LIST_NODES_PAGE_SIZE).await
-}
-
-/// [`list_registered_nodes`] with the page size chosen by the caller.
-pub(super) async fn list_all_nodes(
-    registry: &dyn plexspaces_actor::NodeRegistryTrait,
-    ctx: &RequestContext,
-    page_size: u32,
-) -> RegistryResult<Vec<NodeRegistration>> {
-    let mut all = Vec::new();
-    let mut page_token = String::new();
-    loop {
-        let (page, next_page_token) = registry
-            .list_nodes(ctx, None, page_size, &page_token)
-            .await?;
-        all.extend(page);
-        if next_page_token.is_empty() {
-            return Ok(all);
-        }
-        page_token = next_page_token;
-    }
-}
 
 impl NodeRegistry {
     pub(super) async fn lookup_node_impl(
@@ -77,7 +46,7 @@ impl NodeRegistry {
             return Ok(Some(registration));
         }
 
-        if Self::looks_like_address(target) {
+        if plexspaces_actor::looks_like_node_address(target) {
             if let Some(registration) = self.lookup_cached_or_swim_by_address(target).await {
                 return Ok(Some(registration));
             }
@@ -142,15 +111,13 @@ impl NodeRegistry {
         };
 
         match result {
+            Ok(Some(obj_reg)) if Self::is_full_row_with_thin_id(&obj_reg) => Ok(None),
             Ok(Some(obj_reg)) => {
                 let node_reg = Self::to_node_registration(&obj_reg);
                 self.update_cache(node_reg.node_id.as_str(), node_reg.clone())
                     .await;
 
-                let mut member =
-                    SwimMember::new(obj_reg.object_id.clone(), obj_reg.grpc_address.clone());
-                member.metadata = node_reg.capabilities.clone();
-                self.swim.upsert_member(member).await;
+                self.swim.upsert_member(Self::swim_member_from_db(&obj_reg, &node_reg)).await;
 
                 Ok(Some(node_reg))
             }
@@ -200,6 +167,8 @@ impl NodeRegistry {
         }
 
         self.merge_connected_thin_nodes(&mut nodes_by_id).await;
+        // A tenant sees its own thin nodes only; the system scope sees all.
+        nodes_by_id.retain(|id, _| !is_thin_node_id(id) || context_owns_node(ctx, id));
 
         let mut nodes: Vec<NodeRegistration> = Self::dedupe_by_address(nodes_by_id);
         nodes.sort_by(|left, right| left.node_id.cmp(&right.node_id));
@@ -209,10 +178,10 @@ impl NodeRegistry {
         if !page_token.is_empty() {
             nodes.retain(|node| node.node_id.as_str() > page_token);
         }
-        let limit = if page_size > 0 {
-            page_size as usize
-        } else {
-            nodes.len()
+        // The common page rule: 0 is the default size, above the maximum is capped.
+        let limit = match page_size as usize {
+            0 => plexspaces_common::DEFAULT_PAGE_SIZE,
+            size => size.min(plexspaces_common::MAX_PAGE_SIZE),
         };
         let has_more = nodes.len() > limit;
         let result: Vec<NodeRegistration> = nodes.into_iter().take(limit).collect();
@@ -308,7 +277,7 @@ impl NodeRegistry {
                             node_id: node_id.clone(),
                             // Thin nodes have no inbound gRPC address; use the ws:// URI
                             // that register_node writes so address-dedup logic stays consistent.
-                            node_address: super::thin_node_address(&node_id),
+                            node_address: thin_node_address(&node_id),
                             node_role: plexspaces_proto::node::v1::NodeRole::NodeRoleThin as i32,
                             ..Default::default()
                         }

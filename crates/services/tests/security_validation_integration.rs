@@ -18,17 +18,33 @@
 
 //! Integration tests for security configuration validation
 
+use plexspaces_common::security_validator::{validate_security_config, SecurityValidationError};
 use plexspaces_proto::node::v1::SecurityConfig;
 use plexspaces_proto::security::v1::{JwtConfig, MtlsConfig};
 use plexspaces_services::service_locator::ServiceLocatorImpl;
+use plexspaces_test_utils::env::EnvGuard;
+use serial_test::serial;
 use tempfile::TempDir;
 
+/// A guard with every variable the validator reads in `names` removed until it drops. The
+/// tests that use it are `#[serial]`: the environment is process global.
+fn env_without(names: &[&str]) -> EnvGuard {
+    let mut env = EnvGuard::new();
+    for name in names {
+        env.unset(name);
+    }
+    env
+}
+
 #[tokio::test]
+#[serial]
 async fn test_security_config_validation_jwt_missing_key() {
-    std::env::remove_var("PLEXSPACES_JWT_SECRET");
-    std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY");
-    std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE");
-    std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
+    let _env = env_without(&[
+        "PLEXSPACES_JWT_SECRET",
+        "PLEXSPACES_JWT_PRIVATE_KEY",
+        "PLEXSPACES_JWT_PRIVATE_KEY_FILE",
+        "PLEXSPACES_DISABLE_AUTH",
+    ]);
 
     let config = SecurityConfig {
         jwt: Some(JwtConfig {
@@ -40,21 +56,21 @@ async fn test_security_config_validation_jwt_missing_key() {
         ..Default::default()
     };
 
-    let service_locator = ServiceLocatorImpl::new();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            service_locator.register_security_config(config).await;
-        });
-    }));
-    assert!(result.is_err(), "Should panic when the JWT private key is missing");
+    assert!(matches!(
+        validate_security_config(&config).await.unwrap_err(),
+        SecurityValidationError::MissingJwtPrivateKey
+    ));
 }
 
 #[tokio::test]
+#[serial]
 async fn test_security_config_validation_mtls_missing_certs() {
-    std::env::remove_var("PLEXSPACES_MTLS_CA_CERT");
-    std::env::remove_var("PLEXSPACES_MTLS_SERVER_CERT");
-    std::env::remove_var("PLEXSPACES_MTLS_SERVER_KEY");
-    std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
+    let _env = env_without(&[
+        "PLEXSPACES_MTLS_CA_CERT",
+        "PLEXSPACES_MTLS_SERVER_CERT",
+        "PLEXSPACES_MTLS_SERVER_KEY",
+        "PLEXSPACES_DISABLE_AUTH",
+    ]);
 
     let config = SecurityConfig {
         mtls: Some(MtlsConfig {
@@ -70,21 +86,18 @@ async fn test_security_config_validation_mtls_missing_certs() {
         ..Default::default()
     };
 
-    let service_locator = ServiceLocatorImpl::new();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            service_locator.register_security_config(config).await;
-        });
-    }));
-    assert!(
-        result.is_err(),
-        "Should panic when mTLS certificates are missing"
-    );
+    match validate_security_config(&config).await.unwrap_err() {
+        SecurityValidationError::MissingCaCertificate(path) => {
+            assert_eq!(path, "/nonexistent/ca.crt")
+        }
+        e => panic!("Unexpected error: {:?}", e),
+    }
 }
 
 #[tokio::test]
+#[serial]
 async fn test_security_config_validation_mtls_auto_generate() {
-    std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
+    let _env = env_without(&["PLEXSPACES_DISABLE_AUTH"]);
 
     let temp_dir = TempDir::new().unwrap();
     let cert_dir = temp_dir.path().to_str().unwrap();
@@ -113,11 +126,14 @@ async fn test_security_config_validation_mtls_auto_generate() {
 }
 
 #[tokio::test]
+#[serial]
 async fn test_security_config_validation_jwt_jwks_only_is_rejected() {
-    std::env::remove_var("PLEXSPACES_JWT_SECRET");
-    std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY");
-    std::env::remove_var("PLEXSPACES_JWT_PRIVATE_KEY_FILE");
-    std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
+    let _env = env_without(&[
+        "PLEXSPACES_JWT_SECRET",
+        "PLEXSPACES_JWT_PRIVATE_KEY",
+        "PLEXSPACES_JWT_PRIVATE_KEY_FILE",
+        "PLEXSPACES_DISABLE_AUTH",
+    ]);
 
     let config = SecurityConfig {
         jwt: Some(JwtConfig {
@@ -130,19 +146,16 @@ async fn test_security_config_validation_jwt_jwks_only_is_rejected() {
         ..Default::default()
     };
 
-    let service_locator = ServiceLocatorImpl::new();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            service_locator.register_security_config(config).await;
-        });
-    }));
-    assert!(result.is_err(), "A JWKS URL is not a substitute for a private key");
+    assert!(matches!(
+        validate_security_config(&config).await.unwrap_err(),
+        SecurityValidationError::MissingJwtPrivateKey
+    ));
 }
 
 #[tokio::test]
+#[serial]
 async fn test_security_config_validation_jwt_key_file_without_secret() {
-    std::env::remove_var("PLEXSPACES_JWT_SECRET");
-    std::env::remove_var("PLEXSPACES_DISABLE_AUTH");
+    let _env = env_without(&["PLEXSPACES_JWT_SECRET", "PLEXSPACES_DISABLE_AUTH"]);
 
     let config = SecurityConfig {
         jwt: Some(JwtConfig {
@@ -155,6 +168,8 @@ async fn test_security_config_validation_jwt_key_file_without_secret() {
         ..Default::default()
     };
 
+    // Registration of an invalid config would end the process, so prove it valid first.
+    validate_security_config(&config).await.unwrap();
     let service_locator = ServiceLocatorImpl::new();
     service_locator.register_security_config(config).await;
 }

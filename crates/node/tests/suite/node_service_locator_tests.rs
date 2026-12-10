@@ -77,33 +77,6 @@ async fn test_node_registers_actor_registry() {
     );
 }
 
-#[cfg(feature = "firecracker")]
-#[tokio::test]
-async fn test_node_registers_firecracker_service() {
-    let test_db = TestDb::new();
-    // Test: Node should register FirecrackerVmServiceWrapper in ServiceLocator when firecracker feature is enabled
-    // Note: FirecrackerVmServiceWrapper is created but may not be registered in ServiceLocator
-    // (it's used for gRPC server, not necessarily registered as a service)
-    // This test verifies the service can be accessed if registered, but doesn't fail if it's not
-    let node = NodeBuilder::new("test-node")
-        .with_shared_db_connection_string(test_db.url())
-        .build()
-        .await;
-    let service_locator = node.service_locator();
-
-    // FIXME: ServiceLocator trait methods get_service and get_service_by_name have Sized bounds
-    // and cannot be called on trait objects. Skipping dynamic service lookup test.
-    // The service registration is verified through other means (gRPC endpoint availability)
-    let _ = service_locator; // Mark as used
-
-    // For now, just verify node was created successfully
-    if true {
-        // Service lookup skipped due to Sized bound on trait methods
-        // FirecrackerVmServiceWrapper registration is tested indirectly through gRPC
-        // Test passes - service exists but may not be registered as a service
-    }
-}
-
 #[tokio::test]
 async fn test_node_service_locator_shutdown() {
     let test_db = TestDb::new();

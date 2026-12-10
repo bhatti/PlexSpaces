@@ -29,7 +29,7 @@ use super::member::NodeState;
 /// dissemination. Each update is broadcast a limited number of times
 /// (typically λ * log(n) where n = cluster size).
 #[derive(Debug, Clone)]
-pub struct MembershipUpdate {
+pub struct QueuedMembershipUpdate {
     /// Node ID this update is about
     pub node_id: String,
     /// New state
@@ -44,7 +44,7 @@ pub struct MembershipUpdate {
     pub broadcast_count: u32,
 }
 
-impl MembershipUpdate {
+impl QueuedMembershipUpdate {
     /// Create new update
     pub fn new(node_id: String, state: NodeState, incarnation: u64) -> Self {
         Self {

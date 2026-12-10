@@ -38,7 +38,7 @@ use crate::HostFunctions;
 use plexspaces_actor::{
     ActorId, LockManager, RequestContext, RequestContextExt, TupleSpaceProvider,
 };
-use plexspaces_blob::BlobService;
+use plexspaces_common::blob::BlobServiceTrait;
 use plexspaces_keyvalue::locks::{AcquireLockOptions, RenewLockOptions};
 use plexspaces_proto::actor::v1::{
     AllReduceShardGroupRequest, BarrierShardGroupRequest, BroadcastShardGroupRequest,
@@ -110,7 +110,7 @@ pub struct SimpleHostImpl {
     /// Lock manager for distributed locks
     pub lock_manager: Option<Arc<dyn LockManager + Send + Sync>>,
     /// Blob service for object storage
-    pub blob_service: Option<Arc<BlobService>>,
+    pub blob_service: Option<Arc<dyn BlobServiceTrait>>,
     /// Retry policy for outbox dispatch
     pub outbox_retry_policy: plexspaces_proto::common::v1::RetryPolicy,
 }
@@ -141,7 +141,7 @@ impl SimpleHostImpl {
         host_functions: Arc<HostFunctions>,
         tuplespace_provider: Option<Arc<dyn TupleSpaceProvider>>,
         lock_manager: Option<Arc<dyn LockManager + Send + Sync>>,
-        blob_service: Option<Arc<BlobService>>,
+        blob_service: Option<Arc<dyn BlobServiceTrait>>,
     ) -> Self {
         let tenant_id = host_functions.tenant_id.clone();
         Self {
@@ -158,14 +158,28 @@ impl SimpleHostImpl {
     /// The context of every host call that touches tenant data (key-value, blob, locks, process
     /// groups, journal): the deploy-time tenant (never guest-supplied) and the application
     /// namespace from the validated actor id, shared by all actors of the application, exactly as
-    /// in the component host.
+    /// in the component host. It is the deployed-code context: restricted to the own namespace
+    /// plus the application's declared extras.
     fn make_context(&self) -> RequestContext {
-        // tenant-source: the deploy-time tenant and the application namespace (see the function
-        // doc), never guest values.
-        RequestContext::new_without_auth(
+        RequestContext::deployed_code(
             self.tenant_id.clone(),
             self.actor_id.namespace().to_string(),
+            self.host_functions.allowed_namespaces(),
         )
+    }
+
+    /// Whether the actor is replaying its journal, so side effects are suppressed.
+    fn replaying(&self) -> bool {
+        self.host_functions.is_replaying.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Makes a message the guest built the actor's own: the sender is this actor, and the reply
+    /// route and correlation id are the framework's to assign, never the guest's (a guest-chosen
+    /// `reply_to` would send the answer anywhere).
+    fn stamp_own_identity(&self, message: &mut plexspaces_proto::common::v1::Message) {
+        message.sender_id = self.actor_id.to_string();
+        message.reply_to.clear();
+        message.correlation_id.clear();
     }
 
     fn decode_proto<M>(payload: &[u8], type_name: &str) -> Result<M, String>
@@ -175,11 +189,26 @@ impl SimpleHostImpl {
         M::decode(payload).map_err(|err| format!("invalid {} protobuf: {}", type_name, err))
     }
 
+    /// The guest-facing text of a failed pool call: `<call> failed: <CODE>: <message>`, so a guest
+    /// can tell a quota refusal from an unknown pool or a bad checkout by the code name.
+    fn pool_failure(call: &str, error: &plexspaces_service_traits::PoolServiceError) -> String {
+        format!("{call} failed: {}: {error}", error.code().as_str_name())
+    }
+
     fn encode_proto<M>(message: &M) -> Vec<u8>
     where
         M: prost::Message,
     {
         message.encode_to_vec()
+    }
+
+    /// The wire form of a host function result: the response encoded, or the error text.
+    fn encode_result<M, E>(result: Result<M, E>) -> Result<Vec<u8>, String>
+    where
+        M: prost::Message,
+        E: std::fmt::Display,
+    {
+        result.map(|response| Self::encode_proto(&response)).map_err(|err| err.to_string())
     }
 
     fn decode_tuple_request(payload: &[u8]) -> Result<ProtoTuple, String> {
@@ -455,21 +484,17 @@ impl plexspaces::actor::host_actor::Host for SimpleHostImpl {
         }
     }
 
-    /// Cancel a monitor
+    /// Cancel a monitor this actor set
     async fn demonitor(&mut self, monitor_ref: String) -> Result<(), String> {
         let self_id = self.actor_id.to_string();
         let ref_id: u64 = match monitor_ref.parse() {
             Ok(id) => id,
             Err(_) => return Err(format!("invalid monitor ref: {}", monitor_ref)),
         };
-        match self
-            .host_functions
-            .demonitor_actor(&self_id, "", ref_id)
+        self.host_functions
+            .demonitor_actor(&self_id, ref_id)
             .await
-        {
-            Ok(()) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
+            .map_err(|e| e.to_string())
     }
 
     // ========================================================================
@@ -1169,7 +1194,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
         match blob_service
             .upload_blob(
                 &ctx,
-                plexspaces_blob::UploadBlobParams {
+                plexspaces_common::blob::UploadBlobParams {
                     name: blob_id.clone(),
                     data: data.into(),
                     content_type: Some(content_type.clone()),
@@ -1216,7 +1241,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
                 }
                 return Ok(data);
             }
-            Err(plexspaces_blob::BlobError::NotFound(_)) => {
+            Err(e) if e.is_not_found() => {
                 // Name not found, try by ID
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     tracing::debug!(actor_id = %self.actor_id, blob_id = %blob_id, "blob_download: not found by name, trying by ID");
@@ -1236,7 +1261,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
                 }
                 Ok(data)
             }
-            Err(plexspaces_blob::BlobError::NotFound(_)) => {
+            Err(e) if e.is_not_found() => {
                 tracing::debug!(actor_id = %self.actor_id, blob_id = %blob_id, "blob_download: not found");
                 Err(format!("Blob not found: {}", blob_id))
             }
@@ -1272,7 +1297,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
                 }
                 return Ok(());
             }
-            Err(plexspaces_blob::BlobError::NotFound(_)) => {
+            Err(e) if e.is_not_found() => {
                 // Name not found, try by ID
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     tracing::debug!(actor_id = %self.actor_id, blob_id = %blob_id, "blob_delete: not found by name, trying by ID");
@@ -1292,7 +1317,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
                 }
                 Ok(())
             }
-            Err(plexspaces_blob::BlobError::NotFound(_)) => {
+            Err(e) if e.is_not_found() => {
                 Err(format!("Blob not found: {}", blob_id))
             }
             Err(e) => Err(e.to_string()),
@@ -1313,7 +1338,7 @@ impl plexspaces::actor::host_blob::Host for SimpleHostImpl {
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(actor_id = %self.actor_id, prefix = %prefix, "blob_list: starting");
         }
-        let filters = plexspaces_blob::repository::ListFilters {
+        let filters = plexspaces_common::blob::ListFilters {
             name_prefix: Some(prefix.clone()),
             ..Default::default()
         };
@@ -1352,7 +1377,8 @@ impl plexspaces::actor::host_pool::Host for SimpleHostImpl {
             None => return Err("Elastic pool service not configured".to_string()),
         };
         let timeout = std::time::Duration::from_millis(timeout_ms);
-        match svc.checkout(&pool_name, timeout).await {
+        let ctx = self.host_functions.request_context();
+        match svc.checkout(ctx, &pool_name, timeout).await {
             Ok(handle) => Ok(Self::encode_proto(&PoolActorHandle {
                 actor_id: handle.actor_id,
                 pool_name: handle.pool_name,
@@ -1360,7 +1386,7 @@ impl plexspaces::actor::host_pool::Host for SimpleHostImpl {
                 checkout_id: handle.checkout_id,
                 metadata: handle.metadata,
             })),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(Self::pool_failure("pool_checkout", &e)),
         }
     }
 
@@ -1375,12 +1401,13 @@ impl plexspaces::actor::host_pool::Host for SimpleHostImpl {
             Some(s) => s.clone(),
             None => return Err("Elastic pool service not configured".to_string()),
         };
+        let ctx = self.host_functions.request_context();
         match svc
-            .checkin(&pool_name, &actor_id, &checkout_id, healthy)
+            .checkin(ctx, &pool_name, &actor_id, &checkout_id, healthy)
             .await
         {
             Ok(()) => Ok(()),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(Self::pool_failure("pool_checkin", &e)),
         }
     }
 
@@ -1389,7 +1416,8 @@ impl plexspaces::actor::host_pool::Host for SimpleHostImpl {
             Some(s) => s.clone(),
             None => return Err("Elastic pool service not configured".to_string()),
         };
-        match svc.get_metrics(&pool_name).await {
+        let ctx = self.host_functions.request_context();
+        match svc.get_metrics(ctx, &pool_name).await {
             Ok(metrics) => Ok(Self::encode_proto(&ProtoPoolMetrics {
                 name: metrics.name,
                 scaling_state: metrics.scaling_state,
@@ -1415,7 +1443,7 @@ impl plexspaces::actor::host_pool::Host for SimpleHostImpl {
                 last_scale_down: metrics.last_scale_down,
                 custom_metrics: metrics.custom_metrics,
             })),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(Self::pool_failure("pool_get_metrics", &e)),
         }
     }
 }
@@ -1430,10 +1458,7 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
             "CreateShardGroupRequest",
         )?;
         let ctx = self.make_context();
-        match self.host_functions.create_shard_group(&ctx, req).await {
-            Ok(response) => Ok(Self::encode_proto(&response)),
-            Err(err) => Err(err.to_string()),
-        }
+        Self::encode_result(self.host_functions.create_shard_group(&ctx, req).await)
     }
 
     async fn bulk_update_shard_group(&mut self, request_data: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -1441,41 +1466,31 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
             &request_data,
             "BulkUpdateShardGroupRequest",
         )?;
-        let sender_id = self.actor_id.to_string();
         for update in req.updates.values_mut() {
-            update.sender_id = sender_id.clone();
+            self.stamp_own_identity(update);
         }
         let ctx = self.make_context();
-        match self.host_functions.bulk_update_shard_group(&ctx, req).await {
-            Ok(response) => Ok(Self::encode_proto(&response)),
-            Err(err) => Err(err.to_string()),
-        }
+        Self::encode_result(self.host_functions.bulk_update_shard_group(&ctx, req).await)
     }
 
     async fn map_shard_group(&mut self, request_data: Vec<u8>) -> Result<Vec<u8>, String> {
         let mut req =
             Self::decode_proto::<MapShardGroupRequest>(&request_data, "MapShardGroupRequest")?;
         if let Some(map_function) = req.map_function.as_mut() {
-            map_function.sender_id = self.actor_id.to_string();
+            self.stamp_own_identity(map_function);
         }
         let ctx = self.make_context();
-        match self.host_functions.map_shard_group(&ctx, req).await {
-            Ok(response) => Ok(Self::encode_proto(&response)),
-            Err(err) => Err(err.to_string()),
-        }
+        Self::encode_result(self.host_functions.map_shard_group(&ctx, req).await)
     }
 
     async fn scatter_gather(&mut self, request_data: Vec<u8>) -> Result<Vec<u8>, String> {
         let mut req =
             Self::decode_proto::<ScatterGatherRequest>(&request_data, "ScatterGatherRequest")?;
         if let Some(query) = req.query.as_mut() {
-            query.sender_id = self.actor_id.to_string();
+            self.stamp_own_identity(query);
         }
         let ctx = self.make_context();
-        match self.host_functions.scatter_gather(&ctx, req).await {
-            Ok(response) => Ok(Self::encode_proto(&response)),
-            Err(err) => Err(err.to_string()),
-        }
+        Self::encode_result(self.host_functions.scatter_gather(&ctx, req).await)
     }
 
     async fn broadcast_shard_group(&mut self, request_data: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -1484,13 +1499,10 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
             "BroadcastShardGroupRequest",
         )?;
         if let Some(message) = req.message.as_mut() {
-            message.sender_id = self.actor_id.to_string();
+            self.stamp_own_identity(message);
         }
         let ctx = self.make_context();
-        match self.host_functions.broadcast_shard_group(&ctx, req).await {
-            Ok(response) => Ok(Self::encode_proto(&response)),
-            Err(err) => Err(err.to_string()),
-        }
+        Self::encode_result(self.host_functions.broadcast_shard_group(&ctx, req).await)
     }
 
     async fn reduce_shard_group(&mut self, request_data: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -1499,13 +1511,10 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
             "ReduceShardGroupRequest",
         )?;
         if let Some(map_function) = req.map_function.as_mut() {
-            map_function.sender_id = self.actor_id.to_string();
+            self.stamp_own_identity(map_function);
         }
         let ctx = self.make_context();
-        match self.host_functions.reduce_shard_group(&ctx, req).await {
-            Ok(response) => Ok(Self::encode_proto(&response)),
-            Err(err) => Err(err.to_string()),
-        }
+        Self::encode_result(self.host_functions.reduce_shard_group(&ctx, req).await)
     }
 
     async fn all_reduce_shard_group(&mut self, request_data: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -1514,13 +1523,10 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
             "AllReduceShardGroupRequest",
         )?;
         if let Some(map_function) = req.map_function.as_mut() {
-            map_function.sender_id = self.actor_id.to_string();
+            self.stamp_own_identity(map_function);
         }
         let ctx = self.make_context();
-        match self.host_functions.all_reduce_shard_group(&ctx, req).await {
-            Ok(response) => Ok(Self::encode_proto(&response)),
-            Err(err) => Err(err.to_string()),
-        }
+        Self::encode_result(self.host_functions.all_reduce_shard_group(&ctx, req).await)
     }
 
     async fn barrier_shard_group(&mut self, request_data: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -1529,19 +1535,13 @@ impl plexspaces::actor::host_shard::Host for SimpleHostImpl {
             "BarrierShardGroupRequest",
         )?;
         let ctx = self.make_context();
-        match self.host_functions.barrier_shard_group(&ctx, req).await {
-            Ok(response) => Ok(Self::encode_proto(&response)),
-            Err(err) => Err(err.to_string()),
-        }
+        Self::encode_result(self.host_functions.barrier_shard_group(&ctx, req).await)
     }
 
     async fn spawn_actors(&mut self, request_data: Vec<u8>) -> Result<Vec<u8>, String> {
         let req = Self::decode_proto::<SpawnActorsRequest>(&request_data, "SpawnActorsRequest")?;
         let ctx = self.make_context();
-        match self.host_functions.spawn_actors(&ctx, req).await {
-            Ok(response) => Ok(Self::encode_proto(&response)),
-            Err(err) => Err(err.to_string()),
-        }
+        Self::encode_result(self.host_functions.spawn_actors(&ctx, req).await)
     }
 
     async fn application_metrics_add(
@@ -1633,6 +1633,89 @@ impl plexspaces::actor::host_http::Host for SimpleHostImpl {
                 .collect(),
             body: response.body,
         }))
+    }
+}
+
+/// Durable event log and replay-safe side effects — host-durability interface
+///
+/// Delegates to the actor's [`crate::guest_journal::GuestJournal`]; the context is the deployed
+/// code's (deploy-time tenant, application namespace) and the actor is this instance's own, so
+/// a guest never names whose log it reads.
+#[cfg(feature = "component-model")]
+#[async_trait::async_trait]
+impl plexspaces::actor::host_durability::Host for SimpleHostImpl {
+    async fn journal_append(&mut self, event_type: String, data: Vec<u8>) -> Result<u64, String> {
+        let replaying = self.replaying();
+        self.host_functions
+            .guest_journal()
+            .append(&self.make_context(), &self.actor_id.to_string(), replaying, &event_type, data)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn journal_append_batch(
+        &mut self,
+        events: Vec<plexspaces::actor::host_durability::JournalEvent>,
+    ) -> Result<u64, String> {
+        let replaying = self.replaying();
+        let events = events.into_iter().map(|e| (e.event_type, e.data)).collect();
+        self.host_functions
+            .guest_journal()
+            .append_batch(&self.make_context(), &self.actor_id.to_string(), replaying, events)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn journal_read(&mut self, from_sequence: u64, limit: u32) -> Result<Vec<u8>, String> {
+        self.host_functions
+            .guest_journal()
+            .read(&self.make_context(), &self.actor_id.to_string(), from_sequence, limit)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn journal_last_sequence(&mut self) -> Result<u64, String> {
+        self.host_functions
+            .guest_journal()
+            .last_sequence(&self.make_context(), &self.actor_id.to_string())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn journal_compact(&mut self, through_sequence: u64) -> Result<u64, String> {
+        self.host_functions
+            .guest_journal()
+            .compact(&self.make_context(), &self.actor_id.to_string(), through_sequence)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn is_replaying(&mut self) -> bool {
+        self.replaying()
+    }
+
+    async fn side_effect_lookup(&mut self, name: String) -> Result<Option<Vec<u8>>, String> {
+        self.host_functions.guest_journal().lookup_effect(&name).await.map_err(|e| e.to_string())
+    }
+
+    async fn side_effect_record(&mut self, name: String, outcome: Vec<u8>) -> Result<(), String> {
+        self.host_functions
+            .guest_journal()
+            .record_effect(&name, Ok(outcome))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn side_effect_record_failure(
+        &mut self,
+        name: String,
+        message: String,
+    ) -> Result<(), String> {
+        self.host_functions
+            .guest_journal()
+            .record_effect(&name, Err(message))
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -1847,6 +1930,7 @@ pub fn is_simple_actor_component(component: &wasmtime::component::Component) -> 
             || n.starts_with("plexspaces:actor/host-pool@")
             || n.starts_with("plexspaces:actor/host-shard@")
             || n.starts_with("plexspaces:actor/host-http@")
+            || n.starts_with("plexspaces:actor/host-durability@")
             || n.starts_with("plexspaces:actor/outbox@")
         {
             return true;
@@ -1888,7 +1972,7 @@ mod tests {
     struct MockOutboundHttpClient;
 
     #[async_trait]
-    impl crate::MessageSender for MockMessageSender {
+    impl crate::GuestMessageSender for MockMessageSender {
         async fn send_message(
             &self,
             _from: &str,
@@ -1952,12 +2036,7 @@ mod tests {
             Ok(1)
         }
 
-        async fn demonitor_actor(
-            &self,
-            _from: &str,
-            _actor_id: &str,
-            _monitor_ref: u64,
-        ) -> Result<(), String> {
+        async fn demonitor_actor(&self, _from: &str, _monitor_ref: u64) -> Result<(), String> {
             Ok(())
         }
 
@@ -2288,7 +2367,7 @@ mod tests {
             })
         }
 
-        fn link_allows_tenant(&self, _link_name: &str, _tenant_id: &str) -> bool {
+        async fn link_allows_tenant(&self, _link_name: &str, _tenant_id: &str) -> bool {
             true
         }
     }
@@ -2623,7 +2702,10 @@ mod tests {
                 Some(Arc::new(MockOutboundHttpClient)),
                 None, // shared_timer_pool
             )
-            .with_allowed_service_links(declared_links.iter().map(|l| l.to_string()).collect()),
+            .with_grant(plexspaces_common::AppGrant {
+                allowed_service_links: declared_links.iter().map(|l| l.to_string()).collect(),
+                ..Default::default()
+            }),
         );
         SimpleHostImpl::new(
             ActorId::new("leader", "test", "default", "node-a").unwrap(),
@@ -2775,7 +2857,7 @@ mod tests {
     async fn test_send_suppressed_during_replay() {
         use plexspaces::actor::host_actor::Host;
 
-        let sender = Arc::new(MockMessageSender) as Arc<dyn crate::MessageSender>;
+        let sender = Arc::new(MockMessageSender) as Arc<dyn crate::GuestMessageSender>;
         let hf = Arc::new(HostFunctions::with_message_sender(sender));
         hf.is_replaying
             .store(true, std::sync::atomic::Ordering::Release);
@@ -2805,7 +2887,7 @@ mod tests {
     async fn test_send_after_works_when_not_replaying() {
         use plexspaces::actor::host_actor::Host;
 
-        let sender = Arc::new(MockMessageSender) as Arc<dyn crate::MessageSender>;
+        let sender = Arc::new(MockMessageSender) as Arc<dyn crate::GuestMessageSender>;
         let hf = Arc::new(HostFunctions::with_message_sender(sender));
 
         let mut host = SimpleHostImpl::new(
@@ -2832,7 +2914,7 @@ mod tests {
     }
 
     fn timer_host() -> (SimpleHostImpl, Arc<HostFunctions>) {
-        let sender = Arc::new(MockMessageSender) as Arc<dyn crate::MessageSender>;
+        let sender = Arc::new(MockMessageSender) as Arc<dyn crate::GuestMessageSender>;
         let hf = Arc::new(HostFunctions::with_message_sender(sender));
         let host = SimpleHostImpl::new(
             ActorId::new("test-actor", "test-type", "test-ns", "node-1").unwrap(),
@@ -2921,17 +3003,26 @@ mod tests {
     #[derive(Default)]
     struct SenderRecorder {
         seen: std::sync::Mutex<Vec<String>>,
+        /// (watcher, reference) of every demonitor call.
+        demonitored: std::sync::Mutex<Vec<(String, u64)>>,
+        /// Actors whose references were dropped.
+        forgotten: std::sync::Mutex<Vec<String>>,
     }
 
     impl SenderRecorder {
         fn record(&self, message: &Option<Message>) {
-            let sender = message.as_ref().map(|m| m.sender_id.clone()).unwrap_or_default();
+            let (sender, reply_to, correlation_id) = message
+                .as_ref()
+                .map(|m| (m.sender_id.clone(), m.reply_to.clone(), m.correlation_id.clone()))
+                .unwrap_or_default();
+            assert!(reply_to.is_empty(), "a guest reply_to must be cleared");
+            assert!(correlation_id.is_empty(), "a guest correlation_id must be cleared");
             self.seen.lock().unwrap().push(sender);
         }
     }
 
     #[async_trait]
-    impl crate::MessageSender for SenderRecorder {
+    impl crate::GuestMessageSender for SenderRecorder {
         async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
             Ok(())
         }
@@ -2964,11 +3055,16 @@ mod tests {
         }
 
         async fn monitor_actor(&self, _: &str, _: &str) -> Result<u64, String> {
-            Err("not used".to_string())
+            Ok(7)
         }
 
-        async fn demonitor_actor(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
-            Err("not used".to_string())
+        async fn demonitor_actor(&self, from: &str, monitor_ref: u64) -> Result<(), String> {
+            self.demonitored.lock().unwrap().push((from.to_string(), monitor_ref));
+            Ok(())
+        }
+
+        async fn forget_actor_monitors(&self, from: &str) {
+            self.forgotten.lock().unwrap().push(from.to_string());
         }
 
         async fn bulk_update_shard_group(
@@ -3029,17 +3125,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shard_group_calls_always_carry_the_actors_own_sender_id() {
+    async fn host_functions_tell_the_sender_which_actor_stopped() {
+        let recorder = Arc::new(SenderRecorder::default());
+        let hf = HostFunctions::with_message_sender(recorder.clone() as Arc<dyn crate::GuestMessageSender>);
+
+        hf.forget_actor_monitors("watcher//test::default@node-a").await;
+
+        assert_eq!(*recorder.forgotten.lock().unwrap(), ["watcher//test::default@node-a"]);
+    }
+
+    #[tokio::test]
+    async fn demonitor_hands_the_sender_only_the_calling_actor_and_the_reference() {
+        let recorder = Arc::new(SenderRecorder::default());
+        let hf = Arc::new(HostFunctions::with_message_sender(
+            recorder.clone() as Arc<dyn crate::GuestMessageSender>
+        ));
+        let actor_id = ActorId::new("watcher", "test", "default", "node-a").unwrap();
+        let target = "target//test::default@node-a".to_string();
+        let mut host = SimpleHostImpl::new(actor_id.clone(), hf, None);
+
+        use crate::simple_component_host::plexspaces::actor::host_actor::Host as HostActorTrait;
+        let monitor_ref = host.monitor(target).await.unwrap();
+        assert_eq!(
+            host.demonitor("not-a-number".to_string()).await.unwrap_err(),
+            "invalid monitor ref: not-a-number"
+        );
+        host.demonitor(monitor_ref).await.unwrap();
+
+        let calls = recorder.demonitored.lock().unwrap();
+        assert_eq!(*calls, [(actor_id.to_string(), 7)]);
+    }
+
+    #[tokio::test]
+    async fn shard_group_calls_always_carry_the_actors_own_sender_id_and_no_guest_reply_route() {
         use plexspaces_proto::actor::v1::{AllReduceShardGroupRequest, BulkUpdateShardGroupRequest};
         let recorder = Arc::new(SenderRecorder::default());
         let hf = Arc::new(HostFunctions::with_message_sender(
-            recorder.clone() as Arc<dyn crate::MessageSender>
+            recorder.clone() as Arc<dyn crate::GuestMessageSender>
         ));
         let actor_id = ActorId::new("leader", "test", "default", "node-a").unwrap();
         let mut host = SimpleHostImpl::new(actor_id.clone(), hf, None);
         let spoofed = || {
             Some(Message {
                 sender_id: "victim//other::tenant-b-ns@node-b".to_string(),
+                reply_to: "victim//other::tenant-b-ns@node-b".to_string(),
+                correlation_id: "forged".to_string(),
                 ..Default::default()
             })
         };
@@ -3085,5 +3215,129 @@ mod tests {
         for sender_id in seen.iter() {
             assert_eq!(sender_id, &actor_id.to_string());
         }
+    }
+}
+
+/// `host-durability` through the host trait: scoping, replay suppression and the log's separation
+/// from the durability facet's journal.
+#[cfg(all(test, feature = "component-model"))]
+mod host_durability_tests {
+    use super::plexspaces::actor::host_durability::Host as _;
+    use super::plexspaces::actor::host_durability::JournalEvent;
+    use super::*;
+    use plexspaces_common::RequestContextExt;
+    use plexspaces_journaling::SqliteJournalStorage;
+    use plexspaces_proto::journaling::v1::JournalReadResponse;
+    use plexspaces_service_traits::{JournalError, JournalStorage};
+    use prost::Message as _;
+    use std::sync::atomic::Ordering;
+
+    async fn storage() -> Arc<dyn JournalStorage> {
+        Arc::new(SqliteJournalStorage::new(":memory:").await.unwrap())
+    }
+
+    fn actor() -> ActorId {
+        ActorId::new("worker", "test", "orders", "node-a").unwrap()
+    }
+
+    fn host_in(
+        storage: &Arc<dyn JournalStorage>,
+        tenant: &str,
+        actor: ActorId,
+        durable: bool,
+    ) -> SimpleHostImpl {
+        let functions = HostFunctions::with_all_services(
+            None, None, None, None, None, None, Some(storage.clone()), None, None, None, None,
+        )
+        .with_tenant(tenant.to_string(), actor.namespace().to_string())
+        .with_durability(durable);
+        SimpleHostImpl::new(actor, Arc::new(functions), None)
+    }
+
+    #[tokio::test]
+    async fn an_application_without_the_durability_facet_gets_not_configured() {
+        let storage = storage().await;
+        let mut host = host_in(&storage, "acme", actor(), false);
+        let error = host.journal_append("e".into(), vec![1]).await.unwrap_err();
+        assert!(error.starts_with("not-configured"), "{error}");
+        assert!(host.journal_last_sequence().await.unwrap_err().starts_with("not-configured"));
+    }
+
+    #[tokio::test]
+    async fn the_sequence_continues_across_a_fresh_host_of_the_same_actor() {
+        let storage = storage().await;
+        let mut first = host_in(&storage, "acme", actor(), true);
+        assert_eq!(first.journal_append("e".into(), vec![1]).await, Ok(1));
+        let batch = vec![JournalEvent { event_type: "e".into(), data: vec![2] }; 2];
+        assert_eq!(first.journal_append_batch(batch).await, Ok(3));
+
+        let mut fresh = host_in(&storage, "acme", actor(), true);
+        assert_eq!(fresh.journal_last_sequence().await, Ok(3));
+        assert_eq!(fresh.journal_append("e".into(), vec![3]).await, Ok(4));
+        let page = JournalReadResponse::decode(fresh.journal_read(2, 10).await.unwrap().as_slice())
+            .unwrap();
+        let sequences: Vec<u64> = page.events.iter().map(|e| e.sequence).collect();
+        assert_eq!(sequences, [2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn a_guest_never_reads_another_tenant_namespace_or_actor() {
+        let storage = storage().await;
+        host_in(&storage, "acme", actor(), true).journal_append("e".into(), vec![1]).await.unwrap();
+
+        let other_namespace = ActorId::new("worker", "test", "billing", "node-a").unwrap();
+        let other_actor = ActorId::new("other", "test", "orders", "node-a").unwrap();
+        for mut host in [
+            host_in(&storage, "globex", actor(), true),
+            host_in(&storage, "acme", other_namespace, true),
+            host_in(&storage, "acme", other_actor, true),
+        ] {
+            assert_eq!(host.journal_last_sequence().await, Ok(0));
+            let page = JournalReadResponse::decode(host.journal_read(0, 10).await.unwrap().as_slice())
+                .unwrap();
+            assert!(page.events.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_append_while_replaying_is_suppressed_and_the_flag_is_visible() {
+        let storage = storage().await;
+        let mut host = host_in(&storage, "acme", actor(), true);
+        assert_eq!(host.journal_append("e".into(), vec![1]).await, Ok(1));
+
+        host.host_functions.is_replaying.store(true, Ordering::SeqCst);
+        assert!(host.is_replaying().await);
+        assert_eq!(host.journal_append("e".into(), vec![2]).await, Ok(1));
+        host.host_functions.is_replaying.store(false, Ordering::SeqCst);
+
+        assert!(!host.is_replaying().await);
+        assert_eq!(host.journal_last_sequence().await, Ok(1));
+    }
+
+    #[tokio::test]
+    async fn guest_events_leave_the_facets_journal_and_checkpoints_alone() {
+        let storage = storage().await;
+        let actor = actor();
+        let mut host = host_in(&storage, "acme", actor.clone(), true);
+        host.journal_append("e".into(), vec![1]).await.unwrap();
+
+        let ctx = RequestContext::new_without_auth("acme".to_string(), "orders".to_string());
+        let id = actor.to_string();
+        assert!(storage.replay_from(&ctx, &id, 0).await.unwrap().is_empty());
+        let checkpoint = storage.get_latest_checkpoint(&ctx, &id).await.unwrap_err();
+        assert!(matches!(checkpoint, JournalError::CheckpointNotFound(_)), "{checkpoint}");
+    }
+
+    #[tokio::test]
+    async fn compaction_deletes_old_events_but_not_the_newest() {
+        let storage = storage().await;
+        let mut host = host_in(&storage, "acme", actor(), true);
+        for _ in 0..3 {
+            host.journal_append("e".into(), vec![]).await.unwrap();
+        }
+        assert_eq!(host.journal_compact(2).await, Ok(2));
+        let refused = host.journal_compact(3).await.unwrap_err();
+        assert!(refused.starts_with("invalid-argument"), "{refused}");
+        assert_eq!(host.journal_append("e".into(), vec![]).await, Ok(4));
     }
 }

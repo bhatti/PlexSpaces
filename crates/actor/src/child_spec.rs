@@ -27,7 +27,7 @@
 //! All data fields (role, restart_policy, metadata, facets, shutdown_timeout) are
 //! accessed directly on the embedded proto message.
 
-use crate::{ActorError, ActorId, ActorIdError};
+use crate::{ActorError, ActorId, ActorIdError, SupervisorError};
 use crate::ActorInstance;
 use plexspaces_proto::supervision::v1::ChildSpec as ProtoChildSpec;
 pub use plexspaces_proto::supervision::v1::RestartPolicy as ProtoRestartPolicy;
@@ -66,12 +66,30 @@ impl ChildSpec {
             .unwrap_or(ProtoRestartPolicy::RestartPolicyPermanent)
     }
 
-    /// Shutdown timeout derived from proto duration field.
-    pub fn shutdown_timeout(&self) -> Option<Duration> {
+    /// Shutdown timeout derived from proto duration field: `None` is "infinity" (the supervisor's
+    /// default), zero is a brutal kill, anything above the shutdown maximum is clamped to it.
+    ///
+    /// # Errors
+    /// [`SupervisorError::ConfigError`] when the declared timeout is negative or invalid;
+    /// `add_child` rejects such a spec, so a running child's timeout is always valid.
+    pub fn shutdown_timeout(&self) -> Result<Option<Duration>, SupervisorError> {
         self.proto
             .shutdown_timeout
             .as_ref()
-            .map(|d| Duration::from_secs(d.seconds as u64) + Duration::from_nanos(d.nanos as u64))
+            .map(|d| {
+                plexspaces_common::release_config::shutdown_limit(d)
+                    .map_err(|e| SupervisorError::ConfigError(format!("child {}: {e}", self.actor_id)))
+            })
+            .transpose()
+    }
+}
+
+impl ChildSpec {
+    /// The validated shutdown timeout in milliseconds, as the stop path uses it. A spec that
+    /// reached a supervisor was validated by `add_child`, so an invalid one reads as unset.
+    pub(crate) fn shutdown_timeout_ms(&self) -> Option<u64> {
+        let timeout = self.shutdown_timeout().ok().flatten()?;
+        Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
     }
 }
 
@@ -116,10 +134,6 @@ impl ChildSpec {
                 }),
                 role: "worker".to_string(),
                 restart: ProtoRestartPolicy::RestartPolicyPermanent as i32,
-                shutdown_timeout: Some(prost_types::Duration {
-                    seconds: 5,
-                    nanos: 0,
-                }),
                 ..Default::default()
             },
             start_fn,
@@ -173,8 +187,8 @@ impl ChildSpec {
                 nanos: 0,
             }),
             ShutdownSpec::Timeout(d) => Some(prost_types::Duration {
-                seconds: d.as_secs() as i64,
-                nanos: d.subsec_nanos() as i32,
+                seconds: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                nanos: i32::try_from(d.subsec_nanos()).unwrap_or(i32::MAX),
             }),
             ShutdownSpec::Infinity => None,
         };
@@ -270,7 +284,7 @@ mod tests {
             ProtoRestartPolicy::RestartPolicyPermanent
         );
         assert_eq!(spec.role(), "worker");
-        assert!(spec.proto.shutdown_timeout.is_some());
+        assert_eq!(spec.shutdown_timeout().unwrap(), None, "unset: the supervisor applies its maximum");
     }
 
     #[tokio::test]
@@ -308,13 +322,47 @@ mod tests {
 
         let spec = ChildSpec::worker(test_worker_actor_id(), start_fn)
             .with_shutdown(ShutdownSpec::BrutalKill);
-        assert_eq!(spec.shutdown_timeout(), Some(Duration::ZERO));
+        assert_eq!(spec.shutdown_timeout().unwrap(), Some(Duration::ZERO));
 
         let spec2 = spec.with_shutdown(ShutdownSpec::Infinity);
-        assert_eq!(spec2.shutdown_timeout(), None);
+        assert_eq!(spec2.shutdown_timeout().unwrap(), None);
 
         let spec3 = spec2.with_shutdown(ShutdownSpec::Timeout(Duration::from_secs(10)));
-        assert_eq!(spec3.shutdown_timeout(), Some(Duration::from_secs(10)));
+        assert_eq!(spec3.shutdown_timeout().unwrap(), Some(Duration::from_secs(10)));
+    }
+
+    fn worker_declaring(timeout: prost_types::Duration) -> ChildSpec {
+        let start_fn: StartFn =
+            Arc::new(|| Box::pin(async move { Err(ActorError::InvalidState("test".to_string())) }));
+        let mut spec = ChildSpec::worker(test_worker_actor_id(), start_fn);
+        spec.proto.shutdown_timeout = Some(timeout);
+        spec
+    }
+
+    #[tokio::test]
+    async fn a_negative_or_invalid_declared_timeout_is_a_config_error() {
+        for (seconds, nanos) in [(-1, 0), (-1, 5), (i64::MIN, 0)] {
+            let spec = worker_declaring(prost_types::Duration { seconds, nanos });
+            let error = spec.shutdown_timeout().unwrap_err();
+            assert!(
+                matches!(&error, SupervisorError::ConfigError(text) if text.contains("negative or invalid")),
+                "{seconds} {nanos}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_huge_declared_timeout_is_clamped_and_zero_stays_a_brutal_kill() {
+        let max = Duration::from_secs(plexspaces_common::release_config::MAX_SHUTDOWN_TIMEOUT_SECONDS);
+        for seconds in [1 << 61, i64::MAX] {
+            let spec = worker_declaring(prost_types::Duration { seconds, nanos: 999_999_999 });
+            assert_eq!(spec.shutdown_timeout().unwrap(), Some(max));
+        }
+        let zero = worker_declaring(prost_types::Duration { seconds: 0, nanos: 0 });
+        assert_eq!(zero.shutdown_timeout().unwrap(), Some(Duration::ZERO));
+        let huge = ChildSpec::worker_sync(test_worker_actor_id(), Arc::new(|| Err(ActorError::InvalidState("t".into()))))
+            .with_shutdown(ShutdownSpec::Timeout(Duration::MAX));
+        assert_eq!(huge.shutdown_timeout().unwrap(), Some(max));
     }
 
     #[tokio::test]
@@ -435,7 +483,7 @@ mod tests {
             ProtoRestartPolicy::RestartPolicyTransient
         );
         assert_eq!(spec.role(), "worker");
-        assert_eq!(spec.shutdown_timeout(), Some(Duration::from_secs(10)));
+        assert_eq!(spec.shutdown_timeout().unwrap(), Some(Duration::from_secs(10)));
         assert_eq!(
             spec.proto.metadata.get("start_module"),
             Some(&"my_module".to_string())

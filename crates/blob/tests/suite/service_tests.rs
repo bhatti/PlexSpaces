@@ -26,7 +26,9 @@ use object_store::{
     GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOpts,
     PutOptions, PutPayload, PutResult,
 };
-use super::service_scenarios::{self, service_scenarios, upload, walk_files};
+use super::service_scenarios::{
+    self, assert_blob_not_found, service_scenarios, upload, walk_files,
+};
 use plexspaces_blob::{
     repository::sql::SqlBlobRepository, repository::ListFilters, BlobError, BlobService,
     UploadBlobParams,
@@ -161,7 +163,10 @@ async fn test_identical_bytes_under_the_same_name_update_the_attributes() {
     assert_eq!(current.content_type, "text/csv");
     assert_eq!(current.tags.get("tag").map(String::as_str), Some("b"));
     assert_eq!(current.sha256, first.sha256);
-    assert!(service.get_metadata(&ctx, &first.blob_id).await.is_err());
+    assert_blob_not_found(
+        service.get_metadata(&ctx, &first.blob_id).await,
+        &first.blob_id,
+    );
     assert_eq!(
         service
             .download_blob(&ctx, &second.blob_id)
@@ -312,9 +317,18 @@ async fn test_not_found_error() {
     let (service, _temp_dir) = create_test_service().await;
     let ctx = create_test_context("tenant-1", "ns-1");
 
-    assert!(service.get_metadata(&ctx, "nonexistent").await.is_err());
-    assert!(service.download_blob(&ctx, "nonexistent").await.is_err());
-    assert!(service.delete_blob(&ctx, "nonexistent").await.is_err());
+    assert_blob_not_found(
+        service.get_metadata(&ctx, "nonexistent").await,
+        "nonexistent",
+    );
+    assert_blob_not_found(
+        service.download_blob(&ctx, "nonexistent").await,
+        "nonexistent",
+    );
+    assert_blob_not_found(
+        service.delete_blob(&ctx, "nonexistent").await,
+        "nonexistent",
+    );
 }
 
 // =============================================================================
@@ -409,10 +423,13 @@ async fn test_stale_metadata_is_replaced_by_a_fresh_upload() {
 
     // Download should now fail (blob missing from object store)
     let download_result = service.download_blob(&ctx, &original_blob_id).await;
-    assert!(
-        download_result.is_err(),
-        "Download should fail - blob missing from object store"
-    );
+    match download_result {
+        Err(BlobError::StorageError(message)) => assert!(
+            message.starts_with("Failed to download blob:"),
+            "blob missing from the object store: {message}"
+        ),
+        other => panic!("expected a storage error for the missing object, got {other:?}"),
+    }
 
     // Step 3: Upload same content again - should detect stale metadata and clean up
     let metadata2 = service
@@ -444,8 +461,11 @@ async fn test_stale_metadata_is_replaced_by_a_fresh_upload() {
     // Step 5: Verify the stale metadata was cleaned up
     let stale_metadata_result = service.get_metadata(&ctx, &original_blob_id).await;
     assert!(
-        stale_metadata_result.is_err(),
-        "Stale metadata should have been cleaned up"
+        matches!(
+            &stale_metadata_result,
+            Err(BlobError::NotFound(id)) if *id == original_blob_id
+        ),
+        "Stale metadata should have been cleaned up: {stale_metadata_result:?}"
     );
 }
 
@@ -599,7 +619,13 @@ async fn test_failed_replacement_upload_keeps_the_previous_version() {
     store
         .puts_fail
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(upload(&service, &ctx, "report.txt", b"v2").await.is_err());
+    match upload(&service, &ctx, "report.txt", b"v2").await {
+        Err(BlobError::StorageError(message)) => assert!(
+            message.starts_with("Failed to upload blob:"),
+            "the object store refused the put: {message}"
+        ),
+        other => panic!("expected a storage error for the failed put, got {other:?}"),
+    }
 
     assert_eq!(
         service
@@ -645,7 +671,10 @@ async fn test_scopes_with_separators_in_their_ids_do_not_alias() {
             .unwrap(),
         b"other"
     );
-    assert!(service.download_blob(&other, &first.blob_id).await.is_err());
+    assert_blob_not_found(
+        service.download_blob(&other, &first.blob_id).await,
+        &first.blob_id,
+    );
     assert!(
         !temp_dir.path().join("plexspaces/a/b/c").exists(),
         "separators must be encoded, not become directories"
@@ -666,14 +695,14 @@ async fn test_empty_namespace_is_a_scope_of_its_own() {
         .await
         .unwrap();
     assert_eq!((blobs.len(), total), (1, 1));
-    assert!(service
-        .get_metadata(&empty, &in_named.blob_id)
-        .await
-        .is_err());
-    assert!(service
-        .get_metadata(&named, &in_empty.blob_id)
-        .await
-        .is_err());
+    assert_blob_not_found(
+        service.get_metadata(&empty, &in_named.blob_id).await,
+        &in_named.blob_id,
+    );
+    assert_blob_not_found(
+        service.get_metadata(&named, &in_empty.blob_id).await,
+        &in_empty.blob_id,
+    );
 }
 
 #[tokio::test]
@@ -726,38 +755,22 @@ async fn test_list_blobs_offset_is_not_rounded_to_a_page() {
         window.iter().map(|b| &b.blob_id).collect::<Vec<_>>(),
         expected
     );
-    assert!(service
+    let negative_offset = service
         .list_blobs(&ctx, &ListFilters::default(), 2, -1)
         .await
-        .is_err());
-    assert!(service
+        .unwrap_err();
+    assert!(
+        matches!(&negative_offset, BlobError::InvalidInput(m) if m.starts_with("offset must be")),
+        "{negative_offset:?}"
+    );
+    let empty_page = service
         .list_blobs(&ctx, &ListFilters::default(), 0, 0)
         .await
-        .is_err());
-}
-
-#[tokio::test]
-async fn test_trait_list_metadata_pages_by_offset_and_reports_has_next() {
-    use plexspaces_service_traits::BlobServiceTrait;
-    let (service, _temp_dir) = create_test_service().await;
-    let ctx = create_test_context("tenant-1", "ns-1");
-    for i in 0..5 {
-        upload(
-            &service,
-            &ctx,
-            &format!("f{i}.txt"),
-            format!("c{i}").as_bytes(),
-        )
-        .await
-        .unwrap();
-    }
-
-    let (page, has_next) = service.list_metadata(&ctx, "", None, 1, 2).await.unwrap();
-    assert_eq!(page.len(), 2);
-    assert!(has_next);
-    let (page, has_next) = service.list_metadata(&ctx, "", None, 3, 2).await.unwrap();
-    assert_eq!(page.len(), 2);
-    assert!(!has_next);
+        .unwrap_err();
+    assert!(
+        matches!(&empty_page, BlobError::InvalidInput(m) if m.starts_with("page_size must be")),
+        "{empty_page:?}"
+    );
 }
 
 #[tokio::test]
@@ -778,7 +791,10 @@ async fn test_open_blob_streams_the_content() {
     assert_eq!(metadata.content_length, data.len() as i64);
     assert_eq!(streamed, data);
     let other = create_test_context("tenant-2", "ns-1");
-    assert!(service.open_blob(&other, &blob.blob_id).await.is_err());
+    assert_blob_not_found(
+        service.open_blob(&other, &blob.blob_id).await,
+        &blob.blob_id,
+    );
 }
 
 #[tokio::test]

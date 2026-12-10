@@ -25,6 +25,7 @@
 //! the two bounded labels `tenant_id` and `namespace`.
 
 use plexspaces_common::{RequestContext, RequestContextExt};
+use plexspaces_facet::FacetError;
 use serde_json::Value;
 
 /// Tenant and namespace an attached facet operates in.
@@ -35,7 +36,9 @@ pub(crate) struct TenantScope {
 }
 
 impl TenantScope {
-    /// Reads `_tenant_id` and `_namespace` from the attach config; missing keys are empty.
+    /// Reads `_tenant_id` and `_namespace` from the attach config; missing keys are empty. For
+    /// facets that only label metrics with the scope: a builder may attach them before the
+    /// actor has a tenant. Facets that call tenant-scoped services use [`Self::required`].
     pub(crate) fn from_attach_config(config: &Value) -> Self {
         let read = |key: &str| {
             config
@@ -48,6 +51,19 @@ impl TenantScope {
             tenant_id: read("_tenant_id"),
             namespace: read("_namespace"),
         }
+    }
+
+    /// The scope of a facet that calls tenant-scoped services, by the rule the capability facets
+    /// use ([`plexspaces_facet::capabilities::attach_scope`]): a non-empty `_tenant_id` and a
+    /// present `_namespace`.
+    ///
+    /// # Errors
+    /// [`FacetError::InvalidConfig`] naming the facet and the missing key: a facet with no tenant
+    /// can never act in one, so the attach is refused up front instead of failing at its first
+    /// storage call.
+    pub(crate) fn required(facet: &str, config: &Value) -> Result<Self, FacetError> {
+        let (tenant_id, namespace) = plexspaces_facet::capabilities::attach_scope(facet, config)?;
+        Ok(Self { tenant_id, namespace })
     }
 
     /// Tenant id (empty when the facet is not attached).
@@ -129,10 +145,27 @@ mod tests {
     }
 
     #[test]
-    fn missing_keys_are_empty() {
+    fn a_required_scope_refuses_a_missing_or_empty_tenant_or_a_missing_namespace() {
+        for config in [
+            serde_json::json!({}),
+            serde_json::json!({"_tenant_id": "", "_namespace": "n"}),
+            serde_json::json!({"_tenant_id": "t1"}),
+        ] {
+            let refused = TenantScope::required("reminder", &config).unwrap_err();
+            assert!(
+                matches!(&refused, FacetError::InvalidConfig(m) if m.starts_with("reminder needs")),
+                "{refused}"
+            );
+        }
+        let scope =
+            TenantScope::required("reminder", &serde_json::json!({"_tenant_id": "t1", "_namespace": ""}))
+                .unwrap();
+        assert_eq!((scope.tenant_id(), scope.namespace()), ("t1", ""));
+    }
+
+    #[test]
+    fn missing_keys_are_empty_for_a_metrics_only_scope() {
         let scope = TenantScope::from_attach_config(&serde_json::json!({}));
-        let ctx = scope.request_context();
-        assert_eq!(ctx.tenant_id(), "");
-        assert_eq!(ctx.namespace(), "");
+        assert_eq!((scope.tenant_id(), scope.namespace()), ("", ""));
     }
 }

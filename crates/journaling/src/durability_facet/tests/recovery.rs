@@ -386,7 +386,10 @@ async fn exit_checkpoints_immediately_even_though_the_interval_is_not_reached() 
     facet.on_attach("actor-1", scope()).await.unwrap();
     process(&facet, "a").await;
     assert!(
-        storage.get_latest_checkpoint(&ctx(), "actor-1").await.is_err(),
+        matches!(
+            storage.get_latest_checkpoint(&ctx(), "actor-1").await,
+            Err(JournalError::CheckpointNotFound(id)) if id == "actor-1"
+        ),
         "no checkpoint exists before the EXIT signal"
     );
 

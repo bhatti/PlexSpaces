@@ -49,7 +49,7 @@ mod tests;
 
 pub use metrics_exporter_prometheus::PrometheusHandle;
 
-pub use recorder::{install_metrics_recorder, PrometheusHandleRenderer};
+pub use recorder::install_metrics_recorder;
 pub use red::ACTIVATION_TYPES;
 pub use service::MetricsServiceImpl;
 pub use user_series::{MAX_USER_METRIC_SERIES, MAX_USER_METRIC_SERIES_PER_TENANT};

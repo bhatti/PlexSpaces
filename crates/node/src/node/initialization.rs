@@ -24,7 +24,7 @@
 
 use super::definition::Node;
 use super::error::NodeError;
-use plexspaces_actor::{InitializableServiceLocator as _, ServiceLocator as _};
+use plexspaces_actor::ServiceLocator as _;
 use std::sync::Arc;
 
 impl Node {
@@ -55,6 +55,12 @@ impl Node {
                 release
             }))
             .await;
+
+        // The manager is built before the metrics service exists, so it is handed the service
+        // as soon as initialization has created it: every registration after this admits its scope.
+        if let Some(metrics) = self.service_locator.metrics_service().await {
+            self.application_manager.set_metric_admission(metrics);
+        }
 
         // Register ApplicationManager in ServiceLocator for ApplicationServiceImpl to use
         // (This is Node-specific, so it stays here)
@@ -133,6 +139,11 @@ impl Node {
             node_registry: None,
             grpc_address: self.config.grpc_address.clone(),
             blob_http_port: self.config.blob_http_port,
+            max_thin_sessions_per_tenant: self.config.max_thin_sessions_per_tenant,
+            max_thin_sessions: self.config.max_thin_sessions,
+            actor_quota: self.config.actor_quota.clone(),
+            supervision_limits: self.config.supervision_limits.clone(),
+            scheduling_limits: self.config.scheduling_limits.clone(),
         }
     }
 

@@ -33,6 +33,7 @@
 //!   existed, so renewing it then reports `LockNotFound` where SQL reports `LockExpired`.
 //! - Releasing always deletes the key (there is no row to keep with `locked = false`).
 
+use crate::locks::error::require_tenant;
 use crate::locks::codec::{decode_metadata, encode_metadata, timestamp};
 use crate::locks::{
     AcquireLockOptions, Lock, LockError, LockManager, LockResult, ReleaseLockOptions,
@@ -210,6 +211,7 @@ impl LockManager for RedisLockManager {
         ctx: &RequestContext,
         options: AcquireLockOptions,
     ) -> LockResult<Lock> {
+        require_tenant(ctx)?;
         let args = lease_args(
             &options.holder_id,
             options.lease_duration_secs,
@@ -232,6 +234,7 @@ impl LockManager for RedisLockManager {
         ctx: &RequestContext,
         options: RenewLockOptions,
     ) -> LockResult<Lock> {
+        require_tenant(ctx)?;
         let args = lease_args(
             &options.holder_id,
             options.lease_duration_secs,
@@ -254,6 +257,7 @@ impl LockManager for RedisLockManager {
         ctx: &RequestContext,
         options: ReleaseLockOptions,
     ) -> LockResult<()> {
+        require_tenant(ctx)?;
         let args = [options.holder_id.clone(), options.version.clone()];
         let reply = self
             .run(&self.release, &redis_key(ctx, &options.lock_key), &args)
@@ -274,6 +278,7 @@ impl LockManager for RedisLockManager {
         lock_key = %lock_key,
     ))]
     async fn get_lock(&self, ctx: &RequestContext, lock_key: &str) -> LockResult<Option<Lock>> {
+        require_tenant(ctx)?;
         let mut hmget = redis::cmd("HMGET");
         hmget.arg(redis_key(ctx, lock_key));
         for field in FIELDS {

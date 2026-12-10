@@ -47,6 +47,8 @@ impl ActorFactoryImpl {
         actor: ActorInstance,
         info: SpawnInfo,
     ) -> Result<ActorRef, FactoryError> {
+        // Before any metadata is bound, so a refused spawn leaves nothing in the manager.
+        services.registry.ensure_actor_capacity_for(&info.scope, std::slice::from_ref(&info.id)).await?;
         let (strategy, facet_config) = virtual_facet_settings(&actor).await?;
         let starts_eagerly = matches!(
             strategy,
@@ -72,7 +74,7 @@ impl ActorFactoryImpl {
             services
                 .registry
                 .register_virtual_actor_index(&info.scope, info.id.clone(), info.actor_type.clone())
-                .await;
+                .await?;
             return Ok(actor_ref);
         }
 
@@ -135,7 +137,8 @@ async fn bind_virtual_metadata(
     let lifecycle_facet = virtual_actor_facet_to_lifecycle_facet(VirtualActorFacet::new(
         facet_config,
         VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY,
-    )?);
+    )
+    .map_err(|e| FactoryError::Other(e.to_string()))?);
     let facet = Arc::new(RwLock::new(lifecycle_facet));
 
     let instance_metadata = manager.get_metadata(&info.scope, &info.id).await;

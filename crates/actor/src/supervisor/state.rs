@@ -19,7 +19,6 @@
 //! The supervisor's state: the supervisor itself and the wrappers around its children.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use indexmap::IndexMap;
 use plexspaces_facet::FacetRegistry;
@@ -37,17 +36,36 @@ use crate::{ActorId, ActorInstance, ActorRegistry, RequestContext};
 /// the report at shutdown), so a supervisor value outlives its owner until its children end.
 #[derive(Clone)]
 pub struct Supervisor {
+    pub(super) inner: Arc<SupervisorState>,
+}
+
+impl std::ops::Deref for Supervisor {
+    type Target = SupervisorState;
+
+    fn deref(&self) -> &SupervisorState {
+        &self.inner
+    }
+}
+
+/// The shared state behind every handle of one [`Supervisor`]. A child supervisor links to its
+/// parent through a `Weak` of this, so a tree dropped without `stop` is freed, not leaked by a
+/// parent<->child cycle.
+pub struct SupervisorState {
     /// Supervisor ID
-    pub(super) id: String,
+    pub(super) id: ActorId,
     /// Supervision strategy (shared and lockable so adaptive strategies can replace it)
     pub(super) strategy: Arc<RwLock<SupervisionStrategy>>,
     /// Child actors (IndexMap preserves insertion order for RestForOne)
     pub(super) children: Arc<RwLock<IndexMap<ActorId, SupervisedActor>>>,
+    /// Specs of the workers added here, in declaration order. A child gone for good leaves
+    /// `children` but stays here, so a subtree rebuild can start it again.
+    pub(super) declared: Arc<RwLock<IndexMap<ActorId, crate::ChildSpec>>>,
     /// Child supervisors (for hierarchical supervision trees)
     /// IndexMap preserves insertion order for RestForOne strategy
-    pub(super) child_supervisors: Arc<RwLock<IndexMap<String, SupervisedSupervisor>>>,
-    /// Parent supervisor (if any)
-    pub(super) parent: Option<Arc<Supervisor>>,
+    pub(super) child_supervisors: Arc<RwLock<IndexMap<ActorId, SupervisedSupervisor>>>,
+    /// Parent supervisor (if any), non-owning. Set once, so the restart watchers of children
+    /// started before the link was made still escalate to it.
+    pub(super) parent: std::sync::OnceLock<std::sync::Weak<SupervisorState>>,
     /// Restart statistics
     pub(super) stats: Arc<RwLock<SupervisorStats>>,
     /// Event channel for notifications
@@ -56,20 +74,31 @@ pub struct Supervisor {
     pub(super) actor_registry: Arc<ActorRegistry>,
     /// Creates the facets declared on child specs
     pub(super) facet_registry: Arc<FacetRegistry>,
-    /// Stop budget of a child without its own shutdown timeout ("infinity"), so a stuck child
-    /// cannot deadlock the shutdown. Defaults to the longest graceful actor stop.
-    pub(super) default_shutdown_timeout: Duration,
+    /// Stop budget (milliseconds) of a child without its own shutdown timeout ("infinity"), so a
+    /// stuck child cannot deadlock the shutdown. Defaults to the longest graceful actor stop.
+    pub(super) default_shutdown_timeout_ms: std::sync::atomic::AtomicU64,
     /// Tenant scope of the supervisor: the scope nested supervisors are registered under in
     /// the registry hierarchy. Worker children are scoped by their own actor context.
-    pub(super) scope: RequestContext,
+    pub(super) scope: std::sync::RwLock<RequestContext>,
     /// Serializes failure handling: one child failure is decided and applied at a time, so
     /// two simultaneous crashes cannot both restart the same group (a one-for-all restart
     /// replaces every instance, which makes the sibling's pending exit report stale).
     pub(super) restart_turn: Arc<tokio::sync::Mutex<()>>,
+    /// Source of `start_seq`: workers and nested supervisors live in separate maps, so a shared
+    /// counter is what lets shutdown stop them in the reverse of their common start order.
+    pub(super) next_start_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Set when a shutdown begins, so a child added meanwhile is refused, not stranded.
+    pub(super) shutting_down: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Latched when a child is gone for good (restart budget spent, replacement never started).
+    /// Set where the failure happens, shared by the whole tree, so health never depends on the
+    /// bounded event channel.
+    pub(super) failed: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// Supervised actor wrapper
 pub(super) struct SupervisedActor {
+    /// Position in the supervisor's start order (kept across restarts).
+    pub(super) start_seq: u64,
     /// The actual actor instance
     pub(super) actor: Arc<RwLock<ActorInstance>>,
     /// Handle to abort the actor task. The registry's termination watcher owns the task itself;
@@ -107,6 +136,8 @@ pub(super) struct SupervisedActor {
 /// Event forwarding task is spawned when child supervisor is added,
 /// not stored in this struct.
 pub(super) struct SupervisedSupervisor {
+    /// Position in the supervisor's start order (kept across restarts).
+    pub(super) start_seq: u64,
     /// The child supervisor instance
     pub(super) supervisor: Arc<RwLock<Supervisor>>,
     /// Supervisor task handle (for monitoring termination)
@@ -123,19 +154,25 @@ pub(super) struct SupervisedSupervisor {
     pub(super) shutdown_timeout_ms: Option<u64>,
 }
 
-/// Collected info about a child supervisor for batch shutdown.
-pub(super) type SupervisorShutdownInfo = Vec<(
-    String,
+/// Collected info about a child supervisor for batch shutdown, led by its start position.
+pub(super) type SupervisorShutdownEntry = (
+    u64,
+    ActorId,
     Arc<RwLock<Supervisor>>,
     Option<tokio::task::JoinHandle<()>>,
     Option<u64>,
-)>;
+);
 
-/// Collected info about a child actor for batch shutdown.
-pub(super) type ActorShutdownInfo = Vec<(
+pub(super) type SupervisorShutdownInfo = Vec<SupervisorShutdownEntry>;
+
+/// Collected info about a child actor for batch shutdown, led by its start position.
+pub(super) type ActorShutdownEntry = (
+    u64,
     ActorId,
     Arc<RwLock<ActorInstance>>,
     Option<tokio::task::AbortHandle>,
     Option<u64>,
     RequestContext,
-)>;
+);
+
+pub(super) type ActorShutdownInfo = Vec<ActorShutdownEntry>;

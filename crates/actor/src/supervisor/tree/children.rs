@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use plexspaces_proto::actor::v1::ActorVisibility;
 use plexspaces_proto::supervision::v1::SupervisorEventType;
-use tracing::{error, instrument, trace};
+use tracing::{error, instrument, trace, Instrument};
 
 use super::super::{SupervisedActor, Supervisor, SupervisorError};
 use crate::actor_registry::{ActorExit, WatchedActor};
@@ -51,17 +51,43 @@ impl Supervisor {
         )
     )]
     pub async fn add_child(&self, spec: crate::ChildSpec) -> Result<ActorRef, SupervisorError> {
+        // Its own task: a caller that gives up (a start timeout) must not cancel the child
+        // between `start()` and the map insert, which would leave a running actor nobody owns.
+        let supervisor = self.clone();
+        let adding =
+            tokio::spawn(async move { supervisor.add_child_task(spec).await }.in_current_span());
+        adding.await.unwrap_or_else(|e| {
+            error!(supervisor_id = %self.id, "The task adding a child did not finish");
+            Err(SupervisorError::ActorCreationFailed(if e.is_panic() {
+                "the child's start panicked".to_string()
+            } else {
+                "the child's start was cancelled".to_string()
+            }))
+        })
+    }
+
+    /// The body of [`Self::add_child`], run to completion in its own task.
+    async fn add_child_task(&self, spec: crate::ChildSpec) -> Result<ActorRef, SupervisorError> {
         let child_id = spec.actor_id.clone();
+        spec.shutdown_timeout()?;
+        self.ensure_open()?;
+        // Before the start: an overwritten entry would strand the first child's actor.
+        if self.children.read().await.contains_key(&child_id) {
+            return Err(SupervisorError::ConfigError(format!(
+                "child {child_id} is already supervised here"
+            )));
+        }
         self.record_child_facets(&spec);
 
         let mut actor = self.instantiate_worker(&spec).await?;
-        // The child's context came from its start function; the supervisor only needs a
-        // reference to it for the caller.
-        let actor_ref = ActorRef::local(
+        // Before `start()`, so the facets' lifecycle hooks run during init.
+        self.attach_spec_facets(&mut actor, &spec).await?;
+        // Routed through the registry, not bound to this mailbox: a restart replaces the mailbox
+        // (mail queued in memory is lost), and the reference must reach the new one.
+        let actor_ref = ActorRef::routed(
             child_id.clone(),
             actor.context().tenant_id.clone(),
             actor.context().namespace.clone(),
-            actor.mailbox().clone(),
             Arc::clone(&self.actor_registry),
             ActorVisibility::ActorVisibilityPublic,
         );
@@ -70,13 +96,41 @@ impl Supervisor {
             actor.context().tenant_id.clone(),
             actor.context().namespace.clone(),
         );
-        let (abort_handle, exit) = self.start_and_watch(&mut actor, &scope, &child_id).await?;
+        let (abort_handle, exit) =
+            match self.start_and_watch(&mut actor, &scope, &child_id).await {
+                Ok(started) => started,
+                Err(e) => {
+                    // The facets' on_attach ran: undo it, nothing else owns this actor.
+                    self.detach_all_facets(&actor).await;
+                    return Err(e);
+                }
+            };
         let instance = abort_handle.id();
 
-        self.children.write().await.insert(
+        let actor = Arc::new(tokio::sync::RwLock::new(actor));
+        // Checked again under the children lock: a shutdown that began during the start has
+        // already taken its snapshot of the children, so a child inserted now would run unowned.
+        // Rejected: only the check before the start (the start can take as long as it likes).
+        let mut children = self.children.write().await;
+        if let Err(refusal) = self.ensure_open() {
+            drop(children);
+            self.stop_child(
+                &child_id,
+                &scope,
+                &actor,
+                Some(abort_handle),
+                spec.shutdown_timeout_ms(),
+                self.default_deadline(),
+            )
+            .await;
+            return Err(refusal);
+        }
+        self.declared.write().await.insert(child_id.clone(), spec.clone());
+        children.insert(
             child_id.clone(),
             SupervisedActor {
-                actor: Arc::new(tokio::sync::RwLock::new(actor)),
+                start_seq: self.next_start_seq(),
+                actor,
                 handle: Some(abort_handle),
                 restart_count: 0,
                 last_restart: None,
@@ -85,6 +139,7 @@ impl Supervisor {
                 scope: scope.clone(),
             },
         );
+        drop(children);
 
         self.register_child_relationship(&scope, &child_id).await;
         // After the child is in the map, so an immediate crash finds it to restart.
@@ -114,9 +169,17 @@ impl Supervisor {
             .start()
             .await
             .map_err(|e| SupervisorError::ActorCreationFailed(e.to_string()))?;
-        actor
+        if let Err(e) = actor
             .register_started(&self.actor_registry, ActorVisibility::ActorVisibilityPublic)
-            .await;
+            .await
+        {
+            // Same as a failed replacement: a started actor with no registry entry is stopped.
+            handle.abort();
+            return Err(match e {
+                crate::ActorRegistryError::LimitReached(text) => SupervisorError::ActorLimitReached(text),
+                other => SupervisorError::ActorCreationFailed(other.to_string()),
+            });
+        }
         let abort_handle = handle.abort_handle();
         let exit = self
             .actor_registry
@@ -138,13 +201,17 @@ impl Supervisor {
     /// in-flight handler and the mailbox drain.
     #[instrument(skip(self), fields(supervisor_id = %self.id, child_id = %id))]
     pub async fn remove_child(&self, id: &ActorId) -> Result<(), SupervisorError> {
+        // A removed child is not declared any more, so a rebuild does not bring it back.
+        let declared = self.declared.write().await.shift_remove(id).is_some();
         let Some(mut child) = self.children.write().await.shift_remove(id) else {
-            return Err(SupervisorError::ChildNotFound(id.clone()));
+            // Gone for good earlier: only its declaration was left to remove.
+            return if declared { Ok(()) } else { Err(SupervisorError::ChildNotFound(id.clone())) };
         };
         self.unregister_child_relationship(&child.scope, id).await;
 
-        let shutdown_timeout_ms = child.spec.shutdown_timeout().map(|d| d.as_millis() as u64);
-        self.stop_child(id, &child.scope, &child.actor, child.handle.take(), shutdown_timeout_ms)
+        let shutdown_timeout_ms = child.spec.shutdown_timeout_ms();
+        let deadline = self.default_deadline();
+        self.stop_child(id, &child.scope, &child.actor, child.handle.take(), shutdown_timeout_ms, deadline)
             .await;
         self.emit(
             SupervisorEventType::SupervisorEventChildStopped,
@@ -153,20 +220,37 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Refuses new children once a shutdown has begun: the shutdown has already taken its
+    /// snapshot of the children, so a later one would run unowned.
+    pub(super) fn ensure_open(&self) -> Result<(), SupervisorError> {
+        if *self.shutting_down.borrow() {
+            return Err(SupervisorError::ActorCreationFailed(
+                "the supervisor is shutting down".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Records the child's facets on the current span and in the trace log.
     fn record_child_facets(&self, spec: &crate::ChildSpec) {
-        let facet_list: String = spec
+        let span = tracing::Span::current();
+        let trace_enabled = tracing::enabled!(tracing::Level::TRACE);
+        // The joined list is only built when something will read it.
+        if span.is_disabled() && !trace_enabled {
+            return;
+        }
+        let facet_list = spec
             .proto
             .facets
             .iter()
             .map(|f| f.r#type.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        tracing::Span::current().record("facet_count", spec.proto.facets.len());
+        span.record("facet_count", spec.proto.facets.len());
         if !facet_list.is_empty() {
-            tracing::Span::current().record("facets", facet_list.as_str());
+            span.record("facets", facet_list.as_str());
         }
-        if tracing::enabled!(tracing::Level::TRACE) {
+        if trace_enabled {
             trace!(
                 supervisor_id = %self.id,
                 child_id = %spec.actor_id,
@@ -192,7 +276,14 @@ impl Supervisor {
                 error = %e,
                 "Failed to create actor via factory"
             );
-            SupervisorError::ActorCreationFailed(e.to_string())
+            match e {
+                // Typed so a deploy answers RESOURCE_EXHAUSTED, not a generic failure.
+                crate::ActorError::LimitReached(text) => SupervisorError::ActorLimitReached(text),
+                crate::ActorError::ClassNotRegistered(class) => {
+                    SupervisorError::ActorClassNotRegistered(class)
+                }
+                other => SupervisorError::ActorCreationFailed(other.to_string()),
+            }
         })?;
         match started {
             StartedChild::Worker { actor, .. } => Ok(*actor),

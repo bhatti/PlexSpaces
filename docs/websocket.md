@@ -24,7 +24,7 @@ PlexSpaces supports WebSocket as a first-class transport alongside gRPC and REST
     └──────────────────────┘  └───────────────────────┘
 ```
 
-The routing invariant: `WsRegistry` is the single source of truth. `get_sender(node_id) → Some` routes via WebSocket; `None` falls back to gRPC. Full nodes never register in `WsRegistry` so always route via gRPC. Thin nodes register on connect and unregister on disconnect.
+The routing invariant: `WsRegistry` is the single source of truth. `WsRegistry::get_route(node_id) → Some` routes via WebSocket; `None` falls back to gRPC (also for a session already asked to end). Full nodes never register in `WsRegistry` so always route via gRPC. Thin nodes register on connect and unregister on disconnect.
 
 ## Connection Endpoint
 
@@ -51,10 +51,14 @@ A session does not outlive its token. With authentication on, the node ends it w
 |--------|------|
 | `token expired` | The token's `exp` passed. The deadline is fixed at upgrade from the node clock, so later clock steps do not move it; a frame handler or revocation lookup still running at `exp` is dropped. |
 | `token revoked` | A token with a `jti` (an API token) is rechecked against the revocation list every 60 seconds and was found revoked. The revocation cache has a 5 s TTL, so a revocation takes effect within about 65 s. |
+| `stale session` | No heartbeat arrived within 3 x `heartbeat_interval_ms` (30 s by default); the node's 60 s reaper scan ends the session. Reconnect. |
+| `session replaced` | Another connection of the same user took this node id (see below). Do not reconnect automatically: two tabs of one user with the same id would replace each other in a loop. |
+
+Reconnect with a fresh token on `token expired`, `token revoked` and `stale session`; not on `session replaced` or `registration refused` (a bad or taken id). Two live connections of one user with the same client id and sub (two devices) replace each other, the later upgrade winning; give each device its own client id.
 
 A recheck that fails (lookup error) keeps the session open and increments `plexspaces_ws_revocation_recheck_errors_total`. Session tokens carry no `jti`, so they end at `exp` only. With authentication off there is no cutoff.
 
-Clients should reconnect with a fresh token when they receive close code 1008. Every session end is counted in `plexspaces_ws_sessions_closed_total{reason}` (`client`, `expired`, `revoked`, `error`); see [Metrics](metrics.md) and [Security: WebSocket upgrade](security.md#websocket-upgrade-ws) for the design.
+Every session end is counted in `plexspaces_ws_sessions_closed_total{reason}` (`client`, `expired`, `revoked`, `stale`, `replaced`, `error`); see [Metrics](metrics.md) and [Security: WebSocket upgrade](security.md#websocket-upgrade-ws) for the design.
 
 ## Wire Protocol
 
@@ -99,12 +103,16 @@ Client                              Server
   │── WsFrame{NodeRegister} ─────────►│  (must arrive within 10s)
   │                                   │  server registers in WsRegistry
   │◄─ WsFrame{NodeRegisterAck} ───────│  client may now send any frame
+  │                                   │  NodeRegistry registration runs as a
+  │                                   │  per-session background task after the ack
   │                                   │
   │── WsFrame{Tell/Ask/Heartbeat} ───►│
   │◄─ WsFrame{AskResponse/HbAck} ────│
 ```
 
-**Key ordering guarantee:** `WsRegistry.register()` is called **before** the `NodeRegisterAck` is sent. A client that has received the ack can immediately query `ServiceLocator.get_ws_registry()` and see its own session — no polling delay needed.
+**Key ordering guarantee:** `WsRegistry::register_or_replace()` runs **before** the `NodeRegisterAck` is sent. A client that has received the ack can immediately query `ServiceLocator.get_ws_registry()` and see its own session — no polling delay needed. The `NodeRegistry` (cluster membership) registration is a background task of the session that starts after the ack, so the node table can show the session a moment later.
+
+**Session limits.** A node admits at most `max_thin_sessions_per_tenant` (default 256) sessions per tenant and `max_thin_sessions` (default 4096) in all (`NodeConfig`, 0 selects the default). An upgrade over the tenant limit is refused with HTTP 429, over the node limit with 503, before the handshake; retry later or close an idle session. A user who already holds a session may reconnect at the limit and replaces it; a registration that replaces nothing and does not fit is refused with a `WsError` (code 8, resource exhausted) after the handshake. See [Security](security.md#thin-node-registration).
 
 ### NodeRegistration frame
 
@@ -130,7 +138,7 @@ WsNodeRegisterAck {
 }
 ```
 
-A client id outside `[A-Za-z0-9._-]` (for example one with `:` or `@`), longer than 128 bytes or only dots is refused with `success=false`, an empty `assigned_node_id`, `error_message = "invalid node_id: ..."` and a close frame (1008). An id that is already connected gets a `WsError` (code 9, "already registered") instead. See [Security](security.md#thin-node-registration).
+A client id outside `[A-Za-z0-9._-]` (for example one with `:` or `@`), longer than 128 bytes or only dots is refused with `success=false`, an empty `assigned_node_id`, `error_message = "invalid node_id: ..."` and a close frame (1008). An id that is already connected gets a `WsError` (code 9, "already registered") instead; a session over the caps gets code 8. See [Security](security.md#thin-node-registration).
 
 ## Thin Nodes
 
@@ -178,9 +186,11 @@ The heartbeat ack echoes back the `request_id` for liveness verification.
 ## Disconnect
 
 On WS close or error, the server:
-1. Unregisters the session from `WsRegistry`
-2. Unregisters the thin node from `NodeRegistry`
-3. Cancels all in-flight asks for that session via `PendingAsks::cancel_for_node()`
+1. Cancels all in-flight asks for that node id via `WsPendingAsks::cancel_for_node()` (the session still holds the id, so no successor's asks exist yet)
+2. Unregisters the thin node from `NodeRegistry` (bounded, see [security.md](security.md))
+3. Unregisters the session from `WsRegistry`, which frees the id for a reconnect
+
+A session asked to end (reaper or replacement) is signalled first and is no longer routable: `get_route` returns `None` for it while it still holds the id.
 
 ## WsRegistry
 
@@ -292,7 +302,7 @@ const client = new WsThinClient({ wsUrl, nodeId: `${username}.io`, namespace });
 
 With authentication on, a reconnect by the SAME user (the `sub` of the token) replaces the
 old session: the node ends the old session (close frame 1008, "session replaced"), waits until
-it is closed and unregistered (at most 30 seconds), then acks the new one, so no retry is
+it is closed and unregistered (at most 40 seconds: the longest close plus a margin), then acks the new one, so no retry is
 needed. A different user of the tenant, and any reconnect with authentication off (there is no
 user to tell the owner from a stranger), is refused with the duplicate error while the old
 session is alive; a session that stopped heartbeating is ended by the node's reaper (close frame
@@ -403,12 +413,13 @@ class WsThinClient {
 
 The `WsThinClient` auto-heartbeats every 25 seconds to keep the session alive.
 
-### Skeleton SDKs
+### Thin clients per language
 
-Stub implementations (interface-only, pending full wire encoding) exist for:
-- **Rust**: `sdks/rust/plexspaces-sdk/src/ws_thin_client.rs` — `WsThinClient`, `WsThinClientOptions`, `ThinNodePingResult`
-- **Go**: `sdks/go/plexspaces/ws_thin_client.go` — `WsThinClient`, `WsThinClientOptions`, `ThinNodePingResult`
-- **Python**: `sdks/python/plexspaces/ws_thin_client.py` — `WsThinClient`, `WsThinClientOptions`, `ThinNodePingResult`
+- **TypeScript**: `sdks/typescript/src/ws_thin_client.ts`, the reference. Its `pingNode(targetNodeId)` pings the node the session is connected to: the server answers a `node_ping` with its own resource hints whatever node id is given, and the target only appears in the timeout message.
+- **Rust**: `sdks/rust/plexspaces-sdk/src/ws_thin_client.rs`, implemented over `tokio-tungstenite` with the prost `WsFrame` types (`connect`, `tell`, `ask`, `on_message`, `ping_server`, `heartbeat`, `disconnect`; one reader and one writer task, pending asks fail when the session ends). It is tested against an in-process server speaking the frames above.
+- **Go** (`sdks/go/plexspaces/ws_thin_client.go`, not built for TinyGo WASM): `NewWsThinClient`, `Connect`, `Tell`, `Ask`, `OnMessage`, `PingServer`, `Heartbeat`, `Disconnect`; frames are the generated `WsFrame` types (`make proto-go`), over `coder/websocket` (context-aware reads/writes, so timeouts and cancellation need no extra plumbing; gorilla would need manual deadlines). One reader goroutine resolves pending asks by request id; writes are serialized by a mutex.
+- **Python** (`sdks/python/plexspaces/ws_thin_client.py`): asyncio client over `websockets` with the betterproto `WsFrame` types; install the optional extra `plexspaces[ws]` (WASM guests never import it). Same design as the Rust client: one reader task, pending futures removed on answer, timeout and session end.
+- Go and Python request ids are ULIDs from a small in-file generator (no new dependency); all three native clients share the scenarios of the Rust tests (registration, refused registration, ask, error frame, timeout, pushed tell, ping, session end).
 
 ## Examples
 

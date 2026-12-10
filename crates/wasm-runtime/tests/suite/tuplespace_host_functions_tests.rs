@@ -84,17 +84,11 @@ mod tests {
             tuplespace_impl.write(test_context("", ""), wit_tuple).await;
 
         // ASSERT: Should return NotImplemented error
-        assert!(result.is_err());
-        if let Err(e) = result {
-            // actor-error is now a string (JSON), not a record
-            assert!(
-                e.contains("not-implemented")
-                    || e.contains("not implemented")
-                    || e.contains("NotImplemented"),
-                "Error should indicate not implemented, got: {}",
-                e
-            );
-        }
+        // actor-error is a JSON string
+        assert_eq!(
+            result.unwrap_err(),
+            r#"{"code":"not-implemented","message":"TupleSpaceProvider not available"}"#
+        );
     }
 
     #[tokio::test]

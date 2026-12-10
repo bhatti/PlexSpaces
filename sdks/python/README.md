@@ -309,6 +309,30 @@ PlexSpaces provides comprehensive host functions for WASM actors, following wasm
 
 **Backends:** Redis, SQLite, DynamoDB, PostgreSQL, Memory
 
+#### Durable Journal and Side Effects (`host.durability`)
+
+Needs the application to declare the durability facet; otherwise calls fail with
+`not-configured`. Host errors keep their stable prefix (`invalid-argument`, `limit-exceeded`,
+`conflict`, `storage`, `side-effect-failed`, `side-effect-diverged`). See the
+[SDK guide](../../docs/sdk.md).
+
+| Function | Description |
+|----------|-------------|
+| `journal_append(event_type, data)` | Append an event (bytes); returns its sequence |
+| `journal_append_batch([(type, data), ...])` | Append up to 100 events atomically; returns the last sequence |
+| `journal_read(from_sequence, limit)` | `JournalReadResponse(events=[ActorEvent], next_sequence)` |
+| `journal_last_sequence()` / `journal_compact(through)` | Newest sequence (0 if empty) / deleted count |
+| `is_replaying()` | True while the journal is replayed after a crash |
+| `side_effect_lookup(name)` / `side_effect_record(name, outcome)` / `side_effect_record_failure(name, message)` | The two-phase side effect |
+| `run_side_effect(name, fn)` | Lookup, else run `fn() -> bytes` and record its outcome or failure |
+
+```python
+charge = host.durability.run_side_effect("charge", lambda: bill_card(order).encode())
+page = host.durability.journal_read(1, 100)  # page.events, page.next_sequence
+```
+
+Unit tests use the in-memory mock host: an effect recorded once replays on the next run.
+
 #### Blob Storage
 
 | Function | Description | Example |
@@ -523,6 +547,7 @@ componentize-py guests. The codecs are flat modules next to `host.py` (so the bu
 | `wire_primitives` | varints, length-delimited fields, Duration, Timestamp, `common.v1.Message` |
 | `wire_tuplespace` | `ts-write` / `ts-read` requests and responses |
 | `wire_http_fetch` | `host.http-fetch` request and response |
+| `wire_journal` | `host-durability` `journal-read` response (`ActorEvent`, `JournalReadResponse`) |
 | `wire_lock` | lock results |
 | `wire_shard_group_encode`, `wire_shard_group_decode` | shard group and collective requests / responses |
 | `wire_application` | application metrics and status |

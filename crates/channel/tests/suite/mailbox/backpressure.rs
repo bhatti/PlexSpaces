@@ -94,7 +94,7 @@ async fn drop_oldest_with_priority_never_displaces_higher_priority_work() {
 async fn consuming_a_message_frees_capacity_for_the_next_enqueue() {
     let (mailbox, mut rx) = open(config(FIFO, ERROR, 1)).await;
     mailbox.enqueue(msg("a")).await.unwrap();
-    assert!(mailbox.enqueue(msg("b")).await.is_err());
+    assert!(matches!(mailbox.enqueue(msg("b")).await, Err(MailboxError::Full { .. })));
     assert_eq!(take(&mut rx, 1).await, ["a"]);
     mailbox.enqueue(msg("b")).await.unwrap();
     assert_eq!(take(&mut rx, 1).await, ["b"]);

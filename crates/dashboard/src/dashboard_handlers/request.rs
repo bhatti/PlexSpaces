@@ -107,32 +107,66 @@ pub(super) fn param(params: &HashMap<String, String>, key: &str) -> String {
     params.get(key).cloned().unwrap_or_default()
 }
 
+/// A failed dashboard request: the status, and for a bad request the reason text in the body
+/// (the same as the node and auth routes), so a client learns which value to fix. Every other
+/// status keeps an empty body; handlers still use `?` on a bare `StatusCode`.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ApiError {
+    pub(super) status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    /// A 400 whose body is `message`.
+    pub(super) fn bad_request(message: impl Into<String>) -> Self {
+        Self { status: StatusCode::BAD_REQUEST, message: message.into() }
+    }
+}
+
+impl From<StatusCode> for ApiError {
+    fn from(status: StatusCode) -> Self {
+        Self { status, message: String::new() }
+    }
+}
+
+impl axum::response::IntoResponse for ApiError {
+    fn into_response(self) -> axum::response::Response {
+        (self.status, self.message).into_response()
+    }
+}
+
 /// The integer query parameter `key`: `None` when absent, 400 when it is not an integer.
 pub(super) fn int_param(
     params: &HashMap<String, String>,
     key: &str,
-) -> Result<Option<i32>, StatusCode> {
+) -> Result<Option<i32>, ApiError> {
     params
         .get(key)
-        .map(|value| value.parse::<i32>().map_err(|_| StatusCode::BAD_REQUEST))
+        .map(|value| {
+            value
+                .parse::<i32>()
+                .map_err(|_| ApiError::bad_request(format!("{key} must be an integer")))
+        })
         .transpose()
 }
 
-/// The page size of the `limit` query parameter by the common rule of
-/// `plexspaces_common::requested_page_size`; 400 for a negative or non-integer value.
-pub(super) fn limit_param(params: &HashMap<String, String>) -> Result<usize, StatusCode> {
-    plexspaces_common::requested_page_size(int_param(params, "limit")?)
-        .map_err(|_| StatusCode::BAD_REQUEST)
+/// The `(offset, limit)` of the `offset` and `limit` query parameters by the common rule of
+/// `plexspaces_common::page_window`; 400, with the reason in the body, for a negative or
+/// non-integer value.
+pub(super) fn page_bounds(params: &HashMap<String, String>) -> Result<(usize, usize), ApiError> {
+    let offset = int_param(params, "offset")?.unwrap_or(0);
+    let limit = int_param(params, "limit")?.unwrap_or(0);
+    plexspaces_common::page_window(offset, limit)
+        .map_err(|error| ApiError::bad_request(error.to_string()))
 }
 
-/// Build the `PageRequest` from the `offset` (default 0) and `limit` query parameters (see
-/// [`limit_param`]).
-pub(super) fn page_request(params: &HashMap<String, String>) -> Result<PageRequest, StatusCode> {
-    let offset = int_param(params, "offset")?.unwrap_or(0);
+/// Build the `PageRequest` from the `offset` and `limit` query parameters (see [`page_bounds`]).
+pub(super) fn page_request(params: &HashMap<String, String>) -> Result<PageRequest, ApiError> {
+    let (offset, limit) = page_bounds(params)?;
     Ok(PageRequest {
         request_id: ulid::Ulid::new().to_string(),
-        offset,
-        limit: limit_param(params)? as i32,
+        offset: offset as i32,
+        limit: limit as i32,
         filter: String::new(),
         order_by: String::new(),
     })
@@ -270,15 +304,14 @@ pub(super) mod tests {
     ) -> super::DashboardServiceImpl {
         let locator = std::sync::Arc::new(plexspaces_services::ServiceLocatorImpl::new());
         locator.freeze_auth_disabled(auth_disabled).unwrap();
+        let (host_metrics, process_sampler) = plexspaces_services::host_metrics::test_samplers();
         super::DashboardServiceImpl::with_health_reporter(
             locator,
             std::sync::Arc::new(NoHealth),
-            std::sync::Arc::new(plexspaces_services::host_metrics::HostMetricsSampler::new()),
-            std::sync::Arc::new(std::sync::Mutex::new(
-                plexspaces_actor::ProcessResourceSampler::new().expect("current process"),
-            )),
+            host_metrics,
+            process_sampler,
             None,
-            tokio::time::Instant::now(),
+            tokio::time::Instant::now(), std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
         )
     }
 
@@ -310,6 +343,25 @@ pub(super) mod tests {
         assert!(caller_of(&open, &headers, false).await.unwrap().can_see_namespace("ns-b"));
     }
 
+    #[tokio::test]
+    async fn a_bad_page_request_answers_400_with_the_reason_in_the_body() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        let params = HashMap::from([("limit".to_string(), "-3".to_string())]);
+
+        let response = page_request(&params).unwrap_err().into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.as_ref(), b"page size must not be negative (got -3)");
+
+        // Any other status keeps an empty body.
+        let bare = super::ApiError::from(StatusCode::FORBIDDEN).into_response();
+        assert_eq!(bare.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(bare.into_body(), usize::MAX).await.unwrap();
+        assert!(body.is_empty());
+    }
+
     #[test]
     fn page_request_follows_the_common_page_size_rule() {
         use axum::http::StatusCode;
@@ -325,9 +377,17 @@ pub(super) mod tests {
         let page = page_request(&HashMap::new()).unwrap();
         assert_eq!((page.offset, page.limit), (0, default_limit));
         assert_eq!(with("0").unwrap().limit, default_limit);
-        assert_eq!(with("5").map(|p| (p.offset, p.limit)), Ok((7, 5)));
+        assert_eq!(with("5").map(|p| (p.offset, p.limit)).ok(), Some((7, 5)));
         assert_eq!(with(&(max_limit + 1).to_string()).unwrap().limit, max_limit);
-        assert_eq!(with("-1"), Err(StatusCode::BAD_REQUEST));
-        assert_eq!(with("oops"), Err(StatusCode::BAD_REQUEST));
+        let negative_limit = with("-1").unwrap_err();
+        assert_eq!(negative_limit.status, StatusCode::BAD_REQUEST);
+        assert_eq!(negative_limit.message, "page size must not be negative (got -1)");
+        let not_a_number = with("oops").unwrap_err();
+        assert_eq!(not_a_number.status, StatusCode::BAD_REQUEST);
+        assert_eq!(not_a_number.message, "limit must be an integer");
+        let negative_offset = HashMap::from([("offset".to_string(), "-1".to_string())]);
+        let refused = page_request(&negative_offset).unwrap_err();
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert_eq!(refused.message, "page offset must not be negative (got -1)");
     }
 }

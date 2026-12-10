@@ -22,6 +22,7 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
+use tracing::Instrument;
 use tonic::{Code, Request, Response, Status};
 
 use plexspaces_actor::actor_context::ProcessGroupService;
@@ -190,17 +191,20 @@ impl ProcessGroupServiceTrait for ProcessGroupServiceGrpc {
             namespace = %namespace,
             group_name = %req.group_name
         );
-        let _guard = span.enter();
-
-        tracing::debug!(
-            %tenant_id,
-            %namespace,
-            group_name = %req.group_name,
-            "[CREATE_GROUP] START"
-        );
+        // `in_scope`/`instrument`, never a held `enter()` guard: a guard across an await
+        // attributes unrelated tasks' events to this span.
+        span.in_scope(|| {
+            tracing::debug!(
+                %tenant_id,
+                %namespace,
+                group_name = %req.group_name,
+                "[CREATE_GROUP] START"
+            )
+        });
 
         self.inner
             .create_group(&ctx, &req.group_name)
+            .instrument(span)
             .await
             .map_err(Self::error_to_status)?;
 
@@ -364,15 +368,15 @@ impl ProcessGroupServiceTrait for ProcessGroupServiceGrpc {
         let filtered_names: Vec<String> = if req.name_pattern.is_empty() {
             group_names
         } else {
-            let pattern = req.name_pattern.replace('*', ".*");
-            if let Ok(regex) = regex::Regex::new(&format!("^{}$", pattern)) {
-                group_names
-                    .into_iter()
-                    .filter(|name| regex.is_match(name))
-                    .collect()
-            } else {
-                group_names
+            if req.name_pattern.len() > MAX_NAME_PATTERN_LEN {
+                return Err(Status::invalid_argument(format!(
+                    "name_pattern is at most {MAX_NAME_PATTERN_LEN} bytes"
+                )));
             }
+            group_names
+                .into_iter()
+                .filter(|name| glob_matches(&req.name_pattern, name))
+                .collect()
         };
 
         let total_count = filtered_names.len() as i32;
@@ -409,11 +413,9 @@ impl ProcessGroupServiceTrait for ProcessGroupServiceGrpc {
         let ctx = self.extract_context(&metadata, &extensions).await?;
 
         Self::check_group_name(&req.group_name)?;
-        if req.message.is_none() {
+        let Some(message) = req.message else {
             return Err(Status::invalid_argument("message is required"));
-        }
-
-        let message = req.message.unwrap();
+        };
 
         let topic = if req.topic.is_empty() {
             None
@@ -421,7 +423,7 @@ impl ProcessGroupServiceTrait for ProcessGroupServiceGrpc {
             Some(req.topic.as_str())
         };
 
-        let recipients_count = self
+        let outcome = self
             .inner
             .publish_to_group(&ctx, &req.group_name, topic, message)
             .await
@@ -429,15 +431,55 @@ impl ProcessGroupServiceTrait for ProcessGroupServiceGrpc {
 
         Ok(Response::new(PublishToGroupResponse {
             request_id: req.request_id.clone(),
-            recipients_count,
-            failures_count: 0,
+            recipients_count: outcome.delivered,
+            failures_count: outcome.failed,
             recipients_per_node: HashMap::new(),
         }))
     }
 }
 
+/// Longest `name_pattern` of a ListGroups request.
+const MAX_NAME_PATTERN_LEN: usize = 255;
+
+/// Whether `name` matches `pattern`, where `*` stands for any run of characters (possibly none)
+/// and everything else matches itself. Not a regular expression: a caller's pattern never costs
+/// a regex compile, and `(` or `.` are plain characters.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    let (pattern, name): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    // Iterative match with one backtrack point per `*`: linear in practice, no recursion.
+    let (mut p, mut n, mut star, mut mark) = (0, 0, None, 0);
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            mark = n;
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == name[n] {
+            p += 1;
+            n += 1;
+        } else if let Some(s) = star {
+            mark += 1;
+            n = mark;
+            p = s + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_glob_matches_with_star_only() {
+        use super::glob_matches as m;
+        assert!(m("*", "anything") && m("*", ""));
+        assert!(m("web-*", "web-1") && !m("web-*", "api-1"));
+        assert!(m("*-prod", "a-prod") && m("a*c", "abc") && m("a*c", "ac") && !m("a*c", "ab"));
+        assert!(m("a.c", "a.c") && !m("a.c", "abc"), "a dot is a dot, not a wildcard");
+        assert!(m("a(", "a("), "a bracket is a plain character");
+        assert!(m("*a*b*", "xaybz") && !m("*a*b*", "xbya"));
+    }
+
     use super::*;
 
     fn status_of(error: impl std::error::Error + Send + Sync + 'static) -> Status {

@@ -24,6 +24,7 @@ use std::sync::atomic::Ordering;
 use tracing::{debug, info, trace, warn, Level};
 
 use plexspaces_actor::{RequestContext, RequestContextExt};
+use plexspaces_common::{is_thin_node_id, thin_node_address};
 use plexspaces_proto::node::v1::{NodeCapacity, NodeRegistration};
 use plexspaces_proto::object_registry::v1::ObjectType;
 
@@ -85,16 +86,19 @@ impl NodeRegistry {
         // non-empty grpc_address requirement is satisfied.  The address is never dialed.
         let reg_for_persist = if is_thin && registration.node_address.is_empty() {
             let mut r = registration.clone();
-            r.node_address = super::thin_node_address(node_id);
+            r.node_address = thin_node_address(node_id);
             r
         } else {
             registration.clone()
         };
+        // The owner is this node for a thin node (it holds the socket), so a restart can sweep it.
+        let owner_node_id = if is_thin { self.swim.local_node_id() } else { "" };
         if let Err(e) = Self::persist_node_registration_with_registry(
             &self.object_registry,
             self.clock.as_ref(),
             &registry_ctx,
             &reg_for_persist,
+            owner_node_id,
         )
         .await
         {
@@ -182,7 +186,7 @@ impl NodeRegistry {
             }
         }
 
-        info!("Unregistered node: {}", node_id);
+        info!(node_id = %node_id, "unregistered node");
         metrics::counter!("plexspaces_node_registry_unregistrations_total").increment(1);
 
         Ok(())
@@ -217,17 +221,7 @@ impl NodeRegistry {
         // nodes that silently disappear.  Thin nodes are cleaned up when their WS socket
         // closes (unregister_node is called from ws_routes.rs on every disconnect), so
         // the SQLite heartbeat path adds no safety for them — only throughput cost.
-        let is_thin_node = self
-            .swim
-            .get_member(node_id)
-            .await
-            .map(|m| {
-                m.metadata.get(SWIM_NODE_TYPE_KEY).map(|s| s.as_str())
-                    == Some(SWIM_NODE_TYPE_THIN)
-            })
-            .unwrap_or(false);
-
-        if !is_thin_node {
+        if !is_thin_node_id(node_id) {
             // Full nodes: always refresh the ObjectRegistry heartbeat so
             // the stale-registration scan does not mark them Dead.
             self.refresh_registry_heartbeat(node_id, heartbeat_timestamp, capacity)

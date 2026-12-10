@@ -177,14 +177,9 @@ impl ActorServiceImpl {
             e.to_string().into()
         };
         if name_for_id.is_empty() {
-            use std::time::{SystemTime, UNIX_EPOCH};
-            let timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
             return self
                 .build_canonical_actor_id(
-                    &format!("actor-{}", timestamp),
+                    &Self::anonymous_actor_name(),
                     resolved_actor_type,
                     effective_namespace,
                     &self.local_node_id,

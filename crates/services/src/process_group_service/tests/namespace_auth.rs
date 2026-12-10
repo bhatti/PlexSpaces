@@ -45,11 +45,6 @@ async fn auth_fixture() -> AuthFixture {
         .register_object_registry(plexspaces_actor::in_memory_object_registry().await)
         .await;
     locator
-        .register_metrics_service_access(Arc::new(
-            crate::metrics_service::RecordingMetricsAccess::default(),
-        ))
-        .await;
-    locator
         .register_security_config(plexspaces_proto::node::v1::SecurityConfig {
             disable_auth: false,
             ..Default::default()
@@ -59,6 +54,7 @@ async fn auth_fixture() -> AuthFixture {
         locator.clone(),
         "node-1".to_string(),
         NODE_ADDRESS.to_string(),
+        Arc::new(crate::metrics_service::RecordingMetricsAccess::default()),
     ));
     inner.create_group(&ctx(TENANT, OWN), "g").await.unwrap();
     AuthFixture {

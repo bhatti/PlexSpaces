@@ -118,6 +118,10 @@ impl ApiTokenRepository for RevocationCachingTokenRepository {
         Ok(revoked)
     }
 
+    async fn record_use(&self, token_id: &str) -> Result<(), ApiTokenRepositoryError> {
+        self.inner.record_use(token_id).await
+    }
+
     async fn revoke(
         &self,
         ctx: &RequestContext,
@@ -148,6 +152,7 @@ mod tests {
     #[derive(Default)]
     struct FakeRepository {
         lookups: AtomicUsize,
+        uses: AtomicUsize,
         revoked: AtomicBool,
         failing: AtomicBool,
         /// When set, a lookup reads its answer, signals `entered` and waits for `release`
@@ -174,6 +179,11 @@ mod tests {
                 self.release.notified().await;
             }
             Ok(answer)
+        }
+
+        async fn record_use(&self, _token_id: &str) -> Result<(), ApiTokenRepositoryError> {
+            self.uses.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
 
         async fn revoke(
@@ -216,6 +226,13 @@ mod tests {
         clock.advance(Duration::from_secs(4));
         assert!(!cache.is_revoked("t1").await.unwrap());
         assert_eq!(inner.lookups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn record_use_reaches_the_repository() {
+        let (inner, _clock, cache) = cache(10);
+        cache.record_use("t1").await.unwrap();
+        assert_eq!(inner.uses.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -265,8 +282,12 @@ mod tests {
     async fn errors_are_returned_and_never_cached_as_not_revoked() {
         let (inner, _clock, cache) = cache(10);
         inner.failing.store(true, Ordering::SeqCst);
-        assert!(cache.is_revoked("t1").await.is_err());
-        assert!(cache.is_revoked("t1").await.is_err());
+        for _ in 0..2 {
+            assert!(matches!(
+                cache.is_revoked("t1").await,
+                Err(ApiTokenRepositoryError::Database(m)) if m == "down"
+            ));
+        }
         inner.failing.store(false, Ordering::SeqCst);
         inner.revoked.store(true, Ordering::SeqCst);
         assert!(cache.is_revoked("t1").await.unwrap(), "no stale 'not revoked' from the outage");

@@ -9,15 +9,9 @@ use std::time::Duration;
 
 use plexspaces_node::{Node, NodeBuilder, NodeError};
 use plexspaces_proto::node::v1::SecurityConfig;
+use plexspaces_test_utils::net::reserve_free_port;
 use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_test_utils::wait::HANG_GUARD;
-
-fn reserve_free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
-}
 
 /// A node on `listen_addr` with authentication off, not started.
 async fn unstarted_node(name: &str, listen_addr: String, db: &TestDb) -> Arc<Node> {
@@ -28,9 +22,11 @@ async fn unstarted_node(name: &str, listen_addr: String, db: &TestDb) -> Arc<Nod
             .build()
             .await,
     );
-    node.service_locator()
-        .register_security_config(SecurityConfig { disable_auth: true, ..Default::default() })
-        .await;
+    super::test_helpers::set_node_security(
+        &node,
+        SecurityConfig { disable_auth: true, ..Default::default() },
+    )
+    .await;
     node
 }
 
@@ -90,8 +86,9 @@ async fn a_shutdown_before_start_means_the_node_never_serves() {
 
     assert!(ended.is_ok(), "{ended:?}");
     assert!(matches!(node.wait_ready().await, Err(NodeError::NotReady(_))));
-    assert!(
-        tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(),
-        "the node never bound the listener"
+    let connect = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+    assert_eq!(
+        connect.expect_err("the node never bound the listener").kind(),
+        std::io::ErrorKind::ConnectionRefused
     );
 }

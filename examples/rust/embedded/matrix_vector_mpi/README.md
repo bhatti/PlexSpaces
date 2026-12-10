@@ -157,8 +157,7 @@ registry.register_simple("matrix_vector_worker", move || async move {
     Ok(Box::new(WorkerActor::new(next_id())) as Box<dyn Actor>)
 }).await;
 
-let mut shard_groups = ShardGroupClientLocal::new(service_locator).await?
-    .with_namespace("mpi", "matrix-vector");
+let mut shard_groups = ShardGroupClientLocal::new(service_locator, "mpi", "matrix-vector").await?;
 let group = shard_groups
     .create_shard_group("matrix-vector-workers".into(), "matrix_vector_worker".into(),
                         num_workers, PartitionStrategy::PartitionStrategyHash, None)

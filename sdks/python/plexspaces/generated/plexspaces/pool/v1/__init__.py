@@ -43,38 +43,6 @@ class PoolActorState(betterproto.Enum):
     FAILED = 3
 
 
-class ElasticPoolError(betterproto.Enum):
-    """
-    Elastic pool error types
-
-     ## Purpose
-     Defines error types for elastic pool operations.
-     Used in error responses and for error handling in pool service.
-    """
-
-    UNSPECIFIED = 0
-    POOL_NOT_FOUND = 1
-    """Pool not found"""
-
-    CHECKOUT_TIMEOUT = 2
-    """Checkout timeout (waited too long for actor)"""
-
-    POOL_EXHAUSTED = 3
-    """Pool exhausted (all actors busy, max size reached)"""
-
-    CIRCUIT_OPEN = 4
-    """Circuit open (too many failures)"""
-
-    POOL_DRAINING = 5
-    """Pool draining (not accepting new requests)"""
-
-    INVALID_CONFIG = 6
-    """Invalid configuration"""
-
-    ACTOR_ERROR = 7
-    """Actor error"""
-
-
 class ScalingPolicyStrategy(betterproto.Enum):
     """Scaling strategy"""
 
@@ -330,7 +298,10 @@ class CheckinRequest(betterproto.Message):
     actor_id: str = betterproto.string_field(3)
     checkout_id: str = betterproto.string_field(4)
     healthy: bool = betterproto.bool_field(5)
-    """Optional: actor health status"""
+    """
+    Health of the worker as the holder saw it. Must be set explicitly: an unset (false) value
+     reports the worker unhealthy and the pool replaces it.
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -451,6 +422,10 @@ class StreamMetricsRequest(betterproto.Message):
     request_id: str = betterproto.string_field(1)
     pool_name: str = betterproto.string_field(2)
     interval: timedelta = betterproto.message_field(3)
+    """
+    Sampling period; clamped to 1 s..1 h, default 5 s. The stream sends one sample at once and
+     ends with the pool.
+    """
 
 
 class PoolServiceStub(betterproto.ServiceStub):

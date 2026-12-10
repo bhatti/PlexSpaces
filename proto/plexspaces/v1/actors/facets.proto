@@ -83,7 +83,7 @@
 //   - Config: `journal_backend=kafka`, `replay_on_restart=true`
 //   - Use: Workflows, sagas, critical business logic
 //
-// - **mobility**: Actor migration between nodes (under review - see docs/MOBILITY_RECOMMENDATION.md)
+// - **mobility**: Actor migration between nodes (not implemented; design in docs/detailed-design.md "Mobility")
 //   - Config: `migration_strategy=eager`, `state_transfer=checkpoint`
 //   - Use: Mobile agents, load balancing, node maintenance
 //   - Note: WASM migration may replace this (state-only transfer, code cached)
@@ -213,9 +213,9 @@ import "buf/validate/validate.proto";
 import "google/api/annotations.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/actors/facets;plexspaces_facets_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/actors/facets;plexspaces_facets_v1";
 
 // Facet definition
 message FacetDefinition {
@@ -454,4 +454,20 @@ enum BuiltInFacetType {
   // Virtual actor facet (Orleans-inspired)
   // Enables automatic activation/deactivation for always-addressable actors
   VIRTUAL_ACTOR = 12;
+}
+
+// Why a facet refused to let a message reach the actor's handler (`InterceptResult::Reject`).
+// The sender of an ask receives it as a typed error reply; a cast is logged and counted.
+enum FacetRejectionCode {
+  FACET_REJECTION_CODE_UNSPECIFIED = 0;
+  // The message is malformed or violates a schema.
+  FACET_REJECTION_CODE_INVALID_ARGUMENT = 1;
+  // The actor or message is in a state the facet does not allow.
+  FACET_REJECTION_CODE_FAILED_PRECONDITION = 2;
+  // The caller may not send this message.
+  FACET_REJECTION_CODE_PERMISSION_DENIED = 3;
+  // A quota or rate of the facet is used up.
+  FACET_REJECTION_CODE_RESOURCE_EXHAUSTED = 4;
+  // The facet could not admit the message now (for example a conflict); a retry can succeed.
+  FACET_REJECTION_CODE_ABORTED = 5;
 }

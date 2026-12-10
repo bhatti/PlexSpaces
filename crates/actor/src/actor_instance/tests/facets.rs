@@ -19,6 +19,7 @@
 //! Facet attach, list and detach tests, the order of facet and behavior hooks, and the
 //! durability wiring (recorder, mailbox flush).
 
+use plexspaces_facet::FacetError;
 use tokio::sync::mpsc;
 
 use super::common::*;
@@ -110,7 +111,9 @@ async fn detaching_a_facet_that_is_not_attached_is_a_facet_error() {
 
     let result = actor.detach_facet("non-existent").await;
 
-    assert!(matches!(result, Err(ActorError::FacetError(message)) if message.contains("non-existent")));
+    assert!(
+        matches!(result, Err(ActorError::FacetError(FacetError::NotFound(name))) if name.contains("non-existent"))
+    );
 }
 
 #[tokio::test]

@@ -47,6 +47,7 @@
 //! ## Observability
 //! Operations are traced with tenant, namespace, lock key and holder fields.
 
+use crate::locks::error::require_tenant;
 use crate::locks::codec::{decode_metadata, encode_metadata, timestamp};
 use crate::locks::{
     AcquireLockOptions, Lock, LockError, LockManager, LockResult, ReleaseLockOptions,
@@ -251,6 +252,7 @@ impl LockManager for DynamoDBLockManager {
         ctx: &RequestContext,
         options: AcquireLockOptions,
     ) -> LockResult<Lock> {
+        require_tenant(ctx)?;
         let now = Utc::now().timestamp();
         let expires_at = now + i64::from(options.lease_duration_secs);
         let lock = Lock {
@@ -314,6 +316,7 @@ impl LockManager for DynamoDBLockManager {
         ctx: &RequestContext,
         options: RenewLockOptions,
     ) -> LockResult<Lock> {
+        require_tenant(ctx)?;
         let now = Utc::now().timestamp();
         let expires_at = now + i64::from(options.lease_duration_secs);
         let n = |v: i64| AttributeValue::N(v.to_string());
@@ -369,6 +372,7 @@ impl LockManager for DynamoDBLockManager {
         ctx: &RequestContext,
         options: ReleaseLockOptions,
     ) -> LockResult<()> {
+        require_tenant(ctx)?;
         let key = AttributeValue::S(Self::composite_key(ctx, &options.lock_key));
         let sort = AttributeValue::S("LOCK".to_string());
         let condition = "#holder = :holder AND #version = :version";
@@ -427,6 +431,7 @@ impl LockManager for DynamoDBLockManager {
 
     #[instrument(skip(self, ctx), fields(lock_key = %lock_key, tenant_id = %ctx.tenant_id(), namespace = %ctx.namespace()))]
     async fn get_lock(&self, ctx: &RequestContext, lock_key: &str) -> LockResult<Option<Lock>> {
+        require_tenant(ctx)?;
         self.find(ctx, lock_key).await
     }
 }

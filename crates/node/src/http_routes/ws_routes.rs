@@ -64,7 +64,7 @@ use axum::{
     routing::get,
     Router,
 };
-use futures_util::{SinkExt, Stream, StreamExt};
+use futures::{SinkExt, Stream, StreamExt};
 use prost::Message as ProstMessage;
 use std::future::Future;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -82,8 +82,11 @@ use plexspaces_actor::{NodeRegistryTrait, RequestContext, RequestContextExt};
 
 use crate::http_gateway::{identity_of, scoped_grpc_request};
 use crate::http_jwt::{JwtClaims, JwtKeyPair};
-use crate::ws_registry::{SessionEnd, SessionLifecycle, WsRegistry, WsSession};
-use crate::ws_transport_client::PendingAsks;
+use crate::ws_registry::{
+    AdmissionRefusal, Registration, SessionEnd, SessionEntryGuard, SessionLifecycle,
+    SessionPermit, WsRegistry, WsSession,
+};
+use crate::ws_transport_client::WsPendingAsks;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // State
@@ -129,7 +132,7 @@ pub struct WsRouteState {
     /// WebSocket session registry for tracking active connections.
     pub ws_registry: Arc<WsRegistry>,
     /// Pending ask registry for correlating request/reply over WebSocket.
-    pub pending_asks: Arc<PendingAsks>,
+    pub pending_asks: Arc<WsPendingAsks>,
     /// Service locator for accessing node-wide services.
     pub service_locator: Arc<dyn ServiceLocator>,
     /// Optional node registry for cluster-aware routing.
@@ -146,6 +149,21 @@ pub struct WsRouteState {
     pub token_repo: Option<Arc<dyn ApiTokenRepository>>,
     /// The node clock, read once per upgrade to turn the token's `exp` into a deadline.
     pub clock: Arc<dyn Clock>,
+    /// The node's `cors_allowed_origins`: the browser origins an upgrade may come from besides
+    /// the node's own pages. Empty refuses every foreign origin.
+    pub cors_allowed_origins: Arc<[String]>,
+    /// The node's `served_hosts`: the `Host` values whose own pages may open an upgrade.
+    pub served_hosts: Arc<[String]>,
+    /// Whether the node listens on a loopback address, which makes a loopback `Host` its own.
+    pub loopback_bind: bool,
+}
+
+/// What `require_allowed_origin` decides with; one value so the layer state stays a single type.
+#[derive(Clone)]
+struct OriginPolicy {
+    cors_allowed_origins: Arc<[String]>,
+    served_hosts: Arc<[String]>,
+    loopback_bind: bool,
 }
 
 /// The path of the WebSocket upgrade endpoint. The HTTP auth middleware recognises the upgrade
@@ -244,7 +262,7 @@ impl CloseReason {
 
     /// The close frame the node sends for an ending it caused (1008, policy violation, with the
     /// reason text); `None` when the client or the socket already ended the session.
-    fn close_frame(self) -> Option<CloseFrame<'static>> {
+    fn close_frame(self) -> Option<CloseFrame> {
         let reason = match self {
             Self::Expired => "token expired",
             Self::Revoked => "token revoked",
@@ -262,9 +280,55 @@ impl CloseReason {
 
 /// Create the `/ws` router with the given state.
 pub fn ws_router(state: WsRouteState) -> Router {
+    let policy = OriginPolicy {
+        cors_allowed_origins: state.cors_allowed_origins.clone(),
+        served_hosts: state.served_hosts.clone(),
+        loopback_bind: state.loopback_bind,
+    };
     Router::new()
         .route(super::policy_gate::WS.path, get(ws_upgrade_handler))
+        .route_layer(axum::middleware::from_fn_with_state(policy, require_allowed_origin))
         .with_state(state)
+}
+
+/// The body of the refusal of a foreign `Origin`; fixed so it tells a caller nothing.
+const ORIGIN_REFUSED_BODY: &str = r#"{"error":"origin not allowed"}"#;
+
+/// Refuses an upgrade from a browser origin the node does not serve or list with 403.
+///
+/// Decision: browsers always send `Origin` on a WebSocket upgrade and never preflight it, and
+/// the credential is a bearer or query token, so the check is defence in depth against a foreign
+/// page that obtained a token. The layer sits inside the authentication layer, so a caller that
+/// is not authenticated gets the 401 and learns nothing about the list. No `Origin` (CLI, other
+/// nodes) is allowed. Rejected: relying on the token alone, and a WebSocket-only origin list
+/// (two lists would drift from the CORS one).
+async fn require_allowed_origin(
+    State(policy): State<OriginPolicy>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
+
+    let headers = request.headers();
+    let permitted = match headers.get(ORIGIN) {
+        None => true,
+        Some(origin) => origin.to_str().is_ok_and(|origin| {
+            let host = headers.get(HOST).and_then(|host| host.to_str().ok());
+            plexspaces_grpc_middleware::http_server::origin_is_allowed(
+                &policy.cors_allowed_origins,
+                &policy.served_hosts,
+                policy.loopback_bind,
+                origin,
+                host,
+            )
+        }),
+    };
+    if permitted {
+        return next.run(request).await;
+    }
+    metrics::counter!("plexspaces_ws_upgrades_refused_total", "reason" => "origin").increment(1);
+    (StatusCode::FORBIDDEN, [(CONTENT_TYPE, "application/json")], ORIGIN_REFUSED_BODY)
+        .into_response()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -297,9 +361,16 @@ async fn ws_upgrade_handler(
     ) {
         Ok(tid) => tid,
         Err((status, msg)) => {
-            warn!("WS upgrade rejected: {}", msg);
+            warn!(reason = %msg, "WS upgrade rejected");
             return (status, msg).into_response();
         }
+    };
+
+    // The slot is taken before the upgrade and held until the connection ends, so a tenant
+    // cannot fill the node with connections that never finish the handshake.
+    let permit = match state.ws_registry.admit(&tenant_id, user_id.as_deref()) {
+        Ok(permit) => permit,
+        Err(refusal) => return refuse_upgrade(refusal, &tenant_id),
     };
 
     // Bound frame and message sizes to prevent clients from exhausting server memory
@@ -307,10 +378,35 @@ async fn ws_upgrade_handler(
     ws.max_frame_size(256 * 1024)         // 256 KiB per frame
         .max_message_size(1024 * 1024)    // 1 MiB per reassembled message
         .on_upgrade(move |socket| {
-            let who = SessionOwner { tenant_id, user_id, identity };
+            let who = SessionOwner { tenant_id, user_id, identity, permit };
             handle_ws_connection(socket, who, cutoff, state)
         })
         .into_response()
+}
+
+/// The refusal of an upgrade over a session cap: 429 for the tenant's cap, 503 for the node's.
+fn refuse_upgrade(refusal: AdmissionRefusal, tenant_id: &str) -> axum::response::Response {
+    let (status, message) = match refusal {
+        AdmissionRefusal::TenantCap => {
+            (StatusCode::TOO_MANY_REQUESTS, "tenant session limit reached")
+        }
+        AdmissionRefusal::GlobalCap => {
+            (StatusCode::SERVICE_UNAVAILABLE, "node session limit reached")
+        }
+    };
+    count_cap_refusal(refusal, tenant_id);
+    (status, message).into_response()
+}
+
+/// Counts a refusal over a session cap, at the upgrade or at the registration.
+fn count_cap_refusal(refusal: AdmissionRefusal, tenant_id: &str) {
+    let reason = match refusal {
+        AdmissionRefusal::TenantCap => "tenant_cap",
+        AdmissionRefusal::GlobalCap => "global_cap",
+    };
+    metrics::counter!("plexspaces_ws_upgrades_refused_total", "reason" => reason).increment(1);
+    // The counter is the signal; a log line per refusal would let a client flood the log.
+    debug!(tenant_id, reason, "WS session refused over a session cap");
 }
 
 /// Who opened a session: the tenant and user the upgrade verified and the identity forwarded
@@ -320,6 +416,8 @@ struct SessionOwner {
     /// `None` when authentication is off or the claims carry no subject.
     user_id: Option<String>,
     identity: axum::http::HeaderMap,
+    /// The session slot, freed when the connection ends.
+    permit: SessionPermit,
 }
 
 /// The user a session belongs to: the verified `sub`; none when authentication is off, where
@@ -389,8 +487,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const NODE_REGISTRY_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest `ThinMembership::end` waits: a register still running plus the unregister.
 const MEMBERSHIP_END_TIMEOUT: Duration = Duration::from_secs(25);
-/// Longest a same-user reconnect waits for the old session to close and leave the registry.
-const REPLACE_WAIT: Duration = Duration::from_secs(30);
+/// Longest a same-user reconnect waits for the old session to close and leave the registry:
+/// the worst close (flush plus membership end) and a 10 s margin, so a slow close is not a refusal.
+const REPLACE_WAIT: Duration = Duration::from_secs(
+    CLOSE_FLUSH_TIMEOUT.as_secs() + MEMBERSHIP_END_TIMEOUT.as_secs() + 10,
+);
 
 async fn handle_ws_connection(
     socket: WebSocket,
@@ -398,7 +499,7 @@ async fn handle_ws_connection(
     mut cutoff: SessionCutoff,
     state: WsRouteState,
 ) {
-    let SessionOwner { tenant_id, user_id, identity } = owner;
+    let SessionOwner { tenant_id, user_id, identity, permit } = owner;
     let (mut ws_sender, mut ws_receiver) = StreamExt::split(socket);
     let (tx, rx) = mpsc::channel::<Vec<u8>>(WS_CHANNEL_CAPACITY);
 
@@ -416,7 +517,7 @@ async fn handle_ws_connection(
     let session_id = Ulid::new().to_string();
     let session = WsSession {
         user_id,
-        lifecycle: SessionLifecycle::default(),
+        lifecycle: SessionLifecycle::for_permit(&permit),
         node_id: node_id.clone(),
         session_id: session_id.clone(),
         sender: tx.clone(),
@@ -426,10 +527,11 @@ async fn handle_ws_connection(
         last_heartbeat: std::time::Instant::now(),
     };
     cutoff.ended = Some(session.lifecycle.subscribe());
-    if !open_session(&mut ws_sender, &state, session, ack_request_id.clone()).await {
-        reject_duplicate_node(&mut ws_sender, ack_request_id, &node_id).await;
+    // The guard frees the id even if this task panics or is aborted; `close_session` removes it
+    // in order.
+    let Some(_entry) = open_session(&mut ws_sender, &state.ws_registry, session, ack_request_id).await else {
         return;
-    }
+    };
 
     // ── Step 3: Register thin node in NodeRegistry for cluster membership ───────
     // Done by one background task per session so it does not block the upgrade critical
@@ -448,8 +550,14 @@ async fn handle_ws_connection(
     let mut writer_handle = spawn_writer(ws_sender, rx, close_rx);
 
     // ── Step 5: Reader loop — processes incoming frames until the session must end ──
-    let reason =
-        read_frames(&mut ws_receiver, &tx, &node_id, &tenant_id, &identity, cutoff, &state).await;
+    let frames_from = FrameSession {
+        node_id: &node_id,
+        session_id: &session_id,
+        tenant_id: &tenant_id,
+        tx: &tx,
+        identity: &identity,
+    };
+    let reason = read_frames(&mut ws_receiver, &frames_from, cutoff, &state).await;
 
     // The close frame goes out through the writer, which owns the sink, before it is aborted.
     if let Some(frame) = reason.close_frame() {
@@ -469,19 +577,15 @@ fn record_session_closed(node_id: &str, reason: CloseReason) {
     }
 }
 
-/// Hands `frame` to the writer and waits up to [`CLOSE_FLUSH_TIMEOUT`] for it to be written. A
-/// writer that has already ended (the socket failed) cannot take it, and nothing is waited for.
+/// Hands `frame` to the writer and waits up to [`CLOSE_FLUSH_TIMEOUT`] for it to be written; an
+/// ended writer takes nothing and is not waited for.
 ///
-/// Decision: the writer task owns the socket sink (only one task may write), so the handler asks
-/// it to send the close frame over a `oneshot` that the writer polls ahead of its queue; the
-/// close is therefore not stuck behind queued data frames. The handler waits for the writer for
-/// at most `CLOSE_FLUSH_TIMEOUT` (5 s), so a peer that stopped reading cannot hold the session
-/// open. Rejected alternative: one channel enum shared with `WsSession` carrying data and close
-/// frames (the close would queue behind the data, and `WsSession` would have to know about
-/// closing).
+/// Decision: the close goes over a `oneshot` the writer polls ahead of its queue, bounded by 5 s
+/// so a peer that stopped reading cannot hold the session. Rejected: one data+close channel
+/// shared with `WsSession` (the close would queue behind the data).
 async fn deliver_close(
-    close_tx: oneshot::Sender<CloseFrame<'static>>,
-    frame: CloseFrame<'static>,
+    close_tx: oneshot::Sender<CloseFrame>,
+    frame: CloseFrame,
     writer: &mut tokio::task::JoinHandle<()>,
 ) {
     if close_tx.send(frame).is_ok() {
@@ -489,21 +593,19 @@ async fn deliver_close(
     }
 }
 
-/// Spawns the task that drains `rx` to the socket. It owns the sink, so a close frame is
-/// delivered by sending it on `close_rx` (it goes out ahead of any frames still queued).
+/// Spawns the task that drains `rx` to the socket and sends the frame arriving on `close_rx`
+/// ahead of any queued data.
 ///
-/// Decision: one writer task per session owns the sink and `select!`s (`biased`, close first)
-/// between the close request and the queue, so frames are written in order by a single owner and
-/// the close frame is the last thing written. Rejected alternative: sharing the sink behind a
-/// lock between the handler and the sender (a slow peer would block the handler while it holds
-/// the lock); see [`deliver_close`] for the close hand-off.
+/// Decision: one task owns the sink (`biased` select, close first), so writes are ordered and the
+/// close is last. Rejected: a sink behind a lock shared with the handler (a slow peer would block
+/// the handler); see [`deliver_close`].
 fn spawn_writer<W>(
     mut ws_sender: W,
     mut rx: mpsc::Receiver<Vec<u8>>,
-    mut close_rx: oneshot::Receiver<CloseFrame<'static>>,
+    mut close_rx: oneshot::Receiver<CloseFrame>,
 ) -> tokio::task::JoinHandle<()>
 where
-    W: futures_util::Sink<Message> + Unpin + Send + 'static,
+    W: futures::Sink<Message> + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
         loop {
@@ -528,22 +630,21 @@ where
     })
 }
 
-/// Tells a client its `node_id` is already connected and why it was refused.
-async fn reject_duplicate_node(
-    ws_sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+/// Sends the client a `WsError` answering its registration frame.
+async fn send_registration_error<S>(
+    ws_sender: &mut S,
     ack_request_id: String,
-    node_id: &str,
-) {
-    warn!(
-        "WS duplicate node_id '{}' rejected (session takeover prevention)",
-        node_id
-    );
+    code: u32,
+    message: String,
+) where
+    S: futures::Sink<Message> + Unpin,
+{
     let err = WsFrame {
         request_id: ack_request_id,
         payload: Some(ws_frame::Payload::Error(WsError {
             request_id: ulid::Ulid::new().to_string(),
-            code: 9,
-            message: format!("node_id '{}' already registered", node_id),
+            code,
+            message,
         })),
     };
     let _ = ws_sender
@@ -551,24 +652,51 @@ async fn reject_duplicate_node(
         .await;
 }
 
-/// Registers `session` in the WsRegistry BEFORE sending the ack; `false` (nothing sent) when
-/// the node id already has a live session that this user may not replace.
+/// `WsError` code of an `ALREADY_EXISTS` refusal (the node id is held).
+const WS_ERROR_ALREADY_EXISTS: u32 = 9;
+/// `WsError` code of a `RESOURCE_EXHAUSTED` refusal (the session does not fit the caps).
+const WS_ERROR_RESOURCE_EXHAUSTED: u32 = 8;
+
+/// Registers `session` in the WsRegistry BEFORE sending the ack and returns the guard that frees
+/// its entry. On a refusal it sends the client the matching `WsError` and returns `None`: code 9
+/// when the node id is held by a session this user may not replace, code 8 (counted like the
+/// upgrade refusals) when the session replaced nothing and the caps are full.
 ///
 /// Registering first ensures the client only proceeds once server state is consistent;
 /// any test or code that checks is_connected()/session_count() after receiving the ack
-/// will see the session already present with no sleep required.
-async fn open_session(
-    ws_sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    state: &WsRouteState,
+/// will see the session already present with no sleep required. The guard exists before the
+/// ack send, so a cancel during the send cannot leave the entry behind.
+async fn open_session<S>(
+    ws_sender: &mut S,
+    ws_registry: &Arc<WsRegistry>,
     session: WsSession,
     ack_request_id: String,
-) -> bool {
+) -> Option<SessionEntryGuard>
+where
+    S: futures::Sink<Message> + Unpin,
+{
     let node_id = session.node_id.clone();
     let tenant_id = session.tenant_id.clone();
-    if !state.ws_registry.register_or_replace(session, REPLACE_WAIT).await {
-        return false;
+    let session_id = session.session_id.clone();
+    match ws_registry.register_or_replace(session, REPLACE_WAIT).await {
+        Registration::Registered => {}
+        Registration::IdHeld => {
+            warn!(node_id = %node_id, "WS duplicate node_id rejected (session takeover prevention)");
+            let message = format!("node_id '{node_id}' already registered");
+            send_registration_error(ws_sender, ack_request_id, WS_ERROR_ALREADY_EXISTS, message)
+                .await;
+            return None;
+        }
+        Registration::DoesNotFitCaps(refusal) => {
+            count_cap_refusal(refusal, &tenant_id);
+            let message = "session limit reached".to_string();
+            send_registration_error(ws_sender, ack_request_id, WS_ERROR_RESOURCE_EXHAUSTED, message)
+                .await;
+            return None;
+        }
     }
-    let active_after_connect = state.ws_registry.session_count().await as f64;
+    let entry = ws_registry.entry_guard(&node_id, &session_id);
+    let active_after_connect = ws_registry.session_count().await as f64;
     metrics::gauge!("plexspaces_ws_thin_nodes_active").set(active_after_connect);
 
     // Send ack — writer task not yet running so send directly.
@@ -583,11 +711,8 @@ async fn open_session(
     let ack_bytes = ack_frame.encode_to_vec();
     let _ = ws_sender.send(Message::Binary(ack_bytes.into())).await;
 
-    info!(
-        "WS session registered: node_id={}, tenant={}",
-        node_id, tenant_id
-    );
-    true
+    info!(node_id = %node_id, tenant_id = %tenant_id, "WS session registered");
+    Some(entry)
 }
 
 /// The NodeRegistry membership of one session: a single task registers the thin node, waits for
@@ -666,10 +791,7 @@ fn start_thin_membership(
                 metrics::counter!("plexspaces_ws_thin_node_registered_total").increment(1);
             }
             Ok(Err(e)) => {
-                warn!(
-                    "Failed to register thin node {} in NodeRegistry: {}",
-                    node_id, e
-                );
+                warn!(node_id = %node_id, error = %e, "failed to register thin node in NodeRegistry");
                 metrics::counter!("plexspaces_ws_thin_node_registration_errors_total")
                     .increment(1);
             }
@@ -685,10 +807,7 @@ fn start_thin_membership(
                 metrics::counter!("plexspaces_ws_thin_node_unregistered_total").increment(1);
             }
             Ok(Err(e)) => {
-                warn!(
-                    "Failed to unregister thin node {} from NodeRegistry: {}",
-                    node_id, e
-                );
+                warn!(node_id = %node_id, error = %e, "failed to unregister thin node from NodeRegistry");
                 metrics::counter!("plexspaces_ws_thin_node_unregistration_errors_total")
                     .increment(1);
             }
@@ -701,11 +820,8 @@ fn start_thin_membership(
 /// Processes incoming frames until the socket closes or errors or the token's cutoff is reached;
 /// returns why the session ended.
 async fn read_frames(
-    ws_receiver: &mut futures_util::stream::SplitStream<WebSocket>,
-    tx: &mpsc::Sender<Vec<u8>>,
-    node_id: &str,
-    tenant_id: &str,
-    identity: &axum::http::HeaderMap,
+    ws_receiver: &mut futures::stream::SplitStream<WebSocket>,
+    session: &FrameSession<'_>,
     cutoff: SessionCutoff,
     state: &WsRouteState,
 ) -> CloseReason {
@@ -719,48 +835,47 @@ async fn read_frames(
         ws_receiver,
         cutoff,
         is_revoked,
-        |data: Vec<u8>| handle_binary(data, node_id, tenant_id, tx, identity, state),
+        |data: axum::body::Bytes| handle_binary(data, session, state),
     )
     .await
 }
 
+/// The session a frame arrived on. Frame handlers answer through `tx` and look the session up by
+/// `session_id`, never by `node_id` alone, so a handler of an ended session cannot act on the
+/// session that holds the id now.
+#[derive(Clone, Copy)]
+struct FrameSession<'a> {
+    node_id: &'a str,
+    session_id: &'a str,
+    tenant_id: &'a str,
+    tx: &'a mpsc::Sender<Vec<u8>>,
+    identity: &'a axum::http::HeaderMap,
+}
+
 /// Decodes a binary frame and dispatches it; an undecodable one is answered with an error frame.
-async fn handle_binary(
-    data: Vec<u8>,
-    node_id: &str,
-    tenant_id: &str,
-    tx: &mpsc::Sender<Vec<u8>>,
-    identity: &axum::http::HeaderMap,
-    state: &WsRouteState,
-) {
-    match WsFrame::decode(data.as_slice()) {
-        Ok(frame) => dispatch_frame(frame, node_id, tenant_id, identity, state).await,
+async fn handle_binary(data: axum::body::Bytes, session: &FrameSession<'_>, state: &WsRouteState) {
+    match WsFrame::decode(data) {
+        Ok(frame) => dispatch_frame(frame, session, state).await,
         Err(e) => {
-            warn!("WS decode error from {}: {}", node_id, e);
+            warn!(node_id = %session.node_id, error = %e, "WS frame decode failed");
             // No request_id available — frame couldn't be decoded.
-            let _ = send_error(tx, "", 13, &format!("Decode error: {}", e)).await;
+            let _ = send_error(session.tx, "", 13, &format!("Decode error: {}", e)).await;
         }
     }
 }
 
-/// The session loop over any message stream, apart from the socket so it can be tested under
-/// paused tokio time: hands each binary frame to `on_binary` and returns when the stream ends
-/// or errors, the token's `exp` passes, or a recheck finds the token revoked.
+/// The session loop over any message stream (testable under paused time): hands each binary
+/// frame to `on_binary` until the stream ends, `exp` passes, or a recheck finds the token revoked.
 ///
-/// The cutoff is checked first (`biased`), so a token that is already expired never has a
-/// frame handled. Each frame handler and each revocation lookup is raced against the deadline
-/// ([`before_deadline`]), so a handler or lookup that blocks cannot keep the session past `exp`;
-/// the work in flight is dropped when the session ends.
+/// The cutoff is checked first (`biased`); each frame handler and revocation lookup is raced
+/// against the deadline and end signal ([`cut_off_by`]) and dropped when the session ends.
 ///
-/// Decision: the work is raced INSIDE the branch bodies because a `select!` branch body is not
-/// polled while another branch's body runs, so a handler or lookup that hangs inside a body would
-/// stop the deadline branch from ever firing and the session would outlive `exp`. Rejected
-/// alternatives: spawning each frame as its own task (the work would outlive the session and
-/// frames would no longer be handled in order), and a timeout on the revocation lookup alone (it
-/// would leave a blocked frame handler able to hold the session past `exp`). `is_revoked` is `None` when the node has
-/// no revocation list; a session with a `jti` then still ticks, and every tick counts as a
-/// failed recheck. The recheck interval starts one period after this call (the token was just
-/// verified), and a recheck that runs late is not made up for with a burst (`Delay`).
+/// Decision: the work is raced INSIDE the branch bodies, since a `select!` body blocks the other
+/// branches and a hung handler would outlive `exp`. Rejected: a task per frame (outlives the
+/// session, unordered), a timeout on the revocation lookup alone (a blocked handler still holds it).
+///
+/// `is_revoked` is `None` without a revocation list: a session with a `jti` still ticks and each
+/// tick counts as a failed recheck. The first recheck is one period out and late ones use `Delay`.
 async fn serve_until_ended<S, F, Fut, H, HFut>(
     messages: &mut S,
     cutoff: SessionCutoff,
@@ -771,7 +886,7 @@ where
     S: Stream<Item = Result<Message, axum::Error>> + Unpin,
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<bool, ApiTokenRepositoryError>>,
-    H: FnMut(Vec<u8>) -> HFut,
+    H: FnMut(axum::body::Bytes) -> HFut,
     HFut: Future<Output = ()>,
 {
     let deadline = cutoff.deadline;
@@ -789,17 +904,18 @@ where
             end = end_signalled(&mut ended) => return CloseReason::of_end(end),
             () = next_tick(&mut recheck) => {
                 if let Some(jti) = &cutoff.jti {
-                    match before_deadline(deadline, recheck_revoked(jti, is_revoked.as_ref())).await {
-                        None => return CloseReason::Expired,
-                        Some(true) => return CloseReason::Revoked,
-                        Some(false) => {}
+                    let lookup = recheck_revoked(jti, is_revoked.as_ref());
+                    match cut_off_by(deadline, &mut ended, lookup).await {
+                        Err(reason) => return reason,
+                        Ok(true) => return CloseReason::Revoked,
+                        Ok(false) => {}
                     }
                 }
             }
             message = messages.next() => match message {
                 Some(Ok(Message::Binary(data))) => {
-                    if before_deadline(deadline, on_binary(data)).await.is_none() {
-                        return CloseReason::Expired;
+                    if let Err(reason) = cut_off_by(deadline, &mut ended, on_binary(data)).await {
+                        return reason;
                     }
                 }
                 Some(Ok(Message::Close(_))) | None => return CloseReason::Client,
@@ -810,17 +926,20 @@ where
     }
 }
 
-/// Runs `work` unless `deadline` comes first: `None` means the deadline passed and `work` was
-/// dropped. The deadline wins a tie (`biased`). A `None` deadline never fires. See
+/// Runs `work` unless the deadline passes or the node signals the end first; the error is the
+/// reason and `work` was dropped. The deadline wins a tie (`biased`). A frame handler blocked on
+/// a full channel must not hold a session the node already ended (stale, replaced). See
 /// [`serve_until_ended`] for why the work is raced here rather than left to the outer `select!`.
-async fn before_deadline<T>(
+async fn cut_off_by<T>(
     deadline: Option<tokio::time::Instant>,
+    ended: &mut Option<watch::Receiver<Option<SessionEnd>>>,
     work: impl Future<Output = T>,
-) -> Option<T> {
+) -> Result<T, CloseReason> {
     tokio::select! {
         biased;
-        () = until(deadline) => None,
-        output = work => Some(output),
+        () = until(deadline) => Err(CloseReason::Expired),
+        end = end_signalled(ended) => Err(CloseReason::of_end(end)),
+        output = work => Ok(output),
     }
 }
 
@@ -916,8 +1035,8 @@ async fn close_session(
 /// registration, and the `request_id` of the handshake frame, which the caller echoes in the ack
 /// once the session is registered. `Err(())` means an error frame was already sent.
 async fn await_registration(
-    ws_receiver: &mut futures_util::stream::SplitStream<WebSocket>,
-    ws_sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    ws_receiver: &mut futures::stream::SplitStream<WebSocket>,
+    ws_sender: &mut futures::stream::SplitSink<WebSocket, Message>,
     tenant_id: &str,
 ) -> Result<
     (
@@ -932,12 +1051,12 @@ async fn await_registration(
         Ok(f) => f,
         Err(HandshakeError::Failed(e)) => {
             send_ws_error(ws_sender, 9, &e).await;
-            warn!("WS handshake failed for tenant {}: {}", tenant_id, e);
+            warn!(tenant_id = %tenant_id, error = %e, "WS handshake failed");
             return Err(());
         }
         Err(HandshakeError::TimedOut) => {
             send_ws_error(ws_sender, 4, "Handshake timeout").await;
-            warn!("WS handshake timeout for tenant {}", tenant_id);
+            warn!(tenant_id = %tenant_id, "WS handshake timed out");
             return Err(());
         }
     };
@@ -956,16 +1075,15 @@ async fn await_registration(
         reg.node_id
     };
     if let Err(error) = plexspaces_common::validate_node_client_id(&client_id) {
-        warn!("WS registration refused for tenant {}: invalid node_id ({})", tenant_id, error);
+        warn!(tenant_id = %tenant_id, error = %error, "WS registration refused: invalid node_id");
         refuse_registration(ws_sender, frame.request_id, &format!("invalid node_id: {error}"))
             .await;
         return Err(());
     }
-    let node_id = plexspaces_services::node_registry::thin_node_id(tenant_id, &client_id);
+    let node_id = plexspaces_common::thin_node_id(tenant_id, &client_id);
 
-    // The /ws endpoint is exclusively for thin (WS-only) clients. Full nodes always connect
-    // via gRPC. Always assign NodeRoleThin regardless of what the client declared so that
-    // NodeRegistry, SWIM, and WsRegistry.list_thin_nodes() all see the correct role.
+    // /ws is for thin clients only (full nodes use gRPC), so the role is Thin whatever the
+    // client declared.
     let node_role = plexspaces_proto::node::v1::NodeRole::NodeRoleThin;
 
     let registration = thin_registration(&node_id, reg.capabilities);
@@ -979,7 +1097,7 @@ async fn await_registration(
 /// handshake `request_id`, then closes the socket (1008, policy violation). The writer task is
 /// not running yet, so the frames go out directly.
 async fn refuse_registration(
-    ws_sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    ws_sender: &mut futures::stream::SplitSink<WebSocket, Message>,
     request_id: String,
     error_message: &str,
 ) {
@@ -1006,7 +1124,7 @@ fn thin_registration(
     capabilities.remove("cluster");
     plexspaces_proto::node::v1::NodeRegistration {
         node_id: node_id.to_string(),
-        node_address: plexspaces_services::node_registry::thin_node_address(node_id),
+        node_address: plexspaces_common::thin_node_address(node_id),
         node_role: plexspaces_proto::node::v1::NodeRole::NodeRoleThin as i32,
         capabilities,
         ..Default::default()
@@ -1023,7 +1141,7 @@ enum HandshakeError {
 
 /// The first binary frame of the socket; non-binary frames are skipped.
 async fn read_handshake_frame(
-    ws_receiver: &mut futures_util::stream::SplitStream<WebSocket>,
+    ws_receiver: &mut futures::stream::SplitStream<WebSocket>,
 ) -> Result<WsFrame, HandshakeError> {
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         loop {
@@ -1036,7 +1154,7 @@ async fn read_handshake_frame(
                 }
                 Some(Err(e)) => return Err(format!("Socket error: {}", e)),
                 None => return Err("Socket closed".to_string()),
-                _ => {} // Skip non-binary frames
+                Some(Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_))) => {}
             }
         }
     })
@@ -1048,7 +1166,7 @@ async fn read_handshake_frame(
 /// Sends an error frame directly on the socket (the writer task is not running yet).
 /// `request_id` is fresh for pre-registration errors (no request to correlate against).
 async fn send_ws_error(
-    ws_sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    ws_sender: &mut futures::stream::SplitSink<WebSocket, Message>,
     code: u32,
     message: &str,
 ) {
@@ -1065,38 +1183,33 @@ async fn send_ws_error(
 }
 
 /// Dispatch a decoded `WsFrame` to the appropriate handler.
-async fn dispatch_frame(
-    frame: WsFrame,
-    node_id: &str,
-    tenant_id: &str,
-    identity: &axum::http::HeaderMap,
-    state: &WsRouteState,
-) {
+async fn dispatch_frame(frame: WsFrame, session: &FrameSession<'_>, state: &WsRouteState) {
     let request_id = frame.request_id.clone();
+    let node_id = session.node_id;
     match frame.payload {
         Some(ws_frame::Payload::Tell(req)) => {
-            handle_tell(request_id, req, node_id, tenant_id, identity, state).await;
+            handle_tell(request_id, req, session, state).await;
         }
         Some(ws_frame::Payload::Ask(req)) => {
-            handle_ask(request_id, req, node_id, tenant_id, identity, state).await;
+            handle_ask(request_id, req, session, state).await;
         }
         Some(ws_frame::Payload::AskResponse(resp)) => {
             // Response from a remote node to an outbound ask
             state.pending_asks.resolve(node_id, &request_id, resp).await;
         }
         Some(ws_frame::Payload::Heartbeat(_hb)) => {
-            handle_heartbeat(request_id, node_id, tenant_id, state).await;
+            handle_heartbeat(request_id, session, state).await;
         }
         Some(ws_frame::Payload::NodePing(req)) => {
-            handle_node_ping(request_id, req.sequence_number, node_id, state).await;
+            handle_node_ping(request_id, req.sequence_number, session, state).await;
         }
         Some(ws_frame::Payload::MetricsRequest(_)) => {
             if tracing::enabled!(tracing::Level::DEBUG) {
-                debug!("WS metrics request from {} (not yet implemented)", node_id);
+                debug!(node_id, "WS metrics request ignored (not yet implemented)");
             }
         }
         Some(ws_frame::Payload::NodeRegister(_)) => {
-            warn!("Duplicate node_register frame from {}", node_id);
+            warn!(node_id, "WS duplicate node_register frame ignored");
         }
         None
         | Some(ws_frame::Payload::Error(_))
@@ -1106,10 +1219,7 @@ async fn dispatch_frame(
         | Some(ws_frame::Payload::NodePingResponse(_))
         | Some(ws_frame::Payload::MetricsResponse(_)) => {
             if tracing::enabled!(tracing::Level::DEBUG) {
-                debug!(
-                    "WS: ignored server-to-client or unknown frame from {}",
-                    node_id
-                );
+                debug!(node_id, "WS server-to-client or unknown frame ignored");
             }
         }
     }
@@ -1120,35 +1230,29 @@ async fn dispatch_frame(
 /// client retries on its next interval). `what` names the frame in the debug log.
 fn try_send_logged(tx: &mpsc::Sender<Vec<u8>>, frame: WsFrame, what: &str, node_id: &str) {
     if tx.try_send(frame.encode_to_vec()).is_err() && tracing::enabled!(tracing::Level::DEBUG) {
-        debug!("WS {} dropped: channel full for {}", what, node_id);
+        debug!(node_id, what, "WS frame dropped: channel full");
     }
 }
 
 /// Acks a heartbeat and forwards it to the NodeRegistry so SWIM treats the thin node as alive
 /// while connected.
-async fn handle_heartbeat(
-    request_id: String,
-    node_id: &str,
-    tenant_id: &str,
-    state: &WsRouteState,
-) {
-    if let Some(tx) = state
-        .ws_registry
-        .update_heartbeat_and_get_sender(node_id)
-        .await
-    {
-        let ack = WsFrame {
-            request_id,
-            payload: Some(ws_frame::Payload::HeartbeatAck(
-                plexspaces_proto::node::v1::SendHeartbeatResponse {
-                    request_id: ulid::Ulid::new().to_string(),
-                    acknowledged: true,
-                    server_time: None,
-                },
-            )),
-        };
-        try_send_logged(&tx, ack, "heartbeat ack", node_id);
+async fn handle_heartbeat(request_id: String, session: &FrameSession<'_>, state: &WsRouteState) {
+    let FrameSession { node_id, session_id, tenant_id, tx, .. } = *session;
+    // A session that no longer holds the id neither acks nor refreshes the successor's row.
+    if !state.ws_registry.update_heartbeat(node_id, session_id).await {
+        return;
     }
+    let ack = WsFrame {
+        request_id,
+        payload: Some(ws_frame::Payload::HeartbeatAck(
+            plexspaces_proto::node::v1::SendHeartbeatResponse {
+                request_id: ulid::Ulid::new().to_string(),
+                acknowledged: true,
+                server_time: None,
+            },
+        )),
+    };
+    try_send_logged(tx, ack, "heartbeat ack", node_id);
     if let Some(ref nr) = state.node_registry {
         // tenant-source: the session's tenant, fixed at the upgrade (see `handle_ws_connection`;
         // with authentication off it came from the upgrade request's tenant header or is the
@@ -1156,7 +1260,7 @@ async fn handle_heartbeat(
         let ctx = RequestContext::new_without_auth(tenant_id.to_string(), String::new());
         if let Err(e) = nr.send_heartbeat(&ctx, node_id, None).await {
             if tracing::enabled!(tracing::Level::DEBUG) {
-                debug!("WS heartbeat → NodeRegistry failed for {}: {}", node_id, e);
+                debug!(node_id, error = %e, "WS heartbeat to NodeRegistry failed");
             }
         }
     }
@@ -1167,12 +1271,10 @@ async fn handle_heartbeat(
 async fn handle_node_ping(
     request_id: String,
     sequence_number: u64,
-    node_id: &str,
+    session: &FrameSession<'_>,
     state: &WsRouteState,
 ) {
-    let Some(tx) = state.ws_registry.get_sender(node_id).await else {
-        return;
-    };
+    let FrameSession { node_id, tx, .. } = *session;
     let pong = WsFrame {
         request_id,
         payload: Some(ws_frame::Payload::NodePingResponse(
@@ -1184,7 +1286,7 @@ async fn handle_node_ping(
             },
         )),
     };
-    try_send_logged(&tx, pong, "node-ping pong", node_id);
+    try_send_logged(tx, pong, "node-ping pong", node_id);
 }
 
 /// The node's resource hints from the shared cache (2 s TTL).
@@ -1217,13 +1319,12 @@ async fn resource_hints(
 async fn handle_tell(
     request_id: String,
     req: plexspaces_proto::actor::v1::SendMessageRequest,
-    node_id: &str,
-    tenant_id: &str,
-    identity: &axum::http::HeaderMap,
+    session: &FrameSession<'_>,
     state: &WsRouteState,
 ) {
     use plexspaces_proto::actor::v1::actor_service_server::ActorService as ActorServiceTrait;
 
+    let FrameSession { tenant_id, tx, identity, .. } = *session;
     let namespace = req.namespace.clone();
     let actor_type = req.actor_type.clone();
     // A scope that is not a valid header value fails the tell (it is never sent unscoped).
@@ -1255,10 +1356,7 @@ async fn handle_tell(
                     status.message()
                 );
             }
-            let sender = state.ws_registry.get_sender(node_id).await;
-            if let Some(tx) = sender {
-                let _ = send_error(&tx, &request_id, status.code() as u32, status.message()).await;
-            }
+            let _ = send_error(tx, &request_id, status.code() as u32, status.message()).await;
         }
     }
 }
@@ -1267,25 +1365,14 @@ async fn handle_tell(
 async fn handle_ask(
     request_id: String,
     req: plexspaces_proto::actor::v1::AskReplyRequest,
-    node_id: &str,
-    tenant_id: &str,
-    identity: &axum::http::HeaderMap,
+    session: &FrameSession<'_>,
     state: &WsRouteState,
 ) {
     use plexspaces_proto::actor::v1::actor_service_server::ActorService as ActorServiceTrait;
 
+    let FrameSession { tenant_id, tx, identity, .. } = *session;
     let namespace = req.namespace.clone();
     let actor_type = req.actor_type.clone();
-    let sender = state.ws_registry.get_sender(node_id).await;
-    let tx = match sender {
-        Some(tx) => tx,
-        None => {
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                debug!("WS ask response: session for {} already gone", node_id);
-            }
-            return;
-        }
-    };
 
     // A scope that is not a valid header value fails the ask (it is never sent unscoped).
     let result = match scoped_grpc_request(
@@ -1421,7 +1508,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_already_expired_token_ends_the_session_at_once_without_handling_a_frame() {
         let (sender, mut messages) = feed();
-        sender.send(Ok(Message::Binary(vec![1]))).await.unwrap();
+        sender.send(Ok(Message::Binary(vec![1].into()))).await.unwrap();
         let handled = AtomicUsize::new(0);
         let start = Instant::now();
 
@@ -1527,10 +1614,8 @@ mod tests {
         ));
 
         // A virtual day passes without the session ending.
-        tokio::select! {
-            reason = &mut session => panic!("the session ended: {reason:?}"),
-            () = tokio::time::sleep(Duration::from_secs(24 * 3600)) => {}
-        }
+        tokio::time::advance(Duration::from_secs(24 * 3600)).await;
+        assert!(futures::FutureExt::now_or_never(&mut session).is_none(), "the session ended");
         sender.send(Ok(Message::Close(None))).await.unwrap();
 
         assert_eq!(session.await, CloseReason::Client);
@@ -1539,9 +1624,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn binary_frames_reach_the_handler_and_a_client_close_ends_the_session() {
         let (sender, mut messages) = feed();
-        sender.send(Ok(Message::Binary(vec![7]))).await.unwrap();
-        sender.send(Ok(Message::Ping(vec![]))).await.unwrap();
-        sender.send(Ok(Message::Binary(vec![8, 9]))).await.unwrap();
+        sender.send(Ok(Message::Binary(vec![7].into()))).await.unwrap();
+        sender.send(Ok(Message::Ping(vec![].into()))).await.unwrap();
+        sender.send(Ok(Message::Binary(vec![8, 9].into()))).await.unwrap();
         sender.send(Ok(Message::Close(None))).await.unwrap();
         let mut seen = Vec::new();
 
@@ -1579,7 +1664,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_frame_handler_that_never_completes_is_cut_off_at_exp() {
         let (sender, mut messages) = feed();
-        sender.send(Ok(Message::Binary(vec![1]))).await.unwrap();
+        sender.send(Ok(Message::Binary(vec![1].into()))).await.unwrap();
         let start = Instant::now();
 
         let reason = serve_until_ended(
@@ -1638,11 +1723,11 @@ mod tests {
 
     /// A sink that records what the writer sends it.
     fn recording_sink() -> (
-        impl futures_util::Sink<Message, Error = std::convert::Infallible> + Unpin + Send + 'static,
+        impl futures::Sink<Message, Error = std::convert::Infallible> + Unpin + Send + 'static,
         mpsc::UnboundedReceiver<Message>,
     ) {
         let (recorded, received) = mpsc::unbounded_channel();
-        let sink = futures_util::sink::unfold(recorded, |recorded, message: Message| async move {
+        let sink = futures::sink::unfold(recorded, |recorded, message: Message| async move {
             recorded.send(message).ok();
             Ok::<_, std::convert::Infallible>(recorded)
         });
@@ -1658,7 +1743,7 @@ mod tests {
         messages
     }
 
-    fn expired_close() -> CloseFrame<'static> {
+    fn expired_close() -> CloseFrame {
         CloseReason::Expired.close_frame().expect("expired sends a close frame")
     }
 
@@ -1710,7 +1795,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_writer_that_already_ended_gets_no_close_frame_and_is_not_waited_for() {
-        let failing = futures_util::sink::unfold((), |(), _message: Message| async move {
+        let failing = futures::sink::unfold((), |(), _message: Message| async move {
             Err::<(), _>(axum::Error::new("closed"))
         });
         let (tx, rx) = mpsc::channel(4);
@@ -1729,7 +1814,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_stuck_sink_is_given_the_flush_timeout_and_no_longer() {
-        let stuck = futures_util::sink::unfold((), |(), _message: Message| async move {
+        let stuck = futures::sink::unfold((), |(), _message: Message| async move {
             std::future::pending::<()>().await;
             Ok::<_, std::convert::Infallible>(())
         });
@@ -1921,7 +2006,7 @@ mod tests {
     }
 
     const BRIDGE_NODE: &str = "bridge-node";
-    const DENIED: &str = "namespace is not allowed for this caller";
+    const DENIED: &str = plexspaces_common::NAMESPACE_NOT_ALLOWED_MESSAGE;
 
     /// The WS route state over an ActorService with authentication on (frozen as the node does
     /// at start), and the receiver of the session `BRIDGE_NODE`, which gets every answer.
@@ -1938,23 +2023,25 @@ mod tests {
         let actor_service = Arc::new(ActorServiceImpl::new(locator.clone(), "node-1".to_string()));
         let ws_registry = Arc::new(WsRegistry::new());
         let (sender, receiver) = mpsc::channel(8);
-        assert!(ws_registry
-            .try_register(WsSession {
-                user_id: None,
-                lifecycle: Default::default(),
-                node_id: BRIDGE_NODE.to_string(),
-                session_id: "bridge-session".to_string(),
-                sender,
-                role: plexspaces_proto::node::v1::NodeRole::NodeRoleThin,
-                tenant_id: "t1".to_string(),
-                connected_at: std::time::Instant::now(),
-                last_heartbeat: std::time::Instant::now(),
-            })
-            .await);
+        let bridge = WsSession {
+            user_id: None,
+            lifecycle: Default::default(),
+            node_id: BRIDGE_NODE.to_string(),
+            session_id: "bridge-session".to_string(),
+            sender,
+            role: plexspaces_proto::node::v1::NodeRole::NodeRoleThin,
+            tenant_id: "t1".to_string(),
+            connected_at: std::time::Instant::now(),
+            last_heartbeat: std::time::Instant::now(),
+        };
+        assert_eq!(
+            ws_registry.register_or_replace(bridge, Duration::ZERO).await,
+            Registration::Registered
+        );
         let state = WsRouteState {
             actor_service,
             ws_registry,
-            pending_asks: Arc::new(PendingAsks::new()),
+            pending_asks: Arc::new(WsPendingAsks::new()),
             service_locator: locator,
             node_registry: None,
             auth_disabled: false,
@@ -1962,6 +2049,9 @@ mod tests {
             sysinfo_cache: Arc::new(tokio::sync::RwLock::new(CachedSysinfo::new())),
             token_repo: None,
             clock: Arc::new(plexspaces_common::SystemClock),
+            cors_allowed_origins: Arc::default(),
+            served_hosts: Arc::default(),
+            loopback_bind: false,
         };
         (state, receiver)
     }
@@ -1983,7 +2073,16 @@ mod tests {
         let frame = WsFrame { request_id: "r-1".to_string(), payload: Some(payload) };
         let identity = identity_of(Some(claims));
 
-        dispatch_frame(frame, BRIDGE_NODE, &claims.tenant_id, &identity, &state).await;
+        let (tx, _) = state.ws_registry.get_route(BRIDGE_NODE).await.unwrap();
+        let session = FrameSession {
+            node_id: BRIDGE_NODE,
+            session_id: "bridge-session",
+            tenant_id: &claims.tenant_id,
+            tx: &tx,
+            identity: &identity,
+        };
+
+        dispatch_frame(frame, &session, &state).await;
 
         let bytes = answers.recv().await.expect("the session was answered");
         WsFrame::decode(&bytes[..]).unwrap().payload.expect("a payload")
@@ -2041,6 +2140,8 @@ mod tests {
     /// A NodeRegistry whose register call can hang and whose unregister call waits for `release`.
     struct GatedRegistry {
         block_register: bool,
+        /// The register call answers an error.
+        fail_register: bool,
         register_entered: Arc<tokio::sync::Notify>,
         unregister_entered: Arc<tokio::sync::Notify>,
         release_unregister: Arc<tokio::sync::Notify>,
@@ -2051,6 +2152,19 @@ mod tests {
         fn new(block_register: bool) -> Arc<Self> {
             Arc::new(Self {
                 block_register,
+                fail_register: false,
+                register_entered: Arc::default(),
+                unregister_entered: Arc::default(),
+                release_unregister: Arc::default(),
+                held_while_registering: Arc::new(()),
+            })
+        }
+
+        /// A registry whose register call fails at once.
+        fn refusing_register() -> Arc<Self> {
+            Arc::new(Self {
+                block_register: false,
+                fail_register: true,
                 register_entered: Arc::default(),
                 unregister_entered: Arc::default(),
                 release_unregister: Arc::default(),
@@ -2079,6 +2193,9 @@ mod tests {
             self.register_entered.notify_one();
             if self.block_register {
                 std::future::pending::<()>().await;
+            }
+            if self.fail_register {
+                return Err("registry down".into());
             }
             Ok(())
         }
@@ -2154,13 +2271,21 @@ mod tests {
             connected_at: std::time::Instant::now(),
             last_heartbeat: std::time::Instant::now(),
         };
-        assert!(!state.ws_registry.try_register(contender("early", sender.clone())).await);
+        let early = contender("early", sender.clone());
+        assert_eq!(
+            state.ws_registry.register_or_replace(early, Duration::ZERO).await,
+            Registration::IdHeld
+        );
 
         fake.release_unregister.notify_one();
         closing.await.unwrap();
 
         assert!(!state.ws_registry.is_connected(BRIDGE_NODE).await);
-        assert!(state.ws_registry.try_register(contender("later", sender)).await);
+        let later = contender("later", sender);
+        assert_eq!(
+            state.ws_registry.register_or_replace(later, Duration::ZERO).await,
+            Registration::Registered
+        );
     }
 
     #[tokio::test]
@@ -2194,6 +2319,74 @@ mod tests {
         while Arc::strong_count(&fake.held_while_registering) > 1 {
             tokio::task::yield_now().await;
         }
+    }
+
+    /// The value of the unlabelled counter `name`, 0 when it was never emitted.
+    fn count_of(totals: &plexspaces_actor::test_metrics::CounterTotals, name: &str) -> u64 {
+        totals.get(&(name.to_string(), Vec::new())).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn a_thin_membership_counts_its_registration_and_its_unregistration() {
+        let totals = plexspaces_actor::test_metrics::counter_totals_async(async {
+            let (mut state, _answers) = bridge_state().await;
+            let fake = GatedRegistry::new(false);
+            state.node_registry = Some(fake.clone());
+            let membership = start_thin_membership(&state, thin_ctx(), BRIDGE_NODE, registration())
+                .expect("a registry is configured");
+            fake.register_entered.notified().await;
+            // The permit is kept until the task waits for it, so the order does not matter.
+            fake.release_unregister.notify_one();
+
+            membership.end().await;
+        });
+
+        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_registered_total"), 1);
+        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_unregistered_total"), 1);
+        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_registration_errors_total"), 0);
+        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_unregistration_errors_total"), 0);
+    }
+
+    #[test]
+    fn a_refused_thin_registration_is_counted_as_an_error_and_not_as_a_registration() {
+        let totals = plexspaces_actor::test_metrics::counter_totals_async(async {
+            let (mut state, _answers) = bridge_state().await;
+            let fake = GatedRegistry::refusing_register();
+            state.node_registry = Some(fake.clone());
+            let membership = start_thin_membership(&state, thin_ctx(), BRIDGE_NODE, registration())
+                .expect("a registry is configured");
+            fake.register_entered.notified().await;
+            fake.release_unregister.notify_one();
+
+            membership.end().await;
+        });
+
+        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_registration_errors_total"), 1);
+        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_registered_total"), 0);
+        // The session still ends with an unregistration of the id.
+        assert_eq!(count_of(&totals, "plexspaces_ws_thin_node_unregistered_total"), 1);
+    }
+
+    #[test]
+    fn an_upgrade_over_a_cap_is_counted_under_the_cap_that_refused_it() {
+        use plexspaces_actor::test_metrics::counter_sum;
+        let ((tenant_status, node_status), totals) = {
+            let recorder = metrics_util::debugging::DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let statuses = metrics::with_local_recorder(&recorder, || {
+                (
+                    refuse_upgrade(AdmissionRefusal::TenantCap, "t1").status(),
+                    refuse_upgrade(AdmissionRefusal::GlobalCap, "t1").status(),
+                )
+            });
+            (statuses, plexspaces_actor::test_metrics::counter_totals(&snapshotter))
+        };
+
+        assert_eq!(tenant_status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(node_status, StatusCode::SERVICE_UNAVAILABLE);
+        let name = "plexspaces_ws_upgrades_refused_total";
+        assert_eq!(counter_sum(&totals, name, "reason", "tenant_cap"), 1);
+        assert_eq!(counter_sum(&totals, name, "reason", "global_cap"), 1);
     }
 
     #[test]
@@ -2237,14 +2430,95 @@ mod tests {
             last_heartbeat: std::time::Instant::now(),
         };
         old.last_heartbeat -= Duration::from_secs(600);
-        assert!(registry.try_register(old).await);
+        assert_eq!(
+            registry.register_or_replace(old, Duration::ZERO).await,
+            Registration::Registered
+        );
         registry.scan_and_reap_stale(Duration::from_secs(30));
 
-        let mut messages = futures_util::stream::pending::<Result<Message, axum::Error>>();
+        let mut messages = futures::stream::pending::<Result<Message, axum::Error>>();
         let reason =
             serve_until_ended(&mut messages, cutoff, None::<NeverRevoked>, |_| async {}).await;
 
         assert_eq!(reason, CloseReason::Stale);
+    }
+
+    #[tokio::test]
+    async fn a_frame_handler_blocked_on_a_full_channel_does_not_hold_an_ended_session() {
+        let lifecycle = SessionLifecycle::default();
+        let cutoff = SessionCutoff { deadline: None, jti: None, ended: Some(lifecycle.subscribe()) };
+        let registry = Arc::new(WsRegistry::new());
+        let (tx, _rx) = mpsc::channel(1);
+        let mut session = WsSession {
+            user_id: None,
+            lifecycle,
+            node_id: "n".to_string(),
+            session_id: "s".to_string(),
+            sender: tx,
+            role: plexspaces_proto::node::v1::NodeRole::NodeRoleThin,
+            tenant_id: "t1".to_string(),
+            connected_at: std::time::Instant::now(),
+            last_heartbeat: std::time::Instant::now(),
+        };
+        session.last_heartbeat -= Duration::from_secs(600);
+        assert_eq!(
+            registry.register_or_replace(session, Duration::ZERO).await,
+            Registration::Registered
+        );
+        let (sender, mut messages) = feed();
+        sender.send(Ok(Message::Binary(vec![1].into()))).await.unwrap();
+        // The handler blocks as `handle_ask` does on a full channel; the node then ends the session.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signaller = {
+            let (started, registry) = (started.clone(), registry.clone());
+            tokio::spawn(async move {
+                started.notified().await;
+                registry.scan_and_reap_stale(Duration::from_secs(30));
+            })
+        };
+
+        let reason = serve_until_ended(&mut messages, cutoff, None::<NeverRevoked>, |_| {
+            started.notify_one();
+            std::future::pending::<()>()
+        })
+        .await;
+
+        assert_eq!(reason, CloseReason::Stale);
+        signaller.await.unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_over_a_cap_is_refused_with_a_status_naming_the_cap() {
+        assert_eq!(
+            refuse_upgrade(AdmissionRefusal::TenantCap, "t1").status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            refuse_upgrade(AdmissionRefusal::GlobalCap, "t1").status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_of_a_session_that_lost_its_id_is_not_acked() {
+        let (state, mut answers) = bridge_state().await;
+        let (tx, _) = state.ws_registry.get_route(BRIDGE_NODE).await.unwrap();
+        let identity = axum::http::HeaderMap::new();
+        let stale = FrameSession {
+            node_id: BRIDGE_NODE,
+            session_id: "an-ended-session",
+            tenant_id: "t1",
+            tx: &tx,
+            identity: &identity,
+        };
+
+        handle_heartbeat("r-1".to_string(), &stale, &state).await;
+
+        let nothing = answers.try_recv();
+        assert!(matches!(nothing, Err(mpsc::error::TryRecvError::Empty)), "no ack: {nothing:?}");
+        let current = FrameSession { session_id: "bridge-session", ..stale };
+        handle_heartbeat("r-2".to_string(), &current, &state).await;
+        assert!(answers.try_recv().is_ok(), "the session that holds the id is acked");
     }
 
     type NeverRevoked = fn(String) -> std::future::Ready<Result<bool, ApiTokenRepositoryError>>;
@@ -2257,5 +2531,48 @@ mod tests {
             assert_ne!(message, DENIED, "{claims:?} in {namespace:?}");
             assert!(message.contains("not found"), "{message}");
         }
+    }
+
+    fn session_under(permit: &SessionPermit, node_id: &str, session_id: &str) -> WsSession {
+        WsSession {
+            user_id: Some("user-1".to_string()),
+            lifecycle: SessionLifecycle::for_permit(permit),
+            node_id: node_id.to_string(),
+            session_id: session_id.to_string(),
+            sender: mpsc::channel(1).0,
+            role: plexspaces_proto::node::v1::NodeRole::NodeRoleThin,
+            tenant_id: "t1".to_string(),
+            connected_at: std::time::Instant::now(),
+            last_heartbeat: std::time::Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_refused_after_admission_gets_resource_exhausted_and_is_counted() {
+        use crate::ws_registry::SessionLimits;
+        use plexspaces_actor::test_metrics::{counter_sum, counter_totals};
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let registry = Arc::new(WsRegistry::with_limits(SessionLimits { per_tenant: 1, global: 5 }));
+        let held_permit = registry.admit("t1", Some("user-1")).unwrap();
+        let held = session_under(&held_permit, "node-held", "held");
+        assert_eq!(registry.register_or_replace(held, Duration::ZERO).await, Registration::Registered);
+        // The same user gets a provisional slot at the cap; a new node id replaces nothing, so
+        // the slot does not fit once the session is registered.
+        let permit = registry.admit("t1", Some("user-1")).unwrap();
+        let mut sent: Vec<Message> = Vec::new();
+
+        let entry = open_session(&mut sent, &registry, session_under(&permit, "node-new", "new"), "req-1".into()).await;
+
+        assert!(entry.is_none());
+        let [Message::Binary(frame)] = sent.as_slice() else { panic!("one binary frame, got {sent:?}") };
+        let answer = WsFrame::decode(frame.as_ref()).unwrap();
+        let Some(ws_frame::Payload::Error(error)) = answer.payload else { panic!("an error frame: {answer:?}") };
+        assert_eq!((answer.request_id.as_str(), error.code), ("req-1", WS_ERROR_RESOURCE_EXHAUSTED));
+        let totals = counter_totals(&snapshotter);
+        assert_eq!(counter_sum(&totals, "plexspaces_ws_upgrades_refused_total", "reason", "tenant_cap"), 1);
+        assert_eq!(registry.session_count().await, 1, "the refused session was not registered");
     }
 }

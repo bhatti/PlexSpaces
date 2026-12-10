@@ -37,7 +37,7 @@ use plexspaces_services::dashboard_service::{blob_scope, DashboardServiceImpl};
 
 use super::request::{
     caller_of, dashboard_request, http_status_of, insert_page, page_request, param,
-    timestamp_to_json,
+    timestamp_to_json, ApiError,
 };
 use super::HttpGatewayState;
 
@@ -66,7 +66,7 @@ pub(super) async fn api_blobs(
     >,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let dashboard_service = dashboard_service_opt.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
     let request = dashboard_request(
@@ -184,31 +184,36 @@ async fn blob_download_response(
     use axum::body::Body;
 
     let bytes = blob_svc
-        .download(ctx, blob_id)
+        .download_blob(ctx, blob_id)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
 
     // RFC 6266: the id is request input, so it goes through the one escaping every download
     // surface shares (sanitised ASCII `filename` plus percent-encoded `filename*`).
     let disposition = plexspaces_common::attachment_content_disposition(blob_id);
-    Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_DISPOSITION, disposition)
         .body(Body::from(bytes))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    plexspaces_common::response_headers::insert_hardening_headers(
+        response.headers_mut(),
+        plexspaces_common::response_headers::DOWNLOAD_POLICY,
+    );
+    Ok(response)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{blob_download_response, blob_request_context, blob_to_json, DashboardServiceImpl};
+    use super::{blob_download_response, blob_request_context, blob_to_json};
     use axum::http::{HeaderMap, StatusCode};
     use plexspaces_actor::{RequestContext, RequestContextExt};
-    use plexspaces_proto::storage::v1::BlobMetadata;
+    use plexspaces_common::blob::{
+        BlobServiceError, ListFilters, UploadBlobParams,
+    };
+    use plexspaces_proto::storage::v1::{BlobErrorCode, BlobMetadata};
     use serde_json::json;
-    use std::sync::Arc;
-
-    type BlobResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Read-only blob store holding one blob in one `(tenant, namespace)`; every other scope
     /// sees nothing, as with the real service. Writes are refused.
@@ -224,88 +229,109 @@ mod tests {
         fn visible_to(&self, ctx: &RequestContext) -> bool {
             ctx.tenant_id() == self.tenant && ctx.namespace() == self.namespace
         }
+
+        fn metadata(&self) -> BlobMetadata {
+            BlobMetadata {
+                blob_id: self.blob_id.to_string(),
+                name: self.name.to_string(),
+                content_length: self.data.len() as i64,
+                tenant_id: self.tenant.to_string(),
+                namespace: self.namespace.to_string(),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn not_found() -> BlobServiceError {
+        BlobServiceError::new(BlobErrorCode::BlobErrorNotFound, "not found")
+    }
+
+    fn read_only() -> BlobServiceError {
+        BlobServiceError::new(BlobErrorCode::BlobErrorPermissionDenied, "read-only blob store")
     }
 
     #[async_trait::async_trait]
     impl plexspaces_actor::BlobServiceTrait for ScopedBlobStore {
-        async fn upload(
+        async fn upload_blob(
             &self,
             _: &RequestContext,
-            _: &str,
-            _: Vec<u8>,
-            _: Option<String>,
-            _: std::collections::HashMap<String, String>,
-        ) -> BlobResult<String> {
-            Err("read-only blob store".into())
+            _: UploadBlobParams,
+        ) -> Result<BlobMetadata, BlobServiceError> {
+            Err(read_only())
         }
-        async fn download(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<Vec<u8>> {
+        async fn download_blob(
+            &self,
+            ctx: &RequestContext,
+            blob_id: &str,
+        ) -> Result<Vec<u8>, BlobServiceError> {
             if self.visible_to(ctx) && blob_id == self.blob_id {
                 Ok(self.data.to_vec())
             } else {
-                Err("not found".into())
+                Err(not_found())
             }
         }
-        async fn download_by_name(
+        async fn get_metadata(
+            &self,
+            ctx: &RequestContext,
+            blob_id: &str,
+        ) -> Result<BlobMetadata, BlobServiceError> {
+            if self.visible_to(ctx) && blob_id == self.blob_id {
+                Ok(self.metadata())
+            } else {
+                Err(not_found())
+            }
+        }
+        async fn get_metadata_by_name(
             &self,
             ctx: &RequestContext,
             name: &str,
-        ) -> BlobResult<Option<Vec<u8>>> {
-            Ok((self.visible_to(ctx) && name == self.name).then(|| self.data.to_vec()))
+        ) -> Result<Option<BlobMetadata>, BlobServiceError> {
+            Ok((self.visible_to(ctx) && name == self.name).then(|| self.metadata()))
         }
-        async fn delete(&self, _: &RequestContext, _: &str) -> BlobResult<()> {
-            Err("read-only blob store".into())
-        }
-        async fn delete_by_name(&self, _: &RequestContext, _: &str) -> BlobResult<bool> {
-            Err("read-only blob store".into())
-        }
-        async fn exists(&self, ctx: &RequestContext, blob_id: &str) -> BlobResult<bool> {
-            Ok(self.visible_to(ctx) && blob_id == self.blob_id)
-        }
-        async fn list(
+        async fn download_blob_by_name(
             &self,
             ctx: &RequestContext,
-            prefix: &str,
-            limit: usize,
-        ) -> BlobResult<Vec<String>> {
-            let listed = self.visible_to(ctx) && self.name.starts_with(prefix) && limit > 0;
-            Ok(if listed { vec![self.name.to_string()] } else { Vec::new() })
+            name: &str,
+        ) -> Result<Vec<u8>, BlobServiceError> {
+            if self.visible_to(ctx) && name == self.name {
+                Ok(self.data.to_vec())
+            } else {
+                Err(not_found())
+            }
         }
-        async fn list_metadata(
+        async fn delete_blob(&self, _: &RequestContext, _: &str) -> Result<(), BlobServiceError> {
+            Err(read_only())
+        }
+        async fn delete_blob_by_name(
+            &self,
+            _: &RequestContext,
+            _: &str,
+        ) -> Result<(), BlobServiceError> {
+            Err(read_only())
+        }
+        async fn list_blobs(
             &self,
             ctx: &RequestContext,
-            prefix: &str,
-            _kind_filter: Option<&str>,
-            offset: usize,
-            limit: usize,
-        ) -> BlobResult<(Vec<BlobMetadata>, bool)> {
+            filters: &ListFilters,
+            limit: i64,
+            offset: i64,
+        ) -> Result<(Vec<BlobMetadata>, i64), BlobServiceError> {
+            let prefix = filters.name_prefix.as_deref().unwrap_or("");
             let listed =
                 self.visible_to(ctx) && self.name.starts_with(prefix) && offset == 0 && limit > 0;
-            let rows = if listed {
-                vec![BlobMetadata {
-                    blob_id: self.blob_id.to_string(),
-                    name: self.name.to_string(),
-                    content_length: self.data.len() as i64,
-                    tenant_id: self.tenant.to_string(),
-                    namespace: self.namespace.to_string(),
-                    ..Default::default()
-                }]
-            } else {
-                Vec::new()
-            };
-            Ok((rows, false))
+            let rows = if listed { vec![self.metadata()] } else { Vec::new() };
+            let total = rows.len() as i64;
+            Ok((rows, total))
         }
         async fn generate_presigned_url(
             &self,
             _: &RequestContext,
             _: &str,
             _: &str,
-            _: std::time::Duration,
-        ) -> BlobResult<Option<String>> {
+            _: chrono::Duration,
+        ) -> Result<Option<String>, BlobServiceError> {
             // Like a local-filesystem backend: no presigned URLs.
             Ok(None)
-        }
-        fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
-            self
         }
     }
 
@@ -428,6 +454,21 @@ mod tests {
         assert!(value.starts_with("attachment; filename=\"a_b__Set-Cookie_ x_1_\""), "{value}");
         assert!(value.ends_with("%C3%A9"), "{value}");
         assert!(value.contains("filename*=UTF-8''a%22b%0D%0ASet-Cookie%3A%20x%3D1"), "{value}");
+    }
+
+    #[tokio::test]
+    async fn a_download_is_sandboxed_and_not_sniffed() {
+        let store = ScopedBlobStore {
+            tenant: "alice",
+            namespace: "ns",
+            blob_id: "blob-1",
+            name: "page.html",
+            data: b"<script>alert(1)</script>",
+        };
+        let ctx = RequestContext::new_without_auth("alice".to_string(), "ns".to_string());
+        let response = blob_download_response(&store, &ctx, "blob-1").await.unwrap();
+        assert_eq!(response.headers()["content-security-policy"], "sandbox");
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
     }
 
     #[tokio::test]

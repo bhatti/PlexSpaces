@@ -17,7 +17,7 @@ package actorv1
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
-	_ "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1"
+	_ "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
@@ -269,17 +269,19 @@ func (ExitAction) EnumDescriptor() ([]byte, []int) {
 type ActorErrorCode int32
 
 const (
-	ActorErrorCode_ACTOR_ERROR_UNSPECIFIED        ActorErrorCode = 0
-	ActorErrorCode_ACTOR_ERROR_NOT_FOUND          ActorErrorCode = 1
-	ActorErrorCode_ACTOR_ERROR_ALREADY_EXISTS     ActorErrorCode = 2
-	ActorErrorCode_ACTOR_ERROR_INVALID_STATE      ActorErrorCode = 3
-	ActorErrorCode_ACTOR_ERROR_TIMEOUT            ActorErrorCode = 4
-	ActorErrorCode_ACTOR_ERROR_TERMINATED         ActorErrorCode = 5
-	ActorErrorCode_ACTOR_ERROR_FACET_ERROR        ActorErrorCode = 6
-	ActorErrorCode_ACTOR_ERROR_MAILBOX_ERROR      ActorErrorCode = 7
-	ActorErrorCode_ACTOR_ERROR_BEHAVIOR_ERROR     ActorErrorCode = 8
-	ActorErrorCode_ACTOR_ERROR_JOURNAL_ERROR      ActorErrorCode = 9
-	ActorErrorCode_ACTOR_ERROR_PLACEMENT_CONFLICT ActorErrorCode = 10 // Unique placement violated - actor already active elsewhere
+	ActorErrorCode_ACTOR_ERROR_UNSPECIFIED          ActorErrorCode = 0
+	ActorErrorCode_ACTOR_ERROR_NOT_FOUND            ActorErrorCode = 1
+	ActorErrorCode_ACTOR_ERROR_ALREADY_EXISTS       ActorErrorCode = 2
+	ActorErrorCode_ACTOR_ERROR_INVALID_STATE        ActorErrorCode = 3
+	ActorErrorCode_ACTOR_ERROR_TIMEOUT              ActorErrorCode = 4
+	ActorErrorCode_ACTOR_ERROR_TERMINATED           ActorErrorCode = 5
+	ActorErrorCode_ACTOR_ERROR_FACET_ERROR          ActorErrorCode = 6
+	ActorErrorCode_ACTOR_ERROR_MAILBOX_ERROR        ActorErrorCode = 7
+	ActorErrorCode_ACTOR_ERROR_BEHAVIOR_ERROR       ActorErrorCode = 8
+	ActorErrorCode_ACTOR_ERROR_JOURNAL_ERROR        ActorErrorCode = 9
+	ActorErrorCode_ACTOR_ERROR_PLACEMENT_CONFLICT   ActorErrorCode = 10 // Unique placement violated - actor already active elsewhere
+	ActorErrorCode_ACTOR_ERROR_LIMIT_REACHED        ActorErrorCode = 11 // The tenant's actor cap refused a new actor
+	ActorErrorCode_ACTOR_ERROR_CLASS_NOT_REGISTERED ActorErrorCode = 12 // No behavior class of that name is registered in the scope
 )
 
 // Enum value maps for ActorErrorCode.
@@ -296,19 +298,23 @@ var (
 		8:  "ACTOR_ERROR_BEHAVIOR_ERROR",
 		9:  "ACTOR_ERROR_JOURNAL_ERROR",
 		10: "ACTOR_ERROR_PLACEMENT_CONFLICT",
+		11: "ACTOR_ERROR_LIMIT_REACHED",
+		12: "ACTOR_ERROR_CLASS_NOT_REGISTERED",
 	}
 	ActorErrorCode_value = map[string]int32{
-		"ACTOR_ERROR_UNSPECIFIED":        0,
-		"ACTOR_ERROR_NOT_FOUND":          1,
-		"ACTOR_ERROR_ALREADY_EXISTS":     2,
-		"ACTOR_ERROR_INVALID_STATE":      3,
-		"ACTOR_ERROR_TIMEOUT":            4,
-		"ACTOR_ERROR_TERMINATED":         5,
-		"ACTOR_ERROR_FACET_ERROR":        6,
-		"ACTOR_ERROR_MAILBOX_ERROR":      7,
-		"ACTOR_ERROR_BEHAVIOR_ERROR":     8,
-		"ACTOR_ERROR_JOURNAL_ERROR":      9,
-		"ACTOR_ERROR_PLACEMENT_CONFLICT": 10,
+		"ACTOR_ERROR_UNSPECIFIED":          0,
+		"ACTOR_ERROR_NOT_FOUND":            1,
+		"ACTOR_ERROR_ALREADY_EXISTS":       2,
+		"ACTOR_ERROR_INVALID_STATE":        3,
+		"ACTOR_ERROR_TIMEOUT":              4,
+		"ACTOR_ERROR_TERMINATED":           5,
+		"ACTOR_ERROR_FACET_ERROR":          6,
+		"ACTOR_ERROR_MAILBOX_ERROR":        7,
+		"ACTOR_ERROR_BEHAVIOR_ERROR":       8,
+		"ACTOR_ERROR_JOURNAL_ERROR":        9,
+		"ACTOR_ERROR_PLACEMENT_CONFLICT":   10,
+		"ACTOR_ERROR_LIMIT_REACHED":        11,
+		"ACTOR_ERROR_CLASS_NOT_REGISTERED": 12,
 	}
 )
 
@@ -461,6 +467,15 @@ const (
 	SupervisorErrorCode_SUPERVISOR_ERROR_CHILD_NOT_FOUND       SupervisorErrorCode = 3
 	SupervisorErrorCode_SUPERVISOR_ERROR_SHUTDOWN_TIMEOUT      SupervisorErrorCode = 4
 	SupervisorErrorCode_SUPERVISOR_ERROR_CONFIG_ERROR          SupervisorErrorCode = 5
+	// A task that stops part of the supervision tree panicked, was cancelled or could not be
+	// locked by its deadline; the other children were still stopped.
+	SupervisorErrorCode_SUPERVISOR_ERROR_SHUTDOWN_TASK_FAILED SupervisorErrorCode = 6
+	// A facet declared on a child could not be created or attached; the child was not started
+	// (or its replacement was not), so it never runs without a facet it declared.
+	SupervisorErrorCode_SUPERVISOR_ERROR_FACET_FAILED SupervisorErrorCode = 7
+	// The child names a behavior class that is not registered in the application scope; fix the
+	// spec or register the class, a retry cannot succeed.
+	SupervisorErrorCode_SUPERVISOR_ERROR_CLASS_NOT_REGISTERED SupervisorErrorCode = 8
 )
 
 // Enum value maps for SupervisorErrorCode.
@@ -472,6 +487,9 @@ var (
 		3: "SUPERVISOR_ERROR_CHILD_NOT_FOUND",
 		4: "SUPERVISOR_ERROR_SHUTDOWN_TIMEOUT",
 		5: "SUPERVISOR_ERROR_CONFIG_ERROR",
+		6: "SUPERVISOR_ERROR_SHUTDOWN_TASK_FAILED",
+		7: "SUPERVISOR_ERROR_FACET_FAILED",
+		8: "SUPERVISOR_ERROR_CLASS_NOT_REGISTERED",
 	}
 	SupervisorErrorCode_value = map[string]int32{
 		"SUPERVISOR_ERROR_UNSPECIFIED":           0,
@@ -480,6 +498,9 @@ var (
 		"SUPERVISOR_ERROR_CHILD_NOT_FOUND":       3,
 		"SUPERVISOR_ERROR_SHUTDOWN_TIMEOUT":      4,
 		"SUPERVISOR_ERROR_CONFIG_ERROR":          5,
+		"SUPERVISOR_ERROR_SHUTDOWN_TASK_FAILED":  6,
+		"SUPERVISOR_ERROR_FACET_FAILED":          7,
+		"SUPERVISOR_ERROR_CLASS_NOT_REGISTERED":  8,
 	}
 )
 
@@ -784,29 +805,45 @@ const (
 	PoolServiceErrorCode_POOL_SERVICE_ERROR_POOL_DRAINING    PoolServiceErrorCode = 5
 	PoolServiceErrorCode_POOL_SERVICE_ERROR_INVALID_CONFIG   PoolServiceErrorCode = 6
 	PoolServiceErrorCode_POOL_SERVICE_ERROR_ACTOR_ERROR      PoolServiceErrorCode = 7
+	// A checkin that does not match the checkout it claims (unknown checkout, other actor).
+	PoolServiceErrorCode_POOL_SERVICE_ERROR_INVALID_CHECKOUT PoolServiceErrorCode = 8
+	// The scope already holds its configured maximum of pools or workers.
+	PoolServiceErrorCode_POOL_SERVICE_ERROR_QUOTA_EXCEEDED PoolServiceErrorCode = 9
+	// A pool of that name already exists in the scope.
+	PoolServiceErrorCode_POOL_SERVICE_ERROR_POOL_ALREADY_EXISTS PoolServiceErrorCode = 10
+	// The pool has workers checked out and the delete did not force.
+	PoolServiceErrorCode_POOL_SERVICE_ERROR_POOL_BUSY PoolServiceErrorCode = 11
 )
 
 // Enum value maps for PoolServiceErrorCode.
 var (
 	PoolServiceErrorCode_name = map[int32]string{
-		0: "POOL_SERVICE_ERROR_UNSPECIFIED",
-		1: "POOL_SERVICE_ERROR_POOL_NOT_FOUND",
-		2: "POOL_SERVICE_ERROR_CHECKOUT_TIMEOUT",
-		3: "POOL_SERVICE_ERROR_POOL_EXHAUSTED",
-		4: "POOL_SERVICE_ERROR_CIRCUIT_OPEN",
-		5: "POOL_SERVICE_ERROR_POOL_DRAINING",
-		6: "POOL_SERVICE_ERROR_INVALID_CONFIG",
-		7: "POOL_SERVICE_ERROR_ACTOR_ERROR",
+		0:  "POOL_SERVICE_ERROR_UNSPECIFIED",
+		1:  "POOL_SERVICE_ERROR_POOL_NOT_FOUND",
+		2:  "POOL_SERVICE_ERROR_CHECKOUT_TIMEOUT",
+		3:  "POOL_SERVICE_ERROR_POOL_EXHAUSTED",
+		4:  "POOL_SERVICE_ERROR_CIRCUIT_OPEN",
+		5:  "POOL_SERVICE_ERROR_POOL_DRAINING",
+		6:  "POOL_SERVICE_ERROR_INVALID_CONFIG",
+		7:  "POOL_SERVICE_ERROR_ACTOR_ERROR",
+		8:  "POOL_SERVICE_ERROR_INVALID_CHECKOUT",
+		9:  "POOL_SERVICE_ERROR_QUOTA_EXCEEDED",
+		10: "POOL_SERVICE_ERROR_POOL_ALREADY_EXISTS",
+		11: "POOL_SERVICE_ERROR_POOL_BUSY",
 	}
 	PoolServiceErrorCode_value = map[string]int32{
-		"POOL_SERVICE_ERROR_UNSPECIFIED":      0,
-		"POOL_SERVICE_ERROR_POOL_NOT_FOUND":   1,
-		"POOL_SERVICE_ERROR_CHECKOUT_TIMEOUT": 2,
-		"POOL_SERVICE_ERROR_POOL_EXHAUSTED":   3,
-		"POOL_SERVICE_ERROR_CIRCUIT_OPEN":     4,
-		"POOL_SERVICE_ERROR_POOL_DRAINING":    5,
-		"POOL_SERVICE_ERROR_INVALID_CONFIG":   6,
-		"POOL_SERVICE_ERROR_ACTOR_ERROR":      7,
+		"POOL_SERVICE_ERROR_UNSPECIFIED":         0,
+		"POOL_SERVICE_ERROR_POOL_NOT_FOUND":      1,
+		"POOL_SERVICE_ERROR_CHECKOUT_TIMEOUT":    2,
+		"POOL_SERVICE_ERROR_POOL_EXHAUSTED":      3,
+		"POOL_SERVICE_ERROR_CIRCUIT_OPEN":        4,
+		"POOL_SERVICE_ERROR_POOL_DRAINING":       5,
+		"POOL_SERVICE_ERROR_INVALID_CONFIG":      6,
+		"POOL_SERVICE_ERROR_ACTOR_ERROR":         7,
+		"POOL_SERVICE_ERROR_INVALID_CHECKOUT":    8,
+		"POOL_SERVICE_ERROR_QUOTA_EXCEEDED":      9,
+		"POOL_SERVICE_ERROR_POOL_ALREADY_EXISTS": 10,
+		"POOL_SERVICE_ERROR_POOL_BUSY":           11,
 	}
 )
 
@@ -905,7 +942,7 @@ var File_plexspaces_v1_actors_types_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_actors_types_proto_rawDesc = "" +
 	"\n" +
-	" plexspaces/v1/actors/types.proto\x12\x13plexspaces.actor.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1aplexspaces/v1/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xba\x01\n" +
+	" plexspaces/v1/actors/types.proto\x12\x13plexspaces.actor.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!plexspaces/v1/common/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xba\x01\n" +
 	"\x11ExitReasonDetails\x12-\n" +
 	"\rerror_message\x18\x01 \x01(\tB\b\xbaH\x05r\x03\x18\x80\x10R\ferrorMessage\x120\n" +
 	"\x0flinked_actor_id\x18\x02 \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\rlinkedActorId\x12D\n" +
@@ -934,7 +971,7 @@ const file_plexspaces_v1_actors_types_proto_rawDesc = "" +
 	"ExitAction\x12\x1b\n" +
 	"\x17EXIT_ACTION_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15EXIT_ACTION_PROPAGATE\x10\x01\x12\x16\n" +
-	"\x12EXIT_ACTION_HANDLE\x10\x02*\xdb\x02\n" +
+	"\x12EXIT_ACTION_HANDLE\x10\x02*\xa0\x03\n" +
 	"\x0eActorErrorCode\x12\x1b\n" +
 	"\x17ACTOR_ERROR_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15ACTOR_ERROR_NOT_FOUND\x10\x01\x12\x1e\n" +
@@ -947,7 +984,9 @@ const file_plexspaces_v1_actors_types_proto_rawDesc = "" +
 	"\x1aACTOR_ERROR_BEHAVIOR_ERROR\x10\b\x12\x1d\n" +
 	"\x19ACTOR_ERROR_JOURNAL_ERROR\x10\t\x12\"\n" +
 	"\x1eACTOR_ERROR_PLACEMENT_CONFLICT\x10\n" +
-	"*\xf2\x01\n" +
+	"\x12\x1d\n" +
+	"\x19ACTOR_ERROR_LIMIT_REACHED\x10\v\x12$\n" +
+	" ACTOR_ERROR_CLASS_NOT_REGISTERED\x10\f*\xf2\x01\n" +
 	"\x11BehaviorErrorCode\x12\x1e\n" +
 	"\x1aBEHAVIOR_ERROR_UNSPECIFIED\x10\x00\x12$\n" +
 	" BEHAVIOR_ERROR_HANDLER_NOT_FOUND\x10\x01\x12&\n" +
@@ -960,14 +999,17 @@ const file_plexspaces_v1_actors_types_proto_rawDesc = "" +
 	"\x1bACTOR_ID_ERROR_INVALID_NAME\x10\x01\x12%\n" +
 	"!ACTOR_ID_ERROR_INVALID_ACTOR_TYPE\x10\x02\x12 \n" +
 	"\x1cACTOR_ID_ERROR_MISSING_FIELD\x10\x03\x12!\n" +
-	"\x1dACTOR_ID_ERROR_INVALID_FORMAT\x10\x04*\xfc\x01\n" +
+	"\x1dACTOR_ID_ERROR_INVALID_FORMAT\x10\x04*\xf5\x02\n" +
 	"\x13SupervisorErrorCode\x12 \n" +
 	"\x1cSUPERVISOR_ERROR_UNSPECIFIED\x10\x00\x12'\n" +
 	"#SUPERVISOR_ERROR_CHILD_START_FAILED\x10\x01\x12*\n" +
 	"&SUPERVISOR_ERROR_MAX_RESTARTS_EXCEEDED\x10\x02\x12$\n" +
 	" SUPERVISOR_ERROR_CHILD_NOT_FOUND\x10\x03\x12%\n" +
 	"!SUPERVISOR_ERROR_SHUTDOWN_TIMEOUT\x10\x04\x12!\n" +
-	"\x1dSUPERVISOR_ERROR_CONFIG_ERROR\x10\x05*\xac\x01\n" +
+	"\x1dSUPERVISOR_ERROR_CONFIG_ERROR\x10\x05\x12)\n" +
+	"%SUPERVISOR_ERROR_SHUTDOWN_TASK_FAILED\x10\x06\x12!\n" +
+	"\x1dSUPERVISOR_ERROR_FACET_FAILED\x10\a\x12)\n" +
+	"%SUPERVISOR_ERROR_CLASS_NOT_REGISTERED\x10\b*\xac\x01\n" +
 	"\x12GenServerErrorCode\x12 \n" +
 	"\x1cGEN_SERVER_ERROR_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1eGEN_SERVER_ERROR_SERIALIZATION\x10\x01\x12\x19\n" +
@@ -993,7 +1035,7 @@ const file_plexspaces_v1_actors_types_proto_rawDesc = "" +
 	"\x15VirtualActorErrorCode\x12#\n" +
 	"\x1fVIRTUAL_ACTOR_ERROR_UNSPECIFIED\x10\x00\x12!\n" +
 	"\x1dVIRTUAL_ACTOR_ERROR_NOT_FOUND\x10\x01\x12)\n" +
-	"%VIRTUAL_ACTOR_ERROR_ACTIVATION_FAILED\x10\x02*\xc7\x02\n" +
+	"%VIRTUAL_ACTOR_ERROR_ACTIVATION_FAILED\x10\x02*\xe5\x03\n" +
 	"\x14PoolServiceErrorCode\x12\"\n" +
 	"\x1ePOOL_SERVICE_ERROR_UNSPECIFIED\x10\x00\x12%\n" +
 	"!POOL_SERVICE_ERROR_POOL_NOT_FOUND\x10\x01\x12'\n" +
@@ -1002,7 +1044,12 @@ const file_plexspaces_v1_actors_types_proto_rawDesc = "" +
 	"\x1fPOOL_SERVICE_ERROR_CIRCUIT_OPEN\x10\x04\x12$\n" +
 	" POOL_SERVICE_ERROR_POOL_DRAINING\x10\x05\x12%\n" +
 	"!POOL_SERVICE_ERROR_INVALID_CONFIG\x10\x06\x12\"\n" +
-	"\x1ePOOL_SERVICE_ERROR_ACTOR_ERROR\x10\aB\xe7\x01\n" +
+	"\x1ePOOL_SERVICE_ERROR_ACTOR_ERROR\x10\a\x12'\n" +
+	"#POOL_SERVICE_ERROR_INVALID_CHECKOUT\x10\b\x12%\n" +
+	"!POOL_SERVICE_ERROR_QUOTA_EXCEEDED\x10\t\x12*\n" +
+	"&POOL_SERVICE_ERROR_POOL_ALREADY_EXISTS\x10\n" +
+	"\x12 \n" +
+	"\x1cPOOL_SERVICE_ERROR_POOL_BUSY\x10\vB\xe7\x01\n" +
 	"\x17com.plexspaces.actor.v1B\n" +
 	"TypesProtoP\x01ZRgithub.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/actors;actorv1\xa2\x02\x03PAX\xaa\x02\x13Plexspaces.Actor.V1\xca\x02\x13Plexspaces\\Actor\\V1\xe2\x02\x1fPlexspaces\\Actor\\V1\\GPBMetadata\xea\x02\x15Plexspaces::Actor::V1b\x06proto3"
 

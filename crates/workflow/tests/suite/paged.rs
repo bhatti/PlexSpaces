@@ -33,7 +33,7 @@
 use plexspaces_actor::RequestContext;
 use plexspaces_common::paging::Page;
 use plexspaces_workflow::{
-    ExecutionStatus, PageRequest, RecoveryScope, StepExecution, WorkflowDefinition, WorkflowError,
+    ExecutionStatus, CursorPageRequest, RecoveryScope, StepExecution, WorkflowDefinition, WorkflowError,
     WorkflowExecution, WorkflowStorage,
 };
 use std::future::Future;
@@ -50,20 +50,20 @@ const MAX_TEST_PAGES: usize = 100_000;
 /// If the list does not end within [`MAX_TEST_PAGES`] pages, or a token repeats.
 pub async fn collect<T, F, Fut>(limit: usize, fetch: F) -> Result<Vec<T>, WorkflowError>
 where
-    F: FnMut(PageRequest) -> Fut,
+    F: FnMut(CursorPageRequest) -> Fut,
     Fut: Future<Output = Result<Page<T>, WorkflowError>>,
 {
-    collect_after(PageRequest::first(limit), fetch).await
+    collect_after(CursorPageRequest::first(limit), fetch).await
 }
 
 /// Like [`collect`], starting at `first` (a page request that may carry a token), for tests that
 /// read one page, change the data, and read on.
 pub async fn collect_after<T, F, Fut>(
-    first: PageRequest,
+    first: CursorPageRequest,
     mut fetch: F,
 ) -> Result<Vec<T>, WorkflowError>
 where
-    F: FnMut(PageRequest) -> Fut,
+    F: FnMut(CursorPageRequest) -> Fut,
     Fut: Future<Output = Result<Page<T>, WorkflowError>>,
 {
     let limit = first.limit;
@@ -77,7 +77,7 @@ where
             assert_ne!(page.next, last_token, "a page token repeated: the sweep is stuck");
         }
         last_token = page.next.clone();
-        match PageRequest::following(limit, page.next) {
+        match CursorPageRequest::following(limit, page.next) {
             Some(next) => request = next,
             None => return Ok(all),
         }
@@ -91,16 +91,16 @@ where
 /// On a failed page, or if the list does not end within [`MAX_TEST_PAGES`] pages.
 pub async fn pages<T, F, Fut>(limit: usize, mut fetch: F) -> Vec<Page<T>>
 where
-    F: FnMut(PageRequest) -> Fut,
+    F: FnMut(CursorPageRequest) -> Fut,
     Fut: Future<Output = Result<Page<T>, WorkflowError>>,
 {
     let mut all = Vec::new();
-    let mut request = PageRequest::first(limit);
+    let mut request = CursorPageRequest::first(limit);
     for _ in 0..MAX_TEST_PAGES {
         let page = fetch(request).await.expect("a page of the list");
         let next = page.next.clone();
         all.push(page);
-        match PageRequest::following(limit, next) {
+        match CursorPageRequest::following(limit, next) {
             Some(next) => request = next,
             None => return all,
         }

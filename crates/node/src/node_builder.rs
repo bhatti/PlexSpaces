@@ -451,11 +451,27 @@ impl NodeBuilder {
         // Test builds must remain independent from the caller's current working directory, so
         // unit tests skip implicit release file discovery here. Production startup still supports
         // auto-loading release config in `Node::start()`.
+        //
+        // A builder that turned authentication off puts that into the spec's runtime config:
+        // the security settings live there, and `Node::start()` registers the spec's runtime
+        // config again, which would otherwise replace them.
+        let with_auth_choice = |mut spec: plexspaces_proto::node::v1::ReleaseSpec| {
+            if disable_auth {
+                let security = spec
+                    .runtime
+                    .get_or_insert_with(Default::default)
+                    .security
+                    .get_or_insert_with(Default::default);
+                security.disable_auth = true;
+                security.oidc = None;
+            }
+            spec
+        };
         if let Some(release_spec) = self.release_spec {
-            node.set_release_spec(release_spec).await;
+            node.set_release_spec(with_auth_choice(release_spec)).await;
         } else if !cfg!(test) {
             if let Ok(release_spec) = node.load_release_config().await {
-                node.set_release_spec(release_spec).await;
+                node.set_release_spec(with_auth_choice(release_spec)).await;
             }
         } else {
             // Test builds intentionally do not auto-load release files during `build()`.
@@ -469,12 +485,14 @@ impl NodeBuilder {
         // Register security config after services are initialized
         if disable_auth {
             let sl = node.service_locator();
-            use plexspaces_proto::node::v1::SecurityConfig;
-            let security = SecurityConfig {
-                disable_auth: true,
-                oidc: None,
-                ..Default::default()
-            };
+            // Keeps the rest of the registered security settings (mTLS, proxies, ...).
+            let mut security = sl
+                .get_runtime_config()
+                .await
+                .and_then(|runtime| runtime.security)
+                .unwrap_or_default();
+            security.disable_auth = true;
+            security.oidc = None;
             sl.register_security_config(security).await;
         }
 
@@ -492,21 +510,24 @@ impl NodeBuilder {
         // these; here we register the plain gRPC clients which are sufficient for tests
         // and embedded nodes that do not need WebSocket thin-client support.
         {
-            use plexspaces_actor::InitializableServiceLocator;
 
-            let sl = node.service_locator();
-            let (grpc_actor, grpc_node) = sl
-                .grpc_transport_clients()
+            use plexspaces_actor::ServiceLocator as _;
+            let clients = node
+                .service_locator()
+                .get_clients_manager()
                 .await
                 .expect("gRPC transport needs the services created by initialize_services");
-            sl.register_actor_transport_client(
-                grpc_actor as std::sync::Arc<dyn plexspaces_service_traits::ActorTransportClient>,
-            )
-            .await;
-            sl.register_node_transport_client(
-                grpc_node as std::sync::Arc<dyn plexspaces_service_traits::NodeTransportClient>,
-            )
-            .await;
+            let (grpc_actor, grpc_node) = clients.grpc_transport_clients();
+            clients
+                .register_actor_transport_client(
+                    grpc_actor as std::sync::Arc<dyn plexspaces_service_traits::ActorTransportClient>,
+                )
+                .await;
+            clients
+                .register_node_transport_client(
+                    grpc_node as std::sync::Arc<dyn plexspaces_service_traits::NodeTransportClient>,
+                )
+                .await;
         }
 
         node

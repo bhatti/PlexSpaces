@@ -5,8 +5,8 @@
 // concurrency, protecting both sender and receiver from overload.
 //
 // ## Context parameter
-// `ctx` is a JSON-encoded string carrying optional tenant/namespace override.
-// An empty string is valid — the host infers context from the calling actor.
+// `ctx` is a JSON-encoded string the host ignores: the actor's own tenant and namespace apply.
+// An empty string is valid.
 
 interface outbox {
     use types.{payload, actor-error, duration-ms};
@@ -17,7 +17,7 @@ interface outbox {
     /// at AIMD-controlled concurrency. Returns accepted/rejected counts.
     ///
     /// # Arguments
-    /// - `ctx`:              JSON context string (tenant / namespace override)
+    /// - `ctx`:              ignored by the host (the actor's tenant and namespace apply)
     /// - `dispatcher-id`:    ID of the dispatcher actor managing the outbox
     /// - `target-actor-ids`: List of target actor IDs to deliver to
     /// - `payload`:          Message payload

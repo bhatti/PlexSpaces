@@ -121,6 +121,12 @@ pub enum WorkflowError {
     #[error("Storage error: {0}")]
     Storage(String),
 
+    /// The storage backend refused or lost the operation for a transient cause (pool exhausted,
+    /// database busy or locked, serialization conflict, throttling): the same call can succeed
+    /// on retry. Clients see `UNAVAILABLE`, which their retry policies already handle.
+    #[error("Storage unavailable: {0}")]
+    StorageUnavailable(String),
+
     /// Serialization/deserialization failed
     #[error("Serialization error: {0}")]
     Serialization(String),
@@ -145,6 +151,14 @@ pub enum WorkflowError {
     /// detail so that the message cannot leak what the scope was checked against.
     #[error("Permission denied")]
     PermissionDenied,
+
+    /// The node is stopping and starts no new executions (retry on another node).
+    #[error("The workflow runner is shutting down and starts no new executions")]
+    ShuttingDown,
+
+    /// The node runs as many executions as its configured limit allows; the message names it.
+    #[error("At capacity: {0}")]
+    AtCapacity(String),
 }
 
 impl WorkflowError {
@@ -152,6 +166,9 @@ impl WorkflowError {
     pub fn code(&self) -> WorkflowErrorProto {
         match self {
             WorkflowError::Storage(_) => WorkflowErrorProto::WorkflowErrorStorage,
+            WorkflowError::StorageUnavailable(_) => {
+                WorkflowErrorProto::WorkflowErrorStorageUnavailable
+            }
             WorkflowError::Serialization(_) => WorkflowErrorProto::WorkflowErrorSerialization,
             WorkflowError::NotFound(_) => WorkflowErrorProto::WorkflowErrorNotFound,
             WorkflowError::InvalidDefinition(_) => {
@@ -160,6 +177,8 @@ impl WorkflowError {
             WorkflowError::Execution(_) => WorkflowErrorProto::WorkflowErrorExecution,
             WorkflowError::ConcurrentUpdate(_) => WorkflowErrorProto::WorkflowErrorConcurrentUpdate,
             WorkflowError::PermissionDenied => WorkflowErrorProto::WorkflowErrorPermissionDenied,
+            WorkflowError::ShuttingDown => WorkflowErrorProto::WorkflowErrorShuttingDown,
+            WorkflowError::AtCapacity(_) => WorkflowErrorProto::WorkflowErrorAtCapacity,
         }
     }
 }
@@ -179,6 +198,9 @@ impl From<WorkflowErrorProto> for WorkflowError {
             WorkflowErrorProto::WorkflowErrorStorage => {
                 WorkflowError::Storage("Storage error".to_string())
             }
+            WorkflowErrorProto::WorkflowErrorStorageUnavailable => {
+                WorkflowError::StorageUnavailable("Storage unavailable".to_string())
+            }
             WorkflowErrorProto::WorkflowErrorSerialization => {
                 WorkflowError::Serialization("Serialization error".to_string())
             }
@@ -195,6 +217,10 @@ impl From<WorkflowErrorProto> for WorkflowError {
                 WorkflowError::ConcurrentUpdate("Concurrent update".to_string())
             }
             WorkflowErrorProto::WorkflowErrorPermissionDenied => WorkflowError::PermissionDenied,
+            WorkflowErrorProto::WorkflowErrorShuttingDown => WorkflowError::ShuttingDown,
+            WorkflowErrorProto::WorkflowErrorAtCapacity => {
+                WorkflowError::AtCapacity("At capacity".to_string())
+            }
         }
     }
 }
@@ -291,7 +317,10 @@ mod tests {
             ExecutionStatus::from_sql_str("COMPLETED").unwrap(),
             ExecutionStatus::ExecutionStatusCompleted
         );
-        assert!(ExecutionStatus::from_sql_str("INVALID").is_err());
+        assert!(matches!(
+            ExecutionStatus::from_sql_str("INVALID"),
+            Err(WorkflowError::InvalidDefinition(m)) if m == "Unknown status: INVALID"
+        ));
     }
 
     #[test]
@@ -340,7 +369,10 @@ mod tests {
             StepStatus::from_sql_str("CANCELLED").unwrap(),
             StepStatus::StepStatusCancelled
         );
-        assert!(StepStatus::from_sql_str("INVALID").is_err());
+        assert!(matches!(
+            StepStatus::from_sql_str("INVALID"),
+            Err(WorkflowError::InvalidDefinition(m)) if m == "Unknown step status: INVALID"
+        ));
 
         assert_eq!(StepStatus::StepStatusPending.as_sql_str(), "PENDING");
         assert_eq!(StepStatus::StepStatusRunning.as_sql_str(), "RUNNING");
@@ -389,6 +421,23 @@ mod tests {
         assert!(matches!(
             WorkflowError::from(WorkflowErrorProto::WorkflowErrorPermissionDenied),
             WorkflowError::PermissionDenied
+        ));
+    }
+
+    #[test]
+    fn shutting_down_and_at_capacity_map_to_their_own_codes() {
+        let shutting_down = WorkflowError::ShuttingDown;
+        assert_eq!(shutting_down.code(), WorkflowErrorProto::WorkflowErrorShuttingDown);
+        assert!(matches!(
+            WorkflowError::from(WorkflowErrorProto::WorkflowErrorShuttingDown),
+            WorkflowError::ShuttingDown
+        ));
+        let at_capacity = WorkflowError::AtCapacity("limit 2".into());
+        assert_eq!(at_capacity.code(), WorkflowErrorProto::WorkflowErrorAtCapacity);
+        assert!(at_capacity.to_string().contains("limit 2"));
+        assert!(matches!(
+            WorkflowError::from(WorkflowErrorProto::WorkflowErrorAtCapacity),
+            WorkflowError::AtCapacity(_)
         ));
     }
 }

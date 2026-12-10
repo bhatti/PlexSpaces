@@ -35,10 +35,10 @@ service-traits (this crate — behavior contracts)
 | Trait / Type | File | Purpose |
 |---|---|---|
 | `ActorId` | `actor_id.rs` | Canonical actor identity (name, type, namespace, node). Wraps proto `ActorIdentity`. Use `ActorId::new()` / `ActorId::from_canonical()`. |
-| `ActorRef` | `actor_ref.rs` | Lightweight reference for sending messages to an actor. Not bound to a live mailbox. |
+| `SpawnedActorRef` | `actor_ref.rs` | Lightweight reference for sending messages to an actor. Not bound to a live mailbox. |
 | `MessageSender` | `message_sender.rs` | `tell()` / `ask()` abstractions over actor message delivery. |
 | `ActorService` | `actor_service.rs` | Spawn actors, send messages via gRPC or local dispatch, shard-group and link/monitor operations. |
-| `ActorFactory` | `actor_service.rs` | Spawn, activate and stop actors on the local node. |
+| `ActorFactory` | `actor_service.rs` | Spawn, activate and stop actors on the local node; fails with the typed `ActorFactoryError` (`ClassNotRegistered`, `LimitReached`, `ScopeViolation`, `NotFound`, `Other`). |
 | `ActorStateHandle` | `actor_state_handle.rs` | Runtime handle to an actor's live state (used by facets). |
 | `ActorStateChecker` | `actor_state_checker.rs` | Query liveness of an actor without sending a message. |
 
@@ -68,15 +68,15 @@ service-traits (this crate — behavior contracts)
 
 | Trait / Type | File | Purpose |
 |---|---|---|
-| `JournalStorage` | `journal_storage.rs` | Append-only event journal with snapshot support (Erlang-style persistent_term). Tenant-scoped: every data method takes `&RequestContext` first; only the dispatcher's `query_due_reminders` scan is scope-less. Reminder leasing is part of the trait: `claim_due_reminder` and `update_reminder_if_matches` (compare-and-set on the stored fire time in ms) next to `unregister_reminder_if_matches`. |
+| `JournalStorage` | `journal_storage.rs` | Append-only event journal with snapshot support (Erlang-style persistent_term). Tenant-scoped: every data method takes `&RequestContext` first; only the dispatcher's `query_due_reminders` scan is scope-less. Split into `JournalEntryStore`, `CheckpointStore`, `ScopedPurge`, `EventStore` and `ReminderStore`; `JournalStorage` is their blanket-implemented combination. Reminder leasing is part of `ReminderStore`: `claim_due_reminder` and `update_reminder_if_matches` (compare-and-set on the stored fire time in ms) next to `unregister_reminder_if_matches`. |
 | `ObjectRegistry` | `object_registry.rs` | Distributed object registration and lookup (key → value, with TTL). |
-| `BlobServiceTrait` | `blob_service.rs` | Upload, download, list, and delete binary blobs. |
+| `BlobServiceTrait` | `blob_service.rs` | Tenant-scoped blobs: upload, download, delete and metadata by id or by name, paged list with filters, presigned URLs; typed `BlobServiceError`. |
 
 ### Communication
 
 | Trait / Type | File | Purpose |
 |---|---|---|
-| `ChannelService` | `channel_service.rs` | Named channels (queues/pub-sub); every call takes the caller's `RequestContext` and is scoped to its tenant/namespace. |
+| `ChannelService` | re-export of `plexspaces_common::channel_service` | Named channels (queues/pub-sub); every call takes the caller's `RequestContext` and is scoped to its tenant/namespace; typed `ChannelServiceError`. |
 | `ProcessGroupError` | `process_group_error.rs` | The error of a process group operation with its proto code (`code()`) and fixed client text (`client_message()`); `ProcessGroupService` implementations return it inside the boxed error and callers downcast to read the code (see [Error codes](../../docs/detailed-design.md#error-codes)). |
 | `TupleSpaceProvider` | `tuplespace_provider.rs` | Access the TupleSpace coordination primitive. |
 | `OutboundHttpClient` | `outbound_http.rs` | Make outbound HTTP calls (used by actors for external integrations). |
@@ -86,6 +86,7 @@ service-traits (this crate — behavior contracts)
 | Trait / Type | File | Purpose |
 |---|---|---|
 | `WasmRuntimeTrait` | `wasm_runtime.rs` | Execute a WASM module inside the actor runtime. |
+| `SideEffectRecorder` | `side_effect.rs` | Capability behind `ActorContext::run`. Two required steps: `claim(name)` returns the journaled outcome or a live `SideEffectStep` token, `record(step, name, type, outcome)` journals the live outcome (`StaleStep` when the token belongs to another message); the provided `run` is built on both. Two calls and an opaque token, not a closure, because a WASM guest cannot hand the host an operation. |
 
 ## Usage Patterns
 

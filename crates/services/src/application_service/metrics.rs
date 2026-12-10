@@ -50,11 +50,10 @@ impl ApplicationServiceImpl {
     ) {
         admit_established_scope(
             &self.metric_scopes,
-            self.service_locator.as_ref(),
+            self.metric_admission.as_ref(),
             tenant_id,
             namespace,
-        )
-        .await;
+        );
         self.count_application_event(name, tenant_id, namespace);
     }
 
@@ -72,11 +71,10 @@ impl ApplicationServiceImpl {
         if established {
             admit_established_scope(
                 &self.metric_scopes,
-                self.service_locator.as_ref(),
+                self.metric_admission.as_ref(),
                 tenant_id,
                 namespace,
-            )
-            .await;
+            );
         }
         let scope = self.metric_scopes.get(tenant_id, namespace);
         metrics::counter!("plexspaces_node_wasm_apps_loader_apps_total",
@@ -97,7 +95,7 @@ mod tests {
     #[test]
     fn application_event_series_carry_exactly_tenant_id_and_namespace() {
         use plexspaces_actor::test_metrics::{keys, series_label_keys};
-        let service = ApplicationServiceImpl::new(Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), None);
+        let service = ApplicationServiceImpl::new(Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
 
         service.metric_scopes.admit("t1", "app-a");
         service.metric_scopes.admit("t1", "app-b");
@@ -113,7 +111,7 @@ mod tests {
             assert_eq!(label_sets, &[keys(&["tenant_id", "namespace"])], "{name}");
         }
         // The attempt of a scope nobody established yet was counted under `other`.
-        let attempt_scope = ApplicationServiceImpl::new(Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), None);
+        let attempt_scope = ApplicationServiceImpl::new(Arc::new(plexspaces_actor::TestServiceLocatorStub::new()), None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
         assert_eq!(attempt_scope.metric_scopes.get("t1", "app-x").namespace, plexspaces_actor::OTHER_SCOPE_LABEL);
     }
 
@@ -121,8 +119,7 @@ mod tests {
     async fn only_a_succeeded_operation_admits_its_scope_and_a_flood_of_attempts_takes_no_slot() {
         let metrics = Arc::new(crate::metrics_service::RecordingMetricsAccess::default());
         let locator = Arc::new(ServiceLocatorImpl::new());
-        locator.register_metrics_service_access(metrics.clone()).await;
-        let service = ApplicationServiceImpl::new(locator, None);
+        let service = ApplicationServiceImpl::new(locator, None, std::time::Duration::from_secs(25), metrics.clone());
 
         for n in 0..500 {
             service.count_application_event(

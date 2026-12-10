@@ -33,6 +33,48 @@ use plexspaces_proto::{
 };
 use tonic::Request;
 
+/// Why a [`RemoteActorClient`] call failed.
+///
+/// The gRPC code is kept so callers and tests can tell an unreachable node (`Unavailable`)
+/// from a refused request (`InvalidArgument`, `PermissionDenied`, ...) without parsing text.
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteClientError {
+    /// The node address could not be turned into a channel.
+    #[error("Invalid endpoint: {0}")]
+    InvalidEndpoint(String),
+    /// The node could not be reached or answered with an error status.
+    #[error("{operation} failed: {message}")]
+    Rpc {
+        /// The client method that failed.
+        operation: &'static str,
+        /// The gRPC status code of the failure.
+        code: tonic::Code,
+        /// The status message.
+        message: String,
+    },
+    /// The node returned an actor reference that does not parse.
+    #[error("Failed to create SpawnedActorRef: {0}")]
+    InvalidActorRef(String),
+}
+
+impl RemoteClientError {
+    /// The gRPC status code, when the failure came from a call.
+    pub fn code(&self) -> Option<tonic::Code> {
+        match self {
+            Self::Rpc { code, .. } => Some(*code),
+            Self::InvalidEndpoint(_) | Self::InvalidActorRef(_) => None,
+        }
+    }
+
+    fn rpc(operation: &'static str) -> impl FnOnce(tonic::Status) -> Self {
+        move |status| Self::Rpc {
+            operation,
+            code: status.code(),
+            message: status.message().to_string(),
+        }
+    }
+}
+
 /// Client for communicating with remote actor nodes via gRPC
 ///
 /// ## Purpose
@@ -43,7 +85,7 @@ use tonic::Request;
 /// ```no_run
 /// # use plexspaces_node::grpc_client::RemoteActorClient;
 /// # use plexspaces_proto::common::v1::Message as ProtoMessage;
-/// # async fn example() -> Result<(), String> {
+/// # async fn example() -> Result<(), plexspaces_node::grpc_client::RemoteClientError> {
 /// let mut client = RemoteActorClient::connect("http://localhost:8000").await?;
 ///
 /// let message = ProtoMessage {
@@ -113,7 +155,7 @@ impl RemoteActorClient {
     ///
     /// ## Errors
     /// - Invalid address format
-    pub async fn connect(node_address: &str) -> Result<Self, String> {
+    pub async fn connect(node_address: &str) -> Result<Self, RemoteClientError> {
         let endpoint = if node_address.starts_with("http://") || node_address.starts_with("https://")
         {
             node_address.to_string()
@@ -124,7 +166,7 @@ impl RemoteActorClient {
         let channel = connections
             .get_actor_service_connection(&endpoint, &endpoint)
             .await
-            .map_err(|e| format!("Invalid endpoint: {}", e))?;
+            .map_err(|e| RemoteClientError::InvalidEndpoint(e.to_string()))?;
         Ok(Self::from_channel(endpoint, channel))
     }
 
@@ -140,7 +182,10 @@ impl RemoteActorClient {
     /// - Actor not found
     /// - Invalid message
     /// - Network errors
-    pub async fn send_message(&mut self, message: ProtoMessage) -> Result<String, String> {
+    pub async fn send_message(
+        &mut self,
+        message: ProtoMessage,
+    ) -> Result<String, RemoteClientError> {
         let request = tonic::Request::new(SendMessageRequest {
             request_id: ulid::Ulid::new().to_string(),
             namespace: String::new(),
@@ -167,7 +212,7 @@ impl RemoteActorClient {
             .client
             .send_message(self.authorize(request))
             .await
-            .map_err(|e| e.message().to_string())?;
+            .map_err(RemoteClientError::rpc("send_message"))?;
 
         let resp = response.into_inner();
         Ok(resp.message_id)
@@ -181,7 +226,7 @@ impl RemoteActorClient {
     /// Spawn an actor on the remote node
     ///
     /// ## Purpose
-    /// Creates a new actor on the remote node and returns an ActorRef for location-transparent messaging.
+    /// Creates a new actor on the remote node and returns an SpawnedActorRef for location-transparent messaging.
     ///
     /// ## Arguments
     /// * `target_node_id` - ID of the target node (where actor will be created)
@@ -195,7 +240,7 @@ impl RemoteActorClient {
     /// roles, call `ActorServiceClient::spawn_actor` with a fully built `SpawnActorRequest`.
     ///
     /// ## Returns
-    /// ActorRef for the newly created remote actor
+    /// SpawnedActorRef for the newly created remote actor
     ///
     /// ## Errors
     /// - Connection failures
@@ -206,7 +251,7 @@ impl RemoteActorClient {
     /// ```no_run
     /// # use plexspaces_node::grpc_client::RemoteActorClient;
     /// # use plexspaces_proto::v1::actor::ActorConfig;
-    /// # async fn example() -> Result<(), String> {
+    /// # async fn example() -> Result<(), plexspaces_node::grpc_client::RemoteClientError> {
     /// let mut client = RemoteActorClient::connect("http://localhost:8000").await?;
     ///
     /// let actor_ref = client
@@ -230,7 +275,7 @@ impl RemoteActorClient {
         init_args: std::collections::HashMap<String, String>,
         config: Option<plexspaces_proto::v1::actor::ActorConfig>,
         labels: std::collections::HashMap<String, String>,
-    ) -> Result<plexspaces_service_traits::ActorRef, String> {
+    ) -> Result<plexspaces_service_traits::SpawnedActorRef, RemoteClientError> {
         let spec = ActorSpawnSpec {
             identity: Some(ActorIdentity {
                 name: String::new(),
@@ -258,11 +303,11 @@ impl RemoteActorClient {
             .client
             .spawn_actor(self.authorize(request))
             .await
-            .map_err(|e| format!("spawn_actor failed: {}", e.message()))?;
+            .map_err(RemoteClientError::rpc("spawn_actor"))?;
 
         let resp: SpawnActorResponse = response.into_inner();
-        let actor_ref = plexspaces_service_traits::ActorRef::new(resp.actor_ref.into())
-            .map_err(|e| format!("Failed to create ActorRef: {}", e))?;
+        let actor_ref = plexspaces_service_traits::SpawnedActorRef::new(resp.actor_ref.into())
+            .map_err(|e| RemoteClientError::InvalidActorRef(e.to_string()))?;
 
         Ok(actor_ref)
     }
@@ -276,7 +321,7 @@ impl RemoteActorClient {
         actor_id: &str,
         supervisor_id: &str,
         supervisor_callback: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, RemoteClientError> {
         let mut req = Request::new(MonitorActorRequest {
             request_id: ulid::Ulid::new().to_string(),
             actor_id: actor_id.to_string(),
@@ -288,7 +333,7 @@ impl RemoteActorClient {
             .client
             .monitor_actor(self.authorize(req))
             .await
-            .map_err(|e| format!("monitor_actor failed: {}", e.message()))?;
+            .map_err(RemoteClientError::rpc("monitor_actor"))?;
 
         Ok(resp.into_inner().monitor_ref)
     }
@@ -300,7 +345,7 @@ impl RemoteActorClient {
         actor_id: &str,
         supervisor_id: &str,
         monitor_ref: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), RemoteClientError> {
         let mut req = Request::new(DemonitorActorRequest {
             request_id: ulid::Ulid::new().to_string(),
             actor_id: actor_id.to_string(),
@@ -311,7 +356,7 @@ impl RemoteActorClient {
         self.client
             .demonitor_actor(self.authorize(req))
             .await
-            .map_err(|e| format!("demonitor_actor failed: {}", e.message()))?;
+            .map_err(RemoteClientError::rpc("demonitor_actor"))?;
         Ok(())
     }
 
@@ -321,7 +366,7 @@ impl RemoteActorClient {
         ctx: &RequestContext,
         actor_id: &str,
         linked_actor_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), RemoteClientError> {
         let mut req = Request::new(LinkActorRequest {
             request_id: ulid::Ulid::new().to_string(),
             actor_id: actor_id.to_string(),
@@ -331,7 +376,7 @@ impl RemoteActorClient {
         self.client
             .link_actor(self.authorize(req))
             .await
-            .map_err(|e| format!("link_actor failed: {}", e.message()))?;
+            .map_err(RemoteClientError::rpc("link_actor"))?;
 
         Ok(())
     }
@@ -342,7 +387,7 @@ impl RemoteActorClient {
         ctx: &RequestContext,
         actor_id: &str,
         linked_actor_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), RemoteClientError> {
         let mut req = Request::new(UnlinkActorRequest {
             request_id: ulid::Ulid::new().to_string(),
             actor_id: actor_id.to_string(),
@@ -352,7 +397,7 @@ impl RemoteActorClient {
         self.client
             .unlink_actor(self.authorize(req))
             .await
-            .map_err(|e| format!("unlink_actor failed: {}", e.message()))?;
+            .map_err(RemoteClientError::rpc("unlink_actor"))?;
 
         Ok(())
     }
@@ -376,6 +421,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn an_unreachable_node_is_reported_as_unavailable() {
+        // Channels connect lazily, so the first call reports the failure.
+        let mut client = RemoteActorClient::connect("http://127.0.0.1:1").await.unwrap();
+        let message = ProtoMessage { receiver_id: "nobody".into(), ..Default::default() };
+
+        let error = client.send_message(message).await.unwrap_err();
+
+        assert_eq!(error.code(), Some(tonic::Code::Unavailable), "{error}");
+    }
 
     #[tokio::test]
     async fn a_configured_user_token_is_sent_as_a_bearer_authorization() {

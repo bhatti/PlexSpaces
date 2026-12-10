@@ -88,7 +88,7 @@ async fn test_actor_registration() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // Should find local actor via ActorRegistry
     assert!(actor_registry.lookup_actor(&empty_scope(), actor_ref.id()).await.is_some());
@@ -161,7 +161,7 @@ async fn test_actor_unregistration() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // Update actor registration with config (idempotent - actor already registered)
     let actor_registry = get_actor_registry(&node).await;
@@ -180,7 +180,7 @@ async fn test_actor_unregistration() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
     // Test code - looking up test actors
     // This is test code, so node.service_locator().request_context_for_system_operations().await is acceptable for test operations
@@ -247,7 +247,7 @@ async fn test_duplicate_actor_registration() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     // Second registration should also succeed (idempotent - safe to call multiple times)
@@ -269,7 +269,7 @@ async fn test_duplicate_actor_registration() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 }
 
@@ -324,7 +324,7 @@ async fn test_route_message_local() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // Send message via ActorRef directly to local mailbox
     let message = Message {
@@ -382,7 +382,6 @@ async fn test_route_message_actor_not_found() {
         }
         Err(e) => Err(e),
     };
-    assert!(result.is_err());
     match result {
         Err(NodeError::ActorNotFound(_)) => {} // Expected
         _ => panic!("Expected ActorNotFound error, got: {:?}", result),

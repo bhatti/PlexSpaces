@@ -30,8 +30,9 @@
 //!   (this gRPC service and, through `ServiceLinkAccess`, the dashboard) sees.
 //! - Every reader but the system scope gets a [`ServiceLinkView`], never the stored link.
 
-use plexspaces_actor::InitializableServiceLocator;
-use plexspaces_common::{RequestContext, RequestContextExt, MAX_PAGE_SIZE};
+use crate::service_locator::ServiceLocatorImpl;
+use plexspaces_actor::ServiceLocator as _;
+use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::node::v1::{
     service_link_service_server::ServiceLinkService, AddServiceLinkRequest, AddServiceLinkResponse,
     GetServiceLinkRequest, GetServiceLinkResponse, ListServiceLinksRequest,
@@ -45,17 +46,26 @@ use tonic::{Request, Response, Status};
 /// gRPC implementation of ServiceLinkService.
 #[derive(Clone)]
 pub struct ServiceLinkServiceImpl {
-    service_locator: Arc<dyn InitializableServiceLocator>,
+    service_locator: Arc<ServiceLocatorImpl>,
     /// Live catalog of service links (may differ from RuntimeConfig if changed at runtime).
     links: Arc<RwLock<HashMap<String, ServiceLinkConfig>>>,
+    /// Held from the catalog change to the client rebuild's end, so two changes cannot register
+    /// clients out of order. Rejected: a version stamp (the locator would need to know it).
+    change: Arc<tokio::sync::Mutex<()>>,
 }
+
+/// Catalog bounds against a runaway caller. Seeded config links count: a config over the
+/// limit accepts replacements only.
+const MAX_LINKS: usize = 1_000;
+const MAX_LINK_NAME_BYTES: usize = 255;
+const MAX_LINK_URL_BYTES: usize = 2_048;
 
 impl ServiceLinkServiceImpl {
     /// Create a new ServiceLinkServiceImpl.
     ///
     /// Seeds the in-memory link catalog from `RuntimeConfig.service_links` if a
     /// RuntimeConfig is already registered in the ServiceLocator.
-    pub async fn new(service_locator: Arc<dyn InitializableServiceLocator>) -> Self {
+    pub async fn new(service_locator: Arc<ServiceLocatorImpl>) -> Self {
         let mut initial: HashMap<String, ServiceLinkConfig> = HashMap::new();
         if let Some(rc) = service_locator.get_runtime_config().await {
             for link in rc.service_links {
@@ -67,6 +77,7 @@ impl ServiceLinkServiceImpl {
         Self {
             service_locator,
             links: Arc::new(RwLock::new(initial)),
+            change: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -82,7 +93,9 @@ impl ServiceLinkServiceImpl {
         };
         if links.is_empty() {
             // Unregister the stale client so callers get "unavailable" on the next call.
-            self.service_locator.unregister_outbound_http_client().await;
+            if let Some(clients) = self.service_locator.get_clients_manager().await {
+                clients.unregister_outbound_http_client().await;
+            }
             return;
         }
         let runtime = RuntimeConfig {
@@ -91,10 +104,13 @@ impl ServiceLinkServiceImpl {
         };
         match plexspaces_http_client::ResilientOutboundHttpClient::from_runtime_config(&runtime) {
             Ok(client) if !client.is_empty() => {
-                self.service_locator
-                    .register_outbound_http_client(Arc::new(client))
-                    .await;
-                tracing::info!("ServiceLinkService: rebuilt OutboundHttpClient");
+                match self.service_locator.get_clients_manager().await {
+                    Some(clients) => {
+                        clients.register_outbound_http_client(Arc::new(client)).await;
+                        tracing::info!("ServiceLinkService: rebuilt OutboundHttpClient");
+                    }
+                    None => tracing::warn!("ServiceLinkService: no ClientsManager to hold the rebuilt client"),
+                }
             }
             Ok(_) => {
                 tracing::warn!("ServiceLinkService: rebuilt client is empty (no HTTP links)");
@@ -278,12 +294,24 @@ impl ServiceLinkService for ServiceLinkServiceImpl {
         if link.base_url.trim().is_empty() {
             return Err(Status::invalid_argument("link.base_url must not be empty"));
         }
+        if link.name.len() > MAX_LINK_NAME_BYTES || link.base_url.len() > MAX_LINK_URL_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "link.name is at most {MAX_LINK_NAME_BYTES} bytes and link.base_url at most \
+                 {MAX_LINK_URL_BYTES}"
+            )));
+        }
         // Readers below the system scope are shown the base_url, so it holds no credential; the
         // link is stored in the canonical form of the URL that was judged.
         link.base_url = plexspaces_common::canonical_service_link_base_url(&link.base_url)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let _change = self.change.lock().await;
         {
             let mut guard = self.links.write().await;
+            if !guard.contains_key(&link.name) && guard.len() >= MAX_LINKS {
+                return Err(Status::resource_exhausted(format!(
+                    "a node holds at most {MAX_LINKS} service links"
+                )));
+            }
             guard.insert(link.name.clone(), link.clone());
         }
         self.rebuild_client().await;
@@ -304,6 +332,7 @@ impl ServiceLinkService for ServiceLinkServiceImpl {
         if name.is_empty() {
             return Err(Status::invalid_argument("name must not be empty"));
         }
+        let _change = self.change.lock().await;
         let removed = {
             let mut guard = self.links.write().await;
             guard.remove(&name).is_some()
@@ -353,14 +382,10 @@ impl ServiceLinkService for ServiceLinkServiceImpl {
         let req = request.into_inner();
         let all = self.visible_links(&ctx).await;
 
-        // Decision: a page size that is zero, negative or above the cap is the cap, so no request
-        // can ask for an unbounded page (a caller that wants every link follows the tokens).
-        // Rejected alternative: treating 0 as "all" (an unbounded answer is the one thing a
-        // paged list must not have).
-        let page_size = usize::try_from(req.page_size)
-            .ok()
-            .filter(|size| *size > 0)
-            .map_or(MAX_PAGE_SIZE, |size| size.min(MAX_PAGE_SIZE));
+        // Decision: the common page rule (docs/detailed-design.md "Page size"); a caller that wants
+        // every link follows the tokens. Rejected: a per-endpoint default of the cap.
+        let page_size = plexspaces_common::clamp_page_size(req.page_size)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let start = if req.page_token.is_empty() {
             0usize
         } else {
@@ -403,9 +428,25 @@ mod tests {
 
     /// A locator whose authentication switch is frozen off, as the node freezes it at startup, so
     /// no test depends on (or changes) the process environment.
-    fn make_service_locator() -> Arc<dyn InitializableServiceLocator> {
+    async fn make_service_locator() -> Arc<ServiceLocatorImpl> {
         let locator = crate::service_locator::ServiceLocatorImpl::new();
         locator.freeze_auth_disabled(true).unwrap();
+        let objects = plexspaces_actor::in_memory_object_registry().await;
+        let nodes = Arc::new(crate::node_registry::NodeRegistry::new(
+            objects.clone(),
+            "test-node".to_string(),
+            String::new(),
+            crate::node_registry::NodeRegistryRuntimeConfig::default(),
+            None,
+            Arc::new(plexspaces_common::SystemClock),
+        ));
+        locator
+            .register_clients_manager(Arc::new(plexspaces_actor::ClientsManager::new(
+                objects,
+                nodes,
+                Arc::new(plexspaces_actor::GrpcConnectionManager::new(None)),
+            )))
+            .await;
         Arc::new(locator)
     }
 
@@ -679,7 +720,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_base_url_with_credentials_is_refused_and_stores_nothing() {
-        let svc = ServiceLinkServiceImpl::new(make_service_locator()).await;
+        let svc = ServiceLinkServiceImpl::new(make_service_locator().await).await;
         let refused = [
             "https://user:pw@api.example.com",
             "https://api.example.com/v1?key=1",
@@ -713,7 +754,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_add_and_get_service_link() {
-        let sl = make_service_locator();
+        let sl = make_service_locator().await;
         let svc = ServiceLinkServiceImpl::new(sl).await;
 
         let req = authed_request(AddServiceLinkRequest {
@@ -736,7 +777,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_link_is_stored_and_answered_in_the_canonical_form_of_its_url() {
-        let svc = ServiceLinkServiceImpl::new(make_service_locator()).await;
+        let svc = ServiceLinkServiceImpl::new(make_service_locator().await).await;
         let added = svc
             .add_service_link(authed_request(AddServiceLinkRequest {
                 link: Some(ServiceLinkConfig {
@@ -775,7 +816,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_list_page_is_never_larger_than_the_cap_whatever_size_is_asked() {
+    async fn a_list_page_follows_the_common_rule_and_a_negative_size_is_refused() {
+        use plexspaces_common::MAX_PAGE_SIZE;
         let locator = crate::service_locator::ServiceLocatorImpl::new();
         locator.freeze_auth_disabled(true).unwrap();
         let links = (0..MAX_PAGE_SIZE + 5)
@@ -785,24 +827,27 @@ mod tests {
             .register_runtime_config(RuntimeConfig { service_links: links, ..Default::default() })
             .await;
         let svc = ServiceLinkServiceImpl::new(Arc::new(locator)).await;
+        let list = |asked| {
+            svc.list_service_links(authed_request(ListServiceLinksRequest {
+                page_size: asked,
+                ..Default::default()
+            }))
+        };
 
-        for asked in [0, -5, 5000, i32::MAX] {
-            let page = svc
-                .list_service_links(authed_request(ListServiceLinksRequest {
-                    page_size: asked,
-                    ..Default::default()
-                }))
-                .await
-                .unwrap()
-                .into_inner();
-            assert_eq!(page.links.len(), MAX_PAGE_SIZE, "page_size {asked}");
+        for (asked, expected) in
+            [(0, plexspaces_common::DEFAULT_PAGE_SIZE), (5000, MAX_PAGE_SIZE), (i32::MAX, MAX_PAGE_SIZE)]
+        {
+            let page = list(asked).await.unwrap().into_inner();
+            assert_eq!(page.links.len(), expected, "page_size {asked}");
             assert!(!page.next_page_token.is_empty(), "page_size {asked}: more pages follow");
         }
+        let refused = list(-5).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]
     async fn test_remove_service_link() {
-        let sl = make_service_locator();
+        let sl = make_service_locator().await;
         let svc = ServiceLinkServiceImpl::new(sl).await;
 
         svc.add_service_link(authed_request(AddServiceLinkRequest {
@@ -830,7 +875,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remove_unregisters_client_when_catalog_empty() {
-        let sl = make_service_locator();
+        let sl = make_service_locator().await;
         let svc = ServiceLinkServiceImpl::new(sl.clone()).await;
 
         // Add a link so a client gets registered
@@ -840,7 +885,7 @@ mod tests {
         }))
         .await
         .unwrap();
-        assert!(sl.get_outbound_http_client().await.is_some());
+        assert!(sl.get_clients_manager().await.unwrap().outbound_http_client().await.is_some());
 
         // Remove it — client must be unregistered
         svc.remove_service_link(authed_request(RemoveServiceLinkRequest {
@@ -849,12 +894,12 @@ mod tests {
         }))
         .await
         .unwrap();
-        assert!(sl.get_outbound_http_client().await.is_none());
+        assert!(sl.get_clients_manager().await.unwrap().outbound_http_client().await.is_none());
     }
 
     #[tokio::test]
     async fn test_remove_nonexistent_returns_not_found() {
-        let sl = make_service_locator();
+        let sl = make_service_locator().await;
         let svc = ServiceLinkServiceImpl::new(sl).await;
         let err = svc
             .remove_service_link(authed_request(RemoveServiceLinkRequest {
@@ -868,7 +913,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_service_links() {
-        let sl = make_service_locator();
+        let sl = make_service_locator().await;
         let svc = ServiceLinkServiceImpl::new(sl).await;
 
         for name in &["svc-z", "svc-a", "svc-m"] {
@@ -898,7 +943,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_pagination() {
-        let sl = make_service_locator();
+        let sl = make_service_locator().await;
         let svc = ServiceLinkServiceImpl::new(sl).await;
 
         for name in &["alpha", "beta", "gamma", "delta", "epsilon"] {
@@ -940,7 +985,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_add_invalid_link_missing_name() {
-        let sl = make_service_locator();
+        let sl = make_service_locator().await;
         let svc = ServiceLinkServiceImpl::new(sl).await;
         let err = svc
             .add_service_link(authed_request(AddServiceLinkRequest {
@@ -957,8 +1002,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_link_name_or_url_over_the_bound_is_refused() {
+        let svc = ServiceLinkServiceImpl::new(make_service_locator().await).await;
+        for (name, base_url) in [
+            ("n".repeat(MAX_LINK_NAME_BYTES + 1), "http://example.com".to_string()),
+            ("ok".to_string(), format!("http://example.com/{}", "p".repeat(MAX_LINK_URL_BYTES))),
+        ] {
+            let err = svc
+                .add_service_link(authed_request(AddServiceLinkRequest {
+                    link: Some(ServiceLinkConfig { name, base_url, ..Default::default() }),
+                    request_id: ulid::Ulid::new().to_string(),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_catalog_refuses_a_new_link_but_still_replaces_an_existing_one() {
+        let svc = ServiceLinkServiceImpl::new(make_service_locator().await).await;
+        {
+            let mut links = svc.links.write().await;
+            for i in 0..MAX_LINKS {
+                links.insert(format!("l{i}"), ServiceLinkConfig { name: format!("l{i}"), ..Default::default() });
+            }
+        }
+        let add = |name: &str| {
+            authed_request(AddServiceLinkRequest {
+                link: Some(ServiceLinkConfig {
+                    name: name.to_string(),
+                    base_url: "http://example.com".to_string(),
+                    ..Default::default()
+                }),
+                request_id: ulid::Ulid::new().to_string(),
+            })
+        };
+
+        let refused = svc.add_service_link(add("one-too-many")).await.unwrap_err();
+        let replaced = svc.add_service_link(add("l0")).await;
+
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+        assert!(replaced.is_ok(), "{replaced:?}");
+    }
+
+    #[tokio::test]
+    async fn a_link_change_waits_while_another_change_holds_the_lock() {
+        let svc = ServiceLinkServiceImpl::new(make_service_locator().await).await;
+        let held = svc.change.lock().await;
+        let add = tokio::spawn({
+            let svc = svc.clone();
+            async move {
+                svc.add_service_link(authed_request(AddServiceLinkRequest {
+                    link: Some(ServiceLinkConfig {
+                        name: "waits".to_string(),
+                        base_url: "http://example.com".to_string(),
+                        ..Default::default()
+                    }),
+                    request_id: ulid::Ulid::new().to_string(),
+                }))
+                .await
+            }
+        });
+
+        // Everything the add does before the lock is non-blocking, so this many turns is ample.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!add.is_finished(), "the add must wait for the change lock");
+        assert!(svc.links.read().await.is_empty(), "and must not touch the catalog before it");
+
+        drop(held);
+        add.await.unwrap().unwrap();
+        assert!(svc.links.read().await.contains_key("waits"));
+    }
+
+    #[tokio::test]
     async fn test_add_invalid_link_missing_base_url() {
-        let sl = make_service_locator();
+        let sl = make_service_locator().await;
         let svc = ServiceLinkServiceImpl::new(sl).await;
         let err = svc
             .add_service_link(authed_request(AddServiceLinkRequest {
@@ -976,7 +1097,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_add_no_link_returns_invalid_argument() {
-        let sl = make_service_locator();
+        let sl = make_service_locator().await;
         let svc = ServiceLinkServiceImpl::new(sl).await;
         let err = svc
             .add_service_link(authed_request(AddServiceLinkRequest {

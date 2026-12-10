@@ -8,14 +8,14 @@
 
 use std::sync::Arc;
 
-use plexspaces_actor::InitializableServiceLocator;
+use crate::service_locator::ServiceLocatorImpl;
 
 /// Pushes `runtime` and optional `security` from `release_spec` into the service locator.
 ///
 /// Node startup calls this after release spec is available so downstream services read config
 /// only from the locator, not by reaching back into node-owned state.
 pub async fn register_runtime_and_security_from_release(
-    service_locator: Arc<dyn InitializableServiceLocator + Send + Sync>,
+    service_locator: Arc<ServiceLocatorImpl>,
     release_spec: &plexspaces_proto::node::v1::ReleaseSpec,
 ) {
     if let Some(ref runtime) = release_spec.runtime {

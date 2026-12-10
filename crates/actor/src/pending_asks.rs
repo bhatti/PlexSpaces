@@ -35,6 +35,7 @@ use std::env;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use plexspaces_proto::common::v1::Message;
 // Tokio's instant follows paused test time, which std's does not.
@@ -54,10 +55,17 @@ const GC_INTERVAL: Duration = Duration::from_secs(5);
 /// arrive or entries expire, so one tenant cannot grow the table without bound.
 pub const MAX_PENDING_ASKS_PER_TENANT: usize = 10_000;
 
-/// The tenant already has [`MAX_PENDING_ASKS_PER_TENANT`] asks in flight.
+/// Why [`PendingAsks::register`] refused an ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("at most {MAX_PENDING_ASKS_PER_TENANT} asks may be in flight per tenant")]
-pub struct TooManyPendingAsks;
+pub enum RegisterError {
+    /// The tenant already has [`MAX_PENDING_ASKS_PER_TENANT`] asks in flight.
+    #[error("at most {MAX_PENDING_ASKS_PER_TENANT} asks may be in flight per tenant")]
+    TooManyPending,
+    /// An ask with this id is in flight. Refused, not replaced: the replaced waiter would be
+    /// told the actor stopped. Surfaces as `InvalidOperation` (INVALID_ARGUMENT).
+    #[error("the correlation id is already in flight")]
+    DuplicateCorrelationId,
+}
 
 /// The default ask timeout from the raw value of [`ASK_TIMEOUT_ENV`]: milliseconds, or 30
 /// seconds when the value is absent or not a number. Kept free of the process environment so
@@ -117,34 +125,43 @@ impl PendingAsks {
     /// tenant, the only one whose reply resolves the ask.
     ///
     /// # Errors
-    /// [`TooManyPendingAsks`] when the tenant already has [`MAX_PENDING_ASKS_PER_TENANT`] asks in
-    /// flight.
+    /// [`RegisterError::TooManyPending`] when the tenant already has
+    /// [`MAX_PENDING_ASKS_PER_TENANT`] asks in flight; [`RegisterError::DuplicateCorrelationId`]
+    /// when the id is in flight.
     pub fn register(
         &self,
         correlation_id: String,
         tenant_id: &str,
         timeout: Duration,
-    ) -> Result<oneshot::Receiver<Message>, TooManyPendingAsks> {
-        {
+    ) -> Result<oneshot::Receiver<Message>, RegisterError> {
+        // The tenant slot is taken first and the entry inserted second, so a concurrent sweep
+        // that finds the entry always finds its slot counted (the reverse order let a zero
+        // timeout be swept before its count existed and left the counter one too high). The two
+        // maps are never locked together.
+        let over_cap = {
             let mut in_flight = self.per_tenant.entry(tenant_id.to_string()).or_insert(0);
-            if *in_flight >= MAX_PENDING_ASKS_PER_TENANT {
-                return Err(TooManyPendingAsks);
+            let over = *in_flight >= MAX_PENDING_ASKS_PER_TENANT;
+            if !over {
+                *in_flight += 1;
             }
-            *in_flight += 1;
+            over
+        };
+        if over_cap {
+            return Err(RegisterError::TooManyPending);
         }
         let (tx, rx) = oneshot::channel();
-        let expires_at = Instant::now() + timeout;
-        let replaced = self.entries.insert(
-            correlation_id,
-            PendingAskEntry {
-                tenant_id: tenant_id.to_string(),
-                tx,
-                expires_at,
-            },
-        );
-        // A repeated correlation id replaces its entry, which must not count twice.
-        if let Some(replaced) = replaced {
-            self.release(&replaced.tenant_id, 1);
+        match self.entries.entry(correlation_id) {
+            Entry::Occupied(_) => {
+                self.release(tenant_id, 1);
+                return Err(RegisterError::DuplicateCorrelationId);
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(PendingAskEntry {
+                    tenant_id: tenant_id.to_string(),
+                    tx,
+                    expires_at: Instant::now() + timeout,
+                });
+            }
         }
         Ok(rx)
     }
@@ -180,6 +197,20 @@ impl PendingAsks {
         if let Some((_, entry)) = self.entries.remove(correlation_id) {
             self.release(&entry.tenant_id, 1);
         }
+    }
+
+    /// Fail an in-flight ask whose request the tenant `tenant_id` is handling: like
+    /// [`resolve`](Self::resolve) it only touches an ask of that tenant, so a message that names
+    /// another tenant's correlation id cannot cancel that ask. Returns whether it was failed.
+    pub fn cancel_for_tenant(&self, correlation_id: &str, tenant_id: &str) -> bool {
+        let Some((_, entry)) = self
+            .entries
+            .remove_if(correlation_id, |_, entry| entry.tenant_id == tenant_id)
+        else {
+            return false;
+        };
+        self.release(&entry.tenant_id, 1);
+        true
     }
 
     /// Remove all entries whose deadline has passed.
@@ -321,6 +352,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_correlation_id_in_flight_is_refused_and_the_first_ask_is_untouched() {
+        let pa = PendingAsks::new(Duration::from_secs(5));
+        let rx = pa.register("corr-d".to_string(), "t1", Duration::from_secs(5)).unwrap();
+
+        let second = pa.register("corr-d".to_string(), "t2", Duration::from_secs(5));
+
+        assert_eq!(second.unwrap_err(), RegisterError::DuplicateCorrelationId);
+        assert_eq!(pa.len(), 1);
+        assert!(pa.resolve("corr-d", "t1", make_reply("corr-d")));
+        assert_eq!(rx.await.expect("the first ask still gets its reply").correlation_id, "corr-d");
+    }
+
+    #[tokio::test]
     async fn resolve_is_idempotent_for_same_key() {
         // Second resolve on the same key returns false (entry already removed).
         let pa = PendingAsks::new(Duration::from_secs(5));
@@ -336,7 +380,7 @@ mod tests {
 
         assert!(!pa.resolve("corr-t", "t2", make_reply("corr-t")), "forged reply");
         assert_eq!(pa.len(), 1, "the ask is still waiting");
-        assert!(rx.try_recv().is_err());
+        assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
 
         assert!(pa.resolve("corr-t", "t1", make_reply("corr-t")));
         assert_eq!(rx.await.expect("reply").correlation_id, "corr-t");
@@ -352,7 +396,7 @@ mod tests {
 
         assert_eq!(
             pa.register("one-more".to_string(), "greedy", Duration::from_secs(60)).unwrap_err(),
-            TooManyPendingAsks
+            RegisterError::TooManyPending
         );
         assert!(pa.register("other".to_string(), "modest", Duration::from_secs(60)).is_ok());
 
@@ -361,7 +405,10 @@ mod tests {
         pa.cancel("c1");
         assert!(pa.register("again-1".to_string(), "greedy", Duration::ZERO).is_ok());
         assert!(pa.register("again-2".to_string(), "greedy", Duration::from_secs(60)).is_ok());
-        assert!(pa.register("again-3".to_string(), "greedy", Duration::from_secs(60)).is_err());
+        assert_eq!(
+            pa.register("again-3".to_string(), "greedy", Duration::from_secs(60)).unwrap_err(),
+            RegisterError::TooManyPending
+        );
         assert_eq!(pa.sweep_expired(), 1);
         assert!(pa.register("again-4".to_string(), "greedy", Duration::from_secs(60)).is_ok());
         drop(held);

@@ -11,7 +11,7 @@
 // ## Usage
 // ```rust,ignore
 // // In actor init():
-// let http = ServiceHttpClient::from_locator(ctx.service_locator.clone(), "payments-api").await?;
+// let http = ServiceHttpClient::from_context(ctx, "payments-api").await?;
 //
 // // GET JSON:
 // let balance: serde_json::Value = http.get_json("/v1/balance?account=123").await?;
@@ -22,7 +22,8 @@
 
 #[cfg(feature = "native")]
 use plexspaces_actor::{
-    OutboundHttpClient, OutboundHttpRequest, OutboundHttpResponse, ServiceLocator,
+    OutboundHttpClient, OutboundHttpClientError, OutboundHttpRequest, OutboundHttpResponse,
+    ServiceLocator,
 };
 #[cfg(feature = "native")]
 use serde::{de::DeserializeOwned, Serialize};
@@ -39,6 +40,10 @@ pub enum ServiceHttpClientError {
     /// The outbound HTTP client is not registered (no service_links in RuntimeConfig).
     #[error("outbound HTTP client not available (no service_links configured)")]
     ClientNotAvailable,
+
+    /// The link's `allowed_tenants` does not include the calling tenant.
+    #[error("tenant '{tenant_id}' may not use service link '{link}'")]
+    TenantNotAllowed { link: String, tenant_id: String },
 
     /// The HTTP request failed (network, circuit open, timeout).
     #[error("HTTP request to link '{link}' failed: {message}")]
@@ -74,12 +79,14 @@ pub enum ServiceHttpClientError {
 ///
 /// ## Example
 /// ```rust,ignore
-/// let http = ServiceHttpClient::from_locator(service_locator, "my-api").await?;
+/// let http = ServiceHttpClient::from_locator(service_locator, "tenant-id", "my-api").await?;
 /// let data: serde_json::Value = http.get_json("/v1/items").await?;
 /// ```
 #[cfg(feature = "native")]
 pub struct ServiceHttpClient {
     link_name: String,
+    /// The caller's tenant; the link's `allowed_tenants` is checked against it on every call.
+    tenant_id: String,
     client: Arc<dyn OutboundHttpClient>,
 }
 
@@ -89,28 +96,34 @@ impl ServiceHttpClient {
     ///
     /// Returns `Err(ServiceHttpClientError::ClientNotAvailable)` if no outbound HTTP client
     /// is registered (i.e., `RuntimeConfig.service_links` is empty).
+    ///
+    /// `tenant_id` is the calling tenant: the link's `allowed_tenants` applies to it.
     pub async fn from_locator(
         service_locator: Arc<dyn ServiceLocator>,
+        tenant_id: impl Into<String>,
         link_name: impl Into<String>,
     ) -> Result<Self, ServiceHttpClientError> {
-        let client = service_locator
-            .get_outbound_http_client()
-            .await
-            .ok_or(ServiceHttpClientError::ClientNotAvailable)?;
+        let client = match service_locator.get_clients_manager().await {
+            Some(clients) => clients.outbound_http_client().await,
+            None => None,
+        }
+        .ok_or(ServiceHttpClientError::ClientNotAvailable)?;
         Ok(Self {
             link_name: link_name.into(),
+            tenant_id: tenant_id.into(),
             client,
         })
     }
 
     /// Build a client from an `ActorContext`, resolving the outbound HTTP client by link name.
     ///
-    /// Convenience wrapper around `from_locator` that uses `ctx.service_locator`.
+    /// Convenience wrapper around `from_locator` that uses `ctx.service_locator` and the
+    /// actor's own tenant.
     pub async fn from_context(
         ctx: &plexspaces_actor::ActorContext,
         link_name: impl Into<String>,
     ) -> Result<Self, ServiceHttpClientError> {
-        Self::from_locator(ctx.service_locator.clone(), link_name).await
+        Self::from_locator(ctx.service_locator.clone(), ctx.tenant_id.clone(), link_name).await
     }
 
     /// GET JSON from the service link.
@@ -234,11 +247,16 @@ impl ServiceHttpClient {
         req: OutboundHttpRequest,
     ) -> Result<OutboundHttpResponse, ServiceHttpClientError> {
         self.client
-            .execute(&self.link_name, req)
+            .execute_for_tenant(&self.link_name, &self.tenant_id, req)
             .await
-            .map_err(|e| ServiceHttpClientError::RequestFailed {
-                link: self.link_name.clone(),
-                message: e.to_string(),
+            .map_err(|e| match e {
+                OutboundHttpClientError::TenantNotAllowed { link, tenant_id } => {
+                    ServiceHttpClientError::TenantNotAllowed { link, tenant_id }
+                }
+                other => ServiceHttpClientError::RequestFailed {
+                    link: self.link_name.clone(),
+                    message: other.to_string(),
+                },
             })
             .and_then(|resp| {
                 if resp.status >= 200 && resp.status < 300 {
@@ -279,6 +297,8 @@ mod tests {
     /// Mock HTTP client for testing.
     struct MockHttpClient {
         response: OutboundHttpResponse,
+        /// The only tenant the link allows; `None` allows every tenant.
+        only_tenant: Option<&'static str>,
     }
 
     #[async_trait]
@@ -291,13 +311,22 @@ mod tests {
             Ok(self.response.clone())
         }
 
-        fn link_allows_tenant(&self, _link_name: &str, _tenant_id: &str) -> bool {
-            true
+        async fn link_allows_tenant(&self, _link_name: &str, tenant_id: &str) -> bool {
+            self.only_tenant.map_or(true, |only| only == tenant_id)
         }
     }
 
     fn mock_client(status: u16, body: &str) -> Arc<dyn OutboundHttpClient> {
+        mock_client_for(status, body, None)
+    }
+
+    fn mock_client_for(
+        status: u16,
+        body: &str,
+        only_tenant: Option<&'static str>,
+    ) -> Arc<dyn OutboundHttpClient> {
         Arc::new(MockHttpClient {
+            only_tenant,
             response: OutboundHttpResponse {
                 request_id: String::new(),
                 status: status as u32,
@@ -313,7 +342,20 @@ mod tests {
     fn make_client(link_name: &str, http_client: Arc<dyn OutboundHttpClient>) -> ServiceHttpClient {
         ServiceHttpClient {
             link_name: link_name.to_string(),
+            tenant_id: "t1".to_string(),
             client: http_client,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_that_excludes_the_callers_tenant_is_refused() {
+        let client = make_client("acme-only", mock_client_for(200, "{}", Some("acme")));
+
+        match client.get_json::<serde_json::Value>("/v1/items").await {
+            Err(ServiceHttpClientError::TenantNotAllowed { link, tenant_id }) => {
+                assert_eq!((link.as_str(), tenant_id.as_str()), ("acme-only", "t1"));
+            }
+            other => panic!("expected TenantNotAllowed, got {other:?}"),
         }
     }
 

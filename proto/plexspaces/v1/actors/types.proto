@@ -13,10 +13,10 @@ package plexspaces.actor.v1;
 
 import "buf/validate/validate.proto";
 import "google/protobuf/timestamp.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/actors/actor_runtime;plexspaces_actor_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/actors/actor_runtime;plexspaces_actor_v1";
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.actor.v1";
 
@@ -129,6 +129,8 @@ enum ActorErrorCode {
   ACTOR_ERROR_BEHAVIOR_ERROR = 8;
   ACTOR_ERROR_JOURNAL_ERROR = 9;
   ACTOR_ERROR_PLACEMENT_CONFLICT = 10; // Unique placement violated - actor already active elsewhere
+  ACTOR_ERROR_LIMIT_REACHED = 11; // The tenant's actor cap refused a new actor
+  ACTOR_ERROR_CLASS_NOT_REGISTERED = 12; // No behavior class of that name is registered in the scope
 }
 
 enum BehaviorErrorCode {
@@ -155,6 +157,15 @@ enum SupervisorErrorCode {
   SUPERVISOR_ERROR_CHILD_NOT_FOUND = 3;
   SUPERVISOR_ERROR_SHUTDOWN_TIMEOUT = 4;
   SUPERVISOR_ERROR_CONFIG_ERROR = 5;
+  // A task that stops part of the supervision tree panicked, was cancelled or could not be
+  // locked by its deadline; the other children were still stopped.
+  SUPERVISOR_ERROR_SHUTDOWN_TASK_FAILED = 6;
+  // A facet declared on a child could not be created or attached; the child was not started
+  // (or its replacement was not), so it never runs without a facet it declared.
+  SUPERVISOR_ERROR_FACET_FAILED = 7;
+  // The child names a behavior class that is not registered in the application scope; fix the
+  // spec or register the class, a retry cannot succeed.
+  SUPERVISOR_ERROR_CLASS_NOT_REGISTERED = 8;
 }
 
 enum GenServerErrorCode {
@@ -202,4 +213,12 @@ enum PoolServiceErrorCode {
   POOL_SERVICE_ERROR_POOL_DRAINING = 5;
   POOL_SERVICE_ERROR_INVALID_CONFIG = 6;
   POOL_SERVICE_ERROR_ACTOR_ERROR = 7;
+  // A checkin that does not match the checkout it claims (unknown checkout, other actor).
+  POOL_SERVICE_ERROR_INVALID_CHECKOUT = 8;
+  // The scope already holds its configured maximum of pools or workers.
+  POOL_SERVICE_ERROR_QUOTA_EXCEEDED = 9;
+  // A pool of that name already exists in the scope.
+  POOL_SERVICE_ERROR_POOL_ALREADY_EXISTS = 10;
+  // The pool has workers checked out and the delete did not force.
+  POOL_SERVICE_ERROR_POOL_BUSY = 11;
 }

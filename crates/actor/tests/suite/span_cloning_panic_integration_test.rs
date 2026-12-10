@@ -149,7 +149,6 @@ async fn test_span_cloning_panic_reproduction() {
     match result {
         Ok(_) => {
             // Actor completed successfully - no panic occurred
-            println!("✅ Actor completed successfully without panic");
         }
         Err(_) => {
             panic!("Actor task did not complete within timeout - may have panicked");
@@ -237,8 +236,4 @@ async fn test_span_cloning_panic_reproduction_concurrent() {
         }
     }
 
-    println!(
-        "✅ All {} actors completed successfully without panic",
-        num_actors
-    );
 }

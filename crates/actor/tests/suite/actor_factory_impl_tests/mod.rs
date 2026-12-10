@@ -122,27 +122,38 @@ impl ActorTrait for InitReadsActorIdBehavior {
 
 /// Helper to create a test ServiceLocator with all required services
 pub(super) async fn create_test_service_locator() -> Arc<dyn plexspaces_actor::ServiceLocator> {
-    use plexspaces_actor::{Actor as ActorTrait2, BehaviorRegistry, InitializableServiceLocator};
+    use plexspaces_actor::{Actor as ActorTrait2, ServiceLocator};
     use plexspaces_node::create_default_service_locator;
     let sl = create_default_service_locator(Some("test-node".to_string()), None).await;
-    let registry = Arc::new(BehaviorRegistry::new());
-    registry
-        .register("test-type", |_args| {
-            Box::pin(async move { Ok(Box::new(TestBehavior::new()) as Box<dyn ActorTrait2>) })
-        })
-        .await;
-    registry
-        .register("test", |_args| {
-            Box::pin(async move { Ok(Box::new(TestBehavior::new()) as Box<dyn ActorTrait2>) })
-        })
-        .await;
-    registry
-        .register("gen_server", |_args| {
-            Box::pin(async move { Ok(Box::new(TestBehavior::new()) as Box<dyn ActorTrait2>) })
-        })
-        .await;
-    sl.register_behavior_registry(registry).await;
+    let registry = sl.get_behavior_registry().await.unwrap();
+    for scope in fixture_scopes() {
+        for class in ["test-type", "test", "gen_server"] {
+            registry
+                .register(&scope, "test", class, |_scope, _args| {
+                    Box::pin(async move {
+                        Ok(Box::new(TestBehavior::new()) as Box<dyn ActorTrait2>)
+                    })
+                })
+                .await
+                .unwrap();
+        }
+    }
     sl as Arc<dyn plexspaces_actor::ServiceLocator>
+}
+
+/// The tenants and namespaces the tests of this suite spawn in. The behavior registry is keyed
+/// by scope, so each fixture class is registered in every one of them.
+pub(super) fn fixture_scopes() -> Vec<RequestContext> {
+    let mut scopes = Vec::new();
+    for tenant in ["internal", "tenant-a", "tenant-b", "acme", "default", "test-tenant"] {
+        for namespace in ["system", "default", "caller-ns", "actor-ns", "test-namespace", "ns"] {
+            scopes.push(RequestContext::new_without_auth(
+                tenant.to_string(),
+                namespace.to_string(),
+            ));
+        }
+    }
+    scopes
 }
 
 // Note: test_spawn_built_actor_downcast_error removed - no longer needed since

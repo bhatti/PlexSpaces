@@ -37,11 +37,13 @@ memberID, err := host.PG().First("svc:llm_router")
 type Task struct { Seq int `json:"seq"`; Kind string `json:"kind"` }
 
 // Write
-if err := host.KVPutJSON("task:1", Task{Seq: 1, Kind: "summarize"}); err != nil { ... }
+if err := host.KV().PutJSON("task:1", Task{Seq: 1, Kind: "summarize"}); err != nil { ... }
 
-// Read (ok=false when key is missing)
+// Read (ok=false when key is missing). In WASM builds dest must be a non-nil *string or
+// *[]byte (stored JSON text, not validated) or a type with UnmarshalJSON; structs and maps
+// return an error because encoding/json is unavailable there.
 var t Task
-ok, err := host.KVGetJSON("task:1", &t)
+ok, err := host.KV().GetJSON("task:1", &t)
 ```
 
 ### Metrics Helpers (on BaseActor)
@@ -71,6 +73,31 @@ seq, err := state.Log.Append(host, "audit:", map[string]any{"action": "login"})
 // Poll (idempotent per consumer)
 events, cursor, err := state.Log.Poll(host, "audit:", "consumer-1", 20)
 ```
+
+### Durability (`host.Durability()`)
+
+The actor's own durable event log and replay-safe side effects (WIT `host-durability`). Host
+errors keep their stable prefixes (`not-configured`, `invalid-argument`, `limit-exceeded`,
+`conflict`, `storage`, `side-effect-failed`, `side-effect-diverged`) and arrive as `*HostError`.
+
+| Method | Purpose |
+|--------|---------|
+| `Append(eventType, data)` / `AppendBatch(events)` | Journal one event / up to 100 atomically; returns the last sequence (no-op while replaying) |
+| `Read(fromSequence, limit)` | One page as `*JournalReadResponse` (`Events`, `NextSequence`; 0 = end) |
+| `LastSequence()` / `Compact(through)` | Newest sequence (0 = empty) / delete through a sequence, returns the count |
+| `IsReplaying()` | True while the journal is replayed after a crash |
+| `SideEffectLookup` / `SideEffectRecord` / `SideEffectRecordFailure` | The two-phase side-effect calls |
+| `RunSideEffect(name, fn)` | Runs `fn` at most once across replays (lookup, run, record) |
+
+```go
+d := plexspaces.NewHost().Durability()
+receipt, err := d.RunSideEffect("charge", func() ([]byte, error) {
+    return chargeCard() // not re-run when the message is replayed
+})
+page, err := d.Read(1, 100)
+```
+
+See [docs/sdk.md](../../docs/sdk.md) for the replay semantics.
 
 ### Object Registry
 

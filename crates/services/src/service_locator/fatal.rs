@@ -16,20 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! Fatal-error termination of the process: the channel the CLI registers and [`fatal_exit`].
+//! Fatal-error termination of the process: [`fatal_exit`].
 
 use std::io::Write;
-use std::sync::OnceLock;
-
-/// Global fatal error channel sender (Go-style graceful shutdown pattern)
-/// Uses Mutex to allow taking ownership of oneshot::Sender (which can't be cloned)
-static FATAL_ERROR_TX: OnceLock<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<String>>>> =
-    OnceLock::new();
-
-/// Register fatal error channel sender (called once by CLI)
-pub fn register_fatal_error_channel(tx: tokio::sync::oneshot::Sender<String>) {
-    FATAL_ERROR_TX.set(std::sync::Mutex::new(Some(tx))).ok();
-}
 
 /// Exit the process immediately with a non-zero code
 ///
@@ -39,14 +28,20 @@ pub fn register_fatal_error_channel(tx: tokio::sync::oneshot::Sender<String>) {
 ///
 /// ## Behavior
 /// - Flushes stdout and stderr
-/// - Attempts to signal main thread via global channel (if registered) - Go-style graceful shutdown
+/// - Writes the reason to stderr, which survives a missing tracing subscriber
 /// - Uses libc::_exit() on Unix for immediate termination (bypasses cleanup)
 /// - Falls back to std::process::exit() on other platforms
 /// - Does not wait for any tasks or cleanup
 ///
+/// ## Design decision
+/// No channel to the CLI's main task and no global state: a build-time failure runs inside the
+/// very task that would receive it, and the receiving arm could only print the reason and exit
+/// 1, which this function already does. Rejected: an injected handler threaded through
+/// NodeBuilder and the locator for the same observable result.
+///
 /// ## Testing
-/// In test mode (detected via `cfg(test)` or `PLEXSPACES_TEST_MODE` env var),
-/// this function panics instead of exiting, allowing tests to verify the error.
+/// Under `cfg(test)` of this crate the function panics instead of exiting. Integration test
+/// binaries link the non-test library, so they must not reach it.
 ///
 /// ## Note
 /// We use libc::_exit() because it terminates the process immediately without
@@ -68,17 +63,6 @@ pub(crate) fn fatal_exit(message: &str) -> ! {
 /// Signals the main thread (if a channel is registered) and terminates the process immediately.
 #[cfg(not(test))]
 fn terminate_process(message: &str) -> ! {
-    // Signal main thread via global channel (if registered)
-    if let Some(tx_mutex) = FATAL_ERROR_TX.get() {
-        if let Ok(mut tx_guard) = tx_mutex.lock() {
-            if let Some(tx) = tx_guard.take() {
-                let _ = tx.send(message.to_string());
-                // Brief delay to allow main thread to receive signal
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-    }
-
     // The process dies without unwinding, so the reason must reach stderr even when no tracing
     // subscriber is installed.
     let _ = writeln!(std::io::stderr(), "{message}");

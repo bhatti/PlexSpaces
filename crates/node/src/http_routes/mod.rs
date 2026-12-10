@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
-use plexspaces_actor::{NodeConnectivity, ServiceLocator};
+use plexspaces_actor::ServiceLocator;
 use plexspaces_services::actor_service::ActorServiceImpl;
+use plexspaces_services::application_service::ApplicationServiceImpl;
 use tokio::sync::RwLock;
 pub mod actor_routes;
 pub mod admin_routes;
@@ -29,23 +30,29 @@ pub use deploy_routes::deploy_router;
 pub use node_routes::node_router;
 pub use ws_routes::{ws_router, WsRouteState};
 
-/// Shared registry mapping app_id → static directory on disk.
+/// Shared registry mapping `{tenant_id}/{application_id}` (see [`static_mount_key`]) → static
+/// directory on disk.
 ///
-/// Populated at deploy time (when app zip contains a static/ dir and app-config.toml
-/// declares [static] mount). Cleared at undeploy. The `/apps/:app_id/*filepath`
-/// route consults this at request time — no restart needed for hot-deploy.
+/// Filled when a deploy's staged files are published and cleared at undeploy; the
+/// `/apps/{tenant_id}/{app_id}/{*filepath}` route reads it per request.
 pub type StaticRegistry = Arc<RwLock<HashMap<String, PathBuf>>>;
+
+/// The registry key and URL segment of a tenant's application: tenant-qualified, so two tenants
+/// can deploy the same application id and neither can take over the other's URL.
+pub(crate) fn static_mount_key(tenant_id: &str, application_id: &str) -> String {
+    format!("{tenant_id}/{application_id}")
+}
 
 /// Compose all HTTP bridge routes into a single router.
 ///
-/// Static files are served dynamically via the shared `static_registry`.
-/// Routes are registered at deploy time by `deploy_routes` without restarting
-/// the server — the same hot-deploy model as a Java servlet container.
+/// Static files are served through the shared `static_registry`, so a deploy takes effect
+/// without a restart.
 pub fn all_http_routes(
     actor_service: Arc<ActorServiceImpl>,
     service_locator: Arc<dyn ServiceLocator>,
     node_service: Arc<plexspaces_services::node_service::NodeServiceImpl>,
-    node_connectivity: Arc<dyn NodeConnectivity>,
+    metrics: Arc<dyn plexspaces_actor::MetricsServiceAccess>,
+    application: &ApplicationServiceImpl,
     auth_disabled: bool,
     jwt_key_pair: Option<Arc<plexspaces_grpc_middleware::JwtKeyPair>>,
     auth_state: Option<AuthRouteState>,
@@ -59,12 +66,13 @@ pub fn all_http_routes(
         .merge(node_router(
             node_service,
             service_locator.clone(),
+            metrics,
             auth_disabled,
             jwt_key_pair.clone(),
         ))
         .merge(deploy_router(
             service_locator,
-            node_connectivity,
+            application,
             auth_disabled,
             jwt_key_pair,
             tenant_repo,
@@ -111,27 +119,25 @@ fn not_found() -> axum::response::Response {
 
 /// The static directory registered for `app_id`. The registry read lock is released before
 /// the caller touches the file system.
-async fn lookup_app_dir(registry: &StaticRegistry, app_id: &str) -> Option<PathBuf> {
-    registry.read().await.get(app_id).cloned()
+async fn lookup_app_dir(
+    registry: &StaticRegistry,
+    tenant_id: &str,
+    app_id: &str,
+) -> Option<PathBuf> {
+    registry.read().await.get(&static_mount_key(tenant_id, app_id)).cloned()
 }
 
 /// Serves `relative` from the static directory `dir` of an app. The one file-serving path of
 /// `serve_static` and `serve_index`.
 ///
-/// Decision: canonicalize the requested path and the directory, then prefix-check, so `..` and
-/// symlinks cannot leave the directory. Rejected alternative: lexical checks of the URL path,
-/// which miss symlinks. A file that does not exist fails canonicalization and is a 404. The
-/// canonicalization is `tokio::fs` (a blocking `std::fs` call would stall the async worker).
+/// Decision: canonicalize (`tokio::fs`) the path and the directory, then prefix-check, so `..` and
+/// symlinks cannot leave the directory. Rejected: lexical checks (they miss symlinks).
 ///
-/// Decision: an existing path outside the directory gets the same 404, with the same body, as a
-/// missing one, so a caller cannot use the status to learn which files exist outside the
-/// directory; the escape is logged at debug. Rejected alternative: 403 for an escape, which is
-/// an existence oracle for the node's file system.
+/// Decision: a path outside the directory gets the same 404 and body as a missing one (logged at
+/// debug). Rejected: 403, an existence oracle for the node's file system.
 ///
-/// Known limit (check-then-use): the file can be replaced by a symlink between the prefix check
-/// and the read. Only someone who can write inside the application's own directory can exploit
-/// that, and that directory is written by the node at deploy time only. Rejected alternative:
-/// opening each path component without following symlinks, which needs platform-specific flags.
+/// Known limit: a symlink swapped in between check and read; only a writer of the app's own
+/// directory (the node, at deploy time) can. Rejected: no-follow opens (platform-specific).
 async fn serve_file_in(dir: &std::path::Path, relative: &str) -> axum::response::Response {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
@@ -162,34 +168,38 @@ async fn serve_file_in(dir: &std::path::Path, relative: &str) -> axum::response:
 /// Serves one file of an app's static directory (see [`serve_file_in`]).
 async fn serve_static(
     axum::extract::State(registry): axum::extract::State<StaticRegistry>,
-    axum::extract::Path((app_id, filepath)): axum::extract::Path<(String, String)>,
+    axum::extract::Path((tenant_id, app_id, filepath)): axum::extract::Path<(
+        String,
+        String,
+        String,
+    )>,
 ) -> axum::response::Response {
-    match lookup_app_dir(&registry, &app_id).await {
+    match lookup_app_dir(&registry, &tenant_id, &app_id).await {
         Some(dir) => serve_file_in(&dir, &filepath).await,
         None => not_found(),
     }
 }
 
-/// Serves `index.html` for bare `/apps/:app_id/` requests (with trailing slash), through the
+/// Serves `index.html` for bare `/apps/{tenant_id}/{app_id}/` requests (with trailing slash), through the
 /// same containment check as every other file: an `index.html` that is a symlink out of the
 /// directory is refused.
 async fn serve_index(
     axum::extract::State(registry): axum::extract::State<StaticRegistry>,
-    axum::extract::Path(app_id): axum::extract::Path<String>,
+    axum::extract::Path((tenant_id, app_id)): axum::extract::Path<(String, String)>,
 ) -> axum::response::Response {
-    match lookup_app_dir(&registry, &app_id).await {
+    match lookup_app_dir(&registry, &tenant_id, &app_id).await {
         Some(dir) => serve_file_in(&dir, "index.html").await,
         None => not_found(),
     }
 }
 
-/// Redirects `/apps/:app_id` (no trailing slash) to `/apps/:app_id/`.
+/// Redirects `/apps/{tenant_id}/{app_id}` (no trailing slash) to its slash form.
 async fn redirect_to_slash(
-    axum::extract::Path(app_id): axum::extract::Path<String>,
+    axum::extract::Path((tenant_id, app_id)): axum::extract::Path<(String, String)>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    let location = format!("/apps/{}/", app_id);
+    let location = format!("/apps/{}/", static_mount_key(&tenant_id, &app_id));
     (
         axum::http::StatusCode::MOVED_PERMANENTLY,
         [(axum::http::header::LOCATION, location)],
@@ -197,11 +207,10 @@ async fn redirect_to_slash(
         .into_response()
 }
 
-/// Build the dynamic `/apps/:app_id/*filepath` router.
+/// Build the dynamic `/apps/{tenant_id}/{app_id}/{*filepath}` router.
 ///
-/// Serves static files for any deployed app that registered a static directory.
-/// The registry is consulted on every request — adding or removing an app
-/// takes effect immediately without a server restart.
+/// Serves static files of any deployed app that registered a static directory; the registry is
+/// read per request, so an add or removal takes effect at once.
 fn static_apps_router(registry: StaticRegistry) -> Router {
     Router::new()
         .route(policy_gate::APPS_REDIRECT.path, axum::routing::get(redirect_to_slash))
@@ -211,16 +220,12 @@ fn static_apps_router(registry: StaticRegistry) -> Router {
         .layer(axum::middleware::map_response(sandbox_headers))
 }
 
-/// Gives every `/apps/` response an opaque origin and stops content sniffing, so a tenant's
-/// HTML or SVG cannot act with the node's cookies (see docs/security.md "Deployed app pages").
+/// Gives every `/apps/` response an opaque origin, no framing and no sniffing, so a tenant's
+/// HTML or SVG cannot act with the node's cookies (docs/security.md "Deployed app pages").
 async fn sandbox_headers(mut response: axum::response::Response) -> axum::response::Response {
-    use axum::http::header;
-
-    let headers = response.headers_mut();
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().expect("static header"));
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        "sandbox allow-scripts".parse().expect("static header"),
+    plexspaces_common::response_headers::insert_hardening_headers(
+        response.headers_mut(),
+        plexspaces_common::response_headers::TENANT_PAGE_POLICY,
     );
     response
 }
@@ -241,7 +246,7 @@ mod static_serve_unit_tests {
         registry
             .write()
             .await
-            .insert("my-app".to_string(), tmp.path().to_path_buf());
+            .insert("t/my-app".to_string(), tmp.path().to_path_buf());
         (registry, tmp)
     }
 
@@ -252,7 +257,7 @@ mod static_serve_unit_tests {
 
         let resp = router
             .oneshot(
-                Request::get("/apps/my-app/")
+                Request::get("/apps/t/my-app/")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -280,7 +285,7 @@ mod static_serve_unit_tests {
 
         let resp = router
             .oneshot(
-                Request::get("/apps/my-app")
+                Request::get("/apps/t/my-app")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -293,20 +298,35 @@ mod static_serve_unit_tests {
             .get("location")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        assert_eq!(location, "/apps/my-app/");
+        assert_eq!(location, "/apps/t/my-app/");
     }
 
     #[tokio::test]
     async fn apps_responses_carry_the_sandbox_headers() {
         let (registry, _tmp) = make_registry_with_index("<html>ok</html>").await;
-        for path in ["/apps/my-app/", "/apps/my-app", "/apps/my-app/missing.txt", "/apps/none/"] {
-            let resp = static_apps_router(registry.clone())
-                .oneshot(Request::get(path).body(axum::body::Body::empty()).unwrap())
-                .await
+        let requests = [
+            ("GET", "/apps/t/my-app/"),
+            ("GET", "/apps/t/my-app"),
+            ("GET", "/apps/t/my-app/missing.txt"),
+            ("GET", "/apps/t/none/"),
+            ("HEAD", "/apps/t/my-app/"),
+            ("POST", "/apps/t/my-app/"),
+        ];
+        for (method, path) in requests {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(axum::body::Body::empty())
                 .unwrap();
+            let resp = static_apps_router(registry.clone()).oneshot(request).await.unwrap();
             let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
-            assert_eq!(header("content-security-policy"), Some("sandbox allow-scripts"), "{path}");
-            assert_eq!(header("x-content-type-options"), Some("nosniff"), "{path}");
+            assert_eq!(
+                header("content-security-policy"),
+                Some("sandbox allow-scripts; frame-ancestors 'none'"),
+                "{method} {path}"
+            );
+            assert_eq!(header("x-content-type-options"), Some("nosniff"), "{method} {path}");
+            assert_eq!(header("referrer-policy"), Some("no-referrer"), "{method} {path}");
         }
     }
 
@@ -317,7 +337,7 @@ mod static_serve_unit_tests {
 
         let resp = router
             .oneshot(
-                Request::get("/apps/my-app/missing.txt")
+                Request::get("/apps/t/my-app/missing.txt")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -334,7 +354,7 @@ mod static_serve_unit_tests {
 
         let resp = router
             .oneshot(
-                Request::get("/apps/not-deployed/")
+                Request::get("/apps/t/not-deployed/")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -354,12 +374,12 @@ mod static_serve_unit_tests {
         registry
             .write()
             .await
-            .insert("my-app".to_string(), tmp.path().to_path_buf());
+            .insert("t/my-app".to_string(), tmp.path().to_path_buf());
         let router = static_apps_router(registry);
 
         let resp = router
             .oneshot(
-                Request::get("/apps/my-app/client.js")
+                Request::get("/apps/t/my-app/client.js")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -392,7 +412,7 @@ mod static_serve_unit_tests {
         std::os::unix::fs::symlink(tmp.path().join("secret.txt"), app_dir.join("escape.txt"))
             .unwrap();
         let registry: StaticRegistry = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
-        registry.write().await.insert("my-app".to_string(), app_dir);
+        registry.write().await.insert("t/my-app".to_string(), app_dir);
         let resp = static_apps_router(registry)
             .oneshot(Request::get(uri).body(axum::body::Body::empty()).unwrap())
             .await
@@ -408,15 +428,15 @@ mod static_serve_unit_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_static_path_checks() {
-        let (status, body) = response_of("/apps/my-app/inside.txt").await;
+        let (status, body) = response_of("/apps/t/my-app/inside.txt").await;
         assert_eq!((status, body.as_slice()), (StatusCode::OK, b"in".as_slice()));
 
-        let missing = response_of("/apps/my-app/missing.txt").await;
+        let missing = response_of("/apps/t/my-app/missing.txt").await;
         assert_eq!(missing, (StatusCode::NOT_FOUND, b"Not Found".to_vec()));
         for uri in [
-            "/apps/my-app/escape.txt",
-            "/apps/my-app/..%2Fsecret.txt",
-            "/apps/my-app/..%2Fno-such.txt",
+            "/apps/t/my-app/escape.txt",
+            "/apps/t/my-app/..%2Fsecret.txt",
+            "/apps/t/my-app/..%2Fno-such.txt",
         ] {
             assert_eq!(response_of(uri).await, missing, "{uri}");
         }
@@ -435,10 +455,10 @@ mod static_serve_unit_tests {
         std::os::unix::fs::symlink(tmp.path().join("secret.txt"), app_dir.join("index.html"))
             .unwrap();
         let registry: StaticRegistry = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
-        registry.write().await.insert("my-app".to_string(), app_dir);
+        registry.write().await.insert("t/my-app".to_string(), app_dir);
 
         let resp = static_apps_router(registry)
-            .oneshot(Request::get("/apps/my-app/").body(axum::body::Body::empty()).unwrap())
+            .oneshot(Request::get("/apps/t/my-app/").body(axum::body::Body::empty()).unwrap())
             .await
             .unwrap();
 

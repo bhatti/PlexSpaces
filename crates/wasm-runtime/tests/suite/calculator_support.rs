@@ -29,7 +29,7 @@ pub mod calculator {
     use plexspaces_test_utils::fixtures::calculator_wasm_bytes;
     use plexspaces_test_utils::wait::HANG_GUARD;
     use plexspaces_wasm_runtime::{
-        MessageSender, ResourceLimits, WasmConfig, WasmInstance, WasmModule, WasmRuntime,
+        GuestMessageSender, ResourceLimits, WasmConfig, WasmInstance, WasmModule, WasmRuntime,
     };
     use std::sync::Arc;
     use std::time::Duration;
@@ -40,7 +40,7 @@ pub mod calculator {
     const MESSAGE_TIMEOUT: Duration = Duration::from_secs(120);
 
     /// Standard test config for the calculator component.
-    pub fn test_config(enable_pooling: bool) -> WasmConfig {
+    pub fn test_config() -> WasmConfig {
         WasmConfig {
             limits: ResourceLimits {
                 max_memory_bytes: 16 * 1024 * 1024, // 16MB
@@ -48,14 +48,11 @@ pub mod calculator {
                 max_fuel: 10_000_000_000,
                 max_execution_time: None,
                 max_table_elements: 10_000,
-                max_pooled_instances: 10,
             },
-            allowed_service_links: Default::default(),
+            grant: Default::default(),
             profile_name: "default".to_string(),
-            enable_pooling,
             enable_aot: false,
             durability_enabled: false,
-            use_instance_pool: false,
             max_concurrent_instantiations: None,
             shared_timer_pool: None,
             tenant_id: "test-tenant".to_string(),
@@ -74,7 +71,7 @@ pub mod calculator {
     pub struct MetricsOnlySender;
 
     #[async_trait::async_trait]
-    impl MessageSender for MetricsOnlySender {
+    impl GuestMessageSender for MetricsOnlySender {
         async fn merge_application_metrics(
             &self,
             _ctx: &RequestContext,
@@ -126,7 +123,7 @@ pub mod calculator {
             Err("monitor_actor is not used by these tests".to_string())
         }
 
-        async fn demonitor_actor(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
+        async fn demonitor_actor(&self, _: &str, _: u64) -> Result<(), String> {
             Err("demonitor_actor is not used by these tests".to_string())
         }
     }
@@ -147,9 +144,8 @@ pub mod calculator {
         runtime: &WasmRuntime,
         module: WasmModule,
         name: &str,
-        enable_pooling: bool,
     ) -> Arc<WasmInstance> {
-        instantiate_with_state(runtime, module, name, enable_pooling, &[]).await
+        instantiate_with_state(runtime, module, name, &[]).await
     }
 
     /// Like [`instantiate`], passing `initial_state` to the component's init().
@@ -157,7 +153,6 @@ pub mod calculator {
         runtime: &WasmRuntime,
         module: WasmModule,
         name: &str,
-        enable_pooling: bool,
         initial_state: &[u8],
     ) -> Arc<WasmInstance> {
         let actor_id = ActorId::new(name, "wasm", "default", "test-node").unwrap();
@@ -167,7 +162,7 @@ pub mod calculator {
                 module,
                 actor_id,
                 initial_state,
-                test_config(enable_pooling),
+                test_config(),
                 None,
                 Some(Arc::new(MetricsOnlySender)),
                 None,

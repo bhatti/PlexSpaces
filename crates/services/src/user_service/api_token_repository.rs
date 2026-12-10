@@ -12,13 +12,21 @@
 //! for API tokens (identified by `jti` presence), a revocation check against
 //! this table ensures revoked tokens are rejected.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use plexspaces_common::{RequestContext, RequestContextExt};
+use plexspaces_common::{Clock, RequestContext, RequestContextExt, SystemClock};
 use plexspaces_proto::security::v1::ApiToken;
 use sqlx::sqlite::SqlitePool;
 use sqlx::Row;
 #[cfg(test)]
 use ulid::Ulid;
+
+/// Seconds within which a second use of a token does not move its `last_used_at`.
+///
+/// Design decision: a coarse "last used" needs no per-request write, and a minute is finer
+/// than anything shown in a token list. Rejected: writing on every request (a write per RPC).
+pub const LAST_USED_RESOLUTION_SECS: i64 = 60;
 
 #[async_trait]
 pub trait ApiTokenRepository: Send + Sync + 'static {
@@ -34,6 +42,13 @@ pub trait ApiTokenRepository: Send + Sync + 'static {
 
     /// Check if a token_id (JWT jti) is revoked. Returns true if revoked.
     async fn is_revoked(&self, token_id: &str) -> Result<bool, ApiTokenRepositoryError>;
+
+    /// Records that the token was just used, for display as `last_used_at`.
+    ///
+    /// Writes at most once per [`LAST_USED_RESOLUTION_SECS`] per token, so a busy token costs
+    /// one cheap conditional statement per request and a write only once a minute. An unknown
+    /// token is a no-op. Callers treat a failure as best effort and never fail the request.
+    async fn record_use(&self, token_id: &str) -> Result<(), ApiTokenRepositoryError>;
 
     /// Soft-delete (revoke) a token of the caller's tenant.
     ///
@@ -67,11 +82,22 @@ pub enum ApiTokenRepositoryError {
 
 pub struct SqlApiTokenRepository {
     pool: SqlitePool,
+    clock: Arc<dyn Clock>,
 }
 
 impl SqlApiTokenRepository {
+    /// A repository stamping times from the system clock.
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self::with_clock(pool, Arc::new(SystemClock))
+    }
+
+    /// A repository stamping times from `clock`, so tests move time without sleeping.
+    pub fn with_clock(pool: SqlitePool, clock: Arc<dyn Clock>) -> Self {
+        Self { pool, clock }
+    }
+
+    fn now_secs(&self) -> i64 {
+        self.clock.now_ms() / 1000
     }
 
     fn token_from_row(row: &sqlx::sqlite::SqliteRow) -> ApiToken {
@@ -94,7 +120,7 @@ impl SqlApiTokenRepository {
             user_id: row.get("user_id"),
             tenant_id: row.get("tenant_id"),
             name: row.get("name"),
-            prefix: String::new(),
+            prefix: row.get("prefix"),
             scopes,
             expires_at: expires_at
                 .filter(|&t| t > 0)
@@ -134,15 +160,14 @@ impl ApiTokenRepository for SqlApiTokenRepository {
 
         sqlx::query(
             r#"INSERT INTO api_tokens
-               (token_id, user_id, tenant_id, name, prefix, token_hash, scopes_json, namespaces_json, expires_at, is_admin)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+               (token_id, user_id, tenant_id, name, prefix, scopes_json, namespaces_json, expires_at, is_admin)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
         )
         .bind(token_id)
         .bind(&token.user_id)
         .bind(&token.tenant_id)
         .bind(&token.name)
         .bind(prefix)
-        .bind(token_id)
         .bind(&scopes_json)
         .bind(&namespaces_json)
         .bind(expires_at)
@@ -174,6 +199,22 @@ impl ApiTokenRepository for SqlApiTokenRepository {
                 Ok(revoked_at.filter(|&t| t > 0).is_some())
             }
         }
+    }
+
+    async fn record_use(&self, token_id: &str) -> Result<(), ApiTokenRepositoryError> {
+        let now = self.now_secs();
+        sqlx::query(
+            "UPDATE api_tokens SET last_used_at = ?
+             WHERE token_id = ? AND (last_used_at IS NULL OR last_used_at < ? - ?)",
+        )
+        .bind(now)
+        .bind(token_id)
+        .bind(now)
+        .bind(LAST_USED_RESOLUTION_SECS)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| ApiTokenRepositoryError::Database(e.to_string()))?;
+        Ok(())
     }
 
     async fn revoke(
@@ -211,7 +252,7 @@ impl ApiTokenRepository for SqlApiTokenRepository {
             ));
         }
 
-        let now = chrono::Utc::now().timestamp();
+        let now = self.now_secs();
         sqlx::query("UPDATE api_tokens SET revoked_at = ? WHERE token_id = ?")
             .bind(now)
             .bind(token_id)
@@ -257,7 +298,9 @@ impl ApiTokenRepository for SqlApiTokenRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plexspaces_common::ManualClock;
     use sqlx::sqlite::SqlitePoolOptions;
+    use std::time::Duration;
 
     async fn setup() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -284,7 +327,6 @@ mod tests {
                 tenant_id TEXT NOT NULL,
                 name TEXT NOT NULL,
                 prefix TEXT NOT NULL DEFAULT '',
-                token_hash TEXT NOT NULL DEFAULT '',
                 scopes_json TEXT NOT NULL DEFAULT '[]',
                 namespaces_json TEXT NOT NULL DEFAULT '[]',
                 expires_at INTEGER,
@@ -334,6 +376,58 @@ mod tests {
         assert!(!repo.is_revoked(&token_id).await.unwrap());
         let (listed, _) = repo.list_for_user("u1", 0, 10).await.unwrap();
         assert_eq!(listed[0].namespaces, token.namespaces);
+    }
+
+    #[tokio::test]
+    async fn prefix_is_read_back_by_create_and_list() {
+        let repo = SqlApiTokenRepository::new(setup().await);
+
+        let created = repo.create(&new_token("01ARZ3NDEKTSV4RRFFQ69G5FAV", "p", &[])).await.unwrap();
+        let (listed, _) = repo.list_for_user("u1", 0, 10).await.unwrap();
+
+        assert_eq!(created.prefix, "01ARZ3ND");
+        assert_eq!(listed[0].prefix, "01ARZ3ND");
+    }
+
+    /// A repository on a manual clock holding token `tok` of user `u1`.
+    async fn repo_on_clock(clock: &Arc<ManualClock>) -> SqlApiTokenRepository {
+        let repo = SqlApiTokenRepository::with_clock(setup().await, clock.clone());
+        repo.create(&new_token("tok", "t", &[])).await.unwrap();
+        repo
+    }
+
+    async fn last_used_secs(repo: &SqlApiTokenRepository) -> Option<i64> {
+        let (listed, _) = repo.list_for_user("u1", 0, 10).await.unwrap();
+        listed[0].last_used_at.as_ref().map(|t| t.seconds)
+    }
+
+    #[tokio::test]
+    async fn record_use_sets_last_used_and_throttles_within_the_resolution() {
+        let clock = Arc::new(ManualClock::new());
+        let repo = repo_on_clock(&clock).await;
+        assert_eq!(last_used_secs(&repo).await, None);
+
+        repo.record_use("tok").await.unwrap();
+        let first = last_used_secs(&repo).await.unwrap();
+        assert_eq!(first, ManualClock::DEFAULT_START_MS / 1000);
+
+        clock.advance(Duration::from_secs(59));
+        repo.record_use("tok").await.unwrap();
+        assert_eq!(last_used_secs(&repo).await, Some(first), "within 60 s: unchanged");
+
+        clock.advance(Duration::from_secs(2));
+        repo.record_use("tok").await.unwrap();
+        assert_eq!(last_used_secs(&repo).await, Some(first + 61), "after 60 s: moved");
+    }
+
+    #[tokio::test]
+    async fn record_use_of_an_unknown_token_is_a_no_op() {
+        let clock = Arc::new(ManualClock::new());
+        let repo = repo_on_clock(&clock).await;
+
+        repo.record_use("missing").await.unwrap();
+
+        assert_eq!(last_used_secs(&repo).await, None);
     }
 
     #[tokio::test]

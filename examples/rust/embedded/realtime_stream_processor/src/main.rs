@@ -53,7 +53,7 @@ use plexspaces_actor::child_spec::{ChildSpec, StartFn, StartedChild};
 use plexspaces_actor::child_spec::ProtoRestartPolicy;
 use plexspaces_proto::supervision::v1::SupervisorEventType;
 use plexspaces_actor::ActorBuilder;
-use plexspaces_actor::{ActorError, ActorId, RequestContextExt};
+use plexspaces_actor::{ActorError, ActorId, RequestContextExt, ServiceLocator as _};
 use plexspaces_node::{NodeBuilder, CoordinationComputeTracker};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -605,7 +605,7 @@ async fn main() -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("FacetRegistry not available"))?
         .inner_clone();
     let (supervisor, mut event_rx) = Supervisor::new(
-        supervisor_id.to_string(),
+        supervisor_id,
         SupervisionStrategy::OneForOne {
             max_restarts: 5,
             within_seconds: 60,

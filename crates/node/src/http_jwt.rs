@@ -38,7 +38,7 @@
 // Re-export everything from grpc-middleware JWT module
 pub use plexspaces_grpc_middleware::jwt::{
     sign_jwt_with_keypair, validate_bearer_token_with_keypair, validate_jwt_token_with_keypair,
-    JwtClaims, AUTH_REQUIRED_HINT,
+    JwtClaims,
 };
 pub use plexspaces_grpc_middleware::jwt_keys::{JwtKeyError, JwtKeyPair};
 
@@ -50,6 +50,7 @@ pub use plexspaces_grpc_middleware::jwt_keys::{JwtKeyError, JwtKeyPair};
 mod tests {
     use super::*;
     use plexspaces_actor::RequestContextExt;
+    use plexspaces_grpc_middleware::JwtClaimsExt as _;
 
     fn make_token(kp: &JwtKeyPair, tenant_id: &str, exp_offset_secs: i64) -> String {
         let now = chrono::Utc::now().timestamp();
@@ -88,15 +89,14 @@ mod tests {
     #[test]
     fn test_validate_bearer_token_missing_header() {
         let out = validate_bearer_token_with_keypair(&key_pair(), None);
-        let e = out.unwrap_err();
-        assert!(e.contains("Missing or invalid Authorization"));
-        assert!(e.contains("PLEXSPACES_DISABLE_AUTH"));
+        let e = out.unwrap_err().to_string();
+        assert_eq!(e, "missing credential");
     }
 
     #[test]
     fn test_validate_bearer_token_empty() {
         let out = validate_bearer_token_with_keypair(&key_pair(), Some("Bearer "));
-        assert!(out.is_err());
+        assert_eq!(out.unwrap_err().kind(), plexspaces_grpc_middleware::jwt::RejectionKind::BadToken);
     }
 
     #[test]
@@ -104,9 +104,8 @@ mod tests {
         let token = make_token(&key_pair(), "t1", 3600);
         let auth = format!("Bearer {}", token);
         let out = validate_bearer_token_with_keypair(&key_pair(), Some(&auth));
-        let e = out.unwrap_err();
-        assert!(e.contains("JWT validation failed"));
-        assert!(e.contains("PLEXSPACES_DISABLE_AUTH"));
+        let e = out.unwrap_err().to_string();
+        assert_eq!(e, "invalid credential");
     }
 
     #[test]
@@ -115,9 +114,8 @@ mod tests {
         let token = make_token(&kp, "t1", -3600); // expired 1h ago
         let auth = format!("Bearer {}", token);
         let out = validate_bearer_token_with_keypair(&kp, Some(&auth));
-        let e = out.unwrap_err();
-        assert!(e.contains("JWT validation failed") || e.contains("expired"));
-        assert!(e.contains("PLEXSPACES_DISABLE_AUTH"));
+        let e = out.unwrap_err().to_string();
+        assert_eq!(e, "expired credential");
     }
 
     #[test]
@@ -126,9 +124,8 @@ mod tests {
         let token = make_token(&kp, "", 3600);
         let auth = format!("Bearer {}", token);
         let out = validate_bearer_token_with_keypair(&kp, Some(&auth));
-        let e = out.unwrap_err();
-        assert!(e.contains("tenant_id"));
-        assert!(e.contains("PLEXSPACES_DISABLE_AUTH"));
+        let e = out.unwrap_err().to_string();
+        assert_eq!(e, "invalid credential");
     }
 
     #[test]
@@ -136,7 +133,7 @@ mod tests {
         let kp = key_pair();
         let token = make_token(&kp, "t", 3600);
         let out = validate_bearer_token_with_keypair(&kp, Some(&token)); // no "Bearer " prefix
-        assert!(out.is_err());
+        assert_eq!(out.unwrap_err().kind(), plexspaces_grpc_middleware::jwt::RejectionKind::Missing);
     }
 
     #[test]

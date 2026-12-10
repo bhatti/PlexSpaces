@@ -5,7 +5,7 @@
 # Generates typed Go structs from proto definitions into sdks/go/plexspaces/proto/.
 # Output is placed inside the existing sdks/go module (not a separate module) to avoid
 # go.mod complexity. Generated package import path:
-#   github.com/bhatti/plexspaces/gen/plexspaces/<service>/v1
+#   github.com/bhatti/PlexSpaces/gen/plexspaces/<service>/v1
 #
 # Generated files are committed (same convention as crates/proto/src/generated/).
 # Non-WASM helpers (e.g., HostError.ParseErrorDetail) may import from this package;

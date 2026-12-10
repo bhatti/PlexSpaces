@@ -36,7 +36,7 @@ package plexspaces.locks.prv;
 import "buf/validate/validate.proto";
 import "google/protobuf/timestamp.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/prv/locks/locks;plexspaces_locks_prv";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/prv/locks/locks;plexspaces_locks_prv";
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.locks.prv";
 

@@ -86,6 +86,17 @@ use tokio::sync::{mpsc, watch, Notify};
 const PUMP_LANE_CAPACITY: usize = 16;
 /// Most messages requested from the backend per read.
 const PUMP_BATCH: usize = 32;
+/// How long a failed message stays hidden before its next delivery: the shared retry backoff
+/// (100 ms doubling to 30 s, jittered) by delivery count, so a message that keeps failing does
+/// not spin the actor. Backends that cannot delay a redelivery ignore it.
+pub(super) fn redelivery_backoff(delivery_count: u32) -> Duration {
+    plexspaces_common::retry::compute_backoff(
+        &plexspaces_common::retry::default_retry_policy(),
+        delivery_count.saturating_add(1),
+        &mut rand::thread_rng(),
+    )
+}
+
 /// First idle re-read delay (before jitter).
 const IDLE_MIN: Duration = Duration::from_millis(500);
 /// Smallest idle ceiling, for channels with a very short visibility timeout.

@@ -23,7 +23,9 @@
 use super::{DiscoverFilter, ObjectRegistryRepository, RepositoryError};
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::object_registry::v1::{HealthStatus, ObjectRegistration, ObjectType};
-use plexspaces_service_traits::{DiscoverCursor, HeartbeatFailureOutcome, ObjectKey, StaleObservation};
+use plexspaces_service_traits::{
+    DiscoverCursor, HeartbeatFailureOutcome, ObjectKey, StaleObservation,
+};
 
 const PAGE: usize = 2;
 
@@ -101,6 +103,26 @@ pub(super) async fn pages_cover_every_entry_once(repo: &dyn ObjectRegistryReposi
     let mut expected: Vec<String> = (0..7).map(|n| format!("actor-{n}")).collect();
     expected.push("actor-0".to_string());
     assert_eq!(all, expected);
+}
+
+/// The owner of a thin-node row survives a write and is read back by `get` and by `discover`.
+pub(super) async fn owner_node_id_round_trips(repo: &dyn ObjectRegistryRepository, tenant: &str) {
+    let ctx = RequestContext::new_without_auth(tenant.to_string(), "ns".to_string());
+    let mut owned = registration(&ctx, ObjectType::ObjectTypeNode, "thin:owner:c1");
+    owned.owner_node_id = "node-a".to_string();
+    repo.put(&ctx, &owned).await.unwrap();
+    repo.put(&ctx, &registration(&ctx, ObjectType::ObjectTypeNode, "plain")).await.unwrap();
+
+    let read = repo.get(&ctx, ObjectType::ObjectTypeNode, "thin:owner:c1").await.unwrap().unwrap();
+    assert_eq!(read.owner_node_id, "node-a");
+    let plain = repo.get(&ctx, ObjectType::ObjectTypeNode, "plain").await.unwrap().unwrap();
+    assert_eq!(plain.owner_node_id, "");
+
+    let filter = DiscoverFilter { object_type: Some(ObjectType::ObjectTypeNode), ..Default::default() };
+    let listed = repo.discover(&ctx, &filter, 0, PAGE).await.unwrap();
+    let owner_of = |id: &str| listed.iter().find(|r| r.object_id == id).map(|r| r.owner_node_id.clone());
+    assert_eq!(owner_of("thin:owner:c1").as_deref(), Some("node-a"));
+    assert_eq!(owner_of("plain").as_deref(), Some(""));
 }
 
 /// Every discover path reports the live health columns, not the health the blob was stored
@@ -460,7 +482,10 @@ pub(super) async fn cursors_are_tenant_scoped(
         object_type: ObjectType::ObjectTypeActor as i32,
         object_id: "actor-0".to_string(),
     });
-    assert!(repo.discover(&admin, &with(foreign_for_admin), 0, PAGE).await.is_err());
+    assert!(matches!(
+        repo.discover(&admin, &with(foreign_for_admin), 0, PAGE).await,
+        Err(RepositoryError::InvalidInput(_))
+    ));
 
     // Offset and cursor are exclusive.
     assert!(matches!(

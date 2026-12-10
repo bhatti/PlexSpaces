@@ -47,7 +47,7 @@ use crate::{ActorEvent, ActorHistory, Checkpoint, JournalEntry, JournalStats};
 use async_trait::async_trait;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::{PageRequest, PageResponse};
-use plexspaces_service_traits::{JournalError, JournalResult, JournalStorage};
+use plexspaces_service_traits::{JournalError, JournalResult, CheckpointStore, EventStore, JournalEntryStore, ReminderStore, ScopedPurge};
 use prost::Message;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
 use sqlx::{Executor, Pool, Row, Sqlite};
@@ -285,7 +285,7 @@ impl SqliteJournalStorage {
 }
 
 #[async_trait]
-impl JournalStorage for SqliteJournalStorage {
+impl JournalEntryStore for SqliteJournalStorage {
     async fn append_entry(&self, ctx: &RequestContext, entry: &JournalEntry) -> JournalResult<u64> {
         let scope = Scope::of(ctx)?;
         retrying(|| Self::insert_entry(&self.pool, scope, entry)).await
@@ -336,6 +336,47 @@ impl JournalStorage for SqliteJournalStorage {
             .collect()
     }
 
+    async fn truncate_to(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        sequence: u64,
+    ) -> JournalResult<u64> {
+        let scope = Scope::of(ctx)?;
+        let result = sqlx::query(
+            "DELETE FROM journal_entries \
+             WHERE tenant_id = ? AND namespace = ? AND actor_id = ? AND sequence <= ?",
+        )
+        .bind(scope.tenant)
+        .bind(scope.namespace)
+        .bind(actor_id)
+        .bind(sequence as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected())
+    }
+
+    async fn get_stats(
+        &self,
+        ctx: &RequestContext,
+        actor_id: Option<&str>,
+    ) -> JournalResult<JournalStats> {
+        collect_stats(&self.pool, &STATS_DIALECT, Scope::of(ctx)?, actor_id).await
+    }
+
+    /// Folds the WAL into the database file and truncates it.
+    async fn flush(&self) -> JournalResult<()> {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl CheckpointStore for SqliteJournalStorage {
     async fn get_latest_checkpoint(
         &self,
         ctx: &RequestContext,
@@ -414,45 +455,10 @@ impl JournalStorage for SqliteJournalStorage {
         .map_err(db_err)?;
         Ok(result.rows_affected())
     }
+}
 
-    async fn truncate_to(
-        &self,
-        ctx: &RequestContext,
-        actor_id: &str,
-        sequence: u64,
-    ) -> JournalResult<u64> {
-        let scope = Scope::of(ctx)?;
-        let result = sqlx::query(
-            "DELETE FROM journal_entries \
-             WHERE tenant_id = ? AND namespace = ? AND actor_id = ? AND sequence <= ?",
-        )
-        .bind(scope.tenant)
-        .bind(scope.namespace)
-        .bind(actor_id)
-        .bind(sequence as i64)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(result.rows_affected())
-    }
-
-    async fn get_stats(
-        &self,
-        ctx: &RequestContext,
-        actor_id: Option<&str>,
-    ) -> JournalResult<JournalStats> {
-        collect_stats(&self.pool, &STATS_DIALECT, Scope::of(ctx)?, actor_id).await
-    }
-
-    /// Folds the WAL into the database file and truncates it.
-    async fn flush(&self) -> JournalResult<()> {
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-        Ok(())
-    }
-
+#[async_trait]
+impl ScopedPurge for SqliteJournalStorage {
     async fn purge_actor(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
         let scope = Scope::of(ctx)?;
         let mut tx = self.pool.begin().await.map_err(db_err)?;
@@ -490,6 +496,45 @@ impl JournalStorage for SqliteJournalStorage {
         }
         tx.commit().await.map_err(db_err)?;
         Ok(deleted)
+    }
+}
+
+#[async_trait]
+impl EventStore for SqliteJournalStorage {
+    async fn last_event_sequence(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<u64> {
+        let scope = Scope::of(ctx)?;
+        let last: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), 0) FROM actor_events \
+             WHERE tenant_id = ? AND namespace = ? AND actor_id = ?",
+        )
+        .bind(scope.tenant)
+        .bind(scope.namespace)
+        .bind(actor_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(last as u64)
+    }
+
+    async fn truncate_events_to(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        sequence: u64,
+    ) -> JournalResult<u64> {
+        let scope = Scope::of(ctx)?;
+        let result = sqlx::query(
+            "DELETE FROM actor_events \
+             WHERE tenant_id = ? AND namespace = ? AND actor_id = ? AND sequence <= ?",
+        )
+        .bind(scope.tenant)
+        .bind(scope.namespace)
+        .bind(actor_id)
+        .bind(sequence as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected())
     }
 
     async fn append_event(&self, ctx: &RequestContext, event: &ActorEvent) -> JournalResult<u64> {
@@ -541,7 +586,7 @@ impl JournalStorage for SqliteJournalStorage {
         page_request: &PageRequest,
     ) -> JournalResult<(Vec<ActorEvent>, PageResponse)> {
         let scope = Scope::of(ctx)?;
-        let window = PageWindow::from_request(page_request);
+        let window = PageWindow::from_request(page_request)?;
         let rows = sqlx::query(&format!(
             "SELECT {EVENT_COLUMNS} FROM actor_events \
              WHERE tenant_id = ? AND namespace = ? AND actor_id = ? AND sequence >= ? \
@@ -582,7 +627,10 @@ impl JournalStorage for SqliteJournalStorage {
             .await?;
         Ok(actor_history(actor_id, events, bounds, Some(page)))
     }
+}
 
+#[async_trait]
+impl ReminderStore for SqliteJournalStorage {
     async fn register_reminder(
         &self,
         ctx: &RequestContext,

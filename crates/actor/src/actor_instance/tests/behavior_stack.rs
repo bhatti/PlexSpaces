@@ -97,7 +97,6 @@ async fn test_unbecome_error_when_no_previous_behavior() {
 
     // Try to unbecome without become (should fail)
     let result = actor.unbecome().await;
-    assert!(result.is_err());
     assert!(matches!(
         result.unwrap_err(),
         ActorError::NoBehaviorToRestore

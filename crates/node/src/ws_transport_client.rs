@@ -47,10 +47,7 @@ use prost::Message as ProstMessage;
 use plexspaces_proto::actor::v1::{
     AskReplyRequest, AskReplyResponse, SendMessageRequest, SendMessageResponse,
 };
-use plexspaces_proto::node::v1::{
-    PingReqRequest, PingReqResponse, PingRequest, PingResponse, SyncMembershipRequest,
-    SyncMembershipResponse,
-};
+use plexspaces_proto::node::v1::{PingReqRequest, PingReqResponse, PingRequest, PingResponse};
 use plexspaces_proto::transport::ws::v1::{ws_frame, WsFrame};
 use plexspaces_service_traits::{ActorTransportClient, NodeTransportClient};
 use tokio::sync::{oneshot, RwLock};
@@ -67,15 +64,13 @@ use crate::ws_registry::WsRegistry;
 /// Two indexes under separate `RwLock`s for efficient per-operation access:
 /// - `by_request`: request_id → (node_id, sender) — O(1) resolve per ask
 /// - `by_node`:    node_id   → Vec<request_id>    — O(k) disconnect cancellation
-///
-/// All public method signatures are identical to the previous single-map version.
-pub struct PendingAsks {
+pub struct WsPendingAsks {
     by_request: RwLock<HashMap<String, (String, oneshot::Sender<AskReplyResponse>)>>,
     by_node: RwLock<HashMap<String, Vec<String>>>,
 }
 
-impl PendingAsks {
-    /// Create a new empty `PendingAsks` registry.
+impl WsPendingAsks {
+    /// Create a new empty `WsPendingAsks` registry.
     pub fn new() -> Self {
         Self {
             by_request: RwLock::new(HashMap::new()),
@@ -166,7 +161,7 @@ impl PendingAsks {
     }
 }
 
-impl Default for PendingAsks {
+impl Default for WsPendingAsks {
     fn default() -> Self {
         Self::new()
     }
@@ -190,7 +185,7 @@ impl Default for PendingAsks {
 ///   it receives a `WsFrame.ask_response` frame.
 pub struct WsActorTransportClient {
     ws_registry: Arc<WsRegistry>,
-    pending_asks: Arc<PendingAsks>,
+    pending_asks: Arc<WsPendingAsks>,
     grpc_fallback: Arc<dyn ActorTransportClient>,
     default_ask_timeout: Duration,
     auth_disabled: bool,
@@ -202,7 +197,7 @@ impl WsActorTransportClient {
     /// callers are one trust domain and the tenant check of a delivery does not apply.
     pub fn new(
         ws_registry: Arc<WsRegistry>,
-        pending_asks: Arc<PendingAsks>,
+        pending_asks: Arc<WsPendingAsks>,
         grpc_fallback: Arc<dyn ActorTransportClient>,
         auth_disabled: bool,
     ) -> Self {
@@ -215,9 +210,9 @@ impl WsActorTransportClient {
         }
     }
 
-    /// Return a reference to the `PendingAsks` map so the WS receive loop can
+    /// Return a reference to the `WsPendingAsks` map so the WS receive loop can
     /// resolve in-flight asks when `AskReplyResponse` frames arrive.
-    pub fn pending_asks(&self) -> Arc<PendingAsks> {
+    pub fn pending_asks(&self) -> Arc<WsPendingAsks> {
         self.pending_asks.clone()
     }
 }
@@ -388,7 +383,7 @@ impl WsNodeTransportClient {
     /// Create a new `WsNodeTransportClient` with a WebSocket registry, pending-ask tracker (unused), and gRPC fallback.
     pub fn new(
         ws_registry: Arc<WsRegistry>,
-        _pending_asks: Arc<PendingAsks>,
+        _pending_asks: Arc<WsPendingAsks>,
         grpc_fallback: Arc<dyn NodeTransportClient>,
     ) -> Self {
         Self {
@@ -426,19 +421,6 @@ impl NodeTransportClient for WsNodeTransportClient {
         // Thin nodes don't serve as SWIM intermediaries — always use gRPC fallback
         self.grpc_fallback
             .ping_req(node_id, address, request, timeout)
-            .await
-    }
-
-    async fn sync_membership(
-        &self,
-        node_id: &str,
-        address: &str,
-        request: SyncMembershipRequest,
-        timeout: Duration,
-    ) -> Result<SyncMembershipResponse, Box<dyn std::error::Error + Send + Sync>> {
-        // Full membership sync goes over gRPC for reliability
-        self.grpc_fallback
-            .sync_membership(node_id, address, request, timeout)
             .await
     }
 }
@@ -496,7 +478,7 @@ mod tests {
 
     fn make_ws_transport(
         registry: Arc<WsRegistry>,
-        pending: Arc<PendingAsks>,
+        pending: Arc<WsPendingAsks>,
     ) -> WsActorTransportClient {
         WsActorTransportClient::new(registry, pending, Arc::new(MockGrpcActorFallback), false)
     }
@@ -504,7 +486,7 @@ mod tests {
     #[tokio::test]
     async fn test_send_message_uses_ws_when_connected() {
         let registry = Arc::new(WsRegistry::new());
-        let pending = Arc::new(PendingAsks::new());
+        let pending = Arc::new(WsPendingAsks::new());
         let transport = make_ws_transport(registry.clone(), pending);
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
@@ -519,7 +501,10 @@ mod tests {
             connected_at: std::time::Instant::now(),
             last_heartbeat: std::time::Instant::now(),
         };
-        assert!(registry.try_register(session).await);
+        assert_eq!(
+            registry.register_or_replace(session, std::time::Duration::ZERO).await,
+            crate::ws_registry::Registration::Registered
+        );
 
         let req = SendMessageRequest {
             request_id: "req-001".to_string(),
@@ -542,7 +527,7 @@ mod tests {
     #[tokio::test]
     async fn test_send_message_falls_back_to_grpc_when_not_connected() {
         let registry = Arc::new(WsRegistry::new());
-        let pending = Arc::new(PendingAsks::new());
+        let pending = Arc::new(WsPendingAsks::new());
         let transport = make_ws_transport(registry, pending);
 
         let req = SendMessageRequest {
@@ -562,7 +547,7 @@ mod tests {
     #[tokio::test]
     async fn test_ask_reply_over_ws_with_correlation() {
         let registry = Arc::new(WsRegistry::new());
-        let pending = Arc::new(PendingAsks::new());
+        let pending = Arc::new(WsPendingAsks::new());
         let transport = make_ws_transport(registry.clone(), pending.clone());
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
@@ -577,7 +562,10 @@ mod tests {
             connected_at: std::time::Instant::now(),
             last_heartbeat: std::time::Instant::now(),
         };
-        assert!(registry.try_register(session).await);
+        assert_eq!(
+            registry.register_or_replace(session, std::time::Duration::ZERO).await,
+            crate::ws_registry::Registration::Registered
+        );
 
         // Spawn a task that acts as the WS receive loop — decode and resolve the ask
         let pending2 = pending.clone();
@@ -641,14 +629,17 @@ mod tests {
             connected_at: std::time::Instant::now(),
             last_heartbeat: std::time::Instant::now(),
         };
-        assert!(registry.try_register(session).await);
+        assert_eq!(
+            registry.register_or_replace(session, std::time::Duration::ZERO).await,
+            crate::ws_registry::Registration::Registered
+        );
         rx
     }
 
     #[tokio::test]
     async fn another_tenants_tell_or_ask_to_a_thin_node_is_refused() {
         let registry = Arc::new(WsRegistry::new());
-        let transport = make_ws_transport(registry.clone(), Arc::new(PendingAsks::new()));
+        let transport = make_ws_transport(registry.clone(), Arc::new(WsPendingAsks::new()));
         let mut rx = register_thin_session(&registry, "thin:a:c1", "a").await;
 
         let tell = transport
@@ -667,13 +658,17 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(anonymous.code(), tonic::Code::PermissionDenied);
-        assert!(rx.try_recv().is_err(), "nothing was queued for the session");
+        assert_eq!(
+            rx.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Empty,
+            "nothing was queued for the session"
+        );
     }
 
     #[tokio::test]
     async fn the_sessions_own_tenant_and_the_node_itself_may_deliver() {
         let registry = Arc::new(WsRegistry::new());
-        let transport = make_ws_transport(registry.clone(), Arc::new(PendingAsks::new()));
+        let transport = make_ws_transport(registry.clone(), Arc::new(WsPendingAsks::new()));
         let mut rx = register_thin_session(&registry, "thin:a:c1", "a").await;
 
         transport
@@ -693,7 +688,7 @@ mod tests {
         let registry = Arc::new(WsRegistry::new());
         let transport = WsActorTransportClient::new(
             registry.clone(),
-            Arc::new(PendingAsks::new()),
+            Arc::new(WsPendingAsks::new()),
             Arc::new(MockGrpcActorFallback),
             true,
         );
@@ -711,7 +706,7 @@ mod tests {
     #[tokio::test]
     async fn test_ask_reply_falls_back_to_grpc() {
         let registry = Arc::new(WsRegistry::new());
-        let pending = Arc::new(PendingAsks::new());
+        let pending = Arc::new(WsPendingAsks::new());
         let transport = make_ws_transport(registry, pending);
 
         let req = AskReplyRequest {
@@ -768,7 +763,7 @@ mod tests {
             captured_metadata: captured.clone(),
         };
         let registry = Arc::new(WsRegistry::new());
-        let pending = Arc::new(PendingAsks::new());
+        let pending = Arc::new(WsPendingAsks::new());
         let transport = WsActorTransportClient::new(registry, pending, Arc::new(fallback), false);
 
         let req = AskReplyRequest {
@@ -805,7 +800,7 @@ mod tests {
             captured_metadata: captured.clone(),
         };
         let registry = Arc::new(WsRegistry::new());
-        let pending = Arc::new(PendingAsks::new());
+        let pending = Arc::new(WsPendingAsks::new());
         let transport = WsActorTransportClient::new(registry, pending, Arc::new(fallback), false);
 
         let req = SendMessageRequest {
@@ -832,7 +827,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_pending_asks_resolve_and_cancel_for_node() {
-        let pending = Arc::new(PendingAsks::new());
+        let pending = Arc::new(WsPendingAsks::new());
 
         // node-a has two in-flight asks, node-b has one
         let rx_a1 = pending

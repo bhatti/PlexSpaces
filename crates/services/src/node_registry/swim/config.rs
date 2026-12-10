@@ -28,7 +28,7 @@ use std::time::Duration;
 /// - **Large clusters (100+ nodes)**: Increase indirect_ping_nodes to 4-5
 /// - **Unstable networks**: Increase probe_timeout and suspicion times
 #[derive(Debug, Clone)]
-pub struct SwimConfig {
+pub struct SwimRuntimeConfig {
     /// Protocol period (how often to probe a random node)
     pub protocol_period: Duration,
     /// Direct probe timeout
@@ -47,8 +47,6 @@ pub struct SwimConfig {
     pub max_piggyback_updates: usize,
     /// How many times to broadcast an update before dropping
     pub broadcast_limit: u32,
-    /// Anti-entropy sync interval
-    pub anti_entropy_interval: Duration,
     /// DB fallback backoff base
     pub db_backoff_base: Duration,
     /// DB fallback backoff cap
@@ -57,7 +55,7 @@ pub struct SwimConfig {
     pub db_max_attempts: u32,
 }
 
-impl Default for SwimConfig {
+impl Default for SwimRuntimeConfig {
     fn default() -> Self {
         Self {
             protocol_period: Duration::from_secs(1),
@@ -69,7 +67,6 @@ impl Default for SwimConfig {
             dead_node_reap_timeout: Duration::from_secs(300), // 5 minutes
             max_piggyback_updates: 10,
             broadcast_limit: 5,
-            anti_entropy_interval: Duration::from_secs(30),
             db_backoff_base: Duration::from_millis(100),
             db_backoff_cap: Duration::from_secs(30),
             db_max_attempts: 10,
@@ -77,7 +74,7 @@ impl Default for SwimConfig {
     }
 }
 
-impl SwimConfig {
+impl SwimRuntimeConfig {
     /// Calculate suspicion timeout based on cluster size
     ///
     /// Formula: suspicion_mult * log(n + 1) * probe_interval

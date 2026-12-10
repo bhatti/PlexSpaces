@@ -25,7 +25,6 @@
 
 use super::definition::Node;
 use super::error::NodeError;
-use std::sync::Arc;
 
 impl Node {
     /// Set ReleaseSpec for this node
@@ -144,8 +143,7 @@ impl Node {
     pub(super) async fn register_runtime_and_security_config(&self) {
         let release_spec = self.release_spec.read().await;
         if let Some(ref spec) = *release_spec {
-            let locator: Arc<dyn plexspaces_actor::InitializableServiceLocator + Send + Sync> =
-                self.service_locator.clone();
+            let locator = self.service_locator.clone();
             plexspaces_services::release_runtime_registration::register_runtime_and_security_from_release(
                 locator,
                 spec,

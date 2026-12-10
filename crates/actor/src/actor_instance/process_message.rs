@@ -21,7 +21,7 @@
 //! Order of steps for one message:
 //! 1. begin: received metric, activity timestamp;
 //! 2. barrier asks are answered by the runtime and skip everything below;
-//! 3. facets run their before-method hooks and may short-circuit or replace the payload;
+//! 3. facets run their before-method hooks and may short-circuit, reject or replace the payload;
 //! 4. the behavior handles the message;
 //! 5. facets run their after-method hook (success) or error hook (failure);
 //! 6. the outcome and latency are recorded.
@@ -32,7 +32,7 @@
 
 use std::time::Instant;
 
-use plexspaces_facet::{BeforeInterceptOutcome, FacetContainer, FacetError};
+use plexspaces_facet::{BeforeInterceptOutcome, FacetContainer, FacetError, FacetRejection};
 use plexspaces_proto::common::v1::Message;
 
 use super::message_loop::MessageLoop;
@@ -42,10 +42,15 @@ use crate::{ActorContext, ActorError, ActorId, BehaviorError, BehaviorType};
 /// Failure reason facets see when a facet short-circuited the message and the handler never ran.
 const SHORT_CIRCUITED_REASON: &str = "short-circuited by a facet before the handler";
 
+/// Message type of the reply that tells an asker its request failed (the GenServer error reply).
+const ERROR_REPLY_TYPE: &str = "error_reply";
+
 /// What the before-method facet hooks decided for a message.
 enum Dispatch {
     /// A facet answered the message with this payload; the handler must not run.
     ShortCircuit(Vec<u8>),
+    /// A facet refused the message; the handler must not run.
+    Reject { facet: String, rejection: FacetRejection },
     /// Deliver to the handler, with the payload a facet substituted, if any.
     Call { replacement: Option<Vec<u8>> },
 }
@@ -133,6 +138,7 @@ impl MessageLoop {
         };
         match interception.dispatch {
             Dispatch::ShortCircuit(reply) => self.finish_short_circuited(message, reply, slot, started).await,
+            Dispatch::Reject { facet, rejection } => self.finish_rejected(message, &facet, &rejection, slot).await,
             Dispatch::Call { replacement } => {
                 self.dispatch_to_behavior(message, replacement, interception.facets_attached, slot, started)
                     .await
@@ -206,11 +212,12 @@ impl MessageLoop {
             .await;
         let dispatch = match outcome {
             Ok(BeforeInterceptOutcome::ShortCircuit(reply)) => Dispatch::ShortCircuit(reply),
+            Ok(BeforeInterceptOutcome::Reject { facet, rejection }) => Dispatch::Reject { facet, rejection },
             Ok(BeforeInterceptOutcome::CallActor) => Dispatch::Call { replacement: None },
             Ok(BeforeInterceptOutcome::CallActorWithArgs(args)) => Dispatch::Call { replacement: Some(args) },
             Err(error) => {
                 self.close_after_before_failure(&facets, message, &error).await;
-                return Err(ActorError::FacetError(error.to_string()));
+                return Err(ActorError::FacetError(error));
             }
         };
         Ok(Interception { dispatch, facets_attached: true })
@@ -262,12 +269,59 @@ impl MessageLoop {
         Ok(())
     }
 
+    /// Step 3 outcome: a facet refused the message, so the handler does not run.
+    ///
+    /// Closed through the error path like a short-circuit (an opened message must not stay in
+    /// flight or be replayed into the handler) but counted as rejected, not ok. An ask gets an
+    /// `error_reply` carrying the code and text; a cast is logged and counted, and the actor
+    /// keeps running.
+    async fn finish_rejected(
+        &mut self,
+        message: &Message,
+        facet: &str,
+        rejection: &FacetRejection,
+        slot: MessageSlot,
+    ) -> Result<(), MessageFailure> {
+        {
+            let facets = self.facets.read().await;
+            self.close_through_error_path(&facets, &message.message_type, &rejection.to_string()).await;
+        }
+        self.metrics.record_rejected(slot, facet, rejection.code_label());
+        let is_ask = !message.correlation_id.is_empty() && !message.sender_id.is_empty();
+        if is_ask {
+            let payload = serde_json::json!({
+                "error": rejection.message,
+                "success": false,
+                "code": rejection.code_label(),
+            });
+            self.send_facet_reply_of_type(message, ERROR_REPLY_TYPE.to_string(), payload.to_string().into_bytes())
+                .await;
+        } else if tracing::enabled!(tracing::Level::WARN) {
+            tracing::warn!(
+                actor_id = %self.actor_id,
+                method = %message.message_type,
+                message_id = %message.id,
+                facet,
+                code = rejection.code_label(),
+                reason = %rejection.message,
+                "Facet rejected a cast; handler skipped"
+            );
+        }
+        Ok(())
+    }
+
     /// Sends the payload a facet produced back to the asking actor.
     async fn send_facet_reply(&self, message: &Message, payload: Vec<u8>) {
+        let message_type = format!("{}_reply", message.message_type);
+        self.send_facet_reply_of_type(message, message_type, payload).await;
+    }
+
+    /// Sends `payload` as a `message_type` reply to the asking actor.
+    async fn send_facet_reply_of_type(&self, message: &Message, message_type: String, payload: Vec<u8>) {
         let reply = Message {
             id: format!("res-{}", ulid::Ulid::new()),
             payload,
-            message_type: format!("{}_reply", message.message_type),
+            message_type,
             sender_id: self.actor_id.to_string(),
             receiver_id: message.sender_id.clone(),
             correlation_id: message.correlation_id.clone(),

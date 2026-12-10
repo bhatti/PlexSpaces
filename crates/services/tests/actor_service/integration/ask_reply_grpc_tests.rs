@@ -8,6 +8,18 @@ use plexspaces_proto::actor::v1::{AskReplyRequest, SendMessageRequest};
 use std::collections::HashMap;
 use tonic::Request;
 
+/// The `node_runner` node registers no actor and no virtual actor type, so a request for the
+/// `counter` type is refused by the routing step (`route_actor_request`) with NotFound, in the
+/// default tenant and the request's namespace (`default`). Anything else (Ok, another code,
+/// another message) is a regression of the routing or of the harness node.
+fn assert_no_counter_actor(status: &tonic::Status) {
+    assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+    assert_eq!(
+        status.message(),
+        "Actor 'counter' not found in tenant 'default', namespace 'default'"
+    );
+}
+
 #[tokio::test]
 async fn test_ask_reply_get_counter_real_grpc() {
     let mut harness = TestHarness::new_with_auth_disabled();
@@ -38,19 +50,8 @@ async fn test_ask_reply_get_counter_real_grpc() {
         timeout: None,
     });
 
-    let response = client.ask_reply(request).await;
-    match response {
-        Ok(resp) => {
-            let inner = resp.into_inner();
-            assert!(inner.success);
-            assert!(!inner.actor_id.is_empty());
-        }
-        Err(e) => {
-            if e.code() != tonic::Code::NotFound {
-                panic!("ask_reply failed: {:?}", e);
-            }
-        }
-    }
+    let status = client.ask_reply(request).await.unwrap_err();
+    assert_no_counter_actor(&status);
 
     harness.shutdown().await;
 }
@@ -84,18 +85,8 @@ async fn test_send_message_post_counter_real_grpc() {
         message_id: String::new(),
     });
 
-    let response = client.send_message(request).await;
-    match response {
-        Ok(resp) => {
-            let inner = resp.into_inner();
-            assert!(inner.success);
-        }
-        Err(e) => {
-            if e.code() != tonic::Code::NotFound {
-                panic!("send_message failed: {:?}", e);
-            }
-        }
-    }
+    let status = client.send_message(request).await.unwrap_err();
+    assert_no_counter_actor(&status);
 
     harness.shutdown().await;
 }
@@ -130,15 +121,8 @@ async fn test_ask_reply_post_counter_real_grpc() {
         timeout: None,
     });
 
-    let response = client.ask_reply(request).await;
-    match response {
-        Ok(resp) => assert!(resp.into_inner().success),
-        Err(e) => {
-            if e.code() != tonic::Code::NotFound {
-                panic!("ask_reply POST failed: {:?}", e);
-            }
-        }
-    }
+    let status = client.ask_reply(request).await.unwrap_err();
+    assert_no_counter_actor(&status);
 
     harness.shutdown().await;
 }

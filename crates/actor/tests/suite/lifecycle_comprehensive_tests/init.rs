@@ -92,14 +92,11 @@ async fn test_init_failure_prevents_start() {
     .await;
 
     let result = actor.start().await;
-    assert!(result.is_err(), "Actor start should fail if init() fails");
-
-    if let Err(e) = result {
-        assert!(
-            e.to_string().contains("init failed"),
-            "Error should contain init failure message"
-        );
-    }
+    let error = result.expect_err("Actor start should fail if init() fails");
+    assert!(
+        matches!(&error, ActorError::InvalidState(m) if m == "init failed: database connection error"),
+        "Error should contain init failure message: {error:?}"
+    );
 }
 
 #[tokio::test]

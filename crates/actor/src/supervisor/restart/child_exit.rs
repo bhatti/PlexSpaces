@@ -35,6 +35,12 @@ use super::supervisor_restart::notify_parent_of_exhaustion;
 use crate::actor_registry::ActorExit;
 use crate::{exit_reason_to_string, ActorId, ExitReason};
 
+/// Shortest wait before a failed replacement is started again.
+const MIN_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Shortest wait between two restarts of one child inside the restart window.
+const MIN_RESTART_SPACING: Duration = Duration::from_millis(100);
+
 impl Supervisor {
     /// Starts the task that reacts to the end of the child instance whose loop task is
     /// `instance`. `exit` is the report of the instance's termination watcher.
@@ -73,8 +79,10 @@ impl Supervisor {
         instance: tokio::task::Id,
         reason: ExitReason,
     ) {
-        self.wait_out_backoff(id).await;
-        let outcome = {
+        if !self.wait_out_backoff(id).await {
+            return;
+        }
+        let mut outcome = {
             let _turn = self.restart_turn.lock().await;
             if !self.is_current_instance(id, instance).await {
                 if tracing::enabled!(tracing::Level::DEBUG) {
@@ -82,14 +90,47 @@ impl Supervisor {
                 }
                 return;
             }
+            let held = tokio::time::Instant::now();
             let text = exit_reason_to_string(&reason);
-            self.apply_failure(id, Some(instance), text, Some(reason)).await
+            let outcome = self.apply_failure(id, Some(instance), text, Some(reason), true).await;
+            self.record_turn_hold(held.elapsed());
+            outcome
         };
+        // A replacement that failed to start is another failure charged to the budget (OTP): it
+        // is retried after a delay, outside the turn, until it starts or the budget is spent.
+        // The tenant cap is as transient as a failed start: another actor may stop meanwhile.
+        let retryable = |outcome: &Result<(), SupervisorError>| {
+            outcome.as_ref().is_err_and(SupervisorError::is_retryable_start)
+        };
+        let retried = retryable(&outcome);
+        // At most the budget of retries per failure, whatever the window: a backoff longer than
+        // the window would otherwise let every attempt see an empty window and retry forever.
+        let (max_restarts, within_seconds) = self.strategy.read().await.restart_budget();
+        let mut retries = 0u32;
+        while retryable(&outcome) {
+            if retries >= max_restarts {
+                self.report_budget_exceeded(id, max_restarts, within_seconds);
+                outcome = Err(SupervisorError::MaxRestartsExceeded);
+                break;
+            }
+            retries += 1;
+            if !self.sleep_unless_shut_down(self.retry_delay(id).await).await {
+                return;
+            }
+            let _turn = self.restart_turn.lock().await;
+            outcome = self.retry_unstarted_children().await;
+        }
+        if retried {
+            // In the turn: another failure's replacement has no handle until it is committed,
+            // and an unlocked reap would remove that child as "dead".
+            let _turn = self.restart_turn.lock().await;
+            self.reap_dead_children(id, None).await;
+        }
         match outcome {
             Ok(()) => {}
             Err(SupervisorError::MaxRestartsExceeded) => {
-                notify_parent_of_exhaustion(self.parent.as_deref(), &self.id, &id.to_string())
-                    .await;
+                let parent = self.parent_supervisor();
+                notify_parent_of_exhaustion(parent.as_ref(), &self.id, &id.to_string()).await;
             }
             Err(e) => warn!(
                 supervisor_id = %self.id,
@@ -103,11 +144,21 @@ impl Supervisor {
     /// Waits the exponential-backoff delay of `id` (nothing for other policies): the delay
     /// grows with the child's restarts inside the restart-intensity window, so a crash loop
     /// slows down instead of burning its budget in a hot loop. Uses the tokio clock.
-    async fn wait_out_backoff(&self, id: &ActorId) {
+    /// Returns `false` when the supervisor shut down meanwhile: nothing is restarted then.
+    async fn wait_out_backoff(&self, id: &ActorId) -> bool {
         let delay = self.backoff_delay(id).await;
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
+        delay.is_zero() || self.sleep_unless_shut_down(delay).await
+    }
+
+    /// Sleeps `delay` unless the supervisor shuts down first; returns whether it fully elapsed.
+    pub(in crate::supervisor) async fn sleep_unless_shut_down(&self, delay: Duration) -> bool {
+        crate::supervisor::sleep_unless_shut_down(&self.shutting_down, delay).await
+    }
+
+    /// The wait before retrying a replacement that failed to start: the child's backoff, but
+    /// never less than `MIN_RETRY_DELAY`, so a start that keeps failing cannot spin.
+    async fn retry_delay(&self, id: &ActorId) -> Duration {
+        self.backoff_delay(id).await.max(MIN_RETRY_DELAY)
     }
 
     /// The delay before restarting `id`, from its policy and recent restarts.
@@ -117,26 +168,26 @@ impl Supervisor {
         let Some(child) = children.get(id) else {
             return Duration::ZERO;
         };
-        let Ok(RestartPolicy::ExponentialBackoff {
-            initial_delay_ms,
-            max_delay_ms,
-            factor,
-        }) = RestartPolicy::try_from(&child.spec.proto)
-        else {
-            return Duration::ZERO;
-        };
         let now = tokio::time::Instant::now();
         let recent_restarts = child
             .restart_timestamps
             .iter()
             .filter(|&&restarted| now.duration_since(restarted) < window)
             .count();
-        Duration::from_millis(calculate_backoff_delay(
-            recent_restarts as u32,
-            initial_delay_ms,
-            max_delay_ms,
-            factor,
-        ))
+        let policy_delay = match RestartPolicy::try_from(&child.spec.proto) {
+            Ok(RestartPolicy::ExponentialBackoff { initial_delay_ms, max_delay_ms, factor }) => {
+                Duration::from_millis(calculate_backoff_delay(
+                    recent_restarts as u32,
+                    initial_delay_ms,
+                    max_delay_ms,
+                    factor,
+                ))
+            }
+            _ => Duration::ZERO,
+        };
+        // The floor applies to every policy once a restart is in the window: a child that
+        // crashes right after start must not spin the supervisor at full speed.
+        if recent_restarts == 0 { policy_delay } else { policy_delay.max(MIN_RESTART_SPACING) }
     }
 
     /// Whether `instance` is still the child's running instance (the child exists and was not
@@ -176,6 +227,10 @@ impl Supervisor {
                 .collect()
         };
         for (id, child) in removed {
+            // No instance left: its restart failed, so it is gone for good, not just finished.
+            if child.handle.is_none() {
+                self.mark_failed();
+            }
             self.unregister_child_relationship(&child.scope, &id).await;
             self.emit(SupervisorEventType::SupervisorEventChildStopped, id.to_string());
         }

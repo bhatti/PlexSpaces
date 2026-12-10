@@ -847,8 +847,14 @@ mod tests {
         assert_eq!((claimed.messages[0].id.as_str(), claimed.messages[0].delivery_count), ("5", 4));
         let idle = parse_claimed(&Value::Bulk(vec![Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(-1)])).unwrap();
         assert!(idle.messages.is_empty() && idle.next_expiry.is_none());
-        assert!(parse_claimed(&Value::Nil).is_err());
-        assert!(parse_claimed(&Value::Bulk(vec![Value::Int(0)])).is_err());
+        assert!(matches!(
+            parse_claimed(&Value::Nil),
+            Err(ChannelError::BackendError(m)) if m.starts_with("unexpected Redis reply")
+        ));
+        assert!(matches!(
+            parse_claimed(&Value::Bulk(vec![Value::Int(0)])),
+            Err(ChannelError::BackendError(m)) if m == "short claim reply"
+        ));
     }
 
     struct RedisFixture {
@@ -925,7 +931,8 @@ mod tests {
         let full = channel.send(Message { id: "b".into(), ..Default::default() }).await;
         assert!(matches!(full, Err(ChannelError::ChannelFull(_))), "{full:?}");
         let claimed = channel.try_receive(1).await.unwrap();
-        assert!(channel.send(Message { id: "b".into(), ..Default::default() }).await.is_err(), "claimed still counts");
+        let still_full = channel.send(Message { id: "b".into(), ..Default::default() }).await;
+        assert!(matches!(still_full, Err(ChannelError::ChannelFull(_))), "claimed still counts: {still_full:?}");
         channel.ack(&claimed[0].id).await.unwrap();
         channel.send(Message { id: "b".into(), ..Default::default() }).await.unwrap();
     }

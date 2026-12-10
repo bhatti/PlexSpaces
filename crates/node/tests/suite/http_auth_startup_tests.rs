@@ -17,9 +17,9 @@ use plexspaces_test_utils::test_db::TestDb;
 use reqwest::StatusCode;
 use serial_test::serial;
 
-use super::grpc_auth_startup_tests::{
-    auth_node, reserve_free_port, start, user_token, user_token_holding,
-};
+use plexspaces_test_utils::net::reserve_free_port;
+
+use super::grpc_auth_startup_tests::{auth_node, start, user_token, user_token_holding};
 use super::test_helpers::{start_node_until_listening, RunningNode};
 
 /// An HTTP route that needs an authenticated caller and answers from the claims alone.
@@ -168,7 +168,8 @@ async fn test_http_auth_disabled_no_jwt_succeeds() {
     assert_ne!(actor.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
-/// Authentication on: a request without a JWT is refused with a message that says what to send.
+/// Authentication on: a request without a JWT is refused with the stable reason and no
+/// environment hint.
 #[tokio::test]
 #[serial]
 async fn test_http_auth_enabled_no_jwt_fails() {
@@ -182,10 +183,8 @@ async fn test_http_auth_enabled_no_jwt_fails() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{route}: {body}");
-        assert!(
-            body.contains("Bearer") || body.contains("Authorization") || body.contains("JWT"),
-            "{route}: the error tells the caller to present a token: {body}"
-        );
+        assert!(body.contains("missing credential"), "{route}: {body}");
+        assert!(!body.contains("PLEXSPACES"), "{route}: no environment hint: {body}");
     }
 }
 

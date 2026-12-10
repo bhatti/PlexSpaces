@@ -92,7 +92,7 @@ async fn test_link_self_fails() {
     use plexspaces_actor::{RequestContext, RequestContextExt};
     let ctx = RequestContext::new_without_auth("default".to_string(), "default".to_string());
     let result = node.link(&ctx, actor1.id(), actor1.id()).await;
-    assert!(result.is_err());
+    assert!(matches!(result, Err(plexspaces_node::NodeError::InvalidArgument(_))));
 }
 
 #[tokio::test]

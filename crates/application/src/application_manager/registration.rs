@@ -21,9 +21,11 @@
 //! The registering tenant is the verified tenant of the request; the same name may be
 //! registered once per tenant.
 
-use super::state::{not_found, AppKey, ApplicationInstance, ApplicationManagerImpl};
-use crate::{Application, ApplicationError, SpecApplication, WasmApplication};
+use super::lifecycle::TransitionGuard;
+use super::state::{not_found, AppKey, ApplicationInstance, ApplicationManagerImpl, RestartBudget};
+use crate::{Application, ApplicationError, FailureCause, SpecApplication, WasmApplication};
 use plexspaces_actor::object_registrations;
+use plexspaces_common::release_config::positive_duration;
 use plexspaces_common::{advertised_grpc_address, RequestContext, RequestContextExt};
 use plexspaces_proto::v1::application::ApplicationState;
 use std::sync::atomic::Ordering;
@@ -38,8 +40,9 @@ pub(super) struct Prepared {
     version: String,
     dependencies: Vec<String>,
     start_timeout: Duration,
+    shutdown_timeout: Option<Duration>,
+    restart_budget: Option<RestartBudget>,
     tracked_supervisor_count: u32,
-    application_id: String,
     registration_ctx: RequestContext,
 }
 
@@ -68,6 +71,18 @@ impl ApplicationManagerImpl {
         self.insert_instance(prepared, app).await
     }
 
+    /// The stop limit `name` declared at registration (`ApplicationSpec.shutdown_timeout`);
+    /// `None` when it declares none (unset, zero or negative) or is not registered for the tenant.
+    pub async fn declared_shutdown_timeout(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+    ) -> Option<Duration> {
+        let key = Self::key(ctx, name);
+        let apps = self.applications.read().await;
+        apps.get(&key).and_then(|instance| instance.shutdown_timeout)
+    }
+
     /// Validates the application and works out its key and settings. Touches no shared state
     /// except to tell a WASM application its tenant and namespace.
     pub(super) async fn prepare_registration(
@@ -76,16 +91,20 @@ impl ApplicationManagerImpl {
         app: &dyn Application,
     ) -> Result<Prepared, ApplicationError> {
         let name = app.name().to_string();
+        // The name is the key and the namespace, so a blank one would address no application.
+        if name.trim().is_empty() {
+            return Err(ApplicationError::ConfigError(
+                "an application needs a non-empty name".to_string(),
+            ));
+        }
         let settings = app.settings();
         let start_timeout = Self::resolve_start_timeout(&name, settings.start_timeout)?;
+        let shutdown_timeout = positive_duration(settings.shutdown_timeout);
+        let restart_budget = RestartBudget::resolve(&name, settings.restart_policy)?;
         let dependencies = settings.dependencies.to_vec();
-        // Decision: the application is its own namespace, whatever namespace the caller's context
-        // names: the registry entry, the `ApplicationInfo` the manager reports and the entry
-        // `unregister` removes all use the application name, and the dashboard lists an
-        // application by that REGISTERED namespace. Pinned by the test
-        // `every_writer_of_an_applications_namespace_uses_the_application_name`. Rejected
-        // alternative: registering under the caller's namespace (two callers deploying the same
-        // name from different namespaces would then address one application by two scopes).
+        // The application is its own namespace, whatever namespace the caller names: the registry
+        // entry, `ApplicationInfo` and `unregister` all use the name, and the dashboard lists by it.
+        // Rejected: the caller's namespace (one application would be addressed by two scopes).
         let registration_ctx = ctx.clone().with_namespace(name.clone());
         let tenant_id = registration_ctx.tenant_id().to_string();
         // Every application deploys under a tenant; its actors, journal and registrations are
@@ -103,10 +122,8 @@ impl ApplicationManagerImpl {
             return Err(already_registered(&name));
         }
 
-        let mut application_id = name.clone();
         if let Some(wasm_app) = app.as_any().downcast_ref::<WasmApplication>() {
             wasm_app.set_tenant_namespace(tenant_id, name.clone()).await?;
-            application_id = wasm_app.application_id().to_string();
         } else if let Some(spec_app) = app.as_any().downcast_ref::<SpecApplication>() {
             // Stamps the verified tenant into a spec that names none and refuses a spec that
             // names another tenant (see `SpecApplication::bind_tenant`)
@@ -115,7 +132,6 @@ impl ApplicationManagerImpl {
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(
                 application_id = %name,
-                application_name = %name,
                 application_type = if app.as_any().is::<WasmApplication>() {
                     "wasm"
                 } else if app.as_any().is::<SpecApplication>() {
@@ -131,17 +147,17 @@ impl ApplicationManagerImpl {
             version: app.version().to_string(),
             dependencies,
             start_timeout,
+            shutdown_timeout,
+            restart_budget,
             tracked_supervisor_count: Self::tracked_supervisor_count_for_app(app),
-            application_id,
             registration_ctx,
         })
     }
 
     /// Records the application in the object registry when the node has one.
     ///
-    /// Known gap: this runs before the final duplicate check under the table lock, so two
-    /// racing registrations of one name both write the (identical) entry before one is refused.
-    /// Tracked in PROJECT_TRACKER.md.
+    /// This runs before the final duplicate check under the table lock, so two racing
+    /// registrations of one name both write the (identical) entry before one is refused.
     async fn register_in_object_registry(
         &self,
         prepared: &Prepared,
@@ -189,12 +205,6 @@ impl ApplicationManagerImpl {
         if apps.contains_key(&key) {
             return Err(already_registered(&key.name));
         }
-        if prepared.application_id != key.name {
-            self.ids
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(AppKey::new(&key.tenant_id, &prepared.application_id), key.clone());
-        }
         apps.insert(
             key.clone(),
             ApplicationInstance {
@@ -202,8 +212,10 @@ impl ApplicationManagerImpl {
                 version: prepared.version,
                 dependencies: prepared.dependencies,
                 start_timeout: prepared.start_timeout,
+                shutdown_timeout: prepared.shutdown_timeout,
+                restart_budget: prepared.restart_budget,
                 failure: None,
-                application_id: prepared.application_id,
+                restart_pending: false,
                 sequence: self.next_sequence.fetch_add(1, Ordering::Relaxed),
                 state: ApplicationState::ApplicationStateCreated,
                 deployed_at: std::time::SystemTime::now(),
@@ -217,7 +229,7 @@ impl ApplicationManagerImpl {
         drop(apps);
 
         self.metric_scopes.admit(&key.tenant_id, &key.name);
-        self.admit_metrics_service_scope(&key).await;
+        self.admit_metrics_service_scope(&key);
         self.emit_tracked_counts(&key, 0, prepared.tracked_supervisor_count, 0);
         Ok(())
     }
@@ -238,56 +250,67 @@ impl ApplicationManagerImpl {
     /// * `Ok(None)` - Non-WASM app unregistered
     /// * `Err(ApplicationError)` - The tenant has no such application, or it is still running
     ///
-    /// Design decision: the state check and the removal from the table are one step under the
-    /// table lock, before the object registry is touched. A start that claimed the application
-    /// in between would otherwise leave it running with its registry entry gone. If the registry
-    /// then fails, the instance is put back. Rejected alternative: checking, then unregistering
-    /// from the registry, then removing (a start can claim the application in between).
+    /// Design decision: the state check and the claim are one step under the table lock (the
+    /// instance moves to `Stopping`, so a start or a second unregister is refused). The cleanup
+    /// destroys everything the (tenant, application id) owns, so the entry stays in the table, and
+    /// the key stays reserved against a concurrent deploy, until cleanup and the registry removal
+    /// are done. A guard settles the state when the call fails or its future is dropped: one rule
+    /// for every step after the cleanup began (the cleanup itself or the registry removal): the
+    /// application is `Failed` (`CleanupFailed`, never startable, unregister allowed) until an
+    /// unregister completes. Rejected: restoring the previous state (a half-cleaned application
+    /// looks startable) and removing the entry first (a concurrent deploy of the id is wiped by
+    /// the cleanup).
     pub async fn unregister(
         &self,
         ctx: &RequestContext,
         name: &str,
     ) -> Result<Option<String>, ApplicationError> {
-        let key = self.resolve_key(ctx, name).await;
-        let instance = self.remove_unregisterable(&key).await?;
-        let module_hash = instance.app.lock().await.module_hash_for_cleanup();
+        let key = Self::key(ctx, name);
+        let (app, mut guard) = self.claim_for_unregister(&key).await?;
+        // One hold of the application's lock for the hash and the cleanup: a drop while waiting
+        // for it means no cleanup began, and the guard still restores the previous state.
+        let mut app = app.lock().await;
+        let module_hash = app.module_hash_for_cleanup();
 
-        if let Err(error) = self.unregister_from_object_registry(&key).await {
-            self.restore_instance(&key, instance).await;
+        // From here on a failure or a dropped call leaves the application `Failed`: the cleanup
+        // may have destroyed part of what it owned.
+        guard.fail_with(FailureCause::CleanupFailed);
+        let cleaned = match app.cleanup_for_undeploy().await {
+            Ok(()) => {
+                drop(app);
+                self.unregister_from_object_registry(&key).await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = cleaned {
+            guard
+                .finish(|instance| {
+                    instance.state = ApplicationState::ApplicationStateFailed;
+                    instance.failure = Some(FailureCause::CleanupFailed);
+                })
+                .await;
             return Err(error);
         }
-        self.ids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&AppKey::new(&key.tenant_id, &instance.application_id));
+        // Retracted before the removal: a drop while it waits still completes the removal.
         self.retract_application_gauges(&key);
-        instance.app.lock().await.cleanup_for_undeploy().await?;
-        if tracing::enabled!(tracing::Level::INFO) {
-            tracing::info!("Unregistered application: {}", key.name);
-        }
+        guard.finish_removed().await;
+        tracing::info!(application = %key.name, "Unregistered application");
         Ok(module_hash)
     }
 
-    /// Removes the application from the table if its state allows it.
-    async fn remove_unregisterable(&self, key: &AppKey) -> Result<ApplicationInstance, ApplicationError> {
+    /// Moves the application to `Stopping` if its state allows an unregister; returns it with the
+    /// guard that settles the state if the call is dropped (the state before the claim until the
+    /// caller starts the cleanup).
+    pub(super) async fn claim_for_unregister(
+        &self,
+        key: &AppKey,
+    ) -> Result<(Arc<tokio::sync::Mutex<Box<dyn Application>>>, TransitionGuard), ApplicationError> {
         let mut apps = self.applications.write().await;
-        let instance = apps.get(key).ok_or_else(|| not_found(&key.name))?;
+        let instance = apps.get_mut(key).ok_or_else(|| not_found(&key.name))?;
         Self::ensure_unregisterable(&key.name, instance.state.clone())?;
-        apps.remove(key).ok_or_else(|| not_found(&key.name))
-    }
-
-    /// Puts back an instance whose registry removal failed, unless the name was taken since.
-    async fn restore_instance(&self, key: &AppKey, instance: ApplicationInstance) {
-        let mut apps = self.applications.write().await;
-        if apps.contains_key(key) {
-            tracing::error!(
-                application = %key.name,
-                tenant_id = %key.tenant_id,
-                "Could not restore an application whose registry removal failed: the name was registered again"
-            );
-            return;
-        }
-        apps.insert(key.clone(), instance);
+        let previous = std::mem::replace(&mut instance.state, ApplicationState::ApplicationStateStopping);
+        let guard = TransitionGuard::new(self, key, previous);
+        Ok((Arc::clone(&instance.app), guard))
     }
 
     /// Removes the application's object-registry entry when the node has a registry.
@@ -319,15 +342,19 @@ impl ApplicationManagerImpl {
         match state {
             ApplicationState::ApplicationStateRunning
             | ApplicationState::ApplicationStateStarting
-            | ApplicationState::ApplicationStateStopping => Err(ApplicationError::Other(format!(
-                "Cannot unregister application '{}' in state {:?}. Stop it first.",
-                name, state
-            ))),
-            _ => Ok(()),
+            | ApplicationState::ApplicationStateStopping => Err(ApplicationError::InvalidState {
+                application: name.to_string(),
+                state,
+                expected: ApplicationState::ApplicationStateStopped,
+            }),
+            ApplicationState::ApplicationStateUnspecified
+            | ApplicationState::ApplicationStateCreated
+            | ApplicationState::ApplicationStateStopped
+            | ApplicationState::ApplicationStateFailed => Ok(()),
         }
     }
 }
 
 fn already_registered(name: &str) -> ApplicationError {
-    ApplicationError::Other(format!("Application '{}' already registered", name))
+    ApplicationError::AlreadyRegistered(name.to_string())
 }

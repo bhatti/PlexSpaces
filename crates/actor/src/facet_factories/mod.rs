@@ -35,22 +35,35 @@
 //!
 //! ## Module map
 //! - `config`: priority and metadata helpers shared by all factories.
-//! - `lock`, `registry`, `process_group`: factories that receive one node service.
+//! - `lock`, `registry`, `process_group`, `http_client`, `blob_storage`, `secrets`, `streaming`, `transaction`: factories that
+//!   receive one node service (`blob_storage` and `secrets` look it up per facet: it registers later)
+//!   (`http_client` also holds the forwarding client that follows service-link changes).
 //! - `simple`: factories for facets without injected services.
 
+mod blob_storage;
 mod config;
+mod http_client;
 mod lock;
 mod process_group;
 mod registry;
+mod secrets;
 mod simple;
+mod stateless_worker;
+mod streaming;
+mod transaction;
 
 #[cfg(test)]
 mod tests;
 
+pub use blob_storage::BlobStorageFacetFactory;
+pub use http_client::{HttpClientFacetFactory, LocatorOutboundHttpClient};
 pub use lock::LockFacetFactory;
 pub use process_group::ProcessGroupFacetFactory;
 pub use registry::RegistryFacetFactory;
+pub use secrets::SecretsFacetFactory;
+pub use stateless_worker::StatelessWorkerFacetFactory;
+pub use streaming::StreamingFacetFactory;
+pub use transaction::TransactionFacetFactory;
 pub use simple::{
-    EventEmitterFacetFactory, HttpClientFacetFactory, KeyValueFacetFactory, LoggingFacetFactory,
-    MetricsFacetFactory,
+    EventEmitterFacetFactory, KeyValueFacetFactory, LoggingFacetFactory, MetricsFacetFactory,
 };

@@ -96,7 +96,7 @@ impl ActorInstance {
                 Some(self.context.namespace.clone()),
             )
             .await
-            .map_err(|e| ActorError::FacetError(e.to_string()));
+            .map_err(ActorError::FacetError);
         if attached.is_err() && is_durability {
             match previous_recorder {
                 Some(recorder) => self.context.install_side_effect_recorder(recorder),
@@ -126,7 +126,7 @@ impl ActorInstance {
             .await
             .detach(facet_type, &self.id)
             .await
-            .map_err(|e| ActorError::FacetError(e.to_string()));
+            .map_err(ActorError::FacetError);
         if is_durability {
             self.context.clear_side_effect_recorder();
         }

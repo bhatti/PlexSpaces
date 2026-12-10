@@ -3,7 +3,7 @@
 // Provides distributed lock/lease coordination for background schedulers and
 // other coordination tasks. Uses version-based optimistic locking for atomic operations.
 //
-// All operations require tenant-id and namespace (via ctx) for isolation.
+// Every operation runs in the actor's host-set tenant and namespace; the ctx argument is ignored.
 // Only the holder (holder-id) that acquired the lock can renew or release it.
 
 interface locks {
@@ -29,11 +29,11 @@ interface locks {
 
     /// Acquire a lock (atomic operation).
     ///
-    /// Requires: tenant-id and namespace (ctx), lock-key (lock name), holder-id, lease-duration.
+    /// Requires: lock-key (lock name), holder-id, lease-duration.
     /// Returns: full lock record (id, version, holder-id, expires-at, etc.) or error.
     ///
     /// # Arguments
-    /// - `ctx`: Request context; supplies tenant-id and namespace (required; empty string for default)
+    /// - `ctx`: ignored by the host (the actor's tenant and namespace apply)
     /// - `lock-key`: Unique lock identifier (lock name)
     /// - `holder-id`: Identifier for the lock holder (required; only this identity can renew/release)
     /// - `lease-duration-ms`: Lock lease duration in milliseconds
@@ -50,10 +50,10 @@ interface locks {
 
     /// Renew a lock (heartbeat mechanism).
     ///
-    /// Requires: tenant-id and namespace (ctx), lock-key (id), holder-id, version.
+    /// Requires: lock-key (id), holder-id, version.
     ///
     /// # Arguments
-    /// - `ctx`: Request context (tenant-id, namespace)
+    /// - `ctx`: ignored by the host (the actor's tenant and namespace apply)
     /// - `lock-key`: Lock identifier (same as acquire)
     /// - `holder-id`: Must match current holder (only holder can renew)
     /// - `version`: Current lock version (from acquire or previous renew)
@@ -72,10 +72,10 @@ interface locks {
 
     /// Release a lock (atomic operation).
     ///
-    /// Requires: tenant-id and namespace (ctx), lock-key (id), holder-id, version.
+    /// Requires: lock-key (id), holder-id, version.
     ///
     /// # Arguments
-    /// - `ctx`: Request context (tenant-id, namespace)
+    /// - `ctx`: ignored by the host (the actor's tenant and namespace apply)
     /// - `lock-key`: Lock identifier (same as acquire)
     /// - `holder-id`: Must match current holder (only holder can release)
     /// - `version`: Current lock version (from acquire or last renew)
@@ -94,7 +94,7 @@ interface locks {
 
     /// Try to acquire a lock (non-blocking).
     ///
-    /// Requires: tenant-id and namespace (ctx), lock-key, holder-id, lease-duration.
+    /// Requires: lock-key, holder-id, lease-duration.
     /// Returns immediately if lock is held (ok(none)).
     ///
     /// # Returns
@@ -109,7 +109,7 @@ interface locks {
 
     /// Get current lock state (non-blocking).
     ///
-    /// Requires: tenant-id and namespace (ctx), lock-key.
+    /// Requires: lock-key.
     ///
     /// # Returns
     /// - `ok(option<lock>)`: Current lock state if exists, None if not found

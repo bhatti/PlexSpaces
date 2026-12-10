@@ -49,7 +49,11 @@ impl ActorRegistry {
     ///
     /// Accepts a [`ActorRegistrationParams`] bundle instead of positional arguments
     /// to keep the signature within clippy's argument limit and make call sites self-documenting.
-    pub async fn register_actor(&self, ctx: &RequestContext, p: ActorRegistrationParams) {
+    ///
+    /// # Errors
+    /// `LimitReached` (RESOURCE_EXHAUSTED, fixed text) when the actor is new and the tenant's
+    /// actor cap is reached; nothing is registered then, and the caller stops the actor it started.
+    pub async fn register_actor(&self, ctx: &RequestContext, p: ActorRegistrationParams) -> Result<(), ActorRegistryError> {
         let ActorRegistrationParams {
             actor_id,
             sender,
@@ -65,10 +69,10 @@ impl ActorRegistry {
             instance.as_ref(),
         )
         .await;
-        self.admit_metric_scope(ctx, &actor_id);
         let was_new = self
             .insert_live_sender(ctx, &actor_id, sender, instance.is_none())
-            .await;
+            .await?;
+        self.admit_metric_scope(ctx, &actor_id);
 
         // Resource requirements are tracked per actor for scheduling.
         if let Some(config) = config {
@@ -88,6 +92,7 @@ impl ActorRegistry {
             instance.is_some(),
             was_new,
         );
+        Ok(())
     }
 
     /// Stamps the sender with the metadata other components read back from it
@@ -120,7 +125,7 @@ impl ActorRegistry {
         actor_id: &ActorId,
         sender: Arc<dyn MessageSender>,
         inherit_state_handle: bool,
-    ) -> bool {
+    ) -> Result<bool, ActorRegistryError> {
         let scoped_key = ScopedActorKey::new(ctx, actor_id);
         let mut actors = self.actors.write().await;
         if inherit_state_handle {
@@ -139,17 +144,24 @@ impl ActorRegistry {
                 }
             }
         }
-        let was_new = actors.insert(scoped_key.clone(), sender).is_none();
-        drop(actors);
+        // Decision: a new entry is admitted against the tenant's cap here, under both locks and
+        // before the sender is stored, so every registration path is covered and a refusal leaves
+        // no sender behind. Lock order: actors, then inventory.
+        self.admit_inventory_entry(&scoped_key).await?;
+        let was_new = actors.insert(scoped_key, sender).is_none();
+        Ok(was_new)
+    }
 
-        // Keep the registered discoverability inventory in sync with live registrations.
-        if was_new {
-            self.registered_actor_entries
-                .write()
-                .await
-                .insert(scoped_key);
+    /// Adds `key` to the registered inventory. A new entry counts against the cap of its tenant,
+    /// under the inventory lock so the count and the set cannot disagree; an entry already there
+    /// (a passivated virtual actor being activated, a re-registration) takes no new slot.
+    async fn admit_inventory_entry(&self, key: &ScopedActorKey) -> Result<(), ActorRegistryError> {
+        let mut inventory = self.registered_actor_entries.write().await;
+        if !inventory.contains(key) {
+            self.actor_quota.admit(&key.tenant_id)?;
+            inventory.insert(key.clone());
         }
-        was_new
+        Ok(())
     }
 
     /// Adds `actor_id` to the `(tenant, namespace, actor_type)` index (idempotent).
@@ -218,18 +230,41 @@ impl ActorRegistry {
     /// including rebuild configuration, facets, labels, tenant/namespace, and activation
     /// strategy. The registry stores only the indexing state needed for local type discovery
     /// and tenant/namespace scoping while the actor is passivated.
+    ///
+    /// # Errors
+    /// `LimitReached` (RESOURCE_EXHAUSTED, fixed text) when the entry is new and the tenant's
+    /// actor cap is reached.
     pub async fn register_virtual_actor_index(
         &self,
         ctx: &RequestContext,
         actor_id: ActorId,
         actor_type: String,
-    ) {
+    ) -> Result<(), ActorRegistryError> {
+        self.admit_inventory_entry(&ScopedActorKey::new(ctx, &actor_id)).await?;
         self.admit_metric_scope(ctx, &actor_id);
-        self.registered_actor_entries
-            .write()
-            .await
-            .insert(ScopedActorKey::new(ctx, &actor_id));
         self.index_actor_type(ctx, &actor_id, actor_type).await;
+        Ok(())
+    }
+
+    /// Drops the inventory entries (and type index entries) of virtual actors whose metadata was
+    /// removed (an application undeploy), freeing their slots of the actor cap. An actor that
+    /// still has a live sender is skipped.
+    pub(crate) async fn forget_virtual_entries(&self, tenant_id: &str, actor_ids: &[ActorId]) {
+        let mut forgotten = Vec::new();
+        {
+            let actors = self.actors.write().await;
+            let mut inventory = self.registered_actor_entries.write().await;
+            for actor_id in actor_ids {
+                let key = ScopedActorKey::for_tenant(tenant_id, actor_id);
+                if !actors.contains_key(&key) && inventory.remove(&key) {
+                    self.actor_quota.note_removed(tenant_id);
+                    forgotten.push(key);
+                }
+            }
+        }
+        for key in forgotten {
+            self.deindex_actor_type(&key, None).await;
+        }
     }
 
     /// Removes every trace of an actor in the tenant of `ctx`: sender, registered inventory,
@@ -262,13 +297,30 @@ impl ActorRegistry {
         expected: Option<&Arc<dyn MessageSender>>,
     ) -> bool {
         let key = ScopedActorKey::new(ctx, actor_id);
+        // Decision: a virtual actor keeps its inventory entry (and so its slot of the actor cap)
+        // when its instance stops, because its metadata stays and it remains addressable; the
+        // entry leaves with the metadata (`forget_virtual_entries`). Rejected: dropping it at
+        // passivation (a tenant could grow the manager's metadata past the cap).
+        let keeps_entry = match self.virtual_manager() {
+            Some(manager) => manager.is_virtual(ctx, actor_id).await,
+            None => false,
+        };
 
         let removed_sender = {
             let mut actors = self.actors.write().await;
-            match (actors.get(&key), expected) {
+            let removed = match (actors.get(&key), expected) {
                 (Some(current), Some(expected)) if !same_sender(current, expected) => return false,
                 _ => actors.remove(&key),
+            };
+            // The inventory entry leaves under the same actors lock, so a registration that
+            // follows sees both gone or both present and the count cannot drift.
+            if !keeps_entry {
+                let mut inventory = self.registered_actor_entries.write().await;
+                if inventory.remove(&key) {
+                    self.actor_quota.note_removed(&key.tenant_id);
+                }
             }
+            removed
         };
         if let Some(sender) = &removed_sender {
             metrics::gauge!("plexspaces_actor_active",
@@ -276,11 +328,12 @@ impl ActorRegistry {
                 "namespace" => key.namespace.clone()
             )
             .decrement(1.0);
-            self.deindex_actor_type(&key, sender.actor_type()).await;
-        } else {
+            if !keeps_entry {
+                self.deindex_actor_type(&key, sender.actor_type()).await;
+            }
+        } else if !keeps_entry {
             self.deindex_actor_type(&key, None).await;
         }
-        self.registered_actor_entries.write().await.remove(&key);
         self.actor_configs.write().await.remove(&key);
         self.remove_from_hierarchy(&key).await;
         // The facet manager takes its own lock; none of the registry locks above is held.

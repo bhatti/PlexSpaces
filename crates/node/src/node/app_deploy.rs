@@ -430,8 +430,11 @@ impl Node {
         &self,
         wasm_apps_dir_str: String,
         node_connectivity: Arc<dyn plexspaces_actor::NodeConnectivity>,
-    ) {
+    ) -> Result<(), super::error::NodeError> {
+        let metrics = self.lookup_metrics_service().await?;
+        let durability = self.guest_durability().await;
         let service_locator_for_deploy = self.service_locator.clone();
+        let shutdown_grace = self.configured_shutdown_grace().await;
         // Registered BEFORE the loader is spawned, so the checker exists whenever it finishes.
         let health = register_loader_health(self.health_reporter().await).await;
         let loader = tokio::spawn(async move {
@@ -444,10 +447,14 @@ impl Node {
                 &wasm_apps_dir,
                 service_locator_for_deploy,
                 Some(node_connectivity),
+                shutdown_grace,
+                metrics,
+                durability,
             )
             .await
         });
         // Supervised: a panic of the loader task is recorded as degraded health too.
         tokio::spawn(async move { finish_loader_run(&health, loader.await) });
+        Ok(())
     }
 }

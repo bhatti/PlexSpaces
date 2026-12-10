@@ -21,40 +21,35 @@ use super::api_token_repository::ApiTokenRepositoryError;
 use super::repository::UserRepositoryError;
 use super::service::{build_page_response, page_bounds, UserServiceImpl};
 use super::tenant_scope::resolve_tenant_filter;
-
-/// Scopes of a token that names none.
-fn token_scopes(req: &CreateApiTokenRequest) -> Vec<String> {
-    if req.scopes.is_empty() {
-        vec!["read".into(), "write".into()]
-    } else {
-        req.scopes.clone()
-    }
-}
-
-/// Unix expiry of a new token: the requested ttl, 90 days by default.
-fn token_expiry(req: &CreateApiTokenRequest) -> Option<i64> {
-    let ttl_secs = req
-        .ttl
-        .as_ref()
-        .map(|d| d.seconds)
-        .unwrap_or(90 * 24 * 3600);
-    Some(chrono::Utc::now().timestamp() + ttl_secs)
-}
+use super::token_request::validate_token_request;
 
 fn token_error_status(error: ApiTokenRepositoryError) -> Status {
     match error {
         ApiTokenRepositoryError::NotFound(msg) => Status::not_found(msg),
         ApiTokenRepositoryError::PermissionDenied(msg) => Status::permission_denied(msg),
-        ApiTokenRepositoryError::Database(msg) => Status::internal(msg),
+        ApiTokenRepositoryError::Database(msg) => internal_status(msg),
     }
 }
 
-fn user_error_status(error: UserRepositoryError) -> Status {
+pub(super) fn user_error_status(error: UserRepositoryError) -> Status {
     match error {
         UserRepositoryError::InvalidNamespaces(_) => Status::invalid_argument(error.to_string()),
-        other => Status::internal(other.to_string()),
+        other => internal_status(other),
     }
 }
+
+/// `INTERNAL` with a fixed text; the error (which can carry SQL, paths or constraint names)
+/// goes to the log only.
+fn internal_status(error: impl std::fmt::Display) -> Status {
+    crate::internal_failure::internal_failure("user service request", &error)
+}
+
+const MAX_DISPLAY_NAME_BYTES: usize = 256;
+const MAX_AVATAR_URL_BYTES: usize = 2048;
+/// The proto caps `request_id` at 40; the response echoes it.
+const MAX_REQUEST_ID_BYTES: usize = 40;
+/// User ids are ULIDs (26 bytes); the bound only keeps a hostile id out of the lookup.
+const MAX_USER_ID_BYTES: usize = 128;
 
 /// Namespaces for a new token minted over gRPC, or the status refusing the request.
 ///
@@ -217,6 +212,26 @@ impl UserService for UserServiceImpl {
         if req.user_id.is_empty() {
             return Err(Status::invalid_argument("user_id is required"));
         }
+        if req.user_id.len() > MAX_USER_ID_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "user_id is longer than {MAX_USER_ID_BYTES} bytes"
+            )));
+        }
+        if req.request_id.len() > MAX_REQUEST_ID_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "request_id is longer than {MAX_REQUEST_ID_BYTES} bytes"
+            )));
+        }
+        if req.display_name.len() > MAX_DISPLAY_NAME_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "display_name is longer than {MAX_DISPLAY_NAME_BYTES} bytes"
+            )));
+        }
+        if req.avatar_url.len() > MAX_AVATAR_URL_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "avatar_url is longer than {MAX_AVATAR_URL_BYTES} bytes"
+            )));
+        }
 
         // The target must live in the caller's tenant (the system scope may update any user); a
         // user of another tenant is reported as absent so ids of other tenants are not probed.
@@ -224,7 +239,7 @@ impl UserService for UserServiceImpl {
             .user_repo
             .find_by_id(&req.user_id)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(internal_status)?
             .filter(|user| ctx.is_system_admin() || user.tenant_id == ctx.tenant_id())
             .ok_or_else(|| Status::not_found("user not found"))?;
 
@@ -284,7 +299,7 @@ impl UserService for UserServiceImpl {
             .user_repo
             .find_by_id(&req.user_id)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(internal_status)?
             .filter(|user| ctx.is_system_admin() || user.tenant_id == ctx.tenant_id())
             .ok_or_else(|| Status::not_found("user not found"))?;
 
@@ -329,7 +344,7 @@ impl UserService for UserServiceImpl {
         let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
 
         let req = request.into_inner();
-        let (offset, limit) = page_bounds(req.page);
+        let (offset, limit) = page_bounds(req.page)?;
 
         // Only the system scope may query another tenant or span all of them.
         let tenant_filter = resolve_tenant_filter(&ctx, &req.tenant_id_filter)?;
@@ -338,7 +353,7 @@ impl UserService for UserServiceImpl {
             .user_repo
             .list_users(tenant_filter.as_deref(), offset, limit)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(internal_status)?;
 
         Ok(Response::new(ListUsersResponse {
             request_id: req.request_id.clone(),
@@ -356,14 +371,14 @@ impl UserService for UserServiceImpl {
         let ctx = self.caller_context(request.metadata(), request.extensions()).await?;
 
         let req = request.into_inner();
-        let (offset, limit) = page_bounds(req.page);
+        let (offset, limit) = page_bounds(req.page)?;
 
         if ctx.is_system_admin() {
             let (tenants, total) = self
                 .tenant_repo
                 .list_tenants(offset, limit)
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?;
+                .map_err(internal_status)?;
 
             Ok(Response::new(ListTenantsResponse {
                 request_id: req.request_id.clone(),
@@ -376,7 +391,7 @@ impl UserService for UserServiceImpl {
                 .tenant_repo
                 .get_tenant(ctx.tenant_id())
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?;
+                .map_err(internal_status)?;
 
             let tenants: Vec<_> = tenant.into_iter().collect();
             let total = tenants.len() as i32;
@@ -397,13 +412,12 @@ impl UserService for UserServiceImpl {
 
         let req = request.into_inner();
 
-        if req.name.is_empty() {
-            return Err(Status::invalid_argument("name is required"));
-        }
-
-        let scopes = token_scopes(&req);
+        // The ttl is whole seconds; the nanos of the proto duration are not part of a token's
+        // lifetime, and a negative or out-of-range value is refused, never wrapped.
+        let checked = validate_token_request(&req.name, &req.scopes, req.ttl.as_ref().map(|d| d.seconds))
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let namespaces = token_namespaces(&ctx, &req)?;
-        let expires_at = token_expiry(&req);
+        let expires_at = chrono::Utc::now().timestamp().checked_add(checked.ttl_secs);
 
         let token_id = ulid::Ulid::new().to_string();
 
@@ -412,7 +426,7 @@ impl UserService for UserServiceImpl {
             user_id: user_id.clone(),
             tenant_id: ctx.tenant_id().to_string(),
             name: req.name.clone(),
-            scopes,
+            scopes: checked.scopes,
             namespaces,
             expires_at: expires_at.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
             is_admin: ctx.is_admin(),
@@ -422,18 +436,16 @@ impl UserService for UserServiceImpl {
             .token_repo
             .create(&record)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(internal_status)?;
 
         metrics::counter!("plexspaces_api_tokens_created_total").increment(1);
         tracing::info!(user_id = %user_id, token_id = %token.token_id, name = %req.name, "auth.api_token.created");
 
-        // The plaintext JWT is generated by the caller (HTTP route handler)
-        // which has access to the signing key. The gRPC layer returns token_id
-        // so the caller can embed it as the JWT jti claim.
+        // Only the node holds the signing key: the signed JWT comes from the HTTP route, and
+        // the row returned here carries the `token_id` that becomes its `jti`.
         Ok(Response::new(CreateApiTokenResponse {
             request_id: req.request_id.clone(),
             token: Some(token),
-            plaintext: token_id,
         }))
     }
 
@@ -471,13 +483,13 @@ impl UserService for UserServiceImpl {
         let user_id = caller_user_id(&ctx)?;
 
         let req = request.into_inner();
-        let (offset, limit) = page_bounds(req.page);
+        let (offset, limit) = page_bounds(req.page)?;
 
         let (tokens, total) = self
             .token_repo
             .list_for_user(&user_id, offset, limit)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(internal_status)?;
 
         Ok(Response::new(ListApiTokensResponse {
             request_id: req.request_id.clone(),

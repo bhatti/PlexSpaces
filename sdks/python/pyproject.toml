@@ -31,7 +31,13 @@ dependencies = []
 proto = [
     "betterproto>=2.0.0b7",
 ]
+# ws: thin-node WebSocket client (plexspaces.ws_thin_client); not used by WASM guests
+ws = [
+    "websockets>=13",
+    "betterproto>=2.0.0b7",
+]
 dev = [
+    "websockets>=13",
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
     "componentize-py>=0.12",
@@ -44,9 +50,9 @@ dev = [
 plexspaces-py = "plexspaces_cli.build:main"
 
 [project.urls]
-Homepage = "https://github.com/plexspaces/plexspaces"
+Homepage = "https://github.com/bhatti/PlexSpaces"
 Documentation = "https://docs.plexspaces.io"
-Repository = "https://github.com/plexspaces/plexspaces"
+Repository = "https://github.com/bhatti/PlexSpaces"
 
 [tool.setuptools.packages.find]
 include = ["plexspaces*"]

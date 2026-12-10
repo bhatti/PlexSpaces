@@ -30,7 +30,6 @@ plexspaces-proto = { path = "../proto" }
 plexspaces-actor = { path = "../actor" }
 plexspaces-common = { path = "../common" }
 plexspaces-channel = { path = "../channel" }
-plexspaces-keyvalue = { path = "../keyvalue" }
 
 # Async runtime
 tokio = { workspace = true }
@@ -41,10 +40,6 @@ tonic = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 base64 = "0.22"
-
-# Serialization
-serde = { workspace = true }
-serde_json = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
@@ -78,7 +73,6 @@ all-backends = ["postgres-backend", "redis-backend", "sqlite-backend", "ddb-back
 
 [dev-dependencies]
 plexspaces-actor = { path = "../actor", features = ["test-support"] }
-plexspaces-keyvalue = { path = "../keyvalue", features = ["sql-backend"] }
 tokio-test = "0.4"
 anyhow = { workspace = true }
 env_logger = { workspace = true }

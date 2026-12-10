@@ -154,7 +154,11 @@ async fn a_ping_is_answered_with_a_pong_on_the_callers_correlation_id() {
     // The behavior never sees the ping: the next message it handles is the data message.
     pinged.actor.send(create_test_message(b"after-ping".to_vec())).await.unwrap();
     assert_eq!(next_event(&mut handled_rx).await.payload, b"after-ping");
-    assert!(handled_rx.try_recv().is_err(), "only the data message reaches the behavior");
+    assert_eq!(
+        handled_rx.try_recv().unwrap_err(),
+        mpsc::error::TryRecvError::Empty,
+        "only the data message reaches the behavior"
+    );
     pinged.actor.stop().await.unwrap();
     pinged.handle.await.unwrap();
 }
@@ -307,4 +311,59 @@ fn error_text_never_carries_the_span_cloning_panic_message() {
 
     assert!(!text.contains("tried to clone a span"));
     assert!(text.contains("span cloning issue"));
+}
+
+/// A message that carries the correlation id of a pending ask.
+fn ask_message(correlation_id: &str) -> Message {
+    Message { correlation_id: correlation_id.to_string(), ..create_test_message(b"ask".to_vec()) }
+}
+
+#[tokio::test]
+async fn dropping_an_in_flight_message_fails_its_ask_and_ends_its_count() {
+    use crate::actor_instance::message_loop::InFlight;
+    use crate::pending_asks::PendingAsks;
+    let (mailbox, _receiver) = default_mailbox(&runtime_actor_id("in-flight-dropped")).await;
+    let mailbox = Arc::new(mailbox);
+    let asks = Arc::new(PendingAsks::new(Duration::from_secs(60)));
+    let mut reply = asks.register("c1".to_string(), "tenant", Duration::from_secs(60)).unwrap();
+
+    let in_flight = InFlight::begin(&mailbox, Some(&asks), "tenant", &ask_message("c1"));
+    assert_eq!(mailbox.in_flight(), 1);
+    drop(in_flight);
+
+    assert_eq!(mailbox.in_flight(), 0);
+    assert!(
+        matches!(reply.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)),
+        "the asker's channel is closed without a reply"
+    );
+}
+
+#[tokio::test]
+async fn ending_an_in_flight_message_leaves_its_ask_to_the_reply() {
+    use crate::actor_instance::message_loop::InFlight;
+    use crate::pending_asks::PendingAsks;
+    let (mailbox, _receiver) = default_mailbox(&runtime_actor_id("in-flight-ended")).await;
+    let mailbox = Arc::new(mailbox);
+    let asks = Arc::new(PendingAsks::new(Duration::from_secs(60)));
+    let mut reply = asks.register("c1".to_string(), "tenant", Duration::from_secs(60)).unwrap();
+
+    InFlight::begin(&mailbox, Some(&asks), "tenant", &ask_message("c1")).end();
+
+    assert_eq!(mailbox.in_flight(), 0);
+    assert!(matches!(reply.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn dropping_an_in_flight_message_does_not_fail_another_tenants_ask() {
+    use crate::actor_instance::message_loop::InFlight;
+    use crate::pending_asks::PendingAsks;
+    let (mailbox, _receiver) = default_mailbox(&runtime_actor_id("in-flight-foreign")).await;
+    let mailbox = Arc::new(mailbox);
+    let asks = Arc::new(PendingAsks::new(Duration::from_secs(60)));
+    let mut victim = asks.register("c1".to_string(), "victim", Duration::from_secs(60)).unwrap();
+
+    // The message names the victim's correlation id but is handled in another tenant.
+    drop(InFlight::begin(&mailbox, Some(&asks), "attacker", &ask_message("c1")));
+
+    assert!(matches!(victim.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
 }

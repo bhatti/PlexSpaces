@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_started()
         .await;
 
-    // Node is now running in the background and ready to use.
+    // The node runs in the background and is ready to use.
     println!("Node started: {}", node.id());
 
     Ok(())
@@ -42,7 +42,7 @@ Use `build()` when you only need initialized services in-process. Use `build_sta
 use plexspaces_node::NodeBuilder;
 use plexspaces_sdk::{
     gen_server_actor, plexspaces_handlers, handler,
-    RequestContext, spawn_with_facets, call_message, json,
+    RequestContext, RequestContextExt, spawn_with_facets, call_message, json,
 };
 use std::time::Duration;
 
@@ -99,7 +99,7 @@ let actor_ref = spawn_with_facets(
 
 // Send request-reply message using SDK helper
 let request = call_message(json!({ "action": "get" }));
-let reply = actor_ref.ask(request, Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
 let result: serde_json::Value = serde_json::from_slice(&reply.payload)?;
 println!("Count: {}", result["count"]);
 ```
@@ -111,21 +111,22 @@ println!("Count: {}", result["count"]);
 All operations in PlexSpaces require a `RequestContext` for tenant isolation:
 
 ```rust
-use plexspaces_actor::RequestContext;
+use plexspaces_actor::{RequestContext, RequestContextExt};
 
 // Create context from JWT claims (typically done in middleware)
-let ctx = RequestContext::new("tenant-123".to_string())
-    .with_namespace("production".to_string())
+let ctx = RequestContext::new("tenant-123".to_string(), "production".to_string(), true)?
     .with_user_id("user-456".to_string())
     .with_correlation_id("corr-789".to_string());
 
 // Pass context to services/repositories
 let result = blob_service.upload_blob(
     &ctx,
-    "my-file.txt",
-    data,
-    Some("text/plain".to_string()),
-    None, None, HashMap::new(), HashMap::new(), None
+    UploadBlobParams {
+        name: "my-file.txt".to_string(),
+        data: data.into(),
+        content_type: Some("text/plain".to_string()),
+        ..Default::default()
+    },
 ).await?;
 ```
 
@@ -168,26 +169,25 @@ repository.save(&ctx, &metadata).await?;
 All service methods require RequestContext:
 
 ```rust
-use plexspaces_blob::BlobService;
+use plexspaces_blob::{BlobService, ListFilters, UploadBlobParams};
 use plexspaces_actor::RequestContext;
 
 // Upload blob (tenant_id from context)
 let metadata = blob_service.upload_blob(
     &ctx,
-    "file.txt",
-    data,
-    None, None, None, HashMap::new(), HashMap::new(), None
+    UploadBlobParams { name: "file.txt".to_string(), data: data.into(), ..Default::default() },
 ).await?;
 
-// Download blob (only if belongs to tenant in context)
+// Download blob (only if belongs to tenant in context). A re-upload of an existing name in the
+// same tenant and namespace replaces the earlier blob by design: use the new blob id.
 let data = blob_service.download_blob(&ctx, &metadata.blob_id).await?;
 
 // List blobs (only for tenant in context)
 let (blobs, total) = blob_service.list_blobs(
     &ctx,
     &ListFilters::default(),
-    10,
-    1
+    10,  // limit
+    0    // offset
 ).await?;
 ```
 
@@ -196,57 +196,40 @@ let (blobs, total) = blob_service.list_blobs(
 ### Creating RequestContext
 
 ```rust
-use plexspaces_actor::RequestContext;
+use plexspaces_actor::{RequestContext, RequestContextExt};
 
-// Basic context (required tenant_id)
-let ctx = RequestContext::new("tenant-123".to_string());
+// Basic context without authentication (tests, auth-off nodes)
+let ctx = RequestContext::new_without_auth("tenant-123".to_string(), "production".to_string());
 
-// With namespace
-let ctx = RequestContext::new("tenant-123".to_string())
-    .with_namespace("production".to_string());
+// Validated constructor (an empty tenant is refused when auth_enabled is true)
+let ctx = RequestContext::new("tenant-123".to_string(), "production".to_string(), true)?;
 
 // With user information
-let ctx = RequestContext::new("tenant-123".to_string())
-    .with_namespace("production".to_string())
+let ctx = RequestContext::new_without_auth("tenant-123".to_string(), "production".to_string())
     .with_user_id("user-456".to_string())
     .with_correlation_id("corr-789".to_string());
 
 // With metadata
-let ctx = RequestContext::new("tenant-123".to_string())
+let ctx = RequestContext::new_without_auth("tenant-123".to_string(), "production".to_string())
     .with_metadata("source".to_string(), "api".to_string())
     .with_metadata("version".to_string(), "v1".to_string());
 ```
 
 ### Extracting from gRPC Metadata
 
+The tenant, namespace and user come from the `x-tenant-id`, `x-namespace` and `x-user-id` metadata
+that the auth middleware stamps from the verified JWT claims (a client cannot supply them when
+auth is enabled). One shared function builds the context:
+
 ```rust
 use tonic::Request;
-use plexspaces_actor::RequestContext;
+use plexspaces_actor::{request_context_from_grpc_metadata, RequestContext};
 
-fn extract_context_from_request<T>(request: &Request<T>) -> Result<RequestContext, String> {
-    let metadata = request.metadata();
-    
-    // Extract tenant_id from middleware-populated metadata.
-    // Client requests must not supply tenant identity directly when auth is enabled.
-    let tenant_id = metadata.get("x-tenant-id")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| "Missing x-tenant-id metadata set by auth middleware".to_string())?;
-    
-    let namespace = metadata.get("x-namespace")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("default");
-    
-    let user_id = metadata.get("x-user-id")
-        .and_then(|v| v.to_str().ok());
-    
-    let mut ctx = RequestContext::new(tenant_id.to_string())
-        .with_namespace(namespace.to_string());
-    
-    if let Some(uid) = user_id {
-        ctx = ctx.with_user_id(uid.to_string());
-    }
-    
-    Ok(ctx)
+fn extract_context_from_request<T>(
+    request: &Request<T>,
+    auth_enabled: bool,
+) -> Result<RequestContext, plexspaces_actor::RequestContextError> {
+    request_context_from_grpc_metadata(request.metadata(), &Default::default(), auth_enabled)
 }
 ```
 
@@ -582,27 +565,24 @@ if metadata.tenant_id != ctx.tenant_id() {
 ### Complete Example: Blob Service with Tenant Isolation
 
 ```rust
-use plexspaces_blob::{BlobService, BlobRepository};
+use plexspaces_blob::{BlobMetadata, BlobResult, BlobService, ListFilters, UploadBlobParams};
 use plexspaces_actor::RequestContext;
-use std::collections::HashMap;
 
 async fn upload_file(
     blob_service: &BlobService,
     ctx: &RequestContext,
     filename: &str,
     data: Vec<u8>,
-) -> Result<String> {
+) -> BlobResult<String> {
     // Upload blob (tenant_id from context)
     let metadata = blob_service.upload_blob(
         ctx,
-        filename,
-        data,
-        Some("application/octet-stream".to_string()),
-        None,  // blob_group
-        None,  // kind
-        HashMap::new(),  // metadata
-        HashMap::new(),  // tags
-        None,  // expires_after
+        UploadBlobParams {
+            name: filename.to_string(),
+            data: data.into(),
+            content_type: Some("application/octet-stream".to_string()),
+            ..Default::default()
+        },
     ).await?;
     
     Ok(metadata.blob_id)
@@ -612,7 +592,7 @@ async fn download_file(
     blob_service: &BlobService,
     ctx: &RequestContext,
     blob_id: &str,
-) -> Result<Vec<u8>> {
+) -> BlobResult<Vec<u8>> {
     // Download blob (automatically filtered by tenant_id)
     blob_service.download_blob(ctx, blob_id).await
 }
@@ -620,14 +600,14 @@ async fn download_file(
 async fn list_files(
     blob_service: &BlobService,
     ctx: &RequestContext,
-    page: i64,
-) -> Result<(Vec<BlobMetadata>, i64)> {
+    offset: i64,
+) -> BlobResult<(Vec<BlobMetadata>, i64)> {
     // List blobs (only for tenant in context)
     blob_service.list_blobs(
         ctx,
         &ListFilters::default(),
-        10,  // page_size
-        page,
+        10,  // limit
+        offset,
     ).await
 }
 ```

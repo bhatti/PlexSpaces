@@ -103,8 +103,11 @@ pub enum PageTokenError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PageSizeError {
     /// A client sent a negative `page_size`.
-    #[error("page_size must not be negative (got {0})")]
+    #[error("page size must not be negative (got {0})")]
     Negative(i32),
+    /// A client sent a negative `offset`.
+    #[error("page offset must not be negative (got {0})")]
+    NegativeOffset(i32),
     /// A storage was asked for zero rows.
     #[error("page limit must be at least 1")]
     Zero,
@@ -121,6 +124,16 @@ pub fn clamp_page_size(requested: i32) -> Result<usize, PageSizeError> {
         0 => Ok(DEFAULT_PAGE_SIZE),
         size => Ok((size as usize).min(MAX_PAGE_SIZE)),
     }
+}
+
+/// The `(offset, limit)` of an offset/limit list request: the limit follows [`clamp_page_size`]
+/// and a negative offset is an error. The one rule behind every offset-paged list; callers keep
+/// only the mapping of the error to their own status.
+pub fn page_window(offset: i32, limit: i32) -> Result<(usize, usize), PageSizeError> {
+    if offset < 0 {
+        return Err(PageSizeError::NegativeOffset(offset));
+    }
+    Ok((offset as usize, clamp_page_size(limit)?))
 }
 
 /// Page size for an optional client value (an HTTP query parameter or an optional proto field):
@@ -371,7 +384,16 @@ mod tests {
         for (requested, expected) in cases {
             assert_eq!(clamp_page_size(requested), expected, "{requested}");
         }
-        assert!(PageSizeError::Negative(-1).to_string().contains("page_size"));
+        assert!(PageSizeError::Negative(-1).to_string().contains("page size must not be negative"));
+    }
+
+    #[test]
+    fn page_window_follows_the_clamp_and_refuses_a_negative_offset_or_limit() {
+        assert_eq!(page_window(0, 0), Ok((0, DEFAULT_PAGE_SIZE)));
+        assert_eq!(page_window(5, 7), Ok((5, 7)));
+        assert_eq!(page_window(0, MAX_PAGE_SIZE as i32 + 1), Ok((0, MAX_PAGE_SIZE)));
+        assert_eq!(page_window(-3, 0), Err(PageSizeError::NegativeOffset(-3)));
+        assert_eq!(page_window(0, -1), Err(PageSizeError::Negative(-1)));
     }
 
     #[test]

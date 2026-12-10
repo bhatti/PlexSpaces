@@ -681,7 +681,8 @@ mod tests {
         );
         let _held = service.watch(tenant_watch("a")).await.unwrap().into_inner();
         for tenant in ["a", "b", "c"] {
-            assert!(service.watch(tenant_watch(tenant)).await.is_err());
+            let refused = service.watch(tenant_watch(tenant)).await.err().expect("refused");
+            assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
         }
         let open = service.per_tenant.open.lock().unwrap();
         assert_eq!(open.len(), 1, "only the holder is tracked: {open:?}");

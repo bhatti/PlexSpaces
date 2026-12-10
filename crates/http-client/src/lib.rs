@@ -13,5 +13,5 @@ mod policy;
 mod retry;
 
 pub use client::ResilientOutboundHttpClient;
-pub use error::OutboundHttpClientError;
+pub use error::{OutboundHttpClientError, OutboundHttpConfigError};
 pub use policy::{merge_client_transport_policy, tenant_allowed, validate_application_service_links};

@@ -48,9 +48,13 @@ pub(super) const METRIC_REFUTATIONS: &str = "plexspaces_swim_refutations_total";
 pub(super) const METRIC_UPDATES_BROADCAST: &str = "plexspaces_swim_updates_broadcast_total";
 /// Metric: Membership updates received
 pub(super) const METRIC_UPDATES_RECEIVED: &str = "plexspaces_swim_updates_received_total";
-/// Metric: Anti-entropy syncs performed
-pub(super) const METRIC_ANTI_ENTROPY_SYNCS: &str = "plexspaces_swim_anti_entropy_syncs_total";
 /// Metric: Protocol round duration
 pub(super) const METRIC_ROUND_DURATION: &str = "plexspaces_swim_round_duration_seconds";
 /// Metric: Probe latency histogram
 pub(super) const METRIC_PROBE_LATENCY: &str = "plexspaces_swim_probe_latency_seconds";
+/// Metric: Gossip about a thin node id that was ignored
+pub(super) const METRIC_GOSSIPED_THIN_REFUSED: &str =
+    "plexspaces_swim_gossiped_thin_refused_total";
+/// Metric: Ping responses whose identity claim was refused (recorded by the prober)
+pub(in crate::node_registry) const METRIC_PEER_IDENTITY_REJECTED: &str =
+    "plexspaces_swim_peer_identity_rejected_total";

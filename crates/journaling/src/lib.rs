@@ -186,7 +186,10 @@ pub use storage::PostgresJournalStorage;
 #[cfg(feature = "sqlite-backend")]
 pub use storage::SqliteJournalStorage;
 // Re-export JournalStorage trait from service-traits
-pub use plexspaces_service_traits::{JournalError, JournalResult, JournalStorage};
+pub use plexspaces_service_traits::{
+    CheckpointStore, EventStore, JournalEntryStore, JournalError, JournalResult, JournalStorage,
+    ReminderStore, ScopedPurge,
+};
 
 // Journal writer and `ctx.run` side-effect recorder used by the durability facet
 mod execution_context;
@@ -244,8 +247,10 @@ pub use schema_validation_facet::{
 
 // TraceExporter trait + KvTraceExporter + ExecutionTrace/TraceStep types
 mod trace_exporter;
+pub use plexspaces_proto::v1::{ExecutionTrace, TraceStep};
 pub use trace_exporter::{
-    ExecutionTrace, KvTraceExporter, TraceExporter, TraceStep,
+    error_count, step_duration_ms, success_count, trace_duration_ms, KvTraceExporter,
+    TraceExporter,
 };
 
 // ExecutionTraceFacet — ordered method-call trace capture for any actor lifecycle

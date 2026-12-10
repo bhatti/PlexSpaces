@@ -30,6 +30,14 @@ use crate::{
     Actor, ActorContext, ActorId, ActorInstance, MessageSender, RequestContext, RequestContextExt,
 };
 
+/// An actor built from a spawn spec, with the identity and scope it was built under.
+struct SpecBuild {
+    actor: ActorInstance,
+    actor_id: ActorId,
+    scope: RequestContext,
+    namespace: String,
+}
+
 impl ActorFactoryImpl {
     /// Builds and starts the actor a spawn spec describes.
     ///
@@ -42,30 +50,9 @@ impl ActorFactoryImpl {
         spawn_spec: &ActorSpawnSpec,
         facets: Vec<Box<dyn Facet>>,
     ) -> Result<Arc<dyn MessageSender>, FactoryError> {
-        let registry = self.actor_registry().await?;
-        let local_node_id = registry.local_node_id();
-        let (actor_id, namespace) = resolve_spawn_identity(ctx, spawn_spec, local_node_id)?;
+        let SpecBuild { actor, actor_id, scope, namespace } =
+            self.build_in_scope(ctx, spawn_spec).await?;
         let actor_type = actor_type_of(spawn_spec);
-
-        // One scope for everything this spawn persists: the mailbox, its idempotency keys and
-        // the durable channel all use it, so they can never disagree about whose actor this is.
-        // Decision: it is checked first, before the behavior exists, so a spec the caller may
-        // not spawn (another tenant's) never instantiates a behavior (possibly a WASM module).
-        // Rejected alternative: checking after `create_behavior`, which ran the other tenant's
-        // behavior factory before refusing.
-        let scope = Self::spawn_scope(ctx, spawn_spec, &namespace)?;
-        let behavior = self.create_behavior(spawn_spec, &actor_id).await?;
-        let mailbox = self.create_mailbox(&scope, spawn_spec, &actor_id).await?;
-
-        let context = ActorContext::new(
-            local_node_id.to_string(),
-            scope.tenant_id().to_string(),
-            namespace.clone(),
-            self.service_locator.clone(),
-            spawn_spec.config.clone(),
-        );
-        let actor = ActorInstance::new(actor_id.clone(), behavior, mailbox, context);
-
         let should_register = wants_object_registration(spawn_spec, &facets);
         let actor_ref = self
             .spawn_built_actor_impl(
@@ -90,9 +77,58 @@ impl ActorFactoryImpl {
         Ok(Arc::new(actor_ref) as Arc<dyn MessageSender>)
     }
 
+    /// Builds the unstarted actor a spawn spec describes: the same scope, capacity, behavior and
+    /// mailbox steps as [`Self::spawn_from_spec`], without starting or registering it.
+    ///
+    /// A supervisor calls this from a child's start function on every (re)start, so a spec tree
+    /// gets its restarts without a second copy of the build rules. Facets are attached by the
+    /// caller, after the actor id and context are final.
+    pub async fn build_actor_from_spec(
+        &self,
+        ctx: &RequestContext,
+        spawn_spec: &ActorSpawnSpec,
+    ) -> Result<ActorInstance, FactoryError> {
+        Ok(self.build_in_scope(ctx, spawn_spec).await?.actor)
+    }
+
+    /// The build half shared by `spawn_from_spec` and `build_actor_from_spec`.
+    async fn build_in_scope(
+        &self,
+        ctx: &RequestContext,
+        spawn_spec: &ActorSpawnSpec,
+    ) -> Result<SpecBuild, FactoryError> {
+        let registry = self.actor_registry().await?;
+        let local_node_id = registry.local_node_id();
+        let (actor_id, namespace) = resolve_spawn_identity(ctx, spawn_spec, local_node_id)?;
+
+        // One scope for the mailbox, its keys and the channel. Checked before the behavior
+        // exists, so another tenant's spec never instantiates one (possibly a WASM module);
+        // rejected: checking after `create_behavior`, which ran that tenant's factory first.
+        let scope = Self::spawn_scope(ctx, spawn_spec, &namespace)?;
+        // Decision: a tenant at its cap fails here, before a behavior or mailbox exists; the
+        // enforcement is the admission in registration (no spawn path can skip it).
+        registry.ensure_actor_capacity_for(&scope, std::slice::from_ref(&actor_id)).await?;
+        let behavior = self.create_behavior(&scope, spawn_spec, &actor_id).await?;
+        let mailbox = self.create_mailbox(&scope, spawn_spec, &actor_id).await?;
+
+        let context = ActorContext::new(
+            local_node_id.to_string(),
+            scope.tenant_id().to_string(),
+            namespace.clone(),
+            self.service_locator.clone(),
+            spawn_spec.config.clone(),
+        );
+        let actor = ActorInstance::new(actor_id.clone(), behavior, mailbox, context);
+        Ok(SpecBuild { actor, actor_id, scope, namespace })
+    }
+
     /// Creates the actor's behavior through the behavior registry.
+    ///
+    /// The class is looked up in the spawn `scope` only, so a caller cannot reach a class another
+    /// application registered in a different tenant or namespace (confused-deputy spawn).
     async fn create_behavior(
         &self,
+        scope: &RequestContext,
         spawn_spec: &ActorSpawnSpec,
         actor_id: &ActorId,
     ) -> Result<Box<dyn Actor>, FactoryError> {
@@ -107,14 +143,16 @@ impl ActorFactoryImpl {
         // Deterministic from the spec and the actor id; no stale state.
         let init_payload = crate::wasm_init_payload(spawn_spec, actor_id);
         behavior_registry
-            .create(actor_type, &init_payload)
+            .create(scope, actor_type, &init_payload)
             .await
-            .map_err(|e| {
-                format!(
-                    "Failed to create behavior for actor_type '{}': {}. Register the behavior in BehaviorRegistry before spawning.",
-                    actor_type, e
-                )
-                .into()
+            .map_err(|e| match e {
+                // Typed so a deploy tells the caller to fix the spec, not that the node failed.
+                crate::BehaviorFactoryError::UnknownModule(class) => {
+                    FactoryError::ClassNotRegistered(class)
+                }
+                other => FactoryError::Other(format!(
+                    "Failed to create behavior for actor_type '{actor_type}': {other}"
+                )),
             })
     }
 
@@ -123,8 +161,9 @@ impl ActorFactoryImpl {
     /// A durable mailbox uses the channel from the node's `ChannelRepository`, and
     /// `Mailbox::new` rejects it unless it can persist and redeliver. A missing repository or an
     /// unusable channel is a configuration error, never a silent fall back to an in-memory
-    /// mailbox. The node has no idempotency-store service yet, so mailboxes do not deduplicate.
-    async fn create_mailbox(
+    /// mailbox. The mailbox deduplicates through the node's idempotency store, when it has one;
+    /// only messages that carry an `idempotency_key` ever reach the store.
+    pub(super) async fn create_mailbox(
         &self,
         scope: &RequestContext,
         spawn_spec: &ActorSpawnSpec,
@@ -133,9 +172,8 @@ impl ActorFactoryImpl {
         let injected_channel: Option<Arc<dyn plexspaces_channel::Channel>> =
             if wants_durable_mailbox(spawn_spec) {
                 let repo = self
-                    .service_locator
-                    .get_channel_repository()
-                    .await
+                    .channel_repository
+                    .as_ref()
                     .ok_or_else(|| {
                         format!(
                             "actor '{actor_id}' sets enable_persistence but no ChannelRepository is registered; \
@@ -158,7 +196,7 @@ impl ActorFactoryImpl {
             format!("mailbox_{}", actor_id),
             scope.tenant_id().to_string(),
             scope.namespace().to_string(),
-            None,
+            self.idempotency_store.clone(),
             injected_channel,
         )
         .await

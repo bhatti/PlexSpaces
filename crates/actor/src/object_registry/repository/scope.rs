@@ -26,7 +26,7 @@ use plexspaces_common::{RequestContext, RequestContextExt};
 /// reads cross-tenant state on their behalf; `None` means the backend may list tenants from
 /// storage. A tenant admin is not the system scope and sees its own tenant only.
 pub(super) fn own_tenant_only(ctx: &RequestContext) -> Option<Vec<String>> {
-    (ctx.auth_enabled && !ctx.is_system_admin()).then(|| {
+    ctx.is_scoped_to_tenant().then(|| {
         (!ctx.tenant_id().is_empty())
             .then(|| ctx.tenant_id().to_string())
             .into_iter()

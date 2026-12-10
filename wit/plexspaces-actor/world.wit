@@ -36,6 +36,7 @@ world actor-world {
     import host-pool;
     import host-shard;
     import host-http;
+    import host-durability;
     import channels;
     import outbox;
     import registry;

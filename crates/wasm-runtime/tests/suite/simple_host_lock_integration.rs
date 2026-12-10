@@ -22,7 +22,9 @@ mod tests {
     async fn create_simple_host_with_lock_manager() -> SimpleHostImpl {
         let lock_manager = Arc::new(SqlLockManager::new_sqlite("sqlite::memory:").await.unwrap());
         let actor_id = ActorId::new("test-actor", "test-type", "test-ns", "test-node").unwrap();
-        let host_functions = Arc::new(HostFunctions::new());
+        // Every lock belongs to a tenant, as in a deployed instance.
+        let host_functions =
+            Arc::new(HostFunctions::new().with_tenant("test-tenant".to_string(), "test-ns".to_string()));
         SimpleHostImpl::with_services(actor_id, host_functions, None, Some(lock_manager), None)
     }
 
@@ -111,8 +113,9 @@ mod tests {
         let release_out = host
             .lock_release(lock_id, "holder-2".to_string(), version) // wrong holder
             .await;
-        assert!(
-            release_out.is_err(),
+        assert_eq!(
+            release_out.unwrap_err(),
+            "Invalid holder ID: holder-1",
             "release with wrong holder should fail"
         );
     }
@@ -131,7 +134,11 @@ mod tests {
         let renew_out = host
             .lock_renew(lock_id, "holder-2".to_string(), version, 60) // wrong holder
             .await;
-        assert!(renew_out.is_err(), "renew with wrong holder should fail");
+        assert_eq!(
+            renew_out.unwrap_err(),
+            "Invalid holder ID: holder-1",
+            "renew with wrong holder should fail"
+        );
     }
 
     #[tokio::test]
@@ -143,6 +150,10 @@ mod tests {
         let out = host
             .lock_acquire("holder-1".to_string(), "my-lock".to_string(), 30, 1000)
             .await;
-        assert!(out.is_err(), "lock_acquire without LockManager should fail");
+        assert_eq!(
+            out.unwrap_err(),
+            "LockManager not available",
+            "lock_acquire without LockManager should fail"
+        );
     }
 }

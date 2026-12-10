@@ -145,14 +145,9 @@ pub(super) async fn serve_layout_js() -> ([(header::HeaderName, &'static str); 1
 /// framing, base-URI change or plugin content (docs/security.md, "Dashboard pages"). The
 /// script-source policy is a separate step, since the pages carry inline scripts.
 pub(super) async fn security_headers(mut response: Response) -> Response {
-    let headers = response.headers_mut();
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().expect("static header"));
-    headers.insert(header::REFERRER_POLICY, "no-referrer".parse().expect("static header"));
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        "frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
-            .parse()
-            .expect("static header"),
+    plexspaces_common::response_headers::insert_hardening_headers(
+        response.headers_mut(),
+        plexspaces_common::response_headers::DASHBOARD_PAGE_POLICY,
     );
     response
 }
@@ -160,6 +155,34 @@ pub(super) async fn security_headers(mut response: Response) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    /// The layer wraps every dashboard route, so a route that sets its own stricter policy (the
+    /// blob download's `sandbox`) must keep it.
+    #[tokio::test]
+    async fn the_layer_keeps_the_policy_a_route_set() {
+        let app: axum::Router = axum::Router::new()
+            .route(
+                "/download",
+                axum::routing::get(|| async {
+                    let mut response = axum::response::Response::new(Body::from("bytes"));
+                    plexspaces_common::response_headers::insert_hardening_headers(
+                        response.headers_mut(),
+                        plexspaces_common::response_headers::DOWNLOAD_POLICY,
+                    );
+                    response
+                }),
+            )
+            .layer(axum::middleware::map_response(security_headers));
+        let request = Request::builder().uri("/download").body(Body::empty()).unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.headers()["content-security-policy"], "sandbox");
+        assert_eq!(response.headers().get_all("content-security-policy").iter().count(), 1);
+    }
 
     /// Ends a script element, then runs a script; with a quote first, it also leaves a string.
     const PAYLOADS: [&str; 3] = [

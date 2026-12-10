@@ -7,13 +7,13 @@
 //!   app.zip
 //!   ├── app.wasm          (required)
 //!   ├── app-config.toml   (optional)
-//!   └── static/           (optional — served at /apps/<app_id>/ after deploy)
+//!   └── static/           (optional — served at /apps/<tenant>/<app_id>/ after deploy)
 //!
-//! The zip is extracted in memory. Static files are written to
-//! `{wasm_apps_dir}/{app_id}/static/` on disk so they survive restarts,
-//! and the path is registered in the shared StaticRegistry under `app_id`
-//! for immediate serving at `/apps/{app_id}/`.
-//! Undeploy removes the entry from the registry and deletes the static dir.
+//! The zip is extracted in memory. Static files are written to a staging directory beside
+//! `{wasm_apps_dir}/{tenant}/{app_id}/static/` and swapped in only when the deploy succeeded, so
+//! they survive restarts and a failed redeploy leaves the running files alone. The live path is
+//! registered in the shared StaticRegistry under `{tenant}/{app_id}` for serving at
+//! `/apps/{tenant}/{app_id}/`. Undeploy removes the entry and deletes the static dir.
 
 use std::io::Read;
 use std::path::{Component, PathBuf};
@@ -29,39 +29,28 @@ use axum::{
 };
 use std::future::Future;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use plexspaces_actor::{NodeConnectivity, ServiceLocator};
+use plexspaces_actor::ServiceLocator;
 use plexspaces_common::validate_application_id;
+use plexspaces_services::application_service::{ApplicationDeployServiceImpl, ApplicationServiceImpl};
 use plexspaces_services::user_service::TenantRepository;
 
 use crate::http_gateway::{identity_of, scoped_grpc_request};
 use crate::http_jwt::JwtClaims;
 use crate::http_routes::policy_gate::{self, authorize_caller};
-use crate::http_routes::StaticRegistry;
+use crate::http_routes::{static_mount_key, StaticRegistry};
 use crate::wasm_apps_loader::MAX_APP_FILE_BYTES;
 
 /// Maximum compressed zip size accepted from clients.
 const MAX_APP_BODY_SIZE: usize = 200 * 1024 * 1024;
-/// Maximum total decompressed bytes across all used entries (zip-bomb guard).
-///
-/// Design decision: equal to the upload body limit, so an archive that is accepted at all can at
-/// most be stored uncompressed. Deflate reaches about 1000:1, so a larger cap let one 200 MiB
-/// upload demand hundreds of MiB of memory per request. Rejected alternative: a 500
-/// MiB cap, which sits above anything a legitimate app needs.
+/// Maximum total decompressed bytes across all used entries (zip-bomb guard); equal to the
+/// upload limit. Design: docs/detailed-design.md "HTTP deploy routes".
 const MAX_DECOMPRESSED_STATIC_BYTES: usize = 200 * 1024 * 1024;
-/// Maximum number of entries (files and directories) in an uploaded zip.
-///
-/// Design decision: the count is checked from the central directory before any entry is read,
-/// because every entry costs a header parse and a name allocation even when it is never inflated.
-/// Rejected alternative: counting while iterating, which does the work before refusing.
+/// Maximum number of entries (files and directories) in an uploaded zip, checked from the
+/// central directory before any entry is read.
 const MAX_ZIP_ENTRIES: usize = 10_000;
-/// Maximum number of deploys past the upload at the same time (unpacking or deploying).
-///
-/// Design decision: each such deploy holds its input zip (up to `MAX_APP_BODY_SIZE`) plus its
-/// unpacked files (up to `MAX_DECOMPRESSED_STATIC_BYTES`), so the limit bounds that memory to
-/// this many times both; uploads in flight are not counted. A request that finds
-/// every slot taken is answered `503` with `Retry-After` at once; it does not queue behind long
-/// inflates. Rejected alternatives: a `tower` limit layer (the `limit`/`load-shed` features are
-/// not enabled for this crate) and a limiter field on `DeployRouteState`.
+/// Maximum number of deploys past the upload at the same time (unpacking or deploying); a
+/// request that finds no free slot is answered `503` at once. Design: docs/detailed-design.md
+/// "HTTP deploy routes".
 const MAX_CONCURRENT_DEPLOY_UNPACKS: usize = 4;
 /// Seconds a client is told to wait before retrying a deploy refused for lack of a free slot.
 const DEPLOY_RETRY_AFTER_SECONDS: &str = "5";
@@ -71,8 +60,11 @@ const DEPLOY_RETRY_AFTER_SECONDS: &str = "5";
 pub struct DeployRouteState {
     /// Service locator for accessing node-wide services.
     pub service_locator: Arc<dyn ServiceLocator>,
-    /// Node connectivity for inter-node communication.
-    pub node_connectivity: Arc<dyn NodeConnectivity>,
+    /// The node's application service, the same instance the gRPC server hosts (one per node,
+    /// so the per-tenant metric-label bound counts every transport).
+    pub application: ApplicationServiceImpl,
+    /// The admin-only deploy service over `application`, built once with it.
+    pub deployer: ApplicationDeployServiceImpl,
     /// When true, authentication checks are skipped.
     pub auth_disabled: bool,
     /// JWT key pair for verifying bearer tokens. None when auth is disabled.
@@ -86,7 +78,7 @@ pub struct DeployRouteState {
 /// Build the deploy/undeploy HTTP router.
 pub fn deploy_router(
     service_locator: Arc<dyn ServiceLocator>,
-    node_connectivity: Arc<dyn NodeConnectivity>,
+    application: &ApplicationServiceImpl,
     auth_disabled: bool,
     jwt_key_pair: Option<Arc<plexspaces_grpc_middleware::JwtKeyPair>>,
     tenant_repo: Option<Arc<dyn TenantRepository>>,
@@ -94,7 +86,8 @@ pub fn deploy_router(
 ) -> Router {
     let state = DeployRouteState {
         service_locator,
-        node_connectivity,
+        application: application.clone(),
+        deployer: ApplicationDeployServiceImpl::new(application.clone()),
         auth_disabled,
         jwt_key_pair,
         tenant_repo,
@@ -142,12 +135,8 @@ impl IntoResponse for DeployFailure {
 
 /// Takes one of the `limiter` slots without waiting; `Busy` when none is free.
 ///
-/// Design decision: the slot is an owned permit that the handler keeps (see
-/// [`hold_slot_while`]) until the whole deploy ends, not only until the unpack returns: the
-/// unpacked module and static files stay in memory through registration and the deploy call, so
-/// releasing earlier would let a new unpack start while earlier deploys still hold their
-/// buffers. Rejected alternative: moving the permit into the blocking unpack closure, which
-/// freed it as soon as the inflate finished.
+/// The permit is kept (see [`hold_slot_while`]) until the whole deploy ends, because the
+/// unpacked buffers live that long.
 fn take_slot(limiter: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, DeployFailure> {
     limiter
         .clone()
@@ -190,7 +179,6 @@ async fn unpack_blocking(zip_bytes: Vec<u8>) -> Result<UnpackedApp, DeployFailur
 /// The validated fields of the deploy form.
 struct DeployUpload {
     application_id: String,
-    name: String,
     version: String,
     behavior_kind: Option<String>,
     zip_bytes: Vec<u8>,
@@ -199,9 +187,8 @@ struct DeployUpload {
 /// Authorizes the caller of `route` (see [`authorize_caller`]) and returns its tenant: the
 /// claims' tenant, or empty when authentication is off.
 ///
-/// Decision: the deploy routes ask the gRPC policy table through the shared gate instead of
-/// keeping their own idea of who may deploy, so the two entry points cannot drift. Rejected
-/// alternative: a hard-coded `is_admin` test here.
+/// The decision comes from the gRPC policy table through the shared gate, so the HTTP and gRPC
+/// entry points cannot drift.
 fn authorized_tenant(
     s: &DeployRouteState,
     claims: Option<Extension<JwtClaims>>,
@@ -250,8 +237,7 @@ async fn deploy_upload(
     identity: &axum::http::HeaderMap,
     mut upload: DeployUpload,
 ) -> Result<Json<serde_json::Value>, DeployFailure> {
-    use plexspaces_proto::application::v1::application_service_server::ApplicationService;
-    use plexspaces_services::application_service::ApplicationServiceImpl;
+    use plexspaces_proto::application::v1::application_deploy_service_server::ApplicationDeployService;
 
     let application_id = upload.application_id.clone();
     // The zip moves into the unpack task; the upload keeps only its form fields.
@@ -259,15 +245,14 @@ async fn deploy_upload(
     let (wasm_bytes, config_str, static_files) = unpack_blocking(zip_bytes).await?;
     let config = application_spec(config_str.as_deref(), &upload)?;
 
-    let registered_static =
-        register_static_files(&s, &tenant_id, &application_id, &static_files).await?;
+    // Written beside the live files and swapped in only once the deploy succeeded, so a failed
+    // redeploy leaves the running version's files as they were.
+    let staged_static = stage_static_files(&tenant_id, &application_id, &static_files).await?;
 
     let request = deploy_request(upload, wasm_bytes, config);
 
     ensure_tenant(&s, &tenant_id).await;
 
-    let app_service =
-        ApplicationServiceImpl::new(s.service_locator.clone(), Some(s.node_connectivity.clone()));
     // A scope that is not a valid header value is an `InvalidArgument` (400) like any other
     // refused deploy, and is cleaned up the same way.
     let outcome = match scoped_grpc_request(
@@ -277,18 +262,20 @@ async fn deploy_upload(
         identity,
         !s.auth_disabled,
     ) {
-        Ok(grpc_request) => app_service.deploy_application(grpc_request).await,
+        Ok(grpc_request) => s.deployer.deploy_application(grpc_request).await,
         Err(status) => Err(status),
     };
     let response = outcome
         .map_err(|e| {
             let mapped = map_deploy_error(&application_id, &e);
-            // Clean up static files on gRPC failure so we don't leave orphaned state.
-            if registered_static {
-                discard_static_files(&s, &tenant_id, &application_id);
+            if let Some(staged) = &staged_static {
+                discard_staged_static(staged);
             }
             DeployFailure::from(mapped)
         })?;
+    if let Some(staged) = staged_static {
+        publish_static_files(&s.static_registry, staged).await?;
+    }
 
     let inner = response.into_inner();
     Ok(Json(serde_json::json!({
@@ -310,11 +297,10 @@ fn deploy_request(
 
     DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
-        application_id: upload.application_id,
-        name: upload.name.clone(),
+        application_id: upload.application_id.clone(),
         version: upload.version.clone(),
         wasm_module: Some(WasmModule {
-            name: upload.name,
+            name: upload.application_id,
             version: upload.version,
             module_bytes: wasm_bytes,
             module_hash: String::new(),
@@ -325,16 +311,27 @@ fn deploy_request(
     }
 }
 
-/// Logs a failed deploy and maps it to a client error for `InvalidArgument`, a server error
+/// Logs a failed deploy and maps it to a client error for `InvalidArgument`, 403 for
+/// `PermissionDenied`, 429 for `ResourceExhausted` (the tenant's actor cap), a server error
 /// otherwise.
 fn map_deploy_error(application_id: &str, e: &tonic::Status) -> (StatusCode, String) {
     tracing::error!(application_id = %application_id, error = %e, "deploy_application failed");
-    let status = if e.code() == tonic::Code::InvalidArgument {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
-    };
-    (status, format!("Deployment failed: {}", e))
+    // Only a refusal's reason is for the client; any other status text can name paths or nodes.
+    match e.code() {
+        tonic::Code::InvalidArgument => {
+            (StatusCode::BAD_REQUEST, format!("Deployment failed: {}", e.message()))
+        }
+        tonic::Code::PermissionDenied => {
+            (StatusCode::FORBIDDEN, format!("Deployment failed: {}", e.message()))
+        }
+        tonic::Code::ResourceExhausted => {
+            (StatusCode::TOO_MANY_REQUESTS, format!("Deployment failed: {}", e.message()))
+        }
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Deployment failed: internal error".to_string(),
+        ),
+    }
 }
 
 /// A text field of the deploy form.
@@ -351,7 +348,7 @@ async fn read_text_field(
 }
 
 /// Reads and validates the deploy form: the application id (checked against path traversal),
-/// optional name, version and behavior kind, and the app zip.
+/// optional version and behavior kind, and the app zip.
 async fn read_deploy_upload(
     mut multipart: axum::extract::Multipart,
 ) -> Result<DeployUpload, (StatusCode, String)> {
@@ -395,7 +392,6 @@ async fn read_app_file(
 #[derive(Default)]
 struct DeployForm {
     application_id: Option<String>,
-    name: Option<String>,
     version: Option<String>,
     behavior_kind: Option<String>,
     app_zip_data: Option<Vec<u8>>,
@@ -412,7 +408,6 @@ impl DeployForm {
             "application_id" => {
                 self.application_id = Some(read_text_field(field, "application_id").await?)
             }
-            "name" => self.name = Some(read_text_field(field, "name").await?),
             "version" => self.version = Some(read_text_field(field, "version").await?),
             "behavior_kind" => {
                 self.behavior_kind = Some(read_text_field(field, "behavior_kind").await?)
@@ -424,7 +419,7 @@ impl DeployForm {
     }
 
     /// Requires the application id (checked against path traversal) and the zip; defaults the
-    /// name to the id and the version to `1.0.0`.
+    /// version to `1.0.0`.
     fn finish(self) -> Result<DeployUpload, (StatusCode, String)> {
         let application_id = self.application_id.ok_or_else(|| {
             (
@@ -438,7 +433,6 @@ impl DeployForm {
         validate_application_id(&application_id)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("application_id is invalid: {e}")))?;
 
-        let name = self.name.unwrap_or_else(|| application_id.clone());
         let version = self.version.unwrap_or_else(|| "1.0.0".to_string());
 
         let zip_bytes = self.app_zip_data.ok_or_else(|| {
@@ -450,7 +444,6 @@ impl DeployForm {
 
         Ok(DeployUpload {
             application_id,
-            name,
             version,
             behavior_kind: self.behavior_kind,
             zip_bytes,
@@ -488,7 +481,7 @@ fn unpack_app_zip(zip_bytes: &[u8]) -> Result<UnpackedApp, (StatusCode, String)>
 /// none. A config that does not parse is a client error: deploying the default spec instead
 /// would silently drop what the config declared (supervisor tree, required service links).
 /// `static_mount` from the uploaded TOML is intentionally ignored; the serve URL is always
-/// `/apps/{application_id}/` to prevent mount hijacking.
+/// `/apps/{tenant}/{application_id}/` to prevent mount hijacking.
 fn application_spec(
     config_str: Option<&str>,
     upload: &DeployUpload,
@@ -497,7 +490,7 @@ fn application_spec(
     use plexspaces_services::create_default_application_spec;
 
     match config_str {
-        Some(toml_str) => parse_api_app_config_toml(toml_str, &upload.name)
+        Some(toml_str) => parse_api_app_config_toml(toml_str, &upload.application_id)
             .map(|mut spec| {
                 // A file without `version` takes the form's version.
                 if spec.version.is_empty() {
@@ -512,67 +505,98 @@ fn application_spec(
                 )
             }),
         None => Ok(create_default_application_spec(
-            &upload.name,
+            &upload.application_id,
             &upload.version,
             upload.behavior_kind.as_deref(),
         )),
     }
 }
 
-/// Persists static files and registers them in the static registry, keyed by `application_id`
-/// (the URL segment under /apps/). This happens before the gRPC call so actors can serve files
-/// immediately; callers discard them again if the deploy fails. Returns whether anything was
-/// registered.
-async fn register_static_files(
-    s: &DeployRouteState,
+/// Static files written to a staging directory next to the live one, not yet served.
+struct StagedStatic {
+    /// The registry key (and URL) the files are served under: tenant and application.
+    mount: String,
+    staging: PathBuf,
+    live: PathBuf,
+}
+
+/// Writes the upload's static files to a fresh staging directory beside the live `static/`
+/// directory. `None` when the upload has no static files. Nothing served changes until
+/// [`publish_static_files`].
+async fn stage_static_files(
     tenant_id: &str,
     application_id: &str,
     static_files: &[(String, Vec<u8>)],
-) -> Result<bool, (StatusCode, String)> {
+) -> Result<Option<StagedStatic>, (StatusCode, String)> {
     if static_files.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
-    let static_dir = static_dir_of(tenant_id, application_id)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    // The /apps/{application_id}/ URL is node-wide, so another tenant's mount of the same id
-    // must not be taken over.
-    if let Some(existing) = s.static_registry.read().await.get(application_id) {
-        if *existing != static_dir {
-            return Err((
-                StatusCode::CONFLICT,
-                format!("application_id '{application_id}' is served by another tenant"),
-            ));
-        }
+    let live = static_dir_of(tenant_id, application_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let staging = live.with_file_name(format!("static.staging-{}", ulid::Ulid::new()));
+    if let Err(e) = persist_static_files(&staging, static_files).await {
+        // A half-written staging directory is this request's own; nothing else refers to it.
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to save static files: {}", e),
+        ));
     }
-    persist_static_files(&static_dir, static_files)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to save static files: {}", e),
-            )
-        })?;
-
-    s.static_registry
-        .write()
-        .await
-        .insert(application_id.to_string(), static_dir.clone());
-    tracing::info!(
-        application_id = %application_id,
-        url = %format!("/apps/{}/", application_id),
-        dir = %static_dir.display(),
-        "Static files registered"
-    );
-    Ok(true)
+    Ok(Some(StagedStatic {
+        mount: static_mount_key(tenant_id, application_id),
+        staging,
+        live,
+    }))
 }
 
-/// Removes the static files of `application_id` in the background.
-fn discard_static_files(s: &DeployRouteState, tenant_id: &str, application_id: &str) {
-    let registry = s.static_registry.clone();
-    let tenant_id = tenant_id.to_string();
-    let app_id = application_id.to_string();
+/// Swaps the staged files in for the live ones and serves them. The previous files are moved
+/// aside first and deleted after the swap, so a failed rename restores them.
+async fn publish_static_files(
+    registry: &StaticRegistry,
+    staged: StagedStatic,
+) -> Result<(), (StatusCode, String)> {
+    let aside = staged.live.with_file_name(format!("static.old-{}", ulid::Ulid::new()));
+    let had_live = match tokio::fs::rename(&staged.live, &aside).await {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(publish_failed(&staged, &e)),
+    };
+    if let Err(e) = tokio::fs::rename(&staged.staging, &staged.live).await {
+        if had_live {
+            let _ = tokio::fs::rename(&aside, &staged.live).await;
+        }
+        return Err(publish_failed(&staged, &e));
+    }
+    registry.write().await.insert(staged.mount.clone(), staged.live.clone());
+    if had_live {
+        if let Err(e) = tokio::fs::remove_dir_all(&aside).await {
+            tracing::warn!(dir = %aside.display(), error = %e, "Failed to remove replaced static files");
+        }
+    }
+    tracing::info!(
+        url = %format!("/apps/{}/", staged.mount),
+        dir = %staged.live.display(),
+        "Static files registered"
+    );
+    Ok(())
+}
+
+/// The failure when staged files cannot be swapped in; the cause stays in the log.
+fn publish_failed(staged: &StagedStatic, error: &std::io::Error) -> (StatusCode, String) {
+    tracing::error!(mount = %staged.mount, %error, "Failed to publish static files");
+    discard_staged_static(staged);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Failed to publish static files".to_string(),
+    )
+}
+
+/// Deletes a staging directory in the background; the live files are never touched.
+fn discard_staged_static(staged: &StagedStatic) {
+    let staging = staged.staging.clone();
     tokio::spawn(async move {
-        remove_static_files(&tenant_id, &app_id, &registry).await;
+        if let Err(e) = tokio::fs::remove_dir_all(&staging).await {
+            tracing::warn!(dir = %staging.display(), error = %e, "Failed to remove staged static files");
+        }
     });
 }
 
@@ -594,7 +618,6 @@ async fn handle_undeploy(
     use plexspaces_proto::application::v1::{
         application_service_server::ApplicationService, UndeployApplicationRequest,
     };
-    use plexspaces_services::application_service::ApplicationServiceImpl;
 
     let identity = identity_of(claims.as_ref().map(|Extension(claims)| claims));
     let tenant_id = authorized_tenant(&s, claims, &policy_gate::UNDEPLOY)?;
@@ -602,9 +625,6 @@ async fn handle_undeploy(
     validate_application_id(&application_id)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("application_id is invalid: {e}")))?;
 
-    remove_static_files(&tenant_id, &application_id, &s.static_registry).await;
-
-    let app_service = ApplicationServiceImpl::new(s.service_locator.clone(), None);
     let grpc_request = scoped_grpc_request(
         UndeployApplicationRequest {
             request_id: ulid::Ulid::new().to_string(),
@@ -618,25 +638,36 @@ async fn handle_undeploy(
     )
     .map_err(|e| (StatusCode::BAD_REQUEST, e.message().to_string()))?;
 
-    let response = app_service
+    let response = s
+        .application
         .undeploy_application(grpc_request)
-        .await
-        .map_err(|e| {
-            if e.code() == tonic::Code::NotFound {
-                (StatusCode::NOT_FOUND, e.message().to_string())
-            } else if e.code() == tonic::Code::InvalidArgument {
-                (StatusCode::BAD_REQUEST, e.message().to_string())
-            } else {
-                tracing::error!(application_id = %application_id, error = %e, "undeploy_application failed");
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("Undeployment failed: {}", e))
-            }
-        })?;
+        .await;
+    // The files go with the application; an application that is gone already (NotFound) may
+    // still have left some, but a failed undeploy leaves a running application its files.
+    if matches!(&response, Ok(_)) || matches!(&response, Err(e) if e.code() == tonic::Code::NotFound) {
+        remove_static_files(&tenant_id, &application_id, &s.static_registry).await;
+    }
+    let response = response.map_err(|e| map_undeploy_error(&application_id, &e))?;
 
     let inner = response.into_inner();
     Ok(Json(serde_json::json!({
         "success": inner.success,
         "error": inner.error
     })))
+}
+
+/// Maps a failed undeploy: a refusal's reason is for the client, any other status text can name
+/// paths or nodes and is only logged.
+fn map_undeploy_error(application_id: &str, e: &tonic::Status) -> (StatusCode, String) {
+    match e.code() {
+        tonic::Code::NotFound => (StatusCode::NOT_FOUND, e.message().to_string()),
+        tonic::Code::InvalidArgument => (StatusCode::BAD_REQUEST, e.message().to_string()),
+        tonic::Code::PermissionDenied => (StatusCode::FORBIDDEN, e.message().to_string()),
+        _ => {
+            tracing::error!(application_id = %application_id, error = %e, "undeploy_application failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Undeployment failed: internal error".to_string())
+        }
+    }
 }
 
 // ─── Zip extraction ───────────────────────────────────────────────────────────
@@ -655,22 +686,9 @@ fn extract_app_zip(
 /// `extract_app_zip` with the total decompressed cap as a parameter, so the tests can exercise
 /// the cap with kilobyte zips instead of 200 MiB ones.
 ///
-/// Design decision: the cap is charged with the bytes actually inflated, never with the sizes the
-/// headers declare. The zip crate does not stop inflating at the declared size, so a header that
-/// understates its entry would otherwise let each entry inflate to the per-entry limit while the
-/// running total stayed near zero, and `static_files` keeps every buffer. Each read therefore stops
-/// one byte past the remaining budget. The declared size is still checked first as an early exit
-/// for honest oversized entries. Entries that are not used (see `is_used_entry`) are never
-/// inflated; their names are still checked for traversal. Rejected alternative: trusting the
-/// declared sizes and bounding only each entry, which left total memory at entries x per-entry
-/// limit.
-///
-/// Memory bound: each entry buffer is allocated up front by `entry_buffer_capacity` (the declared
-/// size plus one, never more than the remaining budget plus one), so an honest header costs one
-/// exact allocation and a lying one is capped at remaining + 1 before it grows. Held memory is
-/// therefore the cap plus allocator slack (a lying entry may still double its buffer once while
-/// growing), not the cap alone. Rejected alternative: a growing `Vec::new()`, whose capacity
-/// doubling retained up to twice the bytes charged.
+/// The cap is charged with the bytes actually inflated, never the declared sizes, and each entry
+/// buffer is allocated up front within the remaining budget. Design: docs/detailed-design.md
+/// "HTTP deploy routes".
 fn extract_app_zip_with_cap(
     zip_bytes: &[u8],
     cap: usize,
@@ -777,13 +795,8 @@ fn decompressed_too_large(cap: usize) -> String {
 
 /// The most bytes to inflate from the zip entry `name`, whose header declares `declared_size`.
 ///
-/// Design decision: the `app-config.toml` entry is held to the same 1 MiB limit as
-/// `load_app_spec_file`, so one file is accepted or refused alike on every deploy path. A
-/// declared size over the cap is refused before anything is inflated, and the read stops one byte
-/// past the cap, so a header that understates the size cannot make the node inflate more than
-/// cap + 1 bytes. Every other entry is bounded by `MAX_DECOMPRESSED_STATIC_BYTES`, which only
-/// guards memory. Rejected alternative: bounding the config entry by that 200 MiB cap and
-/// checking the size after inflating, which parsed (and held) up to 200 MiB of TOML.
+/// The `app-config.toml` entry is held to the 1 MiB limit of `load_app_spec_file`; every other
+/// entry only to the memory cap. Design: docs/detailed-design.md "HTTP deploy routes".
 fn entry_read_limit(name: &str, declared_size: u64) -> Result<u64, String> {
     if name != "app-config.toml" {
         return Ok(MAX_DECOMPRESSED_STATIC_BYTES as u64);
@@ -860,8 +873,8 @@ async fn persist_static_files(
     Ok(())
 }
 
-/// Unregisters the tenant's static mount of `application_id` and deletes its files. A mount
-/// registered by another tenant under the same id is left alone.
+/// Unregisters the tenant's static mount of `application_id` and deletes its files; mounts are
+/// keyed by tenant, so another tenant's application of the same id is not affected.
 async fn remove_static_files(tenant_id: &str, application_id: &str, registry: &StaticRegistry) {
     let static_dir = match static_dir_of(tenant_id, application_id) {
         Ok(dir) => dir,
@@ -871,15 +884,13 @@ async fn remove_static_files(tenant_id: &str, application_id: &str, registry: &S
         }
     };
 
+    if registry
+        .write()
+        .await
+        .remove(&static_mount_key(tenant_id, application_id))
+        .is_some()
     {
-        let mut map = registry.write().await;
-        if map.get(application_id) == Some(&static_dir) {
-            map.remove(application_id);
-            tracing::info!(
-                application_id = %application_id,
-                "Static file mount unregistered"
-            );
-        }
+        tracing::info!(application_id = %application_id, "Static file mount unregistered");
     }
 
     // The files are removed even without a registry entry: the node may have restarted and lost
@@ -912,7 +923,6 @@ mod tests {
     fn upload() -> DeployUpload {
         DeployUpload {
             application_id: "chat".to_string(),
-            name: "chat".to_string(),
             version: "1.0.0".to_string(),
             behavior_kind: None,
             zip_bytes: Vec::new(),
@@ -920,18 +930,7 @@ mod tests {
     }
 
     fn claims(is_admin: bool) -> JwtClaims {
-        JwtClaims {
-            sub: "user-1".to_string(),
-            exp: 0,
-            iat: 0,
-            iss: "test".to_string(),
-            aud: vec![],
-            tenant_id: "tenant-a".to_string(),
-            roles: vec![],
-            groups: vec![],
-            is_admin,
-            ..Default::default()
-        }
+        crate::http_gateway::test_support::claims("tenant-a", is_admin)
     }
 
     const ROUTES: [&policy_gate::GatedRoute; 2] = [&policy_gate::DEPLOY, &policy_gate::UNDEPLOY];
@@ -983,21 +982,13 @@ mod tests {
     fn deploy_stack(key: &Arc<plexspaces_grpc_middleware::JwtKeyPair>, with_layer: bool) -> Router {
         use crate::http_gateway::test_support::{behind_auth, gateway_state};
 
-        struct NoConnectivity;
-        #[async_trait::async_trait]
-        impl NodeConnectivity for NoConnectivity {
-            async fn connect_to_nodes(
-                &self,
-                _: Vec<String>,
-                _: Option<u64>,
-            ) -> Result<plexspaces_actor::ConnectNodesResult, String> {
-                Err("not connected in this test".to_string())
-            }
-        }
-
+        let locator: Arc<dyn ServiceLocator> =
+            Arc::new(plexspaces_actor::TestServiceLocatorStub::new());
+        let application =
+            ApplicationServiceImpl::new(locator.clone(), None, std::time::Duration::from_secs(25), std::sync::Arc::new(plexspaces_actor::NoMetricScopes));
         let router = deploy_router(
-            Arc::new(plexspaces_actor::TestServiceLocatorStub::new()),
-            Arc::new(NoConnectivity),
+            locator,
+            &application,
             false,
             Some(key.clone()),
             None,
@@ -1066,6 +1057,34 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_extra_namespace_or_seed_node_is_a_403_and_a_bad_request_a_400() {
+        let cases = [
+            (tonic::Status::permission_denied("seed_nodes may only be set"), StatusCode::FORBIDDEN),
+            (tonic::Status::invalid_argument("bad"), StatusCode::BAD_REQUEST),
+            (tonic::Status::internal("boom"), StatusCode::INTERNAL_SERVER_ERROR),
+            (tonic::Status::resource_exhausted("the actor limit of the tenant is reached"), StatusCode::TOO_MANY_REQUESTS),
+        ];
+        for (status, want) in cases {
+            assert_eq!(map_deploy_error("app", &status).0, want, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn an_internal_failure_reaches_the_client_as_fixed_text_and_a_refusal_keeps_its_reason() {
+        let internal = tonic::Status::internal("sqlite: /var/lib/plexspaces/db.sqlite is locked");
+        let (status, text) = map_deploy_error("app", &internal);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(text, "Deployment failed: internal error");
+        let unavailable = map_deploy_error("app", &tonic::Status::unavailable("node-7 at 10.0.0.7"));
+        assert_eq!(unavailable.1, text);
+
+        let refused = map_deploy_error("app", &tonic::Status::invalid_argument("bad version"));
+        assert!(refused.1.contains("bad version"), "{}", refused.1);
+        let denied = map_deploy_error("app", &tonic::Status::permission_denied("seed_nodes may only be set"));
+        assert!(denied.1.contains("seed_nodes"), "{}", denied.1);
+    }
+
+    #[test]
     fn a_malformed_app_config_is_a_client_error_not_a_silent_default() {
         for bad in [
             "version = ",
@@ -1113,8 +1132,15 @@ mod tests {
         let globex = static_dir_of("globex", "chat").unwrap();
         assert_ne!(acme, globex);
         assert!(acme.ends_with("acme/chat/static"));
-        assert!(static_dir_of("acme", "../chat").is_err());
-        assert!(static_dir_of("..", "chat").is_err());
+        assert_eq!(
+            static_dir_of("acme", "../chat").unwrap_err(),
+            "invalid tenant or application id: invalid name: name contains characters outside \
+             [A-Za-z0-9._-]"
+        );
+        assert_eq!(
+            static_dir_of("..", "chat").unwrap_err(),
+            "invalid tenant or application id: invalid name: name consists only of dots"
+        );
     }
 
     #[test]
@@ -1123,10 +1149,22 @@ mod tests {
         assert!(reject_traversal("app.wasm").is_ok());
         assert!(reject_traversal("static/js/app.js").is_ok());
 
-        assert!(reject_traversal("../etc/passwd").is_err());
-        assert!(reject_traversal("static/../../etc").is_err());
-        assert!(reject_traversal("/absolute/path").is_err());
-        assert!(reject_traversal("null\0byte").is_err());
+        assert_eq!(
+            reject_traversal("../etc/passwd").unwrap_err(),
+            "Path traversal in zip entry: '../etc/passwd'"
+        );
+        assert_eq!(
+            reject_traversal("static/../../etc").unwrap_err(),
+            "Path traversal in zip entry: 'static/../../etc'"
+        );
+        assert_eq!(
+            reject_traversal("/absolute/path").unwrap_err(),
+            "Absolute path in zip entry: '/absolute/path'"
+        );
+        assert_eq!(
+            reject_traversal("null\0byte").unwrap_err(),
+            "Null byte in zip entry name: 'null\0byte'"
+        );
     }
 
     #[test]
@@ -1227,29 +1265,6 @@ mod tests {
         let (status, message) = unpack_app_zip(&build(MAX_APP_FILE_BYTES as usize + 1)).unwrap_err();
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(message.contains("app-config.toml is larger than"), "{message}");
-    }
-
-    #[test]
-    fn test_extract_app_zip_rejects_traversal() {
-        use std::io::Write;
-        let buf = Vec::new();
-        let cursor = std::io::Cursor::new(buf);
-        let mut zip = zip::ZipWriter::new(cursor);
-        let opts = zip::write::FileOptions::<()>::default()
-            .compression_method(zip::CompressionMethod::Stored);
-
-        zip.start_file("app.wasm", opts).unwrap();
-        zip.write_all(b"\0asm\x01\0\0\0").unwrap();
-        // zip crate won't allow literal ".." in names, so use a surrogate path
-        // that would bypass a naive string check but not a component check.
-        // Test the static/ prefix stripping path with a safe name.
-        zip.start_file("static/safe.html", opts).unwrap();
-        zip.write_all(b"<html></html>").unwrap();
-
-        let zip_bytes = zip.finish().unwrap().into_inner();
-        let (wasm, _config, statics) = extract_app_zip(&zip_bytes).unwrap();
-        assert!(wasm.is_some());
-        assert_eq!(statics[0].0, "safe.html");
     }
 
     /// A deflated zip of `(name, content)` entries.
@@ -1510,5 +1525,81 @@ mod tests {
 
         let deploy = request("POST", policy_gate::DEPLOY.path, Some(&admin), Some(MULTIPART));
         assert_eq!(status_of(router, deploy).await, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(test)]
+mod mount_and_undeploy_tests {
+    use super::*;
+
+    fn registry() -> StaticRegistry {
+        Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()))
+    }
+
+    #[tokio::test]
+    async fn two_tenants_deploying_the_same_application_id_are_served_separately() {
+        let mounts = registry();
+        let tmp = tempfile::TempDir::new().unwrap();
+        for tenant in ["t1", "t2"] {
+            let live = tmp.path().join(tenant).join("static");
+            let staging = tmp.path().join(tenant).join("static.staging-1");
+            persist_static_files(&staging, &[("index.html".into(), tenant.as_bytes().to_vec())])
+                .await
+                .unwrap();
+            let staged = StagedStatic {
+                mount: static_mount_key(tenant, "app"),
+                staging,
+                live,
+            };
+            publish_static_files(&mounts, staged).await.unwrap();
+        }
+
+        let mounts = mounts.read().await;
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts["t1/app"], tmp.path().join("t1/static"));
+        assert_eq!(mounts["t2/app"], tmp.path().join("t2/static"));
+    }
+
+    #[tokio::test]
+    async fn a_redeploy_replaces_the_live_files_and_a_discarded_stage_leaves_them() {
+        let mounts = registry();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let live = tmp.path().join("static");
+        let stage = |name: &str, body: &str| {
+            let staging = tmp.path().join(name);
+            let body = body.as_bytes().to_vec();
+            let live = live.clone();
+            async move {
+                persist_static_files(&staging, &[("index.html".into(), body)]).await.unwrap();
+                StagedStatic { mount: "t/app".into(), staging, live }
+            }
+        };
+        publish_static_files(&mounts, stage("s1", "v1").await).await.unwrap();
+
+        // A failed redeploy removes only its own staging directory.
+        let failed = stage("s2", "v2").await;
+        tokio::fs::remove_dir_all(&failed.staging).await.unwrap();
+        assert_eq!(tokio::fs::read(live.join("index.html")).await.unwrap(), b"v1");
+
+        publish_static_files(&mounts, stage("s3", "v3").await).await.unwrap();
+        assert_eq!(tokio::fs::read(live.join("index.html")).await.unwrap(), b"v3");
+        let mut entries = tokio::fs::read_dir(tmp.path()).await.unwrap();
+        let mut names = Vec::new();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(names, ["static"], "no staging or replaced directory is left behind");
+    }
+
+    #[test]
+    fn an_undeploy_failure_shows_only_a_refusal_reason_never_internal_text() {
+        let status = |code, message: &str| map_undeploy_error("app", &tonic::Status::new(code, message));
+
+        assert_eq!(status(tonic::Code::NotFound, "no app").0, StatusCode::NOT_FOUND);
+        assert_eq!(status(tonic::Code::InvalidArgument, "bad id").0, StatusCode::BAD_REQUEST);
+        assert_eq!(status(tonic::Code::PermissionDenied, "not yours").0, StatusCode::FORBIDDEN);
+        let (code, body) = status(tonic::Code::Internal, "failed at /var/lib/node-7/secret");
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, "Undeployment failed: internal error");
     }
 }

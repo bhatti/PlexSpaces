@@ -97,12 +97,6 @@ impl NodeService for NodeServiceHandler {
     ) -> Result<Response<plexspaces_proto::node::v1::PingReqResponse>, Status> {
         self.0.ping_req(request).await
     }
-    async fn sync_membership(
-        &self,
-        request: Request<plexspaces_proto::node::v1::SyncMembershipRequest>,
-    ) -> Result<Response<plexspaces_proto::node::v1::SyncMembershipResponse>, Status> {
-        self.0.sync_membership(request).await
-    }
     async fn connect_nodes(
         &self,
         request: Request<ConnectNodesRequest>,

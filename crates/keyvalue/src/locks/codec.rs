@@ -65,7 +65,10 @@ mod tests {
 
     #[test]
     fn corrupt_metadata_is_an_error() {
-        assert!(decode_metadata(Some("{not json")).is_err());
+        assert!(matches!(
+            decode_metadata(Some("{not json")),
+            Err(LockError::BackendError(m)) if m.starts_with("invalid metadata json: ")
+        ));
     }
 
     #[test]

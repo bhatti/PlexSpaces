@@ -16,85 +16,25 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! `ChannelService` and `ProcessGroupService` traits — defined here, below both
-//! `plexspaces-actor` and `plexspaces-channel`, so that the implementations in the channel
-//! crate and the consumers in the actor and WASM runtime crates all depend on this small crate
+//! `ProcessGroupService` trait (the `ChannelService` contract is in `plexspaces-common`),
+//! defined here, below both `plexspaces-actor` and `plexspaces-channel`, so that the
+//! implementations in the channel crate and the consumers in the actor and WASM runtime crates all depend on this small crate
 //! instead of on each other (the actor crate depends on the channel crate for mailboxes, so
 //! the traits cannot live in the actor crate).
 //!
 //! `plexspaces-channel` implements them and `plexspaces-actor` re-exports them from here.
 
 use async_trait::async_trait;
-use futures::stream::BoxStream;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::Message;
 
-/// Stream of messages delivered to a topic subscriber.
-///
-/// Each subscriber has a fixed-size buffer; a subscriber that falls too far behind is
-/// disconnected (its stream ends) rather than buffering without bound.
-pub type MessageStream = BoxStream<'static, Message>;
-
-/// Trait for channel operations (queue and topic patterns)
-///
-/// ## Purpose
-/// Provides unified interface for channel operations (queue and topic patterns).
-/// This is a Rust trait (not in proto), following proto-first principle.
-///
-/// ## Design
-/// Channels provide two main patterns:
-/// - **Queue**: Load-balanced to one consumer (work distribution)
-/// - **Topic**: All subscribers receive (pub/sub)
-///
-/// ## Tenant isolation
-/// Every operation takes the caller's [`RequestContext`]. A channel is identified by the
-/// caller's `(tenant_id, namespace)` plus its name, so two tenants using the same name always
-/// address two different channels and can neither read nor write each other's messages.
-#[async_trait]
-pub trait ChannelService: Send + Sync {
-    /// Send message to queue (load-balanced to one consumer)
-    async fn send_to_queue(
-        &self,
-        ctx: &RequestContext,
-        queue_name: &str,
-        message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>>;
-
-    /// Publish message to topic (all subscribers receive)
-    async fn publish_to_topic(
-        &self,
-        ctx: &RequestContext,
-        topic_name: &str,
-        message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>>;
-
-    /// Subscribe to topic (returns stream of messages)
-    async fn subscribe_to_topic(
-        &self,
-        ctx: &RequestContext,
-        topic_name: &str,
-    ) -> Result<MessageStream, Box<dyn std::error::Error + Send + Sync>>;
-
-    /// Receive one message from a queue.
-    ///
-    /// * `timeout = None`: wait until a message arrives (or the service shuts down, which fails
-    ///   the call).
-    /// * `timeout = Some(Duration::ZERO)`: a poll; returns `Ok(None)` at once when the queue is
-    ///   empty.
-    /// * `timeout = Some(d)`: wait at most `d`, then `Ok(None)`.
-    ///
-    /// The returned message is *consumed*: the trait has no acknowledgement, so delivery
-    /// through this trait is at-most-once whatever the backend supports.
-    async fn receive_from_queue(
-        &self,
-        ctx: &RequestContext,
-        queue_name: &str,
-        timeout: Option<std::time::Duration>,
-    ) -> Result<Option<Message>, Box<dyn std::error::Error + Send + Sync>>;
-
-    /// Close every channel of every scope (node shutdown). The service is closed for good:
-    /// later calls fail instead of opening fresh channels.
-    async fn shutdown(&self);
+/// What a publish to a process group did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PublishOutcome {
+    /// Members the message was handed to.
+    pub delivered: u32,
+    /// Members it could not be handed to (not found, mailbox refused, node unreachable).
+    pub failed: u32,
 }
 
 /// Trait for process group operations (Erlang pg/pg2-style pub/sub)
@@ -160,12 +100,13 @@ pub trait ProcessGroupService: Send + Sync {
         ctx: &RequestContext,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Publish message to group members
+    /// Publish message to group members; the outcome counts the members it reached and the
+    /// ones it could not.
     async fn publish_to_group(
         &self,
         ctx: &RequestContext,
         group_name: &str,
         topic: Option<&str>,
         message: Message,
-    ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Result<PublishOutcome, Box<dyn std::error::Error + Send + Sync>>;
 }

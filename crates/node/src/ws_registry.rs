@@ -31,6 +31,7 @@
 //! `WsRegistry` is constructed in `Node::start()` and injected into all consumers
 //! via `Arc<WsRegistry>`. There are no thread-locals or statics.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,15 +44,7 @@ use tokio::sync::mpsc;
 // WsSession
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A single active WebSocket connection from a remote node.
-///
-/// # Fields
-/// - `node_id`: canonical node ID of the remote node (from the registration frame)
-/// - `sender`: write half of the channel drained by the WS connection writer task
-/// - `role`: `NODE_ROLE_THIN` (outbound-only) or `NODE_ROLE_FULL` (also has gRPC)
-/// - `tenant_id`: tenant extracted from the JWT on upgrade
-/// - `connected_at`: monotonic timestamp of the upgrade
-/// - `last_heartbeat`: updated on each heartbeat frame (used for stale-session GC)
+/// A single active WebSocket connection from a remote node; each field is documented below.
 pub struct WsSession {
     /// The authenticated user (`sub`) that opened the session; `None` when authentication is
     /// off. Only the same user may replace the session (see [`WsRegistry::register_or_replace`]).
@@ -92,18 +85,45 @@ pub enum SessionEnd {
 pub struct SessionLifecycle {
     end: tokio::sync::watch::Sender<Option<SessionEnd>>,
     removed: Arc<tokio::sync::Notify>,
+    slot: Arc<PermitSlot>,
+    /// The slot of the session that is replacing this one; it inherits this slot on removal.
+    successor: std::sync::Mutex<Option<Arc<PermitSlot>>>,
 }
 
 impl Default for SessionLifecycle {
+    /// A lifecycle that holds no admission slot.
     fn default() -> Self {
-        Self { end: tokio::sync::watch::channel(None).0, removed: Arc::default() }
+        Self::with_slot(Arc::new(PermitSlot::detached()))
     }
 }
 
 impl SessionLifecycle {
+    fn with_slot(slot: Arc<PermitSlot>) -> Self {
+        Self {
+            end: tokio::sync::watch::channel(None).0,
+            removed: Arc::default(),
+            slot,
+            successor: std::sync::Mutex::default(),
+        }
+    }
+
+    /// A lifecycle for the session that holds `permit`, so a replacement can inherit its slot.
+    pub fn for_permit(permit: &SessionPermit) -> Self {
+        Self::with_slot(Arc::clone(&permit.slot))
+    }
+
+    fn successor_state(&self) -> std::sync::MutexGuard<'_, Option<Arc<PermitSlot>>> {
+        self.successor.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The receiver the session handler watches for its end signal.
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<SessionEnd>> {
         self.end.subscribe()
+    }
+
+    /// Whether the session was already asked to end.
+    fn is_signalled(&self) -> bool {
+        self.end.borrow().is_some()
     }
 
     /// Asks the session to end; the first reason wins.
@@ -122,62 +142,333 @@ impl SessionLifecycle {
 // WsRegistry
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Removes one session's registry entry when dropped; see [`WsRegistry::entry_guard`].
+pub struct SessionEntryGuard {
+    registry: Arc<WsRegistry>,
+    node_id: String,
+    session_id: String,
+}
+
+impl Drop for SessionEntryGuard {
+    fn drop(&mut self) {
+        self.registry.release(&self.node_id, &self.session_id);
+    }
+}
+
+/// The successor slot a replacer set on the session it replaces. Dropped (on timeout, on
+/// cancellation, or once the old session is gone), it clears the successor only when it still is
+/// the replacer's own slot.
+struct SuccessorClaim<'a> {
+    registry: &'a WsRegistry,
+    node_id: &'a str,
+    slot: Arc<PermitSlot>,
+}
+
+impl Drop for SuccessorClaim<'_> {
+    fn drop(&mut self) {
+        let Some(held) = self.registry.sessions.get(self.node_id) else { return };
+        let mut successor = held.lifecycle.successor_state();
+        if successor.as_ref().is_some_and(|own| Arc::ptr_eq(own, &self.slot)) {
+            successor.take();
+        }
+    }
+}
+
 /// Registry of active WebSocket sessions, keyed by `node_id`.
 ///
 /// # Purpose
 /// `WsActorTransportClient` checks `is_connected(node_id)` before choosing
-/// between WS and gRPC routing. The sender retrieved via `get_sender` is used to
+/// between WS and gRPC routing. The sender retrieved via `get_route` is used to
 /// enqueue outbound frames for an active session.
 ///
 /// # Concurrency
-/// Uses `DashMap` (16 shards by default) instead of a single `RwLock<HashMap>`.
-/// Each shard is independently locked, so heartbeats from 20k thin nodes/s do
-/// not contend on a single lock.  All operations are O(1) with shard-level
-/// locking only, and methods remain `async` for API stability even though no
-/// await points are needed.
+/// Uses a sharded `DashMap` (rejected: one `RwLock<HashMap>`, which every heartbeat would
+/// contend on); operations take one shard lock and hold none across an await.
 ///
 /// # Lifecycle
 /// - Created once in `Node::start()` and shared via `Arc<WsRegistry>`.
-/// - `try_register()` is called by the WS upgrade handler after a successful handshake.
+/// - `register_or_replace()` is called by the WS upgrade handler after a successful handshake.
 /// - `unregister()` is called when the socket is closed (normal or abnormal) and removes only
 ///   the entry of the closing session.
 /// - `update_heartbeat()` is called when a heartbeat frame arrives.
 pub struct WsRegistry {
     sessions: DashMap<String, WsSession>,
+    limits: SessionLimits,
+    admitted: std::sync::Mutex<Admitted>,
 }
 
-impl WsRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
+/// Default for `NodeConfig.max_thin_sessions_per_tenant` (0 selects it).
+pub const DEFAULT_MAX_THIN_SESSIONS_PER_TENANT: usize = 256;
+/// Default for `NodeConfig.max_thin_sessions` (0 selects it).
+pub const DEFAULT_MAX_THIN_SESSIONS: usize = 4096;
+
+/// Caps on concurrent `/ws` sessions, per tenant and for the node.
+///
+/// Decision: caps are checked at the upgrade, before the handshake, so a tenant cannot fill the
+/// node table with sessions that never register. Rejected: no cap (docs/security.md, "Thin node
+/// registration").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionLimits {
+    /// Sessions one tenant may hold.
+    pub per_tenant: usize,
+    /// Sessions across all tenants.
+    pub global: usize,
+}
+
+impl SessionLimits {
+    /// The limits of the `NodeConfig` fields, where 0 selects the default.
+    pub fn from_config(per_tenant: u32, global: u32) -> Self {
+        let or_default = |value: u32, default: usize| {
+            if value == 0 { default } else { value as usize }
+        };
         Self {
-            sessions: DashMap::new(),
+            per_tenant: or_default(per_tenant, DEFAULT_MAX_THIN_SESSIONS_PER_TENANT),
+            global: or_default(global, DEFAULT_MAX_THIN_SESSIONS),
+        }
+    }
+}
+
+impl Default for SessionLimits {
+    fn default() -> Self {
+        Self::from_config(0, 0)
+    }
+}
+
+/// Which cap refused an upgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionRefusal {
+    /// The tenant holds its maximum.
+    TenantCap,
+    /// The node holds its maximum.
+    GlobalCap,
+}
+
+/// The result of [`WsRegistry::register_or_replace`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Registration {
+    /// The session holds its node id.
+    Registered,
+    /// Another session, or another user's, holds the node id (or did not end in time).
+    IdHeld,
+    /// The session replaced nothing and the named cap is full.
+    DoesNotFitCaps(AdmissionRefusal),
+}
+
+#[derive(Default)]
+struct Admitted {
+    total: usize,
+    per_tenant: std::collections::HashMap<String, usize>,
+    per_user: std::collections::HashMap<(String, String), UserSlots>,
+}
+
+/// The slots one user holds in one tenant.
+#[derive(Default)]
+struct UserSlots {
+    /// Counted slots of the user.
+    held: usize,
+    /// Provisional slots of the user that are not yet settled.
+    provisional: usize,
+}
+
+impl Admitted {
+    fn refusal(&self, tenant_id: &str, limits: SessionLimits) -> Option<AdmissionRefusal> {
+        if self.per_tenant.get(tenant_id).copied().unwrap_or(0) >= limits.per_tenant {
+            Some(AdmissionRefusal::TenantCap)
+        } else if self.total >= limits.global {
+            Some(AdmissionRefusal::GlobalCap)
+        } else {
+            None
         }
     }
 
-    /// Register a new WebSocket session unless `session.node_id` already has one.
-    ///
-    /// Returns `true` when the session was inserted. The check and the insert are one atomic
-    /// `entry` operation, so of several concurrent upgrades with the same id exactly one wins
-    /// and the live session is never replaced (docs/security.md, "Thin node registration").
-    pub async fn try_register(&self, session: WsSession) -> bool {
-        match self.sessions.entry(session.node_id.clone()) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(slot) => {
-                slot.insert(session);
-                true
+    fn user_key(slot: &PermitSlot) -> Option<(String, String)> {
+        slot.user_id.clone().map(|user| (slot.tenant_id.clone(), user))
+    }
+
+    fn count(&mut self, slot: &PermitSlot) {
+        slot.counted.store(true, Ordering::SeqCst);
+        self.total += 1;
+        *self.per_tenant.entry(slot.tenant_id.clone()).or_default() += 1;
+        if let Some(key) = Self::user_key(slot) {
+            self.per_user.entry(key).or_default().held += 1;
+        }
+    }
+
+    fn uncount(&mut self, slot: &PermitSlot) {
+        slot.counted.store(false, Ordering::SeqCst);
+        self.total = self.total.saturating_sub(1);
+        if let Some(count) = self.per_tenant.get_mut(&slot.tenant_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.per_tenant.remove(&slot.tenant_id);
             }
         }
+        if let Some(key) = Self::user_key(slot) {
+            if let Some(slots) = self.per_user.get_mut(&key) {
+                slots.held = slots.held.saturating_sub(1);
+            }
+            self.forget_idle_user(&key);
+        }
+    }
+
+    /// Ends the provisional state of `slot`, if it is still provisional.
+    fn settle(&mut self, slot: &PermitSlot) {
+        if !slot.provisional.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(key) = Self::user_key(slot) {
+            if let Some(slots) = self.per_user.get_mut(&key) {
+                slots.provisional = slots.provisional.saturating_sub(1);
+            }
+            self.forget_idle_user(&key);
+        }
+    }
+
+    fn forget_idle_user(&mut self, key: &(String, String)) {
+        if self.per_user.get(key).is_some_and(|s| s.held == 0 && s.provisional == 0) {
+            self.per_user.remove(key);
+        }
+    }
+}
+
+/// The admission state of one session, shared by its [`SessionPermit`] and its
+/// [`SessionLifecycle`]. `counted` changes only under the registry's admission lock.
+struct PermitSlot {
+    tenant_id: String,
+    /// The verified user; none when authentication is off.
+    user_id: Option<String>,
+    /// Admitted over a cap as the possible replacement of a session of the same user: it counts
+    /// nothing until it inherits that session's slot or settles within the caps, then it is no
+    /// longer provisional. Changes only under the registry's admission lock.
+    provisional: AtomicBool,
+    counted: AtomicBool,
+}
+
+impl PermitSlot {
+    /// A slot that was never admitted and counts nothing.
+    fn detached() -> Self {
+        Self {
+            tenant_id: String::new(),
+            user_id: None,
+            provisional: AtomicBool::new(false),
+            counted: AtomicBool::new(false),
+        }
+    }
+}
+
+/// One admitted session slot; the slot is freed when this drops.
+pub struct SessionPermit {
+    registry: Arc<WsRegistry>,
+    slot: Arc<PermitSlot>,
+}
+
+impl Drop for SessionPermit {
+    fn drop(&mut self) {
+        let mut admitted = self.registry.admitted_state();
+        if self.slot.counted.load(Ordering::SeqCst) {
+            admitted.uncount(&self.slot);
+        }
+        admitted.settle(&self.slot);
+    }
+}
+
+impl WsRegistry {
+    /// Create an empty registry with the default session limits.
+    pub fn new() -> Self {
+        Self::with_limits(SessionLimits::default())
+    }
+
+    /// Create an empty registry that admits at most `limits` sessions.
+    pub fn with_limits(limits: SessionLimits) -> Self {
+        Self {
+            sessions: DashMap::new(),
+            limits,
+            admitted: std::sync::Mutex::default(),
+        }
+    }
+
+    fn admitted_state(&self) -> std::sync::MutexGuard<'_, Admitted> {
+        self.admitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Takes a session slot for `tenant_id`, or says which cap refused it.
+    /// Decision: at a cap, a user who holds a session gets an uncounted provisional slot; a
+    /// replace inherits the old slot, anything else must fit. Rejected: refusing at the cap, or
+    /// counting both sessions. docs/security.md, "Thin node registration".
+    pub fn admit(
+        self: &Arc<Self>,
+        tenant_id: &str,
+        user_id: Option<&str>,
+    ) -> Result<SessionPermit, AdmissionRefusal> {
+        let mut admitted = self.admitted_state();
+        let provisional = match admitted.refusal(tenant_id, self.limits) {
+            None => false,
+            Some(refusal) => {
+                let key = user_id.map(|user| (tenant_id.to_string(), user.to_string()));
+                let slots = key
+                    .as_ref()
+                    .and_then(|key| admitted.per_user.get_mut(key))
+                    .filter(|slots| slots.held > slots.provisional)
+                    .ok_or(refusal)?;
+                slots.provisional += 1;
+                true
+            }
+        };
+        let slot = Arc::new(PermitSlot {
+            tenant_id: tenant_id.to_string(),
+            user_id: user_id.map(str::to_string),
+            provisional: AtomicBool::new(provisional),
+            counted: AtomicBool::new(false),
+        });
+        if !provisional {
+            admitted.count(&slot);
+        }
+        Ok(SessionPermit { registry: Arc::clone(self), slot })
+    }
+
+    /// Moves the counted slot of `from` to `to` (same tenant and user), so the totals stay put.
+    fn transfer_slot(&self, from: &PermitSlot, to: &PermitSlot) {
+        let mut admitted = self.admitted_state();
+        if from.counted.load(Ordering::SeqCst) && !to.counted.load(Ordering::SeqCst) {
+            from.counted.store(false, Ordering::SeqCst);
+            to.counted.store(true, Ordering::SeqCst);
+            admitted.settle(to);
+        }
+    }
+
+    /// Counts a provisional slot that replaced nothing if it fits the caps, else names the cap.
+    fn settle_slot(&self, slot: &PermitSlot) -> Result<(), AdmissionRefusal> {
+        let mut admitted = self.admitted_state();
+        if !slot.provisional.load(Ordering::SeqCst) || slot.counted.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Some(refusal) = admitted.refusal(&slot.tenant_id, self.limits) {
+            return Err(refusal);
+        }
+        admitted.count(slot);
+        admitted.settle(slot);
+        Ok(())
     }
 
     /// Remove the session of `node_id` when it is the session `session_id` and return whether
     /// it was removed. A session that ended after its id was taken over by a newer one leaves
     /// the newer one in place.
     pub async fn unregister(&self, node_id: &str, session_id: &str) -> bool {
+        self.release(node_id, session_id)
+    }
+
+    /// The removal behind [`unregister`](Self::unregister), without an await point so a `Drop`
+    /// can run it.
+    fn release(&self, node_id: &str, session_id: &str) -> bool {
         let removed = self
             .sessions
             .remove_if(node_id, |_, session| session.session_id == session_id);
         match removed {
             Some((_, session)) => {
+                let successor = session.lifecycle.successor_state().take();
+                if let Some(successor) = successor {
+                    self.transfer_slot(&session.lifecycle.slot, &successor);
+                }
                 session.lifecycle.removed.notify_waiters();
                 true
             }
@@ -185,31 +476,43 @@ impl WsRegistry {
         }
     }
 
-    /// Like [`try_register`](Self::try_register), but a session of the SAME authenticated user
-    /// that holds the id is ended first: it is signalled ([`SessionEnd::Replaced`]) and this
-    /// waits up to `wait` until its handler has closed it and left the registry. A session of
-    /// another user, or any session when authentication is off (`user_id` is `None`), is never
-    /// replaced. Returns whether `session` was registered.
-    pub async fn register_or_replace(&self, session: WsSession, wait: Duration) -> bool {
+    /// Registers `session` unless its id is held (one atomic `entry`, so one concurrent upgrade
+    /// wins). A session of the SAME authenticated user is ended first and awaited up to `wait`;
+    /// others, and any session with auth off, are never replaced. The outcome says which of
+    /// the two refusals applies: the id is held, or the session does not fit the caps.
+    pub async fn register_or_replace(&self, session: WsSession, wait: Duration) -> Registration {
         let node_id = session.node_id.clone();
         loop {
             let (old_session_id, removed) = match self.sessions.entry(node_id.clone()) {
                 Entry::Vacant(slot) => {
+                    if let Err(refusal) = self.settle_slot(&session.lifecycle.slot) {
+                        return Registration::DoesNotFitCaps(refusal);
+                    }
                     slot.insert(session);
-                    return true;
+                    return Registration::Registered;
                 }
                 Entry::Occupied(held) => {
                     let held = held.get();
-                    let same_user = matches!(
-                        (&held.user_id, &session.user_id),
-                        (Some(old), Some(new)) if old == new
-                    );
+                    let same_user = held.tenant_id == session.tenant_id
+                        && matches!(
+                            (&held.user_id, &session.user_id),
+                            (Some(old), Some(new)) if old == new
+                        );
                     if !same_user {
-                        return false;
+                        return Registration::IdHeld;
                     }
+                    *held.lifecycle.successor_state() = Some(Arc::clone(&session.lifecycle.slot));
                     held.lifecycle.signal(SessionEnd::Replaced);
                     (held.session_id.clone(), held.lifecycle.removed.clone())
                 }
+            };
+            // Decision: the claim clears only this replacer's own successor, on timeout and on
+            // cancellation alike; another concurrent replacer may have overwritten it
+            // (docs/detailed-design.md, WebSocket sessions).
+            let _claim = SuccessorClaim {
+                registry: self,
+                node_id: &node_id,
+                slot: Arc::clone(&session.lifecycle.slot),
             };
             // Subscribe before the last check so a removal in between is not missed.
             let removed_signal = removed.notified();
@@ -220,21 +523,29 @@ impl WsRegistry {
                 .get(&node_id)
                 .is_some_and(|held| held.session_id == old_session_id);
             if still_held && tokio::time::timeout(wait, removed_signal).await.is_err() {
-                return false;
+                return Registration::IdHeld;
             }
         }
     }
 
-    /// Return the outbound sender for `node_id`, or `None` if not connected.
-    pub async fn get_sender(&self, node_id: &str) -> Option<mpsc::Sender<Vec<u8>>> {
-        self.sessions.get(node_id).map(|s| s.sender.clone())
+    /// A guard that frees the entry `(node_id, session_id)` when dropped, so a session task that
+    /// panics or is aborted cannot leave its id taken. A no-op once the entry is gone.
+    pub fn entry_guard(self: &Arc<Self>, node_id: &str, session_id: &str) -> SessionEntryGuard {
+        SessionEntryGuard {
+            registry: Arc::clone(self),
+            node_id: node_id.to_string(),
+            session_id: session_id.to_string(),
+        }
     }
 
     /// Return the outbound sender and the tenant of the session of `node_id`, read together
-    /// so a delivery is authorized against the session it is sent through.
+    /// so a delivery is authorized against the session it is sent through. A session asked to
+    /// end is not routable: it holds the id until its close finishes, and an ask sent to it
+    /// would outlive the cancellation of the asks of that id.
     pub async fn get_route(&self, node_id: &str) -> Option<(mpsc::Sender<Vec<u8>>, String)> {
         self.sessions
             .get(node_id)
+            .filter(|s| !s.lifecycle.is_signalled())
             .map(|s| (s.sender.clone(), s.tenant_id.clone()))
     }
 
@@ -257,25 +568,16 @@ impl WsRegistry {
         self.sessions.iter().map(|e| e.key().clone()).collect()
     }
 
-    /// Update the heartbeat timestamp for `node_id`. No-op if not registered.
-    pub async fn update_heartbeat(&self, node_id: &str) {
-        if let Some(mut session) = self.sessions.get_mut(node_id) {
-            session.last_heartbeat = Instant::now();
+    /// Updates the heartbeat of the session `session_id` of `node_id`; a session that no longer
+    /// holds the id (replaced, removed) is left alone. Returns whether it was updated.
+    pub async fn update_heartbeat(&self, node_id: &str, session_id: &str) -> bool {
+        match self.sessions.get_mut(node_id) {
+            Some(mut session) if session.session_id == session_id => {
+                session.last_heartbeat = Instant::now();
+                true
+            }
+            _ => false,
         }
-    }
-
-    /// Update heartbeat and return the sender in a single shard-lock operation.
-    ///
-    /// With DashMap, `get_mut` holds only the shard lock for `node_id`, so
-    /// this is still a single atomic operation — no double-lock risk.
-    pub async fn update_heartbeat_and_get_sender(
-        &self,
-        node_id: &str,
-    ) -> Option<mpsc::Sender<Vec<u8>>> {
-        self.sessions.get_mut(node_id).map(|mut s| {
-            s.last_heartbeat = Instant::now();
-            s.sender.clone()
-        })
     }
 
     /// Return the current session count.
@@ -287,12 +589,16 @@ impl WsRegistry {
     ///
     /// The entries stay: each session's handler closes it (close frame 1008) and removes it
     /// through [`unregister`](Self::unregister) after the ordered cleanup, so a reconnect can
-    /// never be unregistered by the old session's close. Returns the node IDs signalled.
+    /// never be unregistered by the old session's close. A session already signalled is skipped
+    /// until it leaves, so it is counted and logged once. Returns the node IDs signalled.
     pub fn scan_and_reap_stale(&self, stale_timeout: Duration) -> Vec<String> {
         let stale: Vec<String> = self
             .sessions
             .iter()
-            .filter(|e| e.value().last_heartbeat.elapsed() > stale_timeout)
+            .filter(|e| {
+                e.value().last_heartbeat.elapsed() > stale_timeout
+                    && !e.value().lifecycle.is_signalled()
+            })
             .map(|e| {
                 e.value().lifecycle.signal(SessionEnd::Stale);
                 e.key().clone()
@@ -308,9 +614,8 @@ impl WsRegistry {
 
     /// Spawn a background task that periodically reaps stale sessions.
     ///
-    /// `stale_timeout` = 3 × expected heartbeat interval. Sessions that miss
-    /// this window are treated as half-open connections and removed.
-    /// The scan runs every 60 seconds.
+    /// `stale_timeout` is 3 heartbeat intervals; a session past it is a half-open connection and
+    /// is ended. The scan runs every 60 seconds.
     pub fn start_reaper(
         registry: Arc<WsRegistry>,
         stale_timeout: Duration,
@@ -321,16 +626,12 @@ impl WsRegistry {
                 tokio::time::sleep(scan_interval).await;
                 registry.scan_and_reap_stale(stale_timeout);
             }
-            // loop is infinite; this line is unreachable but makes the reaper's
-            // intent explicit — the task runs for the lifetime of the node.
         })
     }
 
     /// Spawn the reaper and detach it, logging an error if it ever exits unexpectedly.
     ///
-    /// Use this in `Node::start()` where the `JoinHandle` would otherwise be
-    /// silently dropped. A panic inside the reaper is logged and does not crash
-    /// the node process.
+    /// A panic inside the reaper is logged and does not crash the node.
     pub fn spawn_reaper(registry: Arc<WsRegistry>, stale_timeout: Duration) {
         let handle = Self::start_reaper(registry, stale_timeout);
         tokio::spawn(async move {
@@ -376,6 +677,7 @@ impl plexspaces_actor::WsRegistryTrait for WsRegistry {
 
 #[cfg(test)]
 mod tests {
+    use super::Registration::{DoesNotFitCaps, IdHeld, Registered};
     use super::*;
     use plexspaces_proto::node::v1::NodeRole;
     use tokio::sync::mpsc;
@@ -402,7 +704,7 @@ mod tests {
         let (session, _rx) = make_session("node-a", NodeRole::NodeRoleThin);
 
         assert!(!registry.is_connected("node-a").await);
-        assert!(registry.try_register(session).await);
+        assert_eq!(registry.register_or_replace(session, Duration::ZERO).await, Registered);
         assert!(registry.is_connected("node-a").await);
     }
 
@@ -411,7 +713,7 @@ mod tests {
         let registry = WsRegistry::new();
         let (session, _rx) = make_session("node-b", NodeRole::NodeRoleFull);
 
-        assert!(registry.try_register(session).await);
+        assert_eq!(registry.register_or_replace(session, Duration::ZERO).await, Registered);
         assert!(registry.is_connected("node-b").await);
 
         assert!(registry.unregister("node-b", "session-of-node-b").await);
@@ -425,9 +727,9 @@ mod tests {
         let (mut second, _rx2) = make_session("node-x", NodeRole::NodeRoleThin);
         second.session_id = "second".to_string();
 
-        assert!(registry.try_register(first).await);
+        assert_eq!(registry.register_or_replace(first, Duration::ZERO).await, Registered);
         assert!(registry.unregister("node-x", "session-of-node-x").await);
-        assert!(registry.try_register(second).await);
+        assert_eq!(registry.register_or_replace(second, Duration::ZERO).await, Registered);
 
         assert!(!registry.unregister("node-x", "session-of-node-x").await);
         assert!(registry.is_connected("node-x").await, "the newer session stays");
@@ -444,29 +746,41 @@ mod tests {
             attempts.push(tokio::spawn(async move {
                 let (mut session, rx) = make_session("contended", NodeRole::NodeRoleThin);
                 session.session_id = format!("session-{n}");
-                (registry.try_register(session).await, rx)
+                (registry.register_or_replace(session, Duration::ZERO).await, rx)
             }));
         }
         let mut winners = 0;
         for attempt in attempts {
             let (won, _rx) = attempt.await.unwrap();
-            winners += usize::from(won);
+            winners += usize::from(won == Registered);
         }
         assert_eq!(winners, 1);
         assert_eq!(registry.session_count().await, 1);
     }
 
     #[tokio::test]
-    async fn test_get_sender_returns_channel() {
+    async fn test_get_route_returns_sender_and_tenant() {
         let registry = WsRegistry::new();
         let (session, _rx) = make_session("node-c", NodeRole::NodeRoleThin);
 
-        assert!(registry.try_register(session).await);
-        let sender = registry.get_sender("node-c").await;
-        assert!(sender.is_some(), "Expected sender for registered node");
+        assert_eq!(registry.register_or_replace(session, Duration::ZERO).await, Registered);
+        let route = registry.get_route("node-c").await;
+        assert_eq!(route.map(|(_, tenant)| tenant), Some("tenant-1".to_string()));
+        assert!(registry.get_route("node-nonexistent").await.is_none());
+    }
 
-        let sender = registry.get_sender("node-nonexistent").await;
-        assert!(sender.is_none(), "Expected None for unregistered node");
+    #[tokio::test]
+    async fn a_session_asked_to_end_is_not_routable_while_it_still_holds_the_id() {
+        let registry = WsRegistry::new();
+        let (mut session, _rx) = make_session("node-c", NodeRole::NodeRoleThin);
+        session.last_heartbeat = Instant::now() - Duration::from_secs(600);
+        assert_eq!(registry.register_or_replace(session, Duration::ZERO).await, Registered);
+        assert!(registry.get_route("node-c").await.is_some());
+
+        registry.scan_and_reap_stale(Duration::from_secs(30));
+
+        assert!(registry.is_connected("node-c").await, "the session still holds the id");
+        assert!(registry.get_route("node-c").await.is_none());
     }
 
     #[tokio::test]
@@ -476,9 +790,9 @@ mod tests {
         let (thin2, _) = make_session("thin-2", NodeRole::NodeRoleThin);
         let (full1, _) = make_session("full-1", NodeRole::NodeRoleFull);
 
-        assert!(registry.try_register(thin1).await);
-        assert!(registry.try_register(thin2).await);
-        assert!(registry.try_register(full1).await);
+        assert_eq!(registry.register_or_replace(thin1, Duration::ZERO).await, Registered);
+        assert_eq!(registry.register_or_replace(thin2, Duration::ZERO).await, Registered);
+        assert_eq!(registry.register_or_replace(full1, Duration::ZERO).await, Registered);
 
         let mut thin_nodes = registry.list_thin_nodes().await;
         thin_nodes.sort();
@@ -491,8 +805,8 @@ mod tests {
         let (s1, _) = make_session("node-1", NodeRole::NodeRoleThin);
         let (s2, _) = make_session("node-2", NodeRole::NodeRoleFull);
 
-        assert!(registry.try_register(s1).await);
-        assert!(registry.try_register(s2).await);
+        assert_eq!(registry.register_or_replace(s1, Duration::ZERO).await, Registered);
+        assert_eq!(registry.register_or_replace(s2, Duration::ZERO).await, Registered);
 
         let mut all = registry.list_all_nodes().await;
         all.sort();
@@ -504,12 +818,347 @@ mod tests {
         let registry = WsRegistry::new();
         let (session, _rx) = make_session("node-d", NodeRole::NodeRoleThin);
 
-        assert!(registry.try_register(session).await);
+        assert_eq!(registry.register_or_replace(session, Duration::ZERO).await, Registered);
 
-        // Should not panic for registered node
-        registry.update_heartbeat("node-d").await;
-        // No-op for unregistered node — should not panic
-        registry.update_heartbeat("no-such-node").await;
+        assert!(registry.update_heartbeat("node-d", "session-of-node-d").await);
+        assert!(!registry.update_heartbeat("no-such-node", "session-of-node-d").await);
+        assert!(
+            !registry.update_heartbeat("node-d", "another-session").await,
+            "a session that does not hold the id leaves the entry alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_of_another_tenant_never_replaces_the_session_of_the_same_user() {
+        let registry = WsRegistry::new();
+        let (mut held, _rx1) = make_session("node-t", NodeRole::NodeRoleThin);
+        held.user_id = Some("user".to_string());
+        let (mut other, _rx2) = make_session("node-t", NodeRole::NodeRoleThin);
+        other.user_id = Some("user".to_string());
+        other.tenant_id = "tenant-2".to_string();
+
+        assert_eq!(registry.register_or_replace(held, Duration::ZERO).await, Registered);
+        assert_eq!(registry.register_or_replace(other, Duration::ZERO).await, IdHeld);
+    }
+
+    #[tokio::test]
+    async fn the_reaper_signals_a_stale_session_once() {
+        let registry = WsRegistry::new();
+        let (mut session, _rx) = make_session("node-s", NodeRole::NodeRoleThin);
+        session.last_heartbeat = Instant::now() - Duration::from_secs(120);
+        assert_eq!(registry.register_or_replace(session, Duration::ZERO).await, Registered);
+
+        assert_eq!(registry.scan_and_reap_stale(Duration::from_secs(60)), vec!["node-s"]);
+        assert!(
+            registry.scan_and_reap_stale(Duration::from_secs(60)).is_empty(),
+            "a session already signalled is not signalled, counted or logged again"
+        );
+    }
+
+    #[test]
+    fn limits_use_the_defaults_for_zero_and_the_configured_value_otherwise() {
+        assert_eq!(
+            SessionLimits::from_config(0, 0),
+            SessionLimits {
+                per_tenant: DEFAULT_MAX_THIN_SESSIONS_PER_TENANT,
+                global: DEFAULT_MAX_THIN_SESSIONS
+            }
+        );
+        assert_eq!(SessionLimits::from_config(3, 7), SessionLimits { per_tenant: 3, global: 7 });
+    }
+
+    #[test]
+    fn a_tenant_cannot_hold_more_sessions_than_its_cap_and_a_freed_slot_is_reusable() {
+        let registry = Arc::new(WsRegistry::with_limits(SessionLimits { per_tenant: 2, global: 10 }));
+        let first = registry.admit("a", None).unwrap();
+        let _second = registry.admit("a", None).unwrap();
+
+        assert_eq!(registry.admit("a", None).err(), Some(AdmissionRefusal::TenantCap));
+        assert!(registry.admit("b", None).is_ok(), "another tenant is not affected");
+
+        drop(first);
+        assert!(registry.admit("a", None).is_ok());
+    }
+
+    fn registry_at_tenant_cap() -> (Arc<WsRegistry>, SessionPermit) {
+        let registry = Arc::new(WsRegistry::with_limits(SessionLimits { per_tenant: 1, global: 5 }));
+        let permit = registry.admit("tenant-1", Some("user-1")).unwrap();
+        (registry, permit)
+    }
+
+    fn owned_session(
+        permit: &SessionPermit,
+        node_id: &str,
+        session_id: &str,
+    ) -> (WsSession, mpsc::Receiver<Vec<u8>>) {
+        let (mut session, rx) = make_session(node_id, NodeRole::NodeRoleThin);
+        session.user_id = Some("user-1".to_string());
+        session.session_id = session_id.to_string();
+        session.lifecycle = SessionLifecycle::for_permit(permit);
+        (session, rx)
+    }
+
+    #[tokio::test]
+    async fn at_the_cap_the_same_user_replaces_its_session_and_the_count_does_not_change() {
+        let (registry, old_permit) = registry_at_tenant_cap();
+        let (old, _rx_old) = owned_session(&old_permit, "node-u", "old");
+        let mut old_end = old.lifecycle.subscribe();
+        assert_eq!(registry.register_or_replace(old, Duration::ZERO).await, Registered);
+
+        let new_permit = registry.admit("tenant-1", Some("user-1")).expect("a reconnect is admitted");
+        let (new, _rx_new) = owned_session(&new_permit, "node-u", "new");
+        let old_handler = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                old_end.wait_for(|end| end.is_some()).await.unwrap();
+                assert!(registry.unregister("node-u", "old").await);
+                drop(old_permit);
+            })
+        };
+        assert_eq!(registry.register_or_replace(new, Duration::from_secs(5)).await, Registered);
+        old_handler.await.unwrap();
+
+        assert_eq!(registry.admit("tenant-1", None).err(), Some(AdmissionRefusal::TenantCap));
+        assert!(registry.unregister("node-u", "new").await);
+        drop(new_permit);
+        assert!(registry.admit("tenant-1", None).is_ok(), "every slot was released");
+    }
+
+    #[tokio::test]
+    async fn at_the_cap_the_same_user_can_reconnect_again_after_a_replace() {
+        let (registry, first_permit) = registry_at_tenant_cap();
+        let (first, _rx_first) = owned_session(&first_permit, "node-u", "first");
+        assert_eq!(registry.register_or_replace(first, Duration::ZERO).await, Registered);
+        let mut current = (first_permit, "first");
+        for next in ["second", "third"] {
+            let permit = registry.admit("tenant-1", Some("user-1")).expect("reconnect at the cap");
+            let (session, _rx) = owned_session(&permit, "node-u", next);
+            let mut end = {
+                let held = registry.sessions.get("node-u").unwrap();
+                held.lifecycle.subscribe()
+            };
+            let (old_permit, old_id) = current;
+            let handler = {
+                let registry = registry.clone();
+                tokio::spawn(async move {
+                    end.wait_for(|end| end.is_some()).await.unwrap();
+                    assert!(registry.unregister("node-u", old_id).await);
+                    drop(old_permit);
+                })
+            };
+            assert_eq!(
+                registry.register_or_replace(session, Duration::from_secs(5)).await,
+                Registered
+            );
+            handler.await.unwrap();
+            current = (permit, next);
+        }
+        let (permit, id) = current;
+        assert!(registry.unregister("node-u", id).await);
+        drop(permit);
+        assert!(registry.admitted_state().per_user.is_empty(), "no slot is left behind");
+        assert!(registry.admit("tenant-1", None).is_ok());
+    }
+
+    #[test]
+    fn a_settled_provisional_slot_stops_counting_as_provisional() {
+        let (registry, held) = registry_at_tenant_cap();
+        let provisional = registry.admit("tenant-1", Some("user-1")).unwrap();
+        drop(held);
+
+        assert_eq!(registry.settle_slot(&provisional.slot), Ok(()), "it fits once the cap has room");
+        let key = ("tenant-1".to_string(), "user-1".to_string());
+        assert_eq!(registry.admitted_state().per_user[&key].provisional, 0);
+        assert!(registry.admit("tenant-1", Some("user-1")).is_ok(), "it can be replaced again");
+        drop(provisional);
+        assert!(registry.admitted_state().per_user.is_empty());
+    }
+
+    #[tokio::test]
+    async fn at_the_cap_a_session_of_another_tenant_is_not_replaced_and_slots_are_released() {
+        let registry = Arc::new(WsRegistry::with_limits(SessionLimits { per_tenant: 1, global: 5 }));
+        let permit_a = registry.admit("tenant-1", Some("user-1")).unwrap();
+        let (held, _rx) = owned_session(&permit_a, "node-u", "held");
+        assert_eq!(registry.register_or_replace(held, Duration::ZERO).await, Registered);
+        let permit_b = registry.admit("tenant-2", Some("user-1")).unwrap();
+        let (mut other, _rx_other) = owned_session(&permit_b, "node-u", "other");
+        other.tenant_id = "tenant-2".to_string();
+
+        assert_eq!(registry.register_or_replace(other, Duration::ZERO).await, IdHeld);
+        drop(permit_b);
+        assert!(registry.admit("tenant-2", None).is_ok(), "tenant-2 holds nothing");
+        assert_eq!(registry.admit("tenant-1", None).err(), Some(AdmissionRefusal::TenantCap));
+        assert!(registry.unregister("node-u", "held").await);
+        drop(permit_a);
+        assert!(registry.admitted_state().per_user.is_empty());
+    }
+
+    #[tokio::test]
+    async fn at_the_cap_a_different_client_id_or_user_is_refused() {
+        let (registry, held_permit) = registry_at_tenant_cap();
+        let (held, _rx) = owned_session(&held_permit, "node-u", "held");
+        assert_eq!(registry.register_or_replace(held, Duration::ZERO).await, Registered);
+
+        assert_eq!(
+            registry.admit("tenant-1", Some("user-2")).err(),
+            Some(AdmissionRefusal::TenantCap),
+            "another user holds no session to replace"
+        );
+        let other_id = registry.admit("tenant-1", Some("user-1")).unwrap();
+        let (other, _rx_other) = owned_session(&other_id, "node-other", "other");
+        assert_eq!(
+            registry.register_or_replace(other, Duration::ZERO).await,
+            DoesNotFitCaps(AdmissionRefusal::TenantCap),
+            "a new id needs a slot"
+        );
+        drop(other_id);
+
+        assert_eq!(registry.admit("tenant-1", None).err(), Some(AdmissionRefusal::TenantCap));
+        assert!(registry.unregister("node-u", "held").await);
+        drop(held_permit);
+        assert!(registry.admit("tenant-1", None).is_ok());
+    }
+
+    #[test]
+    fn a_user_gets_one_provisional_slot_per_held_session() {
+        let (registry, _held) = registry_at_tenant_cap();
+        let first = registry.admit("tenant-1", Some("user-1")).unwrap();
+        assert_eq!(
+            registry.admit("tenant-1", Some("user-1")).err(),
+            Some(AdmissionRefusal::TenantCap)
+        );
+        drop(first);
+        assert!(registry.admit("tenant-1", Some("user-1")).is_ok(), "released on drop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_that_times_out_leaves_the_old_slot_counted() {
+        let (registry, old_permit) = registry_at_tenant_cap();
+        let (old, _rx_old) = owned_session(&old_permit, "node-u", "stuck");
+        assert_eq!(registry.register_or_replace(old, Duration::ZERO).await, Registered);
+
+        let new_permit = registry.admit("tenant-1", Some("user-1")).unwrap();
+        let (new, _rx_new) = owned_session(&new_permit, "node-u", "new");
+        assert_eq!(registry.register_or_replace(new, Duration::from_secs(30)).await, IdHeld);
+        drop(new_permit);
+
+        assert_eq!(registry.admit("tenant-1", None).err(), Some(AdmissionRefusal::TenantCap));
+        assert!(registry.unregister("node-u", "stuck").await);
+        drop(old_permit);
+        assert!(registry.admit("tenant-1", None).is_ok());
+    }
+
+    /// The successor slot currently set on the session held under `node_id`.
+    fn successor_of(registry: &WsRegistry, node_id: &str) -> Option<Arc<PermitSlot>> {
+        let held = registry.sessions.get(node_id)?;
+        let successor = held.lifecycle.successor_state().clone();
+        successor
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacer_that_times_out_leaves_the_successor_of_a_later_replacer_alone() {
+        let registry = Arc::new(WsRegistry::with_limits(SessionLimits { per_tenant: 5, global: 10 }));
+        let old_permit = registry.admit("tenant-1", Some("user-1")).unwrap();
+        let (old, _rx_old) = owned_session(&old_permit, "node-u", "old");
+        assert_eq!(registry.register_or_replace(old, Duration::ZERO).await, Registered);
+        let permit_a = registry.admit("tenant-1", Some("user-1")).unwrap();
+        let permit_b = registry.admit("tenant-1", Some("user-1")).unwrap();
+        let (session_a, _rx_a) = owned_session(&permit_a, "node-u", "a");
+        let (session_b, _rx_b) = owned_session(&permit_b, "node-u", "b");
+        let slot_a = Arc::clone(&session_a.lifecycle.slot);
+        let slot_b = Arc::clone(&session_b.lifecycle.slot);
+
+        let replacer_a = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry.register_or_replace(session_a, Duration::from_secs(10)).await
+            })
+        };
+        while !successor_of(&registry, "node-u").is_some_and(|s| Arc::ptr_eq(&s, &slot_a)) {
+            tokio::task::yield_now().await;
+        }
+        let replacer_b = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry.register_or_replace(session_b, Duration::from_secs(30)).await
+            })
+        };
+        while !successor_of(&registry, "node-u").is_some_and(|s| Arc::ptr_eq(&s, &slot_b)) {
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(replacer_a.await.unwrap(), IdHeld);
+        assert!(
+            successor_of(&registry, "node-u").is_some_and(|s| Arc::ptr_eq(&s, &slot_b)),
+            "the timed-out replacer took the successor of the other one"
+        );
+
+        assert!(registry.unregister("node-u", "old").await);
+        drop(old_permit);
+        assert_eq!(replacer_b.await.unwrap(), Registered);
+        drop(permit_a);
+        assert!(registry.unregister("node-u", "b").await);
+        drop(permit_b);
+        assert!(registry.admitted_state().per_user.is_empty(), "no slot is left behind");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_replacer_clears_its_own_successor() {
+        let (registry, old_permit) = registry_at_tenant_cap();
+        let (old, _rx_old) = owned_session(&old_permit, "node-u", "stuck");
+        assert_eq!(registry.register_or_replace(old, Duration::ZERO).await, Registered);
+        let new_permit = registry.admit("tenant-1", Some("user-1")).unwrap();
+        let (new, _rx_new) = owned_session(&new_permit, "node-u", "new");
+        let slot_new = Arc::clone(&new.lifecycle.slot);
+
+        let replacer = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry.register_or_replace(new, Duration::from_secs(30)).await
+            })
+        };
+        while !successor_of(&registry, "node-u").is_some_and(|s| Arc::ptr_eq(&s, &slot_new)) {
+            tokio::task::yield_now().await;
+        }
+        replacer.abort();
+        assert!(replacer.await.unwrap_err().is_cancelled());
+
+        assert!(successor_of(&registry, "node-u").is_none());
+        drop(new_permit);
+        assert!(registry.unregister("node-u", "stuck").await);
+        drop(old_permit);
+        assert!(registry.admitted_state().per_user.is_empty(), "no slot is left behind");
+    }
+
+    #[test]
+    fn the_node_wide_cap_stays_a_hard_bound_for_a_reconnect() {
+        let registry = Arc::new(WsRegistry::with_limits(SessionLimits { per_tenant: 5, global: 1 }));
+        let _held = registry.admit("tenant-1", Some("user-1")).unwrap();
+        let provisional = registry.admit("tenant-1", Some("user-1")).unwrap();
+
+        assert_eq!(
+            registry.admit("tenant-2", Some("user-2")).err(),
+            Some(AdmissionRefusal::GlobalCap)
+        );
+        assert_eq!(
+            registry.settle_slot(&provisional.slot),
+            Err(AdmissionRefusal::GlobalCap),
+            "a provisional slot cannot exceed the cap"
+        );
+    }
+
+    #[test]
+    fn the_node_wide_cap_refuses_every_tenant_and_frees_with_the_permits() {
+        let registry = Arc::new(WsRegistry::with_limits(SessionLimits { per_tenant: 5, global: 2 }));
+        let a = registry.admit("a", None).unwrap();
+        let _b = registry.admit("b", None).unwrap();
+
+        assert_eq!(registry.admit("c", None).err(), Some(AdmissionRefusal::GlobalCap));
+        assert_eq!(registry.admit("a", None).err(), Some(AdmissionRefusal::GlobalCap));
+
+        drop(a);
+        assert!(registry.admit("c", None).is_ok());
     }
 
     #[tokio::test]
@@ -518,10 +1167,10 @@ mod tests {
         let (session1, _rx1) = make_session("node-e", NodeRole::NodeRoleThin);
         let (session2, _rx2) = make_session("node-e", NodeRole::NodeRoleFull);
 
-        assert!(registry.try_register(session1).await);
+        assert_eq!(registry.register_or_replace(session1, Duration::ZERO).await, Registered);
         assert_eq!(registry.session_count().await, 1);
 
-        assert!(!registry.try_register(session2).await);
+        assert_eq!(registry.register_or_replace(session2, Duration::ZERO).await, IdHeld);
         assert_eq!(registry.session_count().await, 1);
 
         let thin = registry.list_thin_nodes().await;
@@ -542,9 +1191,9 @@ mod tests {
         old1.last_heartbeat = ten_minutes_ago;
         old2.last_heartbeat = ten_minutes_ago;
 
-        assert!(registry.try_register(old1).await);
-        assert!(registry.try_register(old2).await);
-        assert!(registry.try_register(fresh).await);
+        assert_eq!(registry.register_or_replace(old1, Duration::ZERO).await, Registered);
+        assert_eq!(registry.register_or_replace(old2, Duration::ZERO).await, Registered);
+        assert_eq!(registry.register_or_replace(fresh, Duration::ZERO).await, Registered);
 
         assert_eq!(registry.session_count().await, 3);
 
@@ -563,17 +1212,22 @@ mod tests {
         let (mut old, _rx_old) = make_session("node-r", NodeRole::NodeRoleThin);
         old.last_heartbeat = Instant::now() - Duration::from_secs(600);
         let old_end = old.lifecycle.subscribe();
-        assert!(registry.try_register(old).await);
+        assert_eq!(registry.register_or_replace(old, Duration::ZERO).await, Registered);
 
         registry.scan_and_reap_stale(Duration::from_secs(30));
         assert_eq!(*old_end.borrow(), Some(SessionEnd::Stale));
-        assert!(!registry.try_register(make_session("node-r", NodeRole::NodeRoleThin).0).await);
+        assert_eq!(
+            registry
+                .register_or_replace(make_session("node-r", NodeRole::NodeRoleThin).0, Duration::ZERO)
+                .await,
+            IdHeld
+        );
 
         // The old handler finishes its ordered close; only then can the id be taken again.
         assert!(registry.unregister("node-r", "session-of-node-r").await);
         let (mut reconnect, _rx_new) = make_session("node-r", NodeRole::NodeRoleThin);
         reconnect.session_id = "reconnect".to_string();
-        assert!(registry.try_register(reconnect).await);
+        assert_eq!(registry.register_or_replace(reconnect, Duration::ZERO).await, Registered);
 
         registry.scan_and_reap_stale(Duration::from_secs(30));
         assert!(!registry.unregister("node-r", "session-of-node-r").await);
@@ -592,7 +1246,7 @@ mod tests {
         let registry = Arc::new(WsRegistry::new());
         let (old, _rx_old) = session_of(Some("user-1"), "old");
         let mut old_end = old.lifecycle.subscribe();
-        assert!(registry.try_register(old).await);
+        assert_eq!(registry.register_or_replace(old, Duration::ZERO).await, Registered);
         // Stands for the handler of the old session: it closes after the end signal.
         let old_handler = {
             let registry = registry.clone();
@@ -603,7 +1257,7 @@ mod tests {
         };
 
         let (new, _rx_new) = session_of(Some("user-1"), "new");
-        assert!(registry.register_or_replace(new, Duration::from_secs(5)).await);
+        assert_eq!(registry.register_or_replace(new, Duration::from_secs(5)).await, Registered);
         old_handler.await.unwrap();
 
         assert!(registry.unregister("node-u", "new").await, "the new session holds the id");
@@ -614,20 +1268,23 @@ mod tests {
         let registry = WsRegistry::new();
         let (held, _rx) = session_of(Some("user-1"), "held");
         let held_end = held.lifecycle.subscribe();
-        assert!(registry.try_register(held).await);
+        assert_eq!(registry.register_or_replace(held, Duration::ZERO).await, Registered);
 
         for user in [Some("user-2"), None] {
             let (intruder, _rx) = session_of(user, "intruder");
-            assert!(!registry.register_or_replace(intruder, Duration::from_secs(5)).await);
+            assert_eq!(
+                registry.register_or_replace(intruder, Duration::from_secs(5)).await,
+                IdHeld
+            );
         }
         assert_eq!(*held_end.borrow(), None, "the held session was not signalled");
 
         let (no_user, _rx) = session_of(None, "no-user");
         let no_user_end = no_user.lifecycle.subscribe();
         let other = WsRegistry::new();
-        assert!(other.try_register(no_user).await);
+        assert_eq!(other.register_or_replace(no_user, Duration::ZERO).await, Registered);
         let (again, _rx) = session_of(None, "again");
-        assert!(!other.register_or_replace(again, Duration::from_secs(5)).await);
+        assert_eq!(other.register_or_replace(again, Duration::from_secs(5)).await, IdHeld);
         assert_eq!(*no_user_end.borrow(), None, "authentication off: refused, not replaced");
     }
 
@@ -635,11 +1292,25 @@ mod tests {
     async fn a_replacement_gives_up_when_the_old_session_never_leaves() {
         let registry = WsRegistry::new();
         let (held, _rx) = session_of(Some("user-1"), "stuck");
-        assert!(registry.try_register(held).await);
+        assert_eq!(registry.register_or_replace(held, Duration::ZERO).await, Registered);
 
         let (new, _rx_new) = session_of(Some("user-1"), "new");
-        assert!(!registry.register_or_replace(new, Duration::from_secs(30)).await);
+        assert_eq!(registry.register_or_replace(new, Duration::from_secs(30)).await, IdHeld);
         assert!(registry.unregister("node-u", "stuck").await, "the old session was kept");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_entry_guard_frees_its_own_session_only() {
+        let registry = Arc::new(WsRegistry::new());
+        let (first, _rx_first) = session_of(None, "first");
+        assert_eq!(registry.register_or_replace(first, Duration::ZERO).await, Registered);
+        drop(registry.entry_guard("node-u", "first"));
+        assert!(!registry.is_connected("node-u").await, "the guard freed the id");
+
+        let (second, _rx_second) = session_of(None, "second");
+        assert_eq!(registry.register_or_replace(second, Duration::ZERO).await, Registered);
+        drop(registry.entry_guard("node-u", "first"));
+        assert!(registry.is_connected("node-u").await, "a guard of an older session spares it");
     }
 
     #[tokio::test]
@@ -647,8 +1318,8 @@ mod tests {
         let registry = WsRegistry::new();
         let (s1, _) = make_session("node-a", NodeRole::NodeRoleThin);
         let (s2, _) = make_session("node-b", NodeRole::NodeRoleFull);
-        assert!(registry.try_register(s1).await);
-        assert!(registry.try_register(s2).await);
+        assert_eq!(registry.register_or_replace(s1, Duration::ZERO).await, Registered);
+        assert_eq!(registry.register_or_replace(s2, Duration::ZERO).await, Registered);
 
         // Very long timeout — nothing should be reaped.
         let reaped = registry.scan_and_reap_stale(Duration::from_secs(3600));
@@ -667,7 +1338,7 @@ mod tests {
             let handle = tokio::spawn(async move {
                 let node_id = format!("node-{}", i);
                 let (session, _rx) = make_session(&node_id, NodeRole::NodeRoleThin);
-                assert!(reg.try_register(session).await);
+                assert_eq!(reg.register_or_replace(session, Duration::ZERO).await, Registered);
                 reg.is_connected(&node_id).await
             });
             handles.push(handle);

@@ -38,8 +38,8 @@ pub use plexspaces_service_traits::{DiscoverCursor, ObjectKey, MAX_KEY_FIELD_LEN
 pub mod actor_context;
 pub use actor_context::{
     ActorContext, ActorService, ChannelService, DiscoverOptions, HeartbeatFailureOutcome,
-    ObjectRegistration, ObjectRegistry, ObjectRegistryHealthStatus, ProcessGroupService,
-    RegisterResult, StaleObservation, TupleSpaceProvider,
+    ObjectRegistration, ObjectRegistry, ObjectRegistryHealthStatus,
+    ProcessGroupService, RegisterResult, StaleObservation, TupleSpaceProvider,
 };
 
 pub mod actor_monitor;
@@ -53,12 +53,14 @@ pub use actor_monitor::{
 
 pub mod actor_visibility;
 pub use actor_visibility::{
-    check_actor_visibility_for_messaging, enforce_visibility_for_actor_ref_messaging,
+    check_actor_visibility_for_messaging, claimed_sender_reachable_for_messaging,
+    enforce_visibility_for_actor_ref_messaging, namespace_reachable_for_messaging,
 };
 
 pub mod actor_registry;
 pub use actor_registry::{
-    ActorRegistrationParams, ActorRegistry, ActorRegistryError, LifecycleSubscription,
+    ActorQuotaLimits, ActorRegistrationParams, ActorRegistry, ActorRegistryError,
+    DEFAULT_MAX_ACTORS_PER_TENANT, LifecycleSubscription,
     LifecycleSubscriptionId, TooManyLifecycleSubscribers, LIFECYCLE_SUBSCRIBER_CAPACITY,
     MAX_LIFECYCLE_SUBSCRIBERS,
 };
@@ -68,8 +70,9 @@ pub use service_trait::{Service, ServiceName};
 
 pub mod service_locator_trait;
 pub use service_locator_trait::{
-    ApplicationManager, BlobServiceTrait, InitializableServiceLocator, NodeRegistryTrait,
-    ServiceLocator, WasmRuntimeTrait, WsRegistryTrait,
+    list_all_nodes, list_all_nodes_paged, looks_like_node_address, matching_node_registration, ApplicationManager,
+    BlobServiceTrait, NodeRegistryTrait, ServiceLocator,
+    WasmRuntimeTrait, WsRegistryTrait,
 };
 
 pub mod outbound_http_client;
@@ -96,10 +99,12 @@ pub use application_node_trait::ApplicationNode;
 pub mod grpc_compression;
 pub use grpc_compression::GrpcCompression;
 
+pub mod clients_manager;
+pub use clients_manager::ClientsManager;
 pub mod grpc_connection_manager;
 pub use grpc_connection_manager::{
-    GrpcConnectionManager, NodeChannel, NodeTokenInterceptor, NodeTokenSource, ServiceType,
-    GRPC_CONNECT_TIMEOUT,
+    GrpcConnectionManager, NodeChannel, NodeTokenError, NodeTokenInterceptor, NodeTokenSource,
+    ServiceType, GRPC_CONNECT_TIMEOUT,
 };
 
 pub mod grpc_transport_client;
@@ -140,11 +145,11 @@ pub use facet_service_wrapper::{FacetManagerServiceWrapper, FacetRegistryService
 pub mod message_metrics;
 pub use message_metrics::ActorMetrics;
 
-pub mod metrics_renderer;
-pub use metrics_renderer::MetricsPrometheusRenderer;
 
 pub mod metrics_service_access;
 pub use metrics_service_access::{MetricScopeAdmission, MetricsServiceAccess, NoMetricScopes};
+#[cfg(any(test, feature = "test-support"))]
+pub use metrics_service_access::FixedMetricsText;
 
 pub mod metric_scopes;
 pub use metric_scopes::{
@@ -179,13 +184,16 @@ pub use plexspaces_service_traits::{
 };
 
 pub mod facet_config;
-pub use facet_config::{create_facet_from_proto, create_facets_from_proto};
+pub use facet_config::{
+    create_facet_from_proto, create_facets_from_proto, validate_facet_types, FacetCreateError,
+};
 
 pub mod facet_factories;
 pub use facet_factories::{
-    EventEmitterFacetFactory, HttpClientFacetFactory, KeyValueFacetFactory,
-    LockFacetFactory, LoggingFacetFactory, MetricsFacetFactory, ProcessGroupFacetFactory,
-    RegistryFacetFactory,
+    BlobStorageFacetFactory, EventEmitterFacetFactory, HttpClientFacetFactory, KeyValueFacetFactory,
+    LocatorOutboundHttpClient, LockFacetFactory, LoggingFacetFactory, MetricsFacetFactory, ProcessGroupFacetFactory,
+    RegistryFacetFactory, SecretsFacetFactory, StatelessWorkerFacetFactory, StreamingFacetFactory,
+    TransactionFacetFactory,
 };
 
 /// Health module - consolidated health checking, reporting, and service functionality.
@@ -211,7 +219,7 @@ pub use plexspaces_proto::locks::prv::{
     AcquireLockOptions, Lock, ReleaseLockOptions, RenewLockOptions,
 };
 pub use plexspaces_service_traits::{
-    ActorRef as ServiceTraitsActorRef, ActorStateChecker,
+    SpawnedActorRef, ActorStateChecker,
 };
 
 // ---------------------------------------------------------------------------
@@ -234,7 +242,7 @@ pub use actor_instance::{ActorInstance, ActorState};
 // Resource management
 pub mod resource;
 
-// Actor reference (overrides ServiceTraitsActorRef with the full-featured version)
+// Actor reference (the full-featured handle; the data-only one is `SpawnedActorRef`)
 pub mod actor_ref;
 pub use actor_ref::{ActorRef, ActorRefError, ROUTING_FAILURE_REASONS};
 
@@ -252,7 +260,7 @@ pub use builder::ActorBuilder;
 
 // Actor factory for spawning actors
 pub mod actor_factory;
-pub use actor_factory::ActorFactory;
+pub use actor_factory::{ActorFactory, ActorFactoryError};
 pub mod actor_factory_impl;
 pub use actor_factory_impl::ActorFactoryImpl;
 
@@ -272,12 +280,17 @@ pub use test_service_locator::TestServiceLocatorStub;
 mod test_object_registry;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_object_registry::{in_memory_object_registry, in_memory_object_registry_with_clock};
+#[cfg(any(test, feature = "test-support"))]
+mod hangs_on_terminate;
+#[cfg(any(test, feature = "test-support"))]
+pub use hangs_on_terminate::HangsOnTerminate;
 
 // Supervision tree implementation
 pub mod supervisor;
 pub use supervisor::{
-    ChildCount, ChildInfo, RestartPolicy, SupervisedChild, SupervisionStrategy, Supervisor,
-    SupervisorBuilder, SupervisorError, SupervisorEvent, SupervisorEventType,
+    sleep_unless_shut_down, ChildCount, ChildInfo, RestartPolicy, SupervisedChild,
+    SupervisionStrategy, Supervisor, SupervisorBuilder, SupervisorError, SupervisorEvent,
+    SupervisorEventType,
 };
 
 // Child specification module

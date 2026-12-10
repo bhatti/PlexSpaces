@@ -82,12 +82,6 @@ pub async fn create_and_register_health_service(
 
     let health_reporter = Arc::new(health_reporter);
 
-    // Register HealthService in ServiceLocator (source of truth for shutdown)
-    // Use service_locator_impl directly because register_service has `where Self: Sized` constraint
-    service_locator_impl
-        .register_service(health_reporter.clone())
-        .await;
-
     (health_reporter, health_service)
 }
 

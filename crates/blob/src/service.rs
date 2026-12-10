@@ -22,7 +22,6 @@
 //! metadata lives in a [`BlobRepository`]. Every operation is scoped to the exact
 //! `(tenant, namespace)` of the caller's [`RequestContext`].
 
-use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use object_store::{GetResult, ObjectStore};
 use sha2::{Digest, Sha256};
@@ -31,35 +30,16 @@ use ulid::Ulid;
 
 use crate::{
     helpers::{datetime_to_timestamp, expiry_from, get_storage_path, require_tenant},
-    repository::ListFilters,
     BlobConfigExt, BlobError, BlobRepository, BlobResult,
+};
+use plexspaces_common::blob::{
+    BlobServiceError, BlobServiceTrait, ListFilters, UploadBlobParams,
 };
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::storage::v1::{BlobConfig, BlobMetadata};
 
 /// Longest blob name, in bytes (the limit of `BlobMetadata.name`).
 const MAX_NAME_BYTES: usize = 512;
-
-/// Parameters for uploading a blob
-#[derive(Debug, Default)]
-pub struct UploadBlobParams {
-    /// Blob name; uploading the same name again replaces the previous blob
-    pub name: String,
-    /// Blob content
-    pub data: Bytes,
-    /// Optional content type
-    pub content_type: Option<String>,
-    /// Optional blob group
-    pub blob_group: Option<String>,
-    /// Optional blob kind
-    pub kind: Option<String>,
-    /// Optional metadata map
-    pub metadata: std::collections::HashMap<String, String>,
-    /// Optional tags map
-    pub tags: std::collections::HashMap<String, String>,
-    /// Optional expiration duration
-    pub expires_after: Option<Duration>,
-}
 
 /// Blob storage service
 pub struct BlobService {
@@ -422,105 +402,74 @@ impl BlobService {
     }
 }
 
-type TraitError = Box<dyn std::error::Error + Send + Sync>;
-
-// Implement BlobServiceTrait for ServiceLocator access
+/// The node-facing contract: the inherent methods, with failures as the proto code and a
+/// caller-safe message (backend detail is logged by `BlobError::caller_message`, not carried).
 #[async_trait::async_trait]
-impl plexspaces_service_traits::BlobServiceTrait for BlobService {
-    async fn upload(
+impl BlobServiceTrait for BlobService {
+    async fn upload_blob(
+        &self,
+        ctx: &RequestContext,
+        params: UploadBlobParams,
+    ) -> Result<BlobMetadata, BlobServiceError> {
+        Ok(BlobService::upload_blob(self, ctx, params).await?)
+    }
+
+    async fn download_blob(
+        &self,
+        ctx: &RequestContext,
+        blob_id: &str,
+    ) -> Result<Vec<u8>, BlobServiceError> {
+        Ok(BlobService::download_blob(self, ctx, blob_id).await?)
+    }
+
+    async fn get_metadata(
+        &self,
+        ctx: &RequestContext,
+        blob_id: &str,
+    ) -> Result<BlobMetadata, BlobServiceError> {
+        Ok(BlobService::get_metadata(self, ctx, blob_id).await?)
+    }
+
+    async fn get_metadata_by_name(
         &self,
         ctx: &RequestContext,
         name: &str,
-        data: Vec<u8>,
-        content_type: Option<String>,
-        metadata: std::collections::HashMap<String, String>,
-    ) -> Result<String, TraitError> {
-        let blob_metadata = self
-            .upload_blob(
-                ctx,
-                UploadBlobParams {
-                    name: name.to_string(),
-                    data: data.into(),
-                    content_type,
-                    metadata,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        Ok(blob_metadata.blob_id)
+    ) -> Result<Option<BlobMetadata>, BlobServiceError> {
+        Ok(BlobService::get_metadata_by_name(self, ctx, name).await?)
     }
 
-    async fn download(&self, ctx: &RequestContext, blob_id: &str) -> Result<Vec<u8>, TraitError> {
-        Ok(self.download_blob(ctx, blob_id).await?)
-    }
-
-    async fn download_by_name(
+    async fn download_blob_by_name(
         &self,
         ctx: &RequestContext,
         name: &str,
-    ) -> Result<Option<Vec<u8>>, TraitError> {
-        match self.download_blob_by_name(ctx, name).await {
-            Ok(data) => Ok(Some(data)),
-            Err(BlobError::NotFound(_)) => Ok(None),
-            Err(e) => Err(Box::new(e)),
-        }
+    ) -> Result<Vec<u8>, BlobServiceError> {
+        Ok(BlobService::download_blob_by_name(self, ctx, name).await?)
     }
 
-    async fn delete(&self, ctx: &RequestContext, blob_id: &str) -> Result<(), TraitError> {
-        Ok(self.delete_blob(ctx, blob_id).await?)
-    }
-
-    async fn delete_by_name(&self, ctx: &RequestContext, name: &str) -> Result<bool, TraitError> {
-        match self.delete_blob_by_name(ctx, name).await {
-            Ok(()) => Ok(true),
-            Err(BlobError::NotFound(_)) => Ok(false),
-            Err(e) => Err(Box::new(e)),
-        }
-    }
-
-    async fn exists(&self, ctx: &RequestContext, blob_id: &str) -> Result<bool, TraitError> {
-        match self.get_metadata(ctx, blob_id).await {
-            Ok(_) => Ok(true),
-            Err(BlobError::NotFound(_)) => Ok(false),
-            Err(e) => Err(Box::new(e)),
-        }
-    }
-
-    async fn list(
+    async fn delete_blob(
         &self,
         ctx: &RequestContext,
-        prefix: &str,
-        limit: usize,
-    ) -> Result<Vec<String>, TraitError> {
-        let filters = ListFilters {
-            name_prefix: Some(prefix.to_string()),
-            ..Default::default()
-        };
-        let (blobs, _total) = self.list_blobs(ctx, &filters, limit as i64, 0).await?;
-        // Return names (paths), not blob_ids
-        Ok(blobs.into_iter().map(|b| b.name).collect())
+        blob_id: &str,
+    ) -> Result<(), BlobServiceError> {
+        Ok(BlobService::delete_blob(self, ctx, blob_id).await?)
     }
 
-    async fn list_metadata(
+    async fn delete_blob_by_name(
         &self,
         ctx: &RequestContext,
-        prefix: &str,
-        kind_filter: Option<&str>,
-        offset: usize,
-        limit: usize,
-    ) -> Result<(Vec<BlobMetadata>, bool), TraitError> {
-        let filters = ListFilters {
-            name_prefix: (!prefix.is_empty()).then(|| prefix.to_string()),
-            kind: kind_filter.map(str::to_string),
-            ..Default::default()
-        };
-        // One extra row tells whether another page follows, without a separate count query.
-        let (mut blobs, _total) = self
-            .list_blobs(ctx, &filters, limit as i64 + 1, offset as i64)
-            .await?;
-        let has_next = blobs.len() > limit;
-        blobs.truncate(limit);
-        Ok((blobs, has_next))
+        name: &str,
+    ) -> Result<(), BlobServiceError> {
+        Ok(BlobService::delete_blob_by_name(self, ctx, name).await?)
+    }
+
+    async fn list_blobs(
+        &self,
+        ctx: &RequestContext,
+        filters: &ListFilters,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<BlobMetadata>, i64), BlobServiceError> {
+        Ok(BlobService::list_blobs(self, ctx, filters, limit, offset).await?)
     }
 
     async fn generate_presigned_url(
@@ -528,17 +477,9 @@ impl plexspaces_service_traits::BlobServiceTrait for BlobService {
         ctx: &RequestContext,
         blob_id: &str,
         operation: &str,
-        expires_after: std::time::Duration,
-    ) -> Result<Option<String>, TraitError> {
-        let expires_after = chrono::Duration::from_std(expires_after)
-            .map_err(|_| BlobError::InvalidInput("expiration is out of range".to_string()))?;
-        Ok(
-            BlobService::generate_presigned_url(self, ctx, blob_id, operation, expires_after)
-                .await?,
-        )
-    }
-
-    fn as_any(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
-        self
+        expires_after: Duration,
+    ) -> Result<Option<String>, BlobServiceError> {
+        Ok(BlobService::generate_presigned_url(self, ctx, blob_id, operation, expires_after)
+            .await?)
     }
 }

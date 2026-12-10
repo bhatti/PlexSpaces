@@ -75,7 +75,7 @@ async fn test_monitor_local_actor() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // Register supervisor so it has a mailbox to receive __DOWN__ messages.
     let (sup_mailbox_inner, mut sup_mailbox_receiver) =
@@ -157,7 +157,6 @@ async fn test_monitor_local_actor_not_found() {
         .await;
 
     // Should fail with ActorNotFound
-    assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), NodeError::ActorNotFound(_)));
 }
 
@@ -185,7 +184,6 @@ async fn test_monitor_remote_actor_node_not_connected() {
         .await;
 
     // Should fail with NodeNotConnected
-    assert!(result.is_err());
     assert!(matches!(
         result.unwrap_err(),
         NodeError::NodeNotConnected(_)
@@ -265,7 +263,7 @@ async fn test_handle_actor_termination_multiple_monitors() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     // Register 3 supervisor actors with mailboxes.
     let sup1_id = test_runtime_actor_id("sup1", "test-node");

@@ -72,12 +72,17 @@ pub enum ActorRefError {
     /// Caller failed actor visibility policy (tenant/namespace).
     #[error("Actor visibility denied: {0}")]
     VisibilityDenied(String),
+
+    /// The sender's namespace grant does not cover the target's namespace (same fixed message
+    /// as `ActorRegistryError::NamespaceNotAllowed`).
+    #[error("{}", plexspaces_common::NAMESPACE_NOT_ALLOWED_MESSAGE)]
+    NamespaceNotAllowed,
 }
 
 /// Closed set of values [`ActorRefError::reason`] returns; the `reason` label of the routing
 /// failure series. Producers that report failures from outside the actor runtime fold anything
 /// else into `other`.
-pub const ROUTING_FAILURE_REASONS: [&str; 9] = [
+pub const ROUTING_FAILURE_REASONS: [&str; 10] = [
     "actor_not_found",
     "invalid_actor_id",
     "send_failed",
@@ -87,6 +92,7 @@ pub const ROUTING_FAILURE_REASONS: [&str; 9] = [
     "timeout",
     "remote_not_implemented",
     "visibility_denied",
+    "namespace_not_allowed",
 ];
 
 impl ActorRefError {
@@ -102,6 +108,7 @@ impl ActorRefError {
             Self::Timeout => "timeout",
             Self::RemoteNotImplemented(_) => "remote_not_implemented",
             Self::VisibilityDenied(_) => "visibility_denied",
+            Self::NamespaceNotAllowed => "namespace_not_allowed",
         }
     }
 }
@@ -122,11 +129,20 @@ mod tests {
             ActorRefError::Timeout,
             ActorRefError::RemoteNotImplemented("x".into()),
             ActorRefError::VisibilityDenied("x".into()),
+            ActorRefError::NamespaceNotAllowed,
         ];
         let mut reasons: Vec<&str> = errors.iter().map(ActorRefError::reason).collect();
         assert!(reasons.iter().all(|r| ROUTING_FAILURE_REASONS.contains(r)), "{reasons:?}");
         reasons.sort_unstable();
         reasons.dedup();
         assert_eq!(reasons.len(), ROUTING_FAILURE_REASONS.len());
+    }
+
+    #[test]
+    fn every_namespace_denial_has_the_one_fixed_text() {
+        let text = plexspaces_common::NAMESPACE_NOT_ALLOWED_MESSAGE;
+        assert_eq!(ActorRefError::NamespaceNotAllowed.to_string(), text);
+        assert_eq!(crate::ActorRegistryError::NamespaceNotAllowed.to_string(), text);
+        assert_eq!(plexspaces_common::RequestContextError::NamespaceNotAllowed.to_string(), text);
     }
 }

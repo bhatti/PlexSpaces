@@ -27,7 +27,7 @@ use plexspaces_service_traits::ActorId;
 use crate::{ExitAction, ExitReason};
 use plexspaces_service_traits::JournalError;
 use plexspaces_proto::common::v1::Message;
-use plexspaces_service_traits::ActorRef;
+use plexspaces_service_traits::SpawnedActorRef;
 
 /// Context passed to behavior when handling a message
 pub struct BehaviorContext {
@@ -36,7 +36,7 @@ pub struct BehaviorContext {
     /// Current message being processed
     pub message: Message,
     /// Sender of the message
-    pub sender: Option<ActorRef>,
+    pub sender: Option<SpawnedActorRef>,
     /// Correlation ID for distributed tracing
     pub correlation_id: Option<String>,
 }
@@ -217,9 +217,15 @@ pub enum ActorError {
     /// Actor terminated
     #[error("Actor terminated")]
     ActorTerminated,
-    /// Facet error
+    /// A facet refused or failed; the typed error stays matchable (for example `NotImplemented`).
     #[error("Facet error: {0}")]
-    FacetError(String),
+    FacetError(plexspaces_facet::FacetError),
+    /// The tenant's actor cap refused a new actor (fixed text, safe to show the caller).
+    #[error("{0}")]
+    LimitReached(&'static str),
+    /// The behavior class the child names is not registered in the scope; a retry cannot succeed.
+    #[error("Behavior class '{0}' is not registered")]
+    ClassNotRegistered(String),
 }
 
 impl ActorError {
@@ -237,6 +243,8 @@ impl ActorError {
             ActorError::Timeout => ActorErrorCode::ActorErrorTimeout,
             ActorError::ActorTerminated => ActorErrorCode::ActorErrorTerminated,
             ActorError::FacetError(_) => ActorErrorCode::ActorErrorFacetError,
+            ActorError::LimitReached(_) => ActorErrorCode::ActorErrorLimitReached,
+            ActorError::ClassNotRegistered(_) => ActorErrorCode::ActorErrorClassNotRegistered,
         }
     }
 }

@@ -27,7 +27,9 @@ use crate::{ActorEvent, Checkpoint, JournalEntry, ReminderRegistration, Reminder
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::common::v1::PageRequest;
 use plexspaces_proto::prost_types::Timestamp;
-use plexspaces_service_traits::{JournalError, JournalStorage};
+use plexspaces_service_traits::{
+    CheckpointStore, EventStore, JournalEntryStore, JournalError, ReminderStore, ScopedPurge,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -277,14 +279,31 @@ async fn global_stats_list_at_most_the_busiest_thousand_actors() {
 #[tokio::test]
 async fn zero_page_limit_uses_the_default_page_size() {
     let storage = memory().await;
-    let events: Vec<ActorEvent> = (1..=60).map(|s| event("a", s)).collect();
+    let default = plexspaces_common::DEFAULT_PAGE_SIZE;
+    let events: Vec<ActorEvent> = (1..=default as u64 + 10).map(|s| event("a", s)).collect();
     storage.append_events_batch(&ctx(), &events).await.unwrap();
 
     let request = PageRequest { offset: 0, limit: 0, ..Default::default() };
     let (page, response) = storage.replay_events_from_paginated(&ctx(), "a", 0, &request).await.unwrap();
-    assert_eq!(page.len(), 50);
+    assert_eq!(page.len(), default);
     assert!(response.has_next);
-    assert_eq!((response.offset, response.limit), (50, 50));
+    assert_eq!((response.offset, response.limit), (default as i32, default as i32));
+}
+
+#[tokio::test]
+async fn a_negative_page_offset_or_limit_is_refused() {
+    let storage = memory().await;
+    for (offset, limit, reason) in [
+        (-1, 10, "page offset must not be negative (got -1)"),
+        (0, -1, "page size must not be negative (got -1)"),
+    ] {
+        let request = PageRequest { offset, limit, ..Default::default() };
+        let result = storage.replay_events_from_paginated(&ctx(), "a", 0, &request).await;
+        assert!(
+            matches!(&result, Err(JournalError::Configuration(message)) if message == reason),
+            "offset {offset}, limit {limit}: {result:?}"
+        );
+    }
 }
 
 #[tokio::test]

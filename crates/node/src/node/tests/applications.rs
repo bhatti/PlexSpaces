@@ -99,7 +99,7 @@ impl Application for MockTestApplication {
         }
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
         *self.stop_called.write().await = true;
         tracing::warn!("MockApp '{}' stopping", self.name);
         if self.should_fail_stop {
@@ -158,7 +158,6 @@ async fn test_register_duplicate_application() {
         .await;
 
     // Should fail with duplicate error
-    assert!(result.is_err());
     assert!(result
         .unwrap_err()
         .to_string()
@@ -217,7 +216,7 @@ async fn test_start_application_failure() {
     let result = node.application_manager().start(&ctx(), "test-app").await;
 
     // Should fail
-    assert!(result.is_err());
+    assert!(matches!(&result, Err(ApplicationError::StartupFailed(m)) if m == "mock failure"));
 
     // State should be Failed
     let state = node.application_manager().get_state(&ctx(), "test-app").await;
@@ -284,7 +283,7 @@ async fn test_stop_application_failure() {
         .await;
 
     // Should fail
-    assert!(result.is_err());
+    assert!(matches!(&result, Err(ApplicationError::ShutdownFailed(m)) if m == "mock failure"));
 
     // State should be Failed
     let state = node.application_manager().get_state(&ctx(), "test-app").await;
@@ -384,7 +383,6 @@ async fn test_start_nonexistent_application() {
     let result = node.application_manager().start(&ctx(), "nonexistent").await;
 
     // Should fail with not found error
-    assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("not found"));
 }
 
@@ -404,7 +402,6 @@ async fn test_stop_nonexistent_application() {
         .await;
 
     // Should fail with not found error
-    assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("not found"));
 }
 
@@ -490,7 +487,8 @@ async fn test_shutdown_with_partial_failure() {
 
     // Shutdown should fail due to bad-app
     let result = node.shutdown(tokio::time::Duration::from_secs(5)).await;
-    assert!(result.is_err());
+    assert!(matches!(&result, Err(ApplicationError::Other(m))
+        if m == "Failed to stop applications: bad-app: Application shutdown failed: mock failure"));
 
     // good-app should still be stopped
     assert_eq!(
@@ -606,7 +604,6 @@ async fn test_multiple_start_attempts() {
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
     let result = node.application_manager().start(&ctx(), "test-app").await;
-    assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("state"));
 }
 
@@ -680,7 +677,7 @@ async fn test_shutdown_stops_all_applications() {
             Ok(())
         }
 
-        async fn stop(&mut self) -> Result<(), ApplicationError> {
+        async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
             self.stopped_apps.write().await.push(self.name.clone());
             Ok(())
         }

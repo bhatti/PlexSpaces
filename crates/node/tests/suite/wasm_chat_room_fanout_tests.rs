@@ -8,8 +8,9 @@ use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService as ActorServiceTrait, AskReplyRequest,
 };
+use super::test_helpers::deployer;
 use plexspaces_proto::application::v1::{
-    application_service_server::ApplicationService, DeployApplicationRequest,
+    application_deploy_service_server::ApplicationDeployService, DeployApplicationRequest,
 };
 use plexspaces_proto::wasm::v1::WasmModule;
 use plexspaces_services::actor_service::ActorServiceImpl;
@@ -107,6 +108,11 @@ fn app_request<T: Send>(body: T, tenant_id: &str, namespace: &str) -> Request<T>
     request
         .metadata_mut()
         .insert("x-namespace", MetadataValue::try_from(namespace).unwrap());
+    // An API request is one the auth layer processed; this test's node runs without
+    // authentication, which is what the marker says.
+    request
+        .extensions_mut()
+        .insert(plexspaces_actor::AuthLayerApplied::new(false));
     request
 }
 
@@ -171,14 +177,13 @@ async fn deploy_chat_room_app(
     let deploy_request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: app_id.to_string(),
-        name: app_id.to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: Some(app_spec),
         initial_state: vec![],
     };
 
-    let deploy_response = service
+    let deploy_response = deployer(service)
         .deploy_application(app_request(deploy_request, tenant_id, app_id))
         .await
         .expect("deployment should succeed");
@@ -310,7 +315,11 @@ async fn test_typescript_chat_room_pg_broadcast_fanout() {
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
 
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
     let actor_service =
         ActorServiceImpl::new(node.service_locator(), node.id().as_str().to_string());
 
@@ -332,7 +341,11 @@ async fn test_go_chat_room_pg_broadcast_fanout() {
         .set_node_context(node.clone() as Arc<dyn plexspaces_application::ApplicationNode>)
         .await;
 
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
     let actor_service =
         ActorServiceImpl::new(node.service_locator(), node.id().as_str().to_string());
 

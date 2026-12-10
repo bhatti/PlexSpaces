@@ -6,7 +6,7 @@
 
 #[cfg(feature = "firecracker")]
 mod firecracker_integration_tests {
-    use plexspaces_common::test_helpers::{docker_available, firecracker_available};
+    use plexspaces_test_utils::service_guards::{docker_available, firecracker_available};
     use plexspaces_proto::firecracker::v1::{
         firecracker_vm_service_client::FirecrackerVmServiceClient, CreateVmRequest,
         DeployApplicationRequest, GetVmStateRequest, ListVmsRequest, StopVmRequest,

@@ -45,213 +45,210 @@ pub use prost_types;
 pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!("generated/descriptor.bin");
 
 pub mod json_value;
+pub mod jwt_serde;
 
 // Include generated modules - these match the buf generated file names
 pub mod common {
     pub mod v1 {
-        include!("generated/plexspaces.common.v1.rs");
+        include!("generated/plexspaces/common/v1/plexspaces.common.v1.rs");
     }
 }
 
 pub mod actor {
     pub mod v1 {
-        // Note: The actor.rs file already includes actor.tonic.rs at the end
-        include!("generated/plexspaces.actor.v1.rs");
+        // The generated file includes `plexspaces.actor.v1.tonic.rs` itself, behind `grpc`.
+        include!("generated/plexspaces/actor/v1/plexspaces.actor.v1.rs");
     }
 }
 
 pub mod behaviors {
     pub mod v1 {
-        include!("generated/plexspaces.behaviors.v1.rs");
+        include!("generated/plexspaces/behaviors/v1/plexspaces.behaviors.v1.rs");
     }
 }
 
 pub mod facets {
     pub mod v1 {
-        include!("generated/plexspaces.facets.v1.rs");
+        include!("generated/plexspaces/facets/v1/plexspaces.facets.v1.rs");
     }
 }
 
 pub mod tuplespace {
     pub mod v1 {
-        include!("generated/plexspaces.tuplespace.v1.rs");
+        include!("generated/plexspaces/tuplespace/v1/plexspaces.tuplespace.v1.rs");
     }
 }
 
 pub mod processgroups {
     pub mod v1 {
-        include!("generated/plexspaces.processgroups.v1.rs");
+        include!("generated/plexspaces/processgroups/v1/plexspaces.processgroups.v1.rs");
     }
 }
 
 pub mod node {
     pub mod v1 {
-        include!("generated/plexspaces.node.v1.rs");
+        include!("generated/plexspaces/node/v1/plexspaces.node.v1.rs");
     }
 }
 
 pub mod supervision {
     pub mod v1 {
-        include!("generated/plexspaces.supervision.v1.rs");
-    }
-}
-
-pub mod grpc {
-    pub mod v1 {
-        include!("generated/plexspaces.grpc.v1.rs");
+        include!("generated/plexspaces/supervision/v1/plexspaces.supervision.v1.rs");
     }
 }
 
 pub mod metrics {
     pub mod v1 {
-        include!("generated/plexspaces.metrics.v1.rs");
+        include!("generated/plexspaces/metrics/v1/plexspaces.metrics.v1.rs");
     }
 }
 
 pub mod system {
     pub mod v1 {
-        include!("generated/plexspaces.system.v1.rs");
+        include!("generated/plexspaces/system/v1/plexspaces.system.v1.rs");
     }
 }
 
 pub mod admin {
     pub mod v1 {
-        include!("generated/plexspaces.admin.v1.rs");
+        include!("generated/plexspaces/admin/v1/plexspaces.admin.v1.rs");
     }
 }
 
 pub mod storage {
     pub mod v1 {
-        include!("generated/plexspaces.storage.v1.rs");
+        include!("generated/plexspaces/storage/v1/plexspaces.storage.v1.rs");
     }
 }
 
 pub mod journaling {
     pub mod v1 {
-        include!("generated/plexspaces.journaling.v1.rs");
+        include!("generated/plexspaces/journaling/v1/plexspaces.journaling.v1.rs");
     }
 }
 
 pub mod timer {
     pub mod v1 {
-        include!("generated/plexspaces.timer.v1.rs");
+        include!("generated/plexspaces/timer/v1/plexspaces.timer.v1.rs");
     }
 }
 
 pub mod application {
     pub mod v1 {
-        include!("generated/plexspaces.application.v1.rs");
+        include!("generated/plexspaces/application/v1/plexspaces.application.v1.rs");
     }
 }
 
 pub mod channel {
     pub mod v1 {
-        include!("generated/plexspaces.channel.v1.rs");
+        include!("generated/plexspaces/channel/v1/plexspaces.channel.v1.rs");
     }
 }
 
 pub mod outbox {
     pub mod v1 {
-        include!("generated/plexspaces.outbox.v1.rs");
+        include!("generated/plexspaces/outbox/v1/plexspaces.outbox.v1.rs");
     }
 }
 
 pub mod dashboard {
     pub mod v1 {
-        include!("generated/plexspaces.dashboard.v1.rs");
+        include!("generated/plexspaces/dashboard/v1/plexspaces.dashboard.v1.rs");
     }
 }
 
 pub mod pool {
     pub mod v1 {
-        include!("generated/plexspaces.pool.v1.rs");
+        include!("generated/plexspaces/pool/v1/plexspaces.pool.v1.rs");
     }
 }
 
 pub mod workflow {
     pub mod v1 {
-        include!("generated/plexspaces.workflow.v1.rs");
+        include!("generated/plexspaces/workflow/v1/plexspaces.workflow.v1.rs");
     }
 }
 
 pub mod mailbox {
     pub mod v1 {
-        include!("generated/plexspaces.mailbox.v1.rs");
+        include!("generated/plexspaces/mailbox/v1/plexspaces.mailbox.v1.rs");
     }
 }
 
 pub mod wasm {
     pub mod v1 {
-        include!("generated/plexspaces.wasm.v1.rs");
-        // Note: tonic module is included at the end of wasm.v1.rs (similar to actor.v1.rs)
+        include!("generated/plexspaces/wasm/v1/plexspaces.wasm.v1.rs");
+        // The generated file includes `plexspaces.wasm.v1.tonic.rs` itself, behind `grpc`.
     }
 }
 
 pub mod transport {
     pub mod ws {
         pub mod v1 {
-            include!("generated/plexspaces.transport.ws.v1.rs");
+            include!("generated/plexspaces/transport/ws/v1/plexspaces.transport.ws.v1.rs");
         }
     }
 }
 
 pub mod firecracker {
     pub mod v1 {
-        include!("generated/plexspaces.firecracker.v1.rs");
+        include!("generated/plexspaces/firecracker/v1/plexspaces.firecracker.v1.rs");
     }
 }
 
 pub mod circuitbreaker {
     pub mod prv {
-        include!("generated/plexspaces.circuitbreaker.prv.rs");
+        include!("generated/plexspaces/circuitbreaker/prv/plexspaces.circuitbreaker.prv.rs");
     }
 }
 
 pub mod scheduling {
     pub mod v1 {
-        include!("generated/plexspaces.scheduling.v1.rs");
+        include!("generated/plexspaces/scheduling/v1/plexspaces.scheduling.v1.rs");
     }
 }
 
 pub mod keyvalue {
     pub mod v1 {
-        include!("generated/plexspaces.keyvalue.v1.rs");
+        include!("generated/plexspaces/keyvalue/v1/plexspaces.keyvalue.v1.rs");
     }
 }
 
 pub mod locks {
     pub mod prv {
-        include!("generated/plexspaces.locks.prv.rs");
+        include!("generated/plexspaces/locks/prv/plexspaces.locks.prv.rs");
     }
 }
 
 pub mod services {
     pub mod prv {
-        include!("generated/plexspaces.services.prv.rs");
+        include!("generated/plexspaces/services/prv/plexspaces.services.prv.rs");
     }
 }
 
 pub mod security {
     pub mod v1 {
-        include!("generated/plexspaces.security.v1.rs");
+        include!("generated/plexspaces/security/v1/plexspaces.security.v1.rs");
     }
 }
 
 pub mod object_registry {
     pub mod v1 {
-        include!("generated/plexspaces.object_registry.v1.rs");
+        include!("generated/plexspaces/object_registry/v1/plexspaces.object_registry.v1.rs");
     }
 }
 
 pub mod config {
     pub mod v1 {
-        include!("generated/plexspaces.config.v1.rs");
+        include!("generated/plexspaces/config/v1/plexspaces.config.v1.rs");
     }
 }
 
-// Create v1 module with re-exports for convenience
+// The `plexspaces.v1` package itself (execution traces and the facet configs of
+// `execution_trace.proto`), with the sub-packages re-exported next to it.
 pub mod v1 {
-    // Note: plexspaces.v1.rs is not generated - no root proto file with that package
+    include!("generated/plexspaces/v1/plexspaces.v1.rs");
+
     // Re-export sub-modules
     pub use super::actor::v1 as actor;
     pub use super::application::v1 as application;
@@ -259,7 +256,6 @@ pub mod v1 {
     pub use super::circuitbreaker::prv as circuitbreaker;
     pub use super::common::v1 as common;
     pub use super::facets::v1 as facets;
-    pub use super::grpc::v1 as grpc;
     pub use super::journaling::v1 as journaling;
     pub use super::keyvalue::v1 as keyvalue;
     pub use super::mailbox::v1 as mailbox;

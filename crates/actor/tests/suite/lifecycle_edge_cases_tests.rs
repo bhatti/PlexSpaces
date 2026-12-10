@@ -213,7 +213,8 @@ async fn test_start_after_stop_fails() {
 
     // Try to start again (should fail)
     let result = actor.start().await;
-    assert!(result.is_err(), "Starting actor after stop should fail");
+    let error = result.expect_err("Starting actor after stop should fail");
+    assert!(matches!(&error, ActorError::InvalidState(m) if m.starts_with("Cannot start actor")), "{error:?}");
 }
 
 #[tokio::test]
@@ -255,7 +256,11 @@ async fn test_init_error_properly_handled() {
 
     // Start should fail
     let result = actor.start().await;
-    assert!(result.is_err(), "Actor start should fail if init() fails");
+    let error = result.expect_err("Actor start should fail if init() fails");
+    assert!(
+        matches!(&error, ActorError::InvalidState(m) if m == "init failed: database connection error"),
+        "{error:?}"
+    );
 
     // Actor should be in Failed state
     let state = actor.state().await;

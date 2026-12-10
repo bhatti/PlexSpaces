@@ -112,6 +112,9 @@ import {
 
 import { httpFetch as hostHttpFetch } from 'plexspaces:actor/host-http@0.1.0';
 
+import * as hostDurability from 'plexspaces:actor/host-durability@0.1.0';
+import { Durability } from './durability.js';
+
 import {
   channelSend as hostChannelSend,
   channelSendWithOptions as hostChannelSendWithOptions,
@@ -852,6 +855,8 @@ export class Host {
   readonly channel: Channel = new Channel();
   /** Outbox client for flow-controlled messaging. */
   readonly outbox: Outbox = new Outbox();
+  /** Durable event log and replay-safe side effects: host.durability.append() etc. */
+  readonly durability: Durability = new Durability(hostDurability);
 
   /**
    * Create an ergonomic HTTP client for a named service link.

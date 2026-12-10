@@ -10,10 +10,9 @@
 
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
-use plexspaces_actor::behavior_factory::BehaviorRegistry;
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, BehaviorError, BehaviorType,
-    InitializableServiceLocator, Message, RequestContext, RequestContextExt,
+    Actor as ActorTrait, ActorContext, BehaviorError, BehaviorType, Message, RequestContext,
+    RequestContextExt,
 };
 use plexspaces_node::{Node, NodeBuilder, ReleaseSpec};
 use plexspaces_proto::actor::v1::{
@@ -94,11 +93,21 @@ async fn build_test_node(node_id: &str) -> TestNode {
         .build()
         .await;
 
-    let registry = BehaviorRegistry::new();
-    registry
-        .register("echo".to_string(), |_| Box::pin(async { Ok(Box::new(EchoActor) as Box<dyn ActorTrait>) }))
-        .await;
-    node.service_locator().register_behavior_registry(Arc::new(registry)).await;
+    let registry =
+        plexspaces_actor::ServiceLocator::get_behavior_registry(&*node.service_locator())
+            .await
+            .unwrap();
+    // The behavior registry is keyed by scope: one entry per namespace the tests below use.
+    for namespace in ["lat-ns", "lat-vns", "bd-ns"] {
+        let scope =
+            RequestContext::new_without_auth("test-tenant".to_string(), namespace.to_string());
+        registry
+            .register(&scope, "test", "echo", |_scope, _| {
+                Box::pin(async { Ok(Box::new(EchoActor) as Box<dyn ActorTrait>) })
+            })
+            .await
+            .unwrap();
+    }
 
     let actor_service = Arc::new(ActorServiceImpl::new(node.service_locator().clone(), node_id.to_string()));
     TestNode { node, actor_service, _temp_dir: temp_dir }

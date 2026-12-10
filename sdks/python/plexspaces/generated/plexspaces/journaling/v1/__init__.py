@@ -822,3 +822,19 @@ class ActorEvent(betterproto.Message):
         8, betterproto.TYPE_STRING, betterproto.TYPE_STRING
     )
     """/ Metadata (custom key-value data)"""
+
+
+@dataclass(eq=False, repr=False)
+class JournalReadResponse(betterproto.Message):
+    """
+    One page of an actor's event log: the payload of the guest `journal-read` host call, so the
+     hand-written SDK codecs decode one message instead of a bespoke list layout.
+    """
+
+    events: List["ActorEvent"] = betterproto.message_field(1)
+    """Events in sequence order; at most the host's read cap."""
+
+    next_sequence: int = betterproto.uint64_field(2)
+    """
+    The sequence to pass as `from-sequence` for the next page; 0 when the log ends in this page.
+    """

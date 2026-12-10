@@ -1,5 +1,7 @@
 # Parameter sweep (Merlin-style) – Go WASM
 
+> **Note:** worker pools (`pool_checkout`/`pool_checkin`) are not available on a node yet: the calls fail with "Elastic pool service not configured" and this example runs through its fallback (process-group broadcast and the tuple space). See the project tracker TODO "Elastic pool".
+
 **Single actor type**: coordinator (`Run`) and **worker pool** workers (`Handle` with `work_available`). Uses **elastic pool API** (`host.PoolCheckout` / `host.PoolCheckin`) when the pool is configured, with **tuple space** (`host.TS()`) as the work queue. Falls back to **process group** broadcast when the pool is not available.
 
 ## Abstractions

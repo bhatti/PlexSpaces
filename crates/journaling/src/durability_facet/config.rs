@@ -166,21 +166,31 @@ mod tests {
 
     #[test]
     fn invalid_values_are_rejected() {
-        for config in [
-            json!({"checkpoint_interval": -1}),
-            json!({"checkpoint_interval": "100"}),
-            json!({"checkpoint_timeout_secs": -5}),
-            json!({"replay_on_activation": "yes"}),
-            json!({"cache_side_effects": 1}),
-            json!({"auto_truncate": "true"}),
-            json!({"state_schema_version": 0}),
-            json!({"state_schema_version": -1}),
-            json!({"state_schema_version": 4_294_967_296_u64}),
-            json!({"checkpoint_retention_count": -2}),
-            json!({"compression": 99}),
-            json!({"compression": -1}),
+        for (config, reason) in [
+            (json!({"checkpoint_interval": -1}), "'checkpoint_interval' must be a non-negative"),
+            (json!({"checkpoint_interval": "100"}), "'checkpoint_interval' must be a non-negative"),
+            (
+                json!({"checkpoint_timeout_secs": -5}),
+                "'checkpoint_timeout_secs' must be a non-negative",
+            ),
+            (json!({"replay_on_activation": "yes"}), "'replay_on_activation' must be a boolean"),
+            (json!({"cache_side_effects": 1}), "'cache_side_effects' must be a boolean"),
+            (json!({"auto_truncate": "true"}), "'auto_truncate' must be a boolean"),
+            (json!({"state_schema_version": 0}), "'state_schema_version' starts at 1"),
+            (json!({"state_schema_version": -1}), "'state_schema_version' must be a non-negative"),
+            (
+                json!({"state_schema_version": 4_294_967_296_u64}),
+                "'state_schema_version' is too large",
+            ),
+            (
+                json!({"checkpoint_retention_count": -2}),
+                "'checkpoint_retention_count' must be a non-negative",
+            ),
+            (json!({"compression": 99}), "'compression' is not a CompressionType value: 99"),
+            (json!({"compression": -1}), "'compression' must be a non-negative"),
         ] {
-            assert!(parse_config(&config).is_err(), "accepted {config}");
+            let error = parse_config(&config).expect_err(&format!("accepted {config}"));
+            assert!(error.contains(reason), "{config}: {error}");
         }
     }
 

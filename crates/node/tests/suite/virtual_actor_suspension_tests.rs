@@ -8,10 +8,10 @@ use plexspaces_actor::ActorBuilder;
 use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType,
-    InitializableServiceLocator, RequestContextExt, ServiceLocator,
+    RequestContextExt,
 };
 use plexspaces_journaling::{
-    DurabilityFacet, JournalStorage, SqliteJournalStorage, VirtualActorFacet,
+    CheckpointStore, DurabilityFacet, SqliteJournalStorage, VirtualActorFacet,
 };
 use plexspaces_node::NodeBuilder;
 use serde::{Deserialize, Serialize};
@@ -153,18 +153,16 @@ async fn test_suspend_active_virtual_actor_then_ask() {
     );
 
     // CRITICAL: Register CounterActor in BehaviorRegistry so it can be rebuilt after suspension
-    use plexspaces_actor::behavior_factory::BehaviorRegistry;
-    let registry = BehaviorRegistry::new();
+    use plexspaces_actor::ServiceLocator;
+    let registry = node.service_locator().get_behavior_registry().await.unwrap();
     registry
-        .register_simple("gen_server", || {
+        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", || {
             Box::pin(async move {
                 Ok(Box::new(CounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(registry))
-        .await;
+        .await
+        .unwrap();
 
     let actor_id = test_runtime_actor_id("counter-suspend-ask", "test-node");
 
@@ -253,7 +251,7 @@ async fn test_suspend_active_virtual_actor_then_ask() {
         state_schema_version: 1,
     };
     // Use JournalStorage trait method
-    JournalStorage::save_checkpoint(&*storage_for_checkpoint, &ctx, &checkpoint)
+    CheckpointStore::save_checkpoint(&*storage_for_checkpoint, &ctx, &checkpoint)
         .await
         .unwrap();
     tracing::debug!("checkpoint saved");
@@ -315,20 +313,17 @@ async fn test_suspend_active_virtual_actor_then_tell() {
             .await,
     );
 
-    use plexspaces_actor::behavior_factory::BehaviorRegistry;
-    // Create new registry and register CounterActor
+    use plexspaces_actor::ServiceLocator;
     // actor_type is "GenServer" (extracted from behavior.behavior_type())
-    let registry = BehaviorRegistry::new();
+    let registry = node.service_locator().get_behavior_registry().await.unwrap();
     registry
-        .register_simple("gen_server", || {
+        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", || {
             Box::pin(async move {
                 Ok(Box::new(CounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(registry))
-        .await;
+        .await
+        .unwrap();
     let actor_id = test_runtime_actor_id("counter-suspend-tell", "test-node");
 
     // Register eager virtual actor

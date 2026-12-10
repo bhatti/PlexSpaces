@@ -51,6 +51,65 @@ use tonic::{Request, Response, Status};
 #[cfg(test)]
 mod tests;
 
+/// Longest `request_id` (the proto's `max_len`).
+const MAX_REQUEST_ID_LEN: usize = 40;
+/// Most tuples one write may carry, and most a read may return (the proto's bounds).
+const MAX_TUPLES_PER_CALL: usize = 10_000;
+/// Longest read timeout the proto allows.
+const MAX_READ_TIMEOUT_SECS: i64 = 3600;
+
+/// The refusal for a request field the service does not act on: an ignored field would answer
+/// as if it had been honoured (a blocking read that returns at once, a transaction that never
+/// isolates).
+fn unsupported(field: &str) -> Status {
+    Status::invalid_argument(format!("{field} is not supported"))
+}
+
+fn check_request_id(request_id: &str) -> Result<(), Status> {
+    if request_id.chars().count() > MAX_REQUEST_ID_LEN {
+        return Err(Status::invalid_argument(format!(
+            "request_id is at most {MAX_REQUEST_ID_LEN} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the options of a read, take, count or exists request against the proto's bounds and
+/// refuses the ones the service does not implement. Returns the most tuples to return.
+fn check_read_options(
+    request_id: &str,
+    timeout: Option<&prost_types::Duration>,
+    blocking: bool,
+    transaction_id: &str,
+    has_spatial_filter: bool,
+    max_results: i32,
+) -> Result<usize, Status> {
+    check_request_id(request_id)?;
+    if let Some(timeout) = timeout {
+        if !(0..=MAX_READ_TIMEOUT_SECS).contains(&timeout.seconds) || timeout.nanos < 0 {
+            return Err(Status::invalid_argument(format!(
+                "timeout must be between 0 and {MAX_READ_TIMEOUT_SECS} seconds"
+            )));
+        }
+    }
+    if blocking {
+        return Err(unsupported("blocking"));
+    }
+    if !transaction_id.is_empty() {
+        return Err(unsupported("transaction_id"));
+    }
+    if has_spatial_filter {
+        return Err(unsupported("spatial_filter"));
+    }
+    match usize::try_from(max_results) {
+        Ok(0) => Ok(MAX_TUPLES_PER_CALL),
+        Ok(n) if n <= MAX_TUPLES_PER_CALL => Ok(n),
+        _ => Err(Status::invalid_argument(format!(
+            "max_results must be between 1 and {MAX_TUPLES_PER_CALL}"
+        ))),
+    }
+}
+
 /// gRPC service implementation for TupleSpace operations
 pub struct TupleSpaceServiceImpl {
     /// Authenticates requests and provides the `TupleSpaceFactory`
@@ -58,14 +117,23 @@ pub struct TupleSpaceServiceImpl {
     /// Bounded `tenant_id`/`namespace` metric labels: the namespace of a request is caller
     /// input, so scopes beyond the caps share one `other` series.
     metric_scopes: BoundedScopes<ScopeLabels>,
+    /// The metrics service a scope is admitted to once a space was opened in it.
+    metric_admission: Arc<dyn plexspaces_actor::MetricScopeAdmission>,
 }
 
 impl TupleSpaceServiceImpl {
     /// Create new TupleSpace service
-    pub fn new(service_locator: Arc<dyn plexspaces_actor::ServiceLocator>) -> Self {
+    ///
+    /// `metric_admission` is the metrics service that gives an established scope its own
+    /// series (`NoMetricScopes` where no metrics service runs).
+    pub fn new(
+        service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
+        metric_admission: Arc<dyn plexspaces_actor::MetricScopeAdmission>,
+    ) -> Self {
         Self {
             service_locator,
             metric_scopes: BoundedScopes::new(ScopeLabels::new),
+            metric_admission,
         }
     }
 
@@ -107,11 +175,10 @@ impl TupleSpaceServiceImpl {
     async fn admit_scope(&self, ctx: &plexspaces_actor::RequestContext) {
         admit_established_scope(
             &self.metric_scopes,
-            self.service_locator.as_ref(),
+            self.metric_admission.as_ref(),
             &ctx.tenant_id,
             &ctx.namespace,
-        )
-        .await;
+        );
     }
 
     /// The pattern a request's template describes.
@@ -148,7 +215,7 @@ impl TupleSpaceServiceImpl {
                 Status::invalid_argument(format!("Invalid configuration: {}", msg))
             }
             TupleSpaceError::NotImplemented(msg) => Status::unimplemented(msg),
-            _ => Status::internal(format!("TupleSpace error: {}", error)),
+            _ => crate::internal_failure::internal_failure("tuple space operation", &error),
         }
     }
 }
@@ -161,8 +228,17 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
         request: Request<WriteRequest>,
     ) -> Result<Response<WriteResponse>, Status> {
         let (metadata, extensions, req) = request.into_parts();
+        check_request_id(&req.request_id)?;
         if req.tuples.is_empty() {
             return Err(Status::invalid_argument("At least one tuple required"));
+        }
+        if req.tuples.len() > MAX_TUPLES_PER_CALL {
+            return Err(Status::invalid_argument(format!(
+                "a write holds at most {MAX_TUPLES_PER_CALL} tuples"
+            )));
+        }
+        if !req.transaction_id.is_empty() {
+            return Err(unsupported("transaction_id"));
         }
         let tuples: Vec<Tuple> = req
             .tuples
@@ -172,15 +248,19 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
 
         let (ctx, space) = self.scoped_space(&metadata, &extensions).await?;
         self.record("write", &ctx);
-        let mut tuple_ids = Vec::with_capacity(tuples.len());
-        for (tuple, proto) in tuples.into_iter().zip(&req.tuples) {
-            space.write(tuple).await.map_err(Self::tuplespace_error_to_status)?;
-            tuple_ids.push(if proto.id.is_empty() {
-                ulid::Ulid::new().to_string()
-            } else {
-                proto.id.clone()
-            });
-        }
+        // All or nothing except on DynamoDB (see `TupleSpace::write_batch`).
+        space.write_batch(tuples).await.map_err(Self::tuplespace_error_to_status)?;
+        let tuple_ids = req
+            .tuples
+            .iter()
+            .map(|proto| {
+                if proto.id.is_empty() {
+                    ulid::Ulid::new().to_string()
+                } else {
+                    proto.id.clone()
+                }
+            })
+            .collect();
         Ok(Response::new(WriteResponse {
             request_id: req.request_id,
             tuple_ids,
@@ -190,6 +270,17 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
     /// Read tuples from the caller's tuple space (non-destructive)
     async fn read(&self, request: Request<ReadRequest>) -> Result<Response<ReadResponse>, Status> {
         let (metadata, extensions, req) = request.into_parts();
+        let limit = check_read_options(
+            &req.request_id,
+            req.timeout.as_ref(),
+            req.blocking,
+            &req.transaction_id,
+            req.spatial_filter.is_some(),
+            req.max_results,
+        )?;
+        if req.take {
+            return Err(Status::invalid_argument("take belongs to the Take call, not Read"));
+        }
         let pattern = Self::pattern_of(req.template, "read")?;
 
         let (ctx, space) = self.scoped_space(&metadata, &extensions).await?;
@@ -197,14 +288,23 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
         let tuples = space.read(&pattern).await.map_err(Self::tuplespace_error_to_status)?;
         Ok(Response::new(ReadResponse {
             request_id: req.request_id,
-            tuples: tuples.iter().map(tuple_to_proto_tuple).collect(),
-            has_more: false,
+            has_more: tuples.len() > limit,
+            tuples: tuples.iter().take(limit).map(tuple_to_proto_tuple).collect(),
         }))
     }
 
     /// Take one matching tuple from the caller's tuple space (destructive)
     async fn take(&self, request: Request<ReadRequest>) -> Result<Response<ReadResponse>, Status> {
         let (metadata, extensions, req) = request.into_parts();
+        // A take removes one tuple, so `max_results` has nothing to bound; it is still checked.
+        check_read_options(
+            &req.request_id,
+            req.timeout.as_ref(),
+            req.blocking,
+            &req.transaction_id,
+            req.spatial_filter.is_some(),
+            req.max_results,
+        )?;
         let pattern = Self::pattern_of(req.template, "take")?;
 
         let (ctx, space) = self.scoped_space(&metadata, &extensions).await?;
@@ -212,8 +312,8 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
         let taken = space.take(&pattern).await.map_err(Self::tuplespace_error_to_status)?;
         Ok(Response::new(ReadResponse {
             request_id: req.request_id,
-            tuples: taken.iter().map(tuple_to_proto_tuple).collect(),
             has_more: false,
+            tuples: taken.iter().map(tuple_to_proto_tuple).collect(),
         }))
     }
 
@@ -223,6 +323,14 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
         request: Request<CountRequest>,
     ) -> Result<Response<CountResponse>, Status> {
         let (metadata, extensions, req) = request.into_parts();
+        check_read_options(
+            &req.request_id,
+            None,
+            false,
+            &req.transaction_id,
+            req.spatial_filter.is_some(),
+            0,
+        )?;
         let pattern = Self::pattern_of(req.template, "count")?;
 
         let (ctx, space) = self.scoped_space(&metadata, &extensions).await?;
@@ -240,6 +348,7 @@ impl TupleSpaceService for TupleSpaceServiceImpl {
         request: Request<ExistsRequest>,
     ) -> Result<Response<ExistsResponse>, Status> {
         let (metadata, extensions, req) = request.into_parts();
+        check_read_options(&req.request_id, None, false, &req.transaction_id, false, 0)?;
         let pattern = Self::pattern_of(req.template, "exists")?;
 
         let (ctx, space) = self.scoped_space(&metadata, &extensions).await?;

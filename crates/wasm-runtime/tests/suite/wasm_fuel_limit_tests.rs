@@ -55,7 +55,6 @@ mod tests {
                 max_fuel: custom_fuel,
                 max_execution_time: None,
                 max_table_elements: 10_000,
-                max_pooled_instances: 10,
             },
             ..Default::default()
         };
@@ -160,7 +159,6 @@ mod tests {
                 max_fuel: 0, // Zero = unlimited (fuel metering disabled)
                 max_execution_time: None,
                 max_table_elements: 10_000,
-                max_pooled_instances: 10,
             },
             ..Default::default()
         };
@@ -218,7 +216,6 @@ mod tests {
                 max_fuel: large_fuel,
                 max_execution_time: None,
                 max_table_elements: 10_000,
-                max_pooled_instances: 10,
             },
             ..Default::default()
         };

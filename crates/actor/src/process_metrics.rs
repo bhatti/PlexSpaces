@@ -37,33 +37,54 @@ pub struct ProcessResourceSnapshot {
 #[derive(Debug)]
 pub struct ProcessResourceSampler {
     system: System,
-    pid: Pid,
+    /// `None` when the host does not tell the process its own id; usage then reads as zero.
+    pid: Option<Pid>,
 }
 
 impl ProcessResourceSampler {
     /// Create a sampler for the current process.
-    pub fn new() -> Result<Self, &'static str> {
-        let pid = get_current_pid()?;
+    ///
+    /// Decision: infallible. A host that hides the process id costs the metrics (zero usage,
+    /// one warning here), never the node (docs/services.md "Node-wide inputs"). Rejected:
+    /// failing node construction over a gauge.
+    pub fn new() -> Self {
+        let pid = match get_current_pid() {
+            Ok(pid) => Some(pid),
+            Err(reason) => {
+                tracing::warn!(reason, "process id unavailable: process metrics report zero usage");
+                None
+            }
+        };
         let mut system = System::new();
-        system.refresh_process_specifics(pid, ProcessRefreshKind::new().with_memory().with_cpu());
-        Ok(Self { system, pid })
+        if let Some(pid) = pid {
+            system
+                .refresh_process_specifics(pid, ProcessRefreshKind::new().with_memory().with_cpu());
+        }
+        Self { system, pid }
     }
 
     /// Refresh and return the latest process-local resource usage.
     pub fn sample(&mut self) -> ProcessResourceSnapshot {
+        let Some(pid) = self.pid else {
+            return ProcessResourceSnapshot::default();
+        };
         self.system.refresh_cpu_usage();
-        self.system.refresh_process_specifics(
-            self.pid,
-            ProcessRefreshKind::new().with_memory().with_cpu(),
-        );
+        self.system
+            .refresh_process_specifics(pid, ProcessRefreshKind::new().with_memory().with_cpu());
 
         self.system
-            .process(self.pid)
+            .process(pid)
             .map(|process| ProcessResourceSnapshot {
                 memory_used_bytes: process.memory(),
                 cpu_usage_percent: process.cpu_usage() as f64,
             })
             .unwrap_or_default()
+    }
+}
+
+impl Default for ProcessResourceSampler {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -73,7 +94,7 @@ mod tests {
 
     #[test]
     fn sampler_reports_current_process_footprint() {
-        let mut sampler = ProcessResourceSampler::new().expect("current pid should be available");
+        let mut sampler = ProcessResourceSampler::new();
         let snapshot = sampler.sample();
 
         assert!(snapshot.memory_used_bytes > 0);

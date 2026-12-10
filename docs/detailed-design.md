@@ -68,10 +68,11 @@ state handle.
 
 ```rust
 pub struct ActorRef {
-    actor_id: ActorId,
+    id: ActorId,
+    tenant_id: String,      // Owner tenant that visibility checks compare callers against
     namespace: String,      // Source of truth for namespace (from app/actor)
-    location: ActorLocation,
-    service_locator: Arc<ServiceLocator>,
+    inner: ActorRefInner,   // Where the actor lives and how sends reach it
+    // ... registration metadata shared by clones
 }
 ```
 
@@ -94,7 +95,7 @@ Actor IDs follow a standardized format for consistency and proto-first design:
 
 **Examples**:
 - `user-123//read-state-tracker::orbit-read-state-ts@node-1` (full canonical format)
-- `ask_01HXYZ...//temp_sender::default@node-1` (temporary sender actor)
+- `ask_01HXYZ...//temporary_sender::default@node-1` (temporary sender actor)
 - `counter//gen_server::default@node-1` (regular actor)
 
 **Factory Methods**:
@@ -133,21 +134,28 @@ actor_ref.tell(&ctx, message).await?;
 ```
 
 **Design Philosophy**:
-- **Tenant-id**: NOT stored in ActorRef. Comes from auth (the verified JWT) at request time.
+- **Tenant-id**: The ActorRef stores the owner tenant of the actor (for visibility checks); the caller's tenant is never stored and comes from auth (the verified JWT) at request time.
 - **Namespace**: Stored in ActorRef. Source of truth is application (if deployed) or actor creation.
+
+**Deployed-code namespace grant** (`ApplicationSpec.allowed_namespaces`):
+- **Grant**: an application's guest code reaches its own namespace plus the explicit names in `allowed_namespaces` (never `*`, never another tenant). The one typed value `plexspaces_common::AppGrant { allowed_service_links, allowed_namespaces }` carries it from the spec (`WasmApplication::grant()`) through `WasmConfig`, `WasmInstance::new`, `HostFunctions::with_grant` and `ActorServiceMessageSender::new`; it is defined once in `plexspaces-common`, the lowest crate that `plexspaces-wasm-runtime` and `plexspaces-application` share.
+- **Context**: `RequestContextExt::deployed_code(tenant, namespace, extras)` builds the context of every guest-code host (`auth_enabled` always true, not admin, not internal), so `authorize_namespace`, `derive_in_namespace`, spawn and process groups follow from it without a special case.
+- **Enforcement on the sender side** (`ActorRegistry::tell`, `ask_with_sender`, `ActorRef` sends, link/unlink/monitor/demonitor operands): checked before the lookup and before the remote hop, so the typed `ActorRegistryError::NamespaceNotAllowed` (PERMISSION_DENIED, one fixed message) is identical for an existing and a missing target and a foreign node never sees the attempt. A claimed `sender_id` outside the grant is refused at the origin, which is what keeps the unrestricted `send_reply` from being steered into a foreign namespace.
+- **Who sets it**: `allowed_namespaces` is a key of `app-config.toml` and of a release-YAML `applications:` entry (one parser, `wasm_apps_loader`; explicit names only, validated with `plexspaces_common::validate_explicit_namespaces`). An API deploy must be covered by the deployer's own grant per extra (`authorize_extra_namespaces`, `PERMISSION_DENIED` otherwise); an operator-owned spec may name any namespace of its tenant. Extras apply to sends and spawns; links and monitors stay in the own namespace. The deploy origin is typed (`DeployOrigin::{Api(ctx), Operator(ctx)}`): the `DeployApplication` RPC requires the auth-layer marker (`UNAUTHENTICATED` without it) and the apps-directory loader calls `register_wasm_deployment(tenant, request)`.
+- **Rejected alternatives**: a positional `allowed_namespaces` argument beside `allowed_service_links` (a swapped pair of collections compiles); a per-registry global rule (it cannot tell guest code from the node's own sends); a proto error code (a Rust variant like `VisibilityDenied` and `LinkMonitorDenied`). See [Security](security.md#namespaces-confine-api-callers-and-deployed-code).
 
 ### Message Passing
 
 #### Tell (Fire-and-Forget)
 
 ```rust
-actor_ref.tell(message).await?;
+actor_ref.tell(&ctx, message).await?;
 ```
 
 #### Ask (Request-Reply)
 
 ```rust
-let reply = actor_ref.ask(request, Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
 ```
 
 **Implementation**:
@@ -165,8 +173,8 @@ All message routing logic is centralized in `ActorRegistry` (`crates/actor/src/a
 - **`ActorId::from_canonical(actor_id)`**: Restores a structured ID at string boundaries
 - **`ActorId::is_on_node(node_id)`**: Determines locality by comparing node_id suffix
 - **`ActorRegistry::tell(ctx, actor_id, message)`**: Routes fire-and-forget; local or remote via ActorService gRPC
-- **`ActorRegistry::ask(ctx, actor_id, message, timeout)`**: Request-reply with temp sender + ReplyWaiter
-- **`ActorRegistry::ask_with_sender(ctx, actor_id, message, timeout, temp_sender_id, correlation_id)`**: Ask with caller-supplied temp sender for fanout
+- **`ActorRegistry::ask(ctx, actor_id, message, timeout)`**: Request-reply; the reply returns through a oneshot channel keyed by a fresh correlation id in `PendingAsks` (a temporary sender id is stamped as `sender_id`, no actor is created)
+- **`ActorRegistry::ask_with_sender(ctx, actor_id, message, timeout, correlation_id)`**: Ask with a caller-supplied correlation id for fanout (`TooManyAsksInFlight` when the tenant's pending-ask cap is reached; `InvalidOperation` when the id is already in flight, so the first ask keeps its reply instead of being replaced and told the actor stopped)
 - **`ActorRegistry::tell_reliable(ctx, actor_id, message, outbox_channel)`**: Store-and-forward tell — tries direct delivery first, falls back to an outbox channel on failure. Returns `Ok(true)` for direct delivery, `Ok(false)` for outbox fallback. SDK wrapper: `plexspaces_sdk::tell_reliable()`
 
 **Design Principles**:
@@ -178,16 +186,13 @@ All message routing logic is centralized in `ActorRegistry` (`crates/actor/src/a
 
 **Parallel Operations**:
 
-`ask_with_sender()` enables shard-group fanout with a shared temporary sender:
+`ask_with_sender()` enables shard-group fanout with one correlation id per ask:
 
 ```rust
-let temp_sender_id = ActorId::temporary_sender(&base_corr, namespace, &node_id)?;
-actor_factory.create_temporary_sender(ctx, temp_sender_id.clone(), base_corr, expires_at).await?;
-
-// Send all asks asynchronously with shared temp sender
+// Send all asks asynchronously, each with its own correlation id
 let futures: Vec<_> = shard_ids.iter().map(|shard_id| {
     let correlation_id = Ulid::new().to_string();
-    registry.ask_with_sender(ctx, shard_id, message.clone(), timeout, temp_sender_id.clone(), correlation_id)
+    registry.ask_with_sender(ctx, shard_id, message.clone(), timeout, correlation_id)
 }).collect();
 
 // Await all replies in parallel
@@ -281,7 +286,7 @@ When a GenServer handler returns `Err(BehaviorError)`, the framework sends an im
 - **Akka**: `StatusReply.error()` → caller gets immediate failure, actor survives
 
 The error reply carries a JSON payload `{"error": "<message>", "success": false}`. On the receiving side:
-- **Local calls** (`ask`): The `ReplyWaiter` resolves with the error reply message (callers check `message_type == "error_reply"`)
+- **Local calls** (`ask`): The pending ask (`PendingAsks` oneshot) resolves with the error reply message (callers check `message_type == "error_reply"`)
 - **Remote calls** (gRPC): The `AskReplyResponse` returns `success: false` with `error_message` populated; the ActorService reconstructs the reply with `message_type: "error_reply"`
 - **Scatter-gather**: Error replies from individual shards are classified as shard failures, contributing to partial-failure tolerance
 
@@ -383,7 +388,7 @@ class OrderFSMActor extends PlexSpacesActor<State> {
 | `initial` | `string` | Initial state name — runtime sets `fsm_state` to this on first activation |
 | `facets` | `string[]` | Optional PlexSpaces facets (e.g., `"durability"`, `"timer"`) |
 
-All parameters are optional and backward-compatible — bare `@fsm_actor` continues to work unchanged.
+All parameters are optional; a bare `@fsm_actor` is valid.
 
 ### Workflow
 
@@ -474,6 +479,11 @@ graph LR
 | **EventEmitterFacet** | `event_emitter` | Messaging | `crates/facet/src/event_emitter.rs` |
 | **KeyValueFacet** | `keyvalue` | Storage | `crates/facet/src/capabilities/keyvalue.rs` |
 | **HttpClientFacet** | `http_client` | Integration | `crates/facet/src/capabilities/http_client.rs` |
+| **BlobStorageFacet** | `blob_storage` | Integration | `crates/facet/src/capabilities/blob_storage.rs` |
+| **SecretsFacet** | `secrets` | Integration | `crates/facet/src/capabilities/secrets.rs` |
+| **TransactionFacet** | `transaction` | Integration | `crates/facet/src/capabilities/transaction.rs` |
+| **StreamingFacet** | `streaming` | Integration | `crates/facet/src/capabilities/streaming.rs` |
+| **StatelessWorkerFacet** | `stateless_worker` | Integration | `crates/facet/src/capabilities/stateless_worker.rs` |
 | **LockFacet** | `locks` | Coordination | `crates/facet/src/capabilities/locks.rs` |
 | **RegistryFacet** | `registry` | Discovery | `crates/facet/src/capabilities/registry.rs` |
 | **ProcessGroupFacet** | `process_group` | Coordination | `crates/facet/src/capabilities/process_groups.rs` |
@@ -481,12 +491,6 @@ graph LR
 | **MetricsFacet** | `metrics` | Observability | `crates/facet/src/metrics_facet.rs` |
 | **SchemaValidationFacet** | `schema_validation` | Safety | `crates/journaling/src/schema_validation_facet.rs` |
 | **ExecutionTraceFacet** | `execution_trace` | Observability | `crates/journaling/src/execution_trace_facet.rs` |
-| **MobilityFacet** | `mobility` | Distribution | (mobility crate) |
-| **BlobStorageFacet** | `blob_storage` | Storage | (blob crate) |
-| **SecretsFacet** | `secrets` | Security | (secrets facet) |
-| **StreamingFacet** | `streaming` | Messaging | (streaming facet) |
-| **TransactionFacet** | `transaction` | Persistence | (transaction facet) |
-| **StatelessWorkerFacet** | `stateless_worker` | Scaling | (stateless worker facet) |
 
 ### Facet Categories
 
@@ -515,11 +519,9 @@ explicit emit-event API on the actor context (future work).
 
 **Messaging Facets** - Communication patterns:
 - `EventEmitterFacet`: Pub/sub event broadcasting
-- `StreamingFacet`: Streaming message delivery
 
 **Storage Facets** - Data access:
 - `KeyValueFacet`: Key-value store operations
-- `BlobStorageFacet`: Large object storage
 
 **Coordination Facets** - Distributed coordination:
 - `LockFacet`: Distributed locking
@@ -527,14 +529,13 @@ explicit emit-event API on the actor context (future work).
 - `RegistryFacet`: Actor discovery and registration
 
 **Integration Facets** - External systems:
-- `HttpClientFacet`: HTTP client for external APIs
-- `SecretsFacet`: Secure credential access
+- `HttpClientFacet`: tenant-scoped outbound HTTP through the node's service links
 
 **Safety Facets** - Method-level input validation:
 - `SchemaValidationFacet`: Full JSON Schema draft-7 validation (via `jsonschema` crate) of handler input at priority 95. Schemas are method-keyed (`method_name → JSON Schema`), not tool_call-field-keyed. Invalid inputs are short-circuited before the actor sees them and before `DurabilityFacet` journals them. Supports `strict` (reject), `warn` (log + pass), and `permissive` modes; an unknown `validation_mode` is a configuration error. Schemas come only from the facet config and are compiled at construction time, so invalid schema JSON is detected at deploy time, not runtime. A rejection logs only the method and the violation count at `warn`; the violation text, which can quote the input, goes to the caller and to gated `debug` logs.
 
 **Execution Trace Facets** - Ordered lifecycle capture:
-- `ExecutionTraceFacet`: Records a `TraceStep` for every `before_method` / `after_method` pair at priority 85. An actor handles one message at a time, so the facet keeps a single pending slot that `after_method` pairs with the same method. Captures wall-clock duration, caller-supplied semantic labels via the `x-trace-label` header, and step metadata via `x-trace-*` headers. Payloads are off by default (`include_payloads = false`); when enabled each input/output is cut to `max_payload_bytes` (default 4096). On actor termination it exports the complete `ExecutionTrace` through `KvTraceExporter`: `trace:{id}` is written with a TTL (7 days) and `trace_index:{actor_id}` keeps the newest 1000 ids, updated with compare-and-swap. ExitReason maps to the outcome string ("completed"/"error"/"killed"). In-memory state is bounded by `max_steps` and `max_retained_traces`. `ExecutionTraceFacetFactory::new(kv_store)` requires the node's `KeyValueStore`. The actor runtime does not call `Facet::on_error` today, so failed handler calls are not recorded as steps; the facet records them once the runtime reports errors.
+- `ExecutionTraceFacet`: Records a `TraceStep` for every `before_method` / `after_method` pair at priority 85. An actor handles one message at a time, so the facet keeps a single pending slot that `after_method` pairs with the same method. Captures wall-clock duration, caller-supplied semantic labels via the `x-trace-label` header, and step metadata via `x-trace-*` headers. The headers come from the caller, so a step keeps at most 16 entries (the first by sorted key, so the kept set is stable) and the label, each key and each value are cut to 256 bytes on a character boundary; fixed bounds, not config, since there is no setting to get wrong. Payloads are off by default (`include_payloads = false`); when enabled each input/output is cut to `max_payload_bytes` (default 4096). On actor termination it exports the complete `ExecutionTrace` through `KvTraceExporter`: `trace:{id}` is written with a TTL (7 days) and `trace_index:{actor_id}` keeps the newest 1000 ids, updated with compare-and-swap. `TraceStep` and `ExecutionTrace` are the proto messages (`plexspaces.v1`, serde generated by the prost plugin so the stored JSON keeps the proto field names; the defaulted fields may be absent when reading); the derived values are the free functions `step_duration_ms`, `trace_duration_ms`, `success_count` and `error_count` of `plexspaces_journaling`. ExitReason maps to the outcome string ("completed"/"error"/"killed"). In-memory state is bounded by `max_steps` and `max_retained_traces`. `ExecutionTraceFacetFactory::new(kv_store)` requires the node's `KeyValueStore`. The actor runtime does not call `Facet::on_error` today, so failed handler calls are not recorded as steps; the facet records them once the runtime reports errors.
 
 **Observability Facets** - Monitoring:
 - `LoggingFacet`: Structured logging
@@ -589,6 +590,8 @@ impl MyActor {
 | StatelessWorker | `STATELESS_WORKER` |
 | VirtualActor | `VIRTUAL_ACTOR` |
 
+The enum names the built-in facet types; the facets with a registered implementation are the ones in the inventory above (no facet implements `MOBILITY`; its design is in [Mobility](#mobility-design-not-implemented)).
+
 ### Facet Philosophy
 
 **Problem**: How to support Virtual Actors, Mobile Agents, OTP GenServers, Workflows WITHOUT creating 20 different actor implementations?
@@ -641,19 +644,15 @@ graph LR
 
 **Compositions**:
 - `VirtualActor = Actor + VirtualActorFacet`
-- `MobileAgent = Actor + MobilityFacet + ItineraryFacet`
-- `GenServer = Actor + OTPGenServerFacet`
-- `DurableWorkflow = Actor + DurableExecutionFacet + WorkflowFacet`
+- `DurableActor = Actor + DurabilityFacet`
 
 ### Facet Priority System
 
 Facets execute in priority order (higher = runs first):
 
-- **1000+**: Security/Auth facets (run first, can block execution)
-- **900-999**: Logging/Tracing facets (capture all events)
-- **800-899**: Metrics facets
-- **100-500**: Domain logic facets
-- **1-99**: Persistence facets (run last, commit after business logic)
+- **900**: logging, **800**: metrics (run first, capture everything)
+- **100**: virtual actor, **90**: durability, **50**: timer, **30**: capability facets (locks, key-value, ...)
+- Custom facets choose their own priority; the defaults above are the constants in the facet registry
 
 **Recommended priority chain** (defined constants in `crates/journaling/`):
 
@@ -769,7 +768,11 @@ These defaults are applied when creating `VirtualActorFacet` instances if not ex
 - Supports all facets (not just virtual_actor)
 - LRU eviction when max pool size per actor type is exceeded
 
-**Eviction and passivation drain the victim first.** Both stop the actor through the same graceful stop, which closes its mailbox to new messages, lets it handle the message in flight and everything already queued (up to `MESSAGE_DRAIN_TIMEOUT`, 5 s), and only then terminates it. Rationale: asks queued behind an eviction used to be dropped because the message loop's shutdown arm won over queued messages, so they failed at their own timeout although the actor was healthy; a pool at its cap evicts continuously under load, which made this a steady source of timeouts. Draining bounded by a deadline (as in Go's `http.Server.Shutdown` or a Kubernetes termination grace period) keeps the eviction latency bounded. Mail that was queued before the stop is handled in order, up to the deadline. Mail that arrives *during* the drain is refused with the message handed back (`MailboxError::Closed`, proto `MAILBOX_ERROR_CLOSED` / `ActorRefError::ActorStopping`); `ActorRegistry` dispatch does not wait for the old incarnation (the sender may be the draining handler itself): the message joins the instance's bounded FIFO successor queue (`plexspaces_actor_deferred_to_successor_total`), and one task per instance delivers it to a new incarnation, activated through the usual single-flight activation, once the old teardown is done. A full queue fails the send, and undeliverable or abandoned mail is dropped and counted (`reason` `successor_queue_full`, `successor_delivery_failed`, `successor_abandoned` on `plexspaces_actor_messages_failed_total`). In-memory mail is not guaranteed across a stop: at the deadline the actor terminates anyway, and the messages still queued in an in-memory mailbox are dropped, logged and counted in `plexspaces_actor_drain_dropped_total{tenant_id,namespace}`; a handler still running then is cancelled after a further grace period and its message is nacked (a durable mailbox redelivers it to the next incarnation; an in-memory one cannot, so it is counted as dropped too). The teardown runs in a task of its own, so a caller that times out does not cut it short, and a second stop of an actor already being torn down joins the running teardown. Idle passivation stops at most 16 idle instances at a time, pre-filters by the access stamp, and releases its activation guard before the stop (a delivery between the idleness check and the stop is harmless: the stop drains it). Crashes, EXIT-signal terminations and `BrutalKill` do not drain. During node shutdown the same drain runs inside the application's share of the grace period; the 5 s per actor never extends the node's bound ([Application shutdown](#application-shutdown)).
+**A message the loop never answers fails its ask at once.** When a stop cancels a handler after the grace period, or the stop backstop aborts a loop whose handler never yields, the message in flight is released from the mailbox count (`InFlight` guard; without it a durable mailbox flush waits out its whole 30 s drain for a message that will never finish) and the ask waiting on it is failed with `ActorRegistryError::ActorStopped` (gRPC `UNAVAILABLE`, `ActorRefError::ActorTerminated`) instead of the asker's own timeout; the failure is tenant-scoped like a reply (a message that names another tenant's correlation id cannot fail that tenant's ask), and a closed channel after the ask's own deadline (the expiry sweep can run first when dispatch was slow) is reported as `Timeout`, not as a stopped actor. A normally processed message keeps its ask for the reply to resolve. A durable mailbox still redelivers the unacknowledged message after its visibility timeout. Rejected: leaving the asker to time out (up to the 30 s ask timeout per stuck stop) and a nack from a spawned task in `Drop` (a detached task at shutdown that can outlive its runtime). When the stop backstop aborts a loop whose handler never yields, the messages queued behind it are not enumerated and their asks end at their own timeout; messages queued behind a handler cancelled at the grace period fail at once through `drop_undelivered`.
+
+**An actor whose every handle is dropped without a stop still terminates properly.** The loop's shutdown channel closing runs the same teardown as a stop (terminate hook, facet detach, `Terminated` state, exit reason for the links) with the metric reason `owner_dropped`, instead of leaving the actor `Active` and registered with no loop. Linked actors hear `ExitReason::Error("owner dropped")`, not a clean shutdown, because nobody asked the actor to stop (a supervisor applies its restart rules). The mailbox closes to new messages first; what is still queued in an in-memory mailbox is dropped and counted, and the asks waiting on those messages fail at once with `ActorStopped`.
+
+**Eviction and passivation drain the victim first.** Both stop the actor through the same graceful stop, which closes its mailbox to new messages, lets it handle the message in flight and everything already queued (up to `MESSAGE_DRAIN_TIMEOUT`, 5 s), and only then terminates it. Rationale: if the message loop's shutdown arm won over queued messages, asks queued behind an eviction would be dropped and fail at their own timeout although the actor is healthy; a pool at its cap evicts continuously under load, so that would be a steady source of timeouts. Draining bounded by a deadline (as in Go's `http.Server.Shutdown` or a Kubernetes termination grace period) keeps the eviction latency bounded. Mail that was queued before the stop is handled in order, up to the deadline. Mail that arrives *during* the drain is refused with the message handed back (`MailboxError::Closed`, proto `MAILBOX_ERROR_CLOSED` / `ActorRefError::ActorStopping`); `ActorRegistry` dispatch does not wait for the old incarnation (the sender may be the draining handler itself): the message joins the instance's bounded FIFO successor queue (`plexspaces_actor_deferred_to_successor_total`), and one task per instance delivers it to a new incarnation, activated through the usual single-flight activation, once the old teardown is done. A full queue fails the send, and undeliverable or abandoned mail is dropped and counted (`reason` `successor_queue_full`, `successor_delivery_failed`, `successor_abandoned` on `plexspaces_actor_messages_failed_total`). In-memory mail is not guaranteed across a stop: at the deadline the actor terminates anyway, and the messages still queued in an in-memory mailbox are dropped, logged and counted in `plexspaces_actor_drain_dropped_total{tenant_id,namespace}`; a handler still running then is cancelled after a further grace period and its message is nacked (a durable mailbox redelivers it to the next incarnation; an in-memory one cannot, so it is counted as dropped too). The teardown runs in a task of its own, so a caller that times out does not cut it short, and a second stop of an actor already being torn down joins the running teardown. Idle passivation stops at most 16 idle instances at a time, pre-filters by the access stamp, and releases its activation guard before the stop (a delivery between the idleness check and the stop is harmless: the stop drains it). Crashes, EXIT-signal terminations and `BrutalKill` do not drain. During node shutdown the same drain runs inside the application's share of the grace period; the 5 s per actor never extends the node's bound ([Application shutdown](#application-shutdown)).
 
 **Use Cases**: Stateful services with millions of instances, user sessions, game sessions
 
@@ -784,6 +787,8 @@ These defaults are applied when creating `VirtualActorFacet` instances if not ex
 - Applies defaults from `RuntimeConfig.default_virtual_actor_config` when creating facets
 - Each registered actor type/definition stores a single `ActorSpawnSpec` (proto message) as the unified descriptor for spawn and reactivation — eliminates the old `init_config_template`/`initial_state` duality
 - `ActorSpawnSpec.role` carries the `ChildSpec.role` value from the application config; it is the BehaviorRegistry dispatch key written into the `"role"` field of the WASM init payload
+- An application's name, namespace, registry key and behavior-class owner are its authorized `application_id`; `DeployApplicationRequest` has no `name` (the HTTP route ignores a `name` form field). See [security.md](security.md#wasm-guests-scope-sender-and-outbound-http)
+- The `BehaviorRegistry` is keyed by (tenant, namespace, class) and is looked up with the spawn scope (`ActorFactoryImpl::spawn_scope`), so reactivation rebuilds the application's own module. `register(scope, owner, class, constructor)` refuses a second owner of a key (`AlreadyRegistered`); the same owner replaces its entry; `unregister_owner` runs at undeploy. The constructor receives the spawn scope, so the instance's tenant and namespace come from the spawn. Rejected alternative: a node-wide duplicate-class refusal, which leaves another application's class spawnable by name. See [security.md](security.md#wasm-guests-scope-sender-and-outbound-http)
 
 **Example (SDK)**:
 ```rust
@@ -841,7 +846,7 @@ pub struct DurabilityFacet {
 - Periodic snapshots for fast recovery
 - Automatic recovery from failures
 - Deterministic replay from any point
-- Exactly-once message processing
+- Durable side effects: a completed `ctx.run` step is returned from the journal on replay (the message in flight at a crash is delivered at least once)
 - Time-travel debugging
 
 **Use Cases**: Workflows, sagas, critical business logic, financial transactions
@@ -878,31 +883,6 @@ let actor_ref = spawn_with_storage(&ctx, service_locator.clone(),
     "counter", "default", DurableCounter { count: 0 }, storage).await?;
 ```
 
-#### MobilityFacet
-
-Actor migration between nodes (Voyager-inspired):
-
-```rust
-pub struct MobilityFacet {
-    migration_strategy: MigrationStrategy,
-    state_transfer: StateTransferMode,
-}
-```
-
-**Configuration**:
-- `migration_strategy`: `eager` (proactive) or `lazy` (on-demand)
-- `state_transfer`: `checkpoint` (full state) or `incremental` (delta)
-
-**Features**:
-- State capture before migration
-- State restoration after migration
-- Pre-departure and post-arrival hooks
-- Automatic resource cleanup
-
-**Note**: WASM migration may replace this (state-only transfer, code cached)
-
-**Use Cases**: Load balancing, node maintenance, mobile agents
-
 ### Capability Facets (I/O Operations)
 
 Capability facets use **message interception** to provide capabilities to actors. Actors send messages with specific types, and facets intercept and handle them using real backend services from ServiceLocator.
@@ -919,6 +899,8 @@ Distributed lock coordination for task queues, resource coordination, and leader
 - `"get_lock"`: Get current lock state
 
 **Backend**: Uses LockManager from ServiceLocator (configured via node-config/runtimeconfig)
+
+**Tenant scope**: every lock is keyed by `(tenant_id, namespace, lock_key)` in every backend. A context without a tenant is refused by every operation with the typed `LockError::TenantRequired` before it reaches the backend (the system scope, an admin context without a tenant used by node processes, is the one exception and keeps its own lock space), where an empty tenant would share one lock space with every caller that forgot to set it. The key-value store does the same with `KeyValueStoreError::TenantRequired` (proto code `KEY_VALUE_STORE_ERROR_TENANT_REQUIRED`, gRPC `UNAUTHENTICATED` like the service's own tenant check). Rejected: reporting it as a storage error (the caller cannot tell a missing tenant from a failing backend).
 - **MemoryLockManager**: in-process (a `:memory:` shared database in the runtime config selects it)
 - **SqlLockManager**: SQLite (file) or PostgreSQL, from `RuntimeConfig.db`
 - **DynamoDBLockManager**: DynamoDB-backed (distributed)
@@ -949,7 +931,7 @@ let msg = Message::json(&json!({
 }))
 .with_message_type("acquire_lock");
 
-let reply = actor_ref.ask(msg.to_proto(), Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, msg.to_proto(), Duration::from_secs(5)).await?;
 // LockFacet handled the operation, actor's handle() was never called
 ```
 
@@ -979,7 +961,7 @@ Distributed pub/sub and group messaging (Erlang pg2-style).
 ```toml
 # app-config.toml
 [[supervisor.children.facets]]
-type = "process_groups"
+type = "process_group"
 priority = 50
 config = {}
 ```
@@ -993,7 +975,7 @@ let msg = Message::json(&json!({
 }))
 .with_message_type("join_group");
 
-let reply = actor_ref.ask(msg.to_proto(), Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, msg.to_proto(), Duration::from_secs(5)).await?;
 // ProcessGroupFacet handled the operation
 ```
 
@@ -1032,63 +1014,59 @@ let msg = Message::json(&json!({
 }))
 .with_message_type("register_object");
 
-let reply = actor_ref.ask(msg.to_proto(), Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, msg.to_proto(), Duration::from_secs(5)).await?;
 // RegistryFacet handled the operation
 ```
 
 #### HttpClientFacet
 
-HTTP client for outbound requests (wasmCloud-inspired):
+`HttpClientFacet` (`crates/facet/src/capabilities/http_client.rs`, facet type `http_client`, default priority 20) gives a native actor the outbound HTTP a WASM guest gets from `host-http.http-fetch`: `facet.request(link, OutboundHttpRequest)` goes to a configured service link through the node's `OutboundHttpClient` (retries, circuit breaker, fail-closed credentials, size cap), never to an arbitrary URL. Attaching needs the actor's tenant (like every capability facet); before each request the facet checks `link_allows_tenant` for that tenant, so a link restricted to other tenants fails with `HttpClientFacetError::LinkNotAllowed` without reaching the client, and client failures return as `HttpClientFacetError::Client(OutboundHttpClientError)`.
 
-```rust
-pub struct HttpClientFacet {
-    base_url: Option<String>,
-    timeout: Duration,
-    retry_policy: RetryPolicy,
-}
-```
+**Decisions.** (1) `OutboundHttpClient` and its request/response/error types live in `plexspaces-common` (re-exported by `plexspaces-service-traits`): the facet crate cannot depend on service-traits, which depends on it. Rejected: moving the facet into the actor crate (it would leave `plexspaces_facet::capabilities`) and a second narrow trait (duplicate abstraction). (2) Service links change at runtime and each change replaces the node's client (or removes it), so the factory is given `LocatorOutboundHttpClient`, an implementation of the same trait that looks up the locator's current client on every call; with no client every link is unknown (`UnknownLink`) and no tenant may use it. Rejected: a fixed client (stale after a link change) and a new client-source trait. (3) `link_allows_tenant` is async for that reason. (4) A roadmap facet type with no factory (`mobility`) fails with `FacetError::NotImplemented`, a typo with `NotFound`.
 
-**Configuration**:
-- `base_url`: Base URL for all requests
-- `timeout`: Request timeout (default: 30s)
-- `retry_policy`: Retry configuration
+#### BlobStorageFacet
 
-**Features**:
-- HTTP/HTTPS requests
-- Automatic retries
-- Request/response logging
-- Circuit breaker integration
+`BlobStorageFacet` (`crates/facet/src/capabilities/blob_storage.rs`, facet type `blob_storage`, default priority 20) gives a native actor the whole-object blob access a WASM guest gets from `host-blob`: `put(name, data, content_type)`, `get`, `metadata`, `delete` and `list(prefix, limit)` in the actor's own tenant and namespace through the node's blob service. Attaching needs the actor's tenant; a call before attach or after detach is `BlobStorageFacetError::NotAttached`; `Service(BlobServiceError)` carries the blob service's typed failure (`is_not_found()`).
 
-**Use Cases**: External API calls, webhooks, service integration
+Config (`{}` is valid; an unknown key is refused, so a typo cannot drop the prefix or the cap): `key_prefix` (prepended to every name and hidden in returned metadata; it must end in `/`, or `app1` would also cover `app10/..`) and `max_object_bytes` (default 16 MiB). The prefix is a naming partition inside the actor's tenant and namespace, not an access boundary: other actors of that scope, and WASM guests, can read the same names. An empty object name is refused, a stored size that is negative is an error (never read), and `list` returns one page of at most 1000 names (paging comes with the streaming facet). Backend failures reach WASM guests and actors as `Internal error` (the detail is logged once, server side); client-caused errors keep their text.
 
-**Example**:
-```rust
-let http_facet = HttpClientFacet::new()
-    .with_base_url("https://api.example.com")
-    .with_timeout(Duration::from_secs(10));
-actor.attach_facet(Box::new(http_facet), 200, serde_json::json!({})).await?;
+**Decisions.** (1) A thin layer over the node's `BlobServiceTrait`: one storage path and one tenant check; config only narrows. Rejected: a store handle per facet (bypasses tenant scoping and limits). (2) Objects move whole and are capped; `put` refuses an oversized object before storing, `get` checks the stored size before reading, so one actor cannot hold unbounded memory. Streaming is left to the streaming facet, which defines the stream contract once. (3) `BlobServiceTrait`, `BlobServiceError` (the proto `BlobErrorCode` plus a caller-safe message), `UploadBlobParams` and `ListFilters` live in `plexspaces-common` (`blob.rs`; `plexspaces-service-traits` and `plexspaces-blob` re-export them): the facet crate cannot depend on service-traits. The trait mirrors the blob service's own API (by id and by name, filtered list, presigned URL), so the WASM host calls, the dashboard, the gRPC server and this facet share one typed contract and nothing downcasts to the concrete service; `open_blob` (the streaming reader) stays on `BlobService`. Rejected: keeping `Box<dyn Error>` (callers could not tell not-found from unavailable) and a second narrow trait. (4) The blob service is registered after the facet factories at node start, so `BlobStorageFacetFactory` looks it up per created facet; a node without blob storage answers `FacetError::ConfigurationError`.
 
-// In actor code
-let response = ctx.facet_service()
-    .get_facet::<HttpClientFacet>("http_client")?
-    .get("/users/123")
-    .await?;
-```
+#### SecretsFacet
+
+`SecretsFacet` (`crates/facet/src/capabilities/secrets.rs`, facet type `secrets`, default priority 20) gives a native actor `get(name) -> Secret` for the secrets the operator granted its tenant under `runtime.secrets`. There is no list and no write. The facet takes no settings of its own (any key but the ones the container adds is refused); attaching needs the actor's tenant. `NotFound` means a missing or an ungranted name, indistinguishable; `Unavailable` a provider that could not be read (the cause is logged) or a call outside attach; `Invalid` a malformed name.
+
+**Decisions.** (1) `SecretsProvider`, `Secret` and `SecretsError` live in `plexspaces-common` (`secrets.rs`; the facet crate cannot depend on service-traits). The node registers one provider through `ServiceLocator::register_secrets_provider`, always as `AllowListSecretsProvider` over the configured one, so no caller can bypass the grants. (2) `Secret` hides its bytes (`Debug` prints `Secret(***)`) and wipes them on drop (`zeroize`). (3) Two providers: environment (`<prefix><TENANT>__<NAME>`, snapshotted at startup: no process-global reads at call time; startup refuses two grants that map to one variable, such as `a-b` and `a_b`) and a mounted directory (`<path>/<tenant>/<name>`, read on every call so a rotated file is seen at once; a path is resolved and must stay inside the tenant's directory, so a Kubernetes volume's `name -> ..data/name` links work and a link that leaves it is `NotFound`; at most 1 MiB). Rejected: refusing every symlink (it breaks the Kubernetes volume layout) and a Vault client now (a provider can be added behind the same trait). (4) The provider is looked up when a facet is created, like the blob service; a node without `runtime.secrets` answers `FacetError::ConfigurationError`. (5) Secret names are 1..128 characters of `[A-Za-z0-9._-]` not starting with `.`.
+
+#### TransactionFacet
+
+`TransactionFacet` (`crates/facet/src/capabilities/transaction.rs`, facet type `transaction`, default priority 30) gives an actor optimistic multi-key transactions over the node's key-value store, in its own tenant and namespace: `begin()` returns a `Transaction` with `get`, `put`, `delete` (both read the key first, so an overwrite of a key another commit changed is a conflict, not last-writer-wins) and `commit`. Reads are remembered, writes are buffered (a transaction reads its own writes), and `commit` applies them only if nothing it read or wrote changed, else `TransactionError::Conflict(key)` and nothing is applied. Config (`{}` is valid, unknown keys refused): `key_prefix` (ends in `/`), `max_keys` (128), `max_value_bytes` (1 MiB), `max_key_bytes` (512).
+
+**Guarantee.** Atomic and isolated against concurrent writers that use this facet: of two commits that read what the other writes, at least one aborts (no write skew), and a commit never rests on another commit's write that is later rolled back. NOT atomic against a crash in the middle of `commit`: the store has per-key compare-and-set but no multi-key atomic write, so a node that dies between two key writes leaves a partial result, and a rollback that itself fails is reported as `RollbackFailed(keys)`. Work that must survive that belongs in a workflow with compensation (saga).
+
+**Decisions.** (1) The facet owns its keyspace `<key_prefix>txn/<key>` and stores each value in an envelope: a tag byte (present or tombstone), a 16-byte per-commit ULID token, then the value. Compare-and-set can write but not delete, hence the tombstone (absent and tombstone read the same, so a delete is not a spurious conflict); the token makes each commit's bytes unique so a rollback only undoes its own write, never an equal value another commit wrote since. Bytes that are not an envelope are a store error, never "absent". (2) Commit is write-then-validate (the standard optimistic order): written keys are compare-and-set in sorted order against the value read, then the keys that were only read are re-checked, and any failure restores what was written (a key someone else has written since is left alone). (3) Rejected: two-phase commit across actors (needs a durable coordinator and recovery, no use case yet) and a new multi-key atomic method on `KeyValueStore` (every backend and the conformance suite would change); either can replace the commit step later without changing this API. Tombstones are tiny and are replaced by the next write; no sweep exists yet. (4) The store is looked up when a facet is created (`get_keyvalue_store`); a node without one answers `FacetError::ConfigurationError`.
+
+#### StreamingFacet
+
+`StreamingFacet` (`crates/facet/src/capabilities/streaming.rs`, facet type `streaming`, default priority 25) gives an actor tenant-scoped topics and queues through the node's `ChannelService`: `publish(topic, bytes)`, `subscribe(topic)` (a stream of `StreamMessage {id, payload}`), `send(queue, bytes)` and `receive(queue, timeout)` (`None` waits, `Some(ZERO)` polls). Config (`{}` is valid, unknown keys refused): `name_prefix` (ends in `/`, a naming partition and not an access boundary) and `max_payload_bytes` (256 KiB).
+
+**Decisions.** (1) A thin layer over `ChannelService`, the node's one messaging path (queues, capacity limits, providers, tenant scoping). Rejected: a stream type owned by the facet (a second set of delivery semantics). (2) Delivery is exactly what the service promises: a queue message is consumed when `receive` returns it (at-most-once), a topic is fan-out, and a subscriber that falls too far behind has its stream ended. Acknowledgement and redelivery need a trait extension (`Channel` has `ack`/`nack`, the service does not expose them) and are not offered. (3) `ChannelService`, `MessageStream` and `ChannelServiceError { code: ChannelErrorCode, message }` moved to `plexspaces-common` (`channel_service.rs`; `plexspaces-service-traits` re-exports them): the facet crate cannot depend on service-traits. The old `Box<dyn Error>` plus `downcast_ref` recovery is gone; proto `ChannelErrorCode` gained `PAYLOAD_TOO_LARGE` and `INTERNAL` (a backend failure is logged where it happens and reaches the caller as "Internal error"). (4) The service keeps queues and topics in one name registry, so the facet names them `<prefix>q/<name>` and `<prefix>t/<name>` and refuses `/` inside a name, which makes the mapping one to one. A subscription stream keeps its channel open until it is dropped, even after the actor detaches, and counts against the scope's channel quota. (5) The service is looked up when a facet is created; without one: `FacetError::ConfigurationError`. Large objects stay with the blob facet.
+
+#### StatelessWorkerFacet
+
+`StatelessWorkerFacet` (`crates/facet/src/capabilities/stateless_worker.rs`, facet type `stateless_worker`, default priority 25) lets an actor use the node's elastic pools (N interchangeable, state-free workers per tenant and namespace). `with_worker(pool, task)` checks a worker out, runs `task(ActorHandle)` and checks the worker in: healthy when the task returned `Ok`, unhealthy (so the pool replaces it) when it failed, and on every path. `checkout`/`checkin` are the manual form. Config (`{}` is valid, unknown keys refused): `pool_prefix` (ends in `/`) and `checkout_timeout_ms` (default 5000, 1..=60000).
+
+**Decisions.** (1) A thin client of `ElasticPoolService`: the pool owns sizing, quotas, the circuit breaker and tenant scoping; the facet pairs every checkout with a checkin. Rejected: transparent routing of one actor id over a pool (needs registry and `ActorRef` routing changes, and `before_method` cannot replace the result today) and pool logic in the facet. (2) The facet returns the worker's `ActorHandle`; a facet has no messaging service, so the actor sends with its own context (`ctx.ask(worker.actor_id, ..)`). (3) `ElasticPoolService` and `PoolServiceError` moved to `plexspaces-common` (`elastic_pool.rs`; `plexspaces-service-traits::elastic_pool` re-exports them) because the facet crate cannot depend on service-traits. (4) The pool service is looked up when a facet is created; without one: `FacetError::ConfigurationError`.
 
 #### KeyValueFacet
 
 Key-value store access (wasmCloud-inspired):
 
-```rust
-pub struct KeyValueFacet {
-    store_type: StoreType,
-    connection_string: String,
-}
-```
-
-**Configuration**:
-- `store_type`: `memory`, `redis`, `dynamodb`, `sqlite`, `blob`
-- `connection_string`: Backend connection string
+**Configuration** (`KeyValueConfig`; every key has a default, so `{}` is valid, and unknown keys are ignored):
+- `store_type`: only `memory` (default) is built in; any other value is `FacetError::InvalidConfig`. Use `KeyValueFacet::with_store` for another `KeyValueStore`
+- `connection_string`: optional
+- `default_ttl`: optional default TTL
+- `enable_cache` (default `true`) and `cache_size` (default 1000)
 
 **Features**:
 - Get, set, delete operations
@@ -1122,30 +1100,6 @@ ctx.facet_service()
     .set("key", "value", Some(Duration::from_secs(3600)))
     .await?;
 ```
-
-#### BlobStorageFacet
-
-Blob storage access (wasmCloud-inspired):
-
-```rust
-pub struct BlobStorageFacet {
-    backend: BlobBackend,
-    bucket: String,
-}
-```
-
-**Configuration**:
-- `backend`: `s3`, `gcs`, `azure`, `embedded`
-- `bucket`: Storage bucket name
-- `connection_string`: Backend connection
-
-**Features**:
-- Upload, download, delete blobs
-- Streaming support
-- Metadata management
-- Multi-part uploads
-
-**Use Cases**: File storage, media assets, large data objects
 
 ### Timer and Reminder Facets
 
@@ -1281,141 +1235,19 @@ reminder.register_reminder(ReminderRegistration {
 
 #### MetricsFacet
 
-Prometheus metrics collection. Node-level export and the gRPC `MetricsService` share the unified pipeline in [Metrics and Prometheus export](metrics.md) (`metrics` crate + `metrics-exporter-prometheus`).
+Node-level export and the gRPC `MetricsService` share the unified pipeline in [Metrics and Prometheus export](metrics.md) (`metrics` crate + `metrics-exporter-prometheus`).
 
-```rust
-pub struct MetricsFacet {
-    namespace: String,
-    push_interval: Duration,
-}
-```
-
-**Configuration**:
-- `namespace`: Metric namespace (default: `plexspaces`)
-- `push_interval`: Push interval for metrics (default: 10s)
-- `export_format`: `prometheus` (default) or `json`
-
-**Features**:
-- Counter, gauge, histogram metrics
-- Automatic actor metrics (message count, latency)
-- Custom metric registration
-- Prometheus endpoint
+`MetricsFacet` (`crates/facet/src/metrics_facet.rs`, SDK name `metrics`, default priority 800) takes no configuration. It increments `plexspaces_facet_metrics_calls_total` after each handled method and `plexspaces_facet_metrics_errors_total` on each handler error, and never alters a call.
 
 **Use Cases**: Monitoring, alerting, capacity planning
 
-**Example**:
-```rust
-let metrics_facet = MetricsFacet::new()
-    .with_namespace("myapp")
-    .with_push_interval(Duration::from_secs(5));
-actor.attach_facet(Box::new(metrics_facet), 800, serde_json::json!({})).await?;
-```
-
-#### TracingFacet
-
-Distributed tracing (OpenTelemetry):
-
-```rust
-pub struct TracingFacet {
-    sampler: Sampler,
-    exporter: Exporter,
-}
-```
-
-**Configuration**:
-- `sampler`: `always`, `never`, `ratio` (default: `always`)
-- `exporter`: `jaeger`, `zipkin`, `otlp`, `console`
-- `service_name`: Service name for traces
-
-**Features**:
-- Distributed tracing across actors
-- Request correlation IDs
-- Span tracking for workflows
-- Integration with OpenTelemetry
-
-**Use Cases**: Performance debugging, request flow analysis, distributed system observability
-
-**Example**:
-```rust
-let tracing_facet = TracingFacet::new()
-    .with_exporter(Exporter::Jaeger("http://localhost:14268"))
-    .with_sampler(Sampler::Always);
-actor.attach_facet(Box::new(tracing_facet), 900, serde_json::json!({})).await?;
-```
-
 #### LoggingFacet
 
-Structured logging:
+`LoggingFacet` (`crates/facet/src/logging_facet.rs`, SDK name `logging`, default priority 900) logs each method call and return at `tracing` debug level. Its only configuration key is `level` (string, default `INFO`), recorded as a field of the log event. It logs the argument and result sizes, never their content.
 
-```rust
-pub struct LoggingFacet {
-    level: LogLevel,
-    format: LogFormat,
-}
-```
+**Use Cases**: Debugging, call tracing
 
-**Configuration**:
-- `level`: `debug`, `info`, `warn`, `error` (default: `info`)
-- `format`: `json` (default) or `text`
-- `output`: `stdout`, `file`, `syslog`
-
-**Features**:
-- Structured logging with context
-- Log levels and filtering
-- JSON and text formats
-- Integration with actor context
-
-**Use Cases**: Debugging, audit trails, compliance
-
-### Security Facets
-
-#### AuthenticationFacet
-
-Identity verification:
-
-```rust
-pub struct AuthenticationFacet {
-    provider: AuthProvider,
-    issuer: String,
-}
-```
-
-**Configuration**:
-- `provider`: `oauth2`, `jwt`, `mtls`
-- `issuer`: Authentication issuer URL
-- `audience`: Expected audience
-
-**Features**:
-- Token validation
-- Identity extraction
-- Principal injection
-- Multi-provider support
-
-**Use Cases**: API security, multi-tenant isolation
-
-#### AuthorizationFacet
-
-Permission checking:
-
-```rust
-pub struct AuthorizationFacet {
-    policy: PolicyType,
-    roles: Vec<String>,
-}
-```
-
-**Configuration**:
-- `policy`: `rbac`, `abac`, `custom`
-- `roles`: Allowed roles
-- `permissions`: Required permissions
-
-**Features**:
-- Role-based access control (RBAC)
-- Attribute-based access control (ABAC)
-- Custom policy evaluation
-- Permission caching
-
-**Use Cases**: Access control, multi-tenant security
+There is no tracing, authentication or authorization facet: request authentication and namespace authorization are enforced by the gRPC and HTTP layers (see [Security](security.md)), and execution traces by `ExecutionTraceFacet`.
 
 ### Event Facets
 
@@ -1423,39 +1255,9 @@ pub struct AuthorizationFacet {
 
 Event-driven communication:
 
-```rust
-pub struct EventEmitterFacet {
-    listeners: HashMap<String, Vec<Box<dyn EventListener>>>,
-}
-```
-
-**Features**:
-- Event emission
-- Event subscriptions
-- Event filtering
-- Pub/sub patterns
+`EventEmitterFacet` (`crates/facet/src/event_emitter.rs`, SDK name `event_emitter`) keeps a list of `EventSubscriber`s and event filters. `EventEmitterFacet::new(config, priority)` builds it; `add_subscriber` and `remove_subscriber` manage the subscribers.
 
 **Use Cases**: Event-driven architectures, reactive systems
-
-**Example**:
-```rust
-let event_facet = EventEmitterFacet::new();
-actor.attach_facet(Box::new(event_facet), 400, serde_json::json!({})).await?;
-
-// Subscribe to events
-ctx.facet_service()
-    .get_facet::<EventEmitterFacet>("event_emitter")?
-    .on("order.created", |event| async {
-        handle_order_created(event).await
-    })
-    .await?;
-
-// Emit event
-ctx.facet_service()
-    .get_facet::<EventEmitterFacet>("event_emitter")?
-    .emit("order.created", order_data)
-    .await?;
-```
 
 ### Facet Lifecycle
 
@@ -1500,69 +1302,53 @@ actor.detach_facet("metrics").await?;
 #### Listing Facets
 
 ```rust
-let facets = actor.list_facets().await?;
-for facet in facets {
-    println!("Facet: {} (priority: {})", facet.type, facet.priority);
-}
+let facet_types: Vec<String> = actor.list_facets().await; // the attached facet types
 ```
 
 ### Custom Facets
 
-Users can create custom facets for domain-specific capabilities:
+Users can create custom facets for domain-specific capabilities by implementing the `Facet` trait (`crates/facet/src/facet.rs`). The required methods are `facet_type`, `as_any`, `as_any_mut`, `on_attach(actor_id, config)`, `on_detach(actor_id)`, `get_config` and `get_priority`; `before_method`, `after_method`, `on_error`, `get_state`/`set_state` and the exit/down/init/terminate hooks have defaults:
 
 ```rust
-pub struct FraudDetectionFacet {
-    ml_model: Arc<dyn MLModel>,
-    threshold: f64,
-}
-
 #[async_trait]
 impl Facet for FraudDetectionFacet {
-    fn name(&self) -> &str { "fraud_detection" }
-    
-    async fn on_attach(&mut self, actor_id: &str) -> Result<(), FacetError> {
-        // Initialize ML model
-        Ok(())
-    }
-    
-    async fn on_message(&mut self, msg: &Message) -> Result<(), FacetError> {
-        // Check for fraud before processing
-        let score = self.ml_model.predict(&msg.payload()).await?;
-        if score > self.threshold {
-            return Err(FacetError::FraudDetected);
-        }
-        Ok(())
+    fn facet_type(&self) -> &str { "fraud_detection" }
+    // as_any, as_any_mut, on_attach, on_detach, get_config, get_priority ...
+
+    async fn before_method(
+        &self,
+        method: &str,
+        args: &[u8],
+        headers: &HashMap<String, String>,
+    ) -> Result<InterceptResult, FacetError> {
+        // Score the call before the actor sees it; return an InterceptResult to continue
+        // or short-circuit.
+        Ok(InterceptResult::Continue)
     }
 }
 ```
 
+#### InterceptResult variants
+
+`before_method` and `after_method` answer with an `InterceptResult`:
+
+| Variant | Meaning |
+|---------|---------|
+| `Continue` | Pass on to the next facet or the actor |
+| `ReplaceArgs(bytes)` | Replace the payload for later facets and the handler (`before_method` only) |
+| `ReplaceResult(bytes)` | Replace the reply bytes (`after_method` only) |
+| `ShortCircuit(bytes)` | Stop and answer the sender with these bytes as a normal reply, for facets that legitimately answer (a cache hit) |
+| `Reject(FacetRejection)` | Stop and refuse the message with a `FacetRejectionCode` and a message |
+
+**Decision**: a refusal is its own variant. The runtime closes a rejected message through the error path (durability must not leave it in flight or replay it into the handler), counts it in `plexspaces_actor_messages_rejected_total{facet,code}` instead of as a success, answers an ask with an `error_reply` carrying the code and text, and logs a rejected cast at `warn` without crashing the actor. Rejected: keeping `ShortCircuit` with an error JSON body (indistinguishable from a success, so it was counted ok and a cast rejection was invisible), and a generic error type per facet (the runtime cannot map it to a reply or a metric label without knowing every facet). Returning a variant the stage cannot honour is a facet error (logged, counted), not silently ignored. The schema validation facet rejects strict-mode violations with `INVALID_ARGUMENT`.
+
 ### Facet Registry
 
-Facets can be registered globally for discovery:
+A `FacetRegistry` maps a facet type name to a `FacetFactory`; the node registers the built-in factories at startup (`register_core_facet_factories`) and spawn specs name facets by type:
 
 ```rust
-// Register facet type
-facet_registry.register(
-    "fraud_detection",
-    FacetDescriptor {
-        description: "Real-time fraud scoring".to_string(),
-        category: "domain".to_string(),
-        config_options: vec![
-            ConfigOption { key: "ml_model", required: true },
-            ConfigOption { key: "threshold", default: "0.8" },
-        ],
-    }
-).await?;
-
-// Later, attach to actor
-actor.attach_facet_by_type(
-    "fraud_detection",
-    200,
-    serde_json::json!({
-        "ml_model": "fraud-v2.onnx",
-        "threshold": "0.95"
-    })
-).await?;
+registry.register("fraud_detection".into(), Arc::new(FraudDetectionFacetFactory));
+let facet = registry.create_facet("fraud_detection", serde_json::json!({ "threshold": "0.95" })).await?;
 ```
 
 ## Object Store (Blob Store)
@@ -1580,8 +1366,8 @@ graph TB
     end
     
     subgraph PlexSpaces["PlexSpaces Node"]
-        HTTPAPI["HTTP API<br/>(Port 9100)"]
-        GRPCAPI["gRPC-Gateway<br/>(Port 9000)"]
+        HTTPAPI["HTTP API<br/>(blob HTTP port)"]
+        GRPCAPI["gRPC-Gateway<br/>(node listen port)"]
         BlobService["BlobService"]
         MetadataDB["Metadata DB<br/>(SQLite/PostgreSQL)"]
     end
@@ -1659,7 +1445,9 @@ pub struct BlobConfig {
 
 ### API Endpoints
 
-#### HTTP API (Port 9100)
+#### HTTP API (blob HTTP port)
+
+The upload and download routes are served on `blob_http_port` (default: the node's listen port plus 100, so 8100 for `0.0.0.0:8000`), behind the node's HTTP authentication.
 
 **Upload Blob**:
 ```bash
@@ -1679,7 +1467,7 @@ kind: "report"
 GET /api/v1/blobs/{blob_id}/download/raw
 ```
 
-#### gRPC-Gateway API (Port 9000)
+#### gRPC-Gateway API (node listen port)
 
 **Get Blob Metadata**:
 ```bash
@@ -1878,21 +1666,7 @@ blob_service.delete_blob(&blob_id).await?;
 
 ### Integration with Actors
 
-Actors can access blob storage via the `BlobStorageFacet`:
-
-```rust
-let blob_facet = BlobStorageFacet::new()
-    .with_backend(BlobBackend::Embedded, "http://localhost:9000")
-    .with_bucket("plexspaces");
-
-actor.attach_facet(Box::new(blob_facet), 200, serde_json::json!({})).await?;
-
-// In actor code
-let metadata = ctx.facet_service()
-    .get_facet::<BlobStorageFacet>("blob_storage")?
-    .upload("tenant-1", "ns-1", "file.txt", data)
-    .await?;
-```
+There is no blob facet. Actors reach blob storage through the blob service (gRPC `BlobService`, or the WIT `host-blob` interface for WASM actors); see [Object Store (Blob Store)](#object-store-blob-store).
 
 ### Testing
 
@@ -1912,11 +1686,11 @@ cargo test --package plexspaces-blob \
 Error enums that cross a service boundary carry a proto code (`BlobErrorCode`, `ProcessGroupErrorCode`; the channel crate does the same with `ChannelErrorCode`). `code()` is an exhaustive match, so a new variant must be given a code, and a service derives its gRPC status from the code, never from the wording of a message. There are no `From` impls from the error to the code.
 
 - **Blob** (`BlobError::code()`): `NotFound` 404 / `NOT_FOUND`, `InvalidInput` 400 / `INVALID_ARGUMENT`, `PayloadTooLarge` 413 / `RESOURCE_EXHAUSTED`, `Unauthenticated` 401 / `UNAUTHENTICATED`, `PermissionDenied` 403 / `PERMISSION_DENIED`, `Internal` 500 / `INTERNAL`. The one table in the blob crate (`BlobError::transport`) serves both the gRPC and the REST surface. Every backend failure (configuration, storage, repository, SQL, object store, IO, serialization) is `Internal`: the detail is logged at error level and the caller gets "Internal error". Rejected alternatives: the shared gateway table `http_status_of_code` (it maps `RESOURCE_EXHAUSTED` to 429, but an oversized payload is a 413) and one code per backend (it would expose the backend structure to callers).
-- **Process groups** (`ProcessGroupError::code()`, defined in `plexspaces-service-traits`, re-exported by `plexspaces-actor`; `validate_group_name` stays in the actor crate): `GroupNotFound` and `ActorNotInGroup` `NOT_FOUND`, `GroupAlreadyExists` `ALREADY_EXISTS`, `Storage` and `Serialization` `INTERNAL` (detail logged only), `PermissionDenied` `PERMISSION_DENIED`, `InvalidGroupName` `INVALID_ARGUMENT`, `ShuttingDown` `UNAVAILABLE`. `error_to_status` in the process group gRPC service matches on the code once; HTTP follows the shared `http_status_of_code` table (404, 409, 500, 403, 400, 503). See [Security](security.md#http-status-of-a-failed-grpc-call). The `ProcessGroupService` trait keeps its boxed error (`Box<dyn Error + Send + Sync>`) and the service returns a `ProcessGroupError` in it, so a caller that holds only the trait reads the code by downcasting: the channel backend treats `create_group` as idempotent only when `downcast_ref::<ProcessGroupError>()` gives `ProcessGroupErrorGroupAlreadyExists`. An untyped error, or a typed error of another code whose text happens to say "already exists", is a failure. Decision: the type moved to the lowest crate both the channel and the actor crates reach, with no new dependency. Rejected alternatives: matching the message text (a storage error can carry the same words), and a typed trait error (all eight methods return it, about 15 files; tracked as a follow-up).
+- **Process groups** (`ProcessGroupError::code()`, defined in `plexspaces-service-traits`, re-exported by `plexspaces-actor`; `validate_group_name` stays in the actor crate): `GroupNotFound` and `ActorNotInGroup` `NOT_FOUND`, `GroupAlreadyExists` `ALREADY_EXISTS`, `Storage` and `Serialization` `INTERNAL` (detail logged only), `PermissionDenied` `PERMISSION_DENIED`, `InvalidGroupName` `INVALID_ARGUMENT`, `ShuttingDown` `UNAVAILABLE`. `error_to_status` in the process group gRPC service matches on the code once; HTTP follows the shared `http_status_of_code` table (404, 409, 500, 403, 400, 503). See [Security](security.md#http-status-of-a-failed-grpc-call). The `ProcessGroupService` trait keeps its boxed error (`Box<dyn Error + Send + Sync>`) and the service returns a `ProcessGroupError` in it, so a caller that holds only the trait reads the code by downcasting: the channel backend treats `create_group` as idempotent only when `downcast_ref::<ProcessGroupError>()` gives `ProcessGroupErrorGroupAlreadyExists`. An untyped error, or a typed error of another code whose text happens to say "already exists", is a failure. Decision: the type lives in the lowest crate both the channel and the actor crates reach, with no new dependency. Rejected alternatives: matching the message text (a storage error can carry the same words), and a typed trait error (all eight methods return it, about 15 files; tracked as a follow-up).
 
 ## TupleSpace
 
-PlexSpaces TupleSpace is inspired by Linda memory model. WASM actors using the actor-world WIT call **`ts-write`** / **`ts-read`** / **`ts-take`** / **`ts-read-all`** with protobuf wire bytes using the shared `plexspaces.tuplespace.v1.WriteRequest` and `ReadRequest` models. The runtime decodes those bytes once at the host boundary and delegates to the same TupleSpace backend used by native code. See [WASM Deployment: TupleSpace (ts_write)](wasm-deployment.md#tuplespace-ts_write-for-wasm).
+PlexSpaces TupleSpace is inspired by Linda memory model. WASM actors using the actor-world WIT call **`ts-write`** / **`ts-read`** / **`ts-take`** / **`ts-read-all`** with protobuf wire bytes using the shared `plexspaces.tuplespace.v1.WriteRequest` and `ReadRequest` models. The runtime decodes those bytes once at the host boundary and delegates to the same TupleSpace backend used by native code. See [WASM Deployment: TupleSpace (ts_write)](wasm-deployment.md#tuplespace-hostts--host-ts-interface-for-wasm).
 
 For a comprehensive showcase of TupleSpace as a multi-agent coordination backbone (blackboard, task delegation, voting, veto protocol, barrier, and capability discovery), see the [multi_agent_coordination examples](../examples/typescript/apps/multi_agent_coordination/README.md) (TypeScript and Python).
 
@@ -1931,7 +1705,7 @@ tuplespace.write(Tuple::new(vec!["order", order_id, "pending"])).await?;
 #### Read (Non-Destructive)
 
 ```rust
-let tuple = tuplespace.read_if_exists(pattern).await?;
+let tuple = tuplespace.read(pattern).await?; // Option<Tuple>
 ```
 
 #### Take (Destructive)
@@ -1986,13 +1760,19 @@ See the [tuplespace README](../crates/tuplespace/README.md) for layouts and feat
 
 Single unified implementation for actor pools with checkout/checkin semantics and optional auto-scaling.
 
-- **Trait**: `ElasticPoolService` in `plexspaces-actor` defines the interface (create_pool, checkout, checkin, get_metrics, scale_to, scale_by, pause_scaling, resume_scaling, drain, delete_pool). Errors use `PoolServiceError`.
-- **Implementation**: `crates/elastic-pool` — `ElasticPool` holds workers and implements the pool logic; `PoolRegistry` implements `ElasticPoolService` and holds named `ElasticPool` instances for use via ServiceLocator.
+- **Status**: available on a node when `runtime.pools` defines a template (see [Installation](installation.md#worker-pools)); the `PoolService` gRPC (`crates/services/src/pool_service.rs`, [Services](services.md#poolservice)) serves remote clients, guests and embedded code use the host calls and the Rust SDK.
+- **Trait**: `ElasticPoolService` in `plexspaces-service-traits`; every method takes the caller's `RequestContext` (create_pool, checkout, checkin, get_metrics, scale_to, scale_by, pause_scaling, resume_scaling, drain, delete_pool, shutdown). One error type, `PoolServiceError` (proto `PoolServiceErrorCode`), including `InvalidCheckout`, `QuotaExceeded`, `PoolAlreadyExists` and `PoolBusy` (a delete with workers out).
+- **Implementation**: `crates/elastic-pool` — `ElasticPool` holds the workers and the pool logic; `PoolRegistry` implements `ElasticPoolService` for every scope of the node.
+- **Scoping (decisions)**: a pool is keyed by (tenant, namespace, name): two scopes can use the same name and never share a worker, counter or quota. Definitions are node-level templates (`runtime.pools`); a scope's pool is created on its first checkout of the template's name. Rejected: pools created under any name by whoever asks (a guest would choose behavior classes and sizes) and one shared pool per template (workers would be shared across tenants). `runtime.pool_quota` bounds one scope (pools, and workers as the sum of `max_size`); creation is serialized so the quota check and the insert are one step.
+- **Workers**: real actors. Each worker is spawned through the node's `ActorFactory` from `actor_config.actor_type` (a behavior class registered in the scope's behavior registry, for example a WASM application's actor) in the pool's tenant and namespace, and stopped on scale-down, unhealthy checkin, delete and forced delete. A pool whose workers cannot start is an error carrying the first failure; one that comes up smaller keeps working and the scaler retries.
+- **Checkout ownership**: a checkin must name the checkout id its worker was handed out under; unknown, already returned, idle and other workers' ids all answer `InvalidCheckout` (no information about other checkouts). An unhealthy checkin stops the worker and spawns a replacement. `delete` refuses while workers are checked out unless `force` (then the busy workers are stopped too); a refused delete leaves the pool registered.
 - **Scaling behavior**: `current_load = min(1.0, (busy + waiting) / total)` is a `0.0..=1.0` ratio, the same unit as `scaling_threshold` (default 0.8, scale up when strictly above) and `scale_down_threshold` (default 0.3, scale down when strictly below). Scaling is clamped to `min_size..=max_size` and to `ScalingPolicy` step bounds (`max_scale_step == 0` means 10). `ScalingPolicy.cooldown` (default 30s) gates repeated scaling in the same direction; `scaling_check_interval` (default 10s, minimum 10ms) and cooldown are converted from seconds plus nanos and negative values are rejected. `ElasticPool` is a clonable handle; the auto-scaler stops when the last handle drops or `delete` is awaited. `drain` waits on a signal (no polling) until all workers are checked in.
-- **ServiceLocator**: `get_elastic_pool_service` / `register_elastic_pool_service` (implemented in `plexspaces-services`). The node does not construct a `PoolRegistry` or register it, so `get_elastic_pool_service` returns `None` on a running node.
-- **SDK**: `ElasticPoolClient::from_service_locator(service_locator)` in the Rust SDK delegates to the registered service; no duplicate business logic.
-- **Proto**: `proto/plexspaces/v1/pool/pool.proto` defines PoolConfig, PoolMetrics, ActorHandle, and ElasticPoolError. PoolService gRPC can be added later for remote access.
-- **WASM host**: The actor-world WIT (`wit/plexspaces-actor/world.wit`) exposes `pool-checkout`, `pool-checkin`, and `pool-get-metrics`. SDKs wrap these with generated protobuf models such as `plexspaces.pool.v1.ActorHandle` and `PoolMetrics`. When the pool is not configured, checkout returns a typed actor error and apps can fall back to process group broadcast. See [Parameter sweep (migrating_merlin)](../examples/python/apps/migrating_merlin/README.md) and [WASM Deployment: Elastic pool](wasm-deployment.md#elastic-pool-wasm-host).
+- **ServiceLocator**: `get_elastic_pool_service` / `register_elastic_pool_service` (implemented in `plexspaces-services`); node initialization constructs the `PoolRegistry` over the node's actor factory from `runtime.pools` and `runtime.pool_quota` and registers it.
+- **SDK**: `ElasticPoolClient::from_service_locator(service_locator)` in the Rust SDK delegates to the registered service (every call takes the `RequestContext`); no duplicate business logic.
+- **Proto**: `proto/plexspaces/v1/pool/pool.proto` defines PoolConfig, PoolMetrics and ActorHandle; errors are `PoolServiceErrorCode` (`actors/types.proto`); the node config is `PoolTemplate`/`PoolQuotaConfig` in `release.proto`.
+- **Shutdown (decision)**: `ElasticPoolService::shutdown(timeout)` runs in the node's `applications` stage after the applications stop (they may hold checkouts and return them while stopping): it refuses new checkouts and creations, gives holders `timeout` (what is left of the grace period) to check in, then force-deletes every pool, so no worker outlives the node. The node gives holders the grace time left minus a 2 s reserve (`POOL_FORCE_STOP_RESERVE`), because the stage is cut off at the grace deadline and a force-stop started after it would never finish; rejected: a separate shutdown stage (changes the stage and budget model for one subsystem). Pools drain concurrently, so the grace is shared. Rejected: a locator hook (a second lifecycle mechanism next to the trait) and leaving workers to die with the process (a drain would not wait for in-flight checkouts).
+- **Roles and guest surface (decision)**: gRPC changes to a pool (create, scale, drain, delete, pause/resume) need a tenant admin; checkout, checkin and reads need a member. An explicit `create_pool` obeys the template rules and the scope quota; it needs no class allow-list because an admin may already spawn any registered class as an actor. Guests get no `pool-create` host call: pools come from templates, so a guest cannot choose worker counts. Rejected: guest create (needs its own quota and policy design) and members changing pools.
+- **WASM host**: The actor-world WIT (`wit/plexspaces-actor/world.wit`) exposes `pool-checkout`, `pool-checkin`, and `pool-get-metrics`. SDKs wrap these with generated protobuf models such as `plexspaces.pool.v1.ActorHandle` and `PoolMetrics`. A guest acts in its own tenant and namespace (the host passes its request context); a name without a template, a quota refusal or a failed worker start is a typed error and apps can fall back to process group broadcast. See [Parameter sweep (migrating_merlin)](../examples/python/apps/migrating_merlin/README.md) and [WASM Deployment: Elastic pool](wasm-deployment.md#elastic-pool-wasm-host).
 
 ## Leader-Worker and ShardGroup Placement
 
@@ -2023,7 +1803,29 @@ Leader-worker patterns use **existing building blocks** only; no dedicated sessi
 
 Data flow: CreateShardGroup `config.placement` → `shard_config.resource_requirements.placement` → scheduler (when used) → ScatterGather/MapShardGroup use `shard_actor_ids`.
 
-**Multi-node spawn**: When `placement.node_ids` lists multiple nodes (or `from_registry` returns multiple), `create_shard_group_internal` spawns each shard on the corresponding node: local shards via `ActorFactory::spawn_actor(ctx, &spec, facets)` (3-param, spec carries identity/namespace/config/labels), remote shards via `get_actor_service_client(node_id)` and gRPC `SpawnActor`. Integration test: `test_create_shard_group_multi_node_scatter_gather` (in-process two nodes, node2 on a local gRPC server, node1’s ObjectRegistry updated so node2 is discoverable) validates that CreateShardGroup with `node_ids: [node1, node2]` yields two shard actor IDs (one per node).
+**Multi-node spawn**: When `placement.node_ids` lists multiple nodes (or `from_registry` returns multiple), `create_shard_group_internal` spawns each shard on the corresponding node: local shards via `ActorFactory::spawn_actor(ctx, &spec, facets)` (3-param, spec carries identity/namespace/config/labels), remote shards via `ClientsManager::actor_service_client(node_id)` and gRPC `SpawnActor`. Integration test: `test_create_shard_group_multi_node_scatter_gather` (in-process two nodes, node2 on a local gRPC server, node1’s ObjectRegistry updated so node2 is discoverable) validates that CreateShardGroup with `node_ids: [node1, node2]` yields two shard actor IDs (one per node).
+
+### SendToShard: Key Routing and Load Balancing
+
+`SendToShard` delivers one message to one shard of a group, chosen one of two ways. A non-empty `partition_key` goes through the group's partitioner (`services/actor_service/partition/strategies.rs`: hash, consistent hash, range), so one key always reaches one shard. A `load_balancing` strategy (`ROUND_ROBIN`, `LEAST_LOADED`, `RANDOM`) goes through `TaskRouter::select_shard_actor` (`crates/scheduler`), for tasks that need no stable shard. Exactly one of the two must be set; both or neither is `INVALID_ARGUMENT`. The delivery after the choice (message handling, `wait_for_response`, metrics) is the same, and the group is looked up in the caller's tenant and namespace (`NOT_FOUND` otherwise; `FAILED_PRECONDITION` when the node has no task router or the group is not registered with it).
+
+- Round robin cycles through the members in group order, one counter per tenant, namespace and group.
+- Least loaded picks the member with the smallest mailbox depth (`ActorRegistry::queue_depth`, the messages queued and not yet taken by the actor) and the first member of the group on a tie.
+- Limit: a member on another node has no mailbox this node can read. It counts with the last depth set through `TaskRouter::update_actor_load`, else 0, so until a load is reported a remote member looks idle. Rejected: a depth probe over gRPC per request (a round trip on the routing path for a value that is stale when it arrives).
+- The router has no hash strategy: key routing belongs to the partitioners, and a second hash in the router would drift from them.
+
+### Scheduling Requests: Claims in the State Store
+
+`ScheduleActor` stores a request PENDING in the `SchedulingStateStore` (SQLite, or DynamoDB with the `ddb-backend` feature) and publishes it to the `scheduling:requests` channel. Every node runs a `BackgroundScheduler`; any number of them may run over one store, and each request is processed by exactly one.
+
+- **Claim**: `claim_request(ctx, request_id, claimant, lease)` turns a PENDING request (or a CLAIMED one whose claim lapsed) into CLAIMED, with `claimed_by` and `claim_expires_at`, in one conditional write (SQL: `UPDATE ... WHERE status = 'PENDING' OR (status = 'CLAIMED' AND claim_expires_at_ms < now)` and `rows_affected() == 1`; DynamoDB: a conditional `UpdateItem`). `Ok(true)` only for the caller that won; a request that is taken, finished or still held answers `Ok(false)`; a missing request, or one of another tenant or namespace, is `NotFound`. The lapse time comes from the injected `Clock` of the store, never from the database, so tests move a `ManualClock`.
+- **Sweep**: the worker queries `query_pending_requests` in the system scope (PENDING requests, plus CLAIMED ones whose claim lapsed, of every tenant) when it starts, every poll interval (5 s on a node) and on each message published to the channel. The message is only a wake-up; the store decides. Each request is then claimed and written in its own tenant and namespace.
+- **Outcome**: the winner selects a node and writes SCHEDULED or FAILED with `finish_request(ctx, request, claimant)`: one conditional write that only applies while the request is still CLAIMED by that claimant (SQL: `UPDATE ... WHERE status = 'CLAIMED' AND claimed_by = ?` with the tenant and namespace match; DynamoDB: a conditional `PutItem`), and that clears the claim fields. `Ok(false)` means the claim was lost (it lapsed and another scheduler took the request over): nothing is written, the scheduler logs a warning with the request, tenant, namespace and claimant, counts `plexspaces_scheduler_claim_lost_total`, and never retries. `update_request` on a request that does not exist is `NotFound` in both stores. A winner that fails before it writes (for example the capacity read fails) leaves its claim to lapse, and the request is taken again after the lease (60 s on a node). The lease has no renewal, so it must outlast one request's processing (one capacity read and one write).
+- **Crash recovery**: a scheduler that dies after claiming leaves a CLAIMED request; once the claim lapses, the next sweep of any scheduler claims it (like a visibility timeout). A stale scheduler that finishes after its claim lapsed cannot overwrite the new claimant's outcome: its `finish_request` matches no row and returns `Ok(false)`.
+- **Stop**: `stop()` lets the request in flight finish (its store update and its log line), skips the rest of the sweep and ends `start()`; `wait_stopped()` returns once the worker has ended, and node shutdown awaits it (under the shutdown budget of the quiesce stage) so the store is not closed under a write. The wait between sweeps is raced against the stop signal; a sweep never is, so nothing is aborted mid-request.
+- **Errors**: store operations return `SchedulingStoreError` (`NotFound`, `AlreadyExists`, `ScopeMismatch`, `InvalidRequest`, `Backend`; proto `SchedulingStoreError`). `ScheduleActor` maps `AlreadyExists` to gRPC `ALREADY_EXISTS` with the caller's own request id and everything else to `INTERNAL`.
+
+Rejected: lease renewal as the only guard (a worker that stalls anyway would still overwrite a newer outcome); a read-then-write claim check before the outcome write (a window between the two); a per-request lock key in the KV lock manager (a second system whose state must agree with the request row, and a lock that outlives the row's status); one lease per node (every node held its own key, so it coordinated nothing, and it needed a process-global registry and a heartbeat that could fail without stopping the worker); aborting the worker task on stop (it could cut a request between the store update and the log).
 
 ## Collective / Parallel Shard-Group APIs
 
@@ -2094,7 +1896,9 @@ for (const resp of result.shardResponses) { const payload = resp.payload; }
   the barrier succeeds, so a failed barrier can be retried with the same round. Coordinators
   passing the same explicit round (or 0 while that round is still the next one) run the same
   round and all succeed; a coordinator sending 0 after another's round completed gets the next.
-- **Empty `barrier_id`** is `INVALID_ARGUMENT`; a group without shards is `FAILED_PRECONDITION`.
+- **Empty `barrier_id`** is `INVALID_ARGUMENT`, as is one above 256 bytes; a group records at
+  most 1,000 barrier ids (a further new id is `RESOURCE_EXHAUSTED`); a group without shards is
+  `FAILED_PRECONDITION`.
 - **Bypasses facets.** Barrier messages are answered by the actor runtime before facet
   interception and are never journaled: they are control-plane markers, not state transitions.
   The ack is still counted in the actor's processed-message and latency metrics.
@@ -2124,12 +1928,12 @@ All stateless collective logic lives here, not in the service layer. The actor-s
 - `scatter_stats_from_results(shard_count, results)` — Compute `ScatterGatherStats` from parallel results
 - `shard_query_responses_from_results(results)` — Convert raw result tuples to `ShardQueryResponse` vec
 - `shard_group_config(group)` — Extract `DataParallelConfig` from `ShardGroup`
-- `resolve_timeout(timeout_ms)` — Convert optional `u64` milliseconds to `Duration` (defaults to `DEFAULT_SHARD_TIMEOUT_SECS`)
+- `resolve_timeout(timeout)` — Convert an optional proto `Duration` to a `std::time::Duration` clamped to `0..=MAX_SHARD_TIMEOUT_SECS` (3,600 s; `clamp_proto_timeout`), defaulting to `DEFAULT_SHARD_TIMEOUT_SECS`
 - `default_shard_timeout()` — Returns `Duration::from_secs(DEFAULT_SHARD_TIMEOUT_SECS)` (30 s)
 
 **Type alias**:
 ```rust
-pub type ParallelResult = (u32, String, Duration, bool, String, Option<Message>);
+pub type ParallelShardResult = (u32, String, Duration, bool, String, Option<Message>);
 // (shard_id, actor_id, latency, success, error, response)
 ```
 
@@ -2297,13 +2101,41 @@ sequenceDiagram
   limit is `InvalidDefinition` at save and when an execution starts or resumes, on SQL and
   DynamoDB alike. A map without `max_concurrency` runs `DEFAULT_MAP_CONCURRENCY` (64) items at
   once, not all of them
-- Task steps are run by a built-in simulator driven by the step's `action` config; invoking
-  actors from a task step and compensation (`on_error`) are not implemented
+- **Task steps call actors** through a `StepDispatcher`; compensation (`on_error`) is not
+  implemented (see "Task step dispatch" below)
+
+### Task step dispatch
+
+`WorkflowExecutor::new(storage, dispatcher)` holds an `Arc<dyn StepDispatcher>`
+(`crates/workflow/src/dispatch.rs`); the executor records the attempts and applies the retry
+policy, the dispatcher runs one attempt. The node builds the runner with `ActorStepDispatcher`
+over its `ActorService`.
+
+- **Config**: the step's `config` is a `TaskStepConfig` (proto): `actor` (canonical id),
+  `method`, `timeout_ms` (0 or absent: 30000). `TaskStepConfigExt::from_value` parses it; a
+  missing, empty or mistyped field is `StepDispatchError::InvalidStep`.
+- **Payload**: a `call` message with the JSON payload
+  `{"action": <method>, "input": <step input>, "idempotency_key": "<execution id>:<step id>"}`,
+  sent with the workflow's own `RequestContext`, so the call stays in its tenant and namespace.
+  The key is the same for every attempt and for a resumed run, so a handler can drop a
+  redelivery; delivery is at-least-once.
+- **Reply**: the JSON payload is the step output; a GenServer `error_reply` or a payload that is
+  not JSON is `StepFailed`.
+- **Retry classification**: `StepFailed` and `TargetUnavailable` (not found, unavailable,
+  timeout) are retried per the `RetryPolicy`; `InvalidStep` is not, and records one attempt. The
+  local ask reports a `tonic::Status`, classified by its code; an error that arrives as text
+  (a remote hop) is `StepFailed`.
+- **Tests** use `simulated::SimulatedStepDispatcher` (feature `test-support`): the `action`
+  simulation (`fail`, `flaky`, `generate`, `transform`, `multiply`).
+
+Rejected: calling an `ActorRef` from the executor (ties the crate to actor routing and cannot be
+tested without a node); building the payload from the raw `config` (an unrelated config key would
+reach the actor, and the wire shape would change with the config).
 
 ### Workflow Storage, Tenancy and Recovery
 
-`WorkflowStorage` is the single storage contract (20 required methods plus 4 provided
-convenience wrappers; `async_trait`). The executor, `WorkflowActor`, the `WorkflowService`, the
+`WorkflowStorage` is the single storage contract (21 required methods plus 4 provided
+convenience wrappers; `async_trait`). The executor, `WorkflowControlActor`, the `WorkflowService`, the
 dashboard and crash recovery hold an `Arc<dyn WorkflowStorage>`; SQLite/PostgreSQL
 (`SqlWorkflowStorage`) and DynamoDB (`DynamoDBWorkflowStorage`) are its two implementations.
 Details are in the [workflow crate README](../crates/workflow/README.md).
@@ -2461,10 +2293,13 @@ change of the proto are not readable.
     A refused write is `ConcurrentUpdate`, so a zombie executor cannot overwrite the CANCELLED
     row a resume closed or turn a CANCELLED execution into COMPLETED. This makes moot the
     difference in how a close treats the output column (SQL clears it, DynamoDB keeps it): a
-    closed row is never rewritten. Rejected: a guarded final-write trait method (the trait stays
-    at 20 required methods) and a read-then-write in the executor (not atomic). Behaviour change,
-    both backends: a finished execution can no longer be cancelled or given an output
-    afterwards (gRPC `CancelExecution`: `FAILED_PRECONDITION`).
+    closed row is never rewritten. The success path is `WorkflowStorage::complete_execution`
+    (output and COMPLETED in ONE statement on SQL, one conditional `UpdateItem` on DynamoDB, same
+    guard), so a crash cannot leave a RUNNING execution that already has its output. Rejected:
+    the two writes output then status (a crash between them) and a read-then-write in the
+    executor (not atomic). On both backends
+    a finished execution cannot be cancelled or given an output afterwards (gRPC
+    `CancelExecution`: `FAILED_PRECONDITION`).
   - *The loser stops.* An executor whose write is refused aborts its parallel/map tasks and
     returns `ConcurrentUpdate` without marking the execution FAILED; for
     `start_execution_with_heartbeat` the message names the execution id. A refused close in
@@ -2509,8 +2344,12 @@ the node holds one instance in a field next to its other stoppable tasks
   removes the entry and records the outcome, also when the task is aborted or panics. Two
   semaphores bound concurrency: `max_concurrent_runs` (started here) and `max_concurrent_resumes`
   (taken over), so recovery cannot starve starts or the other way round. A start at the limit is
-  `RunnerError::AtCapacity`, after `close()` `RunnerError::ShuttingDown` (typed errors of the
-  runner; rejected: a new `WorkflowError` kind, which needs a proto enum value).
+  `RunnerError::AtCapacity`, after `close()` `RunnerError::ShuttingDown`. Across a
+  `WorkflowError` boundary they are `WorkflowError::AtCapacity` (`WORKFLOW_ERROR_AT_CAPACITY`,
+  gRPC `RESOURCE_EXHAUSTED`) and `WorkflowError::ShuttingDown` (`WORKFLOW_ERROR_SHUTTING_DOWN`,
+  gRPC `UNAVAILABLE`); the service and the control actor use one conversion
+  (`RunnerError::into_workflow_error`). Rejected: folding both into `Execution` (a caller could
+  not tell a retryable refusal from a failed run).
 - **Heartbeat** is the executor's (`execute_from_state_with_heartbeat`); the runner never beats
   separately.
 - **Supervisor** (stale scan): every `scan_interval` (a sleep after each scan, jittered down by up
@@ -2559,7 +2398,7 @@ the node holds one instance in a field next to its other stoppable tasks
   with a dying heartbeat and the supervisor may resume it after the stale threshold. An
   execution that runs on another node is only marked CANCELLED; that node's run stops at its
   next version-checked write or heartbeat (not exercised against two real nodes).
-- **Resume** (`WorkflowRunner::resume`, used by `WorkflowActor`'s `Resume`; an execution owned by
+- **Resume** (`WorkflowRunner::resume`, used by `WorkflowControlActor`'s `resume`; an execution owned by
   another node is claimed first and counted like the scan's claim, one this node already owns is
   resumed without a claim and NOT counted against `max_resume_attempts`, a known limit: the
   unattended path, the stale scan, is bounded): refused when the
@@ -2585,14 +2424,14 @@ the node holds one instance in a field next to its other stoppable tasks
   (`drain_seconds`, bounded by the deadline), abort every live run, JOIN every run task, THEN
   `release_ownership` once per distinct scope of the runs that were live. Never before every task
   has ended. If the deadline passes mid-release the remaining scopes stay owned (peers take them
-  after the stale threshold, like after a crash); they are logged, returned in `StopReport` and
+  after the stale threshold, like after a crash); they are logged, returned in `RunnerStopReport` and
   counted as a timeout of the `applications` stage (no new stage label).
 - **Metrics** through the `RunnerMetrics` trait (the workflow crate has no metrics dependency;
   the node implements it), tenant/namespace labels bounded by `BoundedScopes`; see
   [Metrics](metrics.md#workflow-runner). **Health**: a non-critical readiness check.
-- **Delegation.** `WorkflowActor` start/cancel go through the runner (its `active_executions`
-  field, never filled, is gone; `WorkflowActor::new` takes a runner); `WorkflowServiceImpl`
-  `StartExecution`/`CancelExecution` too ([services](services.md#workflow-service)): a start
+- **Delegation.** `WorkflowControlActor` start/cancel go through the runner (it keeps no map of
+  running executions; `WorkflowControlActor::new` takes a runner); `WorkflowServiceImpl`
+  `StartExecution`/`CancelExecution` too ([services](services.md#workflowservice)): a start
   returns the id with the execution RUNNING instead of blocking until it ended.
 - **Known limits.** *Poison executions* are bounded by the stored resume-attempt counter (see
   "Workflow Storage, Tenancy and Recovery" above); a claim won but never resumed because the
@@ -2603,7 +2442,7 @@ the node holds one instance in a field next to its other stoppable tasks
 
 ## Object Registry Listings and Dashboard Visibility
 
-**Indexes edited in place; existing databases must be recreated.** The object-registry indexes were edited in place in `db/migrations` 002 and in the repository schema (DynamoDB `node_index` now also projects the object type and category so a discover that names a node is served by a query plus a batch get instead of a filtered scan), with no follow-up migrations: existing databases and tables must be recreated. See the [actor README](../crates/actor/README.md#object-registry).
+**Indexes edited in place; existing databases must be recreated.** The object-registry indexes were edited in place in `db/migrations` 002 and in the repository schema (DynamoDB `node_index` also projects the object type and category so a discover that names a node is served by a query plus a batch get instead of a filtered scan), with no follow-up migrations: existing databases and tables must be recreated. See the [actor README](../crates/actor/README.md#object-registry).
 
 **Namespace-filtered discovery.** `DiscoverOptions.namespaces` (and the repository's `DiscoverFilter.namespaces`) restricts a discover to the rows of the listed namespaces, in the storage query of every backend (SQLite `namespace IN (...)`, PostgreSQL `namespace = ANY($n)`, DynamoDB `#ns IN (...)` on the scan and node-index paths; the type index already pins one namespace and is left for a restriction that contains it). Decision: filter in the query, not after the read, so keyset paging, the `limit + 1` `has_more` probe and counts stay exact; rejected: re-fetching until a page fills, which makes pages approximate and a page boundary depend on other namespaces' rows. The field is `Option<Vec<String>>`: `None` filters nothing and `Some(empty)` matches no row, so every backend answers `discover` and `count` with an empty result without building a query (`DiscoverFilter::matches_no_namespace`, crate-private; the cursor is validated first, so a bad one is refused whatever the scope). The clause builders of the SQL backends and the scan plans of DynamoDB still translate the empty set to a condition no row satisfies (`1 = 0`, `= ANY(empty array)`, `attribute_not_exists(pk)`), so a path that skipped the early return fails closed instead of dropping the restriction; direct tests of those builders cover it. The DynamoDB tenant-wide restricted `Discover` is a filtered table scan; a per-namespace query on the type index would scale better and belongs with the backend work. A caller allowed no namespace therefore fails closed by construction and the gRPC service has no "read nothing" branch of its own; rejected: an empty `Vec` meaning "no filter", where one call site that forgot the special case would show a caller with an empty grant every namespace. The gRPC `Discover` and `ListObjectTypes` set it from the caller's grant when the request names no namespace, through `listable_namespaces(caller)` (one function returning the `DiscoverOptions.namespaces` shape; the set comes from `plexspaces_common::namespaces_grant_lists`, derived from the one grant rule; see [Security](security.md#namespace-authorization)). A page token carries only a key position, so one reused under another grant continues in that grant's own filtered view. The registry's point operations authorize only an object id that parses as a canonical actor id (`authorize_if_canonical`): registry ids are arbitrary strings such as `worker@host` and the registry keys by the context's namespace. The dashboard's application and object lists set it the same way (`GetApplications` and `GetObjects` pass `listable_namespaces(caller)`), and filter the other tenant-wide views in memory with `RequestContextExt::can_see_namespace` (the point rule as a boolean); see "Dashboard namespace visibility" below.
 
@@ -2613,29 +2452,46 @@ the node holds one instance in a field next to its other stoppable tasks
 - **A node without authentication serves everything.** Lists and metrics use the system scope; the point views (and the dashboard actor stop) act in the no-auth tenant `default`, because the stores are keyed by an exact tenant. The blob list, the presigned link and the HTTP download share one scope function, `blob_scope`.
 - **Registered namespace, not application name.** An application row is filtered and labelled by the namespace of its registry registration (`ApplicationInfo.namespace`, proto field 8; the application service registers every application under its own name and reports that name there), and its figures sum the series labelled with its tenant and that namespace. The summary and node dashboard count applications without reading live status.
 - **Service links** are for tenant administrators only (a node without authentication gives every caller that role); members get `PermissionDenied`.
+- **Service link changes are serialized and bounded.** An add or remove holds one lock from the catalog change to the end of the client rebuild, so two concurrent changes cannot register their clients out of order and leave one built from an older catalog (rejected: a version stamp the locator would have to check). A node holds at most 1000 links, a name is at most 255 bytes and a base URL at most 2048; replacing an existing link is always allowed.
 - **Metrics.** `MetricsVisibility` has three shapes (`All`, `Tenant`, `Namespaces { tenant, allowed }`), built by `of_caller` or `of_grant` from the one grant rule; `restrict` pins the tenant label, `filter_metrics`/`filter_text` apply the namespace set. `Namespaces` shows the tenant's user series (`plexspaces_user_`, no namespace label; the prefix is reserved for them) and hides any other namespace-less series of the tenant. A caller the layer did not authenticate sees everything (`All`). `GetMetrics`, the dashboard metric views and `/metrics` share it. Rejected alternative: each reader filtering on its own.
-- **Peers.** A read forwarded to another node is a delegated call (wildcard grant): point reads are authorized before forwarding; tenant-wide metric rows are filtered again by the forwarding node; the object listing asks the peer for one namespace at a time (at most 64, the grant cap) and merges the answers in registry order, so pages are exact (`remote_objects_page`). A peer failure reaches the caller as a fixed message, the detail goes to the log. Rejected alternative: forwarding the caller's grant.
+- **Peers.** A read forwarded to another node is a delegated call (wildcard grant): point reads are authorized before forwarding; tenant-wide metric rows are filtered again by the forwarding node; the object listing asks the peer for one namespace at a time (at most 64, the grant cap) and merges the answers in registry order, so pages are exact (`remote_objects`). A peer failure reaches the caller as a fixed message, the detail goes to the log. Rejected alternative: forwarding the caller's grant.
 - **No unrestricted contexts for caller work.** The remaining `new_without_auth` calls in the dashboard service carry a `// system-scope:` reason (node topology keyed by tenant only; status lookups for rows already admitted; call metadata for a peer).
 
 ## Paging
 
-Every list is keyset-paged; offset paging is not offered because it skips or repeats rows that
-change before the offset. The contract lives once in `plexspaces_common::paging`
-([crate README](../crates/common/README.md)); each storage defines only its own typed key
-(ordering columns plus tenant, namespace and id) and encodes it for the shared token codec.
+Every storage list is keyset-paged: a storage offers no offset paging because it skips or repeats
+rows that change before the offset. The dashboard listings and the gRPC lists that take a
+`PageRequest` (`offset`/`limit`) page in the service over a snapshot; they apply the same size
+rule through `plexspaces_common::page_window`. The contract lives once in
+`plexspaces_common::paging` ([crate README](../crates/common/README.md)); each storage defines
+only its own typed key (ordering columns plus tenant, namespace and id) and encodes it for the
+shared token codec.
 
 - **Request**: `page_size` and `page_token`; **response**: `next_page_token`. The empty token is
   the first page.
-- **Sizes**: `MAX_PAGE_SIZE` 1000, `DEFAULT_PAGE_SIZE` 100. A service clamps what a client sends
-  (0 or unset is the default, above the maximum is the maximum, negative is `INVALID_ARGUMENT`);
-  a storage rejects a limit of 0 or above the maximum instead of correcting it, because a
-  correcting storage hides a caller that forgot to bound its read. An HTTP query parameter or an
-  optional field takes the same rule through `requested_page_size(Option<i32>)` (unset is 0);
-  the blob list (`PageRequest.limit`), the dashboard `limit` query parameter, the tenant list,
-  the `/api/v1/nodes` and the auth list routes answer a negative or non-integer value with 400
-  (`INVALID_ARGUMENT` on gRPC). Not yet on this rule: the dashboard service `page_window`, the
-  user service `page_bounds` and the journal `PageWindow` (default 50), which still treat a
-  negative limit as unset.
+- **Sizes**: `MAX_PAGE_SIZE` 1000, `DEFAULT_PAGE_SIZE` 100. One rule for every list: an unset or
+  0 limit is 100, above 1000 is capped to 1000, and a negative limit or offset is
+  `INVALID_ARGUMENT` (HTTP 400). The rule applies at the service or HTTP boundary
+  (`clamp_page_size`, `page_window`); a storage checks only with `validate_storage_limit` and
+  rejects a limit of 0 or above the maximum instead of correcting it, because a correcting
+  storage hides a caller that forgot to bound its read (the journal applies the common rule
+  through `PageWindow::from_request`). An HTTP query parameter or an optional field takes the
+  rule through `requested_page_size(Option<i32>)` (unset is 0). It covers the blob list, the
+  dashboard service and its HTTP `limit`/`offset`, the user service, the journal,
+  `ListServiceLinks`, `ListConnectedNodes`, `NodeRegistry::list_nodes` (0 is the default, never
+  "all"; a caller that needs every node pages through `plexspaces_actor::list_all_nodes`, which
+  fails when the next page token does not advance or after 1000 pages, so a broken registry
+  cannot hold a caller in an endless read; a lookup miss on a node target runs this full listing
+  only for a target that reads like an address, `looks_like_node_address`, and only for the
+  system scope: a tenant context resolves a node target (`ClientsManager::application_service_client`
+  takes the caller's `RequestContext`; the WASM sender applies the same rule) only to a
+  registered full node, by id or registered address through `lookup_node`, never to a thin id,
+  never dials an unregistered address and never lists the cluster; rejected: listing the
+  cluster on every miss (a cluster read per probe) and an allow-list config (a second source
+  of truth next to the registry)), the
+  tenant list, `/api/v1/nodes` and the auth list routes. Decision: a negative value is an error, never "unset". Rejected
+  alternatives: per-endpoint defaults (50 for the journal, 1000 for service links) and silently
+  treating a negative value as unset (a client bug would read a different page than it asked for).
 - **Over-fetch**: a storage reads `limit + 1` rows; `Page::from_overfetch` keeps `limit` and
   sets `next` from the last kept row, so "is there more" costs no count query.
 - **Short page rule**: a page with fewer rows than the limit does not mean the end (a backend
@@ -2651,17 +2507,53 @@ change before the offset. The contract lives once in `plexspaces_common::paging`
   total of -1 (a client that ignores the convention shows a negative count). A `PageRequest`
   without a `limit` uses the default of 100 (maximum 1000), the same as `DEFAULT_PAGE_SIZE`.
 
+### Workflow control actor
+
+`WorkflowControlActor` (`plexspaces-workflow`) is the control plane of the engine for actors and
+WASM guests: any of them can `ask` it to start, query, cancel, signal or resume an execution
+without gRPC. Spawn it with `spawn_workflow_control(ctx, service_locator, name, runner)`, where
+`runner` is `node.workflow_runner()`; it is an ordinary GenServer-type actor, so a supervisor can
+restart it (the executions it started belong to the runner, so a restart loses none).
+
+- **Contract.** A `call` message whose JSON payload is the proto3 JSON of
+  `WorkflowControlRequest` (one member of `start`, `query`, `cancel`, `signal`, `resume`); the
+  reply is a `call` message with the proto3 JSON of `WorkflowControlReply` (`started`, `status`,
+  `cancelled`, `signalSent`, `resumed` or `failure`). Example: `{"start": {"definitionId":
+  "order", "definitionVersion": "1.0", "input": {"n": 7}}}` answers `{"started": {"executionId":
+  "01J..."}}`; `{"query": {"executionId": "01J..."}}` answers `{"status": {"status":
+  "EXECUTION_STATUS_COMPLETED", "output": {...}}}`. `start` and `resume` return while the run
+  proceeds; query for the result.
+- **Failures are replies.** Every error, a malformed payload included, is
+  `{"failure": {"code": "WORKFLOW_ERROR_NOT_FOUND", "message": "..."}}` with the typed
+  `WorkflowError` code (malformed JSON, an unknown field or a missing id is SERIALIZATION). A
+  bad request never crashes the actor. The codes are `WORKFLOW_ERROR_STORAGE`, `_SERIALIZATION`,
+  `_NOT_FOUND`, `_INVALID_DEFINITION`, `_EXECUTION`, `_CONCURRENT_UPDATE`, `_PERMISSION_DENIED`,
+  `_SHUTTING_DOWN` (the node stops; retry elsewhere) and `_AT_CAPACITY` (`max_concurrent_runs`
+  or `max_concurrent_resumes` reached; the message names the limit) and `_STORAGE_UNAVAILABLE`
+  (a transient backend condition, gRPC `UNAVAILABLE`; see "Storage error classes").
+- **Scope rule.** The actor works in the tenant and namespace of the `RequestContext` it was
+  spawned with. A request has no scope field and the codec refuses unknown fields, so a caller
+  cannot name another tenant: the control actor of tenant B answers NOT_FOUND for the executions
+  and definitions of tenant A.
+- **JSON codec.** `plexspaces_workflow::control_json` is a small hand-written proto3-JSON codec
+  (lowerCamelCase names, a oneof member as the only key, enums by name, defaults omitted).
+  Rejected: serde derives on the generated types (not proto3 JSON, and `prost_types::Value` has
+  no serde) and `pbjson` (new build step and dependencies for eleven messages).
+- **Rejected alternatives.** A controller the node spawns per tenant (needs a system-scope
+  behavior registry and a new `ServiceLocator` accessor); Rust-only serde message enums (unusable
+  from guests, errors as strings).
+
 ### Workflow storage lists
 
 `list_definition_versions`, `list_definitions`, `get_step_execution_history`,
 `list_executions_by_status` and `list_stale_executions` take a
-`PageRequest { limit, after }` (`crates/workflow/src/storage/paging.rs`) and return a
+`CursorPageRequest { limit, after }` (`crates/workflow/src/storage/paging.rs`) and return a
 `Page<T>`. The contract is on the trait (`workflow_storage.rs`) and the same for both backends.
 
 - **Orders, identical on both backends**, proven by the
   same conformance scenarios: versions by version in byte order; definitions by (id, version) in
   byte order (`COLLATE "C"` on PostgreSQL, in `ORDER BY` and in the comparison); steps by step
-  execution id (ULID; SQL switched from (start time, id) so the backends agree, and the resume
+  execution id (ULID, not (start time, id), so the backends agree, and the resume
   picks the reusable row by the HIGHEST ATTEMPT NUMBER, never by position, so a skewed clock
   cannot make an older attempt win); executions by (creation time, execution id) in ONE merged
   order across all statuses, also with a node or definition filter; stale executions by (last
@@ -2759,7 +2651,7 @@ change before the offset. The contract lives once in `plexspaces_common::paging`
 - **Callers.** `ResumeLog::load` reads the history 500 rows at a time and fails the resume with
   a `Storage` error naming the execution past 100,000 rows; any failing page fails the whole
   load (no partial log). The services take `page_size` / `page_token`, clamp with
-  `PageRequest::from_client` and return `next_page_token`. The latest version of
+  `CursorPageRequest::from_client` and return `next_page_token`. The latest version of
   a definition is found by reading every page of its versions and keeping the best (no dedicated
   storage method).
 
@@ -2825,6 +2717,9 @@ journal.replay_from(&ctx, actor_id, sequence_number).await?;
 - **DynamoDB limits**: items are at most 400 KB (larger records are `JournalError::Unsupported`), scope-wide statistics are unsupported, and a namespace purge reads the keys-only `scope_index` GSI (eight shards per table, eventually consistent) rather than scanning. Partition keys are `{tenant len}.{tenant}/{namespace len}.{namespace}/{actor id}`. Sort keys are `ENTRY#{sequence:020}` / `EVENT#{sequence:020}`; the reminders GSI is sparse and sharded into eight buckets by actor id. Full key design: `crates/journaling/src/storage/ddb/mod.rs`.
 - **Schema**: SQLite applies `db/migrations/sqlite` itself when the store connects; PostgreSQL expects the node to have applied `db/migrations/postgres`; DynamoDB creates its tables on first use.
 - **Tenant isolation**: every method takes the caller's `RequestContext` first; tenant and namespace scope all data (SQL: leading `tenant_id, namespace` columns in every key and index; DynamoDB: scoped partition key). An empty tenant is rejected. `query_due_reminders` is the only scope-less call (the node-wide dispatcher scan); returned registrations carry `tenant_id`/`namespace`. The reminder dispatcher leases a due reminder with `claim_due_reminder` and advances it with `update_reminder_if_matches` / `unregister_reminder_if_matches`, all compare-and-set on the stored fire time in milliseconds (see ReminderFacet).
+- **Newest event sequence**: `last_event_sequence(ctx, actor)` is one indexed `MAX(sequence)` (or a one-row reverse query on DynamoDB), never a scan: the history call also computes timestamps and scans the whole log on SQL, which a guest must not be able to trigger in a loop.
+- **Facet attach scope**: the facet container injects `_tenant_id` and `_namespace` into a facet's attach config. The facets that call tenant-scoped services (durability, reminder, timer, execution trace) refuse the attach without a non-empty tenant and a present namespace (`TenantScope::required`, the rule `plexspaces_facet::capabilities::attach_scope` already applied to the capability facets), instead of failing at the first storage call. Facets that only label metrics with the scope (virtual actor, schema validation) keep an empty scope, because a builder may attach them before the actor has a tenant. Rejected: one strict rule for all (the metrics-only facets would refuse a harmless build-then-spawn flow).
+- **Event truncation**: `truncate_events_to(ctx, actor, sequence)` deletes one actor's `actor_events` through a sequence (inclusive) and returns the count; journal entries and checkpoints stay (`truncate_to` is the entries counterpart, a different log, so a selector argument on it would let a wrong value delete the facet's journal). Sequences are assigned after the newest remaining event, so truncating through the newest event lets its sequence be assigned again; the guest `journal-compact` call therefore always keeps the newest event (see [Durability](durability.md#guest-event-log-and-side-effects-host-durability)).
 - **Purge**: `purge_actor(ctx, id)` removes all four kinds of state for one actor; `purge_namespace(ctx)` removes exactly the context's tenant and namespace by equality.
 
 ### Journaling and Replay Flow
@@ -2957,6 +2852,29 @@ graph TD
 
 **Decision: `ApplicationManager::register(ctx, app)` binds a native application to the tenant of the caller's `RequestContext`.** `SpecApplication::bind_tenant` (called from `prepare_registration`) stamps the verified tenant when the spec names none, accepts a spec that names the same tenant and refuses another one with `ApplicationError::ConfigError` (both tenants named, nothing registered). The application's actor spawns, its shutdown context and the spawn specs use `SpecApplication::tenant_id()` (the bound tenant, else the spec's); the spec itself is not rewritten. Rejected: overriding a mismatching spec silently (hides the mismatch), trusting the spec (a caller could deploy into a tenant it is not), a new `as_any_mut` trait method (interior `OnceLock` instead, like `WasmApplication`'s tenant). The WASM path (`set_tenant_namespace`) is unchanged. The binding happens AFTER the duplicate-registration check, so a registration that fails because the name is taken leaves the application instance unbound (a refused tenant mismatch in the spec leaves it unbound too). Rejected: binding first and documenting that a refused instance stays bound. See [Security](security.md#tenant-rules).
 
+### Application identity
+
+**Decision: an application is its `application_id`.** The manager's table has one key, (tenant, `application_id`); `DeployApplicationRequest` has no `name`, and the manager has no alias lookup by name (`ApplicationInfo.application_id` carries the name the application was registered under, which is the id). The WASM module name and version derive from `application_id` and the request's `version`. The deploy refuses a duplicate id (`ALREADY_EXISTS`) before it compiles the module, and an internal failure of the module deploy or the registration answers with a fixed text while the cause is logged. Rejected: a second key by name, or an optional display name (two identities to keep equal, one to forget). See [Security](security.md#namespaces-confine-api-callers-and-deployed-code).
+
+**Decision: undeploy cleans up before it removes the table entry, and a failed unregister can be retried.** `unregister` moves the entry to `Stopping` under the table lock (the claim), runs the cleanup, removes the registry row and only then removes the entry. A guard settles the state unless the unregister completed, so a failed or dropped (cancelled) call never leaves the entry in `Stopping`: once the cleanup began, a failed cleanup, a failed registry removal or a dropped call leaves the application `Failed` with `CleanupFailed` (not restartable, unregister allowed). Rejected: restoring the previous state (a half-cleaned application would look startable), and removing the entry first (a concurrent deploy of the same id is wiped by the cleanup and a failed cleanup cannot be retried).
+
+**Decision: the `ServiceLocator` owns ONE `BehaviorRegistry`, and a spec child whose class nobody registered fails the application start naming the class.** The registry is created with the locator, so every application registers into the same table whatever the order of their starts. Rejected: a per-application behavior factory (`with_behavior_factory`, removed: a spawn would need a prebuilt behavior, and `Actor` sits above `service-traits`), a registry created by the first registrant (a creation race that loses classes), skipping an unregistered child (the application would run without actors its spec declares), and a proto flag that lets native applications skip.
+
+**Decision: `CreateShardGroup` reserves its (tenant, namespace, group id) key before it spawns any shard.** The reservation (`groups_being_created`, released on drop, also when the call is cancelled) refuses a second create of the same key with `ABORTED` ("already being created": a retry can succeed once the other create ends) and is taken before the existence check, so a create that already registered its group is always seen. Rejected: checking existence only at registration (two concurrent creates would both spawn their shards before either registered the group).
+
+**Decision: `CreateShardGroup` refusals carry their gRPC code end to end.** An invalid request (missing config, `shard_count` 0 or above `MAX_SHARD_COUNT`, too many `placement.node_ids`, empty group id or actor type, a placement outside this node's cluster) is `INVALID_ARGUMENT`; a registry placement over no nodes, or over a cluster larger than the placement bound, is `FAILED_PRECONDITION` (the request is valid, the cluster is not in the state it needs); a group that already exists is `ALREADY_EXISTS`; a group being stopped is `FAILED_PRECONDITION`. The errors are raised as `tonic::Status` inside the boxed error chain, so `shard_group_status` passes them through and only unclassified failures become `INTERNAL`. Rejected: `ALREADY_EXISTS` for the in-flight collision too (a client treating it as "done" would assume a group that may still fail to be created) and an error enum mapped at the edge (a second place that must list every variant for the same result).
+
+### Links and monitors across nodes
+
+**Decision: the origin authorizes and records, the peer applies only its half.** Operands must be in the caller's own namespace and are checked at the origin before any hop. The remote half of a link or unlink travels on the internal `PeerLinkActor` / `PeerUnlinkActor` RPCs (system-only, internal or delegated node call: only another node reaches them, a user token never does); the receiver (`link_from_peer`, `unlink_from_peer`) applies its local half under the delegated tenant of the call (an empty tenant is refused) and never calls back. The origin undoes only the half its own call created when the peer refuses, and refuses a concurrent link or unlink of the same pair with a per-pair in-flight guard (`ABORTED`, retryable). An actor has at most `MAX_LINKS_PER_ACTOR` (1,000) links. `NotifyActorDown` accepts a link EXIT only with a local link and a monitor DOWN only for a monitor this node issued (a bounded table the origin records before it makes the remote call, consumed once; the watcher must be a registered local actor). The sender's monitor-reference counter is unique across actors and purged when the actor stops. Rejected: letting the peer's `link` call the origin back (two crossing calls and a deadlock with the guard), a flag on the user-facing RPC (a tenant could set it), and trusting any authenticated peer to signal exits and downs. Rationale and limits in [Security: Link, monitor, unlink, demonitor](security.md#link-monitor-unlink-demonitor).
+
+### Current limitations
+
+- **Registry rows stamped in the own namespace.** An object registration whose `object_id` is a canonical actor id of an allowed extra namespace passes `authorize_if_canonical` (the grant covers it), but the row is stamped in the caller's own namespace, not in the namespace the id names.
+- **Virtual-actor reactivation after a class owner change.** When the application that owned a behavior class is undeployed and another application claims the class in the same scope, reactivating a passivated virtual actor of the old application runs the new owner's code over the old state. It is confined to one scope; no other tenant or namespace is reached.
+- **Shard groups are node-local.** `list_shard_groups` and `delete_shard_group` work on the group table of this node; `delete_shard_group` stops each shard actor of this node through the local actor factory and each shard of another node through that node's `DeleteActor` (the mechanism a failed create uses); a shard that cannot be stopped is logged and the group is removed anyway.
+- **Actor quota is per node.** `node.actor_quota` caps the actors one tenant has registered on a node ([Security](security.md#actor-quota)); a shard group placed on several nodes is checked by each node for its own shards, so there is no cluster-wide total.
+
 ### Application shutdown
 
 **Decision: every stop drains, and there is no per-application shutdown strategy.** Stopping an application (undeploy, node shutdown) stops its supervision tree, and each actor first closes its mailbox, handles what is already queued (up to 5 s, see [Eviction and passivation drain the victim first](#actors)) and only then terminates. `ApplicationSpec` has no `shutdown_strategy` and the node has no `ShutdownStrategy` enum or YAML key `shutdown_strategy`: a field that selected "immediate" would not be honoured, and a mode that skipped the drain would contradict the guarantee that a graceful stop never drops queued mail. Dropping work on purpose is still available per child through the supervisor's `ShutdownSpec::BrutalKill`. A release YAML that still carries `shutdown_strategy` fails to load with an "unknown field" error.
@@ -2970,7 +2888,7 @@ graph TD
 | `shutdown.global_timeout_seconds` (`ShutdownConfig`) | release YAML | 30 | Hard bound of the whole shutdown. |
 | `shutdown.grace_period_seconds` | release YAML | 25 | One budget for stopping the applications, counted from the start of that stage and capped by the global bound. |
 | `shutdown.grpc_drain_timeout_seconds` | release YAML | 10 | Cap on waiting for in-flight requests after NOT_SERVING; ends as soon as none are in flight (see [In-flight requests](#in-flight-requests-and-the-drain)). |
-| `shutdown_timeout_seconds` (`ApplicationSpec.shutdown_timeout`) | application entry in the release YAML (`app-config.toml` for WASM applications) | unset | Own limit of that application. Unset or 0 means no own limit: it gets what is left of the grace period. A larger value than the grace period is capped by it. |
+| `shutdown_timeout_seconds` (`ApplicationSpec.shutdown_timeout`) | application entry in the release YAML (`app-config.toml` for WASM applications) | unset | Own limit of that application, for node shutdown and for undeploy alike (recorded at registration, whether the application is listed in the release or deployed through the API). Unset or 0 means no own limit: it gets what is left of the grace period (undeploy: the node's grace period). A larger value than the grace period is capped by it; a value above 3600 s is cut to 3600 s (`MAX_SHUTDOWN_TIMEOUT_SECONDS`); a negative one counts as unset. |
 
 A missing `shutdown:` block, a missing key and a literal 0 all mean the default. The release loader rejects `grace_period_seconds` or `grpc_drain_timeout_seconds` above `global_timeout_seconds` and any value above 3600, naming the key. Lowering `global_timeout_seconds` below the default grace (25) therefore needs `grace_period_seconds` lowered with it. The defaults overlap on purpose (10 + 25 > 30): a drain that finds nothing in flight ends at once. A deliberate `drain + grace > global` and a grace period or application limit below 10 s are legal and logged as warnings at startup. `Node::shutdown(timeout)` uses `timeout` instead of `global_timeout_seconds` and lowers grace and drain to it.
 
@@ -2982,13 +2900,26 @@ A missing `shutdown:` block, a missing key and a literal 0 all mean the default.
 | 3 | `applications` | FIRST abort, join and release the node's workflow runs (`WorkflowRunner::stop_and_release`, inside the grace budget; scopes left unreleased count as a stage timeout), THEN stop the release's applications in reverse order, then every other running application (named from the manager's running keys), dependents before the applications they depend on ([Application dependencies](#application-dependencies)) | `grace`, capped by global minus the teardown reserve |
 | 4 | `teardown` | unregister this node, close channels, log the final state | global |
 
-**Decision: the last 2 s of the global bound are reserved for the teardown.** `TEARDOWN_RESERVE` (`shutdown_budget.rs`) is `min(2 s, global / 4)`: stages 2 and 3 end that much before the bound, so an application that hangs until its limit cannot take the time that unregistering the node and closing the channels need (before, a hung application used the whole bound, the node stayed registered and peers read it as crashed until the heartbeat timeout). A small bound keeps most of its time for the applications and a zero bound has no reserve. Stages 0 and 1 keep the global deadline: they run before any slow work and cannot be cut short, so a hang there abandons the sequence (`result="forced"`, the node stays registered). Rejected: a fixed teardown timeout added on top of the bound (`Node::shutdown(timeout)` would exceed its caller's bound). A grace period above `global - reserve` is legal and warned about at startup.
+**Decision: the last 2 s of the global bound are reserved for the teardown.** `TEARDOWN_RESERVE` (`shutdown_budget.rs`) is `min(2 s, global / 4)`: stages 2 and 3 end that much before the bound, so an application that hangs until its limit cannot take the time that unregistering the node and closing the channels need (a node that used the whole bound would stay registered and peers would read it as crashed until the heartbeat timeout). A small bound keeps most of its time for the applications and a zero bound has no reserve. Stages 0 and 1 keep the global deadline: they run before any slow work and cannot be cut short, so a hang there abandons the sequence (`result="forced"`, the node stays registered). Rejected: a fixed teardown timeout added on top of the bound (`Node::shutdown(timeout)` would exceed its caller's bound). A grace period above `global - reserve` is legal and warned about at startup.
 
 **Decision: an explicit zero bound is zero, a huge bound is clamped.** `Node::shutdown(Duration::ZERO)` allows nothing to wait (every stage is cut, applications are named as not stopped, `forced`), while a configured `0` means the default (a YAML file that leaves a key out does not ask for no time). A bound that `tokio::time::Instant` cannot add (`Duration::MAX`) is clamped to one year (`MAX_GLOBAL_BOUND`) instead of panicking.
 
-**Decision: quiesce stops the listener with axum's graceful shutdown, after NOT_SERVING.** `signal_server_shutdown` completes the future given to `axum::serve(..).with_graceful_shutdown(..)` (and to `serve_tls`), so the port stops accepting once health says NOT_SERVING; connections already open, and the requests in them, run on while the drain stage waits for them through the in-flight counter. The serve future itself is dropped when the whole sequence ends, which bounds axum's wait for connections that never close (streams) by the global bound; the process exit takes those connections with it. A signal does not close the listener by itself: it starts the sequence and quiesce does the rest. Rejected: closing the listener on the signal (the port closes before NOT_SERVING is published) and never closing it before the end (a draining node keeps accepting connections it will abort). The per-connection cost of axum's graceful mode is one watch registration; nothing is added per request.
+**Decision: quiesce stops the listener with the accept loop's graceful shutdown, after NOT_SERVING.** `signal_server_shutdown` completes the stop future of `http_serve::serve_connections` (hyper-util `GracefulShutdown`), so the port stops accepting once health says NOT_SERVING; connections already open, and the requests in them, run on while the drain stage waits for them through the in-flight counter. The serve future itself is dropped when the whole sequence ends, which bounds the wait for connections that never close (streams) by the global bound; dropping it aborts the connection tasks (a `JoinSet` of the accept loop), test `dropping_the_server_ends_connections_that_would_never_finish`. A signal does not close the listener by itself: it starts the sequence and quiesce does the rest. Rejected: closing the listener on the signal (the port closes before NOT_SERVING is published) and never closing it before the end (a draining node keeps accepting connections it will abort). The per-connection cost of the graceful mode is one watch registration; nothing is added per request.
 
-Applications are stopped one after another. Each gets the smaller of its own limit and what is left of the grace period; an application that finishes early returns its time. One that exceeds its limit is abandoned and marked `Failed`, the next still stops. Applications reached after the grace period ended are not stopped; they are logged by name and returned as failures in the error (`name: not stopped, the grace period ended`). If the global bound passes (in `prepare`, `quiesce` or `teardown`, or at once for a zero bound), the node logs **one** summary (`stage`, `budget_ms`, `unfinished_applications`), skips the remaining stages (the node is not unregistered; peers drop it by heartbeat timeout like a crashed node) and returns an error that lists the unfinished applications. Whatever is still running is abandoned: there is no force-kill. Applications that the release config does not list are planned like the listed ones: after them, newest registered first, each in the tenant that registered it (`ApplicationManagerImpl::running_application_keys`, a read-only list of `(tenant, name)`), each with no limit of its own (the rest of the grace period), and each named in the failure when the grace period ends before it is reached. Rejected alternatives: a fixed timeout per application, which let N slow applications run N times as long as the node's bound; and one `stop_running` call for the unlisted applications, which gave each the same duration and could report a cut-off pass only as a whole.
+Applications are stopped one after another. Each gets the smaller of its own limit and what is left of the grace period; an application that finishes early returns its time. One that exceeds its limit is abandoned and marked `Failed`, the next still stops. Applications reached after the grace period ended are not stopped; they are logged by name and returned as failures in the error (`name: not stopped, the grace period ended`). If the global bound passes (in `prepare`, `quiesce` or `teardown`, or at once for a zero bound), the node logs **one** summary (`stage`, `budget_ms`, `unfinished_applications`), skips the remaining stages (the node is not unregistered; peers drop it by heartbeat timeout like a crashed node) and returns an error that lists the unfinished applications. Whatever is still running is abandoned: there is no force-kill. Applications that the release config does not list are planned like the listed ones: after them, newest registered first, each in the tenant that registered it (`ApplicationManagerImpl::running_application_keys`, a read-only list of `(tenant, name)`), each with the limit it declared at registration (`ApplicationManagerImpl::declared_shutdown_timeout`, the same value undeploy uses; none declared means the rest of the grace period), and each named in the failure when the grace period ends before it is reached. Rejected alternatives: a fixed timeout per application, which let N slow applications run N times as long as the node's bound; and one `stop_running` call for the unlisted applications, which gave each the same duration and could report a cut-off pass only as a whole.
+
+**Decision: one deadline flows from the caller down to the actors; no application, undeploy or node-shutdown caller adds a time constant of its own.** The limit a caller declares (the node's shutdown, undeploy, or the manager's cleanup after a failed start) is a hard upper bound: the manager keeps `force_stop_allowance(limit)` (a fifth of the limit, at most 5 s: 5 s of a 60 s limit, 2 s of 10 s, 20 ms of 100 ms; zero stays zero) for the application's own force-stop and hands `Application::stop(limit)` the rest, the graceful budget `limit - allowance`, which the application meets itself: it is turned into ONE deadline (counted from the call, so waiting for the application's own lock is part of it) that `Supervisor::shutdown_by(deadline)` shares over the whole tree. Each child waits for the smaller of its own shutdown timeout (unset: the supervisor's default, `MAX_GRACEFUL_STOP`, 40 s) and the time left to the deadline; child supervisors stop one after another on the same deadline, so N hung subtrees cost the limit once, not N times. A child still running at its deadline is force-stopped: its task is aborted and the registry teardown runs (unregistration, DOWN to monitors, EXIT to links), whatever the graceful budget was. The stop runs in a task the supervisor owns, so a caller that is cancelled or times out leaves every child stopped or force-stopped, never half-stopped. A stop task that panics (a fault in the supervisor or in registry teardown; an actor's own `terminate` panic is contained by the actor's teardown task and is not one) makes `shutdown_by` return `SupervisorError::ShutdownTaskFailed` once every other child is stopped; the first failure wins and a child supervisor's failure reaches the root. The error names a typed cause (`StopTaskFailure::{Panicked, Cancelled, SupervisorBusy}`, the last for a child supervisor still locked at its deadline) and has its own proto code `SUPERVISOR_ERROR_SHUTDOWN_TASK_FAILED`; it never carries the panic payload, which may hold a tenant's text. Rejected: logging it and returning `Ok`, which reported a failed stop as a clean one. The manager cancels the stop at the declared limit, so the application's force-stop (milliseconds) has the allowance after its graceful deadline, and an application that ignores its limit is cancelled at the limit and ends `Failed` (as with a Kubernetes termination grace period), never `Stopping`; the whole stop never takes longer than the declared limit. `WasmApplication` and `SpecApplication` pass the deadline to their root supervisor; the direct-stop fallback of `WasmApplication` only covers actors outside the tree and splits what is left equally (`per_actor_budget`, recomputed before each actor). Every limit is cut to `MAX_SHUTDOWN_TIMEOUT_SECONDS` (3600 s, `bounded_shutdown_limit`) before it is added to a clock, and a declared child or application timeout is converted by one function (`shutdown_limit`): negative or invalid is a configuration error (a child spec with one is refused by `add_child`), zero stays a brutal kill, larger values are clamped. Undeploy resolves its limit as the request's `timeout` if positive, else the application's declared `shutdown_timeout` (`ApplicationSettings.shutdown_timeout`, recorded at registration), else the node's configured grace period (`grace_period_seconds`), which the node hands to `ApplicationServiceImpl::new` when it builds the service; node shutdown uses the same declared value (`ApplicationManagerImpl::declared_shutdown_timeout`), so the two cannot disagree. Deliberate time constants that remain, each for a path without a caller limit: `FAILED_START_CLEANUP_TIMEOUT` (10 s, the `stop()` after a failed start: nobody is waiting with a limit), `ROLLBACK_STOP_TIMEOUT` (30 s per application) and `ROLLBACK_TOTAL_TIMEOUT` (60 s in all; each stop's limit is what the total leaves, capped by `ROLLBACK_STOP_TIMEOUT`, and its allowance lies inside that limit, so the total holds) for the rollback of a failed start, and `SHARD_STOP_TIMEOUT` (10 s, stopping shard actors of a group the service creates). The cleanup after a failed start is bounded by `FAILED_START_CLEANUP_TIMEOUT` as a whole and hands the application `FAILED_START_CLEANUP_TIMEOUT - force_stop_allowance` (8 s). Rejected: constants per layer, which could exceed or waste the limit the caller chose; a cancel at `limit + 5 s` after the application's graceful deadline (the real bound would be the declared limit plus 5 s, and an application that ignored its limit was left in an ambiguous `Stopping`); a `ServiceLocator` accessor for the grace period and a `NodeConfig` proto field (a new member or contract for one number the node already owns); reading the node-shutdown limit from the release spec (API-deployed applications are not in it).
+
+**Decision: a `SpecApplication` runs its spec tree under a real `Supervisor`.** The root supervisor takes the spec's strategy and restart limits; each worker child is a supervisor child spec built from the proto `ChildSpec` (restart policy, backoff, shutdown timeout, facets) whose start function builds the unstarted actor through `ActorFactoryImpl::build_actor_from_spec` (the same scope, capacity, behavior-class and mailbox rules as a spawn, defined once) without its facets, so a restart rebuilds the child from its registered class. The supervisor is the only place that attaches a spec's facets (first start and every restart); a start function that attached them too would attach them twice on a restart. A `role: "supervisor"` child is a child `Supervisor` with its own strategy, restart policy and shutdown timeout; it is linked to its parent when added, so a nested supervisor whose budget is spent is restarted by the parent or escalates further up, and its events are forwarded to the parent (the spec has no field to filter them). A built actor whose id differs from the supervised child's id is refused: the registry entry and the supervision entry would otherwise name different actors. Only workers have actor ids in the application's spawned list. The tenant cap is checked once, in the build step; its refusal reaches `add_child` as `ActorLimitReached` (RESOURCE_EXHAUSTED) and stays typed; a failed or dropped start leaves the started children where `stop` finds them: a nested supervisor is attached to its parent while still empty and filled afterwards, so what starts below it belongs to the tree and the root's stop reaches it. `stop` shuts the tree down by the shared deadline (`LifecycleReport.tree_shutdown`) and then stops what the tree left through the actor factory, treating an actor that is already gone as stopped. A child that outlives the deadline is force-stopped by the tree, so a stop ends by the limit with nothing left running; the factory backstop runs only when the tree did not stop cleanly (after a clean tree stop a per-actor factory stop of an already-gone virtual actor could outlast the deadline the tree used up). A child with a `virtual_actor` facet runs eagerly under the supervisor, which owns its lifetime: every child's name-to-class definition is registered with the virtual actor manager at start, as for WASM applications, but lazy activation and idle passivation do not apply, so `activation_strategy: lazy` is refused with a `ConfigError`. Supervised children (spec and WASM alike) skip the actor factory's post-build steps (the facet manager's facet store and the Created/Starting/Activated lifecycle events): one shared start path in the supervisor would be the fix, and it is not built. The application reports `Unhealthy` once a child is gone for good (restart budget spent or replacement failed). `Supervisor::stop_tree` stops workers and child supervisors newest first across both kinds, so a spec `[sup(db), worker(api)]` stops `api` before `db`. A failed start leaves the tree where `stop` finds it, so the manager's rollback stops what started. Rejected: spawning the children through the actor factory without a supervisor (the spec's strategy, restart policy and shutdown timeout were silently ignored, a crashed child stayed down and the tree shutdown never ran); flattening nested supervisors into the root (ignores their own strategy and shutdown order); a `build` method on the `ActorFactory` trait (ten implementers for one caller).
+
+**Decision: a supervisor stops its children one at a time, retries a replacement that fails to start inside the restart budget, latches a lost child where it happens and refuses duplicate children.** Children stop newest first across workers and child supervisors, each bounded by its own shutdown timeout and the shared deadline, so a child outlives the ones started after it that may depend on it; a stop task runs per child so a panic fails that child only. A replacement that cannot be started is another failure charged to the restart budget (the OTP model): the supervisor retries after the child's backoff (at least 100 ms) outside the restart turn and, once the budget is spent, emits `MaxRestartsExceeded` and escalates, instead of dropping the child at the first failed start. `Supervisor::failure()` is a watch set by the supervisor that loses a child for good and by every ancestor, so `SpecApplication::health_check` reads it directly and never depends on the bounded event channel. `add_child` and `add_supervisor_child` refuse an identity already supervised (`ConfigError`) and refuse any child once shutdown has begun, because either would run unowned. `remove_supervisor_child` waits for the nested supervisor up to its own shutdown deadline and reports `SupervisorBusy` instead of skipping the stop. Rejected: stopping a run of workers in parallel batches (adjacent dependent workers stop together) and reaping a child at its first failed restart (one transient start failure removed it for good).
+
+**Decision: both application kinds build their tree with one assembly (`tree_assembly.rs`) and the manager fails an application whose tree lost a child for good.** `TreeAssembly` creates the root and nested supervisors, adds workers and nested supervisors in declaration order, records started actor ids as they start and maps refusals (`ActorLimitReached` stays typed); the only per-kind part is `WorkerSpecs::worker_spec`, how one declared worker becomes a supervisor child spec (`SpecApplication`: build from the behavior class; `WasmApplication`: build the WASM actor from the module). `WasmApplication` therefore supports nested `role: "supervisor"` children and the same up-front checks as a spec application (unique identities, depth and child limits from the node's `SupervisionLimits`, declared facet types the node provides). `Application::tree_failure()` (default `None`) returns the root supervisor's failure latch; the manager watches it while the application is `Running` and ends it `Failed` with `FailureCause::TreeFailed` (a stop that began first wins). A failed child supervisor is rebuilt from its declared specs by its parent (`rebuild_subtree`) before the failure escalates. What the manager does then is the application's `ApplicationSpec.restart_policy` (`max_restarts` within a sliding `window`, `backoff` between stop and start; window and backoff default to 60 s and 1 s, at most 3600 s, whole seconds, validated at registration): with budget left it stops the application and the applications running on it, waits the backoff and starts them together, dependencies first (a restart is taken from the budget before it begins, so two losses cannot both use the last slot; a stop that fails leaves the application `Failed` and starts nothing; the wait between stop and start ends with the node's shutdown, and an application waiting for its restart carries a pending marker that a stop, an unregister or a start of it clears, so none of those is followed by a start nobody asked for; a start that fails after the stop is retried inside the same budget after a doubling wait (`backoff` times 2 per failed start, at most 60 s) and ends `Failed` (`TreeFailed`) when no budget slot is left); without a policy or budget it marks the application `Failed` (`TreeFailed`, not restartable by hand) until it is redeployed. The stop of a restart uses the application's own `shutdown_timeout`, else 30 s (`TREE_RESTART_STOP_TIMEOUT`: no caller supplies a limit). The same three keys are read from the release YAML (`restart_policy:`) and from the WASM `app-config.toml` (`[restart_policy]`, see [wasm-deployment](wasm-deployment.md)). Rejected: restarting only the failed subtree inside the application (the tree already does that with its own budgets), and a fixed built-in budget (not configurable). A failed actor stop is "already gone" by the typed `ActorRegistryError::ActorNotFound`, never by message text. Rejected: a second copy of the tree code in `WasmApplication` (two copies diverge: one lacks nested supervisors and shape checks); a trait member per kind for building the whole tree (the two differ in one step).
+
+**Decision: a child whose declared facet cannot be created or attached fails, the whole tree shape is checked before anything starts, and a group restart stops healthy siblings gracefully.** `create_facets_from_proto` fails on the first facet that cannot be built and the supervisor detaches the facets already attached, so `add_child`/`start_child` return `SupervisorError::FacetFailed` (proto `SUPERVISOR_ERROR_FACET_FAILED`) and a replacement that cannot get its facets is another charged failure; a child never runs without a facet its spec declared. A deploy first runs `validate_tree_shape` (unique identities, depth and child count within `node.supervision_limits`, iterative so a hostile nesting cannot overflow the stack), then the static spec validation, then `validate_declared_facets` against the node's facet registry, so a deploy naming an unknown facet type fails before any child starts. Supervisor ids are typed (`ActorId`) and a nested supervisor holds its parent weakly, so a dropped tree is freed. In one-for-all/rest-for-one the failed child is already gone and is only retired, but every healthy sibling is stopped through its own shutdown path within its own timeout (terminate hooks, mailbox drain) before it is started again, as a supervisor shutdown does. A virtual-actor definition the manager refuses fails the deploy instead of only logging.
+
+**Decision: building and spawning an actor fails with a typed `ActorFactoryError`.** `ActorFactory::spawn_actor`, `stop_actor` and `activate_virtual_actor` return `ClassNotRegistered`, `LimitReached`, `ScopeViolation`, `NotFound` or `Other` (service-traits) instead of a boxed error, so no caller classifies by downcasting or by message text. The supervisor start function carries the kind through `ActorError` to `SupervisorError::ActorLimitReached` (proto `SUPERVISOR_ERROR_CHILD_START_FAILED`) and `ActorClassNotRegistered` (proto `SUPERVISOR_ERROR_CLASS_NOT_REGISTERED`), on a first start and on a restart (the restart event carries a fixed reason). A deploy answers RESOURCE_EXHAUSTED for the cap and INVALID_ARGUMENT (`ApplicationError::ConfigError` naming the child and the class) for a class nobody registered; the actor service answers RESOURCE_EXHAUSTED, FAILED_PRECONDITION, PERMISSION_DENIED and NOT_FOUND for the other kinds and hides the text of `Other`. The tenant cap is checked once, inside the build step, so a cap race does not surface as a generic spawn failure. Rejected: downcasting the boxed error at each call site (a hidden contract that breaks when a layer wraps the error).
+**Decision: a group restart's retire phase has one shared deadline, a backoff wait ends with the shutdown, and the reference `add_child` returns follows restarts.** The stop of the old generation of a one-for-all/rest-for-one restart runs within one `RETIRE_PHASE_TIMEOUT` (15 s) however many members it has: with only a per-member bound, N members with stuck teardowns held the restart turn (and every other failure of that supervisor) for N times 10 s. Each restart also records how long it held the turn (`plexspaces_supervisor_restart_turn_seconds`, [metrics](metrics.md)). A restart waiting out its exponential backoff, or the delay before retrying a failed replacement, selects on the supervisor's shutdown signal (a `watch` the stop sets, also read by `add_child`, before the start and again under the children lock after it, to refuse late children: a child whose start outlasts a shutdown is stopped, not left unowned), so a one-hour backoff neither delays the stop nor keeps the tree alive. `add_child` returns a registry-routed `ActorRef`, not one bound to the first mailbox: a restart replaces the mailbox, and a bound reference would accept messages into a dead one; in-memory mail queued at the crash is lost, durable mail is redelivered. A tree that fails to initialize returns its own error variant (limit, config, spawn) with the child named in the text, not a generic startup failure that hides the variant the deploy answer is chosen from; a leftover tree from a failed start is stopped when a new root is installed, and actors still running after the deadline are reported as one entry with their count. `list_worker_node_ids` (Rust SDK) reads every registry page with the caller's page size, and its spawn call carries the caller's tenant and namespace as gRPC metadata (`scoped_request`) so the peer authorizes the spawn against the real caller. `SupervisorEvent`s are delivered only inside one application's tree (`subscribe_supervisor_events`, one tenant); no service forwards them across applications or tenants, because their reasons can carry a crashed actor's text.
 
 **Decision: `Node::shutdown` runs once, in a task the node owns.** A signal and a programmatic call both end in `shutdown_once`: the first starts the sequence in a spawned task (a second task supervises it, so a panic is stored as an error for every caller), and every caller, the first included, only waits on a `watch` channel (`ShutdownState`: not started, running, done) for the stored result. Cancelling a caller (a dropped gRPC handler, the CLI's timeout) therefore never cancels, repeats or skips a stage. Rejected: running the sequence as the initializer of a `OnceCell` (the first caller's cancellation dropped the sequence in the middle of a stage and the next caller re-ran it from stage 0) and a mutex around it (callers queue behind it, a panic poisons it). Cost: one watch-channel send and one task per node lifetime, nothing per request. Metrics: `plexspaces_node_shutdown_stage_duration_seconds{stage}`, `plexspaces_node_shutdown_stage_timeouts_total{stage}` (the stage was cut off by its deadline, the drain reached its cap with requests still in flight, or an application used its limit or was not reached; a stage that only finished at its deadline is not counted) and `plexspaces_node_shutdown_total{result}` (`completed`: all stages ran, even when an application failed; `forced`: the global bound ended it); see [Metrics](metrics.md). Read-only accessors for a process that hosts the node: `Node::configured_shutdown_timeout()` (the normalized global bound) and `Node::shutdown_result()` (`None` until the shutdown finished).
 
@@ -3004,7 +2935,7 @@ Rejected alternatives: (1) a fixed 200 ms pause after spawning `start` (the prev
 
 #### In-flight requests and the drain
 
-**Decision: one atomic counter, fed by one layer on the final router, counting handlers.** `PlexSpacesHealthReporter::in_flight_requests()` is an `InFlightRequests` (`crates/actor/src/health/service/in_flight.rs`): an atomic count with a guard (`begin()`), woken to waiters when it reaches zero. `Node::start` wraps the final axum router with `count_in_flight_requests` (`crates/node/src/node/in_flight_layer.rs`). That router already carries the gRPC services (behind the authentication guard), the HTTP routes and CORS on the single port, so one outermost layer sees every request, and it costs two atomic operations per request and no lock (axum's `from_fn` boxes one future per request, as the authentication layer does). The same count is the queue depth readiness input (`total_queue_depth`, `queue_depth_threshold`) that no code drove before. Ordering: `begin()` is a `Relaxed` add (the count publishes no data), the guard's drop is one `Release` subtraction and the drain reads with `Acquire`; `notify_waiters` takes no lock while nobody waits, so a request costs two atomics and an `Arc` clone and nothing else. Rejected: reporting the count to the reporter per request (a write lock and a possible publish per request, plus a second counter to keep equal; that API, `update_in_flight_requests`, and `InFlightRequests::replace` were removed as dead).
+**Decision: one atomic counter, fed by one layer on the final router, counting handlers.** `PlexSpacesHealthReporter::in_flight_requests()` is an `InFlightRequests` (`crates/actor/src/health/service/in_flight.rs`): an atomic count with a guard (`begin()`), woken to waiters when it reaches zero. `Node::start` wraps the final axum router with `count_in_flight_requests` (`crates/node/src/node/in_flight_layer.rs`). That router already carries the gRPC services (behind the authentication guard), the HTTP routes and CORS on the single port, so one outermost layer sees every request, and it costs two atomic operations per request and no lock (axum's `from_fn` boxes one future per request, as the authentication layer does). The same count is the queue depth readiness input (`total_queue_depth`, `queue_depth_threshold`). Ordering: `begin()` is a `Relaxed` add (the count publishes no data), the guard's drop is one `Release` subtraction and the drain reads with `Acquire`; `notify_waiters` takes no lock while nobody waits, so a request costs two atomics and an `Arc` clone and nothing else. Rejected: reporting the count to the reporter per request (a write lock and a possible publish per request, plus a second counter to keep equal; the reporter has no such API).
 
 **What counts: a request is in flight while its handler runs, not while its response body is sent.** The guard lives in the future that produces the response, and a cancelled or failed request drops it. Long-lived streams therefore never hold the drain, and no method list has to be kept in step: a server-streaming or bidirectional gRPC handler returns its response stream as soon as it is set up (`Health/Watch`, `ActorService/StreamMessages`, `NodeService/StreamConnectedNodes`, `BlobService/DownloadBlob`, the other `returns (stream ...)` methods), a WebSocket upgrade (`ws_routes`) answers `101` before its socket task starts, there is no SSE route, and no proto method is client-streaming. The source of truth is therefore the shape of the handlers, not a table; a new client-streaming method would count while it reads its input. The cost: a large unary response still being written when the drain ends is not waited for. The authentication layer keeps its own list of streaming methods for a different purpose (ending a stream at its token's expiry, `grpc_auth.rs`). Rejected: counting until the body ends with an exclusion list of streaming methods (a body wrapper per request, and an unlisted new streaming method would hold every shutdown for the full drain cap).
 
@@ -3023,6 +2954,7 @@ Rejected alternatives: (1) a fixed 200 ms pause after spawning `start` (the prev
 `ApplicationSpec.dependencies` names applications of the same tenant that must run before the application. `ApplicationManagerImpl` (`crates/application/src/application_manager/dependencies.rs`, ordering in `dependency_graph.rs`) honours them for every start and stop, so deploys through the service, the node's release auto-start and shutdown obey one rule. Applications are keyed by `(tenant, name)` and a dependency name is resolved inside the dependent's tenant: another tenant's application of that name never satisfies it, is never started for it and is never stopped by its cascade.
 
 - **Start.** `start(ctx, name)` and the batch call `start_many(targets)` walk the dependencies depth first from the requested applications and get a start order, dependencies first, ties in declaration order. The requested applications are split into dependency groups (see "Dependency groups" below) and every group is validated before it starts: a dependency cycle is `ApplicationError::DependencyCycle(path)` (the path names the cycle, for example `b -> c -> b`), a name that is not registered for the tenant is `MissingDependency { application, dependency }`; the group with the problem starts nothing and the healthy groups start. Dependencies that already run are left alone; dependencies that are registered but not running (`Created`, `Stopped` or `Failed`) are started. A start may begin from `Created` and `Stopped`, and from `Failed` only after a start that failed with a successful cleanup (see "Why an application is Failed"); it is refused from `Running`, `Starting` and `Stopping` (`InvalidState`) and from any other `Failed` (`NotRestartable { cause }`). So a rollback is a real rollback and a cascade-stopped dependent or an undeployed dependency can start again. The applications start one at a time; a dependent starts only after each of its dependencies is `Running` (its `start()` returned `Ok`, within the application's start timeout). The claim that moves an application to `Starting` re-checks its dependencies under the table lock, so a dependency stopped by a concurrent call after planning fails the dependent with `DependencyFailed` naming the dependency and its state.
+- **Unregister.** `unregister` is refused with `InvalidState { state, expected: Stopped }` while the application is `Running`, `Starting` or `Stopping` (typed, so a gRPC caller gets the invalid-state code and not a generic failure); `Created`, `Stopped` and `Failed` may be unregistered.
 - **`start_many` versus `start`.** `start_many` returns a `StartReport` with one typed outcome per application (`Started`, `SkippedRunning`, `Failed(cause)`, `RolledBack`, `RollbackFailed(reason)`, `NotAttempted(InvalidGroup | GroupFailed | ShuttingDown)`), grouped by dependency group; it skips a target that is already `Running` (it counts as satisfied) and waits, like for a dependency, for a target another batch is starting. A single `start` keeps returning its own error (`StartReport::into_single_result`) and refuses a running application (`InvalidState`).
 - **Start timeout.** `ApplicationSpec.start_timeout` (release YAML `start_timeout_seconds`) limits one start; unset or 0 means `DEFAULT_START_TIMEOUT` (60 s); a negative value or one above `MAX_START_TIMEOUT` (3600 s) is a `ConfigError` when the application is registered. It applies to every start, plain starts included. When a start fails or times out the manager calls a best-effort `stop()` of that application (at most 10 s, its result only logged) so nothing the half-finished start created leaks, then marks it `Failed`; applications must accept `stop()` after a failed `start()`. The WASM `app-config.toml` reads `start_timeout_seconds` too (it reads no `shutdown_timeout`).
 - **Batches are owned by the manager.** `start`, `start_many` and `stop` run their whole batch (plan, dependencies, rollback or cascade) in a task spawned by the manager; the caller awaits the result. A caller that is dropped or times out neither leaves a half-started batch nor skips the rollback or the cascade, and a panic in the task (an application panicking in `start()`) is returned as an error and leaves the application `Failed`. The same pattern as `Node::shutdown`.
@@ -3033,7 +2965,7 @@ Rejected alternatives: (1) a fixed 200 ms pause after spawning `start` (the prev
 - **Release auto-start** passes the enabled, registered `auto_start` applications of the release to one `start_many`. All-or-nothing applies to each dependency group, not to the batch: a dependency cycle, a missing dependency or a failing application affects only its group (the group starts nothing or is rolled back), and every other group starts. Each failure is logged with the failing application and its cause; the node keeps booting. An application that is already running counts as satisfied. A registered dependency that is not `auto_start` is started because something needs it. Rejected alternative: starting the applications one by one in release order and logging each failure (it ignores dependencies and lets an application run against one that failed). The `release_spec` read guard is held only while the batch is collected, not while it starts.
 - **Apps-directory loader (WASM).** `deploy_all_from_directory` works in two phases: it registers every application found (`ApplicationServiceImpl::register_wasm_deployment`, same validation and registration as the deploy RPC but no start), then starts all of them in one `start_many` (`start_registered`), the path release auto-start uses. The order of the directory does not matter. An application that fails to register takes only its dependency group out of the start set (`NotAttempted`, with the registration failure as the reason); a cycle or missing dependency does the same for its group; every other group starts. The run returns a per-application `LoaderReport` (no dropped list), counts each outcome in `plexspaces_node_wasm_apps_loader_apps_total{tenant_id,namespace,outcome}` and, when applications are not running, makes the node report degraded health (see "Loader partial failure"). A second run is idempotent: an application that is already registered is a start candidate (a running one is `SkippedRunning`), not skipped silently and not registered twice. `app-config.toml` reads `dependencies = [...]`, and the file saved for API deployments keeps them.
 
-**Decision: ordering lives in the manager, not in the node's release loop.** Applications deployed through the API, auto-started from a release and stopped at shutdown then share one rule and one implementation. Rejected: ordering in the node only (a deploy through the service would bypass it) and the former name-keyed dependency controller (never wired, ignored tenants; its logic and tests were ported to manager calls in `application_manager/tests/dependencies.rs`).
+**Decision: ordering lives in the manager, not in the node's release loop.** Applications deployed through the API, auto-started from a release and stopped at shutdown then share one rule and one implementation. Rejected: ordering in the node only (a deploy through the service would bypass it) and a separate name-keyed dependency controller (it would sit beside the manager and ignore tenants; the dependency tests drive the manager calls directly, in `application_manager/tests/dependencies.rs`).
 
 **Decision: one depth-first walk, iterative, generic over the item type** (`post_order`): along "depends on" it gives the start order and finds cycles, along "is depended on by" the stop order. It visits roots and edges in the order given, so the result is deterministic and follows the caller's preference, touches only the applications reachable from the request (Kahn's algorithm over the whole table would touch every tenant's applications and gives an arbitrary order among independent ones), and uses no recursion, so a long chain cannot exhaust the stack. A cycle among running applications cannot occur (a start refuses it); should the stop walk meet one, it logs it and stops in the given order, because shutdown must always make progress.
 
@@ -3051,7 +2983,7 @@ Rejected alternatives: (1) a fixed 200 ms pause after spawning `start` (the prev
 
 **Decision: the start and stop claims check the graph under the table lock** (dependencies `Running` for a start, no live dependent for a stop), and a start that finds a dependency `Starting` waits for it. Rejected: aborting and rolling back because a concurrent batch won the claim of a shared dependency (a spurious failure of two healthy batches), and trusting the plan (it is stale the moment the lock is released). Cost: the stop check scans the table, linear per stop and quadratic over a shutdown of N applications; a per-application dependent counter was rejected because every transition of every dependent would have to maintain it.
 
-**Decision: one accessor, `Application::settings() -> ApplicationSettings<'_>`**, a small borrowed struct (`dependencies`, `start_timeout`) built from the `ApplicationSpec` by `SpecApplication` and `WasmApplication` (an application without a spec returns the default: no dependencies, the default start limit). The manager reads it once at registration into its table (like `version`), so planning never waits for an application's own lock. A new setting is a field of the struct, not a new method on every implementation. Rejected: a trait method per setting, and the manager downcasting to the two concrete types, or a second registration argument (every registration path would have to pass what the application already knows).
+**Decision: one accessor, `Application::settings() -> ApplicationSettings<'_>`**, a small borrowed struct (`dependencies`, `start_timeout`, `shutdown_timeout`, `restart_policy`) built from the `ApplicationSpec` by `SpecApplication` and `WasmApplication` (an application without a spec returns the default: no dependencies, the default start limit, no own stop limit). The manager reads it once at registration into its table (like `version`), so planning never waits for an application's own lock. A new setting is a field of the struct, not a new method on every implementation. Rejected: a trait method per setting, and the manager downcasting to the two concrete types, or a second registration argument (every registration path would have to pass what the application already knows).
 
 Cost: planning is one pass under the table's read lock, linear in the applications reachable from the request (a stop builds the reverse index of the running applications, linear in the table); nothing runs on a request path and no lock is held across an `await`.
 
@@ -3061,7 +2993,7 @@ Cost: planning is one pass under the table's read lock, linear in the applicatio
 
 #### Why an application is Failed
 
-`FailureCause` is recorded with the state: `StartFailed` (the start failed or timed out and the cleanup `stop()` succeeded: restartable), `CleanupFailed` (the cleanup failed or timed out), `StopFailed`, `Abandoned` (a panic in the application or its task). Only `StartFailed` is started again by itself, also as a dependency; any other cause returns `NotRestartable { application, cause }` (as the cause inside `StartAborted` for a dependency). A waiter that finds a dependency it was waiting for `Failed` gets `DependencyFailed` and never retries the start itself.
+`FailureCause` is recorded with the state: `StartFailed` (the start failed or timed out and the cleanup `stop()` succeeded: restartable), `CleanupFailed` (the cleanup failed or timed out), `StopFailed`, `Abandoned` (a panic in the application or its task), `TreeFailed` (the supervision tree of a running application lost a child for good and no restart budget was left). Only `StartFailed` is started again by itself, also as a dependency; any other cause returns `NotRestartable { application, cause }` (as the cause inside `StartAborted` for a dependency). A waiter that finds a dependency it was waiting for `Failed` gets `DependencyFailed` and never retries the start itself.
 
 #### Shutdown interaction
 
@@ -3069,7 +3001,7 @@ Once `request_shutdown` is called the claim of a start fails with `ShuttingDown`
 
 #### Other bounds and gaps
 
-- The application's own lock is part of the start and stop bound (`timeout_at` covers acquiring it). During a start the lock is held up to the start timeout (at most 3600 s): `health_check` and `with_application` of THAT application wait for it, the table and other applications do not.
+- The application's own lock is part of the start and stop bound (`timeout_at` covers acquiring it). During a start the lock is held up to the start timeout (at most 3600 s): `with_application` of THAT application waits for it, the table and other applications do not. `health_check` is bounded at 5 s, lock wait included, and answers Unhealthy on expiry: a probe that hangs must not hold the lock and fail a later stop of a live application.
 - A panic inside the batch code (not only inside an application) still rolls back what the panicking group started. `start_many` then returns the partial `StartReport`: the groups that finished, the panicking group's applications as `RolledBack`/`RollbackFailed`, and `abnormal` set to a description (the applications of later groups have no entry). A single `start` turns `abnormal` into `ApplicationError::Other`. The in-flight batch counter is released whatever happens. The batch runs in two tasks for this: the group task and the owned task that rolls back after a `JoinError`; the finished groups live in state shared between them.
 - A running application that was not requested joins no group (two requested applications sharing a running dependency are separate groups, and an invalid group does not list it); ordering still lists it, as a leaf, so the report says it was already running.
 - Time bound of a whole batch: the groups are started one after the other, so the worst case is the SUM over groups of n x (start limit + 10 s cleanup) + 60 s of rollback each, not the figure of one group. Consequence, stated on purpose: a slow or failing group delays the groups after it, including those of other tenants (head-of-line blocking at boot or deploy). Rejected: starting independent groups concurrently (failure order and logs would depend on scheduling).
@@ -3082,7 +3014,7 @@ The apps-directory loader never fails the directory for one application. It repo
 
 #### Deploy status codes and request validation
 
-A failed start returns one gRPC code through one mapping (`start_error_status`), whatever the deploy path: a dependency cycle, a missing dependency or an invalid setting is `INVALID_ARGUMENT`; a dependency that is not running, an application that may not be started again or one in the wrong state is `FAILED_PRECONDITION`; a node that is shutting down is `UNAVAILABLE`; a timeout is `DEADLINE_EXCEEDED`; an unknown application is `NOT_FOUND`; the rest is `INTERNAL`. A failed batch (`StartAborted`) takes the code of its cause and names the failing application in the message. `ApplicationError::code()` is the application's proto code and has none of these distinctions, so it is not reused. `DeployApplication` also validates `dependencies` (at most 64 valid application names of at most 128 bytes) before the module is deployed. In `app-config.toml` a `dependencies` that is not an array of strings, or a `start_timeout_seconds` that is not a non-negative integer, is a load error naming the application and the key, not a silently dropped value.
+A failed start returns one gRPC code through one mapping (`start_error_status`), whatever the deploy path: a dependency cycle, a missing dependency or an invalid setting is `INVALID_ARGUMENT`; a dependency that is not running, an application that may not be started again or one in the wrong state is `FAILED_PRECONDITION`; a node that is shutting down is `UNAVAILABLE`; a timeout is `DEADLINE_EXCEEDED`; an unknown application is `NOT_FOUND`; a name that is already registered is `ALREADY_EXISTS`; a child refused by the tenant's actor cap is `RESOURCE_EXHAUSTED`; the rest is `INTERNAL`. A failed batch (`StartAborted`) takes the code of its cause and names the failing application in the message. `ApplicationError::code()` is the application's proto code and has none of these distinctions, so it is not reused. `DeployApplication` also validates `dependencies` (at most 64 valid application names of at most 128 bytes) before the module is deployed. In `app-config.toml` a `dependencies` that is not an array of strings, or a `start_timeout_seconds` that is not a non-negative integer, is a load error naming the application and the key, not a silently dropped value.
 
 #### Start timeout validation
 
@@ -3163,6 +3095,20 @@ message AskReplyRequest {
 }
 ```
 
+### HTTP deploy routes
+
+The HTTP deploy routes (`crates/node/src/http_routes/deploy_routes.rs`) accept a zip of a module, its `app-config.toml` and static files. Decisions:
+
+- **Decompressed cap = upload limit (200 MiB).** An archive that is accepted at all can at most be stored uncompressed. Deflate reaches about 1000:1, so a larger cap let one upload demand hundreds of MiB per request. Rejected: a 500 MiB cap, above anything a legitimate application needs.
+- **The cap is charged with the bytes actually inflated, never the declared sizes.** The zip crate does not stop inflating at the declared size, so a header that understates its entry would let every entry inflate to the per-entry limit while the running total stayed near zero (`static_files` keeps every buffer). Each read stops one byte past the remaining budget; the declared size is still checked first as an early exit. Unused entries are never inflated, but their names are still checked for traversal. Rejected: trusting the declared sizes and bounding only each entry (memory = entries x per-entry limit).
+- **Entry buffers are allocated up front** by `entry_buffer_capacity` (declared size plus one, never above the remaining budget plus one): an honest header costs one exact allocation and a lying one is capped before it grows. Held memory is the cap plus allocator slack, not the cap alone. Rejected: a growing `Vec::new()`, whose doubling retained up to twice the bytes charged.
+- **Entry count is checked from the central directory** (`MAX_ZIP_ENTRIES`) before any entry is read, because every entry costs a header parse and a name allocation even when never inflated. Rejected: counting while iterating.
+- **`app-config.toml` has the 1 MiB limit of `load_app_spec_file`**, so one file is accepted or refused alike on every deploy path; a declared size over it is refused before anything is inflated. Rejected: the 200 MiB cap plus a size check after inflating, which parsed and held up to 200 MiB of TOML.
+- **At most 4 deploys past the upload at once** (`MAX_CONCURRENT_DEPLOY_UNPACKS`): each holds its zip plus its unpacked files, so the limit bounds that memory; a request that finds no free slot is answered `503` with `Retry-After` immediately instead of queuing behind long inflates. The permit is an owned one kept until the whole deploy ends (`hold_slot_while`), because the unpacked buffers live through registration and the deploy call. Rejected: a `tower` limit layer (the features are not enabled for this crate), a limiter field on `DeployRouteState`, and moving the permit into the unpack closure (it freed the slot while the buffers were still held).
+- **One `ApplicationServiceImpl` per node**, shared by the gRPC server and these routes, so the per-tenant metric-label bound counts every transport. Rejected: a second instance for HTTP (doubles the bound and a construction site).
+- **Authorization comes from the gRPC policy table** through the shared gate (`policy_gate`), so the HTTP and gRPC entry points cannot drift. Rejected: a hard-coded `is_admin` test in the routes.
+- **Static mounts are claimed atomically** (`claim_static_mount`): the conflict check and the insert share one write lock, so two tenants deploying the same id at once cannot both pass; the read-only check before the files are written only fails early.
+
 ### HTTP Request Handling
 
 **AskReply Requests**:
@@ -3170,7 +3116,7 @@ message AskReplyRequest {
 2. For `GET`, convert query parameters to a JSON payload
 3. For `POST` and `PUT`, pass the request body through as payload
 4. Set `message.uri_path` and `message.uri_method` from the HTTP request
-5. Call `actor_ref.ask(message, timeout)`
+5. Call `actor_ref.ask(&ctx, message, timeout)`
 6. Return the actor reply in the HTTP response
 
 **SendMessage Requests**:
@@ -3178,7 +3124,7 @@ message AskReplyRequest {
 2. Extract the request body as payload
 3. Preserve HTTP headers and query parameters as message metadata
 4. Set `message.uri_path` and `message.uri_method` from the HTTP request
-5. Call `actor_ref.tell(message)`
+5. Call `actor_ref.tell(&ctx, message)`
 6. Return acknowledgement immediately
 
 The endpoint determines semantics directly. There is no HTTP-level `invocation` switch and no `GET` route for `SendMessage`.
@@ -3195,13 +3141,15 @@ The endpoint determines semantics directly. There is no HTTP-level `invocation` 
 ```rust
 actor_registry.register_actor(
     &ctx,                         // carries tenant_id + namespace
-    actor_id,
-    message_sender,
-    "counter".to_string(),        // actor_type
-    config,
-    instance,
-    behavior_kind,
-).await;
+    ActorRegistrationParams {
+        actor_id,
+        sender: message_sender,
+        actor_type: "counter".to_string(),
+        config,
+        instance,
+        behavior_kind,
+    },
+).await?;
 ```
 
 ### Path and Subpath Routing
@@ -3220,6 +3168,16 @@ Actors can use this for custom routing (e.g., `/metrics`, `/health`, `/actions/{
 
 **Future Enhancement**: Declarative routing DSL for per-actor sub-routing configuration.
 
+### Proto generation and gRPC transport
+
+**Decision: buf is the only Rust generator.** The Rust types and services come from the community buf plugins pinned at v0.5.0 (`buf.gen.yaml`; prost and tonic 0.14 line, the generated services use `tonic_prost::ProstCodec`) and are checked in under `crates/proto/src/generated/plexspaces/`, one nested directory per package (`<package path>/<package>.rs`, for example `actor/v1/plexspaces.actor.v1.rs`). Each package directory holds `plexspaces.<package>.rs` and `plexspaces.<package>.tonic.rs`. `make proto-buf` runs `scripts/postprocess-proto.sh` once after buf: it removes the `Copy` derives prost adds (message types hold non-`Copy` fields), maps `::prost_types::Empty` to `()` and gates the tonic includes behind the `grpc` feature, so the committed code is exactly what is compiled. `crates/proto/build.rs` generates and rewrites nothing; it fails the build with "run `make proto`" when no generated code exists or a file was not post-processed. Rejected: post-processing inside `build.rs` (every build could rewrite committed sources, and a read-only or vendored checkout could not build). The workspace requires tonic 0.14.9 or later, the first release that bounds decompression: a frame longer than `max_decoding_message_size` (4 MiB unless a server raises it) is refused, and decompression stops at the same limit. The node's authentication layer additionally caps the request body per method (`Policy::max_request_bytes`: 129 MiB for the two admin-only module deploy methods, 5 MiB otherwise, counted per gRPC message in wire bytes, so a streaming call is not bounded in total; a message header that declares more ends the call before its payload is read) before the message is decoded. Tonic applies its decode and decompression limit per service, so the module-sized limit is registered only on single-purpose module services: `ApplicationDeployService` (the admin-only `DeployApplication`, a service of its own so `ApplicationService` stays at the standard limit) and `WasmRuntimeService` (only `DeployModule`); every other service, `ApplicationService` included, is registered with 5 MiB, and a compressed request cannot inflate past the limit of its service. One constant lists the module services next to the module methods in `grpc_auth`, the registration derives each service's limit from it, and a test fails when a module service hosts another method. Rejected: a per-method decode limit through a custom codec wrapper (a second decoding path to maintain). See "Large modules over gRPC" in [Architecture](architecture.md).
+
+**Decision: `NodeTransportClient::ping` and `ping_req` return the gRPC code as a `tonic::Status` inside the boxed error.** Callers and tests read the code (for example `Unimplemented` from an intermediary that cannot probe), never the rendered text, whose wording changes between tonic releases. Rejected: a string-only error (callers would have to match text) and a new error enum on the trait (a second contract for a code the peer already sends).
+
+**Decision: gRPC-Web has no CORS setting of its own.** `cors_allowed_origins` is the only CORS policy of the single-port server, so HTTP routes and gRPC-Web cannot disagree. Rejected: a separate gRPC-Web origin list (two lists to keep in step).
+
+Route patterns use axum 0.8 syntax: `{param}` for a segment and `{*rest}` for the tail; the older `:param` and `*rest` forms are not accepted. Rejected: a second generator in `build.rs` (two generators can drift apart, so the checked-in code and the compiled code would differ), a flatten step in the Makefile (glue code that exists only to undo the plugin's layout), and local plugin binaries (extra tooling to install and keep at one version on every machine).
+
 ### Routing Patterns Implementation
 
 #### HTTP Gateway Implementation
@@ -3234,7 +3192,8 @@ use crate::http_routes::all_http_routes;
 let http_routes = all_http_routes(
     actor_service.clone(),
     service_locator.clone(),
-    node_connectivity.clone(),
+    node_service.clone(),
+    &application,
     auth_disabled,
     jwt_key_pair.clone(),
     auth_state,
@@ -3244,7 +3203,7 @@ let http_routes = all_http_routes(
 );
 
 let (listener, app) = GrpcHttpServerBuilder::new(addr)
-    .grpc_service(tonic_web::enable(ActorServiceServer::new(...)))
+    .grpc_service(tonic_web::GrpcWebLayer::new().layer(ActorServiceServer::new(...)))
     // ... more grpc services ...
     .http_routes(http_routes)
     .build()
@@ -3252,7 +3211,7 @@ let (listener, app) = GrpcHttpServerBuilder::new(addr)
 
 // Single select loop — one server for both gRPC and HTTP
 tokio::select! {
-    result = axum::serve(listener, app) => { ... }
+    result = serve_connections(listener, app, limits, listener_stop) => { ... }
     _ = shutdown_signal => {}
 }
 ```
@@ -3312,7 +3271,9 @@ let service = match (method.as_str(), path.ends_with("/ask")) {
 };
 ```
 
-The HTTP gateway chooses the service from the route. The SDK-level `call` and `cast` message types are still used inside actor dispatch, but they are no longer inferred from a generic HTTP method mapping.
+The HTTP gateway chooses the service from the route. The SDK-level `call` and `cast` message types are still used inside actor dispatch, but they are not inferred from a generic HTTP method mapping.
+
+**Route tables.** A crate that registers HTTP routes declares them as a table of `plexspaces_common::RouteDecl` (method, registered path, `RouteAccess::{Public { reason }, Authenticated}`, handler, source file) next to the code that registers them: `DASHBOARD_HTTP_ROUTES`, `BLOB_HTTP_ROUTES` and the node's `NODE_PUBLIC_ROUTES`. The gateway skips authentication only for `Public` rows, so the table is the single definition of what is public. Tests compare each table with its source (`plexspaces_test_utils::route_scan`, a `syn` scan of production code) and with the live router. Rejected alternative: one central list in the gateway. See [Security: Route tables](security.md#route-tables).
 
 #### Response Conversion
 
@@ -3351,8 +3312,7 @@ let response = serde_json::json!({
 ```rust
 // 1. Type-based lookup in ActorRegistry
 let actors = actor_registry.discover_actors_by_type(
-    tenant_id,
-    namespace,
+    &ctx,                         // carries tenant_id + namespace
     actor_type,
 ).await;
 
@@ -3367,11 +3327,11 @@ let selected = actors.choose(&mut rng)
 let actor_ref = actor_registry.get_actor_ref(selected).await?;
 match message_type {
     "call" => {
-        let reply = actor_ref.ask(message, timeout).await?;
+        let reply = actor_ref.ask(&ctx, message, timeout).await?;
         // Return reply as HTTP response
     }
     "cast" => {
-        actor_ref.tell(message).await?;
+        actor_ref.tell(&ctx, message).await?;
         // Return 202 Accepted
     }
 }
@@ -3482,11 +3442,16 @@ impl GrpcClientPool {
 ```rust
 // Register actor with type
 actor_registry.register_actor(
-    actor_id.clone(),
-    sender,
-    Some("counter".to_string()),
-    Some("default".to_string()),
-).await;
+    &ctx,                         // tenant_id + namespace "default"
+    ActorRegistrationParams {
+        actor_id: actor_id.clone(),
+        sender,
+        actor_type: "counter".to_string(),
+        config,
+        instance,
+        behavior_kind,
+    },
+).await?;
 
 // Actor handles HTTP method and path-based routing
 async fn handle_request(&mut self, ctx: &ActorContext, msg: Message) -> Result<(), BehaviorError> {
@@ -3561,7 +3526,7 @@ Async drain loop that bridges a durable channel to actor delivery at AIMD-contro
 - On success: `limiter.on_success()`, channel `ack()`, increment delivered counter
 - On `DeliveryError::Capacity` (mailbox full): `limiter.on_rejection()`, channel `nack(requeue=true, delay=backoff)` with exponential backoff written to `visible_at`
 - On other errors: evaluate `should_retry()` from `crates/common/src/retry.rs`; nack with requeue if retryable, otherwise nack to DLQ
-- Uses the shared `compute_backoff()` utility with full jitter (configurable `jitter_ratio`)
+- Uses the shared `compute_backoff()` utility with bounded downward jitter (configurable `jitter_ratio`, 0 = deterministic, 1 = full jitter)
 - **Delayed redelivery**: `nack(requeue=true, delay=Some(duration))` sets `visible_at = now + delay` in the DB; the message is invisible to `receive()` until that timestamp elapses. `delivery_count` is incremented on each nack, enabling per-message retry budgets.
 - **Implementation**: `crates/channel/src/outbox/outbox_relay.rs`. `OutboxRelay::new(&ctx, &config, channel, limiter, delivery)` rejects a limiter built for a different scope
 
@@ -3587,6 +3552,7 @@ All outbox metrics use the `plexspaces_outbox_` prefix, carry the bounded labels
 | `plexspaces_outbox_relay_dead_lettered_total` | counter | Messages sent to DLQ |
 | `plexspaces_outbox_relay_retries_total` | counter | Retry attempts |
 | `plexspaces_outbox_relay_backpressure_total` | counter | RESOURCE_EXHAUSTED responses |
+| `plexspaces_outbox_relay_lease_abandoned_total` | counter | Claimed messages left undelivered because the batch outlived its share of the lease |
 | `plexspaces_outbox_relay_pending` | gauge | Pending messages in channel |
 | `plexspaces_outbox_limiter_current_limit` | gauge | Current AIMD concurrency limit |
 | `plexspaces_outbox_limiter_in_flight` | gauge | In-flight concurrency permits |
@@ -3616,7 +3582,7 @@ OutboxRelay.dequeue() → acquire permit → deliver(msg) →
 - `initial_limit` (ConcurrencyLimiter): Start at 2× the expected sustainable concurrency. AIMD will find the right value.
 - `min_limit` / `max_limit`: Floor and ceiling for AIMD adaptation. `min_limit=1` ensures at least one message in flight.
 - `RetryPolicy.max_attempts`: After this many nack cycles, the message goes to DLQ. Set based on acceptable delivery latency.
-- `RetryPolicy.initial_interval_ms` / `backoff_rate`: Control exponential backoff curve. Full jitter is applied automatically.
+- `RetryPolicy.initial_interval_ms` / `backoff_rate`: Control exponential backoff curve. Jitter is applied by `jitter_ratio` (0 when unset).
 
 ### PartitionedOutboxRelay (Scalable Fan-Out)
 
@@ -3756,7 +3722,7 @@ When a message arrives with an `idempotency_key` that matches an already-queued 
 
 ### BackpressureStrategy (Consolidated)
 
-The `BackpressureStrategy` enum is defined once in `proto/plexspaces/v1/common.proto` and used by both mailbox and channel configurations. Three strategies:
+The `BackpressureStrategy` enum is defined once in `proto/plexspaces/v1/common/common.proto` and used by both mailbox and channel configurations. Three strategies:
 
 | Strategy | Wire value | Behavior |
 |----------|-----------|----------|
@@ -3764,7 +3730,7 @@ The `BackpressureStrategy` enum is defined once in `proto/plexspaces/v1/common.p
 | `DROP_OLDEST` | 2 | Drop the oldest message in the buffer to make room. |
 | `DROP_NEWEST` | 3 | Drop the incoming message (silently accept but discard). |
 
-This replaced the prior duplicate definitions in `mailbox.proto` and `channel.proto`. The old `BLOCK` strategy (sender waits for space) was removed to eliminate deadlock scenarios in actor-to-actor messaging.
+The enum is defined once for `mailbox.proto` and `channel.proto`. There is no `BLOCK` strategy (sender waits for space), which would allow deadlocks in actor-to-actor messaging.
 
 ### End-to-End AIMD Feedback Loop
 
@@ -3815,13 +3781,13 @@ When `delivery_count >= max_retries` (from `RetryPolicy`), the relay calls `nack
 
 | Parameter | Location | Default | Effect of increasing | Effect of decreasing |
 |-----------|----------|---------|---------------------|---------------------|
-| `mailbox_capacity` | actor config | 1000 | More buffer before backpressure; smooths bursts | Tighter admission; earlier `MailboxFull` → faster AIMD decrease |
-| `initial_limit` | `ConcurrencyConfig` | 10 | Relay starts with more parallelism; faster ramp-up but may overshoot | Conservative start; slower ramp-up but fewer initial rejections |
+| `mailbox_capacity` | actor config | 10,000 | More buffer before backpressure; smooths bursts | Tighter admission; earlier `MailboxFull` → faster AIMD decrease |
+| `initial_limit` | `ConcurrencyConfig` | 100 | Relay starts with more parallelism; faster ramp-up but may overshoot | Conservative start; slower ramp-up but fewer initial rejections |
 | `min_limit` | `ConcurrencyConfig` | 1 | Floor for AIMD decrease; higher floor prevents starvation | Lower floor allows deeper backoff under sustained overload |
-| `max_limit` | `ConcurrencyConfig` | 50 | Ceiling for AIMD increase; higher ceiling for high-capacity receivers | Lower ceiling caps throughput even when receiver has headroom |
+| `max_limit` | `ConcurrencyConfig` | 10,000 | Ceiling for AIMD increase; higher ceiling for high-capacity receivers | Lower ceiling caps throughput even when receiver has headroom |
 | `relay_interval_ms` | `OutboxConfig` | 50 | Longer poll interval; lower CPU but higher delivery latency | Shorter interval; lower latency but more polling overhead |
-| `relay_batch_size` | `OutboxConfig` | 20 | Larger batches; fewer DB round-trips but higher per-batch latency | Smaller batches; more round-trips but smoother delivery |
-| `jitter_ratio` | `RetryPolicy` | 0.3 | More randomness in backoff; better thundering-herd prevention | Less randomness; more predictable but correlated retries |
+| `relay_batch_size` | `OutboxConfig` | 100 | Larger batches; fewer DB round-trips but higher per-batch latency | Smaller batches; more round-trips but smoother delivery |
+| `jitter_ratio` | `RetryPolicy` | 0.0 (no jitter) | More randomness in backoff; better thundering-herd prevention | Less randomness; more predictable but correlated retries |
 
 **Rule of thumb**: Set `mailbox_capacity` to the sustainable burst size the actor can process without latency degradation. Set `initial_limit` to roughly `mailbox_capacity × 0.5`. Set `max_limit` to 2-5× `initial_limit`.
 
@@ -3830,7 +3796,7 @@ When `delivery_count >= max_retries` (from `RetryPolicy`), the relay calls `nack
 | Pattern | Use when | Durability | Backpressure | Ordering |
 |---------|----------|------------|-------------|----------|
 | `actor_ref.tell(ctx, msg)` | Low-latency fire-and-forget to a single known actor. Acceptable to lose messages on crash. | None (in-memory) | Bounded mailbox (`MailboxFull` → `DeliveryError::Capacity`) | Per-actor FIFO |
-| `OutboxRelay` | Reliable delivery to one or more actors. Messages must survive crashes. Need retry + DLQ. | Channel-backed (SQLite/Postgres) | AIMD concurrency limiter + `send_at` backoff | Channel FIFO (send_at ordering) |
+| `OutboxRelay` | Reliable delivery to one or more actors. Messages must survive crashes. Need retry + DLQ. | Channel-backed (SQLite/Postgres) | AIMD concurrency limiter + `visible_at` backoff | Channel FIFO (`created_at` ordering) |
 | `PartitionedOutboxRelay` | High-throughput fan-out to many actors. Need per-recipient ordering + fault isolation between partitions. | In-memory (transient) | Per-partition AIMD limiter | Per-partition FIFO (hash-routed) |
 
 **Decision flow**:
@@ -3869,32 +3835,33 @@ When `delivery_count >= max_retries` (from `RetryPolicy`), the relay calls `nack
 
 ### ActorContext API
 
-The `ActorContext` provides actors with access to all system services:
+`ActorContext` (`crates/actor/src/actor_context.rs`) is a cloneable struct that gives actors access to system services through the injected `ServiceLocator`:
 
 ```rust
-pub trait ActorContext: Send + Sync {
-    // Actor operations
-    fn actor_service(&self) -> &dyn ActorService;
-    
-    // Service discovery
-    fn object_registry(&self) -> &dyn ObjectRegistry;
-    
-    // Coordination
-    fn tuplespace(&self) -> &dyn TupleSpaceProvider;
-    
-    // Channels
-    fn channel_service(&self) -> &dyn ChannelService;
-    
-    // Process groups
-    fn process_group_service(&self) -> &dyn ProcessGroupService;
-    
-    // Facets
-    fn facet_service(&self) -> &dyn FacetService;
-    
-    // Node operations
-    fn node_operations(&self) -> &dyn NodeOperations;
+pub struct ActorContext {
+    pub node_id: String,
+    pub tenant_id: String,   // empty when auth is disabled
+    pub namespace: String,
+    pub metadata: HashMap<String, String>,
+    pub config: Option<ActorConfig>,
+    pub service_locator: Arc<dyn ServiceLocator>,
+    pub trap_exit: bool,
+    pub self_ref: Option<ActorRef>,
+    // ... side-effect recorder installed by the durability facet
+}
+
+impl ActorContext {
+    pub fn actor_id(&self) -> &ActorId;
+    pub fn self_ref(&self) -> Option<&ActorRef>;
+    pub async fn send_reply(/* ... */);
+    pub async fn get_actor_service(&self) -> Option<Arc<dyn ActorService>>;
+    pub async fn get_channel_service(&self) -> Option<Arc<dyn ChannelService>>;
+    pub async fn get_tuplespace(&self) -> Option<Arc<dyn TupleSpaceProvider>>;
+    pub async fn run<F, Fut, E>(/* durable side effect, see Durability */);
 }
 ```
+
+Other services (object registry, process groups, facet registry) are reached through `service_locator`.
 
 **Usage Example (SDK Handler)**:
 ```rust
@@ -3908,14 +3875,9 @@ impl MyActor {
     #[handler("process")]
     async fn process(&mut self, ctx: &plexspaces_sdk::ActorContext, msg: &plexspaces_sdk::Message) 
         -> Result<serde_json::Value, plexspaces_sdk::BehaviorError> {
-        // Send message to another actor via ActorRef
-        let target_ref = ctx.get_actor_ref("target").await?;
-        let event = cast_message(json!({ "event": "processed" }));
-        target_ref.tell(event).await?;
-        
-        // Write to TupleSpace
-        ctx.ts_write("orders", &json!({ "id": "123", "status": "pending" })).await?;
-        
+        // Build the event; deliver it with an ActorRef or the actor service from `ctx`
+        let _event = cast_message(json!({ "event": "processed" }));
+
         Ok(json!({ "status": "ok" }))
     }
 }
@@ -3928,20 +3890,24 @@ Lightweight handle for sending messages to actors:
 ```rust
 impl ActorRef {
     // Fire-and-forget
-    pub async fn tell(&self, message: Message) -> Result<(), ActorError>;
+    pub async fn tell(&self, ctx: &RequestContext, message: impl Into<Message>) -> Result<(), ActorRefError>;
     
     // Request-reply
     pub async fn ask(
         &self,
+        ctx: &RequestContext,
         message: Message,
         timeout: Duration
-    ) -> Result<Message, ActorError>;
+    ) -> Result<Message, ActorRefError>;
     
     // Get actor ID
-    pub fn actor_id(&self) -> &ActorId;
+    pub fn id(&self) -> &ActorId;
     
     // Check if local or remote
     pub fn is_local(&self) -> bool;
+
+    pub fn namespace(&self) -> &str;
+    pub fn tenant_id(&self) -> &str;
 }
 ```
 
@@ -3949,121 +3915,59 @@ impl ActorRef {
 
 Linda-style coordination operations:
 
+The in-process `TupleSpace` (`crates/tuplespace/src/space.rs`) offers these operations; none of them blocks, a miss is `None` or an empty `Vec`. Blocking reads with a timeout are the gRPC `Read`/`Take` RPCs (`ReadRequest.blocking`, `timeout`):
+
 ```rust
-pub trait TupleSpace: Send + Sync {
-    // Blocking operations
-    async fn read(&self, pattern: Pattern) -> Result<Tuple, TupleSpaceError>;
-    async fn read_with_timeout(
-        &self,
-        pattern: Pattern,
-        timeout: Duration
-    ) -> Result<Option<Tuple>, TupleSpaceError>;
-    async fn take(&self, pattern: Pattern) -> Result<Tuple, TupleSpaceError>;
-    async fn take_with_timeout(
-        &self,
-        pattern: Pattern,
-        timeout: Duration
-    ) -> Result<Option<Tuple>, TupleSpaceError>;
-    
-    // Non-blocking operations
-    async fn read_if_exists(&self, pattern: Pattern) -> Result<Option<Tuple>, TupleSpaceError>;
-    async fn take_if_exists(&self, pattern: Pattern) -> Result<Option<Tuple>, TupleSpaceError>;
-    async fn read_all_if_exists(&self, pattern: Pattern) -> Result<Vec<Tuple>, TupleSpaceError>;
-    async fn take_all_if_exists(&self, pattern: Pattern) -> Result<Vec<Tuple>, TupleSpaceError>;
-    
-    // Write operations
-    async fn write(&self, tuple: Tuple) -> Result<(), TupleSpaceError>;
-    async fn write_all(&self, tuples: Vec<Tuple>) -> Result<(), TupleSpaceError>;
-    
-    // Utility operations
-    async fn count(&self, pattern: Pattern) -> Result<usize, TupleSpaceError>;
-    async fn exists(&self, pattern: Pattern) -> Result<bool, TupleSpaceError>;
-    async fn wait_until_exists(&self, pattern: Pattern) -> Result<(), TupleSpaceError>;
-    async fn clear(&self) -> Result<(), TupleSpaceError>;
-    
-    // Advanced operations
-    async fn subscribe(
-        &self,
-        pattern: Pattern,
-        listener: Arc<dyn TupleSpaceListener>,
-        qos: QoSLevel,
-        actions: ActionType,
-    ) -> Result<SubscriptionId, TupleSpaceError>;
-    
-    async fn unsubscribe(&self, subscription_id: SubscriptionId) -> Result<(), TupleSpaceError>;
+impl TupleSpace {
+    pub async fn write(&self, tuple: Tuple) -> Result<(), TupleSpaceError>;
+    pub async fn write_batch(&self, tuples: Vec<Tuple>) -> Result<(), TupleSpaceError>; // all or nothing
+    pub async fn read(&self, pattern: Pattern) -> Result<Option<Tuple>, TupleSpaceError>;
+    pub async fn take(&self, pattern: Pattern) -> Result<Option<Tuple>, TupleSpaceError>;
+    pub async fn read_all(&self, pattern: Pattern) -> Result<Vec<Tuple>, TupleSpaceError>;
+    pub async fn take_all(&self, pattern: Pattern) -> Result<Vec<Tuple>, TupleSpaceError>;
+    pub async fn count(&self, pattern: Pattern) -> Result<usize, TupleSpaceError>;
+    pub async fn exists(&self, pattern: Pattern) -> Result<bool, TupleSpaceError>;
+    pub async fn watch(&self, pattern: Pattern) -> mpsc::Receiver<WatchEvent>;
+    pub async fn stats(&self) -> Result<TupleSpaceStats, TupleSpaceError>;
+    pub async fn clear(&self) -> Result<(), TupleSpaceError>;
 }
 ```
+**Decision: a batch write is all or nothing.** `TupleSpace::write_batch` (and `TupleService.Write`, which calls it through the required `TupleSpaceProvider::write_batch`) appends the whole batch under one lock in memory and commits one transaction in SQL and Redis, so a failed call leaves nothing behind and the caller retries it whole; watchers are told only after it succeeds. DynamoDB is NOT atomic: `BatchWriteItem` chunks of 25 are applied one after another, items can be written partially, and a failure leaves the written part behind. Rejected: a loop of single writes (a failure at tuple N leaves N-1 written) and a defaulted trait method that loops (a future provider would lose the guarantee without noticing).
+
 
 ### Workflow API
 
 Durable workflow orchestration:
 
+The node-level `WorkflowRunner` (`crates/workflow/src/runner.rs`, see [The node-level workflow runner](#the-node-level-workflow-runner)) is the API for starting and controlling executions:
+
 ```rust
-pub trait WorkflowContext: Send + Sync {
-    // Execute workflow step
-    async fn step<F, Fut>(
-        &self,
-        step_id: &str,
-        f: F
-    ) -> Result<serde_json::Value, WorkflowError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<serde_json::Value, WorkflowError>>;
-    
-    // Wait for external signal
-    async fn wait_for_signal(
-        &self,
-        signal_name: &str,
-        timeout: Duration
-    ) -> Result<serde_json::Value, WorkflowError>;
-    
-    // Send signal to workflow
-    async fn send_signal(
-        &self,
-        workflow_id: &str,
-        signal_name: &str,
-        data: serde_json::Value
-    ) -> Result<(), WorkflowError>;
-    
-    // Query workflow state (read-only)
-    async fn query(
-        &self,
-        query_name: &str,
-        args: serde_json::Value
-    ) -> Result<serde_json::Value, WorkflowError>;
+impl WorkflowRunner {
+    pub async fn start(&self, ctx: &RequestContext, definition_id: &str, definition_version: &str,
+                       input: Value, labels: HashMap<String, String>) -> Result<String, RunnerError>;
+    pub async fn resume(&self, ctx: &RequestContext, execution_id: &str) -> Result<(), RunnerError>;
+    pub async fn cancel(&self, ctx: &RequestContext, execution_id: &str) -> Result<(), WorkflowError>;
+    pub async fn status(&self, ctx: &RequestContext, execution_id: &str) -> Result<RunnerStatus, WorkflowError>;
 }
 ```
+
+The runner has no signal or query operations; those are handlers of the Workflow behavior (`#[signal_handler]`, `#[query_handler]`).
 
 ### Journaling API
 
 Durable execution and event sourcing:
 
+The storage trait is `JournalStorage` (`crates/service-traits/src/journal_storage.rs`); every method takes the caller's `RequestContext`. A subset:
+
 ```rust
-pub trait Journal: Send + Sync {
-    // Append journal entry
-    async fn append_entry(&self, ctx: &RequestContext, entry: &JournalEntry) -> Result<u64, JournalError>;
-    
-    // Replay from sequence number
-    async fn replay_from(
-        &self,
-        ctx: &RequestContext,
-        actor_id: &str,
-        from_sequence: u64
-    ) -> Result<Vec<JournalEntry>, JournalError>;
-    
-    // Get latest checkpoint
-    async fn get_latest_checkpoint(
-        &self,
-        ctx: &RequestContext,
-        actor_id: &str
-    ) -> Result<Checkpoint, JournalError>;
-    
-    // Save checkpoint
-    async fn save_checkpoint(
-        &self,
-        ctx: &RequestContext,
-        checkpoint: &Checkpoint
-    ) -> Result<(), JournalError>;
+pub trait JournalStorage: Send + Sync {
+    async fn append_entry(&self, ctx: &RequestContext, entry: &JournalEntry) -> JournalResult<u64>;
+    async fn replay_from(&self, ctx: &RequestContext, actor_id: &str, from_sequence: u64)
+        -> JournalResult<Vec<JournalEntry>>;
+    async fn get_latest_checkpoint(&self, ctx: &RequestContext, actor_id: &str) -> JournalResult<Checkpoint>;
+    async fn save_checkpoint(&self, ctx: &RequestContext, checkpoint: &Checkpoint) -> JournalResult<()>;
+    // also: append_batch, prune_checkpoints, truncate_to, purge_actor, purge_namespace,
+    // event-sourcing and reminder methods
 }
 ```
 
@@ -4071,19 +3975,16 @@ pub trait Journal: Send + Sync {
 
 Fault tolerance and restart management:
 
+`Supervisor` (`crates/actor/src/supervisor/`) is a struct:
+
 ```rust
-pub trait Supervisor: Send + Sync {
-    // Add child actor
-    async fn add_child(&self, spec: ChildSpec) -> Result<ActorId, SupervisorError>;
-    
-    // Remove child actor
-    async fn remove_child(&self, actor_id: &ActorId) -> Result<(), SupervisorError>;
-    
-    // Restart child actor
-    async fn restart_child(&self, actor_id: &ActorId) -> Result<(), SupervisorError>;
-    
-    // Get supervisor stats
-    async fn get_stats(&self) -> Result<SupervisorStats, SupervisorError>;
+impl Supervisor {
+    pub async fn add_child(&self, spec: ChildSpec) -> Result<ActorRef, SupervisorError>;
+    pub async fn remove_child(&self, id: &ActorId) -> Result<(), SupervisorError>;
+    pub async fn restart_child(&mut self, child_id: &str) -> Result<(), SupervisorError>;
+    pub async fn which_children(&self) -> Vec<ChildInfo>;
+    pub async fn stats(&self) -> SupervisorStats;
+    pub async fn shutdown(&mut self) -> Result<(), SupervisorError>;
 }
 ```
 
@@ -4179,9 +4080,9 @@ PlexSpaces supports multiple channel backends, each optimized for different use 
 - **Use Case**: Single-node persistence, testing
 - **Durability**: Durable (file-based)
 - **Performance**: Moderate (disk I/O)
-- **ACK/NACK**: Supported with delayed redelivery (`send_at`, `delivery_count`)
+- **ACK/NACK**: Supported with delayed redelivery (`visible_at`, `delivery_count`)
 - **Graceful Shutdown**: Stops accepting new, completes in-progress
-- **Features**: Message recovery, WAL mode, file-based persistence, delayed redelivery via `send_at` column, per-message retry tracking via `delivery_count`
+- **Features**: Message recovery, WAL mode, file-based persistence, delayed redelivery via the `visible_at` column, per-message retry tracking via `delivery_count`
 
 #### NATS Channel
 - **Use Case**: Lightweight pub/sub
@@ -4198,10 +4099,9 @@ PlexSpaces supports multiple channel backends, each optimized for different use 
 - **Graceful Shutdown**: Closes socket, stops receiving
 - **Features**: 
   - Multicast pub/sub for cluster-wide broadcasting
-  - Requires `cluster_name` configuration (release `node.cluster_name` or `PLEXSPACES_CLUSTER_NAME` via `config_manager`)
-  - Nodes with same `cluster_name` can communicate
-  - TTL configuration for network scope
-  - Maximum message size enforcement
+  - Nodes that use the same multicast address and port can communicate
+  - Multicast TTL is fixed at 1 (local network only)
+  - A message above the datagram limit (65,507 bytes) is refused
 
 **UDP Channel Configuration**:
 ```rust
@@ -4209,11 +4109,7 @@ let udp_config = UdpConfig {
     multicast_address: "239.255.0.1".to_string(), // Multicast IP (224.0.0.0-239.255.255.255)
     multicast_port: 9999,
     bind_address: "0.0.0.0".to_string(), // Bind to all interfaces
-    ttl: 1, // Local network only (increase for routing)
-    max_message_size: 1400, // Ethernet MTU (recommended)
-    unicast_mode: false, // Use multicast (true for point-to-point)
-    cluster_name: "my-cluster".to_string(), // Required: nodes with same name can communicate
-    interface_name: String::new(), // Optional: specific network interface
+    message_ttl_seconds: 60,
 };
 ```
 
@@ -4371,28 +4267,29 @@ Service discovery and registration:
 
 ```rust
 pub trait ObjectRegistry: Send + Sync {
-    // Lookup object
-    async fn lookup(
+    // Lookup object (the scope comes from ctx; an object type is required)
+    async fn lookup_full(
         &self,
-        tenant_id: &str,
+        ctx: &RequestContext,
+        object_type: ObjectType,
         object_id: &str,
-        namespace: &str,
-        object_type: Option<ObjectType>
     ) -> Result<Option<ObjectRegistration>, Error>;
-    
+
     // Register object
     async fn register(
         &self,
-        registration: ObjectRegistration
+        ctx: &RequestContext,
+        registration: ObjectRegistration,
     ) -> Result<(), Error>;
-    
-    // Unregister object
-    async fn unregister(
+
+    // Discover objects (type, namespaces, paging in DiscoverOptions)
+    async fn discover(
         &self,
-        tenant_id: &str,
-        namespace: &str,
-        object_id: &str
-    ) -> Result<(), Error>;
+        ctx: &RequestContext,
+        opts: DiscoverOptions,
+    ) -> Result<Vec<ObjectRegistration>, Error>;
+
+    // also: lookup, unregister, heartbeat and listing methods
 }
 ```
 
@@ -4427,7 +4324,7 @@ TypeScript, Go, and Rust WASM actors. Its ABI is proto-bytes-first:
 - failures use `result<_, actor-error>` rather than stringly `"ERROR:..."` conventions,
 - SDKs own protobuf encode/decode while host code delegates to `HostFunctions` and core services.
 
-The flat `interface host` has been reorganized into 9 namespaced WIT interfaces. Each maps directly
+The host ABI is split into 10 namespaced WIT interfaces. Each maps directly
 to a namespace accessor in the SDKs (Python: `host.kv.*`, Go: `host.KV().*`, TypeScript: `host.kv.*`).
 
 | WIT Interface | Functions |
@@ -4441,6 +4338,7 @@ to a namespace accessor in the SDKs (Python: `host.kv.*`, Go: `host.KV().*`, Typ
 | `host-pool` | `pool-checkout`, `pool-checkin`, `pool-get-metrics` |
 | `host-shard` | `create-shard-group`, `bulk-update-shard-group`, `map-shard-group`, `broadcast-shard-group`, `reduce-shard-group`, `all-reduce-shard-group`, `barrier-shard-group`, `scatter-gather`, `spawn-actors`, `application-metrics-add`, `application-get-metrics`, `application-get-status` |
 | `host-http` | `http-fetch` |
+| `host-durability` | `journal-append`, `journal-append-batch`, `journal-read`, `journal-last-sequence`, `journal-compact`, `is-replaying`, `side-effect-lookup`, `side-effect-record`, `side-effect-record-failure` |
 
 ¹ Alarm functions are co-located in `host-kv` at the WIT level for implementation simplicity; SDK code uses the `host.alarm` / `host.Alarm()` namespace accessor for a clean API surface.
 
@@ -4452,9 +4350,8 @@ Additional standalone interfaces in the same WIT package:
 | `outbox` | `outbox-dispatch`, `outbox-status` |
 | `registry` | `register`, `unregister`, `lookup`, `lookup-by-alias`, `discover`, `heartbeat` |
 
-**Deprecated flat interface**: The original single `interface host` with ~60 methods remains compiled
-in for backward compatibility but is deprecated. New code should use the namespaced interfaces and
-the corresponding SDK namespace accessors.
+There is no flat `interface host`: `host.wit` only points to the namespaced interfaces, and SDK
+code uses the corresponding namespace accessors.
 
 ### State Preservation
 
@@ -4471,7 +4368,7 @@ WASM components are re-instantiated after each `handle()` call (wasmtime Compone
 - **No `cancel-timer`**: Timer/reminder management is handled by the framework's `TimerFacet`/`ReminderFacet` (actor facets). Actors can be stopped to cancel pending timers.
 - **Durable alarms vs. `send-after`**: `alarm-set(timestamp_ms)` is a single durable per-actor alarm stored as the reserved reminder `__alarm__` and delivered, at least once, only by the node's `ReminderService` (which `alarm-set` wakes; it survives deactivation and restarts). The time is validated (rejected beyond year 9999). `send-after` is a non-durable in-process timer. When the alarm fires the runtime delivers a `"__alarm__"` message to the actor's `handle()` function. `alarm-delete` cancels it; `alarm-set` called again replaces the pending alarm atomically.
 - **`kv-multi-get` / `kv-multi-put` WIT encoding**: TinyGo cannot pass WIT `list<string>` as host-import inputs, so both functions use `payload` (list<u8>) at the WIT boundary. The caller JSON-encodes the key list / entry map; the host parses JSON and delegates to the `KeyValueStore` trait. Binary values are base64-encoded within the JSON to preserve arbitrary bytes.
-- **`send-after` with tracked JoinHandles**: Timer tasks are stored in `SimpleHostImpl::pending_timers` for proper cleanup when the actor stops.
+- **`send-after` with tracked JoinHandles**: Timer tasks are stored in `HostFunctions::timer_handles` for proper cleanup when the actor stops.
 
 ### SDKs
 
@@ -4518,14 +4415,14 @@ provides a router that reads this field and selects the matching actor class:
 
 | SDK | Router / Dispatch |
 |-----|-------------------|
-| Go | `ActorRouter.Route(role, factory)` in `sdks/go/plexspaces/router.go` |
-| TypeScript | `ActorRouter.route(role, factory)` in `sdks/typescript/src/router.ts` |
-| Python | `select_actor_class(config, class_map, default)` in `sdks/python/plexspaces/runtime.py` |
+| Go | `ActorRouter.Route(key, factory)` in `sdks/go/plexspaces/router.go` |
+| TypeScript | `new ActorRouter({ key: factory, ... })` in `sdks/typescript/src/router.ts` |
+| Python | `select_actor_class(config, class_map, default_class)` in `sdks/python/plexspaces/runtime.py` |
 
-Dispatch priority in all three SDKs (mirrors Erlang supervisor child-spec semantics):
-1. `config["role"]` — exact match, then suffix match on compound aliases
-2. Normalised `actor_id` name component — longest prefix wins
-3. `config["actor_type"]` — shared behavior class fallback for single-role modules
+Dispatch priority in all three SDKs:
+1. `config["actor_type"]` — exact match (the normal case)
+2. `config["role"]` — exact match (same-class multi-instance only)
+3. Go only: `config["role"]` — prefix match against the registered keys; then no match is an error. TypeScript: no match is an error. Python: the default class.
 
 ## Database Models and ER Diagram
 
@@ -4556,8 +4453,8 @@ For in-memory testing, use SQLite with `:memory:` path, which provides fast, iso
 All schema migrations live in a single place and run once at database connection time:
 
 - **Location**: `db/migrations/sqlite/` and `db/migrations/postgres/` (see [plexspaces-db](../db/README.md)).
-- **When**: The service locator calls `plexspaces_db::run_migrations(connection_string)` at startup before creating any store. File-based and PostgreSQL databases use this path only.
-- **In-memory**: For SQLite `:memory:`, unified migrations are skipped (each connection is a fresh DB). Each store that supports `:memory:` creates its own schema inline when connected to `:memory:` so tests and single-process in-memory usage work without running the full migration set.
+- **When**: When `auto_migrate` is set, service initialization calls `plexspaces_db::run_migrations(connection_string)` at startup before creating any store. File-based and PostgreSQL databases use this path only; without `auto_migrate` the schema is the operator's.
+- **In-memory**: For SQLite `:memory:`, `run_migrations(connection_string)` does not migrate (each connection is a fresh DB, so a migration run from outside would reach another database). An in-memory store that opens its own pool runs the unified migrations through that pool (see the next item).
 - **Stores that open their own pool**: the user, tenant and API token stores of the node (`open_user_pool` in `crates/node/src/node/grpc_server.rs`) open their pool with `plexspaces_db::open_sqlite_pool_with` when `auto_migrate` is set or the database is in memory, which applies the unified migrations through that pool (idempotent); otherwise the schema is the operator's and the pool is opened without migrating. An in-memory database exists only on the pool that created it, so it cannot be migrated from outside. Before the user service starts, `user_schema_usable` reads the `users`, `tenants` and `api_tokens` tables and checks the stored tenant names: with authentication on a schema that cannot be read stops the node start; with authentication off the user service is skipped with a warning. Rejected: creating tables inline (a second copy of the schema).
 
 ### Service Database Tables Overview
@@ -4581,8 +4478,8 @@ erDiagram
     object_registrations {
         text tenant_id PK
         text namespace PK
+        int object_type PK
         text object_id PK
-        int object_type
         text object_name
         text version
         text node_id
@@ -4593,6 +4490,10 @@ erDiagram
         timestamp created_at
         timestamp updated_at
         blob registration_blob
+        text alias
+        int max_heartbeat_failures
+        int heartbeat_failure_count
+        bigint failure_slot
     }
 
     locks {
@@ -4609,27 +4510,36 @@ erDiagram
     }
 
     scheduling_requests {
+        string tenant_id PK
+        string namespace PK
         string request_id PK
         string status
-        jsonb requirements_json
-        string namespace
-        string tenant_id
+        string requirements_proto_b64
         string selected_node_id
         string actor_id
         string error_message
         timestamp created_at
         timestamp scheduled_at
         timestamp completed_at
+        timestamp updated_at
         jsonb metadata_json
     }
 
     channel_messages {
+        string tenant_id PK
+        string namespace PK
+        string channel_name PK
         string id PK
-        string channel_name
         blob payload
-        timestamp timestamp
-        bool acked
-        timestamp created_at
+        string headers_json
+        string idempotency_key
+        int conflict_resolution
+        bigint timestamp
+        bool dead_lettered
+        int delivery_count
+        bigint visible_at
+        string claim_token
+        bigint created_at
     }
 
     workflow_definitions {
@@ -4657,10 +4567,13 @@ erDiagram
         string node_id
         int version
         timestamp last_heartbeat
+        int resume_attempts
+        timestamp not_before
         string metadata_json
         timestamp created_at
         timestamp started_at
         timestamp completed_at
+        timestamp updated_at
     }
 
     workflow_execution_labels {
@@ -4692,6 +4605,8 @@ erDiagram
     }
 
     journal_entries {
+        string tenant_id PK
+        string namespace PK
         string id PK
         string actor_id
         bigint sequence
@@ -4702,6 +4617,8 @@ erDiagram
     }
 
     checkpoints {
+        string tenant_id PK
+        string namespace PK
         string actor_id PK
         bigint sequence PK
         timestamp timestamp
@@ -4712,6 +4629,8 @@ erDiagram
     }
 
     actor_events {
+        string tenant_id PK
+        string namespace PK
         string id PK
         string actor_id
         bigint sequence
@@ -4723,6 +4642,8 @@ erDiagram
     }
 
     reminders {
+        string tenant_id PK
+        string namespace PK
         string actor_id PK
         string reminder_name PK
         bigint interval_seconds
@@ -4732,8 +4653,11 @@ erDiagram
         blob callback_data
         int max_occurrences
         bigint last_fired_seconds
+        int last_fired_nanos
         bigint next_fire_time_seconds
+        int next_fire_time_nanos
         int fire_count
+        int delivery_attempts
         bool is_active
         bigint created_at
         bigint updated_at
@@ -4744,7 +4668,6 @@ erDiagram
         string tenant_id
         string namespace
         string name
-        string sha256
         string content_type
         bigint content_length
         string etag
@@ -4759,6 +4682,8 @@ erDiagram
 
     tuples {
         string id PK
+        string tenant_id
+        string namespace
         string tuple_data
         string created_at
         string expires_at
@@ -4854,55 +4779,77 @@ pub trait ActorTransportClient: Send + Sync {
 }
 ```
 
-`WsActorTransportClient` checks `WsRegistry::get_sender(node_id)` first; if connected, wraps the request in a `WsFrame` and sends it via the session's `mpsc::Sender`. If not connected, delegates to `GrpcActorTransportClient`.
+`WsActorTransportClient` reads `WsRegistry::get_route(node_id)` (the session's sender and tenant together; `None` for a session already asked to end, see the closing flag below) first; if connected, it authorizes the delivery against the session's tenant (`authorize_delivery`), wraps the request in a `WsFrame` and sends it via the session's `mpsc::Sender`. If not connected, it delegates to `GrpcActorTransportClient`.
 
 ### WsRegistry
 
-`WsRegistry` (`crates/node/src/ws_registry.rs`) tracks live WebSocket sessions in an `RwLock<HashMap<String, WsSession>>`. Each `WsSession` holds:
+`WsRegistry` (`crates/node/src/ws_registry.rs`) tracks live WebSocket sessions in a `DashMap<String, WsSession>` keyed by node id (a shard lock per operation, never held across an await). Each `WsSession` holds:
 
 | Field | Type | Purpose |
 |-------|------|---------|
-| `node_id` | `String` | Canonical ID (ULID if client sent empty) |
-| `sender` | `mpsc::Sender<WsFrame>` | Channel to the writer task for this connection |
+| `node_id` | `String` | Server-assigned ID (`thin:{tenant}:{client id}`) |
+| `session_id` | `String` | ULID of this connection; distinguishes it from a later session with the same `node_id` |
+| `user_id` | `Option<String>` | The authenticated `sub` (none with authentication off); only the same user replaces the session |
+| `lifecycle` | `SessionLifecycle` | End signal (`watch`) and the notice that the session left the registry |
+| `sender` | `mpsc::Sender<Vec<u8>>` | Channel of pre-encoded frames to the writer task for this connection |
 | `role` | `NodeRole` | Always `NodeRoleThin` for WS connections |
 | `tenant_id` | `String` | Extracted from JWT at upgrade time |
 | `connected_at` | `Instant` | Session start time |
 | `last_heartbeat` | `Instant` | Updated on each heartbeat frame |
 
-Access via `ServiceLocator::get_ws_registry()` which returns `Arc<dyn WsRegistryTrait>`.
+The registry also admits sessions (`admit`: per-tenant and node-wide caps, [Security](security.md#thin-node-registration)).
+
+Access via `ServiceLocator::get_ws_registry()` which returns `Option<Arc<dyn WsRegistryTrait>>`.
+
+**Decision: the closing flag.** A session that was signalled to end (reaper or replacement) stays in the map until its close finishes, so the id stays held; `get_route` skips it, so no new ask is sent to a session that is leaving. Rejected: a second `cancel_for_node` after the removal (it could cancel the asks of the successor that already took the id).
+
+**Decision: `register_or_replace(session, wait) -> Registration`.** The outcome is `Registered`, `IdHeld` or `DoesNotFitCaps(AdmissionRefusal)`, and `open_session` maps them to the ack, error code 9 (already exists) and error code 8 (resource exhausted, counted in `plexspaces_ws_upgrades_refused_total{reason}`). Rejected: a `bool` plus a second check by the caller (it races the registry and reported the wrong refusal). `wait` is `REPLACE_WAIT`: the close flush (5 s) + `ThinMembership::end` (25 s) + a 10 s margin, so a replacer outlasts the slowest legitimate close of the old session.
+
+**Decision: a replacer clears only its own successor.** The replacer sets its permit slot as the successor of the session it replaces and a drop guard (`SuccessorClaim`) clears it on timeout or cancellation only while it is still `Arc::ptr_eq` with that slot, because a third concurrent replacer may have overwritten it. Rejected: clearing whatever successor is set (a timed-out replacer would take the slot of the one that still waits). Known limit: one successor is stored per session, so when replacer C overwrote B's slot and C is then cancelled, the slot is cleared while B still waits; B then has to fit the caps itself and, at a cap, is answered `DoesNotFitCaps` (code 8) although the old session left. A retry succeeds; rejected: a queue of successors (it holds slots for waiters that may never register).
 
 ### WS Route Handler
 
 `crates/node/src/http_routes/ws_routes.rs`:
 
 1. **Upgrade** — JWT validated at HTTP upgrade (`ws_upgrade_handler`); tenant extracted and stored in `WsRouteState`.
-2. **Split** — Socket split into `(write, read)`. A writer task drains an `mpsc::Receiver<WsFrame>` into the socket (capacity 256).
+2. **Split** — Socket split into `(write, read)`. A writer task drains an `mpsc::Receiver<Vec<u8>>` into the socket (capacity 32).
 3. **Handshake** — `await_registration()` waits up to 10s for the first binary frame to be `NodeRegister`. Returns `(node_id, role, registration, ack_request_id)` — **without sending the ack**.
-4. **Register-before-ack** — `handle_ws_connection` calls `ws_registry.register(session)` and optionally `node_registry.register_node()` **before** sending `NodeRegisterAck`. This ensures state is consistent when the client acts on the ack.
+4. **Register-before-ack** — `open_session` calls `ws_registry.register_or_replace(session, REPLACE_WAIT)` **before** sending `NodeRegisterAck` (outcome `Registered` -> ack, `IdHeld` -> error code 9, `DoesNotFitCaps` -> error code 8 and the refusal counter), so a client that has the ack finds its own session. The `NodeRegistry` registration is a per-session background task (`ThinMembership`) started after the ack.
 5. **Message loop** — `dispatch_frame()` routes each subsequent frame to `handle_tell`, `handle_ask`, or the heartbeat handler.
+
+**Decision: the upgrade validates `Origin` against `cors_allowed_origins`, after authentication.** Browsers always send `Origin` on a WebSocket upgrade and never preflight it, and the credential is a bearer or query token (cookies are refused), so without the check the token is the only defence against a foreign page that obtained one. A route layer inside the authentication layer (`require_allowed_origin`) allows a request with no `Origin` (CLI, other nodes), an `Origin` in the node's list (the same entries and the same exact comparison as the CORS layer, through `plexspaces_grpc_middleware::http_server::origin_is_allowed`) or an `Origin` whose host and port equal the request's `Host` (pages the node serves); anything else is a 403 with a fixed JSON body and no detail. The list is injected into `WsRouteState` at construction (no `ServiceLocator` member, no new trait). Rejected: token-only (one defence fewer for a leaked token), and a separate WebSocket origin list (two lists drift apart and one would silently admit what the other refuses).
 
 ### Session Cutoff
 
-A session ends with the token that opened it. With authentication on, the upgrade handler fixes an absolute deadline from the token's `exp` (an instant on the node clock, so handshake time does not delay it). The session loop races every frame handler and every revocation lookup against that deadline, so a handler blocked on a full channel or a hung database cannot keep the session open past `exp`. At the deadline the node sends a close frame with code 1008 and reason `token expired`. A token with a `jti` (an API token) is rechecked against the revocation list every 60 seconds; a revoked token ends the session with code 1008 and reason `token revoked`. Every ending is counted in `plexspaces_ws_sessions_closed_total{reason}`. Clients reconnect with a fresh token on 1008. Protocol detail: [WebSocket Transport: Session cutoff](websocket.md#session-cutoff); rationale, rejected alternatives and cost: [Security](security.md#websocket-upgrade-ws).
+A session ends with the token that opened it. With authentication on, the upgrade handler fixes an absolute deadline from the token's `exp` (an instant on the node clock, so handshake time does not delay it). The session loop races every frame handler and every revocation lookup against that deadline, so a handler blocked on a full channel or a hung database cannot keep the session open past `exp`. At the deadline the node sends a close frame with code 1008 and reason `token expired`. A token with a `jti` (an API token) is rechecked against the revocation list every 60 seconds; a revoked token ends the session with code 1008 and reason `token revoked`. Every ending is counted in `plexspaces_ws_sessions_closed_total{reason}`. The node also ends a session itself with 1008: `stale session` (no heartbeat) and `session replaced` (another connection of the same user took the id). Clients reconnect on `token expired`, `token revoked` and `stale session`, not on `session replaced` or `registration refused`. Protocol detail: [WebSocket Transport: Session cutoff](websocket.md#session-cutoff); rationale, rejected alternatives and cost: [Security](security.md#websocket-upgrade-ws).
 
 ### Pending Ask Correlation
 
-`PendingAsks` (`crates/node/src/ws_transport_client.rs`) holds an `RwLock<HashMap<String, (node_id, oneshot::Sender<AskReplyResponse>)>>`:
+`WsPendingAsks` (`crates/node/src/ws_transport_client.rs`) holds two maps, `by_request` (request id to the waiting `oneshot::Sender<AskReplyResponse>` and its node id) and `by_node` (node id to its request ids):
 
 - Entry inserted **before** the `WsFrame` is sent (prevents a race where the response arrives before the sender is registered).
-- The WS receive loop calls `pending_asks.resolve(request_id, response)` when an `AskReplyResponse` frame arrives.
+- The WS receive loop calls `pending_asks.resolve(node_id, request_id, response)` when an `AskReplyResponse` frame arrives.
 - On timeout, `pending_asks.remove(request_id)` cleans up.
 - On disconnect, `pending_asks.cancel_for_node(node_id, error)` cancels only the asks for the disconnecting session.
 
 ### Thin Node and SWIM
 
+**Decision: the thin-id helpers live in `plexspaces_common::node_address`.** Services, node and application all need to tell a thin id from a full one, and application cannot depend on services; common is the lowest crate all three share. Rejected: one copy per crate (the rule would drift) and moving them into actor (an unrelated home). `ClientsManager::application_service_client(ctx, node_id)` takes the caller's context so a tenant resolves only a registered full node; rejected: a second tenant-only method beside the context-free one (two doors, one forgotten). A full node id inside the thin namespace is refused at startup (`validate_full_node_id`), at registration (`require_may_register`) and when a stored system row names a thin id without an owner (`is_full_row_with_thin_id`: not adopted into the cache or SWIM). The route-scan allowlist names every registration kind per crate (not a path list): a new kind of registration fails the scan until a row or an allowlist entry says why it is acceptable. Rejected: scanning for `route` calls only, or for a list of paths (a `nest_service`, `merge` or `fallback_service` mount would pass unseen); see [Security: Route tables](security.md#route-tables).
+
+**Decision: the `ServiceLocator` holds only the node's common services; everything else is injected.** The trait keeps the 20 shared services (actor service, key-value store, lock manager, actor factory, actor registry, virtual actor manager, channel service, tuple space factory, object registry, facet manager and registry, behavior registry, connection manager, WASM runtime, elastic pool, blob, service links, node registry, WebSocket registry, process-group registry) plus `get_clients_manager`, `get_scoped_purge`, `get_tracing_gate`, `get_secrets_provider` and the config, auth, shutdown and request-context helpers. Each service has its own typed slot on `ServiceLocatorImpl`; there is no name-keyed registry and no `InitializableServiceLocator` (the `register_*` methods are inherent, called at startup). Peer channels, transport clients and the outbound HTTP client live in `ClientsManager` (`plexspaces-actor`), built from the object registry, node registry and connection manager. Single-consumer dependencies are constructor arguments: `ActorFactoryImpl` takes the channel repository and idempotency store; the services that admit a verified scope to the metrics service (tuple space, process group, application service) take a `MetricScopeAdmission`; the metrics readers (node routes, dashboard, node service) take a `MetricsServiceAccess`; WASM guests get the journal and the reminder wake handle through `ApplicationServiceImpl::with_durability(GuestDurability)`. `ApplicationManagerImpl` is built before the metrics service exists, so it takes its admission late through `set_metric_admission` (called once after service initialization). Security has one store, `RuntimeConfig.security`: registering a runtime config replaces it, so a later `register_runtime_config` must carry the security section. Rejected: keeping the getters "for convenience" (each is a hidden dependency that tests had to register), a service-name map (untyped lookups, no compile-time check), and building the metrics service in `Node::new` (the recorder is configured from the release spec, which is resolved later).
+
 When a thin node registers:
 - the node assigns the id `thin:{tenant}:{client id}` and the address `ws://{id}`; neither is the client's choice ([Security](security.md#thin-node-registration))
 - `NodeRegistry::register_node()` is called with `NodeRoleThin`, by a context that owns that id
 - SWIM metadata `node_type = "thin"` is mirrored into `SwimMember.metadata`
-- `select_indirect_targets()` in `swim.rs` filters out members with `node_type = "thin"` (they have no inbound gRPC to relay pings through)
-- the client id is validated (`validate_node_client_id`), the id is claimed atomically (`WsRegistry::try_register`), and one task per session registers and later unregisters the node in order; delivery to the session is refused for another tenant (`WsActorTransportClient`); the stale-heartbeat scan skips `ws://` rows ([Security](security.md#thin-node-registration))
+- `select_indirect_targets()` in `swim/protocol.rs` filters out members with `node_type = "thin"` (they have no inbound gRPC to relay pings through)
+- the client id is validated (`validate_node_client_id`), the id is claimed atomically (`WsRegistry::register_or_replace`), and one task per session registers and later unregisters the node in order; delivery to the session is refused for another tenant (`WsActorTransportClient`); the stale-heartbeat scan skips `thin:` ids ([Security](security.md#thin-node-registration))
+- the row records `owner_node_id` (the full node holding the socket); at start a node removes the thin rows it owned before a restart and those of owners that are not live nodes, before it serves ([Security](security.md#thin-node-registration))
 - the canonical node address key (`canonical_node_address_key`) strips any `scheme://`, so `ws://thin:a:c1` and `ws://thin:a:c2` are different keys
+
+**Decision: membership changes wake subscribers; nobody polls.** `SwimProtocol::subscribe_changes` returns a `watch` receiver whose counter is bumped after a peer is reconciled into the cache, declared dead or removed (after the change is visible to every reader); a member learned only from gossip and a suspicion do not wake it. A waiter re-reads the state after waking; the counter never queues or lags. Rejected: polling on a timer (slow or flaky tests and callers) and an event stream (a waiter only needs "look again").
+
+**Decision: SWIM identity is set by the prober, never by the peer.** A ping reply keeps the probed address; its node id is taken only for an `_unknown_*` placeholder, and never when it is a thin id, this node's id, or an id already known at another address. A refused claim is counted in `plexspaces_swim_peer_identity_rejected_total`. Thin nodes join only by registration over `/ws`; a thin id in gossip is ignored and counted in `plexspaces_swim_gossiped_thin_refused_total`. Rejected: trusting the reported id (a peer could take over another member's row) and merging thin ids from gossip (a peer could invent sessions it does not hold). There is no anti-entropy or `SyncMembership` RPC, and `PingReq` answers gRPC `Unimplemented` (see [Services](services.md)). See [Security](security.md#namespaces-confine-api-callers-and-deployed-code).
 
 ### Node Resource Hints
 
@@ -4948,7 +4895,7 @@ See [WebSocket Transport](websocket.md) for the full protocol reference.
 
 ### Mailbox: Sender/Receiver Split
 
-`Mailbox::new()` returns `(Mailbox, MailboxReceiver)`. The split removes the two `tokio::sync::Mutex` acquisitions that were previously needed per dequeue (Receiver isn't Sync, so Mutex was used as a type-system workaround).
+`Mailbox::new()` returns `(Mailbox, MailboxReceiver)`. The split needs no `tokio::sync::Mutex` per dequeue: the receiver is owned by the actor task alone.
 
 ```rust
 // Split on construction (config, mailbox id, tenant, namespace, idempotency store, injected channel)
@@ -4972,7 +4919,7 @@ The actor loop uses a single flat `tokio::select! { biased; ctrl.recv() | data.r
 
 ### Actor Loop: Cooperative Scheduling
 
-Each actor maintains a `msg_budget: u32` counter. After processing 32 consecutive messages, it calls `tokio::task::yield_now()` to give other tasks on the same worker thread a turn. This mirrors Erlang's reduction counting and prevents burst-heavy actors from monopolizing a thread.
+Each actor maintains a `YieldBudget` counter (`YIELD_EVERY` = 32). After processing 32 consecutive messages, it calls `tokio::task::yield_now()` to give other tasks on the same worker thread a turn. This mirrors Erlang's reduction counting and prevents burst-heavy actors from monopolizing a thread.
 
 ```
 loop {
@@ -4991,7 +4938,7 @@ Per-message `metrics::counter!()` macros do a string-hash DashMap lookup (~50–
 
 ### WebSocket Frame Encoding at Enqueue
 
-Previously the WS writer task serialized protobuf encoding for all outbound frames serially. Now callers encode before sending:
+Callers encode protobuf frames before sending, so encoding is not serialized in the WS writer task:
 
 ```rust
 // Enqueue side (caller thread): parallelize encoding across worker threads
@@ -5020,7 +4967,7 @@ At actor spawn, the task samples `TracingGate::is_enabled()` once and installs e
 
 ### Atomic Stats (No Mutex)
 
-`RedisOperationStats` and `SqlOperationStats` use `AtomicU64` with `Ordering::Relaxed` for all counters, replacing `Arc<Mutex<Stats>>`. `record_operation` is now a single `fetch_add` with no lock acquisition.
+`RedisOperationStats` and `SqlOperationStats` use `AtomicU64` with `Ordering::Relaxed` for all counters, instead of `Arc<Mutex<Stats>>`. `record_operation` is a single `fetch_add` with no lock acquisition.
 
 ## See Also
 
@@ -5029,3 +4976,38 @@ At actor spawn, the task samples `TracingGate::is_enabled()` once and installs e
 - [Getting Started](getting-started.md): Quick start guide
 - [Use Cases](use-cases.md): Real-world applications
 - [API Reference](https://docs.rs/plexspaces/): Full API documentation
+
+### Accept loop and request-head bound
+
+**Decision: the node runs its own accept loop on hyper-util (`crates/node/src/http_serve.rs`) for the main port and the blob REST port, not `axum::serve`.** `axum::serve` cannot bound how long a client takes to send its request head, so a client sending one header byte at a time holds a connection and a descriptor forever (slow-loris). The loop serves HTTP/1 with upgrades (WebSocket), cleartext HTTP/2 (gRPC, h2 WebSocket) and puts `ConnectInfo<SocketAddr>` on every request for the failed-auth limiter. What it bounds, and why each bound sits where it does:
+
+- **Head, 10 s.** hyper's `header_read_timeout` covers HTTP/1; a deadline on the first bytes covers the protocol detection (hyper-util waits without a limit while the bytes still match the 24-byte HTTP/2 preface, so `P` followed by silence would otherwise hold the connection). The deadline is dropped once a byte leaves the preface or all 24 matched, so established connections pay nothing. The limit is fixed: a head is a few KB, and a knob only invites values that reopen the hole. An idle HTTP/1 keep-alive connection is closed by the same timer; a pooled client that reuses the connection at that moment retries (idempotent requests) or reconnects.
+- **HTTP/2 silence.** PING keep-alive with the existing `runtime.grpc.keepalive_interval_seconds` (default 30) and a fixed 20 s ack timeout; tonic and browsers ack automatically. Rejected: a head timeout for h2 (streams are multiplexed; a stalled stream does not hold the connection by itself).
+- **Request body, 30 s between frames,** by `limit_body_idle` (tower-http `RequestBodyTimeoutLayer`) on the REST and blob routes only. gRPC client streams and WebSocket sessions legitimately idle, so they are not wrapped. Rejected: one global body timeout (it would cut those streams or need a value too long to protect anything).
+- **Connections, `runtime.grpc.max_connections` per listener (default 10000).** A semaphore permit is held for the life of a connection and the loop does not call `accept` without one, so surplus clients queue in the kernel backlog; a warn and `plexspaces_http_connection_limit_reached_total` mark each pause. Rejected: accepting and closing the surplus (a burst becomes failed requests) and no cap (descriptor exhaustion also fails peer calls and health checks).
+
+- **TLS.** With `runtime.security.mtls.inbound_tls` set to `tls` or `mtls` the loop completes a rustls handshake on each accepted socket before serving it, sharing one 10 s budget with the request head (the handshake gets the whole budget, the head what is left of it), and at most 256 handshakes run at once per listener so a flood of them cannot starve the connections already served. The decrypted stream is served exactly like a plain one, ALPN offers `h2` and `http/1.1`, and the semaphore permit is held across the handshake. The certificate paths are the outbound mTLS paths. Reload: `TlsReloader` (node `tls_reload.rs`) polls the file contents and publishes a new acceptor on a watch channel (`ReloadableAcceptor`); each connection takes the acceptor current when it is accepted, so open connections finish on the old certificate. Rejected: a filesystem watcher (new dependency, platform differences, Kubernetes symlink swaps) and reload on SIGHUP only (renewals get forgotten). Revocation: PEM CRL files given to rustls' client verifier with unknown status denied and expiry enforced; rejected: OCSP or CRL fetching inside the handshake path. Rejected: terminating TLS in a wrapper around `serve_connections` (the deadline, the permit and the graceful drain must see the handshake) and a client certificate as an identity source (calls keep authenticating with JWT or node tokens).
+
+Accept errors never end the loop; an error that is not about one client (descriptor exhaustion) backs off 1 s, like axum. Shutdown uses hyper-util's `GracefulShutdown`: when the stop future completes the listener closes, open connections finish their requests and are waited for; an upgraded WebSocket leaves the graceful watch at the upgrade, as with axum, so only in-flight HTTP requests are drained. Both listeners share one stop future and one in-flight counter: the blob REST port stops accepting at quiesce and its requests are counted by the shutdown drain like every other request. Dropping the serve future at the end of the sequence does not abort the detached connection tasks; the process exit ends them.
+
+### Storage error classes
+
+**Decision: workflow storage failures are split at the one place each backend turns a driver error into a `WorkflowError`** (`storage/transient.rs`): a retryable cause is `WorkflowError::StorageUnavailable` (proto `WORKFLOW_ERROR_STORAGE_UNAVAILABLE`), everything else stays `Storage`. Retryable: SQL pool timeout, I/O loss, SQLite BUSY/LOCKED (primary code 5/6 including extended codes; read only for SQLite errors, because a digit-only Postgres SQLSTATE such as `42501` would collide), Postgres serialization failure, deadlock, lock timeout, too many connections, cannot connect now, admin/crash shutdown (`40001`, `40P01`, `55P03`, `53300`, `57P03`, `57P01`, `57P02`) and the connection class `08*`, and for DynamoDB timeouts, undispatchable requests, 5xx answers, the throttling/conflict codes and a cancelled transaction whose reasons include throttling, conflict or exhausted throughput. The gRPC service answers `UNAVAILABLE` for the first class and `INTERNAL` for the second, so client libraries retry the transient case with backoff and never retry a constraint violation or a missing table. The driver error is logged with its class before it is flattened to text. Rejected: a text prefix on `Storage` (clients would parse text and retry policies would never fire). The executor does not retry on it itself: a step retry policy covers step dispatch, a failed storage write ends the run for the caller to retry or for the stale-execution takeover, and the heartbeat absorbs a transient failure by trying again at its next interval. The dashboard answers `UNAVAILABLE` for it too.
+
+
+### Mobility (design, not implemented)
+
+`BuiltInFacetType::MOBILITY` fails with `FacetError::NotImplemented` today. Nothing drives a move: `ActorState::Migrating` exists but no code sets it, there is no migrate RPC and no state transfer for an actor's behavior state. A half-built move can lose actor state, so the feature is designed here and built as one piece (tracker: "NW-30b Mobility").
+
+**Goal.** Move one actor, with its state and facets, from node A to node B inside one tenant and namespace, without losing a message that was acknowledged and without two live copies.
+
+**Design.**
+1. *Contract.* New proto `ActorService.MigrateActor(actor_id, target_node, reason)` (admin or the owning tenant), typed errors in an enum (`NOT_MIGRATABLE`, `TARGET_UNAVAILABLE`, `ALREADY_MIGRATING`, `STATE_TRANSFER_FAILED`). The `mobility` facet config is only policy (`allow: true`, `max_state_bytes`); the move is a node operation, not facet code.
+2. *Single owner.* The virtual-actor manager's `try_acquire_activation(ctx, actor_id)` guard is taken on the target before the source stops, so two nodes never run the actor; the source moves to `Migrating`, stops dequeuing, and drains the one in-flight message.
+3. *State.* Only actors with the durability facet are migratable: the transfer is the latest journal checkpoint plus the journal tail after it (the existing `CheckpointManager` path), and each facet's `get_state`/`set_state` for facet state. An actor without a state loader is `NOT_MIGRATABLE` (never "best effort").
+4. *Handover.* Target spawns the actor by the same `SpawnActor` path with the transferred state, replays the tail, registers in the object registry (compare-and-set on the registration so a stale source cannot win), then the source forwards queued messages to the target and deletes itself. Senders keep resolving through the registry (location transparency).
+5. *Placement.* The caller names the target, or the scheduler's `select_node` picks one from labels and capacity (a later `rebalance` job can call the same operation).
+6. *Failure.* Any failure before the registry switch rolls back: the source resumes from `Migrating` and the target copy is deleted. After the switch the target is authoritative and the source only forwards and deletes.
+7. *WASM.* A WASM actor's state-only transfer (code is cached by module hash) may replace steps 3 and 4 for guests; decided when the first WASM migration use case exists.
+
+**Not decided here.** Whether in-flight asks to the moving actor are redirected or failed with a retryable error (default: retryable error with the new location in the status details).

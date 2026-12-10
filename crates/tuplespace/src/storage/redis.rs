@@ -621,6 +621,7 @@ mod tests {
             .unwrap();
         assert_eq!(first_for_a.tuple.fields(), marker(1).fields());
         assert_eq!(first_for_b.tuple.fields(), marker(2).fields());
-        assert!(a_events.try_recv().is_err() && b_events.try_recv().is_err());
+        assert_eq!(a_events.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
+        assert_eq!(b_events.try_recv().unwrap_err(), tokio::sync::mpsc::error::TryRecvError::Empty);
     }
 }

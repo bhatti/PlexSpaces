@@ -28,7 +28,7 @@
 // It defines:
 // - Release metadata and versioning
 // - Node configuration (identity, clustering)
-// - Runtime configuration (gRPC, middleware, health)
+// - Runtime configuration (gRPC, health)
 // - Application bundle (system + user applications)
 // - Shutdown behavior (graceful, timeouts)
 //
@@ -39,7 +39,6 @@
 // ## Design Decisions
 // - Why TOML mapping: Human-friendly configuration (release.toml)
 // - Why separate Node/Runtime/Shutdown: Clear separation of concerns
-// - Why middleware as list: Order matters for middleware stack
 
 syntax = "proto3";
 package plexspaces.node.v1;
@@ -49,14 +48,15 @@ import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
 import "plexspaces/v1/application/application.proto";
 import "plexspaces/v1/channel/channel.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/node/outbound.proto";
+import "plexspaces/v1/pool/pool.proto";
 import "plexspaces/v1/security/security.proto";
 import "plexspaces/v1/storage/blob.proto";
 import "plexspaces/v1/storage/storage_config.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
 
 // Release specification (Erlang/OTP-inspired)
 //
@@ -79,7 +79,7 @@ message ReleaseSpec {
   // Node configuration
   NodeConfig node = 4;
 
-  // Runtime configuration (gRPC, middleware, health)
+  // Runtime configuration (gRPC, health)
   RuntimeConfig runtime = 5;
 
   // System applications (always included)
@@ -157,6 +157,58 @@ message NodeConfig {
   // Set to 0 (default) to derive automatically as listen_addr port + 100.
   // Example: if listen_addr is "0.0.0.0:8000", blob_http_port defaults to 8100.
   uint32 blob_http_port = 22;
+
+  // Maximum concurrent /ws (thin node) sessions one tenant may hold on this node.
+  // 0 = default (256). A further upgrade is refused so one tenant cannot fill the node table.
+  uint32 max_thin_sessions_per_tenant = 23;
+
+  // Maximum concurrent /ws (thin node) sessions on this node across all tenants.
+  // 0 = default (4096).
+  uint32 max_thin_sessions = 24;
+
+  // Per-tenant limit on registered actors on this node. Absent = built-in finite default.
+  ActorQuota actor_quota = 25;
+
+  // Bounds on the shape of a supervision tree a deploy may declare. Absent = built-in defaults.
+  SupervisionLimits supervision_limits = 26;
+
+  // Bounds of the scheduler's work per sweep. Absent = built-in defaults.
+  SchedulingLimits scheduling_limits = 27;
+}
+
+// Bounds of the background scheduler. A zero value means the built-in default.
+message SchedulingLimits {
+  // Claims of one request that may fail before it ends FAILED. Default 5.
+  uint32 max_attempts = 1 [(buf.validate.field).uint32 = {lte: 1000}];
+
+  // Requests loaded per sweep (keyset-paged), so a backlog is never held in memory at once.
+  // Default 100.
+  uint32 sweep_limit = 2 [(buf.validate.field).uint32 = {lte: 10000}];
+}
+
+// Bounds on a supervision tree, checked before any child of it starts. A tenant-authored spec
+// could otherwise declare a tree deep or wide enough to exhaust memory or the stack during
+// validation, before the actor cap applies. A zero value means the built-in default.
+message SupervisionLimits {
+  // Deepest nesting of supervisors below the root supervisor. Default 8.
+  uint32 max_tree_depth = 1 [(buf.validate.field).uint32 = {lte: 64}];
+
+  // Most children (workers and nested supervisors together) in one tree. Default 10000.
+  uint32 max_tree_children = 2 [(buf.validate.field).uint32 = {lte: 1000000}];
+}
+
+// Per-tenant cap on the actors registered on one node (running and passivated virtual actors).
+// A spawn or shard-group creation over the cap is refused with RESOURCE_EXHAUSTED; there is no
+// "unlimited": every value must be positive.
+message ActorQuota {
+  // Cap of every tenant without an override.
+  uint32 default_max_actors = 1 [(buf.validate.field).uint32 = {gt: 0, lte: 1000000}];
+
+  // Cap per tenant id; replaces the default for that tenant.
+  map<string, uint32> tenant_overrides = 2 [(buf.validate.field).map = {
+    max_pairs: 10000,
+    values: {uint32: {gt: 0, lte: 1000000}}
+  }];
 }
 
 // Node registry configuration
@@ -225,7 +277,7 @@ message NodeRegistryConfig {
   // DB operation backoff configuration
   plexspaces.common.v1.RetryPolicy db_backoff = 21;
 
-  // Anti-entropy sync interval in seconds
+  // Database sync interval in seconds
   //
   // How often to sync local state with database (if use_shared_db=true).
   // Default: 30 seconds
@@ -375,18 +427,6 @@ message SwimConfig {
     maximum: 20
     default: "5"
   }];
-
-  // Anti-entropy sync interval in seconds
-  //
-  // How often to perform full state sync with a random peer.
-  // Ensures consistency even if some updates are lost.
-  // Default: 30 seconds
-  uint32 anti_entropy_interval_seconds = 10 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-    description: "Anti-entropy sync interval in seconds"
-    minimum: 10
-    maximum: 600
-    default: "30"
-  }];
 }
 
 // Default virtual actor configuration (runtime defaults)
@@ -442,7 +482,7 @@ message DefaultVirtualActorConfig {
 // Runtime configuration
 //
 // ## Purpose
-// Defines runtime services (gRPC, middleware, health monitoring, security, blob storage,
+// Defines runtime services (gRPC, health monitoring, security, blob storage,
 // and unified storage backends).
 message RuntimeConfig {
   // gRPC server configuration
@@ -601,6 +641,77 @@ message RuntimeConfig {
   // workflow executions the node runs). The runner starts whenever the workflow storage opens at
   // node start; unset means every default of WorkflowRunnerConfig.
   WorkflowRunnerConfig workflow_runner = 22 [(google.api.field_behavior) = OPTIONAL];
+
+  // Worker pools every (tenant, namespace) can check out of. A template is only a definition:
+  // the pool of a scope is created, with real actors as workers, on that scope's first checkout
+  // of the template's name, so scopes never share workers. Empty means the node offers no pools
+  // and a guest's pool call fails with POOL_NOT_FOUND.
+  repeated PoolTemplate pools = 23 [(google.api.field_behavior) = OPTIONAL];
+
+  // Per-scope limits on pools; unset means every default of PoolQuotaConfig.
+  PoolQuotaConfig pool_quota = 24 [(google.api.field_behavior) = OPTIONAL];
+
+  // Where guests and actors read secrets from (the SECRETS facet). Unset means the node has no
+  // secrets and the facet fails to attach.
+  SecretsConfig secrets = 25 [(google.api.field_behavior) = OPTIONAL];
+}
+
+// Read-only, tenant-scoped secrets.
+//
+// ## Purpose
+// One provider and the names each tenant may read. A name that is not granted is NOT_FOUND,
+// the same as a missing one, so a caller cannot probe which secrets exist.
+message SecretsConfig {
+  oneof provider {
+    // Environment variables named `<prefix><TENANT>__<NAME>` (tenant and name upper-cased, any
+    // other character than A-Z, 0-9 mapped to `_`).
+    EnvSecrets env = 1;
+    // A mounted directory `<path>/<tenant>/<name>` (the Kubernetes secret-volume layout).
+    // A path is resolved and must stay inside `<path>/<tenant>`: a Kubernetes volume's
+    // `name -> ..data/name` links work, a link that leaves the tenant's directory is NOT_FOUND.
+    DirectorySecrets directory = 2;
+  }
+
+  // Names each tenant may read. A tenant without a grant reads nothing.
+  repeated SecretGrant grants = 3 [(buf.validate.field).repeated = {max_items: 4096}];
+}
+
+// Environment-variable secrets.
+message EnvSecrets {
+  // Variable-name prefix. Default "PLEXSPACES_SECRET_".
+  string prefix = 1 [(buf.validate.field).string = {max_len: 64, pattern: "^[A-Z0-9_]*$"}];
+}
+
+// Directory-mounted secrets.
+message DirectorySecrets {
+  // Absolute path of the mounted directory.
+  string path = 1 [(buf.validate.field).string = {min_len: 1, max_len: 4096}];
+}
+
+// The secret names one tenant may read.
+message SecretGrant {
+  string tenant_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 128}];
+  // Allowed names; each is 1..128 characters of `[A-Za-z0-9._-]`, not starting with `.`.
+  repeated string names = 2 [(buf.validate.field).repeated = {
+    max_items: 1024
+    items: {string: {min_len: 1, max_len: 128, pattern: "^[A-Za-z0-9_-][A-Za-z0-9._-]*$"}}
+  }];
+}
+
+// A pool definition, named by `pool.name`; `pool.actor_config.actor_type` is the behavior class
+// every worker is spawned from (it must be a class the node can spawn).
+message PoolTemplate {
+  plexspaces.pool.v1.PoolConfig pool = 1 [(buf.validate.field).required = true];
+}
+
+// What one (tenant, namespace) may hold, so one scope cannot exhaust the node.
+message PoolQuotaConfig {
+  // Most pools alive at once in one scope. 0 means the default (16).
+  uint32 max_pools = 1;
+
+  // Most workers over all pools of one scope (each pool counts its `max_size`). 0 means the
+  // default (256).
+  uint32 max_workers = 2;
 }
 
 // Settings of the node's workflow runner.
@@ -700,6 +811,25 @@ message WorkflowRunnerConfig {
     (google.api.field_behavior) = OPTIONAL,
     (buf.validate.field).uint32 = {lte: 86400}
   ];
+
+  // Most items of one map step that run at the same time; a definition asking for more is
+  // refused as invalid. Default 64.
+  uint32 max_map_concurrency = 10 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).uint32 = {lte: 10000}
+  ];
+
+  // Most items one map step may fan out over. Default 1000.
+  uint32 max_map_items = 11 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).uint32 = {lte: 1000000}
+  ];
+
+  // Most branches of one parallel step. Default 256.
+  uint32 max_parallel_branches = 12 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).uint32 = {lte: 10000}
+  ];
 }
 
 // Prometheus exposition settings for `metrics` histograms.
@@ -745,14 +875,19 @@ message GrpcConfig {
   // gRPC listen address (e.g., "0.0.0.0:8000")
   string address = 2;
 
-  // Maximum concurrent connections
+  // Maximum concurrent connections on the node's HTTP/gRPC port and its blob REST port (each
+  // listener counts its own). At the limit the node stops accepting until one closes, so
+  // further clients wait in the kernel backlog instead of exhausting descriptors. 0 means the
+  // default (10000).
   uint32 max_connections = 3;
 
-  // Keepalive interval (seconds)
+  // HTTP/2 keepalive: the server pings a connection that is silent this long and closes it
+  // when the ping is not answered within 20 s, so a client that goes silent cannot hold a
+  // connection forever. 0 means the default (30).
   uint64 keepalive_interval_seconds = 4;
 
-  // Middleware stack (order matters!)
-  repeated MiddlewareConfig middleware = 5;
+  // Per-tenant limit on user gRPC calls. Unset means no limit.
+  GrpcRateLimitConfig rate_limit = 5;
 
   // Wire compression for node gRPC (server services and node-to-node clients).
   // Unset means GRPC_COMPRESSION_MODE_OFF.
@@ -763,6 +898,20 @@ message GrpcConfig {
   // browsers only allow same-origin pages. The single entry "*" allows any origin and is
   // meant for local development only. Native gRPC clients are not subject to CORS.
   repeated string cors_allowed_origins = 7;
+
+  // Distributed tracing of node gRPC (OTLP export). Unset means no tracing.
+  GrpcTracingConfig tracing = 8;
+
+  // Host names (the `Host` header, with a port when it is not the default) this node is
+  // reached under, for example "node1.example.com:8000". A browser WebSocket whose Origin has
+  // the same authority as its Host is accepted only when that Host is listed here (or is a
+  // loopback address on a loopback bind); any other Origin must be in `cors_allowed_origins`.
+  // Empty means loopback only. This closes DNS rebinding: an attacker page sends its own
+  // name as both Origin and Host.
+  repeated string served_hosts = 9;
+
+  // Listen backlog of the TCP socket. 0 means the default (1024).
+  uint32 tcp_backlog = 10;
 }
 
 // How a node uses gRPC message compression (tonic transport feature, negotiated per call
@@ -800,27 +949,43 @@ message GrpcCompressionConfig {
   GrpcCompressionAlgorithm algorithm = 2;
 }
 
-// Middleware configuration
+// Per-tenant rate limit of user gRPC calls (token bucket).
 //
-// ## Purpose
-// Declarative middleware configuration for gRPC server.
-// Middleware executes in the order specified.
+// ## Design
+// - Keyed by the VERIFIED tenant of the call: the layer runs after authentication, so a caller
+//   cannot choose its bucket. Calls of peer nodes are never limited (they carry cluster work).
+//   With authentication off there is no tenant and every caller shares one bucket.
+// - A refused call fails with RESOURCE_EXHAUSTED and `grpc-retry-pushback-ms`.
+// - Node-local: a cluster of N nodes admits up to N times the rate. A distributed limit needs a
+//   shared store and is not provided.
+message GrpcRateLimitConfig {
+  // Sustained calls per second per tenant. Must be greater than 0.
+  double requests_per_second = 1;
+
+  // Bucket size: calls a tenant may make at once after an idle period. Must be at least 1.
+  uint32 burst = 2;
+
+  // Tenants tracked at once; the least recently used bucket is dropped beyond that (the tenant
+  // then restarts with a full bucket). 0 means 10000.
+  uint32 max_tenants = 3;
+}
+
+// Distributed tracing of node gRPC through OpenTelemetry.
 //
-// ## Supported Middleware Types
-// - "metrics": Prometheus metrics collection
-// - "tracing": OpenTelemetry distributed tracing
-// - "mtls": Mutual TLS authentication
-// - "compression": gzip/brotli compression
-// - "rate_limiting": Request rate limiting
-message MiddlewareConfig {
-  // Middleware type (e.g., "metrics", "tracing", "mtls")
-  string type = 1;
+// ## Design
+// - One server span per call, a child of the caller's W3C `traceparent` when present, and the
+//   node injects `traceparent` into its own node-to-node calls, so one trace spans the cluster.
+// - Spans are exported over OTLP/gRPC.
+message GrpcTracingConfig {
+  // OTLP/gRPC collector endpoint (for example "http://otel-collector:4317"). Required.
+  string otlp_endpoint = 1;
 
-  // Enable this middleware
-  bool enabled = 2;
+  // `service.name` of the exported spans. Empty means "plexspaces-node".
+  string service_name = 2;
 
-  // Middleware-specific configuration (JSON or map)
-  map<string, string> config = 3;
+  // Fraction (0.0 to 1.0) of calls without a sampled caller trace that start a new trace; a
+  // call whose caller already sampled the trace always continues it.
+  double sampling_rate = 3;
 }
 
 // Health monitoring configuration
@@ -863,13 +1028,13 @@ message SecurityConfig {
   // mTLS configuration
   //
   // Configures mutual TLS for service-to-service communication.
-  // Required if mTLS is enabled in middleware.
+  // Required if mTLS is enabled.
   plexspaces.security.v1.MtlsConfig mtls = 2;
 
   // JWT configuration for public APIs
   //
   // Configures JWT authentication for external/public APIs.
-  // Required if JWT authentication is enabled in middleware.
+  // Required if JWT authentication is enabled.
   plexspaces.security.v1.JwtConfig jwt = 3;
 
   // Disable authentication (default: false)
@@ -903,6 +1068,14 @@ message SecurityConfig {
   // any other address (0.0.0.0, a LAN or public address) refuses to start unless this is set.
   // Setting it logs a prominent warning at startup. Only for isolated development networks.
   bool allow_unauthenticated_public_bind = 7;
+
+  // Reverse proxies and load balancers whose X-Forwarded-For header the node trusts, as IP
+  // addresses or CIDR ranges (e.g. "10.0.0.0/8"). Empty = no proxy: the failed-authentication
+  // limiter keys on the socket peer. Behind a load balancer set this, otherwise every client
+  // shares the balancer's address and one attacker can block them all (the node logs a warning
+  // at startup when authentication is on and this is empty). The release loader rejects an
+  // entry that is neither an IP nor a CIDR.
+  repeated string trusted_proxies = 8;
 }
 
 // Shutdown configuration (node-level)

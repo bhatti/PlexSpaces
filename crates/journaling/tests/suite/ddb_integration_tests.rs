@@ -20,7 +20,7 @@
 //!
 //! ## Running
 //! Every test is `#[ignore]`d because it needs DynamoDB Local on the endpoint from
-//! `plexspaces_common::test_helpers::get_dynamodb_endpoint()`:
+//! `plexspaces_test_utils::service_guards::get_dynamodb_endpoint()`:
 //! `docker run -p 8000:8000 amazon/dynamodb-local`, then
 //! `cargo test -p plexspaces-journaling --features ddb-backend --test integration_tests ddb -- --ignored`.
 
@@ -35,8 +35,8 @@ mod ddb_tests {
 
     /// Helper to create DynamoDB storage for testing
     async fn create_ddb_storage() -> DynamoDBJournalStorage {
-        plexspaces_common::test_helpers::setup_aws_local_env();
-        let endpoint = plexspaces_common::test_helpers::get_dynamodb_endpoint();
+        plexspaces_test_utils::env::setup_aws_local_env();
+        let endpoint = plexspaces_test_utils::service_guards::get_dynamodb_endpoint();
 
         DynamoDBJournalStorage::new(
             "us-east-1".to_string(),
@@ -221,7 +221,7 @@ mod ddb_tests {
         let storage = create_ddb_storage().await;
 
         let result = storage.get_latest_checkpoint(&test_ctx(), "nonexistent").await;
-        assert!(result.is_err());
+        assert!(matches!(result, Err(JournalError::CheckpointNotFound(id)) if id == "nonexistent"));
     }
 
     #[tokio::test]

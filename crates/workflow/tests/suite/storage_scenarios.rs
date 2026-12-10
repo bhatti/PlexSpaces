@@ -50,7 +50,7 @@ use super::paged::{
 use async_trait::async_trait;
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_workflow::{
-    make_step, make_workflow_definition, ClaimDecision, ExecutionStatus, PageRequest, RecoveryScope,
+    make_step, make_workflow_definition, ClaimDecision, ExecutionStatus, CursorPageRequest, RecoveryScope,
     StepExecutionExt, StepStatus, StepType, WorkflowError, WorkflowExecution,
     WorkflowExecutionExt, WorkflowExecutionOutputExt, WorkflowStorage,
 };
@@ -231,8 +231,8 @@ pub async fn unusable_scopes_are_refused_by_every_method(h: Harness) {
         let denied = |call: &str| format!("{call} with {at}");
         assert_error!(s.save_definition(&ctx, &definition).await, WorkflowError::PermissionDenied, denied("save_definition"));
         assert_error!(s.get_definition(&ctx, "wf", "1.0").await, WorkflowError::PermissionDenied, denied("get_definition"));
-        assert_error!(s.list_definition_versions(&ctx, "wf", PageRequest::first(10)).await, WorkflowError::PermissionDenied, denied("list_definition_versions"));
-        assert_error!(s.list_definitions(&ctx, None, PageRequest::first(10)).await, WorkflowError::PermissionDenied, denied("list_definitions"));
+        assert_error!(s.list_definition_versions(&ctx, "wf", CursorPageRequest::first(10)).await, WorkflowError::PermissionDenied, denied("list_definition_versions"));
+        assert_error!(s.list_definitions(&ctx, None, CursorPageRequest::first(10)).await, WorkflowError::PermissionDenied, denied("list_definitions"));
         assert_error!(s.delete_definition(&ctx, "wf", "1.0").await, WorkflowError::PermissionDenied, denied("delete_definition"));
         assert_error!(s.create_execution(&ctx, "wf", "1.0", json!({}), HashMap::new()).await, WorkflowError::PermissionDenied, denied("create_execution"));
         assert_error!(s.get_execution(&ctx, "e").await, WorkflowError::PermissionDenied, denied("get_execution"));
@@ -243,13 +243,13 @@ pub async fn unusable_scopes_are_refused_by_every_method(h: Harness) {
         assert_error!(s.create_step_execution(&ctx, "e", "s", json!({})).await, WorkflowError::PermissionDenied, denied("create_step_execution"));
         assert_error!(s.get_step_execution(&ctx, "e:s").await, WorkflowError::PermissionDenied, denied("get_step_execution"));
         assert_error!(s.complete_step_execution(&ctx, "e:s", StepStatus::StepStatusCompleted, None, None).await, WorkflowError::PermissionDenied, denied("complete_step_execution"));
-        assert_error!(s.get_step_execution_history(&ctx, "e", PageRequest::first(10)).await, WorkflowError::PermissionDenied, denied("get_step_execution_history"));
+        assert_error!(s.get_step_execution_history(&ctx, "e", CursorPageRequest::first(10)).await, WorkflowError::PermissionDenied, denied("get_step_execution_history"));
         assert_error!(s.send_signal(&ctx, "e", "go", json!({})).await, WorkflowError::PermissionDenied, denied("send_signal"));
         assert_error!(s.check_signal(&ctx, "e", "go").await, WorkflowError::PermissionDenied, denied("check_signal"));
-        assert_error!(s.list_executions_by_status(&ctx, vec![pending()], None, None, PageRequest::first(10)).await, WorkflowError::PermissionDenied, denied("list_executions_by_status"));
+        assert_error!(s.list_executions_by_status(&ctx, vec![pending()], None, None, CursorPageRequest::first(10)).await, WorkflowError::PermissionDenied, denied("list_executions_by_status"));
         assert_error!(s.claim_stale_execution(&ctx, "e", "n", THRESHOLD, first_resume()).await, WorkflowError::PermissionDenied, denied("claim_stale_execution"));
         let filtered = s
-            .list_stale_executions(&recovery(), Some((tenant, namespace)), THRESHOLD, vec![running()], PageRequest::first(10))
+            .list_stale_executions(&recovery(), Some((tenant, namespace)), THRESHOLD, vec![running()], CursorPageRequest::first(10))
             .await;
         assert_error!(filtered, WorkflowError::PermissionDenied, denied("list_stale_executions filter"));
     }
@@ -295,11 +295,11 @@ pub async fn unusable_definition_keys_are_invalid_definitions(h: Harness) {
     }
     for id in ["", "a#b", "#", "a b", "a!", "a\"b", "a\0b", "a\tb", "a\nb"] {
         let at = format!("id {id:?}");
-        assert_error!(s.list_definition_versions(&ctx, id, PageRequest::first(10)).await, WorkflowError::InvalidDefinition(_), format!("list_definition_versions {at}"));
+        assert_error!(s.list_definition_versions(&ctx, id, CursorPageRequest::first(10)).await, WorkflowError::InvalidDefinition(_), format!("list_definition_versions {at}"));
         // The definition filter of an execution listing is an id as well (an empty filter is
         // not applied, so only the non-empty ids are tried)
         if !id.is_empty() {
-            let listed = s.list_executions_by_status(&ctx, vec![pending()], None, Some(id), PageRequest::first(10)).await;
+            let listed = s.list_executions_by_status(&ctx, vec![pending()], None, Some(id), CursorPageRequest::first(10)).await;
             assert_error!(listed, WorkflowError::InvalidDefinition(_), format!("list_executions_by_status filter {at}"));
         }
         assert_error!(s.delete_definition(&ctx, id, "1.0").await, WorkflowError::InvalidDefinition(_), format!("delete_definition {at}"));
@@ -1017,7 +1017,7 @@ pub async fn labels_are_returned_across_the_lookup_batch_boundary(h: Harness) {
 
     // One page of 600 holds all 501: the labels of one page are read in two batches (500 + 1)
     let page = s
-        .list_executions_by_status(&ctx, vec![pending()], None, None, PageRequest::first(600))
+        .list_executions_by_status(&ctx, vec![pending()], None, None, CursorPageRequest::first(600))
         .await
         .unwrap();
     assert_eq!(page.next, None, "a page that holds everything has no next");
@@ -1108,7 +1108,7 @@ pub async fn every_list_pages_exactly_at_the_boundaries(h: Harness) {
 pub async fn empty_lists_are_one_empty_page_without_a_next_token(h: Harness) {
     let s = &*h.storage;
     let ctx = h.scope();
-    let first = || PageRequest::first(5);
+    let first = || CursorPageRequest::first(5);
     let scope = Some((ctx.tenant_id(), ctx.namespace()));
 
     let page = s.list_definitions(&ctx, None, first()).await.unwrap();
@@ -1137,7 +1137,7 @@ pub async fn limits_outside_the_allowed_range_and_bad_tokens_are_rejected(h: Har
     let ctx = h.scope();
     let id = h.execution(&ctx, None).await;
     let scope = Some((ctx.tenant_id(), ctx.namespace()));
-    let token_less = |limit: usize| PageRequest::first(limit);
+    let token_less = |limit: usize| CursorPageRequest::first(limit);
 
     for limit in [0, MAX_PAGE_SIZE + 1, usize::MAX] {
         let at = format!("limit {limit}");
@@ -1154,7 +1154,7 @@ pub async fn limits_outside_the_allowed_range_and_bad_tokens_are_rejected(h: Har
     assert_eq!(page.items.len(), 1);
 
     for (token, expected) in [("garbage", "unknown version"), ("v1.zz", "malformed"), ("v1.00", "malformed")] {
-        let bad = || PageRequest::continuing(5, token);
+        let bad = || CursorPageRequest::continuing(5, token);
         let at = format!("token {token:?}");
         assert_invalid(s.list_definitions(&ctx, None, bad()).await, expected, &at);
         assert_invalid(s.list_definition_versions(&ctx, "wf", bad()).await, expected, &at);
@@ -1164,7 +1164,7 @@ pub async fn limits_outside_the_allowed_range_and_bad_tokens_are_rejected(h: Har
         assert_invalid(stale, expected, &at);
     }
     let too_long = format!("v1.{}", "0".repeat(10_000));
-    assert_invalid(s.list_definitions(&ctx, None, PageRequest::continuing(5, &too_long)).await, "too long", "a token past the bound");
+    assert_invalid(s.list_definitions(&ctx, None, CursorPageRequest::continuing(5, &too_long)).await, "too long", "a token past the bound");
 }
 
 /// A page token names the tenant and namespace it was issued for: another tenant, or another
@@ -1185,15 +1185,15 @@ pub async fn a_token_of_another_tenant_or_namespace_is_rejected(h: Harness) {
 
     let in_a = Some((a.tenant_id(), a.namespace()));
     let token = |next: Option<String>| next.expect("a second page exists");
-    let definitions = token(s.list_definitions(&a, None, PageRequest::first(1)).await.unwrap().next);
-    let versions = token(s.list_definition_versions(&a, "wf", PageRequest::first(1)).await.unwrap().next);
-    let steps = token(s.get_step_execution_history(&a, &id, PageRequest::first(1)).await.unwrap().next);
-    let executions = token(s.list_executions_by_status(&a, vec![pending()], None, None, PageRequest::first(1)).await.unwrap().next);
-    let stale = token(s.list_stale_executions(&recovery(), in_a, THRESHOLD, vec![pending()], PageRequest::first(1)).await.unwrap().next);
+    let definitions = token(s.list_definitions(&a, None, CursorPageRequest::first(1)).await.unwrap().next);
+    let versions = token(s.list_definition_versions(&a, "wf", CursorPageRequest::first(1)).await.unwrap().next);
+    let steps = token(s.get_step_execution_history(&a, &id, CursorPageRequest::first(1)).await.unwrap().next);
+    let executions = token(s.list_executions_by_status(&a, vec![pending()], None, None, CursorPageRequest::first(1)).await.unwrap().next);
+    let stale = token(s.list_stale_executions(&recovery(), in_a, THRESHOLD, vec![pending()], CursorPageRequest::first(1)).await.unwrap().next);
 
     for (intruder, expected) in [(&b, "another tenant"), (&a_other_namespace, "another namespace")] {
         let at = |list: &str| format!("{list} token used by {expected}");
-        let with = |token: &String| PageRequest::continuing(1, token);
+        let with = |token: &String| CursorPageRequest::continuing(1, token);
         assert_invalid(s.list_definitions(intruder, None, with(&definitions)).await, expected, &at("definitions"));
         assert_invalid(s.list_definition_versions(intruder, "wf", with(&versions)).await, expected, &at("versions"));
         assert_invalid(s.get_step_execution_history(intruder, &id, with(&steps)).await, expected, &at("steps"));
@@ -1203,8 +1203,8 @@ pub async fn a_token_of_another_tenant_or_namespace_is_rejected(h: Harness) {
         assert_invalid(scan, expected, &at("stale scan of another scope"));
     }
     // The owner can use its own tokens, and a cross-tenant scan accepts a token of any tenant
-    assert!(s.list_executions_by_status(&a, vec![pending()], None, None, PageRequest::continuing(1, &executions)).await.is_ok());
-    let unscoped = s.list_stale_executions(&recovery(), None, THRESHOLD, vec![pending()], PageRequest::continuing(1, &stale)).await;
+    assert!(s.list_executions_by_status(&a, vec![pending()], None, None, CursorPageRequest::continuing(1, &executions)).await.is_ok());
+    let unscoped = s.list_stale_executions(&recovery(), None, THRESHOLD, vec![pending()], CursorPageRequest::continuing(1, &stale)).await;
     assert!(unscoped.is_ok(), "{unscoped:?}");
 }
 
@@ -1256,7 +1256,7 @@ pub async fn a_forged_token_of_the_same_scope_only_moves_the_sweep(h: Harness) {
     }
     let scope = Some((tenant.as_str(), namespace.as_str()));
     let proof = recovery();
-    let first = PageRequest::first(2);
+    let first = CursorPageRequest::first(2);
     let next = |token: Option<String>| token.expect("a second page exists");
     let tokens = ForgedTokens {
         executions: next(s.list_executions_by_status(&ctx, vec![running()], None, None, first.clone()).await.unwrap().next),
@@ -1286,7 +1286,7 @@ async fn assert_forged_positions_keep_the_rows(
         let at = format!("tail {tail:?}");
         let mut fields = token_fields(executions);
         (fields[2], fields[3]) = (before.to_string(), format!("forged{tail}"));
-        let swept = collect_after(PageRequest::continuing(2, &token_of(&fields)), |page| {
+        let swept = collect_after(CursorPageRequest::continuing(2, &token_of(&fields)), |page| {
             s.list_executions_by_status(ctx, vec![running()], None, None, page)
         })
         .await
@@ -1295,7 +1295,7 @@ async fn assert_forged_positions_keep_the_rows(
 
         let mut fields = token_fields(definitions);
         (fields[2], fields[3]) = (format!("0{tail}"), "0".to_string());
-        let swept = collect_after(PageRequest::continuing(2, &token_of(&fields)), |page| {
+        let swept = collect_after(CursorPageRequest::continuing(2, &token_of(&fields)), |page| {
             s.list_definitions(ctx, None, page)
         })
         .await
@@ -1304,7 +1304,7 @@ async fn assert_forged_positions_keep_the_rows(
 
         let mut fields = token_fields(versions);
         fields[3] = format!("0{tail}");
-        let swept = collect_after(PageRequest::continuing(2, &token_of(&fields)), |page| {
+        let swept = collect_after(CursorPageRequest::continuing(2, &token_of(&fields)), |page| {
             s.list_definition_versions(ctx, "wf", page)
         })
         .await
@@ -1317,7 +1317,7 @@ async fn assert_forged_positions_keep_the_rows(
         let step_id = fields[2].clone();
         let prefix = step_id.rsplit_once(':').map_or(String::new(), |(execution, _)| format!("{execution}:"));
         fields[2] = format!("{prefix}0{tail}");
-        let swept = collect_after(PageRequest::continuing(2, &token_of(&fields)), |page| {
+        let swept = collect_after(CursorPageRequest::continuing(2, &token_of(&fields)), |page| {
             s.get_step_execution_history(ctx, &mine[0], page)
         })
         .await
@@ -1348,7 +1348,7 @@ async fn assert_forged_stale_position_keeps_the_rows(
             cursor[1] = "0".to_string();
         }
     }
-    let swept = collect_after(PageRequest::continuing(2, &token_of(&fields)), |page| {
+    let swept = collect_after(CursorPageRequest::continuing(2, &token_of(&fields)), |page| {
         s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], page)
     })
     .await
@@ -1391,7 +1391,7 @@ async fn assert_foreign_scopes_are_rejected(
         let scoped = |token: &str| {
             let mut fields = token_fields(token);
             (fields[0], fields[1]) = (field_tenant.to_string(), field_namespace.to_string());
-            PageRequest::continuing(2, &token_of(&fields))
+            CursorPageRequest::continuing(2, &token_of(&fields))
         };
         assert_invalid(s.list_executions_by_status(ctx, vec![running()], None, None, scoped(executions)).await, expected, &at("executions"));
         assert_invalid(s.list_definitions(ctx, None, scoped(definitions)).await, expected, &at("definitions"));
@@ -1405,7 +1405,7 @@ async fn assert_foreign_scopes_are_rejected(
                 (cursor[2], cursor[3]) = (field_tenant.to_string(), field_namespace.to_string());
             }
         }
-        let page = PageRequest::continuing(2, &token_of(&fields));
+        let page = CursorPageRequest::continuing(2, &token_of(&fields));
         let scan = s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], page).await;
         assert_invalid(scan, expected, &at("stale"));
     }
@@ -1423,7 +1423,7 @@ pub async fn tokens_that_do_not_fit_the_query_are_invalid_arguments(h: Harness) 
     let with = |fields: &[&str]| {
         let mut all = vec![tenant.clone(), namespace.clone()];
         all.extend(fields.iter().map(|field| field.to_string()));
-        PageRequest::continuing(2, &token_of(&all))
+        CursorPageRequest::continuing(2, &token_of(&all))
     };
     // The versions of "wf" cannot continue after a token of "other"
     assert_invalid(s.list_definition_versions(&ctx, "wf", with(&["other", "1"])).await, "malformed", "versions of another definition");
@@ -1450,7 +1450,7 @@ pub async fn a_control_character_or_a_bad_id_byte_in_a_token_is_malformed(h: Har
     let token = |fields: &[&str]| {
         let mut all = vec![tenant.clone(), namespace.clone()];
         all.extend(fields.iter().map(|field| field.to_string()));
-        PageRequest::continuing(2, &token_of(&all))
+        CursorPageRequest::continuing(2, &token_of(&all))
     };
     let scope = Some((tenant.as_str(), namespace.as_str()));
     let proof = recovery();
@@ -1469,7 +1469,7 @@ pub async fn a_control_character_or_a_bad_id_byte_in_a_token_is_malformed(h: Har
     }
     // A control character in the tenant or namespace field, however it is spelled
     for bad in ["t\0x", "\0", "t\u{7f}", "t\nx"] {
-        let forged = |fields: &[&str]| PageRequest::continuing(2, &token_of(&fields.iter().map(|f| f.to_string()).collect::<Vec<_>>()));
+        let forged = |fields: &[&str]| CursorPageRequest::continuing(2, &token_of(&fields.iter().map(|f| f.to_string()).collect::<Vec<_>>()));
         let at = |list: &str| format!("{list}, tenant {bad:?}");
         assert_invalid(s.list_definitions(&ctx, None, forged(&[bad, &namespace, "wf", "1.0"])).await, "malformed", &at("definitions"));
         let listed = s.list_executions_by_status(&ctx, vec![pending()], None, None, forged(&[bad, &namespace, &before, &id])).await;
@@ -1570,13 +1570,13 @@ pub async fn heartbeats_between_pages_do_not_move_rows_in_a_node_or_status_listi
     }
     let by_node = |page| s.list_executions_by_status(&ctx, vec![running()], Some("n1"), None, page);
     let by_status = |page| s.list_executions_by_status(&ctx, vec![running()], None, None, page);
-    let first_node = by_node(PageRequest::first(2)).await.unwrap();
-    let first_status = by_status(PageRequest::first(2)).await.unwrap();
+    let first_node = by_node(CursorPageRequest::first(2)).await.unwrap();
+    let first_status = by_status(CursorPageRequest::first(2)).await.unwrap();
     for id in &mine {
         s.update_heartbeat(&ctx, id, "n1").await.unwrap();
     }
-    let rest_node = collect_after(PageRequest::following(2, first_node.next.clone()).unwrap(), by_node).await.unwrap();
-    let rest_status = collect_after(PageRequest::following(2, first_status.next.clone()).unwrap(), by_status).await.unwrap();
+    let rest_node = collect_after(CursorPageRequest::following(2, first_node.next.clone()).unwrap(), by_node).await.unwrap();
+    let rest_status = collect_after(CursorPageRequest::following(2, first_status.next.clone()).unwrap(), by_status).await.unwrap();
     let node_ids: Vec<String> = ids_of(&first_node.items).into_iter().chain(ids_of(&rest_node)).collect();
     let status_ids: Vec<String> = ids_of(&first_status.items).into_iter().chain(ids_of(&rest_status)).collect();
     assert_eq!(node_ids, mine, "node listing");
@@ -1594,16 +1594,16 @@ pub async fn a_status_change_between_pages_neither_repeats_nor_loses_a_row(h: Ha
     }
     let both = |page| s.list_executions_by_status(&ctx, vec![pending(), running()], None, None, page);
     let pending_only = |page| s.list_executions_by_status(&ctx, vec![pending()], None, None, page);
-    let first_both = both(PageRequest::first(3)).await.unwrap();
-    let first_pending = pending_only(PageRequest::first(3)).await.unwrap();
+    let first_both = both(CursorPageRequest::first(3)).await.unwrap();
+    let first_pending = pending_only(CursorPageRequest::first(3)).await.unwrap();
     assert_eq!(ids_of(&first_both.items), created[..3], "three oldest");
     // One row already listed and one not yet listed change status
     s.update_execution_status(&ctx, &created[1], running()).await.unwrap();
     s.update_execution_status(&ctx, &created[5], running()).await.unwrap();
 
-    let rest = collect_after(PageRequest::following(3, first_both.next).unwrap(), both).await.unwrap();
+    let rest = collect_after(CursorPageRequest::following(3, first_both.next).unwrap(), both).await.unwrap();
     assert_eq!(ids_of(&rest), created[3..], "both statuses: no repeat of created[1], created[5] stays");
-    let rest = collect_after(PageRequest::following(3, first_pending.next).unwrap(), pending_only).await.unwrap();
+    let rest = collect_after(CursorPageRequest::following(3, first_pending.next).unwrap(), pending_only).await.unwrap();
     let expected: Vec<String> = [3, 4, 6, 7].iter().map(|i| created[*i].clone()).collect();
     assert_eq!(ids_of(&rest), expected, "pending only: created[5] left the status");
 }
@@ -1683,7 +1683,7 @@ pub async fn the_definition_filter_pages_in_full_pages(h: Harness) {
     assert_shape(&on_node, 3, 2, "definition wf on n1");
     let listed: Vec<WorkflowExecution> = on_node.into_iter().flat_map(|page| page.items).collect();
     assert_eq!(ids_of(&listed), [&wf[0], &wf[2], &wf[4]].map(String::clone).to_vec());
-    let none = s.list_executions_by_status(&ctx, vec![pending()], None, Some("nobody"), PageRequest::first(2)).await.unwrap();
+    let none = s.list_executions_by_status(&ctx, vec![pending()], None, Some("nobody"), CursorPageRequest::first(2)).await.unwrap();
     assert_eq!((none.items.len(), none.next), (0, None));
 }
 
@@ -1719,14 +1719,14 @@ pub async fn rows_inserted_before_and_after_the_cursor_neither_repeat_nor_gap(h:
     for index in 1..=9 {
         h.define(&ctx, &format!("d{index:02}"), "1", "Flow").await;
     }
-    let first = s.list_definitions(&ctx, None, PageRequest::first(3)).await.unwrap();
+    let first = s.list_definitions(&ctx, None, CursorPageRequest::first(3)).await.unwrap();
     let ids = |definitions: &[plexspaces_workflow::WorkflowDefinition]| -> Vec<String> {
         definitions.iter().map(|d| d.id.clone()).collect()
     };
     assert_eq!(ids(&first.items), ["d01", "d02", "d03"]);
     h.define(&ctx, "d00", "1", "Flow").await; // sorts before the cursor
     h.define(&ctx, "d99", "1", "Flow").await; // sorts after it
-    let rest = collect_after(PageRequest::following(3, first.next).unwrap(), |page| {
+    let rest = collect_after(CursorPageRequest::following(3, first.next).unwrap(), |page| {
         s.list_definitions(&ctx, None, page)
     })
     .await
@@ -1739,9 +1739,9 @@ pub async fn rows_inserted_before_and_after_the_cursor_neither_repeat_nor_gap(h:
     for _ in 0..6 {
         created.push(h.execution(&scope, None).await);
     }
-    let page = s.list_executions_by_status(&scope, vec![pending()], None, None, PageRequest::first(3)).await.unwrap();
+    let page = s.list_executions_by_status(&scope, vec![pending()], None, None, CursorPageRequest::first(3)).await.unwrap();
     created.push(h.execution(&scope, None).await);
-    let rest = collect_after(PageRequest::following(3, page.next).unwrap(), |page| {
+    let rest = collect_after(CursorPageRequest::following(3, page.next).unwrap(), |page| {
         s.list_executions_by_status(&scope, vec![pending()], None, None, page)
     })
     .await
@@ -1764,13 +1764,13 @@ pub async fn a_row_claimed_between_pages_is_dropped_and_nothing_else_is_lost(h: 
     let scope = Some((ctx.tenant_id(), ctx.namespace()));
     let proof = recovery();
     let scan = |page| s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], page);
-    let first = scan(PageRequest::first(2)).await.unwrap();
+    let first = scan(CursorPageRequest::first(2)).await.unwrap();
     let first_ids: Vec<String> = first.items.iter().map(|(_, e)| e.execution_id.clone()).collect();
     assert_eq!(first_ids, stale[..2], "longest silent first");
 
     s.claim_stale_execution(&ctx, &stale[3], "new-node", THRESHOLD, first_resume()).await.unwrap();
 
-    let rest = collect_after(PageRequest::following(2, first.next).unwrap(), scan).await.unwrap();
+    let rest = collect_after(CursorPageRequest::following(2, first.next).unwrap(), scan).await.unwrap();
     let rest_ids: Vec<String> = rest.iter().map(|(_, e)| e.execution_id.clone()).collect();
     let expected: Vec<String> = [&stale[2], &stale[4], &stale[5]].map(String::clone).to_vec();
     assert_eq!(rest_ids, expected, "the claimed row is gone, no other row is lost or repeated");
@@ -1813,7 +1813,7 @@ pub async fn paged_order_equals_the_single_page_order(h: Harness) {
     for _ in 0..30 {
         ids.push(h.execution(&ctx, None).await);
     }
-    let big = PageRequest::first(1000);
+    let big = CursorPageRequest::first(1000);
     let whole = s.list_executions_by_status(&ctx, vec![pending()], None, None, big.clone()).await.unwrap();
     let paged = collect(7, |page| s.list_executions_by_status(&ctx, vec![pending()], None, None, page)).await.unwrap();
     assert_eq!(ids_of(&paged), ids_of(&whole.items));
@@ -1905,7 +1905,7 @@ pub async fn an_over_long_node_id_is_refused_and_the_longest_allowed_works(h: Ha
     let claimed = s.claim_stale_execution(&ctx, &id, &too_long, THRESHOLD, first_resume()).await;
     assert_error!(claimed, WorkflowError::InvalidDefinition(_), "claim with an over-long node id");
     assert_error!(s.release_ownership(&ctx, &too_long).await, WorkflowError::InvalidDefinition(_), "release with an over-long node id");
-    let listed = s.list_executions_by_status(&ctx, vec![pending()], Some(&too_long), None, PageRequest::first(10)).await;
+    let listed = s.list_executions_by_status(&ctx, vec![pending()], Some(&too_long), None, CursorPageRequest::first(10)).await;
     assert_error!(listed, WorkflowError::InvalidDefinition(_), "node filter with an over-long node id");
     // The refused calls changed nothing
     let on_node = all_executions(s, &ctx, vec![pending()], Some(&longest)).await.unwrap();
@@ -2105,7 +2105,7 @@ pub async fn three_hundred_poison_rows_do_not_hide_a_healthy_row(h: Harness) {
 
     let scope = Some((ctx.tenant_id(), ctx.namespace()));
     let page = s
-        .list_stale_executions(&recovery(), scope, THRESHOLD, vec![running()], PageRequest::first(100))
+        .list_stale_executions(&recovery(), scope, THRESHOLD, vec![running()], CursorPageRequest::first(100))
         .await
         .unwrap();
 
@@ -2128,14 +2128,14 @@ pub async fn a_page_token_survives_a_row_becoming_backed_off_between_pages(h: Ha
     let scope = Some((ctx.tenant_id(), ctx.namespace()));
     let proof = recovery();
     let scan = |page| s.list_stale_executions(&proof, scope, THRESHOLD, vec![running()], page);
-    let first = scan(PageRequest::first(2)).await.unwrap();
+    let first = scan(CursorPageRequest::first(2)).await.unwrap();
     let first_ids: Vec<String> = first.items.iter().map(|(_, e)| e.execution_id.clone()).collect();
     assert_eq!(first_ids, stale[..2]);
 
     s.claim_stale_execution(&ctx, &stale[3], "new-node", THRESHOLD, first_resume()).await.unwrap();
     h.control.age_row(&ctx, &stale[3], THRESHOLD as i64 + 1).await;
 
-    let rest = collect_after(PageRequest::following(2, first.next).unwrap(), scan).await.unwrap();
+    let rest = collect_after(CursorPageRequest::following(2, first.next).unwrap(), scan).await.unwrap();
     let rest_ids: Vec<String> = rest.iter().map(|(_, e)| e.execution_id.clone()).collect();
     let expected: Vec<String> = [&stale[2], &stale[4], &stale[5]].map(String::clone).to_vec();
     assert_eq!(rest_ids, expected, "the backed-off row is skipped, nothing else is lost or repeated");

@@ -48,7 +48,7 @@ import "google/api/annotations.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/pool/pool;plexspaces_pool_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/pool/pool;plexspaces_pool_v1";
 
 // Pool scaling state
 enum ScalingState {
@@ -297,7 +297,9 @@ service PoolService {
     };
   }
 
-  // Drain pool (stop accepting new checkouts)
+  // Drain pool: refuse new checkouts and wait for every worker to be checked in. A drain that
+  // times out fails with DEADLINE_EXCEEDED (the pool keeps refusing checkouts); `drained` is
+  // true on success.
   rpc Drain(DrainRequest) returns (DrainResponse) {
     option (google.api.http) = {
       post: "/api/v1/pools/{pool_name}:drain"
@@ -366,7 +368,8 @@ message CheckinRequest {
   string actor_id = 3;
   string checkout_id = 4;
 
-  // Optional: actor health status
+  // Health of the worker as the holder saw it. Must be set explicitly: an unset (false) value
+  // reports the worker unhealthy and the pool replaces it.
   bool healthy = 5;
 }
 
@@ -462,37 +465,8 @@ message DeletePoolResponse {
 message StreamMetricsRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   string pool_name = 2;
-  google.protobuf.Duration interval = 3; // Update frequency
+  // Sampling period; clamped to 1 s..1 h, default 5 s. The stream sends one sample at once and
+  // ends with the pool.
+  google.protobuf.Duration interval = 3;
 }
 
-// ==================== Error Types ====================
-
-// Elastic pool error types
-//
-// ## Purpose
-// Defines error types for elastic pool operations.
-// Used in error responses and for error handling in pool service.
-enum ElasticPoolError {
-  ELASTIC_POOL_ERROR_UNSPECIFIED = 0;
-
-  // Pool not found
-  ELASTIC_POOL_ERROR_POOL_NOT_FOUND = 1;
-
-  // Checkout timeout (waited too long for actor)
-  ELASTIC_POOL_ERROR_CHECKOUT_TIMEOUT = 2;
-
-  // Pool exhausted (all actors busy, max size reached)
-  ELASTIC_POOL_ERROR_POOL_EXHAUSTED = 3;
-
-  // Circuit open (too many failures)
-  ELASTIC_POOL_ERROR_CIRCUIT_OPEN = 4;
-
-  // Pool draining (not accepting new requests)
-  ELASTIC_POOL_ERROR_POOL_DRAINING = 5;
-
-  // Invalid configuration
-  ELASTIC_POOL_ERROR_INVALID_CONFIG = 6;
-
-  // Actor error
-  ELASTIC_POOL_ERROR_ACTOR_ERROR = 7;
-}

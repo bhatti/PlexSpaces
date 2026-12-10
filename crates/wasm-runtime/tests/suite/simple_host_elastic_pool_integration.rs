@@ -40,12 +40,17 @@ mod tests {
 
     #[async_trait]
     impl ElasticPoolService for MockPoolService {
-        async fn create_pool(&self, _config: PoolConfig) -> Result<String, PoolServiceError> {
+        async fn create_pool(
+            &self,
+            _ctx: &plexspaces_common::RequestContext,
+            _config: PoolConfig,
+        ) -> Result<String, PoolServiceError> {
             unimplemented!("tests do not call create_pool on host")
         }
 
         async fn checkout(
             &self,
+            _ctx: &plexspaces_common::RequestContext,
             pool_name: &str,
             _timeout: Duration,
         ) -> Result<ActorHandle, PoolServiceError> {
@@ -63,6 +68,7 @@ mod tests {
 
         async fn checkin(
             &self,
+            _ctx: &plexspaces_common::RequestContext,
             pool_name: &str,
             _actor_id: &str,
             _checkout_id: &str,
@@ -74,7 +80,11 @@ mod tests {
             }
         }
 
-        async fn get_metrics(&self, pool_name: &str) -> Result<PoolMetrics, PoolServiceError> {
+        async fn get_metrics(
+            &self,
+            _ctx: &plexspaces_common::RequestContext,
+            pool_name: &str,
+        ) -> Result<PoolMetrics, PoolServiceError> {
             match &self.pool_name {
                 Some(name) if name == pool_name => Ok(PoolMetrics {
                     name: pool_name.to_string(),
@@ -105,24 +115,43 @@ mod tests {
             }
         }
 
-        async fn scale_to(&self, _pool_name: &str, _size: u32) -> Result<(), PoolServiceError> {
+        async fn scale_to(
+            &self,
+            _ctx: &plexspaces_common::RequestContext,
+            _pool_name: &str,
+            _size: u32,
+        ) -> Result<(), PoolServiceError> {
             unimplemented!("tests do not call scale_to")
         }
 
-        async fn scale_by(&self, _pool_name: &str, _delta: i32) -> Result<(), PoolServiceError> {
+        async fn scale_by(
+            &self,
+            _ctx: &plexspaces_common::RequestContext,
+            _pool_name: &str,
+            _delta: i32,
+        ) -> Result<(), PoolServiceError> {
             unimplemented!("tests do not call scale_by")
         }
 
-        async fn pause_scaling(&self, _pool_name: &str) -> Result<(), PoolServiceError> {
+        async fn pause_scaling(
+            &self,
+            _ctx: &plexspaces_common::RequestContext,
+            _pool_name: &str,
+        ) -> Result<(), PoolServiceError> {
             unimplemented!("tests do not call pause_scaling")
         }
 
-        async fn resume_scaling(&self, _pool_name: &str) -> Result<(), PoolServiceError> {
+        async fn resume_scaling(
+            &self,
+            _ctx: &plexspaces_common::RequestContext,
+            _pool_name: &str,
+        ) -> Result<(), PoolServiceError> {
             unimplemented!("tests do not call resume_scaling")
         }
 
         async fn drain(
             &self,
+            _ctx: &plexspaces_common::RequestContext,
             _pool_name: &str,
             _timeout: Duration,
         ) -> Result<u32, PoolServiceError> {
@@ -131,11 +160,14 @@ mod tests {
 
         async fn delete_pool(
             &self,
+            _ctx: &plexspaces_common::RequestContext,
             _pool_name: &str,
             _force: bool,
         ) -> Result<(), PoolServiceError> {
             unimplemented!("tests do not call delete_pool")
         }
+
+        async fn shutdown(&self, _timeout: Duration) {}
     }
 
     fn create_host_with_service(svc: Arc<dyn ElasticPoolService>) -> SimpleHostImpl {
@@ -211,6 +243,142 @@ mod tests {
         assert_eq!(parsed.current_load, 0.33);
     }
 
+    /// Records the scope each call arrives with and refuses every checkout with a quota error.
+    #[derive(Default)]
+    struct ScopeRecorder {
+        scopes: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl ElasticPoolService for ScopeRecorder {
+        async fn create_pool(
+            &self,
+            _ctx: &plexspaces_common::RequestContext,
+            _config: PoolConfig,
+        ) -> Result<String, PoolServiceError> {
+            unimplemented!()
+        }
+
+        async fn checkout(
+            &self,
+            ctx: &plexspaces_common::RequestContext,
+            _pool_name: &str,
+            _timeout: Duration,
+        ) -> Result<ActorHandle, PoolServiceError> {
+            use plexspaces_common::RequestContextExt;
+            self.scopes
+                .lock()
+                .unwrap()
+                .push((ctx.tenant_id().to_string(), ctx.namespace().to_string()));
+            Err(PoolServiceError::QuotaExceeded("scope is full".to_string()))
+        }
+
+        async fn checkin(
+            &self,
+            _ctx: &plexspaces_common::RequestContext,
+            _pool_name: &str,
+            _actor_id: &str,
+            _checkout_id: &str,
+            _healthy: bool,
+        ) -> Result<(), PoolServiceError> {
+            Err(PoolServiceError::InvalidCheckout("not yours".to_string()))
+        }
+
+        async fn get_metrics(
+            &self,
+            _ctx: &plexspaces_common::RequestContext,
+            _pool_name: &str,
+        ) -> Result<PoolMetrics, PoolServiceError> {
+            unimplemented!()
+        }
+
+        async fn scale_to(
+            &self,
+            _: &plexspaces_common::RequestContext,
+            _: &str,
+            _: u32,
+        ) -> Result<(), PoolServiceError> {
+            unimplemented!()
+        }
+
+        async fn scale_by(
+            &self,
+            _: &plexspaces_common::RequestContext,
+            _: &str,
+            _: i32,
+        ) -> Result<(), PoolServiceError> {
+            unimplemented!()
+        }
+
+        async fn pause_scaling(
+            &self,
+            _: &plexspaces_common::RequestContext,
+            _: &str,
+        ) -> Result<(), PoolServiceError> {
+            unimplemented!()
+        }
+
+        async fn resume_scaling(
+            &self,
+            _: &plexspaces_common::RequestContext,
+            _: &str,
+        ) -> Result<(), PoolServiceError> {
+            unimplemented!()
+        }
+
+        async fn drain(
+            &self,
+            _: &plexspaces_common::RequestContext,
+            _: &str,
+            _: Duration,
+        ) -> Result<u32, PoolServiceError> {
+            unimplemented!()
+        }
+
+        async fn delete_pool(
+            &self,
+            _: &plexspaces_common::RequestContext,
+            _: &str,
+            _: bool,
+        ) -> Result<(), PoolServiceError> {
+            unimplemented!()
+        }
+
+        async fn shutdown(&self, _timeout: Duration) {}
+    }
+
+    #[tokio::test]
+    async fn a_guest_acts_in_its_deployed_scope_and_gets_the_error_code_name() {
+        let recorder = Arc::new(ScopeRecorder::default());
+        let host_functions = Arc::new(
+            HostFunctions::with_all_services(
+                None, None, None, None, None, None, None, None,
+                Some(recorder.clone() as Arc<dyn ElasticPoolService>),
+                None, None,
+            )
+            .with_tenant("acme".to_string(), "orders".to_string()),
+        );
+        let mut host = SimpleHostImpl::new(
+            ActorId::new("test-actor", "test-type", "orders", "test-node").unwrap(),
+            host_functions,
+            None,
+        );
+
+        let checkout = host.pool_checkout("p".to_string(), 100).await.unwrap_err();
+        let checkin = host
+            .pool_checkin("p".to_string(), "a".to_string(), "c".to_string(), true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            *recorder.scopes.lock().unwrap(),
+            vec![("acme".to_string(), "orders".to_string())],
+            "the pool sees the guest's deployed tenant and namespace, never a guest value"
+        );
+        assert!(checkout.starts_with("pool_checkout failed: POOL_SERVICE_ERROR_QUOTA_EXCEEDED: "), "{checkout}");
+        assert!(checkin.starts_with("pool_checkin failed: POOL_SERVICE_ERROR_INVALID_CHECKOUT: "), "{checkin}");
+    }
+
     #[tokio::test]
     async fn test_simple_host_pool_not_configured_returns_error() {
         let host_functions = Arc::new(HostFunctions::new());
@@ -222,15 +390,21 @@ mod tests {
 
         let out = host.pool_checkout("any-pool".to_string(), 100).await;
         let err = out.expect_err("pool_checkout without service should fail");
-        assert!(err.contains("not configured") || err.contains("Elastic pool"));
+        assert_eq!(err, "Elastic pool service not configured");
 
         let out_checkin = host
             .pool_checkin("any".to_string(), "a".to_string(), "c".to_string(), true)
             .await;
-        assert!(out_checkin.is_err());
+        assert_eq!(
+            out_checkin.unwrap_err(),
+            "Elastic pool service not configured"
+        );
 
         let out_metrics = host.pool_get_metrics("any".to_string()).await;
-        assert!(out_metrics.is_err());
+        assert_eq!(
+            out_metrics.unwrap_err(),
+            "Elastic pool service not configured"
+        );
     }
 
     #[tokio::test]

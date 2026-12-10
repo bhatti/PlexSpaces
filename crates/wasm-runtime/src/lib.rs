@@ -47,7 +47,6 @@
 //! - [`WasmRuntime`]: Main runtime for loading and executing WASM modules
 //! - [`HostFunctions`]: Host functions provided to WASM actors (send, spawn, tuplespace, log)
 //! - [`ResourceLimits`]: Memory, fuel, CPU time limits for sandboxing
-//! - [`InstancePool`]: Pre-instantiated instances for warm starts (< 10ms)
 //! - [`ModuleCache`]: Content-addressed cache for WASM modules
 //!
 //! ## Dependencies
@@ -109,42 +108,22 @@
 //! # }
 //! ```
 //!
-//! ### Advanced Usage: Instance Pooling for Warm Starts
-//! ```rust,no_run
-//! use plexspaces_wasm_runtime::{WasmRuntime, InstancePool, WasmConfig};
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! use std::sync::Arc;
-//! let runtime = WasmRuntime::new().await?;
-//! let module_bytes = std::fs::read("actor.wasm")?;
-//! let module = runtime.load_module("fast-actor", "1.0.0", &module_bytes).await?;
-//!
-//! // Create instance pool (pre-warm 10 instances)
-//! let config = WasmConfig::default();
-//! let pool = InstancePool::new(runtime.engine(), module.clone(), 10, config, "my-actor", "my-namespace", "node-1").await?;
-//!
-//! // Get instance from pool (< 10ms warm start)
-//! let mut pooled = pool.checkout().await?;
-//!
-//! // Use instance...
-//! let response = pooled.instance_mut().handle_message("sender", "process", vec![]).await?;
-//!
-//! // Instance automatically returns to pool when pooled is dropped
-//! # Ok(())
-//! # }
-//! ```
 //!
 //! ### Declared HTTP links
 //! ```rust
+//! use plexspaces_common::AppGrant;
 //! use plexspaces_wasm_runtime::WasmConfig;
 //!
 //! // `host-http.http-fetch(link-name, ...)` only reaches the links the application
 //! // declares in `ApplicationSpec.required_service_links`; the default is none.
 //! let config = WasmConfig {
-//!     allowed_service_links: ["payments-api".to_string()].into_iter().collect(),
+//!     grant: AppGrant {
+//!         allowed_service_links: ["payments-api".to_string()].into_iter().collect(),
+//!         ..Default::default()
+//!     },
 //!     ..Default::default()
 //! };
-//! assert!(config.allowed_service_links.contains("payments-api"));
+//! assert!(config.grant.allowed_service_links.contains("payments-api"));
 //! ```
 //!
 //! ## Design Principles
@@ -209,9 +188,9 @@ pub mod component_host;
 pub mod deployment_service;
 pub mod error;
 pub mod grpc_service;
+pub mod guest_journal;
 pub mod host_functions;
 pub mod instance;
-pub mod instance_pool;
 pub mod memory;
 pub mod module_cache;
 pub mod outbox_host;
@@ -227,9 +206,8 @@ pub use module_cache::ModuleCache;
 pub use deployment_service::WasmDeploymentService;
 pub use error::{WasmError, WasmResult};
 pub use grpc_service::WasmRuntimeServiceImpl;
-pub use host_functions::{HostFunctions, MessageSender, ALARM};
-pub use instance::{InstanceContext, WasmInstance};
-pub use instance_pool::{InstancePool, PoolStats, PooledInstance};
+pub use host_functions::{HostFunctions, GuestMessageSender, ALARM};
+pub use instance::{HostLinkers, InstanceContext, WasmInstance};
 pub use resource_limits::ResourceLimits;
 pub use runtime::{WasmModule, WasmRuntime};
 
@@ -271,6 +249,10 @@ pub mod wasm_runtime_helpers {
     }
 }
 
+/// Default cap on simultaneous Wasmtime instantiations per runtime: enough parallelism for a
+/// spawn burst without letting hundreds of compiles and linkers contend for CPU and memory.
+pub const DEFAULT_MAX_CONCURRENT_INSTANTIATIONS: u32 = 7;
+
 /// WASM actor configuration: resource limits plus the deploy-time scope of the instance
 #[derive(Clone)]
 pub struct WasmConfig {
@@ -280,9 +262,6 @@ pub struct WasmConfig {
     /// Configuration profile name (e.g., "default", "untrusted", "trusted")
     pub profile_name: String,
 
-    /// Enable instance pooling for warm starts
-    pub enable_pooling: bool,
-
     /// Enable ahead-of-time (AOT) compilation
     pub enable_aot: bool,
 
@@ -290,17 +269,9 @@ pub struct WasmConfig {
     /// Off by default for performance; enable when actor state must survive restarts.
     pub durability_enabled: bool,
 
-    /// Whether spawning is meant to check instances out of a per-module `InstancePool`.
-    /// On by default. The spawn path does not use the pool yet (see the TODO in
-    /// `instance_pool.rs` and `runtime.rs`): only the engine-level pooling allocator is active,
-    /// whatever this flag says.
-    pub use_instance_pool: bool,
-
-    /// Maximum concurrent instantiations (initial + re-instantiation) when pooling is enabled.
-    /// Limits total concurrent Wasmtime instantiations to avoid hitting Wasmtime's memory-stripe limit (default 10).
-    /// Per-actor re-instantiation lock serializes per actor; this global cap prevents N actors from
-    /// re-instantiating at once. Default: 8 (stays under Wasmtime's limit with headroom).
-    /// Only used when `enable_pooling` is true.
+    /// Maximum concurrent Wasmtime instantiations (initial and re-instantiation) per runtime.
+    /// Back-pressure for spawn bursts: extra instantiations wait for a permit instead of
+    /// exhausting CPU and memory. `None` uses [`DEFAULT_MAX_CONCURRENT_INSTANTIATIONS`].
     pub max_concurrent_instantiations: Option<u32>,
 
     /// Shared pool of send_after timer handles for the entire application.
@@ -318,10 +289,11 @@ pub struct WasmConfig {
     /// namespace a guest names in a WIT context is ignored.
     pub default_namespace: String,
 
-    /// Service links the application declared in `ApplicationSpec.required_service_links`.
-    /// `host-http.http-fetch` rejects every other link, so an actor cannot use another
-    /// tenant's node-wide link credentials; the empty set (the default) allows no link.
-    pub allowed_service_links: std::collections::HashSet<String>,
+    /// What the application declared in its `ApplicationSpec`: the service links
+    /// (`required_service_links`; `host-http.http-fetch` rejects every other link, so an actor
+    /// cannot use another tenant's node-wide link credentials) and the extra namespaces
+    /// (`allowed_namespaces`). The default grants no link and no namespace besides the own one.
+    pub grant: plexspaces_common::AppGrant,
 
     /// Id of the node running the application (from NodeConfig). An application registration
     /// of the guest is stored under it; empty outside a node, where such a registration fails.
@@ -345,18 +317,15 @@ impl Default for WasmConfig {
                 max_fuel: 10_000_000_000,           // 10 billion units
                 max_execution_time: None,           // Rely on fuel instead
                 max_table_elements: 10_000,
-                max_pooled_instances: 10,
             },
             profile_name: "default".to_string(),
-            enable_pooling: true,                   // Warm starts by default
             enable_aot: false,                      // JIT by default (faster deployment)
             durability_enabled: false,              // Off by default for performance
-            use_instance_pool: true, // On by default; the spawn path does not read it yet (see `WasmConfig`)
-            max_concurrent_instantiations: Some(7), // Default: 7 permits (leaves headroom under Wasmtime's limit of 10)
+            max_concurrent_instantiations: Some(DEFAULT_MAX_CONCURRENT_INSTANTIATIONS),
             shared_timer_pool: None,
             tenant_id: String::new(),
             default_namespace: String::new(),
-            allowed_service_links: Default::default(),
+            grant: Default::default(),
             node_id: String::new(),
             node_grpc_address: String::new(),
             reminder_wake: None,
@@ -375,10 +344,8 @@ impl From<plexspaces_proto::wasm::v1::WasmConfig> for WasmConfig {
             } else {
                 p.profile_name
             },
-            enable_pooling: p.enable_pooling,
             enable_aot: p.enable_aot,
             durability_enabled: p.durability_enabled,
-            use_instance_pool: p.use_instance_pool,
             max_concurrent_instantiations: if p.max_concurrent_instantiations > 0 {
                 Some(p.max_concurrent_instantiations)
             } else {
@@ -387,7 +354,7 @@ impl From<plexspaces_proto::wasm::v1::WasmConfig> for WasmConfig {
             shared_timer_pool: None,
             tenant_id: String::new(),
             default_namespace: String::new(),
-            allowed_service_links: Default::default(),
+            grant: Default::default(),
             node_id: String::new(),
             node_grpc_address: String::new(),
             reminder_wake: None,
@@ -403,16 +370,14 @@ mod tests {
     fn test_wasm_config_default() {
         let config = WasmConfig::default();
         assert_eq!(config.profile_name, "default");
-        assert!(config.enable_pooling);
         assert!(!config.enable_aot);
-        assert!(config.use_instance_pool);
         assert_eq!(config.limits.max_memory_bytes, 64 * 1024 * 1024); // 64MB (for Python)
     }
 
     #[test]
-    fn test_default_config_allows_no_service_links() {
-        assert!(WasmConfig::default().allowed_service_links.is_empty());
+    fn test_default_config_grants_no_service_link_and_no_extra_namespace() {
+        assert_eq!(WasmConfig::default().grant, Default::default());
         let from_proto = WasmConfig::from(plexspaces_proto::wasm::v1::WasmConfig::default());
-        assert!(from_proto.allowed_service_links.is_empty());
+        assert_eq!(from_proto.grant, Default::default());
     }
 }

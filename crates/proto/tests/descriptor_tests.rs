@@ -33,10 +33,25 @@ fn descriptor_set() -> FileDescriptorSet {
         .expect("the descriptor set decodes")
 }
 
+/// The file named `file_name` anywhere under `dir` (generated code is nested per package path).
+fn find_generated(dir: &Path, file_name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_generated(&path, file_name) {
+                return Some(found);
+            }
+        } else if path.file_name().is_some_and(|name| name == file_name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// The generated text of `package` with `extension` (`rs` or `tonic.rs`), lower-cased with its
 /// underscores removed; `None` when the file does not exist.
 fn generated_text(package: &str, extension: &str) -> Option<String> {
-    let path = generated_dir().join(format!("{package}.{extension}"));
+    let path = find_generated(&generated_dir(), &format!("{package}.{extension}"))?;
     let text = std::fs::read_to_string(path).ok()?;
     Some(text.to_lowercase().replace('_', ""))
 }

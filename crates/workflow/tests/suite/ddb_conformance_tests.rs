@@ -19,7 +19,7 @@
 //! The `WorkflowStorage` conformance scenarios on DynamoDB.
 //!
 //! Every test is `#[ignore]`d: it needs DynamoDB Local on the endpoint of
-//! `plexspaces_common::test_helpers::get_dynamodb_endpoint()` (`make test-aws-local`). Run them with
+//! `plexspaces_test_utils::service_guards::get_dynamodb_endpoint()` (`make test-aws-local`). Run them with
 //!
 //! ```text
 //! cargo test -p plexspaces-workflow --features ddb-backend --test integration_tests \
@@ -150,8 +150,8 @@ impl StorageControl for DynamoControl {
 }
 
 async fn open() -> Harness {
-    plexspaces_common::test_helpers::setup_aws_local_env();
-    let endpoint = plexspaces_common::test_helpers::get_dynamodb_endpoint();
+    plexspaces_test_utils::env::setup_aws_local_env();
+    let endpoint = plexspaces_test_utils::service_guards::get_dynamodb_endpoint();
     let storage = DynamoDBWorkflowStorage::new(
         "us-east-1".to_string(),
         TABLE_PREFIX.to_string(),

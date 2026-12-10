@@ -122,6 +122,7 @@ impl ActorServiceImpl {
         ctx: &RequestContext,
         req: BulkUpdateShardGroupRequest,
     ) -> Result<BulkUpdateShardGroupResponse, BoxError> {
+        Self::authorize_messages(ctx, req.updates.values())?;
         let group = self.scoped_shard_group(ctx, &req.group_id).await?;
 
         let request_id = req.request_id.clone();

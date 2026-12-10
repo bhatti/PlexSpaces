@@ -30,6 +30,7 @@
 //! priority and drives their lifecycle hooks and message interception.
 
 use async_trait::async_trait;
+use plexspaces_proto::facets::v1::FacetRejectionCode;
 use serde_json::Value;
 use std::any::Any;
 
@@ -185,6 +186,49 @@ pub trait Facet: Send + Sync + Any {
     }
 }
 
+/// Why a facet refused to let a message reach the actor's handler.
+///
+/// ## Purpose
+/// Carries a closed [`FacetRejectionCode`] and a human-readable message, so the sender of an
+/// ask can tell a refusal from a normal answer and branch on the code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FacetRejection {
+    /// Machine-readable reason class.
+    pub code: FacetRejectionCode,
+    /// Detail for the sender and the logs (for example the validation error text).
+    pub message: String,
+}
+
+impl FacetRejection {
+    /// A rejection with `code` and `message`.
+    pub fn new(code: FacetRejectionCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+
+    /// The proto code of the rejection.
+    pub fn code(&self) -> FacetRejectionCode {
+        self.code.clone()
+    }
+
+    /// Lowercase code name for metric labels and wire payloads (`invalid_argument`).
+    pub fn code_label(&self) -> &'static str {
+        match self.code {
+            FacetRejectionCode::FacetRejectionCodeUnspecified => "unspecified",
+            FacetRejectionCode::FacetRejectionCodeInvalidArgument => "invalid_argument",
+            FacetRejectionCode::FacetRejectionCodeFailedPrecondition => "failed_precondition",
+            FacetRejectionCode::FacetRejectionCodePermissionDenied => "permission_denied",
+            FacetRejectionCode::FacetRejectionCodeResourceExhausted => "resource_exhausted",
+            FacetRejectionCode::FacetRejectionCodeAborted => "aborted",
+        }
+    }
+}
+
+impl std::fmt::Display for FacetRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code_label(), self.message)
+    }
+}
+
 /// Result of intercepting a method
 #[derive(Debug)]
 pub enum InterceptResult {
@@ -194,8 +238,15 @@ pub enum InterceptResult {
     ReplaceArgs(Vec<u8>),
     /// Replace the result
     ReplaceResult(Vec<u8>),
-    /// Stop processing and return early
+    /// Stop processing and answer the sender with these bytes as a normal reply (a cache hit).
     ShortCircuit(Vec<u8>),
+    /// Stop processing and refuse the message.
+    ///
+    /// Decision: a refusal is its own variant, not a `ShortCircuit` carrying error JSON, because
+    /// the runtime must tell a refusal from an answer to count it, close it through the error
+    /// path and give the asker a typed error. A per-facet error type was rejected: the runtime
+    /// could not map it to a reply or a metric label without knowing every facet.
+    Reject(FacetRejection),
 }
 
 /// Outcome of before-method interception
@@ -209,6 +260,7 @@ pub enum InterceptResult {
 /// - `CallActor`: call the actor's handle_message with the original arguments
 /// - `CallActorWithArgs(args)`: call it with these replacement arguments (a facet returned `ReplaceArgs`)
 /// - `ShortCircuit(result)`: Don't call the actor, return this result directly
+/// - `Reject`: Don't call the actor, the facet refused the message
 #[derive(Debug, Clone)]
 pub enum BeforeInterceptOutcome {
     /// Call the actor with the unmodified arguments
@@ -217,6 +269,13 @@ pub enum BeforeInterceptOutcome {
     CallActorWithArgs(Vec<u8>),
     /// Don't call the actor, return this result directly (facet handled the message)
     ShortCircuit(Vec<u8>),
+    /// Don't call the actor: a facet refused the message
+    Reject {
+        /// Facet type of the rejecting facet (the `facet` metric label).
+        facet: String,
+        /// Why the facet refused.
+        rejection: FacetRejection,
+    },
 }
 
 /// How to handle errors
@@ -265,6 +324,10 @@ pub enum FacetError {
     /// Message interception processing failed
     #[error("Interception failed: {0}")]
     InterceptionFailed(String),
+
+    /// A facet type the roadmap lists (`BuiltInFacetType`) but the node does not provide yet.
+    #[error("Facet type not implemented: {0}")]
+    NotImplemented(String),
 }
 
 /// Metadata about a facet attached to an actor

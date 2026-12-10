@@ -311,6 +311,26 @@ async fn listing_application_infos_shows_a_restricted_caller_only_the_applicatio
     assert_eq!(names(caller(&["app-b"], true)).await, ["app-a", "app-b", "app-c"], "an admin sees its tenant");
 }
 
+#[tokio::test]
+async fn the_trait_reads_apply_the_same_namespace_grant_as_the_infos_listing() {
+    use plexspaces_actor::ApplicationManager as Reads;
+    use plexspaces_common::{RequestContext, RequestContextExt};
+    let manager = ApplicationManagerImpl::new();
+    for name in ["app-a", "app-b"] {
+        manager.register(&app_ctx(name), mock_app(name)).await.unwrap();
+    }
+    let mut skeleton = RequestContext::new_without_auth(TENANT.to_string(), String::new());
+    skeleton.allowed_namespaces = vec!["app-a".to_string()];
+    let caller = RequestContext::from_auth(skeleton, true, None).unwrap();
+
+    assert_eq!(Reads::list_applications(&manager, &caller).await, ["app-a"]);
+    assert!(Reads::get_state(&manager, &caller, "app-a").await.is_some());
+    assert!(Reads::get_state(&manager, &caller, "app-b").await.is_none());
+    assert!(Reads::get_application_info(&manager, &caller, "app-a").await.is_some());
+    assert!(Reads::get_application_info(&manager, &caller, "app-b").await.is_none());
+    assert!(Reads::get_application_metrics(&manager, &caller, "app-b").await.is_none());
+}
+
 #[test]
 fn applications_folded_into_other_share_gauges_by_sum_and_retract_on_unregister() {
     let recorder = GaugeRecorder::default();

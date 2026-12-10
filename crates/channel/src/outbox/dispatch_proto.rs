@@ -167,7 +167,10 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(validate_config(&config).is_err());
+        assert_eq!(
+            validate_config(&config).unwrap_err(),
+            "concurrency.min_limit > max_limit"
+        );
     }
 
     #[test]
@@ -176,7 +179,10 @@ mod tests {
             relay_batch_size: 20_000,
             ..Default::default()
         };
-        assert!(validate_config(&config).is_err());
+        assert_eq!(
+            validate_config(&config).unwrap_err(),
+            "relay_batch_size exceeds 10,000"
+        );
     }
 
     #[test]
@@ -199,6 +205,7 @@ mod tests {
 
     #[test]
     fn test_parse_dispatch_request_invalid() {
-        assert!(parse_dispatch_request(b"garbage").is_err());
+        let err = parse_dispatch_request(b"garbage").unwrap_err();
+        assert!(err.starts_with("invalid DispatchRequest: "), "{err}");
     }
 }

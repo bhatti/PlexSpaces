@@ -29,8 +29,7 @@ use plexspaces_proto::node::v1::{
     ListNodeApplicationsRequest, ListNodeApplicationsResponse, NodeCapacity, NodeMetrics,
     PingReqRequest, PingReqResponse, PingRequest, PingResponse, RegisterNodesRequest,
     RegisterNodesResponse, SendHeartbeatRequest, SendHeartbeatResponse,
-    StreamConnectedNodesRequest, SyncMembershipRequest, SyncMembershipResponse,
-    UnregisterNodeRequest, UnregisterNodeResponse,
+    StreamConnectedNodesRequest, UnregisterNodeRequest, UnregisterNodeResponse,
 };
 
 use super::registry_rpc::ConnectedNodesStream;
@@ -123,13 +122,6 @@ impl NodeServiceTrait for NodeServiceImpl {
         request: Request<PingReqRequest>,
     ) -> Result<Response<PingReqResponse>, Status> {
         self.ping_req_rpc(request).await
-    }
-
-    async fn sync_membership(
-        &self,
-        request: Request<SyncMembershipRequest>,
-    ) -> Result<Response<SyncMembershipResponse>, Status> {
-        self.sync_membership_rpc(request).await
     }
 
     // ============================================================================

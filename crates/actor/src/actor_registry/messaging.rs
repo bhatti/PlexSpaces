@@ -26,7 +26,11 @@ use ulid::Ulid;
 
 use super::metrics::{AskFailure, TellReliableOutcome};
 use super::{ActorRegistry, ActorRegistryError};
+use crate::pending_asks::RegisterError;
 use crate::{ActorId, PendingAsks, RequestContext, RequestContextExt};
+
+/// What a restricted caller is told when a remote hop fails, whatever the transport said.
+pub(crate) const REMOTE_HOP_FAILED: &str = "remote node is unavailable";
 
 impl ActorRegistry {
     /// Routing metric handles for the tenant of `ctx` and the namespace of the target actor.
@@ -44,6 +48,31 @@ impl ActorRegistry {
         namespace: &str,
     ) -> Arc<super::metrics::MessageTypeLabels> {
         self.scoped_metrics.scope(tenant_id, namespace).message_types()
+    }
+
+    /// The error of a failed remote hop: one fixed text for every caller, since the transport
+    /// text would reveal which node ids exist; the detail is logged. Rejected: a text that depends
+    /// on the caller (admin or restricted), because the mapping to a status has no caller.
+    pub fn remote_hop_error(target: &ActorId, error: impl std::fmt::Display) -> ActorRegistryError {
+        tracing::debug!(target = %target, error = %error, "remote hop failed");
+        ActorRegistryError::RemoteNodeUnavailable
+    }
+
+    /// Refuses a send or link whose target namespace the sender's grant does not cover.
+    ///
+    /// Decision: checked here on the sender side, before the lookup and before the remote hop, so
+    /// the answer is identical for an existing and a missing target and a foreign node never sees
+    /// the attempt. Rejected alternative: a per-registry global rule (it cannot tell guest code
+    /// from the node's own sends).
+    pub(super) fn authorize_target_namespace(
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+    ) -> Result<(), ActorRegistryError> {
+        if crate::actor_visibility::namespace_reachable_for_messaging(ctx, actor_id.namespace()) {
+            Ok(())
+        } else {
+            Err(ActorRegistryError::NamespaceNotAllowed)
+        }
     }
 
     /// Sends a message to an actor, routing locally or remotely as needed.
@@ -65,6 +94,11 @@ impl ActorRegistry {
         actor_id: &ActorId,
         message: Message,
     ) -> Result<(), ActorRegistryError> {
+        Self::authorize_target_namespace(ctx, actor_id)?;
+        if !crate::actor_visibility::claimed_sender_reachable_for_messaging(ctx, &message.sender_id)
+        {
+            return Err(ActorRegistryError::NamespaceNotAllowed);
+        }
         let is_remote = self.is_remote(ctx, actor_id).await;
 
         let result = if is_remote {
@@ -73,7 +107,7 @@ impl ActorRegistry {
             svc.send(ctx, actor_id.as_ref(), message)
                 .await
                 .map(|_| ())
-                .map_err(|e| ActorRegistryError::SendFailed(e.to_string()))
+                .map_err(|e| Self::remote_hop_error(actor_id, e))
         } else {
             self.dispatch_local_message(ctx, actor_id, message).await
         };
@@ -172,6 +206,7 @@ impl ActorRegistry {
         timeout: Duration,
         correlation_id: String,
     ) -> Result<Message, ActorRegistryError> {
+        Self::authorize_target_namespace(ctx, actor_id)?;
         let temp_sender_id =
             ActorId::temporary_sender(&correlation_id, ctx.namespace(), &self.local_node_id)
                 .map_err(|e| ActorRegistryError::SendFailed(e.to_string()))?;
@@ -187,13 +222,19 @@ impl ActorRegistry {
             return svc
                 .send_and_wait(ctx, actor_id.as_ref(), message, Some(timeout))
                 .await
-                .map_err(|e| ActorRegistryError::SendFailed(e.to_string()));
+                .map_err(|e| Self::remote_hop_error(actor_id, e));
         }
 
+        let deadline = tokio::time::Instant::now() + timeout;
         let rx = self
             .pending_asks
             .register(correlation_id.clone(), ctx.tenant_id(), timeout)
-            .map_err(|_| ActorRegistryError::TooManyAsksInFlight)?;
+            .map_err(|e| match e {
+                RegisterError::TooManyPending => ActorRegistryError::TooManyAsksInFlight,
+                RegisterError::DuplicateCorrelationId => {
+                    ActorRegistryError::InvalidOperation("correlation id already in flight")
+                }
+            })?;
         if let Err(err) = self.dispatch_local_message(ctx, actor_id, message).await {
             self.pending_asks.cancel(&correlation_id);
             self.scope_metrics(ctx, actor_id).record_ask_failure(AskFailure::Dispatch);
@@ -203,10 +244,15 @@ impl ActorRegistry {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(_)) => {
+                // The entry is dropped without a reply by the asked actor's loop (a stop that
+                // cancelled or aborted its handler) or by the expiry sweep, which can run before
+                // this call's own timer when dispatch was slow: past the deadline it is a timeout.
+                if tokio::time::Instant::now() >= deadline {
+                    self.scope_metrics(ctx, actor_id).record_ask_failure(AskFailure::Timeout);
+                    return Err(ActorRegistryError::Timeout);
+                }
                 self.scope_metrics(ctx, actor_id).record_ask_failure(AskFailure::ChannelClosed);
-                Err(ActorRegistryError::SendFailed(
-                    "ask() reply channel closed before reply arrived".to_string(),
-                ))
+                Err(ActorRegistryError::ActorStopped)
             }
             Err(_) => {
                 self.pending_asks.cancel(&correlation_id);
@@ -214,6 +260,12 @@ impl ActorRegistry {
                 Err(ActorRegistryError::Timeout)
             }
         }
+    }
+
+    /// The table of in-flight asks, so an actor's loop can fail the ask of a message it will
+    /// never answer.
+    pub(crate) fn pending_asks_handle(&self) -> Arc<PendingAsks> {
+        Arc::clone(&self.pending_asks)
     }
 
     /// Start the background GC task for `PendingAsks`.

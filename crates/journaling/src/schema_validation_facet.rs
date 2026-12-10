@@ -21,7 +21,7 @@
 //! ## Purpose
 //! Intercepts actor method calls **before** they reach the actor and validates the
 //! input bytes against a registered JSON Schema for that method.  Invalid inputs are
-//! short-circuited at the infrastructure layer; the actor never sees them.
+//! rejected at the infrastructure layer; the actor never sees them.
 //!
 //! This is a **general-purpose** primitive.  It works for any actor handler:
 //! payment transfers, API gateways, tool registries, order processors, etc.
@@ -43,7 +43,10 @@
 //! ```
 //!
 //! ## Validation modes
-//! - `strict` (default) — invalid input → `ShortCircuit` with structured error JSON
+//! - `strict` (default) — invalid input → `Reject(INVALID_ARGUMENT)` whose message names the
+//!   method and carries the violation text; an ask fails with that code and a cast is counted
+//!   in `plexspaces_actor_messages_rejected_total{facet="schema_validation"}`. A `ShortCircuit`
+//!   with error JSON was rejected: the sender could not tell it from a normal answer.
 //! - `warn` — invalid input → log warning, continue to actor
 //! - `permissive` — always continue (schema is informational only)
 //!
@@ -58,8 +61,8 @@
 use async_trait::async_trait;
 use jsonschema::JSONSchema;
 use plexspaces_facet::{
-    priority_from_config, Facet, FacetError, FacetFactory, FacetMetadata,
-    InterceptResult,
+    priority_from_config, Facet, FacetError, FacetFactory, FacetMetadata, FacetRejection,
+    FacetRejectionCode, InterceptResult,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -243,15 +246,12 @@ impl SchemaValidationFacet {
         Ok(())
     }
 
-    /// Build the short-circuit error response bytes.
-    fn rejection_bytes(method: &str, error_detail: &str) -> Vec<u8> {
-        let v = serde_json::json!({
-            "status": "error",
-            "code": "schema_validation_failed",
-            "method": method,
-            "detail": error_detail,
-        });
-        serde_json::to_vec(&v).unwrap_or_default()
+    /// The rejection the sender sees: the failed method and the violation text.
+    fn rejection(method: &str, error_detail: &str) -> FacetRejection {
+        FacetRejection::new(
+            FacetRejectionCode::FacetRejectionCodeInvalidArgument,
+            format!("schema validation failed for method {method}: {error_detail}"),
+        )
     }
 }
 
@@ -289,7 +289,7 @@ impl Facet for SchemaValidationFacet {
 
     /// Validate the input before the actor processes it.
     ///
-    /// - `strict` mode: invalid → `ShortCircuit` with error JSON (actor never called)
+    /// - `strict` mode: invalid → `Reject` with `INVALID_ARGUMENT` (actor never called)
     /// - `warn` mode: invalid → log warning, return `Continue`
     /// - `permissive` mode: always `Continue`
     async fn before_method(
@@ -318,10 +318,7 @@ impl Facet for SchemaValidationFacet {
                     "SchemaValidationFacet: rejecting invalid input"
                 );
                 self.counters.rejections.increment(1);
-                Ok(InterceptResult::ShortCircuit(Self::rejection_bytes(
-                    method,
-                    &violation.detail,
-                )))
+                Ok(InterceptResult::Reject(Self::rejection(method, &violation.detail)))
             }
             ValidationMode::Warn => {
                 tracing::warn!(

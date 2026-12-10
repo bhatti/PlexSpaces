@@ -51,7 +51,7 @@ package workflowv1
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
-	v1 "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1"
+	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -133,6 +133,63 @@ func (StepType) EnumDescriptor() ([]byte, []int) {
 	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{0}
 }
 
+// Why a TASK step's dispatch failed; it decides whether the step's retry policy applies.
+type StepDispatchErrorCode int32
+
+const (
+	StepDispatchErrorCode_STEP_DISPATCH_ERROR_CODE_UNSPECIFIED StepDispatchErrorCode = 0
+	// The step ran and failed (the target answered with an error); the retry policy applies.
+	StepDispatchErrorCode_STEP_DISPATCH_ERROR_CODE_STEP_FAILED StepDispatchErrorCode = 1
+	// The target could not be reached (missing or unavailable actor, timeout); the retry policy
+	// applies.
+	StepDispatchErrorCode_STEP_DISPATCH_ERROR_CODE_TARGET_UNAVAILABLE StepDispatchErrorCode = 2
+	// The step is not runnable as configured (no actor or method); retrying cannot help.
+	StepDispatchErrorCode_STEP_DISPATCH_ERROR_CODE_INVALID_STEP StepDispatchErrorCode = 3
+)
+
+// Enum value maps for StepDispatchErrorCode.
+var (
+	StepDispatchErrorCode_name = map[int32]string{
+		0: "STEP_DISPATCH_ERROR_CODE_UNSPECIFIED",
+		1: "STEP_DISPATCH_ERROR_CODE_STEP_FAILED",
+		2: "STEP_DISPATCH_ERROR_CODE_TARGET_UNAVAILABLE",
+		3: "STEP_DISPATCH_ERROR_CODE_INVALID_STEP",
+	}
+	StepDispatchErrorCode_value = map[string]int32{
+		"STEP_DISPATCH_ERROR_CODE_UNSPECIFIED":        0,
+		"STEP_DISPATCH_ERROR_CODE_STEP_FAILED":        1,
+		"STEP_DISPATCH_ERROR_CODE_TARGET_UNAVAILABLE": 2,
+		"STEP_DISPATCH_ERROR_CODE_INVALID_STEP":       3,
+	}
+)
+
+func (x StepDispatchErrorCode) Enum() *StepDispatchErrorCode {
+	p := new(StepDispatchErrorCode)
+	*p = x
+	return p
+}
+
+func (x StepDispatchErrorCode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (StepDispatchErrorCode) Descriptor() protoreflect.EnumDescriptor {
+	return file_plexspaces_v1_workflow_workflow_proto_enumTypes[1].Descriptor()
+}
+
+func (StepDispatchErrorCode) Type() protoreflect.EnumType {
+	return &file_plexspaces_v1_workflow_workflow_proto_enumTypes[1]
+}
+
+func (x StepDispatchErrorCode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use StepDispatchErrorCode.Descriptor instead.
+func (StepDispatchErrorCode) EnumDescriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{1}
+}
+
 // Execution status
 type ExecutionStatus int32
 
@@ -179,11 +236,11 @@ func (x ExecutionStatus) String() string {
 }
 
 func (ExecutionStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_plexspaces_v1_workflow_workflow_proto_enumTypes[1].Descriptor()
+	return file_plexspaces_v1_workflow_workflow_proto_enumTypes[2].Descriptor()
 }
 
 func (ExecutionStatus) Type() protoreflect.EnumType {
-	return &file_plexspaces_v1_workflow_workflow_proto_enumTypes[1]
+	return &file_plexspaces_v1_workflow_workflow_proto_enumTypes[2]
 }
 
 func (x ExecutionStatus) Number() protoreflect.EnumNumber {
@@ -192,7 +249,7 @@ func (x ExecutionStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ExecutionStatus.Descriptor instead.
 func (ExecutionStatus) EnumDescriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{1}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{2}
 }
 
 // Step status
@@ -241,11 +298,11 @@ func (x StepStatus) String() string {
 }
 
 func (StepStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_plexspaces_v1_workflow_workflow_proto_enumTypes[2].Descriptor()
+	return file_plexspaces_v1_workflow_workflow_proto_enumTypes[3].Descriptor()
 }
 
 func (StepStatus) Type() protoreflect.EnumType {
-	return &file_plexspaces_v1_workflow_workflow_proto_enumTypes[2]
+	return &file_plexspaces_v1_workflow_workflow_proto_enumTypes[3]
 }
 
 func (x StepStatus) Number() protoreflect.EnumNumber {
@@ -254,7 +311,7 @@ func (x StepStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use StepStatus.Descriptor instead.
 func (StepStatus) EnumDescriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{2}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{3}
 }
 
 // Workflow error types
@@ -275,35 +332,48 @@ const (
 	// Invalid workflow definition
 	WorkflowError_WORKFLOW_ERROR_INVALID_DEFINITION WorkflowError = 4
 	// Execution error (runtime failure)
-	// Execution error (runtime failure)
 	WorkflowError_WORKFLOW_ERROR_EXECUTION WorkflowError = 5
 	// Concurrent update conflict (optimistic locking failure)
 	WorkflowError_WORKFLOW_ERROR_CONCURRENT_UPDATE WorkflowError = 6
 	// Caller's tenant/namespace scope is missing, malformed or not allowed
 	WorkflowError_WORKFLOW_ERROR_PERMISSION_DENIED WorkflowError = 7
+	// The node is stopping and starts no new execution; a retry on another node can succeed.
+	WorkflowError_WORKFLOW_ERROR_SHUTTING_DOWN WorkflowError = 8
+	// The node runs its configured maximum of executions; a retry later can succeed.
+	WorkflowError_WORKFLOW_ERROR_AT_CAPACITY WorkflowError = 9
+	// The storage backend refused or lost the operation for a transient cause (pool exhausted,
+	// database busy or locked, serialization conflict, throttling); the same call can succeed on
+	// retry. Other storage failures are WORKFLOW_ERROR_STORAGE.
+	WorkflowError_WORKFLOW_ERROR_STORAGE_UNAVAILABLE WorkflowError = 10
 )
 
 // Enum value maps for WorkflowError.
 var (
 	WorkflowError_name = map[int32]string{
-		0: "WORKFLOW_ERROR_UNSPECIFIED",
-		1: "WORKFLOW_ERROR_STORAGE",
-		2: "WORKFLOW_ERROR_SERIALIZATION",
-		3: "WORKFLOW_ERROR_NOT_FOUND",
-		4: "WORKFLOW_ERROR_INVALID_DEFINITION",
-		5: "WORKFLOW_ERROR_EXECUTION",
-		6: "WORKFLOW_ERROR_CONCURRENT_UPDATE",
-		7: "WORKFLOW_ERROR_PERMISSION_DENIED",
+		0:  "WORKFLOW_ERROR_UNSPECIFIED",
+		1:  "WORKFLOW_ERROR_STORAGE",
+		2:  "WORKFLOW_ERROR_SERIALIZATION",
+		3:  "WORKFLOW_ERROR_NOT_FOUND",
+		4:  "WORKFLOW_ERROR_INVALID_DEFINITION",
+		5:  "WORKFLOW_ERROR_EXECUTION",
+		6:  "WORKFLOW_ERROR_CONCURRENT_UPDATE",
+		7:  "WORKFLOW_ERROR_PERMISSION_DENIED",
+		8:  "WORKFLOW_ERROR_SHUTTING_DOWN",
+		9:  "WORKFLOW_ERROR_AT_CAPACITY",
+		10: "WORKFLOW_ERROR_STORAGE_UNAVAILABLE",
 	}
 	WorkflowError_value = map[string]int32{
-		"WORKFLOW_ERROR_UNSPECIFIED":        0,
-		"WORKFLOW_ERROR_STORAGE":            1,
-		"WORKFLOW_ERROR_SERIALIZATION":      2,
-		"WORKFLOW_ERROR_NOT_FOUND":          3,
-		"WORKFLOW_ERROR_INVALID_DEFINITION": 4,
-		"WORKFLOW_ERROR_EXECUTION":          5,
-		"WORKFLOW_ERROR_CONCURRENT_UPDATE":  6,
-		"WORKFLOW_ERROR_PERMISSION_DENIED":  7,
+		"WORKFLOW_ERROR_UNSPECIFIED":         0,
+		"WORKFLOW_ERROR_STORAGE":             1,
+		"WORKFLOW_ERROR_SERIALIZATION":       2,
+		"WORKFLOW_ERROR_NOT_FOUND":           3,
+		"WORKFLOW_ERROR_INVALID_DEFINITION":  4,
+		"WORKFLOW_ERROR_EXECUTION":           5,
+		"WORKFLOW_ERROR_CONCURRENT_UPDATE":   6,
+		"WORKFLOW_ERROR_PERMISSION_DENIED":   7,
+		"WORKFLOW_ERROR_SHUTTING_DOWN":       8,
+		"WORKFLOW_ERROR_AT_CAPACITY":         9,
+		"WORKFLOW_ERROR_STORAGE_UNAVAILABLE": 10,
 	}
 )
 
@@ -318,11 +388,11 @@ func (x WorkflowError) String() string {
 }
 
 func (WorkflowError) Descriptor() protoreflect.EnumDescriptor {
-	return file_plexspaces_v1_workflow_workflow_proto_enumTypes[3].Descriptor()
+	return file_plexspaces_v1_workflow_workflow_proto_enumTypes[4].Descriptor()
 }
 
 func (WorkflowError) Type() protoreflect.EnumType {
-	return &file_plexspaces_v1_workflow_workflow_proto_enumTypes[3]
+	return &file_plexspaces_v1_workflow_workflow_proto_enumTypes[4]
 }
 
 func (x WorkflowError) Number() protoreflect.EnumNumber {
@@ -331,7 +401,7 @@ func (x WorkflowError) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use WorkflowError.Descriptor instead.
 func (WorkflowError) EnumDescriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{3}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{4}
 }
 
 // Workflow definition (versioned template)
@@ -350,7 +420,7 @@ type WorkflowDefinition struct {
 	// Default timeout for entire workflow
 	DefaultTimeout *durationpb.Duration `protobuf:"bytes,5,opt,name=default_timeout,json=defaultTimeout,proto3" json:"default_timeout,omitempty"` // Max 24 hours
 	// Default retry policy for steps
-	DefaultRetry *v1.RetryPolicy `protobuf:"bytes,6,opt,name=default_retry,json=defaultRetry,proto3" json:"default_retry,omitempty"`
+	DefaultRetry *common.RetryPolicy `protobuf:"bytes,6,opt,name=default_retry,json=defaultRetry,proto3" json:"default_retry,omitempty"`
 	// User-defined labels
 	Labels map[string]string `protobuf:"bytes,7,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Creation timestamp
@@ -426,7 +496,7 @@ func (x *WorkflowDefinition) GetDefaultTimeout() *durationpb.Duration {
 	return nil
 }
 
-func (x *WorkflowDefinition) GetDefaultRetry() *v1.RetryPolicy {
+func (x *WorkflowDefinition) GetDefaultRetry() *common.RetryPolicy {
 	if x != nil {
 		return x.DefaultRetry
 	}
@@ -470,7 +540,7 @@ type Step struct {
 	// Step-specific timeout
 	Timeout *durationpb.Duration `protobuf:"bytes,5,opt,name=timeout,proto3" json:"timeout,omitempty"` // Max 1 hour
 	// Retry configuration
-	Retry *v1.RetryPolicy `protobuf:"bytes,6,opt,name=retry,proto3" json:"retry,omitempty"`
+	Retry *common.RetryPolicy `protobuf:"bytes,6,opt,name=retry,proto3" json:"retry,omitempty"`
 	// Step ID to run on error (compensation/saga)
 	OnError string `protobuf:"bytes,7,opt,name=on_error,json=onError,proto3" json:"on_error,omitempty"`
 	// Type-specific configuration (any JSON value)
@@ -544,7 +614,7 @@ func (x *Step) GetTimeout() *durationpb.Duration {
 	return nil
 }
 
-func (x *Step) GetRetry() *v1.RetryPolicy {
+func (x *Step) GetRetry() *common.RetryPolicy {
 	if x != nil {
 		return x.Retry
 	}
@@ -563,6 +633,78 @@ func (x *Step) GetConfig() *structpb.Value {
 		return x.Config
 	}
 	return nil
+}
+
+// `config` of a TASK step that the actor dispatcher runs: send `method` to `actor` and use the
+// reply as the step output.
+//
+// ## Design
+//   - The message is a call (request-reply) whose payload is
+//     `{"action": method, "input": <step input>, "idempotency_key": "<execution>:<step>"}`, so a
+//     handler can drop a redelivery of the same step; the key is the same for every attempt.
+//   - The call runs in the workflow's own tenant and namespace scope; a step cannot name another
+//     tenant's actor.
+type TaskStepConfig struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Canonical actor id. Required.
+	Actor string `protobuf:"bytes,1,opt,name=actor,proto3" json:"actor,omitempty"`
+	// Handler name, sent as the message `action`. Required.
+	Method string `protobuf:"bytes,2,opt,name=method,proto3" json:"method,omitempty"`
+	// How long to wait for the reply (milliseconds). 0 means 30000.
+	TimeoutMs     uint64 `protobuf:"varint,3,opt,name=timeout_ms,json=timeoutMs,proto3" json:"timeout_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TaskStepConfig) Reset() {
+	*x = TaskStepConfig{}
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskStepConfig) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskStepConfig) ProtoMessage() {}
+
+func (x *TaskStepConfig) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskStepConfig.ProtoReflect.Descriptor instead.
+func (*TaskStepConfig) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *TaskStepConfig) GetActor() string {
+	if x != nil {
+		return x.Actor
+	}
+	return ""
+}
+
+func (x *TaskStepConfig) GetMethod() string {
+	if x != nil {
+		return x.Method
+	}
+	return ""
+}
+
+func (x *TaskStepConfig) GetTimeoutMs() uint64 {
+	if x != nil {
+		return x.TimeoutMs
+	}
+	return 0
 }
 
 // Workflow execution (metadata)
@@ -614,7 +756,7 @@ type WorkflowExecution struct {
 
 func (x *WorkflowExecution) Reset() {
 	*x = WorkflowExecution{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[2]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -626,7 +768,7 @@ func (x *WorkflowExecution) String() string {
 func (*WorkflowExecution) ProtoMessage() {}
 
 func (x *WorkflowExecution) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[2]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -639,7 +781,7 @@ func (x *WorkflowExecution) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkflowExecution.ProtoReflect.Descriptor instead.
 func (*WorkflowExecution) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{2}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *WorkflowExecution) GetExecutionId() string {
@@ -792,7 +934,7 @@ type StepExecution struct {
 
 func (x *StepExecution) Reset() {
 	*x = StepExecution{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[3]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -804,7 +946,7 @@ func (x *StepExecution) String() string {
 func (*StepExecution) ProtoMessage() {}
 
 func (x *StepExecution) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[3]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -817,7 +959,7 @@ func (x *StepExecution) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StepExecution.ProtoReflect.Descriptor instead.
 func (*StepExecution) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{3}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *StepExecution) GetStepExecutionId() string {
@@ -900,7 +1042,7 @@ type CreateDefinitionRequest struct {
 
 func (x *CreateDefinitionRequest) Reset() {
 	*x = CreateDefinitionRequest{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[4]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -912,7 +1054,7 @@ func (x *CreateDefinitionRequest) String() string {
 func (*CreateDefinitionRequest) ProtoMessage() {}
 
 func (x *CreateDefinitionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[4]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -925,7 +1067,7 @@ func (x *CreateDefinitionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateDefinitionRequest.ProtoReflect.Descriptor instead.
 func (*CreateDefinitionRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{4}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *CreateDefinitionRequest) GetRequestId() string {
@@ -952,7 +1094,7 @@ type CreateDefinitionResponse struct {
 
 func (x *CreateDefinitionResponse) Reset() {
 	*x = CreateDefinitionResponse{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[5]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -964,7 +1106,7 @@ func (x *CreateDefinitionResponse) String() string {
 func (*CreateDefinitionResponse) ProtoMessage() {}
 
 func (x *CreateDefinitionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[5]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -977,7 +1119,7 @@ func (x *CreateDefinitionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateDefinitionResponse.ProtoReflect.Descriptor instead.
 func (*CreateDefinitionResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{5}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *CreateDefinitionResponse) GetRequestId() string {
@@ -1005,7 +1147,7 @@ type GetDefinitionRequest struct {
 
 func (x *GetDefinitionRequest) Reset() {
 	*x = GetDefinitionRequest{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[6]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1017,7 +1159,7 @@ func (x *GetDefinitionRequest) String() string {
 func (*GetDefinitionRequest) ProtoMessage() {}
 
 func (x *GetDefinitionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[6]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1030,7 +1172,7 @@ func (x *GetDefinitionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDefinitionRequest.ProtoReflect.Descriptor instead.
 func (*GetDefinitionRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{6}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *GetDefinitionRequest) GetRequestId() string {
@@ -1064,7 +1206,7 @@ type GetDefinitionResponse struct {
 
 func (x *GetDefinitionResponse) Reset() {
 	*x = GetDefinitionResponse{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[7]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1076,7 +1218,7 @@ func (x *GetDefinitionResponse) String() string {
 func (*GetDefinitionResponse) ProtoMessage() {}
 
 func (x *GetDefinitionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[7]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1089,7 +1231,7 @@ func (x *GetDefinitionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDefinitionResponse.ProtoReflect.Descriptor instead.
 func (*GetDefinitionResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{7}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *GetDefinitionResponse) GetRequestId() string {
@@ -1130,7 +1272,7 @@ type ListDefinitionsRequest struct {
 
 func (x *ListDefinitionsRequest) Reset() {
 	*x = ListDefinitionsRequest{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[8]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1142,7 +1284,7 @@ func (x *ListDefinitionsRequest) String() string {
 func (*ListDefinitionsRequest) ProtoMessage() {}
 
 func (x *ListDefinitionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[8]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1155,7 +1297,7 @@ func (x *ListDefinitionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDefinitionsRequest.ProtoReflect.Descriptor instead.
 func (*ListDefinitionsRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{8}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ListDefinitionsRequest) GetRequestId() string {
@@ -1204,7 +1346,7 @@ type ListDefinitionsResponse struct {
 
 func (x *ListDefinitionsResponse) Reset() {
 	*x = ListDefinitionsResponse{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[9]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1216,7 +1358,7 @@ func (x *ListDefinitionsResponse) String() string {
 func (*ListDefinitionsResponse) ProtoMessage() {}
 
 func (x *ListDefinitionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[9]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1229,7 +1371,7 @@ func (x *ListDefinitionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDefinitionsResponse.ProtoReflect.Descriptor instead.
 func (*ListDefinitionsResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{9}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ListDefinitionsResponse) GetRequestId() string {
@@ -1263,7 +1405,7 @@ type UpdateDefinitionRequest struct {
 
 func (x *UpdateDefinitionRequest) Reset() {
 	*x = UpdateDefinitionRequest{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[10]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1275,7 +1417,7 @@ func (x *UpdateDefinitionRequest) String() string {
 func (*UpdateDefinitionRequest) ProtoMessage() {}
 
 func (x *UpdateDefinitionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[10]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1288,7 +1430,7 @@ func (x *UpdateDefinitionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateDefinitionRequest.ProtoReflect.Descriptor instead.
 func (*UpdateDefinitionRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{10}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *UpdateDefinitionRequest) GetRequestId() string {
@@ -1315,7 +1457,7 @@ type UpdateDefinitionResponse struct {
 
 func (x *UpdateDefinitionResponse) Reset() {
 	*x = UpdateDefinitionResponse{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[11]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1327,7 +1469,7 @@ func (x *UpdateDefinitionResponse) String() string {
 func (*UpdateDefinitionResponse) ProtoMessage() {}
 
 func (x *UpdateDefinitionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[11]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1340,7 +1482,7 @@ func (x *UpdateDefinitionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateDefinitionResponse.ProtoReflect.Descriptor instead.
 func (*UpdateDefinitionResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{11}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *UpdateDefinitionResponse) GetRequestId() string {
@@ -1368,7 +1510,7 @@ type DeleteDefinitionRequest struct {
 
 func (x *DeleteDefinitionRequest) Reset() {
 	*x = DeleteDefinitionRequest{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[12]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1380,7 +1522,7 @@ func (x *DeleteDefinitionRequest) String() string {
 func (*DeleteDefinitionRequest) ProtoMessage() {}
 
 func (x *DeleteDefinitionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[12]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1393,7 +1535,7 @@ func (x *DeleteDefinitionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteDefinitionRequest.ProtoReflect.Descriptor instead.
 func (*DeleteDefinitionRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{12}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *DeleteDefinitionRequest) GetRequestId() string {
@@ -1431,7 +1573,7 @@ type StartExecutionRequest struct {
 
 func (x *StartExecutionRequest) Reset() {
 	*x = StartExecutionRequest{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[13]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1443,7 +1585,7 @@ func (x *StartExecutionRequest) String() string {
 func (*StartExecutionRequest) ProtoMessage() {}
 
 func (x *StartExecutionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[13]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1456,7 +1598,7 @@ func (x *StartExecutionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartExecutionRequest.ProtoReflect.Descriptor instead.
 func (*StartExecutionRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{13}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *StartExecutionRequest) GetRequestId() string {
@@ -1511,7 +1653,7 @@ type StartExecutionResponse struct {
 
 func (x *StartExecutionResponse) Reset() {
 	*x = StartExecutionResponse{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[14]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1523,7 +1665,7 @@ func (x *StartExecutionResponse) String() string {
 func (*StartExecutionResponse) ProtoMessage() {}
 
 func (x *StartExecutionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[14]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1536,7 +1678,7 @@ func (x *StartExecutionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartExecutionResponse.ProtoReflect.Descriptor instead.
 func (*StartExecutionResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{14}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *StartExecutionResponse) GetRequestId() string {
@@ -1563,7 +1705,7 @@ type GetExecutionRequest struct {
 
 func (x *GetExecutionRequest) Reset() {
 	*x = GetExecutionRequest{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[15]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1575,7 +1717,7 @@ func (x *GetExecutionRequest) String() string {
 func (*GetExecutionRequest) ProtoMessage() {}
 
 func (x *GetExecutionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[15]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1588,7 +1730,7 @@ func (x *GetExecutionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetExecutionRequest.ProtoReflect.Descriptor instead.
 func (*GetExecutionRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{15}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *GetExecutionRequest) GetRequestId() string {
@@ -1615,7 +1757,7 @@ type GetExecutionResponse struct {
 
 func (x *GetExecutionResponse) Reset() {
 	*x = GetExecutionResponse{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[16]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1627,7 +1769,7 @@ func (x *GetExecutionResponse) String() string {
 func (*GetExecutionResponse) ProtoMessage() {}
 
 func (x *GetExecutionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[16]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1640,7 +1782,7 @@ func (x *GetExecutionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetExecutionResponse.ProtoReflect.Descriptor instead.
 func (*GetExecutionResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{16}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *GetExecutionResponse) GetRequestId() string {
@@ -1678,7 +1820,7 @@ type ListExecutionsRequest struct {
 
 func (x *ListExecutionsRequest) Reset() {
 	*x = ListExecutionsRequest{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[17]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1690,7 +1832,7 @@ func (x *ListExecutionsRequest) String() string {
 func (*ListExecutionsRequest) ProtoMessage() {}
 
 func (x *ListExecutionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[17]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1703,7 +1845,7 @@ func (x *ListExecutionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListExecutionsRequest.ProtoReflect.Descriptor instead.
 func (*ListExecutionsRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{17}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ListExecutionsRequest) GetRequestId() string {
@@ -1773,7 +1915,7 @@ type ListExecutionsResponse struct {
 
 func (x *ListExecutionsResponse) Reset() {
 	*x = ListExecutionsResponse{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[18]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1785,7 +1927,7 @@ func (x *ListExecutionsResponse) String() string {
 func (*ListExecutionsResponse) ProtoMessage() {}
 
 func (x *ListExecutionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[18]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1798,7 +1940,7 @@ func (x *ListExecutionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListExecutionsResponse.ProtoReflect.Descriptor instead.
 func (*ListExecutionsResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{18}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ListExecutionsResponse) GetRequestId() string {
@@ -1833,7 +1975,7 @@ type CancelExecutionRequest struct {
 
 func (x *CancelExecutionRequest) Reset() {
 	*x = CancelExecutionRequest{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[19]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1845,7 +1987,7 @@ func (x *CancelExecutionRequest) String() string {
 func (*CancelExecutionRequest) ProtoMessage() {}
 
 func (x *CancelExecutionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[19]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1858,7 +2000,7 @@ func (x *CancelExecutionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelExecutionRequest.ProtoReflect.Descriptor instead.
 func (*CancelExecutionRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{19}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *CancelExecutionRequest) GetRequestId() string {
@@ -1894,7 +2036,7 @@ type SignalExecutionRequest struct {
 
 func (x *SignalExecutionRequest) Reset() {
 	*x = SignalExecutionRequest{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[20]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1906,7 +2048,7 @@ func (x *SignalExecutionRequest) String() string {
 func (*SignalExecutionRequest) ProtoMessage() {}
 
 func (x *SignalExecutionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[20]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1919,7 +2061,7 @@ func (x *SignalExecutionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SignalExecutionRequest.ProtoReflect.Descriptor instead.
 func (*SignalExecutionRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{20}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *SignalExecutionRequest) GetRequestId() string {
@@ -1961,7 +2103,7 @@ type QueryExecutionRequest struct {
 
 func (x *QueryExecutionRequest) Reset() {
 	*x = QueryExecutionRequest{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[21]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1973,7 +2115,7 @@ func (x *QueryExecutionRequest) String() string {
 func (*QueryExecutionRequest) ProtoMessage() {}
 
 func (x *QueryExecutionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[21]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1986,7 +2128,7 @@ func (x *QueryExecutionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryExecutionRequest.ProtoReflect.Descriptor instead.
 func (*QueryExecutionRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{21}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *QueryExecutionRequest) GetRequestId() string {
@@ -2020,7 +2162,7 @@ type QueryExecutionResponse struct {
 
 func (x *QueryExecutionResponse) Reset() {
 	*x = QueryExecutionResponse{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[22]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2032,7 +2174,7 @@ func (x *QueryExecutionResponse) String() string {
 func (*QueryExecutionResponse) ProtoMessage() {}
 
 func (x *QueryExecutionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[22]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2045,7 +2187,7 @@ func (x *QueryExecutionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryExecutionResponse.ProtoReflect.Descriptor instead.
 func (*QueryExecutionResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{22}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *QueryExecutionResponse) GetRequestId() string {
@@ -2074,7 +2216,7 @@ type GetStepExecutionsRequest struct {
 
 func (x *GetStepExecutionsRequest) Reset() {
 	*x = GetStepExecutionsRequest{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[23]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2086,7 +2228,7 @@ func (x *GetStepExecutionsRequest) String() string {
 func (*GetStepExecutionsRequest) ProtoMessage() {}
 
 func (x *GetStepExecutionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[23]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2099,7 +2241,7 @@ func (x *GetStepExecutionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetStepExecutionsRequest.ProtoReflect.Descriptor instead.
 func (*GetStepExecutionsRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{23}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *GetStepExecutionsRequest) GetRequestId() string {
@@ -2142,7 +2284,7 @@ type GetStepExecutionsResponse struct {
 
 func (x *GetStepExecutionsResponse) Reset() {
 	*x = GetStepExecutionsResponse{}
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[24]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2154,7 +2296,7 @@ func (x *GetStepExecutionsResponse) String() string {
 func (*GetStepExecutionsResponse) ProtoMessage() {}
 
 func (x *GetStepExecutionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[24]
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2167,7 +2309,7 @@ func (x *GetStepExecutionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetStepExecutionsResponse.ProtoReflect.Descriptor instead.
 func (*GetStepExecutionsResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{24}
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *GetStepExecutionsResponse) GetRequestId() string {
@@ -2191,11 +2333,735 @@ func (x *GetStepExecutionsResponse) GetNextPageToken() string {
 	return ""
 }
 
+// Request to the workflow control actor: the actor-model way to drive workflows. Sent as a `call`
+// message whose JSON payload is the proto3 JSON of this message; the reply is a
+// `WorkflowControlReply`. The actor works in the tenant and namespace it was spawned in.
+type WorkflowControlRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Request:
+	//
+	//	*WorkflowControlRequest_Start
+	//	*WorkflowControlRequest_Query
+	//	*WorkflowControlRequest_Cancel
+	//	*WorkflowControlRequest_Signal
+	//	*WorkflowControlRequest_Resume
+	Request       isWorkflowControlRequest_Request `protobuf_oneof:"request"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkflowControlRequest) Reset() {
+	*x = WorkflowControlRequest{}
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkflowControlRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkflowControlRequest) ProtoMessage() {}
+
+func (x *WorkflowControlRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkflowControlRequest.ProtoReflect.Descriptor instead.
+func (*WorkflowControlRequest) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *WorkflowControlRequest) GetRequest() isWorkflowControlRequest_Request {
+	if x != nil {
+		return x.Request
+	}
+	return nil
+}
+
+func (x *WorkflowControlRequest) GetStart() *WorkflowControlStart {
+	if x != nil {
+		if x, ok := x.Request.(*WorkflowControlRequest_Start); ok {
+			return x.Start
+		}
+	}
+	return nil
+}
+
+func (x *WorkflowControlRequest) GetQuery() *WorkflowControlQuery {
+	if x != nil {
+		if x, ok := x.Request.(*WorkflowControlRequest_Query); ok {
+			return x.Query
+		}
+	}
+	return nil
+}
+
+func (x *WorkflowControlRequest) GetCancel() *WorkflowControlCancel {
+	if x != nil {
+		if x, ok := x.Request.(*WorkflowControlRequest_Cancel); ok {
+			return x.Cancel
+		}
+	}
+	return nil
+}
+
+func (x *WorkflowControlRequest) GetSignal() *WorkflowControlSignal {
+	if x != nil {
+		if x, ok := x.Request.(*WorkflowControlRequest_Signal); ok {
+			return x.Signal
+		}
+	}
+	return nil
+}
+
+func (x *WorkflowControlRequest) GetResume() *WorkflowControlResume {
+	if x != nil {
+		if x, ok := x.Request.(*WorkflowControlRequest_Resume); ok {
+			return x.Resume
+		}
+	}
+	return nil
+}
+
+type isWorkflowControlRequest_Request interface {
+	isWorkflowControlRequest_Request()
+}
+
+type WorkflowControlRequest_Start struct {
+	Start *WorkflowControlStart `protobuf:"bytes,1,opt,name=start,proto3,oneof"`
+}
+
+type WorkflowControlRequest_Query struct {
+	Query *WorkflowControlQuery `protobuf:"bytes,2,opt,name=query,proto3,oneof"`
+}
+
+type WorkflowControlRequest_Cancel struct {
+	Cancel *WorkflowControlCancel `protobuf:"bytes,3,opt,name=cancel,proto3,oneof"`
+}
+
+type WorkflowControlRequest_Signal struct {
+	Signal *WorkflowControlSignal `protobuf:"bytes,4,opt,name=signal,proto3,oneof"`
+}
+
+type WorkflowControlRequest_Resume struct {
+	Resume *WorkflowControlResume `protobuf:"bytes,5,opt,name=resume,proto3,oneof"`
+}
+
+func (*WorkflowControlRequest_Start) isWorkflowControlRequest_Request() {}
+
+func (*WorkflowControlRequest_Query) isWorkflowControlRequest_Request() {}
+
+func (*WorkflowControlRequest_Cancel) isWorkflowControlRequest_Request() {}
+
+func (*WorkflowControlRequest_Signal) isWorkflowControlRequest_Request() {}
+
+func (*WorkflowControlRequest_Resume) isWorkflowControlRequest_Request() {}
+
+// Starts a new execution; it runs detached and the reply carries its id while it is RUNNING.
+type WorkflowControlStart struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	DefinitionId      string                 `protobuf:"bytes,1,opt,name=definition_id,json=definitionId,proto3" json:"definition_id,omitempty"`
+	DefinitionVersion string                 `protobuf:"bytes,2,opt,name=definition_version,json=definitionVersion,proto3" json:"definition_version,omitempty"`
+	Input             *structpb.Value        `protobuf:"bytes,3,opt,name=input,proto3" json:"input,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *WorkflowControlStart) Reset() {
+	*x = WorkflowControlStart{}
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkflowControlStart) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkflowControlStart) ProtoMessage() {}
+
+func (x *WorkflowControlStart) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkflowControlStart.ProtoReflect.Descriptor instead.
+func (*WorkflowControlStart) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *WorkflowControlStart) GetDefinitionId() string {
+	if x != nil {
+		return x.DefinitionId
+	}
+	return ""
+}
+
+func (x *WorkflowControlStart) GetDefinitionVersion() string {
+	if x != nil {
+		return x.DefinitionVersion
+	}
+	return ""
+}
+
+func (x *WorkflowControlStart) GetInput() *structpb.Value {
+	if x != nil {
+		return x.Input
+	}
+	return nil
+}
+
+// Reads the status (and output, once completed) of an execution.
+type WorkflowControlQuery struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ExecutionId   string                 `protobuf:"bytes,1,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkflowControlQuery) Reset() {
+	*x = WorkflowControlQuery{}
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkflowControlQuery) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkflowControlQuery) ProtoMessage() {}
+
+func (x *WorkflowControlQuery) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkflowControlQuery.ProtoReflect.Descriptor instead.
+func (*WorkflowControlQuery) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *WorkflowControlQuery) GetExecutionId() string {
+	if x != nil {
+		return x.ExecutionId
+	}
+	return ""
+}
+
+// Stops a running execution and marks it CANCELLED.
+type WorkflowControlCancel struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ExecutionId   string                 `protobuf:"bytes,1,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkflowControlCancel) Reset() {
+	*x = WorkflowControlCancel{}
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkflowControlCancel) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkflowControlCancel) ProtoMessage() {}
+
+func (x *WorkflowControlCancel) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkflowControlCancel.ProtoReflect.Descriptor instead.
+func (*WorkflowControlCancel) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *WorkflowControlCancel) GetExecutionId() string {
+	if x != nil {
+		return x.ExecutionId
+	}
+	return ""
+}
+
+// Delivers a signal to an execution waiting for it.
+type WorkflowControlSignal struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ExecutionId   string                 `protobuf:"bytes,1,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
+	SignalName    string                 `protobuf:"bytes,2,opt,name=signal_name,json=signalName,proto3" json:"signal_name,omitempty"`
+	Payload       *structpb.Value        `protobuf:"bytes,3,opt,name=payload,proto3" json:"payload,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkflowControlSignal) Reset() {
+	*x = WorkflowControlSignal{}
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkflowControlSignal) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkflowControlSignal) ProtoMessage() {}
+
+func (x *WorkflowControlSignal) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkflowControlSignal.ProtoReflect.Descriptor instead.
+func (*WorkflowControlSignal) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *WorkflowControlSignal) GetExecutionId() string {
+	if x != nil {
+		return x.ExecutionId
+	}
+	return ""
+}
+
+func (x *WorkflowControlSignal) GetSignalName() string {
+	if x != nil {
+		return x.SignalName
+	}
+	return ""
+}
+
+func (x *WorkflowControlSignal) GetPayload() *structpb.Value {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+// Resumes an interrupted execution: finished steps are skipped, the rest run.
+type WorkflowControlResume struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ExecutionId   string                 `protobuf:"bytes,1,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkflowControlResume) Reset() {
+	*x = WorkflowControlResume{}
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkflowControlResume) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkflowControlResume) ProtoMessage() {}
+
+func (x *WorkflowControlResume) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkflowControlResume.ProtoReflect.Descriptor instead.
+func (*WorkflowControlResume) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *WorkflowControlResume) GetExecutionId() string {
+	if x != nil {
+		return x.ExecutionId
+	}
+	return ""
+}
+
+// Answer of the workflow control actor.
+type WorkflowControlReply struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Reply:
+	//
+	//	*WorkflowControlReply_Started
+	//	*WorkflowControlReply_Status
+	//	*WorkflowControlReply_Cancelled
+	//	*WorkflowControlReply_SignalSent
+	//	*WorkflowControlReply_Resumed
+	//	*WorkflowControlReply_Failure
+	Reply         isWorkflowControlReply_Reply `protobuf_oneof:"reply"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkflowControlReply) Reset() {
+	*x = WorkflowControlReply{}
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkflowControlReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkflowControlReply) ProtoMessage() {}
+
+func (x *WorkflowControlReply) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkflowControlReply.ProtoReflect.Descriptor instead.
+func (*WorkflowControlReply) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *WorkflowControlReply) GetReply() isWorkflowControlReply_Reply {
+	if x != nil {
+		return x.Reply
+	}
+	return nil
+}
+
+func (x *WorkflowControlReply) GetStarted() *WorkflowControlStarted {
+	if x != nil {
+		if x, ok := x.Reply.(*WorkflowControlReply_Started); ok {
+			return x.Started
+		}
+	}
+	return nil
+}
+
+func (x *WorkflowControlReply) GetStatus() *WorkflowControlStatus {
+	if x != nil {
+		if x, ok := x.Reply.(*WorkflowControlReply_Status); ok {
+			return x.Status
+		}
+	}
+	return nil
+}
+
+func (x *WorkflowControlReply) GetCancelled() *WorkflowControlDone {
+	if x != nil {
+		if x, ok := x.Reply.(*WorkflowControlReply_Cancelled); ok {
+			return x.Cancelled
+		}
+	}
+	return nil
+}
+
+func (x *WorkflowControlReply) GetSignalSent() *WorkflowControlDone {
+	if x != nil {
+		if x, ok := x.Reply.(*WorkflowControlReply_SignalSent); ok {
+			return x.SignalSent
+		}
+	}
+	return nil
+}
+
+func (x *WorkflowControlReply) GetResumed() *WorkflowControlDone {
+	if x != nil {
+		if x, ok := x.Reply.(*WorkflowControlReply_Resumed); ok {
+			return x.Resumed
+		}
+	}
+	return nil
+}
+
+func (x *WorkflowControlReply) GetFailure() *WorkflowControlFailure {
+	if x != nil {
+		if x, ok := x.Reply.(*WorkflowControlReply_Failure); ok {
+			return x.Failure
+		}
+	}
+	return nil
+}
+
+type isWorkflowControlReply_Reply interface {
+	isWorkflowControlReply_Reply()
+}
+
+type WorkflowControlReply_Started struct {
+	Started *WorkflowControlStarted `protobuf:"bytes,1,opt,name=started,proto3,oneof"`
+}
+
+type WorkflowControlReply_Status struct {
+	Status *WorkflowControlStatus `protobuf:"bytes,2,opt,name=status,proto3,oneof"`
+}
+
+type WorkflowControlReply_Cancelled struct {
+	Cancelled *WorkflowControlDone `protobuf:"bytes,3,opt,name=cancelled,proto3,oneof"`
+}
+
+type WorkflowControlReply_SignalSent struct {
+	SignalSent *WorkflowControlDone `protobuf:"bytes,4,opt,name=signal_sent,json=signalSent,proto3,oneof"`
+}
+
+type WorkflowControlReply_Resumed struct {
+	Resumed *WorkflowControlDone `protobuf:"bytes,5,opt,name=resumed,proto3,oneof"`
+}
+
+type WorkflowControlReply_Failure struct {
+	Failure *WorkflowControlFailure `protobuf:"bytes,6,opt,name=failure,proto3,oneof"`
+}
+
+func (*WorkflowControlReply_Started) isWorkflowControlReply_Reply() {}
+
+func (*WorkflowControlReply_Status) isWorkflowControlReply_Reply() {}
+
+func (*WorkflowControlReply_Cancelled) isWorkflowControlReply_Reply() {}
+
+func (*WorkflowControlReply_SignalSent) isWorkflowControlReply_Reply() {}
+
+func (*WorkflowControlReply_Resumed) isWorkflowControlReply_Reply() {}
+
+func (*WorkflowControlReply_Failure) isWorkflowControlReply_Reply() {}
+
+type WorkflowControlStarted struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ExecutionId   string                 `protobuf:"bytes,1,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkflowControlStarted) Reset() {
+	*x = WorkflowControlStarted{}
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkflowControlStarted) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkflowControlStarted) ProtoMessage() {}
+
+func (x *WorkflowControlStarted) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkflowControlStarted.ProtoReflect.Descriptor instead.
+func (*WorkflowControlStarted) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *WorkflowControlStarted) GetExecutionId() string {
+	if x != nil {
+		return x.ExecutionId
+	}
+	return ""
+}
+
+type WorkflowControlStatus struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Status ExecutionStatus        `protobuf:"varint,1,opt,name=status,proto3,enum=plexspaces.workflow.v1.ExecutionStatus" json:"status,omitempty"`
+	// Output of a COMPLETED execution; absent otherwise.
+	Output        *structpb.Value `protobuf:"bytes,2,opt,name=output,proto3" json:"output,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkflowControlStatus) Reset() {
+	*x = WorkflowControlStatus{}
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkflowControlStatus) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkflowControlStatus) ProtoMessage() {}
+
+func (x *WorkflowControlStatus) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkflowControlStatus.ProtoReflect.Descriptor instead.
+func (*WorkflowControlStatus) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *WorkflowControlStatus) GetStatus() ExecutionStatus {
+	if x != nil {
+		return x.Status
+	}
+	return ExecutionStatus_EXECUTION_STATUS_UNSPECIFIED
+}
+
+func (x *WorkflowControlStatus) GetOutput() *structpb.Value {
+	if x != nil {
+		return x.Output
+	}
+	return nil
+}
+
+// Acknowledgement without data.
+type WorkflowControlDone struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkflowControlDone) Reset() {
+	*x = WorkflowControlDone{}
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkflowControlDone) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkflowControlDone) ProtoMessage() {}
+
+func (x *WorkflowControlDone) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkflowControlDone.ProtoReflect.Descriptor instead.
+func (*WorkflowControlDone) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{35}
+}
+
+// The request failed; `code` is the typed reason.
+type WorkflowControlFailure struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Code          WorkflowError          `protobuf:"varint,1,opt,name=code,proto3,enum=plexspaces.workflow.v1.WorkflowError" json:"code,omitempty"`
+	Message       string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WorkflowControlFailure) Reset() {
+	*x = WorkflowControlFailure{}
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WorkflowControlFailure) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WorkflowControlFailure) ProtoMessage() {}
+
+func (x *WorkflowControlFailure) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_workflow_workflow_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WorkflowControlFailure.ProtoReflect.Descriptor instead.
+func (*WorkflowControlFailure) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *WorkflowControlFailure) GetCode() WorkflowError {
+	if x != nil {
+		return x.Code
+	}
+	return WorkflowError_WORKFLOW_ERROR_UNSPECIFIED
+}
+
+func (x *WorkflowControlFailure) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
 var File_plexspaces_v1_workflow_workflow_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"\n" +
-	"%plexspaces/v1/workflow/workflow.proto\x12\x16plexspaces.workflow.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1aplexspaces/v1/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xdf\x05\n" +
+	"%plexspaces/v1/workflow/workflow.proto\x12\x16plexspaces.workflow.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!plexspaces/v1/common/common.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xdf\x05\n" +
 	"\x12WorkflowDefinition\x12\x1d\n" +
 	"\x02id\x18\x01 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\x02id\x12!\n" +
 	"\x04name\x18\x02 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\x04name\x12&\n" +
@@ -2222,7 +3088,12 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"\x05retry\x18\x06 \x01(\v2!.plexspaces.common.v1.RetryPolicyR\x05retry\x12#\n" +
 	"\bon_error\x18\a \x01(\tB\b\xbaH\x05r\x03\x18\xff\x01R\aonError\x12.\n" +
 	"\x06config\x18\b \x01(\v2\x16.google.protobuf.ValueR\x06config:a\x92A^\n" +
-	"\\*\rWorkflow Step28Single step in workflow with type-specific configuration\xd2\x01\x02id\xd2\x01\x04name\xd2\x01\x04type\"\xcb\t\n" +
+	"\\*\rWorkflow Step28Single step in workflow with type-specific configuration\xd2\x01\x02id\xd2\x01\x04name\xd2\x01\x04type\"]\n" +
+	"\x0eTaskStepConfig\x12\x14\n" +
+	"\x05actor\x18\x01 \x01(\tR\x05actor\x12\x16\n" +
+	"\x06method\x18\x02 \x01(\tR\x06method\x12\x1d\n" +
+	"\n" +
+	"timeout_ms\x18\x03 \x01(\x04R\ttimeoutMs\"\xcb\t\n" +
 	"\x11WorkflowExecution\x12.\n" +
 	"\fexecution_id\x18\x01 \x01(\tB\v\xe0A\x03\xbaH\x05r\x03\x18\xff\x01R\vexecutionId\x122\n" +
 	"\rdefinition_id\x18\x02 \x01(\tB\r\xe0A\x02\xbaH\ar\x05\x10\x01\x18\xff\x01R\fdefinitionId\x12;\n" +
@@ -2400,7 +3271,50 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12Y\n" +
 	"\x0fstep_executions\x18\x02 \x03(\v2%.plexspaces.workflow.v1.StepExecutionB\t\xbaH\x06\x92\x01\x03\x10\x90NR\x0estepExecutions\x120\n" +
-	"\x0fnext_page_token\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xe9GR\rnextPageToken*\xa4\x01\n" +
+	"\x0fnext_page_token\x18\x03 \x01(\tB\b\xbaH\x05r\x03\x18\xe9GR\rnextPageToken\"\x8a\x03\n" +
+	"\x16WorkflowControlRequest\x12D\n" +
+	"\x05start\x18\x01 \x01(\v2,.plexspaces.workflow.v1.WorkflowControlStartH\x00R\x05start\x12D\n" +
+	"\x05query\x18\x02 \x01(\v2,.plexspaces.workflow.v1.WorkflowControlQueryH\x00R\x05query\x12G\n" +
+	"\x06cancel\x18\x03 \x01(\v2-.plexspaces.workflow.v1.WorkflowControlCancelH\x00R\x06cancel\x12G\n" +
+	"\x06signal\x18\x04 \x01(\v2-.plexspaces.workflow.v1.WorkflowControlSignalH\x00R\x06signal\x12G\n" +
+	"\x06resume\x18\x05 \x01(\v2-.plexspaces.workflow.v1.WorkflowControlResumeH\x00R\x06resumeB\t\n" +
+	"\arequest\"\xb0\x01\n" +
+	"\x14WorkflowControlStart\x12/\n" +
+	"\rdefinition_id\x18\x01 \x01(\tB\n" +
+	"\xbaH\ar\x05\x10\x01\x18\xff\x01R\fdefinitionId\x129\n" +
+	"\x12definition_version\x18\x02 \x01(\tB\n" +
+	"\xbaH\ar\x05\x10\x01\x18\xff\x01R\x11definitionVersion\x12,\n" +
+	"\x05input\x18\x03 \x01(\v2\x16.google.protobuf.ValueR\x05input\"D\n" +
+	"\x14WorkflowControlQuery\x12,\n" +
+	"\fexecution_id\x18\x01 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18(R\vexecutionId\"E\n" +
+	"\x15WorkflowControlCancel\x12,\n" +
+	"\fexecution_id\x18\x01 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18(R\vexecutionId\"\xa4\x01\n" +
+	"\x15WorkflowControlSignal\x12,\n" +
+	"\fexecution_id\x18\x01 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18(R\vexecutionId\x12+\n" +
+	"\vsignal_name\x18\x02 \x01(\tB\n" +
+	"\xbaH\ar\x05\x10\x01\x18\xff\x01R\n" +
+	"signalName\x120\n" +
+	"\apayload\x18\x03 \x01(\v2\x16.google.protobuf.ValueR\apayload\"E\n" +
+	"\x15WorkflowControlResume\x12,\n" +
+	"\fexecution_id\x18\x01 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18(R\vexecutionId\"\xe6\x03\n" +
+	"\x14WorkflowControlReply\x12J\n" +
+	"\astarted\x18\x01 \x01(\v2..plexspaces.workflow.v1.WorkflowControlStartedH\x00R\astarted\x12G\n" +
+	"\x06status\x18\x02 \x01(\v2-.plexspaces.workflow.v1.WorkflowControlStatusH\x00R\x06status\x12K\n" +
+	"\tcancelled\x18\x03 \x01(\v2+.plexspaces.workflow.v1.WorkflowControlDoneH\x00R\tcancelled\x12N\n" +
+	"\vsignal_sent\x18\x04 \x01(\v2+.plexspaces.workflow.v1.WorkflowControlDoneH\x00R\n" +
+	"signalSent\x12G\n" +
+	"\aresumed\x18\x05 \x01(\v2+.plexspaces.workflow.v1.WorkflowControlDoneH\x00R\aresumed\x12J\n" +
+	"\afailure\x18\x06 \x01(\v2..plexspaces.workflow.v1.WorkflowControlFailureH\x00R\afailureB\a\n" +
+	"\x05reply\";\n" +
+	"\x16WorkflowControlStarted\x12!\n" +
+	"\fexecution_id\x18\x01 \x01(\tR\vexecutionId\"\x88\x01\n" +
+	"\x15WorkflowControlStatus\x12?\n" +
+	"\x06status\x18\x01 \x01(\x0e2'.plexspaces.workflow.v1.ExecutionStatusR\x06status\x12.\n" +
+	"\x06output\x18\x02 \x01(\v2\x16.google.protobuf.ValueR\x06output\"\x15\n" +
+	"\x13WorkflowControlDone\"m\n" +
+	"\x16WorkflowControlFailure\x129\n" +
+	"\x04code\x18\x01 \x01(\x0e2%.plexspaces.workflow.v1.WorkflowErrorR\x04code\x12\x18\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage*\xa4\x01\n" +
 	"\bStepType\x12\x19\n" +
 	"\x15STEP_TYPE_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eSTEP_TYPE_TASK\x10\x01\x12\x16\n" +
@@ -2408,7 +3322,12 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"\rSTEP_TYPE_MAP\x10\x03\x12\x12\n" +
 	"\x0eSTEP_TYPE_WAIT\x10\x04\x12\x14\n" +
 	"\x10STEP_TYPE_CHOICE\x10\x05\x12\x14\n" +
-	"\x10STEP_TYPE_SIGNAL\x10\x06*\xec\x01\n" +
+	"\x10STEP_TYPE_SIGNAL\x10\x06*\xc7\x01\n" +
+	"\x15StepDispatchErrorCode\x12(\n" +
+	"$STEP_DISPATCH_ERROR_CODE_UNSPECIFIED\x10\x00\x12(\n" +
+	"$STEP_DISPATCH_ERROR_CODE_STEP_FAILED\x10\x01\x12/\n" +
+	"+STEP_DISPATCH_ERROR_CODE_TARGET_UNAVAILABLE\x10\x02\x12)\n" +
+	"%STEP_DISPATCH_ERROR_CODE_INVALID_STEP\x10\x03*\xec\x01\n" +
 	"\x0fExecutionStatus\x12 \n" +
 	"\x1cEXECUTION_STATUS_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18EXECUTION_STATUS_PENDING\x10\x01\x12\x1c\n" +
@@ -2425,7 +3344,7 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"\x15STEP_STATUS_COMPLETED\x10\x03\x12\x16\n" +
 	"\x12STEP_STATUS_FAILED\x10\x04\x12\x18\n" +
 	"\x14STEP_STATUS_RETRYING\x10\x05\x12\x19\n" +
-	"\x15STEP_STATUS_CANCELLED\x10\x06*\x9c\x02\n" +
+	"\x15STEP_STATUS_CANCELLED\x10\x06*\x86\x03\n" +
 	"\rWorkflowError\x12\x1e\n" +
 	"\x1aWORKFLOW_ERROR_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16WORKFLOW_ERROR_STORAGE\x10\x01\x12 \n" +
@@ -2434,7 +3353,11 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"!WORKFLOW_ERROR_INVALID_DEFINITION\x10\x04\x12\x1c\n" +
 	"\x18WORKFLOW_ERROR_EXECUTION\x10\x05\x12$\n" +
 	" WORKFLOW_ERROR_CONCURRENT_UPDATE\x10\x06\x12$\n" +
-	" WORKFLOW_ERROR_PERMISSION_DENIED\x10\a2\x84\x19\n" +
+	" WORKFLOW_ERROR_PERMISSION_DENIED\x10\a\x12 \n" +
+	"\x1cWORKFLOW_ERROR_SHUTTING_DOWN\x10\b\x12\x1e\n" +
+	"\x1aWORKFLOW_ERROR_AT_CAPACITY\x10\t\x12&\n" +
+	"\"WORKFLOW_ERROR_STORAGE_UNAVAILABLE\x10\n" +
+	"2\x84\x19\n" +
 	"\x0fWorkflowService\x12\x81\x02\n" +
 	"\x10CreateDefinition\x12/.plexspaces.workflow.v1.CreateDefinitionRequest\x1a0.plexspaces.workflow.v1.CreateDefinitionResponse\"\x89\x01\x92A^\n" +
 	"\vDefinitions\x12\x1aCreate Workflow Definition\x1a3Create a new versioned workflow definition template\x82\xd3\xe4\x93\x02\":\x01*\"\x1d/api/v1/workflows/definitions\x12\x91\x02\n" +
@@ -2469,7 +3392,7 @@ const file_plexspaces_v1_workflow_workflow_proto_rawDesc = "" +
 	"Executions\x12\x13Get Step Executions\x1a'Get step execution history for workflow\x82\xd3\xe4\x93\x023\x121/api/v1/workflows/executions/{execution_id}/steps\x1a3\x92A0\x12.Simple, durable workflow orchestration serviceB\xdb\x04\x92A\xd9\x02\x12~\n" +
 	"\x17PlexSpaces Workflow API\x12*Simple, durable workflow orchestration API\"2\n" +
 	"\n" +
-	"PlexSpaces\x12$https://github.com/bhatti/plexspaces2\x031.0*\x02\x02\x012\x10application/json:\x10application/jsonR9\n" +
+	"PlexSpaces\x12$https://github.com/bhatti/PlexSpaces2\x031.0*\x02\x02\x012\x10application/json:\x10application/jsonR9\n" +
 	"\x03400\x122\n" +
 	"\x0fInvalid request\x12\x1f\n" +
 	"\x1d\x1a\x1b.plexspaces.common.v1.ErrorR3\n" +
@@ -2493,122 +3416,151 @@ func file_plexspaces_v1_workflow_workflow_proto_rawDescGZIP() []byte {
 	return file_plexspaces_v1_workflow_workflow_proto_rawDescData
 }
 
-var file_plexspaces_v1_workflow_workflow_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_plexspaces_v1_workflow_workflow_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
+var file_plexspaces_v1_workflow_workflow_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
+var file_plexspaces_v1_workflow_workflow_proto_msgTypes = make([]protoimpl.MessageInfo, 42)
 var file_plexspaces_v1_workflow_workflow_proto_goTypes = []any{
 	(StepType)(0),                     // 0: plexspaces.workflow.v1.StepType
-	(ExecutionStatus)(0),              // 1: plexspaces.workflow.v1.ExecutionStatus
-	(StepStatus)(0),                   // 2: plexspaces.workflow.v1.StepStatus
-	(WorkflowError)(0),                // 3: plexspaces.workflow.v1.WorkflowError
-	(*WorkflowDefinition)(nil),        // 4: plexspaces.workflow.v1.WorkflowDefinition
-	(*Step)(nil),                      // 5: plexspaces.workflow.v1.Step
-	(*WorkflowExecution)(nil),         // 6: plexspaces.workflow.v1.WorkflowExecution
-	(*StepExecution)(nil),             // 7: plexspaces.workflow.v1.StepExecution
-	(*CreateDefinitionRequest)(nil),   // 8: plexspaces.workflow.v1.CreateDefinitionRequest
-	(*CreateDefinitionResponse)(nil),  // 9: plexspaces.workflow.v1.CreateDefinitionResponse
-	(*GetDefinitionRequest)(nil),      // 10: plexspaces.workflow.v1.GetDefinitionRequest
-	(*GetDefinitionResponse)(nil),     // 11: plexspaces.workflow.v1.GetDefinitionResponse
-	(*ListDefinitionsRequest)(nil),    // 12: plexspaces.workflow.v1.ListDefinitionsRequest
-	(*ListDefinitionsResponse)(nil),   // 13: plexspaces.workflow.v1.ListDefinitionsResponse
-	(*UpdateDefinitionRequest)(nil),   // 14: plexspaces.workflow.v1.UpdateDefinitionRequest
-	(*UpdateDefinitionResponse)(nil),  // 15: plexspaces.workflow.v1.UpdateDefinitionResponse
-	(*DeleteDefinitionRequest)(nil),   // 16: plexspaces.workflow.v1.DeleteDefinitionRequest
-	(*StartExecutionRequest)(nil),     // 17: plexspaces.workflow.v1.StartExecutionRequest
-	(*StartExecutionResponse)(nil),    // 18: plexspaces.workflow.v1.StartExecutionResponse
-	(*GetExecutionRequest)(nil),       // 19: plexspaces.workflow.v1.GetExecutionRequest
-	(*GetExecutionResponse)(nil),      // 20: plexspaces.workflow.v1.GetExecutionResponse
-	(*ListExecutionsRequest)(nil),     // 21: plexspaces.workflow.v1.ListExecutionsRequest
-	(*ListExecutionsResponse)(nil),    // 22: plexspaces.workflow.v1.ListExecutionsResponse
-	(*CancelExecutionRequest)(nil),    // 23: plexspaces.workflow.v1.CancelExecutionRequest
-	(*SignalExecutionRequest)(nil),    // 24: plexspaces.workflow.v1.SignalExecutionRequest
-	(*QueryExecutionRequest)(nil),     // 25: plexspaces.workflow.v1.QueryExecutionRequest
-	(*QueryExecutionResponse)(nil),    // 26: plexspaces.workflow.v1.QueryExecutionResponse
-	(*GetStepExecutionsRequest)(nil),  // 27: plexspaces.workflow.v1.GetStepExecutionsRequest
-	(*GetStepExecutionsResponse)(nil), // 28: plexspaces.workflow.v1.GetStepExecutionsResponse
-	nil,                               // 29: plexspaces.workflow.v1.WorkflowDefinition.LabelsEntry
-	nil,                               // 30: plexspaces.workflow.v1.WorkflowExecution.LabelsEntry
-	nil,                               // 31: plexspaces.workflow.v1.ListDefinitionsRequest.LabelFilterEntry
-	nil,                               // 32: plexspaces.workflow.v1.StartExecutionRequest.LabelsEntry
-	nil,                               // 33: plexspaces.workflow.v1.ListExecutionsRequest.LabelFilterEntry
-	(*durationpb.Duration)(nil),       // 34: google.protobuf.Duration
-	(*v1.RetryPolicy)(nil),            // 35: plexspaces.common.v1.RetryPolicy
-	(*timestamppb.Timestamp)(nil),     // 36: google.protobuf.Timestamp
-	(*structpb.Value)(nil),            // 37: google.protobuf.Value
-	(*v1.Empty)(nil),                  // 38: plexspaces.common.v1.Empty
+	(StepDispatchErrorCode)(0),        // 1: plexspaces.workflow.v1.StepDispatchErrorCode
+	(ExecutionStatus)(0),              // 2: plexspaces.workflow.v1.ExecutionStatus
+	(StepStatus)(0),                   // 3: plexspaces.workflow.v1.StepStatus
+	(WorkflowError)(0),                // 4: plexspaces.workflow.v1.WorkflowError
+	(*WorkflowDefinition)(nil),        // 5: plexspaces.workflow.v1.WorkflowDefinition
+	(*Step)(nil),                      // 6: plexspaces.workflow.v1.Step
+	(*TaskStepConfig)(nil),            // 7: plexspaces.workflow.v1.TaskStepConfig
+	(*WorkflowExecution)(nil),         // 8: plexspaces.workflow.v1.WorkflowExecution
+	(*StepExecution)(nil),             // 9: plexspaces.workflow.v1.StepExecution
+	(*CreateDefinitionRequest)(nil),   // 10: plexspaces.workflow.v1.CreateDefinitionRequest
+	(*CreateDefinitionResponse)(nil),  // 11: plexspaces.workflow.v1.CreateDefinitionResponse
+	(*GetDefinitionRequest)(nil),      // 12: plexspaces.workflow.v1.GetDefinitionRequest
+	(*GetDefinitionResponse)(nil),     // 13: plexspaces.workflow.v1.GetDefinitionResponse
+	(*ListDefinitionsRequest)(nil),    // 14: plexspaces.workflow.v1.ListDefinitionsRequest
+	(*ListDefinitionsResponse)(nil),   // 15: plexspaces.workflow.v1.ListDefinitionsResponse
+	(*UpdateDefinitionRequest)(nil),   // 16: plexspaces.workflow.v1.UpdateDefinitionRequest
+	(*UpdateDefinitionResponse)(nil),  // 17: plexspaces.workflow.v1.UpdateDefinitionResponse
+	(*DeleteDefinitionRequest)(nil),   // 18: plexspaces.workflow.v1.DeleteDefinitionRequest
+	(*StartExecutionRequest)(nil),     // 19: plexspaces.workflow.v1.StartExecutionRequest
+	(*StartExecutionResponse)(nil),    // 20: plexspaces.workflow.v1.StartExecutionResponse
+	(*GetExecutionRequest)(nil),       // 21: plexspaces.workflow.v1.GetExecutionRequest
+	(*GetExecutionResponse)(nil),      // 22: plexspaces.workflow.v1.GetExecutionResponse
+	(*ListExecutionsRequest)(nil),     // 23: plexspaces.workflow.v1.ListExecutionsRequest
+	(*ListExecutionsResponse)(nil),    // 24: plexspaces.workflow.v1.ListExecutionsResponse
+	(*CancelExecutionRequest)(nil),    // 25: plexspaces.workflow.v1.CancelExecutionRequest
+	(*SignalExecutionRequest)(nil),    // 26: plexspaces.workflow.v1.SignalExecutionRequest
+	(*QueryExecutionRequest)(nil),     // 27: plexspaces.workflow.v1.QueryExecutionRequest
+	(*QueryExecutionResponse)(nil),    // 28: plexspaces.workflow.v1.QueryExecutionResponse
+	(*GetStepExecutionsRequest)(nil),  // 29: plexspaces.workflow.v1.GetStepExecutionsRequest
+	(*GetStepExecutionsResponse)(nil), // 30: plexspaces.workflow.v1.GetStepExecutionsResponse
+	(*WorkflowControlRequest)(nil),    // 31: plexspaces.workflow.v1.WorkflowControlRequest
+	(*WorkflowControlStart)(nil),      // 32: plexspaces.workflow.v1.WorkflowControlStart
+	(*WorkflowControlQuery)(nil),      // 33: plexspaces.workflow.v1.WorkflowControlQuery
+	(*WorkflowControlCancel)(nil),     // 34: plexspaces.workflow.v1.WorkflowControlCancel
+	(*WorkflowControlSignal)(nil),     // 35: plexspaces.workflow.v1.WorkflowControlSignal
+	(*WorkflowControlResume)(nil),     // 36: plexspaces.workflow.v1.WorkflowControlResume
+	(*WorkflowControlReply)(nil),      // 37: plexspaces.workflow.v1.WorkflowControlReply
+	(*WorkflowControlStarted)(nil),    // 38: plexspaces.workflow.v1.WorkflowControlStarted
+	(*WorkflowControlStatus)(nil),     // 39: plexspaces.workflow.v1.WorkflowControlStatus
+	(*WorkflowControlDone)(nil),       // 40: plexspaces.workflow.v1.WorkflowControlDone
+	(*WorkflowControlFailure)(nil),    // 41: plexspaces.workflow.v1.WorkflowControlFailure
+	nil,                               // 42: plexspaces.workflow.v1.WorkflowDefinition.LabelsEntry
+	nil,                               // 43: plexspaces.workflow.v1.WorkflowExecution.LabelsEntry
+	nil,                               // 44: plexspaces.workflow.v1.ListDefinitionsRequest.LabelFilterEntry
+	nil,                               // 45: plexspaces.workflow.v1.StartExecutionRequest.LabelsEntry
+	nil,                               // 46: plexspaces.workflow.v1.ListExecutionsRequest.LabelFilterEntry
+	(*durationpb.Duration)(nil),       // 47: google.protobuf.Duration
+	(*common.RetryPolicy)(nil),        // 48: plexspaces.common.v1.RetryPolicy
+	(*timestamppb.Timestamp)(nil),     // 49: google.protobuf.Timestamp
+	(*structpb.Value)(nil),            // 50: google.protobuf.Value
+	(*common.Empty)(nil),              // 51: plexspaces.common.v1.Empty
 }
 var file_plexspaces_v1_workflow_workflow_proto_depIdxs = []int32{
-	5,  // 0: plexspaces.workflow.v1.WorkflowDefinition.steps:type_name -> plexspaces.workflow.v1.Step
-	34, // 1: plexspaces.workflow.v1.WorkflowDefinition.default_timeout:type_name -> google.protobuf.Duration
-	35, // 2: plexspaces.workflow.v1.WorkflowDefinition.default_retry:type_name -> plexspaces.common.v1.RetryPolicy
-	29, // 3: plexspaces.workflow.v1.WorkflowDefinition.labels:type_name -> plexspaces.workflow.v1.WorkflowDefinition.LabelsEntry
-	36, // 4: plexspaces.workflow.v1.WorkflowDefinition.created_at:type_name -> google.protobuf.Timestamp
-	36, // 5: plexspaces.workflow.v1.WorkflowDefinition.updated_at:type_name -> google.protobuf.Timestamp
+	6,  // 0: plexspaces.workflow.v1.WorkflowDefinition.steps:type_name -> plexspaces.workflow.v1.Step
+	47, // 1: plexspaces.workflow.v1.WorkflowDefinition.default_timeout:type_name -> google.protobuf.Duration
+	48, // 2: plexspaces.workflow.v1.WorkflowDefinition.default_retry:type_name -> plexspaces.common.v1.RetryPolicy
+	42, // 3: plexspaces.workflow.v1.WorkflowDefinition.labels:type_name -> plexspaces.workflow.v1.WorkflowDefinition.LabelsEntry
+	49, // 4: plexspaces.workflow.v1.WorkflowDefinition.created_at:type_name -> google.protobuf.Timestamp
+	49, // 5: plexspaces.workflow.v1.WorkflowDefinition.updated_at:type_name -> google.protobuf.Timestamp
 	0,  // 6: plexspaces.workflow.v1.Step.type:type_name -> plexspaces.workflow.v1.StepType
-	34, // 7: plexspaces.workflow.v1.Step.timeout:type_name -> google.protobuf.Duration
-	35, // 8: plexspaces.workflow.v1.Step.retry:type_name -> plexspaces.common.v1.RetryPolicy
-	37, // 9: plexspaces.workflow.v1.Step.config:type_name -> google.protobuf.Value
-	1,  // 10: plexspaces.workflow.v1.WorkflowExecution.status:type_name -> plexspaces.workflow.v1.ExecutionStatus
-	37, // 11: plexspaces.workflow.v1.WorkflowExecution.input:type_name -> google.protobuf.Value
-	37, // 12: plexspaces.workflow.v1.WorkflowExecution.output:type_name -> google.protobuf.Value
-	36, // 13: plexspaces.workflow.v1.WorkflowExecution.created_at:type_name -> google.protobuf.Timestamp
-	36, // 14: plexspaces.workflow.v1.WorkflowExecution.started_at:type_name -> google.protobuf.Timestamp
-	36, // 15: plexspaces.workflow.v1.WorkflowExecution.completed_at:type_name -> google.protobuf.Timestamp
-	36, // 16: plexspaces.workflow.v1.WorkflowExecution.updated_at:type_name -> google.protobuf.Timestamp
-	30, // 17: plexspaces.workflow.v1.WorkflowExecution.labels:type_name -> plexspaces.workflow.v1.WorkflowExecution.LabelsEntry
-	36, // 18: plexspaces.workflow.v1.WorkflowExecution.last_heartbeat:type_name -> google.protobuf.Timestamp
-	36, // 19: plexspaces.workflow.v1.WorkflowExecution.not_before:type_name -> google.protobuf.Timestamp
-	2,  // 20: plexspaces.workflow.v1.StepExecution.status:type_name -> plexspaces.workflow.v1.StepStatus
-	37, // 21: plexspaces.workflow.v1.StepExecution.input:type_name -> google.protobuf.Value
-	37, // 22: plexspaces.workflow.v1.StepExecution.output:type_name -> google.protobuf.Value
-	36, // 23: plexspaces.workflow.v1.StepExecution.started_at:type_name -> google.protobuf.Timestamp
-	36, // 24: plexspaces.workflow.v1.StepExecution.completed_at:type_name -> google.protobuf.Timestamp
-	4,  // 25: plexspaces.workflow.v1.CreateDefinitionRequest.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
-	4,  // 26: plexspaces.workflow.v1.CreateDefinitionResponse.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
-	4,  // 27: plexspaces.workflow.v1.GetDefinitionResponse.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
-	31, // 28: plexspaces.workflow.v1.ListDefinitionsRequest.label_filter:type_name -> plexspaces.workflow.v1.ListDefinitionsRequest.LabelFilterEntry
-	4,  // 29: plexspaces.workflow.v1.ListDefinitionsResponse.definitions:type_name -> plexspaces.workflow.v1.WorkflowDefinition
-	4,  // 30: plexspaces.workflow.v1.UpdateDefinitionRequest.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
-	4,  // 31: plexspaces.workflow.v1.UpdateDefinitionResponse.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
-	37, // 32: plexspaces.workflow.v1.StartExecutionRequest.input:type_name -> google.protobuf.Value
-	32, // 33: plexspaces.workflow.v1.StartExecutionRequest.labels:type_name -> plexspaces.workflow.v1.StartExecutionRequest.LabelsEntry
-	6,  // 34: plexspaces.workflow.v1.GetExecutionResponse.execution:type_name -> plexspaces.workflow.v1.WorkflowExecution
-	1,  // 35: plexspaces.workflow.v1.ListExecutionsRequest.status:type_name -> plexspaces.workflow.v1.ExecutionStatus
-	33, // 36: plexspaces.workflow.v1.ListExecutionsRequest.label_filter:type_name -> plexspaces.workflow.v1.ListExecutionsRequest.LabelFilterEntry
-	36, // 37: plexspaces.workflow.v1.ListExecutionsRequest.started_after:type_name -> google.protobuf.Timestamp
-	36, // 38: plexspaces.workflow.v1.ListExecutionsRequest.started_before:type_name -> google.protobuf.Timestamp
-	6,  // 39: plexspaces.workflow.v1.ListExecutionsResponse.executions:type_name -> plexspaces.workflow.v1.WorkflowExecution
-	37, // 40: plexspaces.workflow.v1.SignalExecutionRequest.data:type_name -> google.protobuf.Value
-	37, // 41: plexspaces.workflow.v1.QueryExecutionResponse.result:type_name -> google.protobuf.Value
-	7,  // 42: plexspaces.workflow.v1.GetStepExecutionsResponse.step_executions:type_name -> plexspaces.workflow.v1.StepExecution
-	8,  // 43: plexspaces.workflow.v1.WorkflowService.CreateDefinition:input_type -> plexspaces.workflow.v1.CreateDefinitionRequest
-	10, // 44: plexspaces.workflow.v1.WorkflowService.GetDefinition:input_type -> plexspaces.workflow.v1.GetDefinitionRequest
-	12, // 45: plexspaces.workflow.v1.WorkflowService.ListDefinitions:input_type -> plexspaces.workflow.v1.ListDefinitionsRequest
-	14, // 46: plexspaces.workflow.v1.WorkflowService.UpdateDefinition:input_type -> plexspaces.workflow.v1.UpdateDefinitionRequest
-	16, // 47: plexspaces.workflow.v1.WorkflowService.DeleteDefinition:input_type -> plexspaces.workflow.v1.DeleteDefinitionRequest
-	17, // 48: plexspaces.workflow.v1.WorkflowService.StartExecution:input_type -> plexspaces.workflow.v1.StartExecutionRequest
-	19, // 49: plexspaces.workflow.v1.WorkflowService.GetExecution:input_type -> plexspaces.workflow.v1.GetExecutionRequest
-	21, // 50: plexspaces.workflow.v1.WorkflowService.ListExecutions:input_type -> plexspaces.workflow.v1.ListExecutionsRequest
-	23, // 51: plexspaces.workflow.v1.WorkflowService.CancelExecution:input_type -> plexspaces.workflow.v1.CancelExecutionRequest
-	24, // 52: plexspaces.workflow.v1.WorkflowService.SignalExecution:input_type -> plexspaces.workflow.v1.SignalExecutionRequest
-	25, // 53: plexspaces.workflow.v1.WorkflowService.QueryExecution:input_type -> plexspaces.workflow.v1.QueryExecutionRequest
-	27, // 54: plexspaces.workflow.v1.WorkflowService.GetStepExecutions:input_type -> plexspaces.workflow.v1.GetStepExecutionsRequest
-	9,  // 55: plexspaces.workflow.v1.WorkflowService.CreateDefinition:output_type -> plexspaces.workflow.v1.CreateDefinitionResponse
-	11, // 56: plexspaces.workflow.v1.WorkflowService.GetDefinition:output_type -> plexspaces.workflow.v1.GetDefinitionResponse
-	13, // 57: plexspaces.workflow.v1.WorkflowService.ListDefinitions:output_type -> plexspaces.workflow.v1.ListDefinitionsResponse
-	15, // 58: plexspaces.workflow.v1.WorkflowService.UpdateDefinition:output_type -> plexspaces.workflow.v1.UpdateDefinitionResponse
-	38, // 59: plexspaces.workflow.v1.WorkflowService.DeleteDefinition:output_type -> plexspaces.common.v1.Empty
-	18, // 60: plexspaces.workflow.v1.WorkflowService.StartExecution:output_type -> plexspaces.workflow.v1.StartExecutionResponse
-	20, // 61: plexspaces.workflow.v1.WorkflowService.GetExecution:output_type -> plexspaces.workflow.v1.GetExecutionResponse
-	22, // 62: plexspaces.workflow.v1.WorkflowService.ListExecutions:output_type -> plexspaces.workflow.v1.ListExecutionsResponse
-	38, // 63: plexspaces.workflow.v1.WorkflowService.CancelExecution:output_type -> plexspaces.common.v1.Empty
-	38, // 64: plexspaces.workflow.v1.WorkflowService.SignalExecution:output_type -> plexspaces.common.v1.Empty
-	26, // 65: plexspaces.workflow.v1.WorkflowService.QueryExecution:output_type -> plexspaces.workflow.v1.QueryExecutionResponse
-	28, // 66: plexspaces.workflow.v1.WorkflowService.GetStepExecutions:output_type -> plexspaces.workflow.v1.GetStepExecutionsResponse
-	55, // [55:67] is the sub-list for method output_type
-	43, // [43:55] is the sub-list for method input_type
-	43, // [43:43] is the sub-list for extension type_name
-	43, // [43:43] is the sub-list for extension extendee
-	0,  // [0:43] is the sub-list for field type_name
+	47, // 7: plexspaces.workflow.v1.Step.timeout:type_name -> google.protobuf.Duration
+	48, // 8: plexspaces.workflow.v1.Step.retry:type_name -> plexspaces.common.v1.RetryPolicy
+	50, // 9: plexspaces.workflow.v1.Step.config:type_name -> google.protobuf.Value
+	2,  // 10: plexspaces.workflow.v1.WorkflowExecution.status:type_name -> plexspaces.workflow.v1.ExecutionStatus
+	50, // 11: plexspaces.workflow.v1.WorkflowExecution.input:type_name -> google.protobuf.Value
+	50, // 12: plexspaces.workflow.v1.WorkflowExecution.output:type_name -> google.protobuf.Value
+	49, // 13: plexspaces.workflow.v1.WorkflowExecution.created_at:type_name -> google.protobuf.Timestamp
+	49, // 14: plexspaces.workflow.v1.WorkflowExecution.started_at:type_name -> google.protobuf.Timestamp
+	49, // 15: plexspaces.workflow.v1.WorkflowExecution.completed_at:type_name -> google.protobuf.Timestamp
+	49, // 16: plexspaces.workflow.v1.WorkflowExecution.updated_at:type_name -> google.protobuf.Timestamp
+	43, // 17: plexspaces.workflow.v1.WorkflowExecution.labels:type_name -> plexspaces.workflow.v1.WorkflowExecution.LabelsEntry
+	49, // 18: plexspaces.workflow.v1.WorkflowExecution.last_heartbeat:type_name -> google.protobuf.Timestamp
+	49, // 19: plexspaces.workflow.v1.WorkflowExecution.not_before:type_name -> google.protobuf.Timestamp
+	3,  // 20: plexspaces.workflow.v1.StepExecution.status:type_name -> plexspaces.workflow.v1.StepStatus
+	50, // 21: plexspaces.workflow.v1.StepExecution.input:type_name -> google.protobuf.Value
+	50, // 22: plexspaces.workflow.v1.StepExecution.output:type_name -> google.protobuf.Value
+	49, // 23: plexspaces.workflow.v1.StepExecution.started_at:type_name -> google.protobuf.Timestamp
+	49, // 24: plexspaces.workflow.v1.StepExecution.completed_at:type_name -> google.protobuf.Timestamp
+	5,  // 25: plexspaces.workflow.v1.CreateDefinitionRequest.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
+	5,  // 26: plexspaces.workflow.v1.CreateDefinitionResponse.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
+	5,  // 27: plexspaces.workflow.v1.GetDefinitionResponse.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
+	44, // 28: plexspaces.workflow.v1.ListDefinitionsRequest.label_filter:type_name -> plexspaces.workflow.v1.ListDefinitionsRequest.LabelFilterEntry
+	5,  // 29: plexspaces.workflow.v1.ListDefinitionsResponse.definitions:type_name -> plexspaces.workflow.v1.WorkflowDefinition
+	5,  // 30: plexspaces.workflow.v1.UpdateDefinitionRequest.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
+	5,  // 31: plexspaces.workflow.v1.UpdateDefinitionResponse.definition:type_name -> plexspaces.workflow.v1.WorkflowDefinition
+	50, // 32: plexspaces.workflow.v1.StartExecutionRequest.input:type_name -> google.protobuf.Value
+	45, // 33: plexspaces.workflow.v1.StartExecutionRequest.labels:type_name -> plexspaces.workflow.v1.StartExecutionRequest.LabelsEntry
+	8,  // 34: plexspaces.workflow.v1.GetExecutionResponse.execution:type_name -> plexspaces.workflow.v1.WorkflowExecution
+	2,  // 35: plexspaces.workflow.v1.ListExecutionsRequest.status:type_name -> plexspaces.workflow.v1.ExecutionStatus
+	46, // 36: plexspaces.workflow.v1.ListExecutionsRequest.label_filter:type_name -> plexspaces.workflow.v1.ListExecutionsRequest.LabelFilterEntry
+	49, // 37: plexspaces.workflow.v1.ListExecutionsRequest.started_after:type_name -> google.protobuf.Timestamp
+	49, // 38: plexspaces.workflow.v1.ListExecutionsRequest.started_before:type_name -> google.protobuf.Timestamp
+	8,  // 39: plexspaces.workflow.v1.ListExecutionsResponse.executions:type_name -> plexspaces.workflow.v1.WorkflowExecution
+	50, // 40: plexspaces.workflow.v1.SignalExecutionRequest.data:type_name -> google.protobuf.Value
+	50, // 41: plexspaces.workflow.v1.QueryExecutionResponse.result:type_name -> google.protobuf.Value
+	9,  // 42: plexspaces.workflow.v1.GetStepExecutionsResponse.step_executions:type_name -> plexspaces.workflow.v1.StepExecution
+	32, // 43: plexspaces.workflow.v1.WorkflowControlRequest.start:type_name -> plexspaces.workflow.v1.WorkflowControlStart
+	33, // 44: plexspaces.workflow.v1.WorkflowControlRequest.query:type_name -> plexspaces.workflow.v1.WorkflowControlQuery
+	34, // 45: plexspaces.workflow.v1.WorkflowControlRequest.cancel:type_name -> plexspaces.workflow.v1.WorkflowControlCancel
+	35, // 46: plexspaces.workflow.v1.WorkflowControlRequest.signal:type_name -> plexspaces.workflow.v1.WorkflowControlSignal
+	36, // 47: plexspaces.workflow.v1.WorkflowControlRequest.resume:type_name -> plexspaces.workflow.v1.WorkflowControlResume
+	50, // 48: plexspaces.workflow.v1.WorkflowControlStart.input:type_name -> google.protobuf.Value
+	50, // 49: plexspaces.workflow.v1.WorkflowControlSignal.payload:type_name -> google.protobuf.Value
+	38, // 50: plexspaces.workflow.v1.WorkflowControlReply.started:type_name -> plexspaces.workflow.v1.WorkflowControlStarted
+	39, // 51: plexspaces.workflow.v1.WorkflowControlReply.status:type_name -> plexspaces.workflow.v1.WorkflowControlStatus
+	40, // 52: plexspaces.workflow.v1.WorkflowControlReply.cancelled:type_name -> plexspaces.workflow.v1.WorkflowControlDone
+	40, // 53: plexspaces.workflow.v1.WorkflowControlReply.signal_sent:type_name -> plexspaces.workflow.v1.WorkflowControlDone
+	40, // 54: plexspaces.workflow.v1.WorkflowControlReply.resumed:type_name -> plexspaces.workflow.v1.WorkflowControlDone
+	41, // 55: plexspaces.workflow.v1.WorkflowControlReply.failure:type_name -> plexspaces.workflow.v1.WorkflowControlFailure
+	2,  // 56: plexspaces.workflow.v1.WorkflowControlStatus.status:type_name -> plexspaces.workflow.v1.ExecutionStatus
+	50, // 57: plexspaces.workflow.v1.WorkflowControlStatus.output:type_name -> google.protobuf.Value
+	4,  // 58: plexspaces.workflow.v1.WorkflowControlFailure.code:type_name -> plexspaces.workflow.v1.WorkflowError
+	10, // 59: plexspaces.workflow.v1.WorkflowService.CreateDefinition:input_type -> plexspaces.workflow.v1.CreateDefinitionRequest
+	12, // 60: plexspaces.workflow.v1.WorkflowService.GetDefinition:input_type -> plexspaces.workflow.v1.GetDefinitionRequest
+	14, // 61: plexspaces.workflow.v1.WorkflowService.ListDefinitions:input_type -> plexspaces.workflow.v1.ListDefinitionsRequest
+	16, // 62: plexspaces.workflow.v1.WorkflowService.UpdateDefinition:input_type -> plexspaces.workflow.v1.UpdateDefinitionRequest
+	18, // 63: plexspaces.workflow.v1.WorkflowService.DeleteDefinition:input_type -> plexspaces.workflow.v1.DeleteDefinitionRequest
+	19, // 64: plexspaces.workflow.v1.WorkflowService.StartExecution:input_type -> plexspaces.workflow.v1.StartExecutionRequest
+	21, // 65: plexspaces.workflow.v1.WorkflowService.GetExecution:input_type -> plexspaces.workflow.v1.GetExecutionRequest
+	23, // 66: plexspaces.workflow.v1.WorkflowService.ListExecutions:input_type -> plexspaces.workflow.v1.ListExecutionsRequest
+	25, // 67: plexspaces.workflow.v1.WorkflowService.CancelExecution:input_type -> plexspaces.workflow.v1.CancelExecutionRequest
+	26, // 68: plexspaces.workflow.v1.WorkflowService.SignalExecution:input_type -> plexspaces.workflow.v1.SignalExecutionRequest
+	27, // 69: plexspaces.workflow.v1.WorkflowService.QueryExecution:input_type -> plexspaces.workflow.v1.QueryExecutionRequest
+	29, // 70: plexspaces.workflow.v1.WorkflowService.GetStepExecutions:input_type -> plexspaces.workflow.v1.GetStepExecutionsRequest
+	11, // 71: plexspaces.workflow.v1.WorkflowService.CreateDefinition:output_type -> plexspaces.workflow.v1.CreateDefinitionResponse
+	13, // 72: plexspaces.workflow.v1.WorkflowService.GetDefinition:output_type -> plexspaces.workflow.v1.GetDefinitionResponse
+	15, // 73: plexspaces.workflow.v1.WorkflowService.ListDefinitions:output_type -> plexspaces.workflow.v1.ListDefinitionsResponse
+	17, // 74: plexspaces.workflow.v1.WorkflowService.UpdateDefinition:output_type -> plexspaces.workflow.v1.UpdateDefinitionResponse
+	51, // 75: plexspaces.workflow.v1.WorkflowService.DeleteDefinition:output_type -> plexspaces.common.v1.Empty
+	20, // 76: plexspaces.workflow.v1.WorkflowService.StartExecution:output_type -> plexspaces.workflow.v1.StartExecutionResponse
+	22, // 77: plexspaces.workflow.v1.WorkflowService.GetExecution:output_type -> plexspaces.workflow.v1.GetExecutionResponse
+	24, // 78: plexspaces.workflow.v1.WorkflowService.ListExecutions:output_type -> plexspaces.workflow.v1.ListExecutionsResponse
+	51, // 79: plexspaces.workflow.v1.WorkflowService.CancelExecution:output_type -> plexspaces.common.v1.Empty
+	51, // 80: plexspaces.workflow.v1.WorkflowService.SignalExecution:output_type -> plexspaces.common.v1.Empty
+	28, // 81: plexspaces.workflow.v1.WorkflowService.QueryExecution:output_type -> plexspaces.workflow.v1.QueryExecutionResponse
+	30, // 82: plexspaces.workflow.v1.WorkflowService.GetStepExecutions:output_type -> plexspaces.workflow.v1.GetStepExecutionsResponse
+	71, // [71:83] is the sub-list for method output_type
+	59, // [59:71] is the sub-list for method input_type
+	59, // [59:59] is the sub-list for extension type_name
+	59, // [59:59] is the sub-list for extension extendee
+	0,  // [0:59] is the sub-list for field type_name
 }
 
 func init() { file_plexspaces_v1_workflow_workflow_proto_init() }
@@ -2616,14 +3568,29 @@ func file_plexspaces_v1_workflow_workflow_proto_init() {
 	if File_plexspaces_v1_workflow_workflow_proto != nil {
 		return
 	}
-	file_plexspaces_v1_workflow_workflow_proto_msgTypes[2].OneofWrappers = []any{}
+	file_plexspaces_v1_workflow_workflow_proto_msgTypes[3].OneofWrappers = []any{}
+	file_plexspaces_v1_workflow_workflow_proto_msgTypes[26].OneofWrappers = []any{
+		(*WorkflowControlRequest_Start)(nil),
+		(*WorkflowControlRequest_Query)(nil),
+		(*WorkflowControlRequest_Cancel)(nil),
+		(*WorkflowControlRequest_Signal)(nil),
+		(*WorkflowControlRequest_Resume)(nil),
+	}
+	file_plexspaces_v1_workflow_workflow_proto_msgTypes[32].OneofWrappers = []any{
+		(*WorkflowControlReply_Started)(nil),
+		(*WorkflowControlReply_Status)(nil),
+		(*WorkflowControlReply_Cancelled)(nil),
+		(*WorkflowControlReply_SignalSent)(nil),
+		(*WorkflowControlReply_Resumed)(nil),
+		(*WorkflowControlReply_Failure)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plexspaces_v1_workflow_workflow_proto_rawDesc), len(file_plexspaces_v1_workflow_workflow_proto_rawDesc)),
-			NumEnums:      4,
-			NumMessages:   30,
+			NumEnums:      5,
+			NumMessages:   42,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

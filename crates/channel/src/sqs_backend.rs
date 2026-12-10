@@ -688,7 +688,8 @@ impl Channel for SQSChannel {
 mod tests {
     use super::*;
     use crate::conformance::{run_all, Fixture, Options};
-    use plexspaces_common::test_helpers::{get_sqs_endpoint, setup_aws_local_env, sqs_simulator_available};
+    use plexspaces_test_utils::env::setup_aws_local_env;
+    use plexspaces_test_utils::service_guards::{get_sqs_endpoint, sqs_simulator_available};
     use std::sync::Arc;
 
     fn sqs(prefix: &str) -> SqsConfig {
@@ -741,7 +742,11 @@ mod tests {
         };
         assert_eq!(visibility_seconds(&channel, &sqs).unwrap(), 7);
         let too_long = SqsConfig { visibility_timeout_seconds: 50_000, ..sqs };
-        assert!(visibility_seconds(&config("q"), &too_long).is_err());
+        assert!(matches!(
+            visibility_seconds(&config("q"), &too_long),
+            Err(ChannelError::InvalidConfiguration(m))
+                if m == "SQS visibility timeout 50000s exceeds the 43200s limit"
+        ));
     }
 
     #[test]

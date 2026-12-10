@@ -49,9 +49,22 @@ async fn test_remote_actor_ref_node_not_found() {
     let message = create_test_message(b"test".to_vec());
     let ctx = plexspaces_actor::RequestContext::new_without_auth("test".into(), "default".into());
     let result = actor_ref.tell(&ctx, message).await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(err.to_string().contains("Node not found") || err.to_string().contains("Failed"));
+    assert_remote_hop_failed(result);
+}
+
+/// Address of a node nobody listens on: a port that was free a moment ago (never a fixed port).
+fn unreachable_node_address() -> String {
+    format!("http://127.0.0.1:{}", plexspaces_test_utils::net::reserve_free_port())
+}
+
+/// The caller sees the one fixed remote-hop failure, never the transport or node detail.
+fn assert_remote_hop_failed<T: std::fmt::Debug>(result: Result<T, plexspaces_actor::ActorRefError>) {
+    match result {
+        Err(plexspaces_actor::ActorRefError::SendFailed(text)) => {
+            assert_eq!(text, "Send failed: remote node is unavailable")
+        }
+        other => panic!("expected the fixed remote-hop failure, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -73,7 +86,7 @@ async fn test_remote_actor_ref_connection_failure() {
         object_id: "remote-node".to_string(),
         object_type: ObjectType::ObjectTypeNode as i32,
         object_category: "Node".to_string(),
-        grpc_address: "http://127.0.0.1:99999".to_string(), // Unreachable port
+        grpc_address: unreachable_node_address(),
         ..Default::default()
     };
     object_registry_impl
@@ -100,13 +113,7 @@ async fn test_remote_actor_ref_connection_failure() {
     // Send message should fail with connection error
     let message = create_test_message(b"test".to_vec());
     let result = actor_ref.tell(&ctx, message).await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("Connection")
-            || err.to_string().contains("connection")
-            || err.to_string().contains("Failed")
-    );
+    assert_remote_hop_failed(result);
 }
 
 #[tokio::test]
@@ -127,7 +134,7 @@ async fn test_remote_actor_ref_ask_timeout() {
         object_id: "remote-node".to_string(),
         object_type: ObjectType::ObjectTypeNode as i32,
         object_category: "Node".to_string(),
-        grpc_address: "http://127.0.0.1:99999".to_string(),
+        grpc_address: unreachable_node_address(),
         namespace: "default".to_string(),
         ..Default::default()
     };
@@ -154,12 +161,12 @@ async fn test_remote_actor_ref_ask_timeout() {
         ActorVisibility::ActorVisibilityPublic,
     );
 
-    // Ask should fail (connection or timeout)
+    // The hop to the node cannot be made: the ask fails at once, it does not wait for the timeout.
     let message = create_test_message(b"test".to_vec());
     let result = actor_ref
         .ask(&ctx, message, std::time::Duration::from_millis(100))
         .await;
-    assert!(result.is_err());
+    assert_remote_hop_failed(result);
 }
 
 #[tokio::test]
@@ -181,7 +188,7 @@ async fn test_remote_actor_ref_service_locator_client_caching() {
         object_id: "remote-node".to_string(),
         object_type: ObjectType::ObjectTypeNode as i32,
         object_category: "Node".to_string(),
-        grpc_address: "http://127.0.0.1:99999".to_string(),
+        grpc_address: unreachable_node_address(),
         ..Default::default()
     };
     object_registry_impl
@@ -219,7 +226,7 @@ async fn test_remote_actor_ref_service_locator_client_caching() {
     let result1 = actor_ref1.tell(&ctx, message.clone()).await;
     let result2 = actor_ref2.tell(&ctx, message).await;
 
-    // Both should fail with same error type (connection failure)
-    assert!(result1.is_err());
-    assert!(result2.is_err());
+    // Both fail with the same fixed remote-hop failure
+    assert_remote_hop_failed(result1);
+    assert_remote_hop_failed(result2);
 }

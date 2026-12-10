@@ -63,24 +63,27 @@ impl plexspaces_actor::Actor for NoopFsmBehavior {
     }
 }
 
-/// Register a BehaviorRegistry with multiple actor types for testing
-pub(super) async fn register_behavior_registry(node: &Node, types: &[&str]) {
-    use plexspaces_actor::behavior_factory::BehaviorRegistry;
-    use plexspaces_actor::InitializableServiceLocator;
-    let registry = BehaviorRegistry::new();
-    for actor_type in types {
-        let type_str = actor_type.to_string();
-        registry
-            .register_simple(&type_str, move || {
-                Box::pin(
-                    async move { Ok(Box::new(NoopBehavior) as Box<dyn plexspaces_actor::Actor>) },
-                )
-            })
-            .await;
+/// Register a no-op behavior for each actor type in the node's behavior registry, in each of the
+/// `scopes` a test spawns from (the registry is keyed by tenant, namespace and class).
+pub(super) async fn register_noop_behaviors(
+    node: &Node,
+    scopes: &[plexspaces_actor::RequestContext],
+    types: &[&str],
+) {
+    use plexspaces_actor::ServiceLocator;
+    let registry = node.service_locator().get_behavior_registry().await.unwrap();
+    for scope in scopes {
+        for actor_type in types {
+            registry
+                .register_simple(scope, "test", actor_type.to_string(), move || {
+                    Box::pin(async move {
+                        Ok(Box::new(NoopBehavior) as Box<dyn plexspaces_actor::Actor>)
+                    })
+                })
+                .await
+                .unwrap();
+        }
     }
-    node.service_locator()
-        .register_behavior_registry(Arc::new(registry))
-        .await;
 }
 
 // Mock Application for testing
@@ -103,7 +106,7 @@ impl Application for MockApplication {
         Ok(())
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
         Ok(())
     }
 
@@ -222,15 +225,14 @@ pub(super) async fn create_dashboard_service(node: Arc<Node>) -> DashboardServic
     let workflow_storage = open_workflow_storage(service_locator.as_ref())
         .await
         .unwrap();
+    let (host_metrics, process_sampler) = plexspaces_services::host_metrics::test_samplers();
     DashboardServiceImpl::with_health_reporter(
         service_locator,
         health_access,
-        Arc::new(plexspaces_services::host_metrics::HostMetricsSampler::new()),
-        Arc::new(std::sync::Mutex::new(
-            plexspaces_actor::ProcessResourceSampler::new().expect("current process"),
-        )),
+        host_metrics,
+        process_sampler,
         workflow_storage,
-        tokio::time::Instant::now() - DASHBOARD_NODE_UPTIME,
+        tokio::time::Instant::now() - DASHBOARD_NODE_UPTIME, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
     )
 }
 

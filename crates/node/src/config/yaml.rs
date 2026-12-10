@@ -57,6 +57,56 @@ pub struct NodeConfigYaml {
     /// Port for blob HTTP (REST API or embedded rustfs). 0 = derive as listen_addr port + 100.
     #[serde(default)]
     pub blob_http_port: u32,
+    /// Concurrent /ws (thin node) sessions one tenant may hold on this node. 0 = default (256).
+    #[serde(default)]
+    pub max_thin_sessions_per_tenant: u32,
+    /// Concurrent /ws (thin node) sessions on this node across all tenants. 0 = default (4096).
+    #[serde(default)]
+    pub max_thin_sessions: u32,
+    /// Per-tenant cap on registered actors; absent = the built-in finite default.
+    #[serde(default)]
+    pub actor_quota: Option<ActorQuotaYaml>,
+    /// Bounds on the shape of a deployable supervision tree; absent = the built-in defaults.
+    #[serde(default)]
+    pub supervision_limits: Option<SupervisionLimitsYaml>,
+    /// Bounds of the background scheduler; absent = the built-in defaults.
+    #[serde(default)]
+    pub scheduling_limits: Option<SchedulingLimitsYaml>,
+}
+
+/// `node.scheduling_limits`: 0 or absent keeps the built-in default of that bound.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulingLimitsYaml {
+    /// Failed claims of one request before it ends FAILED (default 5, at most 1000; more is refused).
+    #[serde(default)]
+    pub max_attempts: u32,
+    /// Requests loaded per sweep (default 100, at most 10000; more is refused).
+    #[serde(default)]
+    pub sweep_limit: u32,
+}
+
+/// `node.supervision_limits`: 0 or absent keeps the built-in default of that bound.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupervisionLimitsYaml {
+    /// Deepest nesting of supervisors below the root (default 8, at most 64; more is refused).
+    #[serde(default)]
+    pub max_tree_depth: u32,
+    /// Most children in one tree (default 10000, at most 1000000; more is refused).
+    #[serde(default)]
+    pub max_tree_children: u32,
+}
+
+/// `node.actor_quota`: every cap must be positive (there is no "unlimited").
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActorQuotaYaml {
+    /// Cap of every tenant without an override.
+    pub default_max_actors: u32,
+    /// Cap per tenant id.
+    #[serde(default)]
+    pub tenant_overrides: HashMap<String, u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,7 +120,7 @@ pub struct RuntimeConfigYaml {
     pub security: SecurityConfigYaml,
     #[serde(default)]
     pub blob: Option<BlobConfigYaml>,
-    /// Shared database config (renamed from shared_database)
+    /// Shared database config
     #[serde(default, alias = "shared_database")]
     pub db: Option<SharedRelationalDbConfigYaml>,
     #[serde(default)]
@@ -89,6 +139,15 @@ pub struct RuntimeConfigYaml {
     /// drain); unset means every default
     #[serde(default)]
     pub workflow_runner: Option<WorkflowRunnerConfigYaml>,
+    /// Worker pool templates; a pool of one is created per (tenant, namespace) on first checkout
+    #[serde(default)]
+    pub pools: Vec<PoolTemplateYaml>,
+    /// Per-scope limits on pools; unset means the defaults
+    #[serde(default)]
+    pub pool_quota: Option<PoolQuotaYaml>,
+    /// Where the SECRETS facet reads from and who may read what; unset means the node has none
+    #[serde(default)]
+    pub secrets: Option<SecretsYaml>,
     /// Channel provider type (e.g., "in_memory", "redis", "kafka", "postgres")
     #[serde(default)]
     pub channel_provider: Option<String>,
@@ -107,6 +166,75 @@ pub struct RuntimeConfigYaml {
     /// Histogram quantiles; empty uses the recorder defaults (p50/p90).
     #[serde(default)]
     pub metrics: MetricsConfigYaml,
+}
+
+/// One entry of `runtime.pools`
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolTemplateYaml {
+    /// Name guests check out
+    pub name: String,
+    /// Behavior class every worker is spawned from
+    pub actor_type: String,
+    #[serde(default)]
+    pub min_size: u32,
+    pub max_size: u32,
+    /// Workers at creation; defaults to `min_size`
+    #[serde(default)]
+    pub initial_size: Option<u32>,
+    /// Longest a checkout waits for a worker, whatever the caller asks (0 = the caller's value)
+    #[serde(default)]
+    pub checkout_timeout_seconds: u32,
+}
+
+/// `runtime.pool_quota`
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolQuotaYaml {
+    #[serde(default)]
+    pub max_pools: u32,
+    #[serde(default)]
+    pub max_workers: u32,
+}
+
+/// `runtime.secrets`: exactly one of `env` and `directory`, plus the grants
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsYaml {
+    /// Environment variables `<prefix><TENANT>__<NAME>`
+    #[serde(default)]
+    pub env: Option<SecretsEnvYaml>,
+    /// A mounted directory `<path>/<tenant>/<name>`
+    #[serde(default)]
+    pub directory: Option<SecretsDirectoryYaml>,
+    /// Names each tenant may read
+    #[serde(default)]
+    pub grants: Vec<SecretGrantYaml>,
+}
+
+/// `runtime.secrets.env`
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsEnvYaml {
+    /// Variable-name prefix; empty takes `PLEXSPACES_SECRET_`
+    #[serde(default)]
+    pub prefix: String,
+}
+
+/// `runtime.secrets.directory`
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsDirectoryYaml {
+    pub path: String,
+}
+
+/// One entry of `runtime.secrets.grants`
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretGrantYaml {
+    pub tenant_id: String,
+    #[serde(default)]
+    pub names: Vec<String>,
 }
 
 /// `runtime.workflow_runner`; a key left out (or 0) takes the default of the proto message
@@ -132,6 +260,12 @@ pub struct WorkflowRunnerConfigYaml {
     pub resume_backoff_initial_seconds: u32,
     #[serde(default)]
     pub resume_backoff_max_seconds: u32,
+    #[serde(default)]
+    pub max_map_concurrency: u32,
+    #[serde(default)]
+    pub max_map_items: u32,
+    #[serde(default)]
+    pub max_parallel_branches: u32,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -178,14 +312,25 @@ pub struct GrpcConfigYaml {
     pub max_connections: u32,
     #[serde(default = "default_keepalive_interval")]
     pub keepalive_interval_seconds: u64,
+    /// Per-tenant call limit; absent means no limit.
     #[serde(default)]
-    pub middleware: Vec<MiddlewareConfigYaml>,
+    pub rate_limit: Option<GrpcRateLimitYaml>,
     /// Wire compression for node gRPC; absent means off.
     #[serde(default)]
     pub compression: Option<GrpcCompressionYaml>,
     /// Browser origins allowed cross-origin access; absent or empty means same-origin only.
     #[serde(default)]
     pub cors_allowed_origins: Vec<String>,
+    /// Host names (`host[:port]`) this node is reached under; absent or empty means loopback
+    /// only. Only these hosts may be the Origin of a WebSocket upgrade by being its own Host.
+    #[serde(default)]
+    pub served_hosts: Vec<String>,
+    /// Listen backlog of the TCP socket; 0 or absent means 1024.
+    #[serde(default)]
+    pub tcp_backlog: u32,
+    /// OTLP tracing of node gRPC; absent means no tracing.
+    #[serde(default)]
+    pub tracing: Option<GrpcTracingYaml>,
 }
 
 /// `runtime.grpc.compression` in release.yaml.
@@ -200,15 +345,34 @@ pub struct GrpcCompressionYaml {
     pub algorithm: String,
 }
 
+/// `runtime.grpc.rate_limit` in release.yaml.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct MiddlewareConfigYaml {
-    #[serde(rename = "type")]
-    pub type_: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
+pub struct GrpcRateLimitYaml {
+    /// Sustained calls per second per tenant.
     #[serde(default)]
-    pub config: HashMap<String, String>,
+    pub requests_per_second: f64,
+    /// Calls a tenant may make at once after an idle period.
+    #[serde(default)]
+    pub burst: u32,
+    /// Tenants tracked at once; 0 means the default.
+    #[serde(default)]
+    pub max_tenants: u32,
+}
+
+/// `runtime.grpc.tracing` in release.yaml.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct GrpcTracingYaml {
+    /// OTLP/gRPC collector endpoint.
+    #[serde(default)]
+    pub otlp_endpoint: String,
+    /// `service.name` of the spans; empty means `plexspaces-node`.
+    #[serde(default)]
+    pub service_name: String,
+    /// Fraction of unsampled-parent calls that start a trace.
+    #[serde(default)]
+    pub sampling_rate: f64,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -244,6 +408,9 @@ pub struct SecurityConfigYaml {
     /// Allow disabled authentication on a non-loopback bind (development networks only).
     #[serde(default)]
     pub allow_unauthenticated_public_bind: bool,
+    /// Proxies (IPs or CIDRs) whose `X-Forwarded-For` the failed-auth limiter trusts.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -297,6 +464,28 @@ pub struct MtlsConfigYaml {
     pub auto_generate_certs: bool,
     #[serde(default)]
     pub cert_dir: String,
+    /// Whether the node's listeners terminate TLS: `off` (default), `tls` or `mtls`
+    #[serde(default)]
+    pub inbound_tls: InboundTlsYaml,
+    /// PEM revocation lists the `mtls` client verifier enforces; reloaded with the certificate
+    #[serde(default)]
+    pub inbound_tls_crl_paths: Vec<String>,
+    /// Seconds between re-reads of the certificate, key, CA and CRL files (0: 60)
+    #[serde(default)]
+    pub inbound_tls_reload_interval_seconds: u32,
+}
+
+/// `runtime.security.mtls.inbound_tls`
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum InboundTlsYaml {
+    /// Plain TCP
+    #[default]
+    Off,
+    /// TLS with the server certificate only
+    Tls,
+    /// TLS where every client presents a certificate of the CA
+    Mtls,
 }
 
 /// Unknown keys are rejected so a removed option (an HS256 `secret`, `algorithm`) fails loudly
@@ -352,6 +541,28 @@ pub struct ApplicationSpecYaml {
     pub dependencies: Vec<String>,
     #[serde(default)]
     pub required_service_links: Vec<ApplicationServiceLinkRequirementYaml>,
+    /// Extra namespaces of the application's own tenant its code may message and spawn in.
+    #[serde(default)]
+    pub allowed_namespaces: Vec<String>,
+    /// Restarts of the whole application when its supervision tree loses a child for good.
+    /// Unset: the application is marked failed and stays so.
+    #[serde(default)]
+    pub restart_policy: Option<ApplicationRestartPolicyYaml>,
+}
+
+/// The `restart_policy:` block of an application (`ApplicationRestartPolicy`).
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationRestartPolicyYaml {
+    /// Restarts allowed within the window; 0 means never.
+    #[serde(default)]
+    pub max_restarts: u32,
+    /// Window the restarts are counted in; 0 or unset means 60 s.
+    #[serde(default)]
+    pub window_seconds: u64,
+    /// Wait between the stop and the start; 0 or unset means 1 s.
+    #[serde(default)]
+    pub backoff_seconds: u64,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -480,7 +691,7 @@ fn default_grpc_address() -> String {
 }
 
 fn default_max_connections() -> u32 {
-    100
+    10_000
 }
 
 fn default_keepalive_interval() -> u64 {

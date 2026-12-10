@@ -54,7 +54,7 @@ package applicationv1
 
 import (
 	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
-	v1 "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1"
+	common "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/common"
 	supervision "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/supervision"
 	wasm "github.com/bhatti/PlexSpaces/sdks/go/plexspaces/proto/plexspaces/v1/wasm"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
@@ -384,21 +384,27 @@ const (
 	ApplicationErrorCode_APPLICATION_ERROR_ACTOR_SPAWN_FAILED ApplicationErrorCode = 7
 	ApplicationErrorCode_APPLICATION_ERROR_ACTOR_STOP_FAILED  ApplicationErrorCode = 8
 	ApplicationErrorCode_APPLICATION_ERROR_OTHER              ApplicationErrorCode = 9
+	// An application of this name is already registered for the tenant.
+	ApplicationErrorCode_APPLICATION_ERROR_ALREADY_REGISTERED ApplicationErrorCode = 10
+	// The application's state does not allow the operation (e.g. start while running).
+	ApplicationErrorCode_APPLICATION_ERROR_INVALID_STATE ApplicationErrorCode = 11
 )
 
 // Enum value maps for ApplicationErrorCode.
 var (
 	ApplicationErrorCode_name = map[int32]string{
-		0: "APPLICATION_ERROR_UNSPECIFIED",
-		1: "APPLICATION_ERROR_STARTUP_FAILED",
-		2: "APPLICATION_ERROR_SHUTDOWN_FAILED",
-		3: "APPLICATION_ERROR_NOT_FOUND",
-		4: "APPLICATION_ERROR_DEPENDENCY_FAILED",
-		5: "APPLICATION_ERROR_CONFIG_ERROR",
-		6: "APPLICATION_ERROR_SHUTDOWN_TIMEOUT",
-		7: "APPLICATION_ERROR_ACTOR_SPAWN_FAILED",
-		8: "APPLICATION_ERROR_ACTOR_STOP_FAILED",
-		9: "APPLICATION_ERROR_OTHER",
+		0:  "APPLICATION_ERROR_UNSPECIFIED",
+		1:  "APPLICATION_ERROR_STARTUP_FAILED",
+		2:  "APPLICATION_ERROR_SHUTDOWN_FAILED",
+		3:  "APPLICATION_ERROR_NOT_FOUND",
+		4:  "APPLICATION_ERROR_DEPENDENCY_FAILED",
+		5:  "APPLICATION_ERROR_CONFIG_ERROR",
+		6:  "APPLICATION_ERROR_SHUTDOWN_TIMEOUT",
+		7:  "APPLICATION_ERROR_ACTOR_SPAWN_FAILED",
+		8:  "APPLICATION_ERROR_ACTOR_STOP_FAILED",
+		9:  "APPLICATION_ERROR_OTHER",
+		10: "APPLICATION_ERROR_ALREADY_REGISTERED",
+		11: "APPLICATION_ERROR_INVALID_STATE",
 	}
 	ApplicationErrorCode_value = map[string]int32{
 		"APPLICATION_ERROR_UNSPECIFIED":        0,
@@ -411,6 +417,8 @@ var (
 		"APPLICATION_ERROR_ACTOR_SPAWN_FAILED": 7,
 		"APPLICATION_ERROR_ACTOR_STOP_FAILED":  8,
 		"APPLICATION_ERROR_OTHER":              9,
+		"APPLICATION_ERROR_ALREADY_REGISTERED": 10,
+		"APPLICATION_ERROR_INVALID_STATE":      11,
 	}
 )
 
@@ -515,7 +523,7 @@ type ApplicationSpec struct {
 	// guarantee actors rely on.
 	ShutdownTimeout *durationpb.Duration `protobuf:"bytes,11,opt,name=shutdown_timeout,json=shutdownTimeout,proto3" json:"shutdown_timeout,omitempty"`
 	// Application metadata (tags, labels, annotations)
-	Metadata *v1.Metadata `protobuf:"bytes,12,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Metadata *common.Metadata `protobuf:"bytes,12,opt,name=metadata,proto3" json:"metadata,omitempty"`
 	// Seed nodes (gRPC addresses) to connect to when this application is deployed.
 	SeedNodes []string `protobuf:"bytes,13,rep,name=seed_nodes,json=seedNodes,proto3" json:"seed_nodes,omitempty"`
 	// External service links this application expects at deploy time.
@@ -532,7 +540,20 @@ type ApplicationSpec struct {
 	// value is rejected when the application is registered. When it is exceeded the start is
 	// abandoned, the application is stopped best-effort and marked failed. Applies to every
 	// start: a plain start, a dependency started for another application, and a restart.
-	StartTimeout  *durationpb.Duration `protobuf:"bytes,16,opt,name=start_timeout,json=startTimeout,proto3" json:"start_timeout,omitempty"`
+	StartTimeout *durationpb.Duration `protobuf:"bytes,16,opt,name=start_timeout,json=startTimeout,proto3" json:"start_timeout,omitempty"`
+	// Namespaces of the application's own tenant, beyond its own namespace, that the
+	// application's actors may send to. Spawns, links and monitors stay inside the
+	// application's own namespace. Deployed code runs with exactly its own namespace plus
+	// these; there is no wildcard ("*" is rejected) and the
+	// tenant is never part of the grant. Each name must be a valid namespace and, for an API
+	// deployment, within the deployer's own namespace authority; operator-owned specs (apps
+	// directory, release YAML) may name any namespace of the application's tenant. The name
+	// charset is validated by plexspaces-common (scope_names), not duplicated here.
+	AllowedNamespaces []string `protobuf:"bytes,17,rep,name=allowed_namespaces,json=allowedNamespaces,proto3" json:"allowed_namespaces,omitempty"`
+	// What the node does when the supervision tree of this running application loses a child for
+	// good (a restart budget of the tree is spent or a replacement cannot start). Unset: the
+	// application is marked failed and stays so until it is redeployed.
+	RestartPolicy *ApplicationRestartPolicy `protobuf:"bytes,18,opt,name=restart_policy,json=restartPolicy,proto3,oneof" json:"restart_policy,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -644,7 +665,7 @@ func (x *ApplicationSpec) GetShutdownTimeout() *durationpb.Duration {
 	return nil
 }
 
-func (x *ApplicationSpec) GetMetadata() *v1.Metadata {
+func (x *ApplicationSpec) GetMetadata() *common.Metadata {
 	if x != nil {
 		return x.Metadata
 	}
@@ -679,6 +700,87 @@ func (x *ApplicationSpec) GetStartTimeout() *durationpb.Duration {
 	return nil
 }
 
+func (x *ApplicationSpec) GetAllowedNamespaces() []string {
+	if x != nil {
+		return x.AllowedNamespaces
+	}
+	return nil
+}
+
+func (x *ApplicationSpec) GetRestartPolicy() *ApplicationRestartPolicy {
+	if x != nil {
+		return x.RestartPolicy
+	}
+	return nil
+}
+
+// Restart budget of one application: the node stops the application (and the applications
+// running on it) and starts them again, at most `max_restarts` times within `window`; the
+// failure after that leaves it failed. Declarative like a Kubernetes restart policy: the tree's
+// own restart budgets handle single child crashes, this handles the loss of the whole tree.
+type ApplicationRestartPolicy struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Restarts allowed within `window`. 0 means never restart.
+	MaxRestarts uint32 `protobuf:"varint,1,opt,name=max_restarts,json=maxRestarts,proto3" json:"max_restarts,omitempty"`
+	// Sliding window the restarts are counted in. Unset or 0 means 60 s; at most 3600 s.
+	Window *durationpb.Duration `protobuf:"bytes,2,opt,name=window,proto3" json:"window,omitempty"`
+	// Wait between the stop and the start. Unset or 0 means 1 s; at most 3600 s.
+	Backoff       *durationpb.Duration `protobuf:"bytes,3,opt,name=backoff,proto3" json:"backoff,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApplicationRestartPolicy) Reset() {
+	*x = ApplicationRestartPolicy{}
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApplicationRestartPolicy) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApplicationRestartPolicy) ProtoMessage() {}
+
+func (x *ApplicationRestartPolicy) ProtoReflect() protoreflect.Message {
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApplicationRestartPolicy.ProtoReflect.Descriptor instead.
+func (*ApplicationRestartPolicy) Descriptor() ([]byte, []int) {
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *ApplicationRestartPolicy) GetMaxRestarts() uint32 {
+	if x != nil {
+		return x.MaxRestarts
+	}
+	return 0
+}
+
+func (x *ApplicationRestartPolicy) GetWindow() *durationpb.Duration {
+	if x != nil {
+		return x.Window
+	}
+	return nil
+}
+
+func (x *ApplicationRestartPolicy) GetBackoff() *durationpb.Duration {
+	if x != nil {
+		return x.Backoff
+	}
+	return nil
+}
+
 // Reference to a runtime service link by logical name (see RuntimeConfig.service_links).
 type ApplicationServiceLinkRequirement struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
@@ -690,7 +792,7 @@ type ApplicationServiceLinkRequirement struct {
 
 func (x *ApplicationServiceLinkRequirement) Reset() {
 	*x = ApplicationServiceLinkRequirement{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[1]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -702,7 +804,7 @@ func (x *ApplicationServiceLinkRequirement) String() string {
 func (*ApplicationServiceLinkRequirement) ProtoMessage() {}
 
 func (x *ApplicationServiceLinkRequirement) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[1]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -715,7 +817,7 @@ func (x *ApplicationServiceLinkRequirement) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use ApplicationServiceLinkRequirement.ProtoReflect.Descriptor instead.
 func (*ApplicationServiceLinkRequirement) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{1}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *ApplicationServiceLinkRequirement) GetLinkName() string {
@@ -761,7 +863,7 @@ type Application struct {
 
 func (x *Application) Reset() {
 	*x = Application{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[2]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -773,7 +875,7 @@ func (x *Application) String() string {
 func (*Application) ProtoMessage() {}
 
 func (x *Application) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[2]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -786,7 +888,7 @@ func (x *Application) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Application.ProtoReflect.Descriptor instead.
 func (*Application) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{2}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *Application) GetSpec() *ApplicationSpec {
@@ -850,7 +952,7 @@ type ApplicationStatistics struct {
 
 func (x *ApplicationStatistics) Reset() {
 	*x = ApplicationStatistics{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[3]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -862,7 +964,7 @@ func (x *ApplicationStatistics) String() string {
 func (*ApplicationStatistics) ProtoMessage() {}
 
 func (x *ApplicationStatistics) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[3]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -875,7 +977,7 @@ func (x *ApplicationStatistics) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplicationStatistics.ProtoReflect.Descriptor instead.
 func (*ApplicationStatistics) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{3}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *ApplicationStatistics) GetActorsSpawned() uint64 {
@@ -935,7 +1037,7 @@ type ApplicationRuntimeState struct {
 
 func (x *ApplicationRuntimeState) Reset() {
 	*x = ApplicationRuntimeState{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[4]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -947,7 +1049,7 @@ func (x *ApplicationRuntimeState) String() string {
 func (*ApplicationRuntimeState) ProtoMessage() {}
 
 func (x *ApplicationRuntimeState) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[4]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -960,7 +1062,7 @@ func (x *ApplicationRuntimeState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplicationRuntimeState.ProtoReflect.Descriptor instead.
 func (*ApplicationRuntimeState) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{4}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ApplicationRuntimeState) GetName() string {
@@ -1004,27 +1106,25 @@ type DeployApplicationRequest struct {
 	// Application identifier (unique per node)
 	RequestId     string `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	ApplicationId string `protobuf:"bytes,2,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
-	// Application name
-	Name string `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
 	// Application version
-	Version string `protobuf:"bytes,4,opt,name=version,proto3" json:"version,omitempty"`
+	Version string `protobuf:"bytes,3,opt,name=version,proto3" json:"version,omitempty"`
 	// WASM module (if WASM application)
 	// If provided, application code is loaded from WASM.
 	// If not provided, application must be pre-registered (native Rust).
-	WasmModule *wasm.WasmModule `protobuf:"bytes,5,opt,name=wasm_module,json=wasmModule,proto3,oneof" json:"wasm_module,omitempty"`
+	WasmModule *wasm.WasmModule `protobuf:"bytes,4,opt,name=wasm_module,json=wasmModule,proto3,oneof" json:"wasm_module,omitempty"`
 	// Application configuration
 	// Defines supervision tree, dependencies, environment variables, etc.
-	Config *ApplicationSpec `protobuf:"bytes,6,opt,name=config,proto3" json:"config,omitempty"`
+	Config *ApplicationSpec `protobuf:"bytes,5,opt,name=config,proto3" json:"config,omitempty"`
 	// Initial state (optional, for stateful applications)
 	// Passed to application's start() method.
-	InitialState  []byte `protobuf:"bytes,7,opt,name=initial_state,json=initialState,proto3" json:"initial_state,omitempty"`
+	InitialState  []byte `protobuf:"bytes,6,opt,name=initial_state,json=initialState,proto3" json:"initial_state,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DeployApplicationRequest) Reset() {
 	*x = DeployApplicationRequest{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[5]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1036,7 +1136,7 @@ func (x *DeployApplicationRequest) String() string {
 func (*DeployApplicationRequest) ProtoMessage() {}
 
 func (x *DeployApplicationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[5]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1049,7 +1149,7 @@ func (x *DeployApplicationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeployApplicationRequest.ProtoReflect.Descriptor instead.
 func (*DeployApplicationRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{5}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *DeployApplicationRequest) GetRequestId() string {
@@ -1062,13 +1162,6 @@ func (x *DeployApplicationRequest) GetRequestId() string {
 func (x *DeployApplicationRequest) GetApplicationId() string {
 	if x != nil {
 		return x.ApplicationId
-	}
-	return ""
-}
-
-func (x *DeployApplicationRequest) GetName() string {
-	if x != nil {
-		return x.Name
 	}
 	return ""
 }
@@ -1119,7 +1212,7 @@ type DeployApplicationResponse struct {
 
 func (x *DeployApplicationResponse) Reset() {
 	*x = DeployApplicationResponse{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[6]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1131,7 +1224,7 @@ func (x *DeployApplicationResponse) String() string {
 func (*DeployApplicationResponse) ProtoMessage() {}
 
 func (x *DeployApplicationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[6]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1144,7 +1237,7 @@ func (x *DeployApplicationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeployApplicationResponse.ProtoReflect.Descriptor instead.
 func (*DeployApplicationResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{6}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *DeployApplicationResponse) GetRequestId() string {
@@ -1196,7 +1289,7 @@ type UndeployApplicationRequest struct {
 
 func (x *UndeployApplicationRequest) Reset() {
 	*x = UndeployApplicationRequest{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[7]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1208,7 +1301,7 @@ func (x *UndeployApplicationRequest) String() string {
 func (*UndeployApplicationRequest) ProtoMessage() {}
 
 func (x *UndeployApplicationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[7]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1221,7 +1314,7 @@ func (x *UndeployApplicationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UndeployApplicationRequest.ProtoReflect.Descriptor instead.
 func (*UndeployApplicationRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{7}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *UndeployApplicationRequest) GetRequestId() string {
@@ -1264,7 +1357,7 @@ type UndeployApplicationResponse struct {
 
 func (x *UndeployApplicationResponse) Reset() {
 	*x = UndeployApplicationResponse{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[8]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1276,7 +1369,7 @@ func (x *UndeployApplicationResponse) String() string {
 func (*UndeployApplicationResponse) ProtoMessage() {}
 
 func (x *UndeployApplicationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[8]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1289,7 +1382,7 @@ func (x *UndeployApplicationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UndeployApplicationResponse.ProtoReflect.Descriptor instead.
 func (*UndeployApplicationResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{8}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *UndeployApplicationResponse) GetRequestId() string {
@@ -1332,7 +1425,7 @@ type ListApplicationsRequest struct {
 
 func (x *ListApplicationsRequest) Reset() {
 	*x = ListApplicationsRequest{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[9]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1344,7 +1437,7 @@ func (x *ListApplicationsRequest) String() string {
 func (*ListApplicationsRequest) ProtoMessage() {}
 
 func (x *ListApplicationsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[9]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1357,7 +1450,7 @@ func (x *ListApplicationsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListApplicationsRequest.ProtoReflect.Descriptor instead.
 func (*ListApplicationsRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{9}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ListApplicationsRequest) GetRequestId() string {
@@ -1386,7 +1479,7 @@ type ListApplicationsResponse struct {
 
 func (x *ListApplicationsResponse) Reset() {
 	*x = ListApplicationsResponse{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[10]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1398,7 +1491,7 @@ func (x *ListApplicationsResponse) String() string {
 func (*ListApplicationsResponse) ProtoMessage() {}
 
 func (x *ListApplicationsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[10]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1411,7 +1504,7 @@ func (x *ListApplicationsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListApplicationsResponse.ProtoReflect.Descriptor instead.
 func (*ListApplicationsResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{10}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ListApplicationsResponse) GetRequestId() string {
@@ -1458,7 +1551,7 @@ type ApplicationInfo struct {
 
 func (x *ApplicationInfo) Reset() {
 	*x = ApplicationInfo{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[11]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1470,7 +1563,7 @@ func (x *ApplicationInfo) String() string {
 func (*ApplicationInfo) ProtoMessage() {}
 
 func (x *ApplicationInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[11]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1483,7 +1576,7 @@ func (x *ApplicationInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplicationInfo.ProtoReflect.Descriptor instead.
 func (*ApplicationInfo) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{11}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ApplicationInfo) GetApplicationId() string {
@@ -1582,7 +1675,7 @@ type ApplicationMetrics struct {
 
 func (x *ApplicationMetrics) Reset() {
 	*x = ApplicationMetrics{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[12]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1594,7 +1687,7 @@ func (x *ApplicationMetrics) String() string {
 func (*ApplicationMetrics) ProtoMessage() {}
 
 func (x *ApplicationMetrics) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[12]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1607,7 +1700,7 @@ func (x *ApplicationMetrics) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplicationMetrics.ProtoReflect.Descriptor instead.
 func (*ApplicationMetrics) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{12}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ApplicationMetrics) GetActorCounts() map[string]uint64 {
@@ -1685,7 +1778,7 @@ type GetApplicationStatusRequest struct {
 
 func (x *GetApplicationStatusRequest) Reset() {
 	*x = GetApplicationStatusRequest{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[13]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1697,7 +1790,7 @@ func (x *GetApplicationStatusRequest) String() string {
 func (*GetApplicationStatusRequest) ProtoMessage() {}
 
 func (x *GetApplicationStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[13]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1710,7 +1803,7 @@ func (x *GetApplicationStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetApplicationStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetApplicationStatusRequest) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{13}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *GetApplicationStatusRequest) GetRequestId() string {
@@ -1747,7 +1840,7 @@ type GetApplicationStatusResponse struct {
 
 func (x *GetApplicationStatusResponse) Reset() {
 	*x = GetApplicationStatusResponse{}
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[14]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1759,7 +1852,7 @@ func (x *GetApplicationStatusResponse) String() string {
 func (*GetApplicationStatusResponse) ProtoMessage() {}
 
 func (x *GetApplicationStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_plexspaces_v1_application_application_proto_msgTypes[14]
+	mi := &file_plexspaces_v1_application_application_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1772,7 +1865,7 @@ func (x *GetApplicationStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetApplicationStatusResponse.ProtoReflect.Descriptor instead.
 func (*GetApplicationStatusResponse) Descriptor() ([]byte, []int) {
-	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{14}
+	return file_plexspaces_v1_application_application_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *GetApplicationStatusResponse) GetRequestId() string {
@@ -1821,7 +1914,8 @@ var File_plexspaces_v1_application_application_proto protoreflect.FileDescriptor
 
 const file_plexspaces_v1_application_application_proto_rawDesc = "" +
 	"\n" +
-	"+plexspaces/v1/application/application.proto\x12\x19plexspaces.application.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1aplexspaces/v1/common.proto\x1a+plexspaces/v1/supervision/supervision.proto\x1a\x1dplexspaces/v1/wasm/wasm.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xa8\b\n" +
+	"+plexspaces/v1/application/application.proto\x12\x19plexspaces.application.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a!plexspaces/v1/common/common.proto\x1a+plexspaces/v1/supervision/supervision.proto\x1a\x1dplexspaces/v1/wasm/wasm.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xe7\n" +
+	"\n" +
 	"\x0fApplicationSpec\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1b\n" +
 	"\ttenant_id\x18\x02 \x01(\tR\btenantId\x12\x18\n" +
@@ -1843,11 +1937,18 @@ const file_plexspaces_v1_application_application_proto_rawDesc = "" +
 	"seed_nodes\x18\r \x03(\tR\tseedNodes\x12\xdf\x01\n" +
 	"\x16required_service_links\x18\x0e \x03(\v2<.plexspaces.application.v1.ApplicationServiceLinkRequirementBk\x92A\\2ZLinks that must exist in RuntimeConfig.service_links (or equivalent) when the app deploys.\xe0A\x01\xbaH\x06\x92\x01\x03\x10\x80\x01R\x14requiredServiceLinks\x12j\n" +
 	"\fstatic_mount\x18\x0f \x01(\tBG\x92AA2?URL prefix for serving bundled static files (e.g. 'apps/chat').\xe0A\x01R\vstaticMount\x12>\n" +
-	"\rstart_timeout\x18\x10 \x01(\v2\x19.google.protobuf.DurationR\fstartTimeout\x1a6\n" +
+	"\rstart_timeout\x18\x10 \x01(\v2\x19.google.protobuf.DurationR\fstartTimeout\x12\xc8\x01\n" +
+	"\x12allowed_namespaces\x18\x11 \x03(\tB\x98\x01\x92A\x80\x012~Extra namespaces of the application's tenant that its code may address (own namespace is always allowed); explicit names only.\xe0A\x01\xbaH\x0e\x92\x01\v\x10@\"\ar\x05\x10\x01\x18\x80\x01R\x11allowedNamespaces\x12_\n" +
+	"\x0erestart_policy\x18\x12 \x01(\v23.plexspaces.application.v1.ApplicationRestartPolicyH\x01R\rrestartPolicy\x88\x01\x01\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\r\n" +
-	"\v_supervisor\"\xdc\x03\n" +
+	"\v_supervisorB\x11\n" +
+	"\x0f_restart_policy\"\xa5\x01\n" +
+	"\x18ApplicationRestartPolicy\x12!\n" +
+	"\fmax_restarts\x18\x01 \x01(\rR\vmaxRestarts\x121\n" +
+	"\x06window\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\x06window\x123\n" +
+	"\abackoff\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\abackoff\"\xdc\x03\n" +
 	"!ApplicationServiceLinkRequirement\x12\x8b\x01\n" +
 	"\tlink_name\x18\x01 \x01(\tBn\x92A@2.Must match ServiceLinkConfig.name on the node.J\x0e\"payments-api\"\xe0A\x02\xbaH%r#\x10\x01\x18\x80\x022\x1c^[a-zA-Z0-9][a-zA-Z0-9._-]*$R\blinkName\x12\x88\x01\n" +
 	"\x0fpolicy_template\x18\x02 \x01(\tBZ\x92AL2JOptional RuntimeConfig.outbound_policy_templates key merged for this link.\xe0A\x01\xbaH\x05r\x03\x18\x80\x01H\x00R\x0epolicyTemplate\x88\x01\x01:\x89\x01\x92A\x85\x01\n" +
@@ -1877,17 +1978,16 @@ const file_plexspaces_v1_application_application_proto_rawDesc = "" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x11\n" +
-	"\x0f_supervisor_pid\"\xd6\x02\n" +
+	"\x0f_supervisor_pid\"\xc2\x02\n" +
 	"\x18DeployApplicationRequest\x12&\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18(R\trequestId\x12%\n" +
-	"\x0eapplication_id\x18\x02 \x01(\tR\rapplicationId\x12\x12\n" +
-	"\x04name\x18\x03 \x01(\tR\x04name\x12\x18\n" +
-	"\aversion\x18\x04 \x01(\tR\aversion\x12D\n" +
-	"\vwasm_module\x18\x05 \x01(\v2\x1e.plexspaces.wasm.v1.WasmModuleH\x00R\n" +
+	"\x0eapplication_id\x18\x02 \x01(\tR\rapplicationId\x12\x18\n" +
+	"\aversion\x18\x03 \x01(\tR\aversion\x12D\n" +
+	"\vwasm_module\x18\x04 \x01(\v2\x1e.plexspaces.wasm.v1.WasmModuleH\x00R\n" +
 	"wasmModule\x88\x01\x01\x12B\n" +
-	"\x06config\x18\x06 \x01(\v2*.plexspaces.application.v1.ApplicationSpecR\x06config\x12#\n" +
-	"\rinitial_state\x18\a \x01(\fR\finitialStateB\x0e\n" +
+	"\x06config\x18\x05 \x01(\v2*.plexspaces.application.v1.ApplicationSpecR\x06config\x12#\n" +
+	"\rinitial_state\x18\x06 \x01(\fR\finitialStateB\x0e\n" +
 	"\f_wasm_module\"\xef\x01\n" +
 	"\x19DeployApplicationResponse\x12&\n" +
 	"\n" +
@@ -1997,7 +2097,7 @@ const file_plexspaces_v1_application_application_proto_rawDesc = "" +
 	"\x1aAPPLICATION_STATUS_RUNNING\x10\x03\x12\x1f\n" +
 	"\x1bAPPLICATION_STATUS_STOPPING\x10\x04\x12\x1e\n" +
 	"\x1aAPPLICATION_STATUS_STOPPED\x10\x05\x12\x1d\n" +
-	"\x19APPLICATION_STATUS_FAILED\x10\x06*\x8c\x03\n" +
+	"\x19APPLICATION_STATUS_FAILED\x10\x06*\xdb\x03\n" +
 	"\x14ApplicationErrorCode\x12!\n" +
 	"\x1dAPPLICATION_ERROR_UNSPECIFIED\x10\x00\x12$\n" +
 	" APPLICATION_ERROR_STARTUP_FAILED\x10\x01\x12%\n" +
@@ -2008,9 +2108,13 @@ const file_plexspaces_v1_application_application_proto_rawDesc = "" +
 	"\"APPLICATION_ERROR_SHUTDOWN_TIMEOUT\x10\x06\x12(\n" +
 	"$APPLICATION_ERROR_ACTOR_SPAWN_FAILED\x10\a\x12'\n" +
 	"#APPLICATION_ERROR_ACTOR_STOP_FAILED\x10\b\x12\x1b\n" +
-	"\x17APPLICATION_ERROR_OTHER\x10\t2\xc8\x05\n" +
-	"\x12ApplicationService\x12\x9f\x01\n" +
-	"\x11DeployApplication\x123.plexspaces.application.v1.DeployApplicationRequest\x1a4.plexspaces.application.v1.DeployApplicationResponse\"\x1f\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/applications\x12\xb3\x01\n" +
+	"\x17APPLICATION_ERROR_OTHER\x10\t\x12(\n" +
+	"$APPLICATION_ERROR_ALREADY_REGISTERED\x10\n" +
+	"\x12#\n" +
+	"\x1fAPPLICATION_ERROR_INVALID_STATE\x10\v2\xbc\x01\n" +
+	"\x18ApplicationDeployService\x12\x9f\x01\n" +
+	"\x11DeployApplication\x123.plexspaces.application.v1.DeployApplicationRequest\x1a4.plexspaces.application.v1.DeployApplicationResponse\"\x1f\x82\xd3\xe4\x93\x02\x19:\x01*\"\x14/api/v1/applications2\xa6\x04\n" +
+	"\x12ApplicationService\x12\xb3\x01\n" +
 	"\x13UndeployApplication\x125.plexspaces.application.v1.UndeployApplicationRequest\x1a6.plexspaces.application.v1.UndeployApplicationResponse\"-\x82\xd3\xe4\x93\x02'*%/api/v1/applications/{application_id}\x12\x99\x01\n" +
 	"\x10ListApplications\x122.plexspaces.application.v1.ListApplicationsRequest\x1a3.plexspaces.application.v1.ListApplicationsResponse\"\x1c\x82\xd3\xe4\x93\x02\x16\x12\x14/api/v1/applications\x12\xbd\x01\n" +
 	"\x14GetApplicationStatus\x126.plexspaces.application.v1.GetApplicationStatusRequest\x1a7.plexspaces.application.v1.GetApplicationStatusResponse\"4\x82\xd3\xe4\x93\x02.\x12,/api/v1/applications/{application_id}/statusB\x96\x02\n" +
@@ -2029,7 +2133,7 @@ func file_plexspaces_v1_application_application_proto_rawDescGZIP() []byte {
 }
 
 var file_plexspaces_v1_application_application_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_plexspaces_v1_application_application_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_plexspaces_v1_application_application_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_plexspaces_v1_application_application_proto_goTypes = []any{
 	(ApplicationType)(0),                      // 0: plexspaces.application.v1.ApplicationType
 	(HealthStatus)(0),                         // 1: plexspaces.application.v1.HealthStatus
@@ -2037,77 +2141,81 @@ var file_plexspaces_v1_application_application_proto_goTypes = []any{
 	(ApplicationStatus)(0),                    // 3: plexspaces.application.v1.ApplicationStatus
 	(ApplicationErrorCode)(0),                 // 4: plexspaces.application.v1.ApplicationErrorCode
 	(*ApplicationSpec)(nil),                   // 5: plexspaces.application.v1.ApplicationSpec
-	(*ApplicationServiceLinkRequirement)(nil), // 6: plexspaces.application.v1.ApplicationServiceLinkRequirement
-	(*Application)(nil),                       // 7: plexspaces.application.v1.Application
-	(*ApplicationStatistics)(nil),             // 8: plexspaces.application.v1.ApplicationStatistics
-	(*ApplicationRuntimeState)(nil),           // 9: plexspaces.application.v1.ApplicationRuntimeState
-	(*DeployApplicationRequest)(nil),          // 10: plexspaces.application.v1.DeployApplicationRequest
-	(*DeployApplicationResponse)(nil),         // 11: plexspaces.application.v1.DeployApplicationResponse
-	(*UndeployApplicationRequest)(nil),        // 12: plexspaces.application.v1.UndeployApplicationRequest
-	(*UndeployApplicationResponse)(nil),       // 13: plexspaces.application.v1.UndeployApplicationResponse
-	(*ListApplicationsRequest)(nil),           // 14: plexspaces.application.v1.ListApplicationsRequest
-	(*ListApplicationsResponse)(nil),          // 15: plexspaces.application.v1.ListApplicationsResponse
-	(*ApplicationInfo)(nil),                   // 16: plexspaces.application.v1.ApplicationInfo
-	(*ApplicationMetrics)(nil),                // 17: plexspaces.application.v1.ApplicationMetrics
-	(*GetApplicationStatusRequest)(nil),       // 18: plexspaces.application.v1.GetApplicationStatusRequest
-	(*GetApplicationStatusResponse)(nil),      // 19: plexspaces.application.v1.GetApplicationStatusResponse
-	nil,                                       // 20: plexspaces.application.v1.ApplicationSpec.EnvEntry
-	nil,                                       // 21: plexspaces.application.v1.ApplicationRuntimeState.EnvEntry
-	nil,                                       // 22: plexspaces.application.v1.ApplicationMetrics.ActorCountsEntry
-	nil,                                       // 23: plexspaces.application.v1.ApplicationMetrics.CounterMetricsEntry
-	nil,                                       // 24: plexspaces.application.v1.ApplicationMetrics.LatencyTotalsMsEntry
-	nil,                                       // 25: plexspaces.application.v1.ApplicationMetrics.LatencyMaxMsEntry
-	nil,                                       // 26: plexspaces.application.v1.ApplicationMetrics.LatencySamplesEntry
-	(*supervision.SupervisorSpec)(nil),        // 27: plexspaces.supervision.v1.SupervisorSpec
-	(*durationpb.Duration)(nil),               // 28: google.protobuf.Duration
-	(*v1.Metadata)(nil),                       // 29: plexspaces.common.v1.Metadata
-	(*timestamppb.Timestamp)(nil),             // 30: google.protobuf.Timestamp
-	(*wasm.WasmModule)(nil),                   // 31: plexspaces.wasm.v1.WasmModule
+	(*ApplicationRestartPolicy)(nil),          // 6: plexspaces.application.v1.ApplicationRestartPolicy
+	(*ApplicationServiceLinkRequirement)(nil), // 7: plexspaces.application.v1.ApplicationServiceLinkRequirement
+	(*Application)(nil),                       // 8: plexspaces.application.v1.Application
+	(*ApplicationStatistics)(nil),             // 9: plexspaces.application.v1.ApplicationStatistics
+	(*ApplicationRuntimeState)(nil),           // 10: plexspaces.application.v1.ApplicationRuntimeState
+	(*DeployApplicationRequest)(nil),          // 11: plexspaces.application.v1.DeployApplicationRequest
+	(*DeployApplicationResponse)(nil),         // 12: plexspaces.application.v1.DeployApplicationResponse
+	(*UndeployApplicationRequest)(nil),        // 13: plexspaces.application.v1.UndeployApplicationRequest
+	(*UndeployApplicationResponse)(nil),       // 14: plexspaces.application.v1.UndeployApplicationResponse
+	(*ListApplicationsRequest)(nil),           // 15: plexspaces.application.v1.ListApplicationsRequest
+	(*ListApplicationsResponse)(nil),          // 16: plexspaces.application.v1.ListApplicationsResponse
+	(*ApplicationInfo)(nil),                   // 17: plexspaces.application.v1.ApplicationInfo
+	(*ApplicationMetrics)(nil),                // 18: plexspaces.application.v1.ApplicationMetrics
+	(*GetApplicationStatusRequest)(nil),       // 19: plexspaces.application.v1.GetApplicationStatusRequest
+	(*GetApplicationStatusResponse)(nil),      // 20: plexspaces.application.v1.GetApplicationStatusResponse
+	nil,                                       // 21: plexspaces.application.v1.ApplicationSpec.EnvEntry
+	nil,                                       // 22: plexspaces.application.v1.ApplicationRuntimeState.EnvEntry
+	nil,                                       // 23: plexspaces.application.v1.ApplicationMetrics.ActorCountsEntry
+	nil,                                       // 24: plexspaces.application.v1.ApplicationMetrics.CounterMetricsEntry
+	nil,                                       // 25: plexspaces.application.v1.ApplicationMetrics.LatencyTotalsMsEntry
+	nil,                                       // 26: plexspaces.application.v1.ApplicationMetrics.LatencyMaxMsEntry
+	nil,                                       // 27: plexspaces.application.v1.ApplicationMetrics.LatencySamplesEntry
+	(*supervision.SupervisorSpec)(nil),        // 28: plexspaces.supervision.v1.SupervisorSpec
+	(*durationpb.Duration)(nil),               // 29: google.protobuf.Duration
+	(*common.Metadata)(nil),                   // 30: plexspaces.common.v1.Metadata
+	(*timestamppb.Timestamp)(nil),             // 31: google.protobuf.Timestamp
+	(*wasm.WasmModule)(nil),                   // 32: plexspaces.wasm.v1.WasmModule
 }
 var file_plexspaces_v1_application_application_proto_depIdxs = []int32{
 	0,  // 0: plexspaces.application.v1.ApplicationSpec.type:type_name -> plexspaces.application.v1.ApplicationType
-	20, // 1: plexspaces.application.v1.ApplicationSpec.env:type_name -> plexspaces.application.v1.ApplicationSpec.EnvEntry
-	27, // 2: plexspaces.application.v1.ApplicationSpec.supervisor:type_name -> plexspaces.supervision.v1.SupervisorSpec
-	28, // 3: plexspaces.application.v1.ApplicationSpec.shutdown_timeout:type_name -> google.protobuf.Duration
-	29, // 4: plexspaces.application.v1.ApplicationSpec.metadata:type_name -> plexspaces.common.v1.Metadata
-	6,  // 5: plexspaces.application.v1.ApplicationSpec.required_service_links:type_name -> plexspaces.application.v1.ApplicationServiceLinkRequirement
-	28, // 6: plexspaces.application.v1.ApplicationSpec.start_timeout:type_name -> google.protobuf.Duration
-	5,  // 7: plexspaces.application.v1.Application.spec:type_name -> plexspaces.application.v1.ApplicationSpec
-	2,  // 8: plexspaces.application.v1.Application.state:type_name -> plexspaces.application.v1.ApplicationState
-	1,  // 9: plexspaces.application.v1.Application.health:type_name -> plexspaces.application.v1.HealthStatus
-	30, // 10: plexspaces.application.v1.Application.started_at:type_name -> google.protobuf.Timestamp
-	8,  // 11: plexspaces.application.v1.Application.statistics:type_name -> plexspaces.application.v1.ApplicationStatistics
-	3,  // 12: plexspaces.application.v1.ApplicationRuntimeState.status:type_name -> plexspaces.application.v1.ApplicationStatus
-	21, // 13: plexspaces.application.v1.ApplicationRuntimeState.env:type_name -> plexspaces.application.v1.ApplicationRuntimeState.EnvEntry
-	31, // 14: plexspaces.application.v1.DeployApplicationRequest.wasm_module:type_name -> plexspaces.wasm.v1.WasmModule
-	5,  // 15: plexspaces.application.v1.DeployApplicationRequest.config:type_name -> plexspaces.application.v1.ApplicationSpec
-	3,  // 16: plexspaces.application.v1.DeployApplicationResponse.status:type_name -> plexspaces.application.v1.ApplicationStatus
-	28, // 17: plexspaces.application.v1.UndeployApplicationRequest.timeout:type_name -> google.protobuf.Duration
-	3,  // 18: plexspaces.application.v1.ListApplicationsRequest.status_filter:type_name -> plexspaces.application.v1.ApplicationStatus
-	16, // 19: plexspaces.application.v1.ListApplicationsResponse.applications:type_name -> plexspaces.application.v1.ApplicationInfo
-	3,  // 20: plexspaces.application.v1.ApplicationInfo.status:type_name -> plexspaces.application.v1.ApplicationStatus
-	30, // 21: plexspaces.application.v1.ApplicationInfo.deployed_at:type_name -> google.protobuf.Timestamp
-	17, // 22: plexspaces.application.v1.ApplicationInfo.metrics:type_name -> plexspaces.application.v1.ApplicationMetrics
-	22, // 23: plexspaces.application.v1.ApplicationMetrics.actor_counts:type_name -> plexspaces.application.v1.ApplicationMetrics.ActorCountsEntry
-	23, // 24: plexspaces.application.v1.ApplicationMetrics.counter_metrics:type_name -> plexspaces.application.v1.ApplicationMetrics.CounterMetricsEntry
-	24, // 25: plexspaces.application.v1.ApplicationMetrics.latency_totals_ms:type_name -> plexspaces.application.v1.ApplicationMetrics.LatencyTotalsMsEntry
-	25, // 26: plexspaces.application.v1.ApplicationMetrics.latency_max_ms:type_name -> plexspaces.application.v1.ApplicationMetrics.LatencyMaxMsEntry
-	26, // 27: plexspaces.application.v1.ApplicationMetrics.latency_samples:type_name -> plexspaces.application.v1.ApplicationMetrics.LatencySamplesEntry
-	16, // 28: plexspaces.application.v1.GetApplicationStatusResponse.application:type_name -> plexspaces.application.v1.ApplicationInfo
-	9,  // 29: plexspaces.application.v1.GetApplicationStatusResponse.state:type_name -> plexspaces.application.v1.ApplicationRuntimeState
-	10, // 30: plexspaces.application.v1.ApplicationService.DeployApplication:input_type -> plexspaces.application.v1.DeployApplicationRequest
-	12, // 31: plexspaces.application.v1.ApplicationService.UndeployApplication:input_type -> plexspaces.application.v1.UndeployApplicationRequest
-	14, // 32: plexspaces.application.v1.ApplicationService.ListApplications:input_type -> plexspaces.application.v1.ListApplicationsRequest
-	18, // 33: plexspaces.application.v1.ApplicationService.GetApplicationStatus:input_type -> plexspaces.application.v1.GetApplicationStatusRequest
-	11, // 34: plexspaces.application.v1.ApplicationService.DeployApplication:output_type -> plexspaces.application.v1.DeployApplicationResponse
-	13, // 35: plexspaces.application.v1.ApplicationService.UndeployApplication:output_type -> plexspaces.application.v1.UndeployApplicationResponse
-	15, // 36: plexspaces.application.v1.ApplicationService.ListApplications:output_type -> plexspaces.application.v1.ListApplicationsResponse
-	19, // 37: plexspaces.application.v1.ApplicationService.GetApplicationStatus:output_type -> plexspaces.application.v1.GetApplicationStatusResponse
-	34, // [34:38] is the sub-list for method output_type
-	30, // [30:34] is the sub-list for method input_type
-	30, // [30:30] is the sub-list for extension type_name
-	30, // [30:30] is the sub-list for extension extendee
-	0,  // [0:30] is the sub-list for field type_name
+	21, // 1: plexspaces.application.v1.ApplicationSpec.env:type_name -> plexspaces.application.v1.ApplicationSpec.EnvEntry
+	28, // 2: plexspaces.application.v1.ApplicationSpec.supervisor:type_name -> plexspaces.supervision.v1.SupervisorSpec
+	29, // 3: plexspaces.application.v1.ApplicationSpec.shutdown_timeout:type_name -> google.protobuf.Duration
+	30, // 4: plexspaces.application.v1.ApplicationSpec.metadata:type_name -> plexspaces.common.v1.Metadata
+	7,  // 5: plexspaces.application.v1.ApplicationSpec.required_service_links:type_name -> plexspaces.application.v1.ApplicationServiceLinkRequirement
+	29, // 6: plexspaces.application.v1.ApplicationSpec.start_timeout:type_name -> google.protobuf.Duration
+	6,  // 7: plexspaces.application.v1.ApplicationSpec.restart_policy:type_name -> plexspaces.application.v1.ApplicationRestartPolicy
+	29, // 8: plexspaces.application.v1.ApplicationRestartPolicy.window:type_name -> google.protobuf.Duration
+	29, // 9: plexspaces.application.v1.ApplicationRestartPolicy.backoff:type_name -> google.protobuf.Duration
+	5,  // 10: plexspaces.application.v1.Application.spec:type_name -> plexspaces.application.v1.ApplicationSpec
+	2,  // 11: plexspaces.application.v1.Application.state:type_name -> plexspaces.application.v1.ApplicationState
+	1,  // 12: plexspaces.application.v1.Application.health:type_name -> plexspaces.application.v1.HealthStatus
+	31, // 13: plexspaces.application.v1.Application.started_at:type_name -> google.protobuf.Timestamp
+	9,  // 14: plexspaces.application.v1.Application.statistics:type_name -> plexspaces.application.v1.ApplicationStatistics
+	3,  // 15: plexspaces.application.v1.ApplicationRuntimeState.status:type_name -> plexspaces.application.v1.ApplicationStatus
+	22, // 16: plexspaces.application.v1.ApplicationRuntimeState.env:type_name -> plexspaces.application.v1.ApplicationRuntimeState.EnvEntry
+	32, // 17: plexspaces.application.v1.DeployApplicationRequest.wasm_module:type_name -> plexspaces.wasm.v1.WasmModule
+	5,  // 18: plexspaces.application.v1.DeployApplicationRequest.config:type_name -> plexspaces.application.v1.ApplicationSpec
+	3,  // 19: plexspaces.application.v1.DeployApplicationResponse.status:type_name -> plexspaces.application.v1.ApplicationStatus
+	29, // 20: plexspaces.application.v1.UndeployApplicationRequest.timeout:type_name -> google.protobuf.Duration
+	3,  // 21: plexspaces.application.v1.ListApplicationsRequest.status_filter:type_name -> plexspaces.application.v1.ApplicationStatus
+	17, // 22: plexspaces.application.v1.ListApplicationsResponse.applications:type_name -> plexspaces.application.v1.ApplicationInfo
+	3,  // 23: plexspaces.application.v1.ApplicationInfo.status:type_name -> plexspaces.application.v1.ApplicationStatus
+	31, // 24: plexspaces.application.v1.ApplicationInfo.deployed_at:type_name -> google.protobuf.Timestamp
+	18, // 25: plexspaces.application.v1.ApplicationInfo.metrics:type_name -> plexspaces.application.v1.ApplicationMetrics
+	23, // 26: plexspaces.application.v1.ApplicationMetrics.actor_counts:type_name -> plexspaces.application.v1.ApplicationMetrics.ActorCountsEntry
+	24, // 27: plexspaces.application.v1.ApplicationMetrics.counter_metrics:type_name -> plexspaces.application.v1.ApplicationMetrics.CounterMetricsEntry
+	25, // 28: plexspaces.application.v1.ApplicationMetrics.latency_totals_ms:type_name -> plexspaces.application.v1.ApplicationMetrics.LatencyTotalsMsEntry
+	26, // 29: plexspaces.application.v1.ApplicationMetrics.latency_max_ms:type_name -> plexspaces.application.v1.ApplicationMetrics.LatencyMaxMsEntry
+	27, // 30: plexspaces.application.v1.ApplicationMetrics.latency_samples:type_name -> plexspaces.application.v1.ApplicationMetrics.LatencySamplesEntry
+	17, // 31: plexspaces.application.v1.GetApplicationStatusResponse.application:type_name -> plexspaces.application.v1.ApplicationInfo
+	10, // 32: plexspaces.application.v1.GetApplicationStatusResponse.state:type_name -> plexspaces.application.v1.ApplicationRuntimeState
+	11, // 33: plexspaces.application.v1.ApplicationDeployService.DeployApplication:input_type -> plexspaces.application.v1.DeployApplicationRequest
+	13, // 34: plexspaces.application.v1.ApplicationService.UndeployApplication:input_type -> plexspaces.application.v1.UndeployApplicationRequest
+	15, // 35: plexspaces.application.v1.ApplicationService.ListApplications:input_type -> plexspaces.application.v1.ListApplicationsRequest
+	19, // 36: plexspaces.application.v1.ApplicationService.GetApplicationStatus:input_type -> plexspaces.application.v1.GetApplicationStatusRequest
+	12, // 37: plexspaces.application.v1.ApplicationDeployService.DeployApplication:output_type -> plexspaces.application.v1.DeployApplicationResponse
+	14, // 38: plexspaces.application.v1.ApplicationService.UndeployApplication:output_type -> plexspaces.application.v1.UndeployApplicationResponse
+	16, // 39: plexspaces.application.v1.ApplicationService.ListApplications:output_type -> plexspaces.application.v1.ListApplicationsResponse
+	20, // 40: plexspaces.application.v1.ApplicationService.GetApplicationStatus:output_type -> plexspaces.application.v1.GetApplicationStatusResponse
+	37, // [37:41] is the sub-list for method output_type
+	33, // [33:37] is the sub-list for method input_type
+	33, // [33:33] is the sub-list for extension type_name
+	33, // [33:33] is the sub-list for extension extendee
+	0,  // [0:33] is the sub-list for field type_name
 }
 
 func init() { file_plexspaces_v1_application_application_proto_init() }
@@ -2116,24 +2224,24 @@ func file_plexspaces_v1_application_application_proto_init() {
 		return
 	}
 	file_plexspaces_v1_application_application_proto_msgTypes[0].OneofWrappers = []any{}
-	file_plexspaces_v1_application_application_proto_msgTypes[1].OneofWrappers = []any{}
-	file_plexspaces_v1_application_application_proto_msgTypes[4].OneofWrappers = []any{}
+	file_plexspaces_v1_application_application_proto_msgTypes[2].OneofWrappers = []any{}
 	file_plexspaces_v1_application_application_proto_msgTypes[5].OneofWrappers = []any{}
 	file_plexspaces_v1_application_application_proto_msgTypes[6].OneofWrappers = []any{}
 	file_plexspaces_v1_application_application_proto_msgTypes[7].OneofWrappers = []any{}
 	file_plexspaces_v1_application_application_proto_msgTypes[8].OneofWrappers = []any{}
 	file_plexspaces_v1_application_application_proto_msgTypes[9].OneofWrappers = []any{}
-	file_plexspaces_v1_application_application_proto_msgTypes[11].OneofWrappers = []any{}
-	file_plexspaces_v1_application_application_proto_msgTypes[14].OneofWrappers = []any{}
+	file_plexspaces_v1_application_application_proto_msgTypes[10].OneofWrappers = []any{}
+	file_plexspaces_v1_application_application_proto_msgTypes[12].OneofWrappers = []any{}
+	file_plexspaces_v1_application_application_proto_msgTypes[15].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_plexspaces_v1_application_application_proto_rawDesc), len(file_plexspaces_v1_application_application_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   22,
+			NumMessages:   23,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_plexspaces_v1_application_application_proto_goTypes,
 		DependencyIndexes: file_plexspaces_v1_application_application_proto_depIdxs,

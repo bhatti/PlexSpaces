@@ -48,7 +48,11 @@ fn entry_item_uses_zero_padded_sequence_sort_key() {
     assert_eq!(item["sk"].as_s().unwrap(), "ENTRY#00000000000000000012");
     assert_eq!(item["entry_type"].as_s().unwrap(), "Unknown");
     assert_eq!(sequence_of(&item, ENTRY_PREFIX).unwrap(), 12);
-    assert!(sequence_of(&item, EVENT_PREFIX).is_err());
+    assert!(matches!(
+        sequence_of(&item, EVENT_PREFIX),
+        Err(JournalError::Serialization(m))
+            if m == format!("stored item has no {EVENT_PREFIX} sort key")
+    ));
 }
 
 #[test]
@@ -100,7 +104,10 @@ fn registration(actor: &str, name: &str) -> Option<ReminderRegistration> {
 
 #[test]
 fn reminder_item_requires_registration() {
-    assert!(reminder_item(SCOPE, &ReminderState::default()).is_err());
+    assert!(matches!(
+        reminder_item(SCOPE, &ReminderState::default()),
+        Err(JournalError::Storage(m)) if m == "ReminderState missing registration"
+    ));
 }
 
 #[test]
@@ -236,5 +243,5 @@ async fn timer_passes_results_through() {
         .replay
         .time(async { Err::<(), _>(JournalError::Storage("x".into())) })
         .await;
-    assert!(err.is_err());
+    assert!(matches!(err, Err(JournalError::Storage(m)) if m == "x"));
 }

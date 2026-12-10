@@ -20,19 +20,16 @@ prost = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 clap = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = "0.9"
 anyhow = { workspace = true }
 ulid = { workspace = true }
-bytes = "1.5"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-reqwest = { version = "0.12", features = ["multipart", "json"] }
+# Workspace TLS backend (rustls); the deploy route only adds multipart.
+reqwest = { workspace = true, features = ["multipart"] }
 rcgen = "0.13"
 chrono = { workspace = true }
-time = "0.3"
-jsonwebtoken = "9.3"
 # Builds the app zip that the node's deploy route reads (same crate and features as the node).
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
@@ -47,7 +44,7 @@ path = "src/lib.rs"
 [dev-dependencies]
 tempfile = "3.8"
 # A local stand-in for the node's deploy route (multipart, same field names).
-axum = { version = "0.7", features = ["multipart"] }
+axum = { workspace = true }
 tokio = { workspace = true, features = ["net", "test-util"] }
 
 [features]

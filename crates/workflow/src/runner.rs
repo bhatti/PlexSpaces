@@ -27,12 +27,13 @@
 //! executions over at once instead of after the stale threshold.
 //!
 //! ## Architecture Context
-//! The runner is node-agnostic logic: it takes the storage (`Arc<dyn WorkflowStorage>`), the node
-//! id, a [`Clock`] and a [`RunnerConfig`], and knows nothing about `Node`. The node holds one
+//! The runner is node-agnostic logic: it takes the storage (`Arc<dyn WorkflowStorage>`), the step
+//! dispatcher, the node id, a [`Clock`] and a [`RunnerConfig`], and knows nothing about `Node`.
+//! The node holds one
 //! instance in a field next to its other stoppable background tasks (no `ServiceLocator`
 //! member), calls [`WorkflowRunner::close`] in the prepare step of the shutdown and
 //! [`WorkflowRunner::stop_and_release`] as the first step of the applications stage, inside the
-//! grace budget. `WorkflowActor` and `WorkflowServiceImpl::StartExecution` delegate to
+//! grace budget. `WorkflowControlActor` and `WorkflowServiceImpl::StartExecution` delegate to
 //! [`WorkflowRunner::start`]. There is ONE start path: the executor's `create_new` + `run_new`.
 //!
 //! ## Design decisions
@@ -43,7 +44,7 @@
 //!   [`ExecutionHeartbeat`](crate::ExecutionHeartbeat)). `RunnerConfig::drain` > 0 lets the runs
 //!   finish first, bounded. If the deadline passes mid-release the remaining scopes stay owned
 //!   and peers take them after the stale threshold, exactly like after a crash: they are logged
-//!   and reported in [`StopReport`] and the node counts a stage timeout.
+//!   and reported in [`RunnerStopReport`] and the node counts a stage timeout.
 //!   Rejected: releasing from each run's own task (not ordered after the other tasks), and
 //!   dropping the tasks without joining (no ordering guarantee at all).
 //! - **One task per run: the branches of a parallel or map step run INSIDE the run's own future**
@@ -74,8 +75,11 @@
 //!   starts nor the other way round. A start at capacity is refused with
 //!   [`RunnerError::AtCapacity`] before anything is written (backpressure the caller can see);
 //!   rejected: queueing the start (an unbounded wait behind a call that must return at once).
-//! - **A start after `close()` is refused with [`RunnerError::ShuttingDown`]**, a typed error
-//!   (rejected: a new `WorkflowError` kind, which needs a proto enum value for one case).
+//! - **A start after `close()` is refused with [`RunnerError::ShuttingDown`]**, which crosses a
+//!   `WorkflowError` boundary as `WorkflowError::ShuttingDown` (`WORKFLOW_ERROR_SHUTTING_DOWN`,
+//!   gRPC `UNAVAILABLE`); `AtCapacity` likewise (`WORKFLOW_ERROR_AT_CAPACITY`,
+//!   `RESOURCE_EXHAUSTED`). Rejected: folding both into `Execution`, which gave a caller no way
+//!   to tell a retryable refusal from a failed run.
 //! - **The outcome of a finished run costs one read of its execution** (to tell COMPLETED from
 //!   FAILED, because the executor returns `Ok` when the walk ended, whatever the final status).
 //! - **Cancel aborts and joins first, then writes CANCELLED** (a compare-and-set, so a run that
@@ -85,7 +89,7 @@
 //!   stopped but the execution stays RUNNING with a dying heartbeat: the supervisor (this node or
 //!   a peer) may resume it after the stale threshold. Cancel is not atomic across the abort and
 //!   the write; a caller that needs it must not drop the future (the gRPC handler awaits it).
-//! - **`resume` goes through the runner too** (`WorkflowActor`'s `Resume`): it claims the
+//! - **`resume` goes through the runner too** (`WorkflowControlActor`'s `resume`): it claims the
 //!   execution if another owner's heartbeat is stale, then runs it under the same heartbeat,
 //!   capacity and join rules as a takeover by the supervisor, detached.
 //! - **`scan_once` is public but needs the [`RecoveryScope`] proof** (call-site proof like the
@@ -132,7 +136,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout_at, Instant};
 
-use crate::executor::{NewExecution, WorkflowExecutor};
+use crate::dispatch::StepDispatcher;
+use crate::executor::{FanOutLimits, NewExecution, WorkflowExecutor};
 use crate::heartbeat::ExecutionHeartbeat;
 use crate::storage::WorkflowStorage;
 use crate::types::{ExecutionStatus, WorkflowError, WorkflowExecution, WorkflowExecutionExt};
@@ -169,11 +174,15 @@ pub enum RunnerError {
 
 impl RunnerError {
     /// This error as a [`WorkflowError`], for callers whose signature has no room for the
-    /// runner's own kinds (`WorkflowActor`): `ShuttingDown` and `AtCapacity` become `Execution`.
-    pub(crate) fn into_workflow_error(self) -> WorkflowError {
+    /// runner's own kinds (`WorkflowControlActor`, the gRPC service): `ShuttingDown` and
+    /// `AtCapacity` keep their own codes so the caller can tell retryable refusals apart.
+    pub fn into_workflow_error(self) -> WorkflowError {
         match self {
             RunnerError::Workflow(error) => error,
-            other => WorkflowError::Execution(other.to_string()),
+            RunnerError::ShuttingDown => WorkflowError::ShuttingDown,
+            RunnerError::AtCapacity { limit } => {
+                WorkflowError::AtCapacity(format!("the runner already runs its limit of {limit}"))
+            }
         }
     }
 }
@@ -190,7 +199,7 @@ pub struct RunnerStatus {
 
 /// What stopping the runner did; see [`WorkflowRunner::stop_and_release`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct StopReport {
+pub struct RunnerStopReport {
     /// Runs that were live when the runner stopped (aborted, or already finishing).
     pub runs_stopped: usize,
     /// Whether every run task had ended before the deadline. If not, nothing was released.
@@ -204,7 +213,7 @@ pub struct StopReport {
     pub unreleased_scopes: Vec<(String, String)>,
 }
 
-impl StopReport {
+impl RunnerStopReport {
     /// Whether everything was joined and released.
     pub fn is_complete(&self) -> bool {
         self.all_joined && self.unreleased_scopes.is_empty()
@@ -267,6 +276,8 @@ struct State {
 /// Shared state of a runner; tasks hold it through an `Arc`.
 pub(crate) struct Inner {
     pub(crate) storage: Arc<dyn WorkflowStorage>,
+    /// Runs the executions over the same `storage` and the runner's step dispatcher.
+    executor: WorkflowExecutor,
     pub(crate) node_id: String,
     pub(crate) config: RunnerConfig,
     pub(crate) metrics: Arc<dyn RunnerMetrics>,
@@ -329,11 +340,13 @@ impl Drop for RunGuard {
 /// # Examples
 /// ```
 /// use std::sync::Arc;
+/// use plexspaces_workflow::simulated::SimulatedStepDispatcher;
 /// use plexspaces_workflow::{RunnerConfig, SqlWorkflowStorage, SystemClock, WorkflowRunner, WorkflowStorage};
 ///
 /// # async fn demo() -> Result<(), plexspaces_workflow::WorkflowError> {
 /// let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
-/// let runner = WorkflowRunner::new(storage, "node-1", Arc::new(SystemClock), RunnerConfig::default())?;
+/// let dispatcher = Arc::new(SimulatedStepDispatcher);
+/// let runner = WorkflowRunner::new(storage, dispatcher, "node-1", Arc::new(SystemClock), RunnerConfig::default())?;
 /// runner.spawn_supervisor();
 /// # Ok(())
 /// # }
@@ -350,11 +363,19 @@ impl WorkflowRunner {
     /// The configuration is refused by [`RunnerConfig::validate`].
     pub fn new(
         storage: Arc<dyn WorkflowStorage>,
+        dispatcher: Arc<dyn StepDispatcher>,
         node_id: impl Into<String>,
         clock: Arc<dyn Clock>,
         config: RunnerConfig,
     ) -> Result<Self, WorkflowError> {
-        Self::with_metrics(storage, node_id, clock, config, Arc::new(metrics::NoMetrics))
+        Self::with_metrics(
+            storage,
+            dispatcher,
+            node_id,
+            clock,
+            config,
+            Arc::new(metrics::NoMetrics),
+        )
     }
 
     /// A runner that reports its events to `metrics`.
@@ -364,6 +385,7 @@ impl WorkflowRunner {
     /// when the first execution runs).
     pub fn with_metrics(
         storage: Arc<dyn WorkflowStorage>,
+        dispatcher: Arc<dyn StepDispatcher>,
         node_id: impl Into<String>,
         clock: Arc<dyn Clock>,
         config: RunnerConfig,
@@ -374,6 +396,13 @@ impl WorkflowRunner {
         let heartbeat =
             ExecutionHeartbeat::new(node_id.clone(), clock).with_interval(config.heartbeat_interval);
         let inner = Inner {
+            executor: WorkflowExecutor::new(storage.clone(), dispatcher).with_fan_out_limits(
+                FanOutLimits {
+                    max_map_concurrency: config.max_map_concurrency,
+                    max_map_items: config.max_map_items,
+                    max_parallel_branches: config.max_parallel_branches,
+                },
+            ),
             storage,
             node_id,
             runs: Arc::new(Semaphore::new(config.max_concurrent_runs)),
@@ -423,15 +452,17 @@ impl WorkflowRunner {
                 limit: self.inner.config.max_concurrent_runs,
             }
         })?;
-        let created = WorkflowExecutor::create_new(
-            &self.inner.storage,
-            ctx,
-            (definition_id, definition_version),
-            input,
-            labels,
-            Some(&self.inner.node_id),
-        )
-        .await?;
+        let created = self
+            .inner
+            .executor
+            .create_new(
+                ctx,
+                (definition_id, definition_version),
+                input,
+                labels,
+                Some(&self.inner.node_id),
+            )
+            .await?;
         let execution_id = created.execution_id.clone();
         self.inner.scopes.admit(ctx.tenant_id(), ctx.namespace());
         match self.inner.spawn_new(ctx, created, permit) {
@@ -573,14 +604,14 @@ impl WorkflowRunner {
     /// before `deadline`, nothing is released at all. A scope not released before the deadline
     /// (or whose release failed) stays owned: peers take it after the stale threshold, as after a
     /// crash; it is logged and listed in the report.
-    pub async fn stop_and_release(&self, deadline: Instant) -> StopReport {
+    pub async fn stop_and_release(&self, deadline: Instant) -> RunnerStopReport {
         self.close().await;
         self.drain(deadline).await;
         let stopping = self.inner.abort_all_runs();
-        let mut report = StopReport {
+        let mut report = RunnerStopReport {
             runs_stopped: stopping.runs,
             all_joined: true,
-            ..StopReport::default()
+            ..RunnerStopReport::default()
         };
         let scopes = stopping.scopes;
         report.all_joined = self.join_stopped(stopping.handles, deadline).await;
@@ -622,7 +653,7 @@ impl WorkflowRunner {
         &self,
         scopes: BTreeMap<(String, String), RequestContext>,
         deadline: Instant,
-        report: &mut StopReport,
+        report: &mut RunnerStopReport,
     ) {
         let mut remaining = scopes.into_iter();
         while let Some((scope, ctx)) = remaining.next() {
@@ -761,7 +792,10 @@ impl Inner {
         let execution_id = created.execution_id.clone();
         let (inner, run_ctx) = (self.clone(), ctx.clone());
         let work = move |heartbeat: ExecutionHeartbeat| async move {
-            WorkflowExecutor::run_new(&inner.storage, &run_ctx, created, Some(&heartbeat)).await
+            inner
+                .executor
+                .run_new(&run_ctx, created, Some(&heartbeat))
+                .await
         };
         self.spawn_run(ctx, &execution_id, permit, work)
     }
@@ -775,13 +809,10 @@ impl Inner {
     ) -> Result<(), RunnerError> {
         let (inner, run_ctx, id) = (self.clone(), ctx.clone(), execution_id.to_string());
         let work = move |heartbeat: ExecutionHeartbeat| async move {
-            WorkflowExecutor::execute_from_state_with_heartbeat(
-                &inner.storage,
-                &run_ctx,
-                &id,
-                &heartbeat,
-            )
-            .await
+            inner
+                .executor
+                .execute_from_state_with_heartbeat(&run_ctx, &id, &heartbeat)
+                .await
         };
         self.spawn_run(ctx, execution_id, permit, work)
     }

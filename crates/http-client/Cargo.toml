@@ -20,15 +20,16 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 metrics = "0.23"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = true, features = ["json"] }
+reqwest = { workspace = true }
 prost-types = { workspace = true }
 
 [dev-dependencies]
 ulid = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros"] }
-axum = { version = "0.7", default-features = false, features = ["tokio", "http1"] }
+axum = { workspace = true }
 tower = { workspace = true }
 serde_json = { workspace = true }
+serial_test = "3.0"
 
 [lib]
 name = "plexspaces_http_client"

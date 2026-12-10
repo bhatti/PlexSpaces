@@ -45,12 +45,16 @@
 //! #     fn behavior_type(&self) -> BehaviorType { BehaviorType::GenServer }
 //! # }
 //! # tokio_test::block_on(async {
+//! use plexspaces_actor::{RequestContext, RequestContextExt};
+//! let scope = RequestContext::new_without_auth("tenant".into(), "ns".into());
 //! let registry = BehaviorRegistry::new();
 //! registry
-//!     .register_simple("my_app::Worker", || async { Ok(Box::new(Worker::new()) as Box<dyn Actor>) })
-//!     .await;
+//!     .register_simple(&scope, "my_app", "my_app::Worker", || async {
+//!         Ok(Box::new(Worker::new()) as Box<dyn Actor>)
+//!     })
+//!     .await?;
 //!
-//! let _behavior = registry.create("my_app::Worker", &[]).await?;
+//! let _behavior = registry.create(&scope, "my_app::Worker", &[]).await?;
 //! # Ok::<(), BehaviorFactoryError>(())
 //! # }).unwrap();
 //! ```
@@ -60,8 +64,11 @@
 //! - **BehaviorRegistry**: Default implementation using a HashMap
 //! - **Registration**: Behaviors registered at compile-time or startup
 //! - **Error Handling**: Returns `BehaviorFactoryError` for unknown modules or creation failures
+//! - **Scope**: entries are keyed by (tenant, namespace, class), so a guest cannot spawn another
+//!   application's class by name (confused deputy); a second owner of a key is refused.
 
 use crate::actor_types::Actor;
+use crate::{RequestContext, RequestContextExt};
 use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -72,6 +79,10 @@ pub enum BehaviorFactoryError {
     /// Unknown module name
     #[error("Unknown behavior module: {0}")]
     UnknownModule(String),
+
+    /// The class is already registered in this scope by another owner
+    #[error("Behavior class '{0}' is already registered in this scope by another application")]
+    AlreadyRegistered(String),
 
     /// Failed to create behavior
     #[error("Failed to create behavior from module '{0}': {1}")]
@@ -103,6 +114,7 @@ pub enum BehaviorFactoryError {
 /// #     async fn handle_message(&mut self, _ctx: &ActorContext, _msg: Message) -> Result<(), BehaviorError> { Ok(()) }
 /// #     fn behavior_type(&self) -> BehaviorType { BehaviorType::GenServer }
 /// # }
+/// use plexspaces_actor::RequestContext;
 /// use std::collections::HashMap;
 ///
 /// struct MyBehaviorFactory {
@@ -111,13 +123,18 @@ pub enum BehaviorFactoryError {
 ///
 /// #[async_trait::async_trait]
 /// impl BehaviorFactory for MyBehaviorFactory {
-///     async fn create(&self, module: &str, args: &[u8]) -> Result<Box<dyn Actor>, BehaviorFactoryError> {
+///     async fn create(
+///         &self,
+///         _scope: &RequestContext,
+///         module: &str,
+///         args: &[u8],
+///     ) -> Result<Box<dyn Actor>, BehaviorFactoryError> {
 ///         let constructor = self.registry.get(module)
 ///             .ok_or_else(|| BehaviorFactoryError::UnknownModule(module.to_string()))?;
 ///         constructor(args)
 ///     }
 ///
-///     async fn is_registered(&self, module: &str) -> bool {
+///     async fn is_registered(&self, _scope: &RequestContext, module: &str) -> bool {
 ///         self.registry.contains_key(module)
 ///     }
 /// }
@@ -127,6 +144,7 @@ pub trait BehaviorFactory: Send + Sync {
     /// Create a behavior from a module name
     ///
     /// ## Arguments
+    /// * `scope` - Tenant and namespace of the spawn; only classes of this scope are visible
     /// * `module` - Module name (e.g., "my_app::Worker")
     /// * `args` - Optional arguments (protobuf-encoded, from ChildSpec.args)
     ///
@@ -135,27 +153,50 @@ pub trait BehaviorFactory: Send + Sync {
     /// * `Err(BehaviorFactoryError)` - Creation failed
     async fn create(
         &self,
+        scope: &RequestContext,
         module: &str,
         args: &[u8],
     ) -> Result<Box<dyn Actor>, BehaviorFactoryError>;
 
-    /// Check if a module is registered
+    /// Check if a module is registered in `scope`
     ///
     /// ## Arguments
+    /// * `scope` - Tenant and namespace to look in
     /// * `module` - Module name to check
     ///
     /// ## Returns
     /// `true` if module is registered, `false` otherwise
-    async fn is_registered(&self, module: &str) -> bool;
+    async fn is_registered(&self, scope: &RequestContext, module: &str) -> bool;
 }
 
 /// Type alias for asynchronous behavior constructor functions
+///
+/// The first argument is the spawn scope the class was looked up in, so an instance takes its
+/// tenant and namespace from the spawn and not from whatever the registrant captured.
 pub type BehaviorConstructor = dyn Fn(
+        &RequestContext,
         &[u8],
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Box<dyn Actor>, BehaviorFactoryError>> + Send>,
     > + Send
     + Sync;
+
+/// Registry key: (tenant, namespace, class).
+type BehaviorKey = (String, String, String);
+
+/// A registered constructor and the application that owns the key.
+struct BehaviorEntry {
+    owner: String,
+    constructor: Box<BehaviorConstructor>,
+}
+
+fn key_of(scope: &RequestContext, module: &str) -> BehaviorKey {
+    (
+        scope.tenant_id().to_string(),
+        scope.namespace().to_string(),
+        module.to_string(),
+    )
+}
 
 /// Default implementation of BehaviorFactory using a HashMap registry
 ///
@@ -174,34 +215,41 @@ pub type BehaviorConstructor = dyn Fn(
 /// #     fn behavior_type(&self) -> BehaviorType { BehaviorType::GenServer }
 /// # }
 /// # tokio_test::block_on(async {
+/// use plexspaces_actor::{RequestContext, RequestContextExt};
+/// let scope = RequestContext::new_without_auth("tenant".into(), "ns".into());
 /// let registry = BehaviorRegistry::new();
 /// registry
-///     .register("my_app::Worker", |_args| async { Ok(Box::new(Worker::new()) as Box<dyn Actor>) })
-///     .await;
+///     .register(&scope, "my_app", "my_app::Worker", |_scope, _args| async {
+///         Ok(Box::new(Worker::new()) as Box<dyn Actor>)
+///     })
+///     .await?;
 ///
-/// let _behavior = registry.create("my_app::Worker", &[]).await?;
+/// let _behavior = registry.create(&scope, "my_app::Worker", &[]).await?;
 /// # Ok::<(), BehaviorFactoryError>(())
 /// # }).unwrap();
 /// ```
 pub struct BehaviorRegistry {
-    constructors: Arc<tokio::sync::RwLock<HashMap<String, Box<BehaviorConstructor>>>>,
+    entries: Arc<tokio::sync::RwLock<HashMap<BehaviorKey, Arc<BehaviorEntry>>>>,
 }
 
 impl BehaviorRegistry {
     /// Create a new behavior registry
     pub fn new() -> Self {
         Self {
-            constructors: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            entries: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         }
     }
 
     /// Register an asynchronous behavior constructor
     ///
     /// ## Purpose
-    /// Registers an async constructor for behaviors. All behavior registration is async-only
-    /// to avoid deadlocks from `block_on()` in async contexts.
+    /// Registers an async constructor (async-only, so no `block_on()` deadlocks). A key belongs
+    /// to its first `owner`: the same owner replaces its constructor, another owner is refused
+    /// with [`BehaviorFactoryError::AlreadyRegistered`].
     ///
     /// ## Arguments
+    /// * `scope` - Tenant and namespace the class belongs to
+    /// * `owner` - Application that owns the entry (see [`Self::unregister_owner`])
     /// * `module` - Module name (e.g., "my_app::Worker")
     /// * `constructor` - Async function that creates the behavior
     ///
@@ -217,31 +265,63 @@ impl BehaviorRegistry {
     /// #     fn behavior_type(&self) -> BehaviorType { BehaviorType::GenServer }
     /// # }
     /// # tokio_test::block_on(async {
+    /// use plexspaces_actor::{RequestContext, RequestContextExt};
+    /// let scope = RequestContext::new_without_auth("tenant".into(), "ns".into());
     /// let registry = BehaviorRegistry::new();
     /// registry
-    ///     .register("my_app::Worker", |_args| async {
+    ///     .register(&scope, "my_app", "my_app::Worker", |_scope, _args| async {
     ///         Ok(Box::new(Worker::new()) as Box<dyn Actor>)
     ///     })
-    ///     .await;
+    ///     .await
+    ///     .unwrap();
     /// # });
     /// ```
-    pub async fn register<F, Fut>(&self, module: impl Into<String>, constructor: F)
+    pub async fn register<F, Fut>(
+        &self,
+        scope: &RequestContext,
+        owner: &str,
+        module: impl Into<String>,
+        constructor: F,
+    ) -> Result<(), BehaviorFactoryError>
     where
-        F: Fn(&[u8]) -> Fut + Send + Sync + 'static,
+        F: Fn(&RequestContext, &[u8]) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<Box<dyn Actor>, BehaviorFactoryError>>
             + Send
             + 'static,
     {
         let module_name = module.into();
-        let constructor_box: Box<BehaviorConstructor> =
-            Box::new(move |args: &[u8]| Box::pin(constructor(args)));
-        let mut constructors = self.constructors.write().await;
-        constructors.insert(module_name, constructor_box);
+        let key = key_of(scope, &module_name);
+        let mut entries = self.entries.write().await;
+        if entries.get(&key).is_some_and(|existing| existing.owner != owner) {
+            return Err(BehaviorFactoryError::AlreadyRegistered(module_name));
+        }
+        let constructor: Box<BehaviorConstructor> =
+            Box::new(move |scope: &RequestContext, args: &[u8]| {
+                Box::pin(constructor(scope, args))
+            });
+        entries.insert(
+            key,
+            Arc::new(BehaviorEntry {
+                owner: owner.to_string(),
+                constructor,
+            }),
+        );
+        Ok(())
+    }
+
+    /// Removes every entry `owner` registered in `scope`, e.g. when its application is undeployed.
+    pub async fn unregister_owner(&self, scope: &RequestContext, owner: &str) {
+        let (tenant, namespace) = (scope.tenant_id(), scope.namespace());
+        self.entries.write().await.retain(|(t, n, _), entry| {
+            !(t == tenant && n == namespace && entry.owner == owner)
+        });
     }
 
     /// Register a behavior constructor that doesn't use arguments
     ///
     /// ## Arguments
+    /// * `scope` - Tenant and namespace the class belongs to
+    /// * `owner` - Application that owns the entry
     /// * `module` - Module name
     /// * `constructor` - Async function that creates the behavior (ignores args)
     ///
@@ -257,28 +337,43 @@ impl BehaviorRegistry {
     /// #     fn behavior_type(&self) -> BehaviorType { BehaviorType::GenServer }
     /// # }
     /// # tokio_test::block_on(async {
+    /// use plexspaces_actor::{RequestContext, RequestContextExt};
+    /// let scope = RequestContext::new_without_auth("tenant".into(), "ns".into());
     /// let registry = BehaviorRegistry::new();
     /// registry
-    ///     .register_simple("my_app::Worker", || async {
+    ///     .register_simple(&scope, "my_app", "my_app::Worker", || async {
     ///         Ok(Box::new(Worker::new()) as Box<dyn Actor>)
     ///     })
-    ///     .await;
+    ///     .await
+    ///     .unwrap();
     /// # });
     /// ```
-    pub async fn register_simple<F, Fut>(&self, module: impl Into<String>, constructor: F)
+    pub async fn register_simple<F, Fut>(
+        &self,
+        scope: &RequestContext,
+        owner: &str,
+        module: impl Into<String>,
+        constructor: F,
+    ) -> Result<(), BehaviorFactoryError>
     where
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<Box<dyn Actor>, BehaviorFactoryError>>
             + Send
             + 'static,
     {
-        self.register(module, move |_| constructor()).await;
+        self.register(scope, owner, module, move |_, _| constructor())
+            .await
     }
 
-    /// Get all registered module names
-    pub async fn registered_modules(&self) -> Vec<String> {
-        let constructors = self.constructors.read().await;
-        constructors.keys().cloned().collect()
+    /// Get the module names registered in `scope`
+    pub async fn registered_modules(&self, scope: &RequestContext) -> Vec<String> {
+        let (tenant, namespace) = (scope.tenant_id(), scope.namespace());
+        let entries = self.entries.read().await;
+        entries
+            .keys()
+            .filter(|(t, n, _)| t == tenant && n == namespace)
+            .map(|(_, _, module)| module.clone())
+            .collect()
     }
 }
 
@@ -299,22 +394,30 @@ impl crate::Service for BehaviorRegistry {
 impl BehaviorFactory for BehaviorRegistry {
     async fn create(
         &self,
+        scope: &RequestContext,
         module: &str,
         args: &[u8],
     ) -> Result<Box<dyn Actor>, BehaviorFactoryError> {
-        let constructors = self.constructors.read().await;
-        let constructor = constructors
-            .get(module)
+        // A class of another scope is reported exactly like an unknown one. The lock is not
+        // held while the constructor runs (it may instantiate a module).
+        let entry = self
+            .entries
+            .read()
+            .await
+            .get(&key_of(scope, module))
+            .cloned()
             .ok_or_else(|| BehaviorFactoryError::UnknownModule(module.to_string()))?;
 
-        constructor(args)
+        (entry.constructor)(scope, args)
             .await
             .map_err(|e| BehaviorFactoryError::CreationFailed(module.to_string(), e.to_string()))
     }
 
-    async fn is_registered(&self, module: &str) -> bool {
-        let constructors = self.constructors.read().await;
-        constructors.contains_key(module)
+    async fn is_registered(&self, scope: &RequestContext, module: &str) -> bool {
+        self.entries
+            .read()
+            .await
+            .contains_key(&key_of(scope, module))
     }
 }
 
@@ -341,26 +444,38 @@ mod tests {
         }
     }
 
+    fn scope(tenant: &str, namespace: &str) -> RequestContext {
+        RequestContext::new_without_auth(tenant.to_string(), namespace.to_string())
+    }
+
+    async fn register(
+        registry: &BehaviorRegistry,
+        scope: &RequestContext,
+        owner: &str,
+        module: &str,
+    ) -> Result<(), BehaviorFactoryError> {
+        registry
+            .register_simple(scope, owner, module, || async {
+                Ok(Box::new(TestBehavior) as Box<dyn Actor>)
+            })
+            .await
+    }
+
     #[tokio::test]
     async fn test_register_and_create() {
         let registry = BehaviorRegistry::new();
-        registry
-            .register_simple("test::Worker", || {
-                Box::pin(async move {
-                    Ok(Box::new(TestBehavior) as Box<dyn Actor>)
-                })
-            })
-            .await;
+        let scope = scope("t", "ns");
+        register(&registry, &scope, "app", "test::Worker").await.unwrap();
 
-        let _behavior = registry.create("test::Worker", &[]).await.unwrap();
-        assert!(registry.is_registered("test::Worker").await);
-        assert!(!registry.is_registered("test::Unknown").await);
+        let _behavior = registry.create(&scope, "test::Worker", &[]).await.unwrap();
+        assert!(registry.is_registered(&scope, "test::Worker").await);
+        assert!(!registry.is_registered(&scope, "test::Unknown").await);
     }
 
     #[tokio::test]
     async fn test_unknown_module() {
         let registry = BehaviorRegistry::new();
-        let result = registry.create("test::Unknown", &[]).await;
+        let result = registry.create(&scope("t", "ns"), "test::Unknown", &[]).await;
         assert!(matches!(
             result,
             Err(BehaviorFactoryError::UnknownModule(_))
@@ -370,24 +485,100 @@ mod tests {
     #[tokio::test]
     async fn test_registered_modules() {
         let registry = BehaviorRegistry::new();
-        registry
-            .register_simple("test::Worker1", || {
-                Box::pin(async move {
-                    Ok(Box::new(TestBehavior) as Box<dyn Actor>)
-                })
-            })
-            .await;
-        registry
-            .register_simple("test::Worker2", || {
-                Box::pin(async move {
-                    Ok(Box::new(TestBehavior) as Box<dyn Actor>)
-                })
-            })
-            .await;
+        let scope = scope("t", "ns");
+        register(&registry, &scope, "app", "test::Worker1").await.unwrap();
+        register(&registry, &scope, "app", "test::Worker2").await.unwrap();
+        register(&registry, &self::scope("t", "other"), "app", "test::Worker3")
+            .await
+            .unwrap();
 
-        let modules = registry.registered_modules().await;
+        let modules = registry.registered_modules(&scope).await;
         assert_eq!(modules.len(), 2);
         assert!(modules.contains(&"test::Worker1".to_string()));
         assert!(modules.contains(&"test::Worker2".to_string()));
+    }
+
+    #[tokio::test]
+    async fn another_owner_of_a_key_is_refused_and_the_entry_is_untouched() {
+        let registry = BehaviorRegistry::new();
+        let scope = scope("t", "ns");
+        registry
+            .register(&scope, "app-a", "Worker", |_, _| async {
+                Err(BehaviorFactoryError::InvalidArguments("Worker".into(), "from a".into()))
+            })
+            .await
+            .unwrap();
+
+        let refused = register(&registry, &scope, "app-b", "Worker").await;
+        assert!(matches!(refused, Err(BehaviorFactoryError::AlreadyRegistered(_))));
+        // A's constructor still answers: B did not overwrite it.
+        let err = registry.create(&scope, "Worker", &[]).await.err().unwrap();
+        assert!(err.to_string().contains("from a"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_same_owner_registers_again_and_replaces_the_constructor() {
+        let registry = BehaviorRegistry::new();
+        let scope = scope("t", "ns");
+        registry
+            .register(&scope, "app", "Worker", |_, _| async {
+                Err(BehaviorFactoryError::InvalidArguments("Worker".into(), "old".into()))
+            })
+            .await
+            .unwrap();
+        register(&registry, &scope, "app", "Worker").await.unwrap();
+
+        assert!(registry.create(&scope, "Worker", &[]).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_class_is_invisible_across_tenants_and_namespaces() {
+        let registry = BehaviorRegistry::new();
+        register(&registry, &scope("t", "ns"), "app-a", "Worker").await.unwrap();
+
+        for other in [scope("t2", "ns"), scope("t", "ns2")] {
+            assert!(!registry.is_registered(&other, "Worker").await);
+            let err = registry.create(&other, "Worker", &[]).await.err().unwrap();
+            assert!(matches!(err, BehaviorFactoryError::UnknownModule(_)));
+            // The same class name in another scope is a separate key, owned by its own app.
+            register(&registry, &other, "app-b", "Worker").await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn unregister_owner_removes_only_its_entries_in_that_scope() {
+        let registry = BehaviorRegistry::new();
+        let scope = scope("t", "ns");
+        register(&registry, &scope, "app-a", "A1").await.unwrap();
+        register(&registry, &scope, "app-a", "A2").await.unwrap();
+        register(&registry, &scope, "app-b", "B1").await.unwrap();
+        register(&registry, &self::scope("t", "other"), "app-a", "A1").await.unwrap();
+
+        registry.unregister_owner(&scope, "app-a").await;
+
+        assert!(!registry.is_registered(&scope, "A1").await);
+        assert!(!registry.is_registered(&scope, "A2").await);
+        assert!(registry.is_registered(&scope, "B1").await);
+        assert!(registry.is_registered(&self::scope("t", "other"), "A1").await);
+        // The key is free again for another application.
+        register(&registry, &scope, "app-c", "A1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_constructor_receives_the_scope_of_the_lookup() {
+        let registry = BehaviorRegistry::new();
+        let scope = scope("t", "ns");
+        registry
+            .register(&scope, "app", "Worker", |lookup, _| {
+                let seen = format!("{}/{}", lookup.tenant_id(), lookup.namespace());
+                async move {
+                    Err(BehaviorFactoryError::InvalidArguments("Worker".into(), seen))
+                }
+            })
+            .await
+            .unwrap();
+
+        let err = registry.create(&scope, "Worker", &[]).await.err().unwrap();
+        assert!(err.to_string().contains("t/ns"), "{err}");
     }
 }

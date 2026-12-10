@@ -270,3 +270,73 @@ async fn test_actor_id_getter() {
 
     assert_eq!(actor.id(), &runtime_actor_id("test-actor-123"));
 }
+
+#[tokio::test]
+async fn a_started_actor_the_registry_refuses_over_the_actor_cap_is_stopped() {
+    let limits = crate::ActorQuotaLimits::from_config(Some(&plexspaces_proto::node::v1::ActorQuota {
+        default_max_actors: 1,
+        tenant_overrides: Default::default(),
+    }))
+    .unwrap();
+    let registry = Arc::new(
+        crate::ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes))
+            .with_actor_quota(limits),
+    );
+    let (handled, _rx) = mpsc::unbounded_channel();
+    let first = registered_actor("first", Box::new(RecordingBehavior { handled: handled.clone() }), &registry).await;
+    let _first = start_registered(first, registry.clone()).await;
+    let mut second = registered_actor("second", Box::new(RecordingBehavior { handled }), &registry).await;
+    second.start().await.expect("start");
+
+    let refusal = second
+        .register_started(&registry, plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic)
+        .await;
+
+    assert!(matches!(refusal, Err(crate::ActorRegistryError::LimitReached(_))), "{refusal:?}");
+    assert_eq!(second.state().await, ActorState::ActorStateTerminated, "the refused actor does not keep running");
+    assert!(!registry.registered_actor_ids().await.contains(second.id()));
+}
+
+#[tokio::test]
+async fn a_stopped_virtual_actor_keeps_its_slot_until_its_namespace_is_removed() {
+    use plexspaces_common::ManualClock;
+
+    let limits = crate::ActorQuotaLimits::from_config(Some(&plexspaces_proto::node::v1::ActorQuota {
+        default_max_actors: 1,
+        tenant_overrides: Default::default(),
+    }))
+    .unwrap();
+    let registry = Arc::new(
+        crate::ActorRegistry::new("test-node".to_string(), crate::in_memory_object_registry().await, Arc::new(crate::NoMetricScopes))
+            .with_actor_quota(limits),
+    );
+    let manager = Arc::new(crate::VirtualActorManager::new(registry.clone(), Arc::new(ManualClock::new())));
+    registry.set_virtual_actor_manager(manager.clone()).await;
+    let id = runtime_actor_id("virt");
+    register_virtual(&manager, &id).await;
+    let (handled, _rx) = mpsc::unbounded_channel();
+    let actor = registered_actor_with_manager("virt", Box::new(RecordingBehavior { handled: handled.clone() }), &registry, Some(manager.clone())).await;
+    let mut started = start_registered(actor, registry.clone()).await;
+
+    started.actor.stop().await.expect("stop (passivation)");
+    // The watcher's teardown, which this fixture does not arm.
+    let scope = <plexspaces_common::RequestContext as plexspaces_common::RequestContextExt>::new_without_auth(
+        TEST_TENANT.to_string(),
+        TEST_NAMESPACE.to_string(),
+    );
+    registry.unregister_with_cleanup(&scope, &id).await.unwrap();
+    assert!(registry.registered_actor_ids().await.contains(&id), "the passivated actor stays in the inventory");
+    let mut other = registered_actor("other", Box::new(RecordingBehavior { handled: handled.clone() }), &registry).await;
+    other.start().await.expect("start");
+    let visibility = plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic;
+    assert!(
+        matches!(other.register_started(&registry, visibility.clone()).await, Err(crate::ActorRegistryError::LimitReached(_))),
+        "the passivated actor still holds the only slot"
+    );
+
+    manager.unregister_namespace(TEST_TENANT, TEST_NAMESPACE).await;
+    assert!(!registry.registered_actor_ids().await.contains(&id), "its metadata is gone, so is its entry");
+    let mut again = registered_actor("again", Box::new(RecordingBehavior { handled }), &registry).await;
+    again.start().await.expect("start");
+    assert!(again.register_started(&registry, visibility).await.is_ok(), "the slot is free again");
+}

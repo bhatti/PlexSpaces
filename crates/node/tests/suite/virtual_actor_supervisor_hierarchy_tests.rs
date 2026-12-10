@@ -446,9 +446,11 @@ async fn test_application_deployment_with_eager_virtual_actors() {
         }),
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     };
 
     // Verify spec structure

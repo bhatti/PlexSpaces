@@ -89,7 +89,13 @@ mod tests {
 
     #[test]
     fn non_finite_is_rejected() {
-        assert!(validate_metrics_quantiles(&[f64::NAN]).is_err());
-        assert!(validate_metrics_quantiles(&[f64::INFINITY]).is_err());
+        assert_eq!(
+            validate_metrics_quantiles(&[f64::NAN]).unwrap_err(),
+            "runtime.metrics.quantiles: NaN is outside 0.0..=1.0"
+        );
+        assert_eq!(
+            validate_metrics_quantiles(&[f64::INFINITY]).unwrap_err(),
+            "runtime.metrics.quantiles: inf is outside 0.0..=1.0"
+        );
     }
 }

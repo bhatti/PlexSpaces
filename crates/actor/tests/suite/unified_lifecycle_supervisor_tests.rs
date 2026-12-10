@@ -98,7 +98,7 @@ impl plexspaces_actor::Actor for InitObservingActor {
 async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    Supervisor::new(test_actor_id("test-supervisor").to_string(), SupervisionStrategy::OneForOne {
+    Supervisor::new(test_actor_id("test-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone())
@@ -107,7 +107,7 @@ async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<Su
 /// Test S-I-1: Supervisor start_child with facets from ChildSpec
 #[tokio::test]
 async fn test_supervisor_start_child_with_facets() {
-    let (mut supervisor, _event_rx) = create_test_supervisor().await;
+    let (supervisor, _event_rx) = create_test_supervisor().await;
 
     let child_id = "worker1".to_string();
     let actor_id = test_actor_id(&child_id).to_string();
@@ -141,7 +141,7 @@ async fn test_supervisor_start_child_with_facets() {
     let mut facet_config = std::collections::HashMap::new();
     facet_config.insert("test_key".to_string(), "test_value".to_string());
     let proto_facet = plexspaces_proto::common::v1::Facet {
-        r#type: "test".to_string(),
+        r#type: "logging".to_string(),
         config: facet_config,
         priority: 100,
         state: std::collections::HashMap::new(),
@@ -151,7 +151,7 @@ async fn test_supervisor_start_child_with_facets() {
 
     // Verify facets are stored in ChildSpec
     assert_eq!(spec.proto.facets.len(), 1);
-    assert_eq!(spec.proto.facets[0].r#type, "test");
+    assert_eq!(spec.proto.facets[0].r#type, "logging");
 
     let result = supervisor.start_child(spec).await;
     assert!(result.is_ok(), "start_child should succeed");
@@ -170,7 +170,7 @@ async fn test_supervisor_start_child_with_facets() {
 #[tokio::test]
 async fn test_supervisor_restart_preserves_facets() {
     // Create supervisor (default ServiceLocator so child actors can register on start)
-    let (mut supervisor, mut event_rx) = create_test_supervisor().await;
+    let (supervisor, mut event_rx) = create_test_supervisor().await;
 
     // Create ChildSpec with facets
     let child_id = "faceted-worker".to_string();
@@ -203,7 +203,7 @@ async fn test_supervisor_restart_preserves_facets() {
 
     // Add facet to spec (using proto Facet type)
     let facet = plexspaces_proto::common::v1::Facet {
-        r#type: "test_facet".to_string(),
+        r#type: "logging".to_string(),
         config: std::collections::HashMap::new(),
         priority: 1,
         metadata: None,
@@ -232,7 +232,7 @@ async fn test_supervisor_restart_preserves_facets() {
         "Spec should have 1 facet stored"
     );
     assert_eq!(
-        retrieved_spec.proto.facets[0].r#type, "test_facet",
+        retrieved_spec.proto.facets[0].r#type, "logging",
         "Facet type should match"
     );
 
@@ -272,14 +272,14 @@ async fn test_supervisor_restart_preserves_facets() {
         "Spec should still have 1 facet after restart"
     );
     assert_eq!(
-        retrieved_spec.proto.facets[0].r#type, "test_facet",
+        retrieved_spec.proto.facets[0].r#type, "logging",
         "Facet type should still match after restart"
     );
 }
 
 #[tokio::test]
 async fn test_supervisor_restart_sets_self_ref_before_init() {
-    let (mut supervisor, mut event_rx) = create_test_supervisor().await;
+    let (supervisor, mut event_rx) = create_test_supervisor().await;
     let observed_ids = Arc::new(tokio::sync::Mutex::new(Vec::new()));
 
     let child_name = "self-ref-worker";
@@ -324,8 +324,9 @@ async fn test_supervisor_restart_sets_self_ref_before_init() {
         .expect("start_child should succeed");
     let _ = event_rx.recv().await;
 
+    let actor_id_typed = plexspaces_actor::ActorId::from_canonical(&actor_id).unwrap();
     supervisor
-        .restart_child(actor_id.as_str())
+        .restart_child(&actor_id_typed)
         .await
         .expect("restart_child should succeed");
 

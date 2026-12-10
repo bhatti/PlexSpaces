@@ -129,7 +129,6 @@ pub async fn test_tenant_validation_on_save(repo: Arc<SqlBlobRepository>) {
     // Try to save metadata with mismatched tenant_id
     let metadata = create_test_metadata("blob-1", "tenant-2", "ns-1");
     let result = repo.save(&ctx, &metadata).await;
-    assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("tenant_id"));
 }
 
@@ -139,7 +138,6 @@ pub async fn test_namespace_validation_on_save(repo: Arc<SqlBlobRepository>) {
     // Try to save metadata with mismatched namespace
     let metadata = create_test_metadata("blob-1", "tenant-1", "ns-2");
     let result = repo.save(&ctx, &metadata).await;
-    assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("namespace"));
 }
 
@@ -245,7 +243,10 @@ pub async fn test_list_rejects_unservable_pages(repo: Arc<SqlBlobRepository>) {
         let result = repo
             .list(&ctx, &ListFilters::default(), page_size, offset)
             .await;
-        assert!(result.is_err(), "page_size={page_size} offset={offset}");
+        assert!(
+            matches!(result, Err(plexspaces_blob::BlobError::InvalidInput(_))),
+            "page_size={page_size} offset={offset}"
+        );
     }
 }
 

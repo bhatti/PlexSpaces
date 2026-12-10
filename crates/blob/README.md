@@ -30,7 +30,8 @@ Data types come from `proto/plexspaces/v1/storage/blob.proto` and are used direc
 - **Names**: a blob is addressed by name within its scope, and a name is **unique per
   `(tenant, namespace)`**. Uploading an existing name replaces that blob with the new content and
   attributes (kind, group, content type, tags, metadata, expiry), even when the bytes are
-  identical; the replacement gets a new `blob_id`. The new object is stored first, then
+  identical; the replacement gets a new `blob_id` (by design: a client must use the new id, the
+  earlier one is gone). The new object is stored first, then
   `BlobRepository::save` swaps the metadata row and returns the replaced rows, whose objects are
   then removed, so a failed upload never loses the old version. Empty content is a valid blob;
   a name must be 1..=512 bytes.
@@ -88,7 +89,7 @@ namespace from `x-namespace`) and **perform no authentication themselves**. A mi
 layer that deletes client-supplied copies of those headers and sets them from verified
 credentials:
 
-- **gRPC**: the node's `AuthInterceptor` strips and re-sets the headers from the verified JWT.
+- **gRPC**: the node's gRPC auth layer (`node::grpc_auth`) strips and re-sets the headers from the verified JWT.
 - **REST**: the node serves `create_blob_router` through `blob_http_router::blob_router`, which
   runs the same JWT verification as the node's HTTP auth middleware (bearer header or session
   cookie, API-token revocation) and **replaces** `x-tenant-id` / `x-user-id` with the verified
@@ -118,6 +119,11 @@ authentication off (the marker says so) the context is unrestricted. A downloade
 |--------|------|-------------|
 | `POST` | `/api/v1/blobs/upload` | `multipart/form-data`; the `file` field must carry a filename (it becomes the blob name); optional `content_type`, `blob_group`, `kind` fields |
 | `GET` | `/api/v1/blobs/{blob_id}/download/raw` | streams the blob; `Content-Disposition` carries a sanitized `filename` and an RFC 6266 `filename*` |
+
+With the `server` feature, `BLOB_HTTP_ROUTES` declares these two routes as
+`plexspaces_common::RouteDecl` rows (both need a token); a test compares it with the registrations
+in `create_blob_router`, and the node tests serve every row through the real authentication layer.
+See [Security: Route tables](../../docs/security.md#route-tables).
 
 Uploads are buffered in memory and limited to the `max_upload_bytes` given to
 `create_blob_router` (413 above it); the node uses `DEFAULT_MAX_UPLOAD_BYTES` (100 MB). The gRPC

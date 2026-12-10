@@ -94,9 +94,11 @@ pub(super) fn application_spec(name: &str, supervisor: Option<SupervisorSpec>) -
         shutdown_timeout: None,
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     }
 }
 
@@ -157,20 +159,6 @@ impl plexspaces_actor::ServiceLocator for RegistryLocator {
     }
 
     fn request_shutdown(&self) {}
-
-    async fn get_actor_service_client(
-        &self,
-        _node_id: &str,
-    ) -> Result<plexspaces_actor::NodeChannel, Box<dyn std::error::Error + Send + Sync>> {
-        Err("no gRPC client".into())
-    }
-
-    async fn get_application_service_client(
-        &self,
-        _node_id: &str,
-    ) -> Result<plexspaces_actor::NodeChannel, Box<dyn std::error::Error + Send + Sync>> {
-        Err("no gRPC client".into())
-    }
 
     async fn get_object_registry(&self) -> Option<Arc<dyn plexspaces_actor::ObjectRegistry>> {
         Some(self.registry.clone())
@@ -248,7 +236,7 @@ impl Application for MockApplication {
         }
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
         if self.hang_on_stop {
             std::future::pending::<()>().await;
         }

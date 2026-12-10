@@ -57,6 +57,5 @@ pub async fn send_message_err(
     receiver: &str,
 ) -> Status {
     let result = send_message(client, payload, receiver).await;
-    assert!(result.is_err(), "Expected error but got success");
-    result.unwrap_err()
+    result.expect_err("Expected error but got success")
 }

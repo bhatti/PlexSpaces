@@ -45,12 +45,11 @@ async fn fixture() -> Fixture {
     let metrics = Arc::new(crate::metrics_service::RecordingMetricsAccess::default());
     let locator = Arc::new(ServiceLocatorImpl::new());
     locator.register_object_registry(registry.clone()).await;
-    locator.register_metrics_service_access(metrics.clone()).await;
     Fixture {
         service: ProcessGroupServiceImpl::new(
             locator,
             "node-1".to_string(),
-            NODE_ADDRESS.to_string(),
+            NODE_ADDRESS.to_string(), metrics.clone(),
         ),
         registry,
         metrics,
@@ -112,20 +111,44 @@ async fn full_lifecycle_works_against_the_real_registry() {
     f.service.join_group(&ctx, "g", "a2", vec![]).await.unwrap();
     assert_eq!(f.service.get_members(&ctx, "g").await.unwrap(), ["a1", "a2"]);
     assert_eq!(f.service.list_groups(&ctx).await.unwrap(), ["g"]);
-    assert_eq!(
-        f.service
-            .publish_to_group(&ctx, "g", None, Message::default())
-            .await
-            .unwrap(),
-        2
-    );
+    // `a1` and `a2` are not canonical actor ids, so nothing can receive: both count as failed.
+    let outcome = f.service.publish_to_group(&ctx, "g", None, Message::default()).await.unwrap();
+    assert_eq!(outcome, plexspaces_service_traits::PublishOutcome { delivered: 0, failed: 2 });
 
     f.service.leave_group(&ctx, "g", "a1").await.unwrap();
     assert_eq!(f.service.get_members(&ctx, "g").await.unwrap(), ["a2"]);
 
     f.service.delete_group(&ctx, "g").await.unwrap();
     assert!(f.service.list_groups(&ctx).await.unwrap().is_empty());
-    assert!(f.service.join_group(&ctx, "g", "a3", vec![]).await.is_err());
+    assert_group_not_found(f.service.join_group(&ctx, "g", "a3", vec![]).await, "g");
+}
+
+type GroupResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Asserts that `result` failed with `ProcessGroupError::GroupNotFound(group)`.
+fn assert_group_not_found<T>(result: GroupResult<T>, group: &str) {
+    let error = result.err().expect("the operation must fail");
+    assert!(
+        matches!(
+            error.downcast_ref::<plexspaces_service_traits::ProcessGroupError>(),
+            Some(plexspaces_service_traits::ProcessGroupError::GroupNotFound(name))
+                if name == group
+        ),
+        "{error:?}"
+    );
+}
+
+/// Asserts that `result` failed because the node has no object registry.
+fn assert_no_registry<T>(result: GroupResult<T>) {
+    let error = result.err().expect("the operation must fail");
+    assert!(
+        matches!(
+            error.downcast_ref::<plexspaces_service_traits::ProcessGroupError>(),
+            Some(plexspaces_service_traits::ProcessGroupError::StorageError(m))
+                if m == "ObjectRegistry not available"
+        ),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
@@ -138,8 +161,11 @@ async fn a_tenant_cannot_see_or_use_another_tenants_group() {
     f.service.join_group(&a, "shared-name", "a1", vec![]).await.unwrap();
 
     assert!(f.service.list_groups(&b).await.unwrap().is_empty());
-    assert!(f.service.get_members(&b, "shared-name").await.is_err());
-    assert!(f.service.join_group(&b, "shared-name", "b1", vec![]).await.is_err());
+    assert_group_not_found(f.service.get_members(&b, "shared-name").await, "shared-name");
+    assert_group_not_found(
+        f.service.join_group(&b, "shared-name", "b1", vec![]).await,
+        "shared-name",
+    );
     // The same name is free in tenant B and does not disturb tenant A's group.
     f.service.create_group(&b, "shared-name").await.unwrap();
     assert!(f.service.get_members(&b, "shared-name").await.unwrap().is_empty());
@@ -165,7 +191,7 @@ fn group_operation_series_carry_exactly_tenant_id_and_namespace() {
         .iter()
         .filter(|(n, _)| n.starts_with("plexspaces_process_groups_") && n.ends_with("_total"))
         .collect();
-    assert_eq!(counters.len(), 5, "{:?}", series.keys());
+    assert_eq!(counters.len(), 6, "{:?}", series.keys());
     for (name, label_sets) in counters {
         assert_eq!(label_sets, &[keys(&["tenant_id", "namespace"])], "{name}");
     }
@@ -200,9 +226,8 @@ async fn service_with_metrics(
 ) -> (ProcessGroupServiceImpl, Arc<crate::metrics_service::RecordingMetricsAccess>) {
     let metrics = Arc::new(crate::metrics_service::RecordingMetricsAccess::default());
     let locator = Arc::new(ServiceLocatorImpl::new());
-    locator.register_metrics_service_access(metrics.clone()).await;
     (
-        ProcessGroupServiceImpl::new(locator, "node-1".to_string(), NODE_ADDRESS.to_string()),
+        ProcessGroupServiceImpl::new(locator, "node-1".to_string(), NODE_ADDRESS.to_string(), metrics.clone()),
         metrics,
     )
 }
@@ -214,8 +239,8 @@ async fn a_flood_of_refused_requests_takes_no_slots_here_or_in_the_metrics_servi
 
     for n in 0..200 {
         let ctx = RequestContext::new_without_auth(format!("forged-{n}"), format!("ns-{n}"));
-        assert!(service.create_group(&ctx, "g").await.is_err());
-        assert!(service.delete_group(&ctx, "g").await.is_err());
+        assert_no_registry(service.create_group(&ctx, "g").await);
+        assert_no_registry(service.delete_group(&ctx, "g").await);
     }
 
     assert_eq!(service.metric_scopes.admitted(), 0);
@@ -237,9 +262,9 @@ async fn failed_operations_against_the_real_registry_admit_no_scope() {
     let f = fixture().await;
     let ctx = ctx("tenant-a", "prod");
 
-    assert!(f.service.join_group(&ctx, "missing", "a1", vec![]).await.is_err());
-    assert!(f.service.get_members(&ctx, "missing").await.is_err());
-    assert!(f.service.leave_group(&ctx, "missing", "a1").await.is_err());
+    assert_group_not_found(f.service.join_group(&ctx, "missing", "a1", vec![]).await, "missing");
+    assert_group_not_found(f.service.get_members(&ctx, "missing").await, "missing");
+    assert_group_not_found(f.service.leave_group(&ctx, "missing", "a1").await, "missing");
 
     assert_eq!(f.service.metric_scopes.admitted(), 0);
     assert!(f.metrics.admitted().is_empty());
@@ -257,3 +282,83 @@ async fn operations_of_one_tenant_stay_within_its_per_tenant_cap() {
 }
 
 mod namespace_auth;
+
+/// A group member that is a real actor receives the published message in its mailbox; a member
+/// that is gone is counted as failed and does not stop the delivery to the others.
+#[tokio::test]
+async fn publish_hands_the_message_to_each_member_actor_and_counts_the_unreachable_ones() {
+    use plexspaces_actor::{ActorId, ActorRef, ActorRegistrationParams, ActorRegistry, MessageSender};
+    use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox};
+
+    let object_registry = plexspaces_actor::in_memory_object_registry().await;
+    let locator = Arc::new(ServiceLocatorImpl::new());
+    locator.register_object_registry(object_registry.clone()).await;
+    let actors = Arc::new(ActorRegistry::new(
+        "node-1".to_string(),
+        object_registry,
+        Arc::new(plexspaces_actor::NoMetricScopes),
+    ));
+    locator.register_actor_registry(actors.clone()).await;
+    let service = ProcessGroupServiceImpl::new(
+        locator.clone(),
+        "node-1".to_string(),
+        NODE_ADDRESS.to_string(), std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
+    let ctx = ctx("t1", "ns1");
+
+    let alive = ActorId::new("alive", "Worker", "ns1", "node-1").unwrap();
+    let gone = ActorId::new("gone", "Worker", "ns1", "node-1").unwrap();
+    let (mailbox, mut inbox) =
+        Mailbox::new(mailbox_config_default(), alive.to_string(), String::new(), String::new(), None, None)
+            .await
+            .unwrap();
+    let mailbox = Arc::new(mailbox);
+    let sender: Arc<dyn MessageSender> = Arc::new(ActorRef::local(
+        alive.clone(),
+        "t1".to_string(),
+        "ns1".to_string(),
+        mailbox.clone(),
+        actors.clone(),
+        plexspaces_proto::actor::v1::ActorVisibility::ActorVisibilityPublic,
+    ));
+    actors
+        .register_actor(
+            &ctx,
+            ActorRegistrationParams {
+                actor_id: alive.clone(),
+                sender,
+                actor_type: "Worker".to_string(),
+                config: None,
+                instance: None,
+                behavior_kind: None,
+            },
+        )
+        .await
+        .unwrap();
+    service.create_group(&ctx, "g").await.unwrap();
+    service.join_group(&ctx, "g", &alive.to_string(), vec![]).await.unwrap();
+    service.join_group(&ctx, "g", &gone.to_string(), vec![]).await.unwrap();
+
+    let message = Message { id: "m-1".to_string(), payload: b"hello".to_vec(), ..Default::default() };
+    let outcome = service.publish_to_group(&ctx, "g", None, message).await.unwrap();
+
+    assert_eq!(outcome, plexspaces_service_traits::PublishOutcome { delivered: 1, failed: 1 });
+    let received = inbox.dequeue().await.expect("the member's mailbox holds the message");
+    assert_eq!(received.payload, b"hello");
+}
+
+/// A group created again under the name of a deleted one starts empty: deleting a group removes
+/// its memberships, not just the group row.
+#[tokio::test]
+async fn deleting_a_group_removes_its_memberships() {
+    let f = fixture().await;
+    let ctx = ctx("t1", "ns1");
+    f.service.create_group(&ctx, "g").await.unwrap();
+    f.service.join_group(&ctx, "g", "a1", vec![]).await.unwrap();
+    f.service.join_group(&ctx, "g", "a2", vec![]).await.unwrap();
+
+    f.service.delete_group(&ctx, "g").await.unwrap();
+    f.service.create_group(&ctx, "g").await.unwrap();
+
+    assert!(f.service.get_members(&ctx, "g").await.unwrap().is_empty());
+}

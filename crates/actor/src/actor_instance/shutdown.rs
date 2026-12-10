@@ -71,6 +71,8 @@ pub(super) enum TerminateReason {
     ExitHandlerFailed,
     /// The runtime instance behind the behavior can no longer run.
     PoisonedInstance,
+    /// Every handle that could stop the actor was dropped without a stop.
+    OwnerDropped,
 }
 
 impl TerminateReason {
@@ -81,6 +83,7 @@ impl TerminateReason {
             Self::LinkedExit => "linked_exit",
             Self::ExitHandlerFailed => "exit_handler_failed",
             Self::PoisonedInstance => "poisoned",
+            Self::OwnerDropped => "owner_dropped",
         }
     }
 }

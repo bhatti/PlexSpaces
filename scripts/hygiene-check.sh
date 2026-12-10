@@ -20,8 +20,8 @@
 #                                            # comma-continuation, `#[cfg(test)] fn`, gate)
 #
 # Decision: the gate blocks on the checks whose backlog is empty (new-without-auth, spdx,
-# allow-no-reason, eprintln, doc-links) and only reports the counts of the others (fn-length,
-# test-time, bare-is-err, removed-names). A check moves into BLOCKING_CHECKS when its backlog
+# allow-no-reason, eprintln, doc-links, bare-is-err) and only reports the counts of the others
+# (fn-length, test-time, removed-names). A check moves into BLOCKING_CHECKS when its backlog
 # clears, so the gate tightens one check at a time. Rejected alternative: blocking on everything
 # at once (the backlogs of the long-function and test-time sweeps are open work, so the gate
 # would be red from the first run and be ignored).
@@ -32,7 +32,8 @@
 #                    clippy::too_many_lines stays authoritative, see --clippy)
 #   removed-names    removed identifiers (NAMES below) reappearing anywhere
 #   test-time        sleep / Instant::now / SystemTime::now in test code
-#   bare-is-err      assert!(x.is_err()) without checking the failure kind
+#   bare-is-err      assert!(x.is_err()) or assert!(x.is_err(), "msg") without checking the
+#                    failure kind (a message does not pin the kind either)
 #   allow-no-reason  #[allow(...)] without a comment on the same or previous line
 #   eprintln         eprintln! in non-test code (crates/cli is exempt: user output)
 #   new-without-auth  a context built without the caller's grant (`new_without_auth`,
@@ -71,7 +72,7 @@ SELF_TEST=0
 KNOWN_CHECKS="fn-length removed-names test-time bare-is-err allow-no-reason eprintln \
 new-without-auth spdx doc-links"
 # The checks whose findings fail a `--blocking` run; the others only report their counts.
-BLOCKING_CHECKS="new-without-auth spdx allow-no-reason eprintln doc-links"
+BLOCKING_CHECKS="new-without-auth spdx allow-no-reason eprintln doc-links bare-is-err"
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
 while [ $# -gt 0 ]; do
@@ -181,21 +182,88 @@ crates/services/src/cases.rs:45"
     failed=1
   fi
 
+  # 1b. bare-is-err: every form that asserts only that a call failed, in test code only.
+  dir="$tmp/iserr"
+  mkdir -p "$dir/crates/lib/src" "$dir/crates/lib/tests"
+  : > "$dir/Cargo.toml"
+  cat > "$dir/crates/lib/tests/forms.rs" <<'EOF'
+// SPDX-License-Identifier: AGPL-3.0-or-later
+fn flagged() {
+    assert!(x.is_err());
+    assert!(svc.download(&ctx, "x").await.is_err());
+    assert!(
+        svc.download(&ctx, "x")
+            .await
+            .is_err()
+    );
+    assert!(x.is_err(), "message");
+    assert!(x.is_ok() == false);
+    assert!(!x.is_ok());
+    assert!(f::<A, B>(y).is_err());
+    assert!(a.is_ok()); assert!(b.is_err());
+    assert_eq!(x.is_err(), true);
+    assert_eq!(x.is_ok(), false, "message");
+    assert!(
+        x.is_err(),
+        "message {}",
+        y
+    );
+}
+
+fn not_flagged() {
+    assert!(x.is_err() && text.contains("a"));
+    assert!(matches!(x, Err(E::A)));
+    assert!(x.is_ok());
+    assert_eq!(x.is_err(), other);
+    let e = x.expect_err("message");
+    // assert!(x.is_err());
+}
+EOF
+  printf '%s\nfn p() { assert!(x.is_err()); }\n#[cfg(test)]\nmod tests {\n    fn t() {\n        assert!(y.is_err());\n    }\n}\n' \
+    '// SPDX-License-Identifier: AGPL-3.0-or-later' > "$dir/crates/lib/src/mixed.rs"
+  got=$(cd "$dir" && bash "$SELF" --check bare-is-err crates \
+    | grep '^crates/' | sed 's/^\([^:]*:[0-9]*\):.*/\1/' | sort) || true
+  expected="crates/lib/src/mixed.rs:6
+crates/lib/tests/forms.rs:10
+crates/lib/tests/forms.rs:11
+crates/lib/tests/forms.rs:12
+crates/lib/tests/forms.rs:13
+crates/lib/tests/forms.rs:14
+crates/lib/tests/forms.rs:15
+crates/lib/tests/forms.rs:16
+crates/lib/tests/forms.rs:17
+crates/lib/tests/forms.rs:3
+crates/lib/tests/forms.rs:4
+crates/lib/tests/forms.rs:5"
+  if [ "$got" != "$expected" ]; then
+    echo "self-test FAILED: bare-is-err fixture" >&2
+    printf 'expected:\n%s\ngot:\n%s\n' "$expected" "$got" >&2
+    failed=1
+  fi
+
   # 2. The gate: report-only checks never fail a --blocking run, a blocking check does.
   dir="$tmp/gate"
   mkdir -p "$dir/crates/lib/src" "$dir/crates/lib/tests" "$dir/docs" "$dir/examples" "$dir/sdks"
   : > "$dir/Cargo.toml"; : > "$dir/README.md"
   printf '%s\nfn ok() {}\n' '// SPDX-License-Identifier: AGPL-3.0-or-later' \
     > "$dir/crates/lib/src/ok.rs"
-  printf '%s\nfn t() { assert!(x.is_err()); std::thread::sleep(d); }\n' \
+  printf '%s\nfn t() { std::thread::sleep(d); }\n' \
     '// SPDX-License-Identifier: AGPL-3.0-or-later' > "$dir/crates/lib/tests/t.rs"
   out=$(cd "$dir" && bash "$SELF" --blocking crates); rc=$?
-  if [ "$rc" -ne 0 ] || ! printf '%s\n' "$out" | grep -q 'bare-is-err.*(1) \[report only\]' \
-    || ! printf '%s\n' "$out" | grep -q 'test-time.*(1) \[report only\]'; then
-    echo "self-test FAILED: --blocking must only report bare-is-err and test-time (rc=$rc)" >&2
+  if [ "$rc" -ne 0 ] || ! printf '%s\n' "$out" | grep -q 'test-time.*(1) \[report only\]'; then
+    echo "self-test FAILED: --blocking must only report test-time (rc=$rc)" >&2
     printf '%s\n' "$out" >&2
     failed=1
   fi
+  printf '%s\nfn t() { assert!(x.is_err()); }\n' \
+    '// SPDX-License-Identifier: AGPL-3.0-or-later' > "$dir/crates/lib/tests/t.rs"
+  out=$(cd "$dir" && bash "$SELF" --blocking crates); rc=$?
+  if [ "$rc" -ne 1 ] || printf '%s\n' "$out" | grep -q 'bare-is-err.*\[report only\]'; then
+    echo "self-test FAILED: --blocking must fail on a bare is_err assert (rc=$rc)" >&2
+    printf '%s\n' "$out" >&2
+    failed=1
+  fi
+  printf '%s\nfn t() {}\n' '// SPDX-License-Identifier: AGPL-3.0-or-later' > "$dir/crates/lib/tests/t.rs"
   printf 'fn no_header() {}\n' > "$dir/crates/lib/src/bad.rs"
   out=$(cd "$dir" && bash "$SELF" --blocking crates); rc=$?
   if [ "$rc" -ne 1 ] || ! printf '%s\n' "$out" | grep -q 'crates/lib/src/bad.rs:1'; then
@@ -304,13 +372,54 @@ function bracket_delta(s,   i, n, c, d) {
   }
   return d
 }
+# The text between the parentheses of one `assert!(...)` (strings already stripped to "", lines
+# joined by one space) asserts only that a call failed: it ends in `.is_err()`, in
+# `.is_ok() == false`, or is a negated `.is_ok()`, with or without a trailing message.
+function bare_assert(body) {
+  gsub(/[ \t]+/, " ", body)
+  return (body ~ /\.is_err\(\) ?,? ?$/ || body ~ /\.is_err\(\) ?, ?""/ ||
+          body ~ /\.is_ok\(\) ?== ?false ?,? ?$/ || body ~ /\.is_ok\(\) ?== ?false ?, ?""/ ||
+          body ~ /^ ?![^=].*\.is_ok\(\) ?,? ?$/ || body ~ /^ ?![^=].*\.is_ok\(\) ?, ?""/ ||
+          body ~ /\.is_err\(\) ?, ?true ?,? ?$/ || body ~ /\.is_err\(\) ?, ?true ?, ?""/ ||
+          body ~ /\.is_ok\(\) ?, ?false ?,? ?$/ || body ~ /\.is_ok\(\) ?, ?false ?, ?""/)
+}
+# Feed one code line to the `assert!(` scanner. A statement may span lines (the receiver, the
+# `.await` and the `.is_err()` each on their own line) and a line may hold several, so the
+# state (acc_on, acc, acc_depth) lives across calls and is reset at the start of each file.
+function scan_asserts(s, line_no, line_trim,   rest, n, i, c) {
+  rest = s
+  while (1) {
+    if (!acc_on) {
+      if (!match(rest, /(^|[^A-Za-z0-9_])assert(_eq)?!\(/)) return
+      rest = substr(rest, RSTART + RLENGTH)
+      acc_on = 1; acc = ""; acc_depth = 1; acc_line = line_no; acc_first = line_trim
+    } else {
+      acc = acc " "
+    }
+    n = length(rest)
+    for (i = 1; i <= n; i++) {
+      c = substr(rest, i, 1)
+      if (c == "(" || c == "[" || c == "{") acc_depth++
+      else if (c == ")" || c == "]" || c == "}") {
+        acc_depth--
+        if (acc_depth == 0) {
+          if (bare_assert(acc)) print "bare-is-err|" path ":" acc_line ": " acc_first
+          acc_on = 0; rest = substr(rest, i + 1)
+          break
+        }
+      }
+      acc = acc c
+    }
+    if (acc_on) return
+  }
+}
 # A context built without the caller grant.
 function is_unscoped(c) {
   return (c ~ /new_without_auth([^A-Za-z0-9_]|$)/ || c ~ /(^|[^A-Za-z0-9_])system_admin\(\)/ ||
           c ~ /RequestContext::internal\(\)/)
 }
 FNR == 1 {
-  infn = 0; in_region = 0; pending = 0; prev = ""; sysscope = 0; sdepth = 0
+  infn = 0; in_region = 0; pending = 0; prev = ""; sysscope = 0; sdepth = 0; acc_on = 0
   path = FILENAME; sub(/^\.\//, "", path)
   file_is_test = is_test_path(path)
   if ($0 !~ /SPDX-License-Identifier: AGPL-3.0-or-later/) spdx_missing[path] = 1
@@ -359,8 +468,7 @@ FNR <= 5 && /SPDX-License-Identifier: AGPL-3.0-or-later/ { delete spdx_missing[p
   if (!is_comment) {
     if (want_time && in_test && code ~ /(sleep\(|Instant::now|SystemTime::now)/)
       print "test-time|" path ":" FNR ": " trimmed
-    if (want_iserr && in_test && code ~ /assert!\([^,]*\.is_err\(\)\)/)
-      print "bare-is-err|" path ":" FNR ": " trimmed
+    if (want_iserr && in_test) scan_asserts(code, FNR, trimmed)
     if (want_allow && code ~ /#!?\[allow\(/ && raw !~ /\/\// && prev !~ /^[ \t]*\/\//)
       print "allow-no-reason|" path ":" FNR ": " trimmed
     if (want_eprint && !in_test && path !~ /^crates\/cli\// && code ~ /eprintln!/)

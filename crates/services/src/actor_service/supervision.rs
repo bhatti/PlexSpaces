@@ -32,27 +32,83 @@ use plexspaces_proto::ActorServiceClient;
 
 use super::ActorServiceImpl;
 
+type HopError = Box<dyn std::error::Error + Send + Sync>;
+
+impl ActorServiceImpl {
+    /// Sends `request` to the node of `actor_id` through `call` and returns the reply. A failed
+    /// hop is `ActorRegistry::remote_hop_error`: every caller gets the fixed text.
+    async fn remote_call<Req, Resp, Call, Fut>(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        op: &str,
+        request: Req,
+        call: Call,
+    ) -> Result<Resp, HopError>
+    where
+        Call: FnOnce(ActorServiceClient<plexspaces_actor::NodeChannel>, tonic::Request<Req>) -> Fut,
+        Fut: std::future::Future<Output = Result<tonic::Response<Resp>, Status>>,
+    {
+        let (target, client) = self.remote_actor_client(actor_id).await?;
+        let mut request = tonic::Request::new(request);
+        plexspaces_actor::apply_request_context_to_grpc_metadata(ctx, request.metadata_mut());
+        call(client, request)
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|e| -> HopError {
+                Box::new(plexspaces_actor::ActorRegistry::remote_hop_error(
+                    &target,
+                    format!("{op} failed: {e}"),
+                ))
+            })
+    }
+
+    /// The target actor and the client of its node. A node that cannot be reached fails like a
+    /// failed call, so an unknown node id and an unreachable one look alike to a restricted caller.
+    async fn remote_actor_client(
+        &self,
+        actor_id: &str,
+    ) -> Result<
+        (
+            plexspaces_actor::ActorId,
+            ActorServiceClient<plexspaces_actor::NodeChannel>,
+        ),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let target = self.parse_canonical_actor_id(actor_id).map_err(
+            |e: Status| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() },
+        )?;
+        let sl: Arc<dyn plexspaces_actor::ServiceLocator> = self.service_locator.clone();
+        let hop_error = |detail: String| -> HopError {
+            Box::new(plexspaces_actor::ActorRegistry::remote_hop_error(&target, detail))
+        };
+        let clients = sl
+            .get_clients_manager()
+            .await
+            .ok_or_else(|| hop_error("client lookup failed: ClientsManager not initialized".to_string()))?;
+        let channel = clients
+            .actor_service_client(target.node_id())
+            .await
+            .map_err(|e| hop_error(format!("client lookup failed: {e}")))?;
+        let client = plexspaces_actor::grpc_client!(ActorServiceClient, channel);
+        Ok((target, client))
+    }
+}
+
 /// Implement ActorService trait from core (for ActorContext)
 ///
-/// Authorization of the in-process trait: `spawn_actor` and `spawn_actors` authorize the
-/// namespaces their specs name against the context they are given, because a gRPC handler passes
-/// the caller's restricted context straight through. The other methods (`send`, `send_and_wait`,
-/// the shard-group operations, link and monitor) do not authorize here: their callers are actors
-/// and the WASM host, whose contexts are unrestricted by construction, and a link or monitor to
-/// another node goes over a gRPC hop where the receiving node's auth layer stamps the wildcard
-/// grant, so a check against a restricted in-process context could not be enforced there anyway.
-/// This is safe only while every in-process caller is trusted code; a restricted caller must come
-/// through the gRPC handlers, which authorize every namespace a request names (see
-/// `docs/security.md`, "namespaces confine API callers, not deployed code"). Rejected alternative:
-/// authorizing in every trait method (an unrestricted context passes all of them, so the check
-/// would protect nothing until actor contexts carry a grant).
+/// Authorization of the in-process trait: guest contexts are restricted by their grant, so every
+/// method that names a namespace authorizes it here, whoever calls. Spawns check their specs, the
+/// shard-group operations the reply addresses of their messages (inside the `*_internal`
+/// functions the gRPC handlers share), send/link/monitor go through the registry's own checks.
+/// See `docs/security.md`, "Namespaces confine API callers and deployed code".
 #[async_trait]
 impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
     async fn spawn_actor(
         &self,
         ctx: &RequestContext,
         spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
-    ) -> Result<plexspaces_service_traits::ActorRef, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<plexspaces_service_traits::SpawnedActorRef, Box<dyn std::error::Error + Send + Sync>> {
         // A refusal stays a `Status`, so the caller can tell `PermissionDenied` from a failure.
         let actor_ref_impl = self.spawn_actor_local_from_spec(ctx, spec).await.map_err(
             |e| -> Box<dyn std::error::Error + Send + Sync> {
@@ -62,8 +118,8 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
                 }
             },
         )?;
-        plexspaces_service_traits::ActorRef::new(actor_ref_impl.id().clone())
-            .map_err(|e| format!("Failed to create ActorRef: {}", e).into())
+        plexspaces_service_traits::SpawnedActorRef::new(actor_ref_impl.id().clone())
+            .map_err(|e| format!("Failed to create SpawnedActorRef: {}", e).into())
     }
 
     async fn send(
@@ -71,7 +127,7 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
         ctx: &RequestContext,
         actor_id: &str,
         message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<String, plexspaces_service_traits::ActorSendError> {
         self.send_message(actor_id, message, ctx).await
     }
 
@@ -209,9 +265,10 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
         self.check_accepting_requests()
             .await
             .map_err(|e| format!("Service not accepting requests: {}", e))?;
-        // Boxed as the `Status` itself, so the RPC reports `PermissionDenied`
-        // (`shard_group_status` passes it through).
-        Self::authorize_spawn_requests(ctx, &req.requests)
+        // Boxed as the `Status` itself, so the RPC reports `InvalidArgument` or
+        // `PermissionDenied` (`shard_group_status` passes it through).
+        Self::check_spawn_bounds(&req.requests)
+            .and_then(|()| Self::authorize_spawn_requests(ctx, &req.requests))
             .map_err(|status| -> Box<dyn std::error::Error + Send + Sync> { Box::new(status) })?;
 
         let request_id = req.request_id.clone();
@@ -233,29 +290,18 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
         supervisor_id: &str,
         supervisor_callback: &str,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let target = self.parse_canonical_actor_id(actor_id).map_err(
-            |e: Status| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() },
-        )?;
-        let node_id = target.node_id();
-        let sl: Arc<dyn plexspaces_actor::ServiceLocator> = self.service_locator.clone();
-        let channel = sl
-            .get_actor_service_client(node_id)
-            .await
-            .map_err(|e: Box<dyn std::error::Error + Send + Sync>| e)?;
-        let mut client = plexspaces_actor::grpc_client!(ActorServiceClient, channel);
-        let mut req = tonic::Request::new(MonitorActorRequest {
+        let request = MonitorActorRequest {
             request_id: ulid::Ulid::new().to_string(),
             actor_id: actor_id.to_string(),
             supervisor_id: supervisor_id.to_string(),
             supervisor_callback: supervisor_callback.to_string(),
-        });
-        plexspaces_actor::apply_request_context_to_grpc_metadata(ctx, req.metadata_mut());
-        let resp = client.monitor_actor(req).await.map_err(
-            |e: tonic::Status| -> Box<dyn std::error::Error + Send + Sync> {
-                format!("monitor_actor failed: {}", e.message()).into()
-            },
-        )?;
-        Ok(resp.into_inner().monitor_ref)
+        };
+        let reply = self
+            .remote_call(ctx, actor_id, "monitor_actor", request, |mut client, req| async move {
+                client.monitor_actor(req).await
+            })
+            .await?;
+        Ok(reply.monitor_ref)
     }
 
     async fn demonitor_actor(
@@ -265,88 +311,52 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
         supervisor_id: &str,
         monitor_ref: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let target = self.parse_canonical_actor_id(actor_id).map_err(
-            |e: Status| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() },
-        )?;
-        let node_id = target.node_id();
-        let sl: Arc<dyn plexspaces_actor::ServiceLocator> = self.service_locator.clone();
-        let channel = sl
-            .get_actor_service_client(node_id)
-            .await
-            .map_err(|e: Box<dyn std::error::Error + Send + Sync>| e)?;
-        let mut client = plexspaces_actor::grpc_client!(ActorServiceClient, channel);
-        let mut req = tonic::Request::new(DemonitorActorRequest {
+        let request = DemonitorActorRequest {
             request_id: ulid::Ulid::new().to_string(),
             actor_id: actor_id.to_string(),
             supervisor_id: supervisor_id.to_string(),
             monitor_ref: monitor_ref.to_string(),
-        });
-        plexspaces_actor::apply_request_context_to_grpc_metadata(ctx, req.metadata_mut());
-        client.demonitor_actor(req).await.map_err(
-            |e: tonic::Status| -> Box<dyn std::error::Error + Send + Sync> {
-                format!("demonitor_actor failed: {}", e.message()).into()
-            },
-        )?;
+        };
+        self.remote_call(ctx, actor_id, "demonitor_actor", request, |mut client, req| async move {
+            client.demonitor_actor(req).await
+        })
+        .await?;
         Ok(())
     }
 
-    async fn link_actor(
+    async fn peer_link_actor(
         &self,
         ctx: &RequestContext,
         actor_id: &str,
         linked_actor_id: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let target = self.parse_canonical_actor_id(actor_id).map_err(
-            |e: Status| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() },
-        )?;
-        let node_id = target.node_id();
-        let sl: Arc<dyn plexspaces_actor::ServiceLocator> = self.service_locator.clone();
-        let channel = sl
-            .get_actor_service_client(node_id)
-            .await
-            .map_err(|e: Box<dyn std::error::Error + Send + Sync>| e)?;
-        let mut client = plexspaces_actor::grpc_client!(ActorServiceClient, channel);
-        let mut req = tonic::Request::new(LinkActorRequest {
+        let request = LinkActorRequest {
             request_id: ulid::Ulid::new().to_string(),
             actor_id: actor_id.to_string(),
             linked_actor_id: linked_actor_id.to_string(),
-        });
-        plexspaces_actor::apply_request_context_to_grpc_metadata(ctx, req.metadata_mut());
-        client.link_actor(req).await.map_err(
-            |e: tonic::Status| -> Box<dyn std::error::Error + Send + Sync> {
-                format!("link_actor failed: {}", e.message()).into()
-            },
-        )?;
+        };
+        self.remote_call(ctx, actor_id, "peer_link_actor", request, |mut client, req| async move {
+            client.peer_link_actor(req).await
+        })
+        .await?;
         Ok(())
     }
 
-    async fn unlink_actor(
+    async fn peer_unlink_actor(
         &self,
         ctx: &RequestContext,
         actor_id: &str,
         linked_actor_id: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let target = self.parse_canonical_actor_id(actor_id).map_err(
-            |e: Status| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() },
-        )?;
-        let node_id = target.node_id();
-        let sl: Arc<dyn plexspaces_actor::ServiceLocator> = self.service_locator.clone();
-        let channel = sl
-            .get_actor_service_client(node_id)
-            .await
-            .map_err(|e: Box<dyn std::error::Error + Send + Sync>| e)?;
-        let mut client = plexspaces_actor::grpc_client!(ActorServiceClient, channel);
-        let mut req = tonic::Request::new(UnlinkActorRequest {
+        let request = UnlinkActorRequest {
             request_id: ulid::Ulid::new().to_string(),
             actor_id: actor_id.to_string(),
             linked_actor_id: linked_actor_id.to_string(),
-        });
-        plexspaces_actor::apply_request_context_to_grpc_metadata(ctx, req.metadata_mut());
-        client.unlink_actor(req).await.map_err(
-            |e: tonic::Status| -> Box<dyn std::error::Error + Send + Sync> {
-                format!("unlink_actor failed: {}", e.message()).into()
-            },
-        )?;
+        };
+        self.remote_call(ctx, actor_id, "peer_unlink_actor", request, |mut client, req| async move {
+            client.peer_unlink_actor(req).await
+        })
+        .await?;
         Ok(())
     }
 
@@ -383,13 +393,22 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
                     .unwrap_or_default()
             };
 
-            // Stop shard actors best-effort; they may already be stopped on undeploy.
-            if let Some(ref factory) = actor_factory {
-                for shard_id in &shard_actor_ids {
-                    if let Ok(actor_id) = plexspaces_actor::ActorId::from_canonical(shard_id) {
-                        let _ = factory.stop_actor(ctx, &actor_id).await;
-                    }
+            // Same stop as a delete (local and remote shards, bounded). The groups go either
+            // way: the namespace is being destroyed, so a failed undeploy would only keep a
+            // namespace nobody can use. Rejected: failing the undeploy on a stop failure.
+            let not_stopped = match actor_factory {
+                Some(ref factory) => {
+                    self.stop_spawned_shards(&namespace_ctx, factory, &shard_actor_ids).await
                 }
+                None => shard_actor_ids.clone(),
+            };
+            if !not_stopped.is_empty() {
+                tracing::warn!(
+                    group_id = %group_id,
+                    namespace = %namespace,
+                    shard_ids = ?not_stopped,
+                    "Purged a shard group whose shards could not be stopped"
+                );
             }
 
             self.shard_groups.write().await.remove(key);
@@ -410,7 +429,40 @@ impl plexspaces_actor::actor_context::ActorService for ActorServiceImpl {
     }
 }
 
+/// Most `SpawnActorRequest`s one `SpawnActors` call carries. Every instance is a spawned actor
+/// and the call runs them one after the other, so the batch is capped; a larger one is several
+/// calls. Rejected: no bound (one call spawns until the node fails). docs/security.md.
+pub(in crate::actor_service) const MAX_SPAWN_REQUESTS: usize = 100;
+
+/// Most instances one `SpawnActorRequest` asks for (`instances_count`); same reason as
+/// [`MAX_SPAWN_REQUESTS`]. At most 100,000 spawns per call.
+pub(in crate::actor_service) const MAX_SPAWN_INSTANCES: u32 = 1_000;
+
 impl ActorServiceImpl {
+    /// Refuses a batch above [`MAX_SPAWN_REQUESTS`] requests or a request above
+    /// [`MAX_SPAWN_INSTANCES`] instances, before anything is authorized or spawned.
+    ///
+    /// Decision: one check in the in-process `spawn_actors`, which the gRPC handler calls, so
+    /// both entries share it.
+    ///
+    /// # Errors
+    /// `InvalidArgument` naming the limit.
+    pub(super) fn check_spawn_bounds(
+        requests: &[plexspaces_proto::actor::v1::SpawnActorRequest],
+    ) -> Result<(), Status> {
+        if requests.len() > MAX_SPAWN_REQUESTS {
+            return Err(Status::invalid_argument(format!(
+                "requests must hold at most {MAX_SPAWN_REQUESTS} entries"
+            )));
+        }
+        if requests.iter().any(|request| request.instances_count > MAX_SPAWN_INSTANCES) {
+            return Err(Status::invalid_argument(format!(
+                "instances_count must be <= {MAX_SPAWN_INSTANCES}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Authorizes the namespace and the canonical actor id of every request of a batch before
     /// any of them runs, so a refused batch spawns nothing (a request without a spec is
     /// reported on its own later).
@@ -488,11 +540,7 @@ impl ActorServiceImpl {
             }
         };
 
-        let count = if spawn_req.instances_count <= 1 {
-            1
-        } else {
-            spawn_req.instances_count
-        };
+        let count = spawn_req.instances_count.max(1);
 
         for i in 0..count {
             let actor_name = if name_prefix.is_empty() {
@@ -576,3 +624,4 @@ pub(super) fn down_or_exit_signal(
         &notification.reason,
     ))
 }
+

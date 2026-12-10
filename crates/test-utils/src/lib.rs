@@ -37,8 +37,16 @@
 
 pub mod actors;
 pub mod env;
+pub mod faulty_object_registry;
 pub mod fixtures;
 pub mod messages;
 pub mod net;
+pub mod purge_failures;
+pub mod blob_stub;
+pub mod object_registry_stub;
+pub mod route_scan;
+pub mod service_guards;
+pub mod source_scan;
+pub mod stub_peers;
 pub mod test_db;
 pub mod wait;

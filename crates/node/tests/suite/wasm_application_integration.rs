@@ -36,7 +36,9 @@ use plexspaces_proto::actor::v1::ActorSpawnSpec;
 use plexspaces_proto::actor::v1::{
     actor_service_server::ActorService as ActorServiceTrait, AskReplyRequest,
 };
+use super::test_helpers::deployer;
 use plexspaces_proto::application::v1::{
+    application_deploy_service_server::ApplicationDeployService,
     application_service_server::ApplicationService, ApplicationSpec, ApplicationType,
     DeployApplicationRequest, GetApplicationStatusRequest, ListApplicationsRequest,
 };
@@ -183,9 +185,11 @@ fn create_wasm_module_with_supervisor_spec() -> (WasmModule, ApplicationSpec) {
         }),
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     };
 
     let wasm_module = WasmModule {
@@ -217,7 +221,11 @@ async fn test_deploy_wasm_application_success() {
 
     // Create ApplicationService - gets ApplicationManager from ServiceLocator
     use plexspaces_services::application_service::ApplicationServiceImpl;
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
 
     // Create WASM module
     let wasm_module = WasmModule {
@@ -237,14 +245,13 @@ async fn test_deploy_wasm_application_success() {
     let request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: "test-app-001".to_string(),
-        name: "test-app".to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: None,
         initial_state: vec![],
     };
 
-    let response = service
+    let response = deployer(&service)
         .deploy_application(app_request_with_tenant(request))
         .await
         .expect("Deploy application should succeed");
@@ -263,7 +270,11 @@ async fn test_deploy_wasm_application_invalid_module() {
 
     // Create ApplicationService - gets ApplicationManager from ServiceLocator
     use plexspaces_services::application_service::ApplicationServiceImpl;
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
 
     // Create invalid WASM module (empty bytes)
     let wasm_module = WasmModule {
@@ -283,28 +294,20 @@ async fn test_deploy_wasm_application_invalid_module() {
     let request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: "test-app-002".to_string(),
-        name: "test-app".to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: None,
         initial_state: vec![],
     };
 
-    let response = service
+    let response = deployer(&service)
         .deploy_application(app_request_with_tenant(request))
         .await;
 
     // Should fail with error
-    assert!(
-        response.is_err(),
-        "Deployment should fail with invalid WASM"
-    );
-    let status = response.unwrap_err();
-    assert!(
-        status.code() == tonic::Code::Internal || status.code() == tonic::Code::InvalidArgument,
-        "Should return Internal or InvalidArgument error: {:?}",
-        status
-    );
+    let status = response.expect_err("Deployment should fail with invalid WASM");
+    assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+    assert_eq!(status.message(), "Failed to deploy WASM module");
 }
 
 #[tokio::test]
@@ -313,13 +316,16 @@ async fn test_deploy_wasm_application_missing_fields() {
 
     // Create ApplicationService - gets ApplicationManager from ServiceLocator
     use plexspaces_services::application_service::ApplicationServiceImpl;
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
 
     // Test missing application_id
     let request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: String::new(), // Invalid: empty
-        name: "test-app".to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(WasmModule {
             name: "test-app".to_string(),
@@ -337,11 +343,10 @@ async fn test_deploy_wasm_application_missing_fields() {
         initial_state: vec![],
     };
 
-    let response = service
+    let response = deployer(&service)
         .deploy_application(app_request_with_tenant(request))
         .await;
-    assert!(response.is_err(), "Should fail with missing application_id");
-    let status = response.unwrap_err();
+    let status = response.expect_err("Should fail with missing application_id");
     assert_eq!(
         status.code(),
         tonic::Code::InvalidArgument,
@@ -356,7 +361,11 @@ async fn test_get_wasm_application_status() {
 
     // Create ApplicationService - use same instance for deploy and status
     use plexspaces_services::application_service::ApplicationServiceImpl;
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
 
     // Deploy application first
     let wasm_module = WasmModule {
@@ -375,20 +384,23 @@ async fn test_get_wasm_application_status() {
     let deploy_request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: "test-app-003".to_string(),
-        name: "test-app".to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: None,
         initial_state: vec![],
     };
 
-    service
+    deployer(&service)
         .deploy_application(app_request_with_tenant(deploy_request))
         .await
         .expect("Deploy should succeed");
 
     // Get application status - ApplicationManager stores by application_id
-    let status_service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let status_service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
     let status_request = GetApplicationStatusRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: "test-app-003".to_string(),
@@ -432,7 +444,11 @@ async fn test_list_wasm_applications() {
     let (node, _) = create_test_node_with_service().await;
 
     // Create ApplicationService
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
 
     // Deploy multiple applications
     for i in 0..3 {
@@ -452,14 +468,13 @@ async fn test_list_wasm_applications() {
         let deploy_request = DeployApplicationRequest {
             request_id: ulid::Ulid::new().to_string(),
             application_id: format!("test-app-{:03}", i),
-            name: format!("test-app-{}", i),
             version: "1.0.0".to_string(),
             wasm_module: Some(wasm_module),
             config: None,
             initial_state: vec![],
         };
 
-        service
+        deployer(&service)
             .deploy_application(app_request_with_tenant(deploy_request))
             .await
             .expect("Deploy should succeed");
@@ -489,7 +504,11 @@ async fn test_get_nonexistent_wasm_application_status() {
 
     // Create ApplicationService - gets ApplicationManager from ServiceLocator
     use plexspaces_services::application_service::ApplicationServiceImpl;
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
 
     // Get status for non-existent application
     let status_request = GetApplicationStatusRequest {
@@ -518,7 +537,11 @@ async fn test_deploy_wasm_application_with_supervisor_tree() {
     // Test deploying WASM application with supervisor tree from ApplicationSpec
     let (node, _) = create_test_node_with_service().await;
 
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
 
     // Create WASM module with supervisor spec
     let (wasm_module, app_spec) = create_wasm_module_with_supervisor_spec();
@@ -527,7 +550,6 @@ async fn test_deploy_wasm_application_with_supervisor_tree() {
     let request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: "supervisor-app-001".to_string(),
-        name: "test-app".to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: Some(app_spec),
@@ -535,7 +557,7 @@ async fn test_deploy_wasm_application_with_supervisor_tree() {
     };
 
     // Deploy
-    let response = service
+    let response = deployer(&service)
         .deploy_application(app_request_with_tenant(request))
         .await;
     assert!(
@@ -564,21 +586,24 @@ async fn test_undeploy_wasm_application_with_supervisor_tree() {
     // Test undeploying WASM application with supervisor tree (graceful shutdown)
     let (node, _) = create_test_node_with_service().await;
 
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
 
     // Deploy application with supervisor tree
     let (wasm_module, app_spec) = create_wasm_module_with_supervisor_spec();
     let deploy_request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: "shutdown-app-001".to_string(),
-        name: "shutdown-app".to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: Some(app_spec),
         initial_state: vec![],
     };
 
-    service
+    deployer(&service)
         .deploy_application(app_request_with_tenant(deploy_request))
         .await
         .expect("Deploy should succeed");
@@ -630,7 +655,11 @@ async fn test_wasm_undeploy_cleanup_instances_and_module() {
         "Simple actor handle() call failed"
     );
     let (node, _) = create_test_node_with_service().await;
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
     let app_name = "cleanup-test-app";
 
     // Deploy WASM application (ApplicationManager stores by application_id)
@@ -640,14 +669,13 @@ async fn test_wasm_undeploy_cleanup_instances_and_module() {
     let deploy_request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: app_id.clone(),
-        name: app_name.to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: Some(app_spec),
         initial_state: vec![],
     };
 
-    service
+    deployer(&service)
         .deploy_application(app_request_with_tenant(deploy_request))
         .await
         .expect("Deploy should succeed");
@@ -844,7 +872,11 @@ async fn actor_ask_json(
 #[tokio::test]
 async fn test_undeploy_missing_application_still_cleans_namespace_state() {
     let (node, _) = create_test_node_with_service().await;
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
     let service_locator = node.service_locator();
     let namespace = "abstractions-rust";
     // Tenant carried by app_request_with_tenant(..); undeploy purges (this tenant, namespace=application_id).
@@ -948,10 +980,13 @@ async fn test_undeploy_missing_application_still_cleans_namespace_state() {
         "virtual actor instance metadata should be removed by stateless undeploy cleanup"
     );
     assert!(
-        journal_storage
-            .get_latest_checkpoint(&app_scope, &actor_id.to_string())
-            .await
-            .is_err(),
+        matches!(
+            journal_storage
+                .get_latest_checkpoint(&app_scope, &actor_id.to_string())
+                .await,
+            Err(plexspaces_service_traits::JournalError::CheckpointNotFound(id))
+                if id == actor_id.to_string()
+        ),
         "checkpoint should be purged by stateless undeploy cleanup"
     );
     // Same actor id seeded under another tenant / another namespace must survive the purge.
@@ -971,7 +1006,11 @@ async fn test_go_wasm_role_dispatch_virtual_actor_reactivation() {
     // but role matches. Verifies state persists across re-instantiation
     // when dispatch resolves via role (not actor_type).
     let (node, _) = create_test_node_with_service().await;
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
     let actor_service =
         ActorServiceImpl::new(node.service_locator(), node.id().as_str().to_string());
     let app_id = "role-dispatch-go-sdk-it";
@@ -1041,21 +1080,22 @@ async fn test_go_wasm_role_dispatch_virtual_actor_reactivation() {
         }),
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     };
 
     let deploy_request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: app_id.to_string(),
-        name: app_id.to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: Some(app_spec),
         initial_state: vec![],
     };
-    let deploy_response = service
+    let deploy_response = deployer(&service)
         .deploy_application(app_request_in_scope(deploy_request, tenant_id, app_id))
         .await
         .expect("deployment should succeed");
@@ -1113,7 +1153,11 @@ async fn test_go_wasm_web_crawl_reactivation() {
     // actor_type="web_crawl_wasm" (doesn't match factory), role="orchestrator" (matches factory).
     // This is the test that exercises the real web_crawl code path.
     let (node, _) = create_test_node_with_service().await;
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
     let actor_service =
         ActorServiceImpl::new(node.service_locator(), node.id().as_str().to_string());
     let app_id = "go-web-crawl-it";
@@ -1210,21 +1254,22 @@ async fn test_go_wasm_web_crawl_reactivation() {
         }),
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     };
 
     let deploy_request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: app_id.to_string(),
-        name: app_id.to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: Some(app_spec),
         initial_state: vec![],
     };
-    let deploy_response = service
+    let deploy_response = deployer(&service)
         .deploy_application(app_request_in_scope(deploy_request, tenant_id, app_id))
         .await
         .expect("deployment should succeed");
@@ -1326,7 +1371,11 @@ async fn test_go_wasm_web_crawl_reactivation() {
 #[ignore = "requires Go toolchain and external WASM build"]
 async fn test_go_wasm_nondurable_virtual_actor_reactivation() {
     let (node, _) = create_test_node_with_service().await;
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
     let actor_service =
         ActorServiceImpl::new(node.service_locator(), node.id().as_str().to_string());
     let app_id = "abstractions-go-sdk-it";
@@ -1415,21 +1464,22 @@ async fn test_go_wasm_nondurable_virtual_actor_reactivation() {
         }),
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     };
 
     let deploy_request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: app_id.to_string(),
-        name: app_id.to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: Some(app_spec),
         initial_state: vec![],
     };
-    let deploy_response = service
+    let deploy_response = deployer(&service)
         .deploy_application(app_request_in_scope(deploy_request, tenant_id, app_id))
         .await
         .expect("deployment should succeed");
@@ -1507,7 +1557,11 @@ async fn test_go_wasm_nondurable_virtual_actor_reactivation() {
 #[ignore = "requires Python toolchain and external WASM build"]
 async fn test_python_wasm_nondurable_virtual_actor_reactivation() {
     let (node, _) = create_test_node_with_service().await;
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
     let actor_service =
         ActorServiceImpl::new(node.service_locator(), node.id().as_str().to_string());
     let app_id = "abstractions-python-sdk-it";
@@ -1578,21 +1632,22 @@ async fn test_python_wasm_nondurable_virtual_actor_reactivation() {
         }),
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     };
 
     let deploy_request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: app_id.to_string(),
-        name: app_id.to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: Some(app_spec),
         initial_state: vec![],
     };
-    let deploy_response = service
+    let deploy_response = deployer(&service)
         .deploy_application(app_request_in_scope(deploy_request, tenant_id, app_id))
         .await
         .expect("deployment should succeed");
@@ -1666,26 +1721,21 @@ async fn test_python_wasm_nondurable_virtual_actor_reactivation() {
     }
 }
 
-fn load_dispatch_test_wasm() -> Vec<u8> {
-    let fixture_path = format!(
-        "{}/../wasm-runtime/tests/fixtures/dispatch_test/dispatch_test_actor.wasm",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    std::fs::read(&fixture_path)
-        .unwrap_or_else(|e| panic!("Failed to load dispatch_test_actor.wasm: {}", e))
-}
-
 #[tokio::test]
 async fn test_multi_actor_dispatch_by_actor_type() {
     let (node, _) = create_test_node_with_service().await;
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
     let actor_service =
         ActorServiceImpl::new(node.service_locator(), node.id().as_str().to_string());
 
     let app_id = "dispatch-test-it";
     let tenant_id = "test-tenant";
 
-    let wasm_bytes = load_dispatch_test_wasm();
+    let wasm_bytes = plexspaces_test_utils::fixtures::dispatch_test_wasm_bytes().to_vec();
 
     // Build ApplicationSpec inline — avoids any seed_nodes or cluster config.
     let supervisor_spec = SupervisorSpec {
@@ -1765,17 +1815,18 @@ async fn test_multi_actor_dispatch_by_actor_type() {
         }),
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     };
 
-    service
+    deployer(&service)
         .deploy_application(app_request_in_scope(
             DeployApplicationRequest {
                 request_id: ulid::Ulid::new().to_string(),
                 application_id: app_id.to_string(),
-                name: app_id.to_string(),
                 version: "1.0.0".to_string(),
                 wasm_module: Some(WasmModule {
                     name: app_id.to_string(),

@@ -5,18 +5,12 @@
 
 //! # Environment helpers for tests
 //!
-//! Single canonical copy of AWS local environment setup, previously duplicated
-//! in `common/src/test_helpers.rs`, and [`EnvGuard`], the drop guard for tests that set
-//! process environment variables.
+//! The AWS local environment setup (`setup_aws_local_env`) and [`EnvGuard`], the drop guard
+//! for tests that set process environment variables.
 
-/// Sets or removes environment variables for a test and restores the previous values when
-/// dropped, including when the test panics.
-///
-/// Design decision: cleanup lives in `Drop`, not in statements at the end of the test body. A
-/// failed assertion skips trailing `remove_var` calls and leaves the variable set for every
-/// later test of the process, which then fails far from the cause. The environment is process
-/// global, so every test that uses a guard, and every test that reads the variables it
-/// touches, must also be marked `#[serial]`; the guard does not serialize anything itself.
+/// Sets or removes environment variables for a test and restores them when dropped, also on a
+/// panic. The environment is process global: tests that use a guard or read its variables must
+/// be `#[serial]`; the guard does not serialize anything (see `docs/testing.md`).
 ///
 /// ```
 /// use plexspaces_test_utils::env::EnvGuard;
@@ -74,6 +68,10 @@ impl Drop for EnvGuard {
 ///
 /// Sets sensible defaults for AWS credentials and endpoint URLs when not already set.
 /// Safe to call multiple times — only sets variables that aren't already present.
+///
+/// Design decision: this sets both `S3_ENDPOINT_URL` (read by
+/// `service_guards::get_s3_endpoint`) and `AWS_ENDPOINT_URL` (the SDK-wide override), so one
+/// call serves every caller. Callers that need a specific endpoint pass it explicitly.
 pub fn setup_aws_local_env() {
     // Credentials — use existing env if already set (e.g. in real CI)
     if std::env::var("AWS_REGION").is_err() {
@@ -97,6 +95,9 @@ pub fn setup_aws_local_env() {
     }
     if std::env::var("SQS_ENDPOINT_URL").is_err() {
         std::env::set_var("SQS_ENDPOINT_URL", "http://localhost:4566");
+    }
+    if std::env::var("S3_ENDPOINT_URL").is_err() {
+        std::env::set_var("S3_ENDPOINT_URL", "http://localhost:4566");
     }
     if std::env::var("AWS_ENDPOINT_URL").is_err() {
         std::env::set_var("AWS_ENDPOINT_URL", "http://localhost:4566");
@@ -122,7 +123,7 @@ mod tests {
         }
 
         assert_eq!(std::env::var("ENV_GUARD_TEST_KEPT").unwrap(), "original");
-        assert!(std::env::var("ENV_GUARD_TEST_NEW").is_err());
+        assert_eq!(std::env::var("ENV_GUARD_TEST_NEW"), Err(std::env::VarError::NotPresent));
         std::env::remove_var("ENV_GUARD_TEST_KEPT");
     }
 
@@ -132,11 +133,11 @@ mod tests {
         let outcome = std::panic::catch_unwind(|| {
             let mut guard = EnvGuard::new();
             guard.unset("ENV_GUARD_TEST_PANIC");
-            assert!(std::env::var("ENV_GUARD_TEST_PANIC").is_err());
+            assert_eq!(std::env::var("ENV_GUARD_TEST_PANIC"), Err(std::env::VarError::NotPresent));
             panic!("failed assertion");
         });
 
-        assert!(outcome.is_err());
+        assert_eq!(outcome.unwrap_err().downcast_ref::<&str>(), Some(&"failed assertion"));
         assert_eq!(std::env::var("ENV_GUARD_TEST_PANIC").unwrap(), "original");
         std::env::remove_var("ENV_GUARD_TEST_PANIC");
     }
@@ -146,5 +147,7 @@ mod tests {
         setup_aws_local_env();
         setup_aws_local_env(); // second call must not panic or overwrite
         assert_eq!(std::env::var("AWS_EC2_METADATA_DISABLED").unwrap(), "true");
+        assert!(std::env::var("S3_ENDPOINT_URL").is_ok());
+        assert!(std::env::var("AWS_ENDPOINT_URL").is_ok());
     }
 }

@@ -153,26 +153,17 @@ pub struct WasmRuntime {
     compile_gates:
         Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 
-    /// When pooling is enabled, limits concurrent re-instantiations across all actors so we stay
-    /// under Wasmtime's memory-stripe concurrent limit (default 10). Per-actor semaphore serializes
-    /// per actor; this global cap prevents N actors from re-instantiating at once and hitting the limit.
-    ///
-    /// ## Semaphore Usage
-    /// - **Per-actor lock**: Serializes re-instantiation per actor (prevents concurrent re-instantiations
-    ///   of the same actor). Acquired before `create_fresh_simple_actor_state` / `create_fresh_plexspaces_actor_state`.
-    /// - **Global semaphore**: Caps total concurrent instantiations (initial + re-) across all actors to avoid
-    ///   Wasmtime's "memory stripe 0" limit. Both `instantiate()` and `WasmRuntimeTrait::instantiate()` hold
-    ///   a global permit for the full `WasmInstance::new(...).await`. Re-instantiation paths also acquire
-    ///   the global permit around `create_fresh_*_actor_state` calls.
-    /// - **Both must be held**: When re-instantiating, both the per-actor lock AND global semaphore must be
-    ///   held to ensure we stay under Wasmtime's concurrent limit while serializing per actor.
-    /// - **Configurable**: Permit count is configurable via `WasmConfig.max_concurrent_instantiations` (default: 8).
-    #[cfg(feature = "component-model")]
-    global_reinstantiation_semaphore: Option<Arc<Semaphore>>,
+    /// Caps simultaneous Wasmtime instantiations (initial and re-instantiation) across all
+    /// actors, so a spawn burst queues instead of exhausting CPU and memory. Held only around
+    /// the instantiate call, never while guest `init()` runs. Size: `max_concurrent_instantiations`.
+    instantiation_cap: Arc<Semaphore>,
 
     /// Outbox state shared by all actors of a (tenant, namespace) scope; injected into every
     /// instance's host functions.
     outbox_scopes: Arc<crate::outbox_scopes::OutboxScopes>,
+
+    /// Host linkers shared by every instance (see `HostLinkers`).
+    linkers: Arc<crate::instance::HostLinkers>,
 }
 
 impl std::fmt::Debug for WasmRuntime {
@@ -224,55 +215,26 @@ impl WasmRuntime {
             // AOT compilation happens during module loading
         }
 
-        // Enable instance pooling for warm starts
-        // DISABLED: Pooling allocator to remove Wasmtime's concurrent limit of 10.
-        // With per-actor reinstantiation locks serializing re-instantiations per actor,
-        // we don't need pooling's memory management benefits, and disabling it removes
-        // the hard concurrent limit that was causing "maximum concurrent limit of 10
-        // for memory stripe 0 reached" errors.
-        //
-        // Note: This may have performance implications (no pre-allocated memory pools),
-        // but it allows unlimited concurrent instantiations as long as per-actor locks
-        // serialize re-instantiations per actor.
-        //
-        // TODO: Make this configurable via WasmConfig if needed for performance tuning.
-        // EXPLICITLY set OnDemand allocation strategy to ensure pooling is disabled.
-        // Wasmtime defaults to OnDemand, but we set it explicitly to be certain.
-        // OnDemand has no concurrent limit, allowing unlimited concurrent instantiations.
-        wasmtime_config.allocation_strategy(wasmtime::InstanceAllocationStrategy::OnDemand);
-
-        // Pooling is disabled - the condition below never executes
-        #[allow(clippy::overly_complex_bool_expr)]
-        if config.enable_pooling && false {
-            let mut pooling = wasmtime::PoolingAllocationConfig::default();
-            pooling.max_memory_size(config.limits.max_memory_bytes as usize);
-            pooling.total_memories(config.limits.max_pooled_instances);
-
-            // Note: Wasmtime's PoolingAllocationConfig doesn't expose InstanceLimits directly
-            // in the public API. The concurrent limit is managed internally by Wasmtime.
-            // We handle concurrency at the application level using per-actor re-instantiation
-            // locks (Semaphore) to serialize re-instantiations per actor, preventing concurrent
-            // re-instantiations that hit Wasmtime's internal memory stripe concurrent limit.
-
-            wasmtime_config
-                .allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pooling));
-        }
-
+        // On-demand allocation: the pooling allocator's memory-stripe limit would cap concurrent
+        // actors. Spawn bursts are bounded by `max_concurrent_instantiations` instead.
         let engine = Engine::new(&wasmtime_config)
             .map_err(|e| WasmError::CompilationError(e.to_string()))?;
 
-        #[cfg(feature = "component-model")]
-        // Global reinstantiation semaphore not needed when pooling is disabled.
-        // With pooling disabled, Wasmtime has no concurrent limit, and per-actor locks
-        // are sufficient to serialize re-instantiations per actor.
-        let global_reinstantiation_semaphore = None;
+        let instantiation_cap = Arc::new(Semaphore::new(
+            config
+                .max_concurrent_instantiations
+                .unwrap_or(crate::DEFAULT_MAX_CONCURRENT_INSTANTIATIONS)
+                .max(1) as usize,
+        ));
+
+        let linkers = Arc::new(crate::instance::HostLinkers::new(&engine)?);
 
         Ok(Self {
             engine,
+            linkers,
             module_cache: Arc::new(RwLock::new(crate::module_cache::ModuleCache::default())),
             compile_gates: Arc::default(),
-            #[cfg(feature = "component-model")]
-            global_reinstantiation_semaphore,
+            instantiation_cap,
             outbox_scopes: Arc::default(),
         })
     }
@@ -532,9 +494,12 @@ impl WasmRuntime {
         cache.clear();
     }
 
+    /// Host linkers to pass to `WasmInstance::new`.
+    pub fn linkers(&self) -> &Arc<crate::instance::HostLinkers> {
+        &self.linkers
+    }
+
     /// Get reference to wasmtime Engine
-    ///
-    /// Used by WasmInstance for creating stores
     pub fn engine(&self) -> &Engine {
         &self.engine
     }
@@ -557,6 +522,7 @@ impl WasmRuntime {
     ///
     /// # Errors
     /// Returns error if instantiation fails
+    // Why: mirrors `WasmInstance::new`, which takes each injected service separately.
     #[allow(clippy::too_many_arguments)]
     pub async fn instantiate(
         &self,
@@ -565,7 +531,7 @@ impl WasmRuntime {
         initial_state: &[u8],
         config: crate::WasmConfig,
         channel_service: Option<std::sync::Arc<dyn plexspaces_actor::ChannelService>>,
-        message_sender: Option<std::sync::Arc<dyn crate::MessageSender>>,
+        message_sender: Option<std::sync::Arc<dyn crate::GuestMessageSender>>,
         tuplespace_provider: Option<std::sync::Arc<dyn plexspaces_actor::TupleSpaceProvider>>,
         keyvalue_store: Option<std::sync::Arc<dyn plexspaces_common::KeyValueStore>>,
         process_group_registry: Option<
@@ -576,31 +542,18 @@ impl WasmRuntime {
             std::sync::Arc<dyn plexspaces_actor::actor_context::ObjectRegistry>,
         >,
         journal_storage: Option<std::sync::Arc<dyn plexspaces_journaling::JournalStorage>>,
-        blob_service: Option<std::sync::Arc<plexspaces_blob::BlobService>>,
+        blob_service: Option<std::sync::Arc<dyn plexspaces_common::blob::BlobServiceTrait>>,
         elastic_pool_service: Option<std::sync::Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>>,
         outbound_http_client: Option<std::sync::Arc<dyn plexspaces_actor::OutboundHttpClient>>,
     ) -> WasmResult<crate::WasmInstance> {
-        let _global_permit = if let Some(ref sem) = self.global_reinstantiation_semaphore {
-            Some(sem.clone().acquire_owned().await.map_err(|_| {
-                WasmError::ActorFunctionError(format!(
-                    "Concurrent instantiation limit reached (max_concurrent_instantiations={}). \
-                            Reduce load or increase WasmConfig.max_concurrent_instantiations. \
-                            Global instantiation semaphore closed.",
-                    sem.available_permits()
-                ))
-            })?)
-        } else {
-            None
-        };
-
         let limits = store_limits(&config.limits);
 
         crate::WasmInstance::new(
-            &self.engine,
+            &self.linkers,
             module,
             actor_id,
             initial_state,
-            config.allowed_service_links,
+            config.grant,
             limits,
             config.limits.max_fuel,
             channel_service,
@@ -615,10 +568,7 @@ impl WasmRuntime {
             elastic_pool_service,
             outbound_http_client,
             config.durability_enabled,
-            #[cfg(feature = "component-model")]
-            self.global_reinstantiation_semaphore.clone(),
-            #[cfg(not(feature = "component-model"))]
-            None,
+            Some(self.instantiation_cap.clone()),
             config.shared_timer_pool,
             config.tenant_id,
             config.default_namespace,
@@ -779,25 +729,13 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
         journal_storage: Option<std::sync::Arc<dyn plexspaces_service_traits::JournalStorage>>,
         blob_service: Option<std::sync::Arc<dyn plexspaces_actor::BlobServiceTrait>>,
         outbound_http_client: Option<std::sync::Arc<dyn plexspaces_actor::OutboundHttpClient>>,
+        elastic_pool_service: Option<
+            std::sync::Arc<dyn plexspaces_service_traits::elastic_pool::ElasticPoolService>,
+        >,
     ) -> Result<
         std::sync::Arc<dyn std::any::Any + Send + Sync>,
         Box<dyn std::error::Error + Send + Sync>,
     > {
-        // Gate all Wasmtime instantiations (initial + re-) so we stay under the memory-stripe limit.
-        // Without this, initial activations (e.g. 10 virtual actors) + re-instantiations can exceed 10 concurrent.
-        let _global_permit = if let Some(ref sem) = self.global_reinstantiation_semaphore {
-            Some(sem.clone().acquire_owned().await.map_err(|_| {
-                Box::new(WasmError::ActorFunctionError(format!(
-                    "Concurrent instantiation limit reached (max_concurrent_instantiations={}). \
-                                Reduce load or increase WasmConfig.max_concurrent_instantiations. \
-                                Global instantiation semaphore closed.",
-                    sem.available_permits()
-                ))) as Box<dyn std::error::Error + Send + Sync>
-            })?)
-        } else {
-            None
-        };
-
         // Downcast module from Arc<dyn Any> to WasmModule
         let wasm_module = crate::wasm_runtime_helpers::extract_wasm_module(module)?;
 
@@ -807,10 +745,6 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
             .map(|c| (*c).clone())
             .unwrap_or_default();
 
-        // TODO(instance-pool): When wasm_config.use_instance_pool is true, get or create per-module
-        // InstancePool and checkout instead of WasmInstance::new. Requires binding actor_id and
-        // services on checkout. See PROJECT_TRACKER.md and instance_pool.rs.
-
         let limits = store_limits(&wasm_config.limits);
 
         // Downcast process_group_registry if provided
@@ -819,27 +753,18 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
                 .ok()
         });
 
-        // Downcast message_sender from Arc<dyn Any> to Arc<dyn MessageSender>
-        // The caller passes Arc<dyn wasm_runtime::MessageSender> wrapped in Arc<dyn Any>
-        let wasm_message_sender: Option<std::sync::Arc<dyn crate::MessageSender>> =
+        // Downcast message_sender from Arc<dyn Any> to Arc<dyn GuestMessageSender>
+        // The caller passes Arc<dyn wasm_runtime::GuestMessageSender> wrapped in Arc<dyn Any>
+        let wasm_message_sender: Option<std::sync::Arc<dyn crate::GuestMessageSender>> =
             message_sender.and_then(|ms| {
-                let result = ms.downcast::<std::sync::Arc<dyn crate::MessageSender>>()
+                let result = ms.downcast::<std::sync::Arc<dyn crate::GuestMessageSender>>()
                     .ok()
                     .map(|inner| (*inner).clone());
                 if result.is_none() {
-                    tracing::warn!("Failed to downcast MessageSender from Arc<dyn Any> - host.ask() will not work");
+                    tracing::warn!("Failed to downcast GuestMessageSender from Arc<dyn Any> - host.ask() will not work");
                 }
                 result
             });
-
-        // TODO(wasm-runtime pass): replace this `Any` downcast. The hosts call BlobService methods
-        // that BlobServiceTrait lacks (upload with group/kind params, ListFilters, by-name ops);
-        // widen the trait and hand the hosts `Arc<dyn BlobServiceTrait>` so no downcast is needed.
-        // Convert BlobServiceTrait to concrete BlobService via as_any + downcast
-        let concrete_blob_service: Option<std::sync::Arc<plexspaces_blob::BlobService>> =
-            blob_service
-                .map(|bs| bs.as_any())
-                .and_then(|any| any.downcast::<plexspaces_blob::BlobService>().ok());
 
         // Parse actor_id string to ActorId at the boundary
         let parsed_actor_id =
@@ -852,11 +777,11 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
 
         // Create the instance using WasmInstance::new
         let instance = crate::WasmInstance::new(
-            &self.engine,
+            &self.linkers,
             (*wasm_module).clone(),
             parsed_actor_id,
             initial_state,
-            wasm_config.allowed_service_links,
+            wasm_config.grant,
             limits,
             wasm_config.limits.max_fuel,
             channel_service,
@@ -867,14 +792,11 @@ impl plexspaces_actor::WasmRuntimeTrait for WasmRuntime {
             lock_manager,
             object_registry,
             journal_storage,
-            concrete_blob_service,
-            None, // elastic_pool_service - caller can add via create_instance when using pool
+            blob_service,
+            elastic_pool_service,
             outbound_http_client,
             wasm_config.durability_enabled,
-            #[cfg(feature = "component-model")]
-            self.global_reinstantiation_semaphore.clone(),
-            #[cfg(not(feature = "component-model"))]
-            None,
+            Some(self.instantiation_cap.clone()),
             wasm_config.shared_timer_pool,
             wasm_config.tenant_id,
             wasm_config.default_namespace,
@@ -927,9 +849,7 @@ mod tests {
                 max_fuel: 1_000_000,
                 max_execution_time: None,
                 max_table_elements: 10_000,
-                max_pooled_instances: 10,
             },
-            enable_pooling: false,
             enable_aot: false,
             ..Default::default()
         };
@@ -1042,8 +962,10 @@ mod tests {
         // Valid magic, invalid body: passes the header check and fails in the compiler.
         let broken = b"\0asm\x01\0\0\0\xff\xff";
 
-        assert!(runtime.load_module("broken", "1.0.0", broken).await.is_err());
-        assert!(runtime.load_module("broken", "1.0.0", broken).await.is_err());
+        for _ in 0..2 {
+            let failure = runtime.load_module("broken", "1.0.0", broken).await;
+            assert!(matches!(failure, Err(WasmError::CompilationError(_))), "{failure:?}");
+        }
 
         assert!(runtime.compile_gates.lock().unwrap().is_empty());
     }
@@ -1102,8 +1024,6 @@ mod tests {
         let result = runtime
             .load_module_verified("test", "1.0.0", SIMPLE_WASM, wrong_hash)
             .await;
-
-        assert!(result.is_err(), "Verification should fail with wrong hash");
 
         match result {
             Err(WasmError::HashMismatch { expected, actual }) => {
@@ -1208,14 +1128,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_instantiation_cap_comes_from_the_config() {
+        let default = WasmRuntime::new().await.unwrap();
+        let capped = WasmRuntime::with_config(WasmConfig {
+            max_concurrent_instantiations: Some(3),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let permits = |r: &WasmRuntime| {
+            r.instantiation_cap.available_permits()
+        };
+        assert_eq!(permits(&default), crate::DEFAULT_MAX_CONCURRENT_INSTANTIATIONS as usize);
+        assert_eq!(permits(&capped), 3);
+    }
+
+    #[tokio::test]
+    async fn instantiation_waits_for_a_permit_when_the_cap_is_reached() {
+        use futures::FutureExt;
+        let runtime = WasmRuntime::with_config(WasmConfig {
+            max_concurrent_instantiations: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let module = runtime.load_module("cap", "1.0.0", SIMPLE_WASM).await.unwrap();
+        let config = WasmConfig { tenant_id: "tenant".into(), ..Default::default() };
+        let held = runtime
+            .instantiation_cap
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let spawn = || {
+            runtime.instantiate(
+                module.clone(),
+                plexspaces_actor::ActorId::new("a", "wasm", "ns", "node").unwrap(),
+                &[],
+                config.clone(),
+                None, None, None, None, None, None, None, None, None, None, None,
+            )
+        };
+
+        assert!(spawn().now_or_never().is_none(), "no permit: must wait");
+        drop(held);
+        assert!(spawn().await.is_ok(), "permit free: instantiates");
+    }
+
+    #[tokio::test]
     async fn test_load_invalid_wasm_fails() {
         let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
 
         let invalid_wasm = b"not valid wasm";
 
         let result = runtime.load_module("invalid", "1.0.0", invalid_wasm).await;
-
-        assert!(result.is_err(), "Loading invalid WASM should fail");
 
         match result {
             Err(WasmError::CompilationError(_)) => { /* Expected */ }

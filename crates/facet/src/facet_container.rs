@@ -90,6 +90,22 @@ fn record_intercept(phase: InterceptPhase, outcome: &'static str) {
     .increment(1);
 }
 
+/// Counts and logs a facet that returned an `InterceptResult` its stage cannot honour, and
+/// returns it as an error so the mistake is visible instead of silently ignored.
+fn misused_result(phase: InterceptPhase, facet_type: &str, method: &str) -> FacetError {
+    record_intercept(phase, "error");
+    tracing::warn!(
+        facet_type,
+        method,
+        phase = phase.as_str(),
+        "Facet returned an intercept result its stage cannot use"
+    );
+    FacetError::InterceptionFailed(format!(
+        "facet {facet_type} returned an intercept result invalid for the {} stage",
+        phase.as_str()
+    ))
+}
+
 /// Container for facets attached to an actor
 ///
 /// `facets` and `facet_types` are parallel vectors in priority order (highest first), so
@@ -176,6 +192,10 @@ impl FacetContainer {
         // Inject tenant_id/namespace into every facet's config so they can build
         // a properly-scoped RequestContext without hard-coding actor_id as tenant.
         if let Some(config_obj) = config.as_object_mut() {
+            // The scope comes only from the actor: a value in the facet's own config (an
+            // application spec) must not name another tenant.
+            config_obj.remove("_tenant_id");
+            config_obj.remove("_namespace");
             if let Some(tid) = tenant_id {
                 config_obj.insert("_tenant_id".to_string(), Value::String(tid));
             }
@@ -253,6 +273,9 @@ impl FacetContainer {
     /// - `CallActor`: call the actor with the original args (nothing was copied)
     /// - `CallActorWithArgs(args)`: call the actor with args a facet replaced
     /// - `ShortCircuit(result)`: don't call the actor, return this result directly
+    /// - `Reject { facet, rejection }`: don't call the actor; the named facet refused
+    ///
+    /// A facet returning `ReplaceResult` here is an `InterceptionFailed` error.
     #[instrument(level = "trace", name = "facet.intercept_before", skip_all, fields(method = %method))]
     pub async fn intercept_before(
         &self,
@@ -285,7 +308,16 @@ impl FacetContainer {
                     }
                     return Ok(BeforeInterceptOutcome::ShortCircuit(result));
                 }
-                Ok(InterceptResult::ReplaceResult(_)) => {}
+                Ok(InterceptResult::Reject(rejection)) => {
+                    record_intercept(InterceptPhase::Before, "reject");
+                    return Ok(BeforeInterceptOutcome::Reject {
+                        facet: facet.facet_type().to_string(),
+                        rejection,
+                    });
+                }
+                Ok(InterceptResult::ReplaceResult(_)) => {
+                    return Err(misused_result(InterceptPhase::Before, facet.facet_type(), method));
+                }
             }
         }
 
@@ -327,7 +359,14 @@ impl FacetContainer {
                 Ok(InterceptResult::ReplaceResult(new_result)) => {
                     current_result = Cow::Owned(new_result);
                 }
-                Ok(_) => {}
+                Ok(InterceptResult::Continue) => {}
+                Ok(
+                    InterceptResult::ReplaceArgs(_)
+                    | InterceptResult::ShortCircuit(_)
+                    | InterceptResult::Reject(_),
+                ) => {
+                    return Err(misused_result(InterceptPhase::After, facet.facet_type(), method));
+                }
             }
         }
 

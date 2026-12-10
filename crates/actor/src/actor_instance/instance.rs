@@ -97,7 +97,7 @@ impl ActorInstance {
         mut context: ActorContext,
     ) -> Self {
         let (mailbox, mailbox_receiver) = mailbox_pair;
-        context.self_ref = Some(crate::ServiceTraitsActorRef { id: id.clone() });
+        context.self_ref = Some(crate::SpawnedActorRef { id: id.clone() });
 
         Self {
             id: Arc::new(id),
@@ -121,7 +121,7 @@ impl ActorInstance {
     /// its context (resolved tenant/namespace and the adopting factory's locator). Only valid
     /// before `start()`; facets must be attached afterwards because they read both.
     pub(crate) fn rebind(mut self, id: ActorId, mut context: ActorContext) -> Self {
-        context.self_ref = Some(crate::ServiceTraitsActorRef { id: id.clone() });
+        context.self_ref = Some(crate::SpawnedActorRef { id: id.clone() });
         self.id = Arc::new(id);
         self.context = Arc::new(context);
         self
@@ -229,11 +229,15 @@ impl ActorInstance {
     ///
     /// Call only after `start()` succeeded, so the registered sender carries a runtime handle
     /// with the live message loop attached.
+    ///
+    /// # Errors
+    /// The registry refuses a new actor over the tenant's cap (`LimitReached`). The actor is
+    /// stopped here, so no caller can leave a refused actor running.
     pub async fn register_started(
         &self,
         registry: &Arc<crate::ActorRegistry>,
         visibility: plexspaces_proto::actor::v1::ActorVisibility,
-    ) {
+    ) -> Result<(), crate::ActorRegistryError> {
         use crate::{ActorRef, MessageSender, RequestContext, RequestContextExt};
 
         // tenant-source: the actor's own tenant and namespace; it registers itself.
@@ -250,7 +254,7 @@ impl ActorInstance {
 
         // The registry indexes by the declared actor type of the canonical identity; the runtime
         // behavior kind (GenServer, Workflow, ...) is a separate attribute.
-        registry
+        let registered = registry
             .register_actor(
                 &ctx,
                 ActorRegistrationParams {
@@ -263,6 +267,10 @@ impl ActorInstance {
                 },
             )
             .await;
+        if registered.is_err() {
+            self.runtime_handle().shutdown().await;
+        }
+        registered
     }
 
     /// Locks the behavior stack, tolerating poisoning (the stack holds no invariant a panic

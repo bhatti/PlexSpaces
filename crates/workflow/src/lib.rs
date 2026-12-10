@@ -34,10 +34,10 @@
 //! - **The node-level runner**: [`WorkflowRunner`] owns the executions one node runs: it starts
 //!   them owned and detached, takes over the stale ones of dead nodes (supervisor), cancels, and
 //!   on shutdown aborts and joins its runs before it releases the node's ownership
-//! - **Workflow actors**: [`WorkflowActor`] hosts executions behind actor messages (start and
-//!   cancel go through the runner); a spawner
-//!   may give the actor a `DurabilityFacet` for the actor's own state, which this crate does
-//!   not require or inspect
+//! - **The control actor**: [`WorkflowControlActor`] is the control plane for actors and WASM
+//!   guests: it starts, queries, cancels, signals and resumes executions of ITS OWN tenant and
+//!   namespace on request (start, cancel and resume go through the runner), see
+//!   "Workflow control actor" below
 //! - **Step Functions Patterns**: Map/reduce, parallel execution, conditional logic, retries
 //!   (compensation with `on_error` handlers is not implemented)
 //!
@@ -49,7 +49,7 @@
 //! │                                                         │
 //! │  ┌──────────────────┐        ┌──────────────────┐      │
 //! │  │ gRPC Service     │───────►│ WorkflowExecutor │      │
-//! │  │ (plexspaces-     │        │ / WorkflowActor  │      │
+//! │  │ (plexspaces-     │        │ / ControlActor   │      │
 //! │  │  services)       │        └────────┬─────────┘      │
 //! │  └──────────────────┘                 │                 │
 //! │                                       ▼                 │
@@ -69,13 +69,18 @@
 //!
 //! ## Key Components
 //! - [`WorkflowExecutor`]: runs the steps of a definition and records their history
-//! - [`WorkflowActor`]: actor that hosts a workflow execution
+//! - [`StepDispatcher`]: runs one attempt of a task step; [`ActorStepDispatcher`] sends a `call`
+//!   to the actor named in the step's [`TaskStepConfig`] (`actor`, `method`, `timeout_ms`) in the
+//!   execution's tenant and namespace. `simulated::SimulatedStepDispatcher` (feature
+//!   `test-support`) runs `action` steps for tests
+//! - [`WorkflowControlActor`]: actor that controls executions by JSON `call` messages;
+//!   [`control_json`] is the proto3 JSON codec of its request and reply
 //! - [`WorkflowStorage`]: the single storage contract; consumers hold an
 //!   `Arc<dyn WorkflowStorage>`
 //! - [`storage`]: its two implementations, SQL (SQLite/PostgreSQL) and DynamoDB
 //!   (`ddb-backend`), plus the backend-neutral definition helpers. Which backend a node uses
-//!   will be chosen by configuration (a factory in this crate, a later step); until then SQL is
-//!   the only backend configuration selects
+//!   is chosen by configuration (`create_workflow_storage_from_runtime`, module
+//!   `storage::factory`); SQL is the only backend configuration selects today
 //!
 //! The gRPC `WorkflowService` is in `plexspaces-services` (`workflow_service`); it extracts the
 //! caller's tenant and namespace and calls this crate with that `RequestContext`.
@@ -123,14 +128,18 @@
 //!     make_workflow_definition("credit-approval", "Credit Approval", "1.0", vec![]);
 //! storage.save_definition(&ctx, &definition).await?;
 //!
-//! let execution_id = WorkflowExecutor::start_execution(
-//!     &storage,
-//!     &ctx,
-//!     "credit-approval",
-//!     "1.0",
-//!     json!({"applicant_id": "APP-123", "loan_amount": 50000}),
-//! )
-//! .await?;
+//! // The dispatcher runs task steps; `ActorStepDispatcher` calls an actor, see `dispatch`.
+//! # let actor_service: std::sync::Arc<dyn plexspaces_actor::ActorService> = unimplemented!();
+//! let dispatcher = std::sync::Arc::new(ActorStepDispatcher::new(actor_service));
+//! let executor = WorkflowExecutor::new(storage.clone(), dispatcher);
+//! let execution_id = executor
+//!     .start_execution(
+//!         &ctx,
+//!         "credit-approval",
+//!         "1.0",
+//!         json!({"applicant_id": "APP-123", "loan_amount": 50000}),
+//!     )
+//!     .await?;
 //!
 //! let execution = storage.get_execution(&ctx, &execution_id).await?;
 //! println!("Status: {:?}", execution.execution_status());
@@ -183,7 +192,7 @@
 //!
 //! ### Simplicity
 //! The executor is a library over the storage - no separate workflow engine process:
-//! - Reuses the actor infrastructure when an execution is hosted by a `WorkflowActor`
+//! - Reuses the actor infrastructure: the control plane is an ordinary actor
 //! - Recovery is a storage operation: `list_stale_executions` nominates executions whose owner
 //!   stopped heartbeating and `claim_stale_execution` takes one over atomically; a node that
 //!   shuts down gracefully calls `release_ownership` so that its executions count as stale at
@@ -211,6 +220,34 @@
 //! Not implemented: a step stores an `on_error` field, but no compensation step runs when a
 //! step fails; the execution is marked failed.
 //!
+//! ### Workflow control actor
+//! Use cases: an actor orchestrates a pipeline by starting and awaiting executions; a WASM
+//! guest (Go, Python, TypeScript) drives workflows with `ask`, without gRPC; a supervisor
+//! restarts the control actor like any actor, and the executions it started live in the node's
+//! runner, so a restart loses none of them.
+//!
+//! The actor works in the tenant and namespace it was spawned in
+//! ([`spawn_workflow_control`] takes the `RequestContext` and the node's runner); a request has
+//! no scope field and one that names a scope is refused, so a caller can never reach another
+//! tenant. Send a `call` whose JSON payload is the proto3 JSON of `WorkflowControlRequest`;
+//! the reply is a `call` message with the proto3 JSON of `WorkflowControlReply`. Any failure,
+//! a malformed payload included, is a `failure` reply with the typed `WorkflowError` code
+//! (`WORKFLOW_ERROR_STORAGE`, `_SERIALIZATION`, `_NOT_FOUND`, `_INVALID_DEFINITION`,
+//! `_EXECUTION`, `_CONCURRENT_UPDATE`, `_PERMISSION_DENIED`, `_SHUTTING_DOWN`, `_AT_CAPACITY`,
+//! `_STORAGE_UNAVAILABLE`).
+//! ```text
+//! request: {"start": {"definitionId": "order", "definitionVersion": "1.0", "input": {"n": 7}}}
+//! reply:   {"started": {"executionId": "01JXYZ..."}}
+//! request: {"query": {"executionId": "01JXYZ..."}}
+//! reply:   {"status": {"status": "EXECUTION_STATUS_COMPLETED", "output": {"ok": true}}}
+//! request: {"query": {"executionId": "unknown"}}
+//! reply:   {"failure": {"code": "WORKFLOW_ERROR_NOT_FOUND", "message": "Not found: ..."}}
+//! ```
+//! The other operations are `cancel`, `resume` (`{"executionId": ...}`) and `signal`
+//! (`{"executionId", "signalName", "payload"}`); they reply `{"cancelled": {}}`,
+//! `{"resumed": {}}` and `{"signalSent": {}}`. `start` and `resume` return while the execution
+//! runs: query it for the result.
+//!
 //! ### Signals and Queries
 //! - Send signals to running workflows (external events)
 //! - Query workflow state without side effects
@@ -226,8 +263,9 @@
 //! ```
 //!
 //! ## Known Limitations
-//! - Task steps are run by a built-in simulator driven by the step's `action` config; invoking
-//!   actors from a task step is not implemented
+//! - A task step calls one actor method with the step input and uses the reply as its output;
+//!   the handler must drop a redelivery that carries the same `idempotency_key` (delivery is
+//!   at-least-once)
 //! - A signal step without `timeout_ms` waits until the execution future is dropped
 //! - A parallel step starts all its branches at once and a map step `max_concurrency` items
 //!   (default [`DEFAULT_MAP_CONCURRENCY`]); a step may have at most [`MAX_STEP_WIDTH`] branches
@@ -241,10 +279,14 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+pub mod control_json;
+pub mod dispatch;
 pub mod executor;
 pub mod heartbeat;
 mod resume;
 pub mod runner;
+#[cfg(any(test, feature = "test-support"))]
+pub mod simulated;
 pub mod storage;
 pub mod workflow_ref;
 
@@ -254,7 +296,11 @@ pub mod types;
 pub mod workflow_actor;
 
 // Re-exports for convenience
-pub use executor::WorkflowExecutor;
+pub use dispatch::{
+    ActorStepDispatcher, StepCall, StepDispatchError, StepDispatcher, TaskStepConfig,
+    TaskStepConfigExt,
+};
+pub use executor::{FanOutLimits, WorkflowExecutor};
 pub use heartbeat::{
     ExecutionHeartbeat, DEFAULT_HEARTBEAT_INTERVAL, MAX_HEARTBEAT_INTERVAL, MIN_HEARTBEAT_INTERVAL,
 };
@@ -264,7 +310,7 @@ pub use plexspaces_common::{Clock, ManualClock, SystemClock};
 pub use plexspaces_common::paging::Page;
 pub use runner::{
     ClaimResult, RunOutcome, RunnerConfig, RunnerError, RunnerHealth, RunnerMetrics, RunnerStatus,
-    ScanResult, ScanSummary, StopReport, WorkflowRunner,
+    ScanResult, ScanSummary, RunnerStopReport, WorkflowRunner,
 };
 pub use storage::definition_codec::{
     make_step, make_workflow_definition, step_config_value, step_next, step_type,
@@ -273,13 +319,13 @@ pub use storage::definition_codec::{
 pub use storage::factory::{
     create_workflow_storage_from_runtime, open_backend, resolve_backend, WorkflowBackend,
 };
-pub use storage::{ClaimDecision, PageRequest, RecoveryScope, SqlWorkflowStorage, WorkflowStorage};
+pub use storage::{ClaimDecision, CursorPageRequest, RecoveryScope, SqlWorkflowStorage, WorkflowStorage};
 pub use types::{
     ExecutionStatus, ExecutionStatusExt, RetryPolicy, Step, StepExecution, StepExecutionExt,
     StepStatus, StepStatusExt, StepType, WorkflowDefinition, WorkflowError, WorkflowErrorProto,
     WorkflowExecution, WorkflowExecutionExt, WorkflowExecutionOutputExt,
 };
-pub use workflow_actor::{WorkflowActor, WorkflowMessage, WorkflowResponse};
+pub use workflow_actor::WorkflowControlActor;
 
 // Re-export WorkflowRef from actor crate (canonical location for all typed refs)
 pub use plexspaces_actor::{
@@ -287,4 +333,4 @@ pub use plexspaces_actor::{
 };
 
 // Keep spawn_workflow here as it has workflow-specific logic
-pub use workflow_ref::spawn_workflow;
+pub use workflow_ref::{spawn_workflow, spawn_workflow_control};

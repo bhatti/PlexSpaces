@@ -31,7 +31,7 @@ use plexspaces_proto::actor::v1::{
     SendMessageRequest,
 };
 use plexspaces_proto::common::v1::Message;
-use plexspaces_actor::{InitializableServiceLocator, MessageSender};
+use plexspaces_actor::{MessageSender};
 use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox};
 use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::actor::v1::{NodePlacement, NodePlacementStrategy};
@@ -190,14 +190,6 @@ async fn create_test_actor_service_with_auth(
         // this process cannot switch authentication off under this one.
         service_locator_impl.freeze_auth_disabled(false).unwrap();
     }
-    // Unless the test needs authentication, disable it so tests can call gRPC methods without JWT
-    service_locator_impl
-        .register_security_config(plexspaces_proto::node::v1::SecurityConfig {
-            disable_auth: !auth_enabled,
-            oidc: None,
-            ..Default::default()
-        })
-        .await;
     // Initialize services first — this registers GrpcConnectionManager and other
     // services.  The idempotency guard in initialize_services triggers on
     // actor_registry being present, so we must NOT register actor_registry before
@@ -225,6 +217,15 @@ async fn create_test_actor_service_with_auth(
             }),
             ..Default::default()
         }))
+        .await;
+    // Unless the test needs authentication, disable it so tests can call gRPC methods without JWT.
+    // Registered after `initialize_services`, whose runtime config would replace it.
+    service_locator_impl
+        .register_security_config(plexspaces_proto::node::v1::SecurityConfig {
+            disable_auth: !auth_enabled,
+            oidc: None,
+            ..Default::default()
+        })
         .await;
     // Override actor_registry with the test-specific one (which has test actors).
     // VirtualActorManager must always be present in the actor-registry; set it here.
@@ -308,7 +309,7 @@ async fn register_test_actor_in_tenant(
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 }
 
 fn test_actor_id(name: &str, actor_type: &str, namespace: &str, node_id: &str) -> ActorId {
@@ -373,6 +374,7 @@ async fn test_resolve_shard_group_target_nodes_from_registry_ignores_node_ids() 
         .service_locator
         .register_node_registry(mock_registry)
         .await;
+    assign_cluster(&service, "heat").await;
 
     let placement = NodePlacement {
         strategy: NodePlacementStrategy::NodePlacementStrategyFromRegistry as i32,
@@ -444,6 +446,85 @@ async fn test_resolve_shard_group_target_nodes_from_registry_defaults_to_local_c
     assert_eq!(target_nodes, vec!["node1".to_string(), "node2".to_string()]);
 }
 
+fn node_in_cluster(node_id: &str, cluster: &str) -> NodeRegistration {
+    NodeRegistration {
+        node_id: node_id.to_string(),
+        node_address: format!("127.0.0.1:{}", 9000 + node_id.len()),
+        capabilities: HashMap::from([("cluster".to_string(), cluster.to_string())]),
+        ..Default::default()
+    }
+}
+
+fn registry_placement(cluster: &str) -> NodePlacement {
+    NodePlacement {
+        strategy: NodePlacementStrategy::NodePlacementStrategyFromRegistry as i32,
+        cluster: cluster.to_string(),
+        ..Default::default()
+    }
+}
+
+async fn assign_cluster(service: &ActorServiceImpl, cluster_name: &str) {
+    service
+        .service_locator
+        .register_node_config(plexspaces_proto::node::v1::NodeConfig {
+            id: "node1".to_string(),
+            cluster_name: cluster_name.to_string(),
+            ..Default::default()
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_registry_placement_stays_in_the_cluster_of_this_node() {
+    let service = create_test_actor_service_impl_with_node_registry(vec![
+        node_in_cluster("node1", "heat"),
+        node_in_cluster("node2", "heat"),
+        node_in_cluster("node3", "other"),
+    ])
+    .await;
+    let ctx = RequestContext::new_without_auth(String::new(), String::new());
+    let resolve = |cluster: &str| {
+        let placement = registry_placement(cluster);
+        let service = &service;
+        let ctx = &ctx;
+        async move { service.resolve_shard_group_target_nodes(ctx, Some(&placement), "node1").await }
+    };
+
+    // A node that belongs to no cluster has none to name.
+    resolve("heat").await.expect_err("this node has no cluster");
+
+    assign_cluster(&service, "heat").await;
+    assert_eq!(resolve("heat").await.unwrap(), ["node1", "node2"]);
+    assert_eq!(resolve("").await.unwrap(), ["node1", "node2"]);
+    let refused = resolve("other").await.expect_err("another cluster is refused");
+    assert!(!refused.to_string().contains("node3"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_registry_placement_over_a_cluster_beyond_the_bound_is_refused_not_truncated() {
+    use crate::actor_service::partition::create::MAX_PLACEMENT_NODE_IDS;
+    let nodes_in_cluster = |count: usize| {
+        (0..count).map(|i| node_in_cluster(&format!("n{i}"), "heat")).collect::<Vec<_>>()
+    };
+    let ctx = RequestContext::new_without_auth(String::new(), String::new());
+
+    let at_the_bound = create_test_actor_service_impl_with_node_registry(nodes_in_cluster(MAX_PLACEMENT_NODE_IDS)).await;
+    assign_cluster(&at_the_bound, "heat").await;
+    let targets = at_the_bound
+        .resolve_shard_group_target_nodes(&ctx, Some(&registry_placement("")), "node1")
+        .await
+        .unwrap();
+    assert_eq!(targets.len(), MAX_PLACEMENT_NODE_IDS);
+
+    let beyond = create_test_actor_service_impl_with_node_registry(nodes_in_cluster(MAX_PLACEMENT_NODE_IDS + 1)).await;
+    assign_cluster(&beyond, "heat").await;
+    let refused = beyond
+        .resolve_shard_group_target_nodes(&ctx, Some(&registry_placement("")), "node1")
+        .await
+        .expect_err("a cluster beyond the bound is not placed on a prefix");
+    assert!(refused.to_string().contains("more than"), "{refused}");
+}
+
 #[tokio::test]
 async fn test_resolve_shard_group_target_nodes_from_registry_errors_when_empty() {
     let actor_registry = create_test_registry("node1").await;
@@ -471,9 +552,9 @@ async fn test_resolve_shard_group_target_nodes_from_registry_errors_when_empty()
         .await
         .expect_err("empty registry placement should fail");
 
-    assert!(error
-        .to_string()
-        .contains("Placement produced no target nodes for shard group creation"));
+    let status = error.downcast::<tonic::Status>().expect("a Status");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(status.message(), crate::actor_service::partition::create::NO_TARGET_NODES);
 }
 
 #[tokio::test]
@@ -488,7 +569,7 @@ async fn test_register_and_unregister_local_actor() {
             .await
             .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
-    let _actor_ref = plexspaces_service_traits::ActorRef::new(actor_id.clone()).unwrap();
+    let _actor_ref = plexspaces_service_traits::SpawnedActorRef::new(actor_id.clone()).unwrap();
 
     // ACT: Register actor
     register_test_actor(
@@ -544,8 +625,14 @@ async fn test_parse_actor_id() {
     assert_eq!(actor_id.node_id(), "node1");
     assert_eq!(actor_id.to_string(), "counter//worker::default@node1");
 
-    assert!(ActorId::from_canonical("counter@node1").is_err());
-    assert!(ActorId::from_canonical("invalid_no_node_separator").is_err());
+    assert_eq!(
+        ActorId::from_canonical("counter@node1").unwrap_err().to_string(),
+        "Invalid canonical format: missing // in 'counter@node1'"
+    );
+    assert_eq!(
+        ActorId::from_canonical("invalid_no_node_separator").unwrap_err().to_string(),
+        "Invalid canonical format: missing @ in 'invalid_no_node_separator'"
+    );
 }
 
 #[tokio::test]
@@ -812,7 +899,6 @@ async fn test_route_message_invalid_actor_id() {
         .await;
 
     // ASSERT: Should fail because the actor ID is not canonical
-    assert!(result.is_err());
     let err = result.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("Invalid actor ID"));
@@ -830,7 +916,7 @@ async fn test_route_message_local_routing() {
             .await
             .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
-    let _actor_ref = plexspaces_service_traits::ActorRef::new(actor_id.clone()).unwrap();
+    let _actor_ref = plexspaces_service_traits::SpawnedActorRef::new(actor_id.clone()).unwrap();
     register_test_actor(
         actor_registry.clone(),
         actor_id.clone(),
@@ -899,7 +985,6 @@ async fn test_send_message_missing_actor_type() {
     let result = ActorServiceTrait::send_message(&service, request).await;
 
     // ASSERT: Should fail with InvalidArgument
-    assert!(result.is_err());
     let err = result.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("actor_type"));
@@ -919,7 +1004,6 @@ async fn test_send_message_missing_receiver() {
     let result = ActorServiceTrait::send_message(&service, request).await;
 
     // ASSERT: Should fail with InvalidArgument
-    assert!(result.is_err());
     let err = result.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("actor_type"));
@@ -937,7 +1021,7 @@ async fn test_send_message_success() {
             .await
             .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
-    let _actor_ref = plexspaces_service_traits::ActorRef::new(actor_id.clone()).unwrap();
+    let _actor_ref = plexspaces_service_traits::SpawnedActorRef::new(actor_id.clone()).unwrap();
     register_test_actor(
         actor_registry.clone(),
         actor_id.clone(),
@@ -987,7 +1071,7 @@ async fn test_send_message_with_timeout() {
             .await
             .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
-    let _actor_ref = plexspaces_service_traits::ActorRef::new(actor_id.clone()).unwrap();
+    let _actor_ref = plexspaces_service_traits::SpawnedActorRef::new(actor_id.clone()).unwrap();
     register_test_actor(
         actor_registry.clone(),
         actor_id.clone(),
@@ -1045,7 +1129,7 @@ async fn test_send_message_converts_timeout_correctly() {
             .await
             .expect("Failed to create mailbox");
     let mailbox = Arc::new(mailbox_inner);
-    let _actor_ref = plexspaces_service_traits::ActorRef::new(actor_id.clone()).unwrap();
+    let _actor_ref = plexspaces_service_traits::SpawnedActorRef::new(actor_id.clone()).unwrap();
     register_test_actor(
         actor_registry.clone(),
         actor_id.clone(),
@@ -1107,8 +1191,7 @@ async fn test_route_remote_error_handling() {
         .await;
 
     // ASSERT: Should fail with appropriate error
-    assert!(result.is_err(), "Should fail when node is unreachable");
-    let err = result.unwrap_err();
+    let err = result.expect_err("Should fail when node is unreachable");
     // Error should indicate connection failure
     assert!(
         err.code() == tonic::Code::Unavailable || err.code() == tonic::Code::Internal,
@@ -1276,3 +1359,24 @@ fn actors_never_receive_credentials_or_identity_headers_on_any_entry_path() {
 }
 
 mod namespace_auth;
+mod shard_group_creation;
+
+#[tokio::test]
+async fn sending_to_an_actor_that_does_not_exist_is_reported_as_not_found() {
+    use plexspaces_actor::actor_context::{ActorSendError, ActorService};
+    let registry = create_test_registry("node1").await;
+    let service = create_test_actor_service(registry, "node1".to_string()).await;
+    let ctx = RequestContext::new_without_auth("tenant".to_string(), "ns".to_string());
+    let ghost = plexspaces_actor::ActorId::new("ghost", "worker", "ns", "node1").unwrap();
+
+    let error = ActorService::send(
+        &service,
+        &ctx,
+        &ghost.to_string(),
+        create_test_message(b"{}".to_vec()),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(error, ActorSendError::NotFound(_)), "{error:?}");
+}

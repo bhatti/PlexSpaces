@@ -213,10 +213,19 @@ async fn failed_registration_does_not_wake_the_dispatcher() {
     let mut facet = facet_with(storage().await, wake.clone());
     facet.on_attach(&actor_id(), scope_config()).await.unwrap();
 
-    assert!(facet.register_reminder(registration("r", 0, 0)).await.is_err());
-
+    let refused = facet.register_reminder(registration("r", 0, 0)).await;
     assert!(
-        tokio::time::timeout(Duration::ZERO, wake.notified()).await.is_err(),
+        matches!(
+            &refused,
+            Err(ReminderError::InvalidRegistration(reason)) if reason == "interval must be > 0"
+        ),
+        "{refused:?}"
+    );
+
+    let waited = tokio::time::timeout(Duration::ZERO, wake.notified()).await;
+    assert_eq!(
+        waited.unwrap_err().to_string(),
+        "deadline has elapsed",
         "a rejected registration must not leave a wake-up behind"
     );
 }

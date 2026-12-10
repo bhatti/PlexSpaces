@@ -188,6 +188,12 @@ impl FirecrackerVmService for FirecrackerVmServiceImpl {
             ..Default::default()
         };
 
+        // Cheap early refusal so a duplicate does no create work; the check under the write lock
+        // below stays, it is the one that settles two racing creates.
+        if self.vms.read().await.contains_key(&vm_id) {
+            return Err(Status::already_exists(format!("VM {} already exists", vm_id)));
+        }
+
         // Validates the id, vCPU count and memory.
         let mut vm = FirecrackerVm::create(config)
             .await

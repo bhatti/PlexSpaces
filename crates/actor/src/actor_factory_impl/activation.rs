@@ -395,7 +395,8 @@ async fn eager_virtual_actor_facet(
     Ok(Box::new(VirtualActorFacet::new(
         config,
         VIRTUAL_ACTOR_FACET_DEFAULT_PRIORITY,
-    )?))
+    )
+    .map_err(|e| FactoryError::Other(e.to_string()))?))
 }
 
 /// Delivers the messages queued while the actor was passivated or activating.

@@ -37,6 +37,7 @@ use plexspaces_proto::dashboard::v1::{
 
 use super::request::{
     dashboard_request, http_status_of, insert_page, page_request, param, timestamp_to_json,
+    ApiError,
 };
 use super::HttpGatewayState;
 
@@ -175,10 +176,9 @@ async fn node_addresses(
     // system-scope: the node table is topology, shown in full only on a node without
     // authentication, where the operator is the only caller.
     let ctx = plexspaces_common::RequestContext::system_admin();
-    node_registry
-        .list_nodes(&ctx, None, 1000, "")
+    plexspaces_actor::list_all_nodes(node_registry.as_ref(), &ctx, None)
         .await
-        .map(|(regs, _)| {
+        .map(|regs| {
             regs.into_iter()
                 .map(|r| (r.node_id, r.node_address))
                 .collect()
@@ -193,7 +193,7 @@ pub(super) async fn api_nodes(
     >,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let dashboard_service = dashboard_service_opt.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
     let request = dashboard_request(

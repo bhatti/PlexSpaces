@@ -83,8 +83,28 @@ impl ChannelError {
             ChannelError::NotSupported(_) => ChannelErrorCode::ChannelErrorNotSupported,
             ChannelError::BackendError(_)
             | ChannelError::SerializationError(_)
-            | ChannelError::InternalError(_) => ChannelErrorCode::ChannelErrorUnspecified,
+            | ChannelError::InternalError(_) => ChannelErrorCode::ChannelErrorInternal,
         }
+    }
+
+    /// The message a caller may see: backend text can carry hosts, paths or credentials, so
+    /// an internal failure is just "Internal error".
+    pub fn caller_message(&self) -> String {
+        match self.code() {
+            ChannelErrorCode::ChannelErrorInternal => "Internal error".to_string(),
+            _ => self.to_string(),
+        }
+    }
+}
+
+impl From<ChannelError> for plexspaces_common::channel_service::ChannelServiceError {
+    fn from(error: ChannelError) -> Self {
+        // The one place a backend failure is turned into a caller-safe error, so the detail
+        // is logged exactly once.
+        if error.code() == ChannelErrorCode::ChannelErrorInternal {
+            tracing::error!(error = %error, "channel backend failure");
+        }
+        Self::new(error.code(), error.caller_message())
     }
 }
 
@@ -320,7 +340,7 @@ pub trait Channel: Send + Sync {
     /// * `requeue` - Whether to requeue message (true) or dead-letter it (false; dropped when
     ///   `dlq_enabled` is off). A requeue past the retry budget dead-letters as well.
     /// * `delay` - Optional delay before the message becomes eligible for re-delivery.
-    ///   When set, the backend stores `send_at = now + delay` and the dequeue query
+    ///   When set, the backend stores `visible_at = now + delay` and the dequeue query
     ///   skips the message until that timestamp is reached. Backends whose
     ///   [`ChannelCapabilities::delayed_redelivery`] is false ignore this parameter.
     ///
@@ -406,6 +426,7 @@ const IN_MEMORY: ChannelCapabilities = ChannelCapabilities {
     claim_expiry: true,
     redelivery: true,
     dead_letter: true,
+    delayed_redelivery: true,
     publish_subscribe: true,
     ..NONE
 };
@@ -655,8 +676,14 @@ mod tests {
             delivery: DeliveryGuarantee::DeliveryGuaranteeExactlyOnce as i32,
             ..in_memory("q")
         };
-        assert!(validate_config(&exactly_once).is_err());
-        assert!(validate_config(&in_memory("")).is_err());
+        assert!(matches!(
+            validate_config(&exactly_once),
+            Err(ChannelError::InvalidConfiguration(m)) if m.contains("exactly-once")
+        ));
+        assert!(matches!(
+            validate_config(&in_memory("")),
+            Err(ChannelError::InvalidConfiguration(m)) if m.contains("name must not be empty")
+        ));
     }
 
     #[tokio::test]
@@ -684,6 +711,35 @@ mod tests {
     }
 
     #[test]
+    fn every_error_has_a_code_and_backend_text_never_reaches_a_caller() {
+        use plexspaces_common::channel_service::ChannelServiceError;
+        let cases = [
+            (ChannelError::ChannelFull("f".into()), ChannelErrorCode::ChannelErrorFull),
+            (ChannelError::ChannelClosed("c".into()), ChannelErrorCode::ChannelErrorClosed),
+            (ChannelError::Timeout("t".into()), ChannelErrorCode::ChannelErrorTimeout),
+            (ChannelError::MessageNotFound("m".into()), ChannelErrorCode::ChannelErrorMessageNotFound),
+            (
+                ChannelError::InvalidConfiguration("i".into()),
+                ChannelErrorCode::ChannelErrorInvalidConfiguration,
+            ),
+            (ChannelError::NotSupported("n".into()), ChannelErrorCode::ChannelErrorNotSupported),
+        ];
+        for (error, code) in cases {
+            let text = error.to_string();
+            assert_eq!(ChannelServiceError::from(error), ChannelServiceError::new(code, text));
+        }
+        for error in [
+            ChannelError::BackendError("redis://user:secret@host".into()),
+            ChannelError::SerializationError("secret".into()),
+            ChannelError::InternalError("secret".into()),
+        ] {
+            let converted = ChannelServiceError::from(error);
+            assert_eq!(converted.code, ChannelErrorCode::ChannelErrorInternal);
+            assert_eq!(converted.message, "Internal error");
+        }
+    }
+
+    #[test]
     fn only_backends_with_ack_can_dead_letter_or_share_a_channel() {
         assert!(capabilities(ChannelProvider::ChannelProviderSqlite).dead_letter);
         assert!(capabilities(ChannelProvider::ChannelProviderInMemory).competing_consumers);
@@ -698,7 +754,7 @@ mod tests {
         // Columns: queued, explicit_ack, competing_consumers, claim_expiry, redelivery,
         // dead_letter, delayed_redelivery, publish_subscribe, durable.
         let table = [
-            (ChannelProviderInMemory, [1, 1, 1, 1, 1, 1, 0, 1, 0]),
+            (ChannelProviderInMemory, [1, 1, 1, 1, 1, 1, 1, 1, 0]),
             (ChannelProviderUdp, [0, 0, 0, 0, 0, 0, 0, 1, 0]),
             (ChannelProviderNats, [0, 0, 0, 0, 0, 0, 0, 1, 0]),
             (ChannelProviderProcessGroup, [0, 0, 0, 0, 0, 0, 0, 1, 0]),

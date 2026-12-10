@@ -26,6 +26,15 @@ use plexspaces_common::RequestContext;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Asserts that `result` is the not-found refusal for `id`: a blob that does not exist and one
+/// that belongs to another tenant or namespace are reported the same way.
+pub fn assert_blob_not_found<T>(result: Result<T, BlobError>, id: &str) {
+    assert!(
+        matches!(&result, Err(BlobError::NotFound(found)) if found == id),
+        "expected BlobError::NotFound({id:?})"
+    );
+}
+
 pub async fn test_upload_and_download(service: Arc<BlobService>, _temp_dir: &Path) {
     let ctx = create_test_context("tenant-1", "ns-1");
 
@@ -119,11 +128,14 @@ pub async fn test_delete_blob(service: Arc<BlobService>, _temp_dir: &Path) {
     service.delete_blob(&ctx, &metadata.blob_id).await.unwrap();
 
     // Verify deleted
-    assert!(service.get_metadata(&ctx, &metadata.blob_id).await.is_err());
-    assert!(service
-        .download_blob(&ctx, &metadata.blob_id)
-        .await
-        .is_err());
+    assert_blob_not_found(
+        service.get_metadata(&ctx, &metadata.blob_id).await,
+        &metadata.blob_id,
+    );
+    assert_blob_not_found(
+        service.download_blob(&ctx, &metadata.blob_id).await,
+        &metadata.blob_id,
+    );
 }
 
 pub async fn test_expiration(service: Arc<BlobService>, _temp_dir: &Path) {
@@ -197,14 +209,14 @@ pub async fn test_multi_tenancy_isolation(service: Arc<BlobService>, _temp_dir: 
     assert!(!blobs.iter().any(|b| b.blob_id == metadata1.blob_id));
 
     // Try to access tenant-1 blob from tenant-2 context (should fail)
-    assert!(service
-        .get_metadata(&ctx2, &metadata1.blob_id)
-        .await
-        .is_err());
-    assert!(service
-        .download_blob(&ctx2, &metadata1.blob_id)
-        .await
-        .is_err());
+    assert_blob_not_found(
+        service.get_metadata(&ctx2, &metadata1.blob_id).await,
+        &metadata1.blob_id,
+    );
+    assert_blob_not_found(
+        service.download_blob(&ctx2, &metadata1.blob_id).await,
+        &metadata1.blob_id,
+    );
 }
 
 pub async fn test_same_name_upload_replaces_the_previous_blob(service: Arc<BlobService>, _temp_dir: &Path) {
@@ -221,7 +233,10 @@ pub async fn test_same_name_upload_replaces_the_previous_blob(service: Arc<BlobS
             .unwrap(),
         b"v2"
     );
-    assert!(service.get_metadata(&ctx, &old.blob_id).await.is_err());
+    assert_blob_not_found(
+        service.get_metadata(&ctx, &old.blob_id).await,
+        &old.blob_id,
+    );
     let (_, total) = service
         .list_blobs(&ctx, &ListFilters::default(), 10, 0)
         .await

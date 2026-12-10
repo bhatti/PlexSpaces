@@ -3,7 +3,7 @@ managed:
   enabled: true
   override:
     - file_option: go_package_prefix
-      value: github.com/bhatti/plexspaces/gen
+      value: github.com/bhatti/PlexSpaces/gen
     - file_option: java_multiple_files
       value: true
     - file_option: java_package_prefix
@@ -14,21 +14,40 @@ plugins:
   # Rust code generation with prost
   # NOTE: prost automatically adds Copy derive for "simple" types, even when they
   # contain non-Copy fields like Duration/Timestamp. This causes compilation errors.
-  # Workaround: Makefile post-processes generated files to remove Copy (see make proto)
-  - remote: buf.build/community/neoeinstein-prost:v0.4.0
+  # scripts/postprocess-proto.sh (run by make proto-buf) removes those Copy derives.
+  - remote: buf.build/community/neoeinstein-prost:v0.5.0
     out: crates/proto/src/generated
     opt:
       - compile_well_known_types
       - extern_path=.google.protobuf=::prost_types
       # Use bytes::Bytes instead of Vec<u8> (not Copy, prevents Copy propagation)
       - bytes=bytes
-      # Note: btree_map parameter not supported in v0.4.0
-      # Copy trait issues are handled by Makefile post-processing (see make proto)
       # Retain enum prefix for better namespacing
       - retain_enum_prefix
+      # The execution trace is stored as JSON (KvTraceExporter): serde on the proto messages
+      # keeps the stored shape and removes the second hand-written definition. `default` on the
+      # same fields the stored JSON may omit; commas inside an attribute must be `\,`-escaped.
+      - 'type_attribute=.plexspaces.v1.TraceStep=#[derive(serde::Serialize\, serde::Deserialize)]'
+      - 'type_attribute=.plexspaces.v1.ExecutionTrace=#[derive(serde::Serialize\, serde::Deserialize)]'
+      - 'field_attribute=.plexspaces.v1.TraceStep.input=#[serde(default)]'
+      - 'field_attribute=.plexspaces.v1.TraceStep.output=#[serde(default)]'
+      - 'field_attribute=.plexspaces.v1.TraceStep.error=#[serde(default)]'
+      - 'field_attribute=.plexspaces.v1.TraceStep.metadata=#[serde(default)]'
+      - 'field_attribute=.plexspaces.v1.ExecutionTrace.outcome_detail=#[serde(default)]'
+      - 'field_attribute=.plexspaces.v1.ExecutionTrace.metadata=#[serde(default)]'
+      # The JWT payload is the proto message as JSON; claims a token may omit default.
+      - 'type_attribute=.plexspaces.security.v1.JwtClaims=#[derive(serde::Serialize\, serde::Deserialize)]'
+      - 'field_attribute=.plexspaces.security.v1.JwtClaims.iss=#[serde(default)]'
+      - 'field_attribute=.plexspaces.security.v1.JwtClaims.aud=#[serde(default\, deserialize_with = "crate::jwt_serde::deserialize_aud"\, skip_serializing_if = "Vec::is_empty")]'
+      - 'field_attribute=.plexspaces.security.v1.JwtClaims.tenant_id=#[serde(default)]'
+      - 'field_attribute=.plexspaces.security.v1.JwtClaims.roles=#[serde(default)]'
+      - 'field_attribute=.plexspaces.security.v1.JwtClaims.groups=#[serde(default)]'
+      - 'field_attribute=.plexspaces.security.v1.JwtClaims.is_admin=#[serde(default)]'
+      - 'field_attribute=.plexspaces.security.v1.JwtClaims.jti=#[serde(default\, skip_serializing_if = "Option::is_none")]'
+      - 'field_attribute=.plexspaces.security.v1.JwtClaims.namespaces=#[serde(default)]'
 
   # Rust gRPC code generation with tonic
-  - remote: buf.build/community/neoeinstein-tonic:v0.4.0
+  - remote: buf.build/community/neoeinstein-tonic:v0.5.0
     out: crates/proto/src/generated
     opt:
       - compile_well_known_types

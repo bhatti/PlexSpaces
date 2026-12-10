@@ -25,7 +25,6 @@ use plexspaces_proto::common::v1::Message;
 use super::error::ActorRefError;
 use super::reference::ActorRef;
 use super::request_id::ensure_request_id;
-use crate::actor_registry::ActorRegistryError;
 use crate::{ActorId, RequestContextExt};
 use tracing::Instrument;
 
@@ -105,7 +104,7 @@ impl ActorRef {
             .ask(ctx, &target_actor_id, message, timeout)
             .instrument(span)
             .await
-            .map_err(|e| ask_error_from_registry(e, &target_actor_id));
+            .map_err(|e| e.into_ref_error(&target_actor_id));
 
         self.record_ask_outcome(ctx, &registry, start.elapsed(), &result);
         result
@@ -169,25 +168,5 @@ impl ActorRef {
                 tracing::error!(error = %e, duration_ms = duration.as_millis(), "Ask failed");
             }
         }
-    }
-}
-
-/// Maps a registry ask failure onto the reference-level error.
-///
-/// A not-found target id that does not parse falls back to a placeholder id and finally to
-/// the ask target itself, so the error always names an actor.
-pub(super) fn ask_error_from_registry(
-    error: ActorRegistryError,
-    target: &ActorId,
-) -> ActorRefError {
-    match error {
-        ActorRegistryError::Timeout => ActorRefError::Timeout,
-        ActorRegistryError::ActorNotFound(id) => {
-            ActorRefError::ActorNotFound(ActorId::from_canonical(&id).unwrap_or_else(|_| {
-                ActorId::new(&id, "unknown", "default", "unknown")
-                    .unwrap_or_else(|_| target.clone())
-            }))
-        }
-        other => ActorRefError::SendFailed(other.to_string()),
     }
 }

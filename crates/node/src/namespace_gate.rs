@@ -52,7 +52,7 @@ pub(crate) enum NsSource {
     Stub(&'static str),
 }
 
-use NsSource::{Authorized as A, Exempt as E, None as Gap, Stub};
+use NsSource::{Authorized as A, Exempt as E, Stub};
 
 /// The shared namespace rules called as free functions
 /// (`plexspaces_actor::namespace_authorization` and the blob server's `authorized_blob_context`).
@@ -83,7 +83,7 @@ struct Chokepoint {
     function: &'static str,
 }
 
-const CHOKEPOINTS: [Chokepoint; 11] = [
+const CHOKEPOINTS: [Chokepoint; 12] = [
     Chokepoint {
         handlers: "blob/src/server/grpc.rs",
         call: "extract_context",
@@ -112,6 +112,12 @@ const CHOKEPOINTS: [Chokepoint; 11] = [
         handlers: "services/src/keyvalue_service.rs",
         call: "scoped",
         file: "services/src/keyvalue_service.rs",
+        function: "scoped",
+    },
+    Chokepoint {
+        handlers: "services/src/pool_service.rs",
+        call: "scoped",
+        file: "services/src/pool_service.rs",
         function: "scoped",
     },
     Chokepoint {
@@ -161,7 +167,7 @@ const LINK_ROW: NsSource = E("a link belongs to no namespace; tenant visibility 
 const TENANT_DATA: NsSource =
     E("tenant-scoped accounts and tokens; granted namespaces are data, not scope");
 const UNMOUNTED: NsSource =
-    E("service is built but not mounted (see `firecracker_is_not_mounted`)");
+    E("service is neither built nor mounted (see `firecracker_is_not_constructed`)");
 
 const ACTOR_LIFECYCLE: &str = "services/src/actor_service/lifecycle.rs";
 const ACTOR_MESSAGING: &str = "services/src/actor_service/messaging.rs";
@@ -170,6 +176,7 @@ const ACTOR_STATES: &str = "services/src/actor_service/actor_states.rs";
 const ACTOR_SHARDS: &str = "services/src/actor_service/shard_group_rpc.rs";
 const TUPLES: &str = "services/src/tuple_service.rs";
 const KEYVALUE: &str = "services/src/keyvalue_service.rs";
+const POOLS: &str = "services/src/pool_service.rs";
 const SCHEDULER: &str = "scheduler/src/service.rs";
 const GROUPS: &str = "services/src/process_group_service/grpc.rs";
 const REGISTRY: &str = "services/src/object_registry_service.rs";
@@ -192,6 +199,8 @@ const ACTORS: Rows = &[
     ("DemonitorActor", A(ACTOR_LINKS, "demonitor_actor_rpc")),
     ("LinkActor", A(ACTOR_LINKS, "link_actor_rpc")),
     ("UnlinkActor", A(ACTOR_LINKS, "unlink_actor_rpc")),
+    ("PeerLinkActor", A(ACTOR_LINKS, "peer_link_actor_rpc")),
+    ("PeerUnlinkActor", A(ACTOR_LINKS, "peer_unlink_actor_rpc")),
     ("NotifyActorDown", SYSTEM_ONLY),
     ("CheckActorExists", Stub(ACTOR_GRPC)),
     ("GetActorStates", A(ACTOR_STATES, "get_actor_states_rpc")),
@@ -242,6 +251,19 @@ const KEY_VALUE: Rows = &[
     ("Decrement", A(KEYVALUE, "decrement")),
 ];
 
+const POOL: Rows = &[
+    ("CreatePool", A(POOLS, "create_pool")),
+    ("Checkout", A(POOLS, "checkout")),
+    ("Checkin", A(POOLS, "checkin")),
+    ("GetStats", A(POOLS, "get_stats")),
+    ("Scale", A(POOLS, "scale")),
+    ("PauseScaling", A(POOLS, "pause_scaling")),
+    ("ResumeScaling", A(POOLS, "resume_scaling")),
+    ("Drain", A(POOLS, "drain")),
+    ("DeletePool", A(POOLS, "delete_pool")),
+    ("StreamMetrics", A(POOLS, "stream_metrics")),
+];
+
 const SCHEDULING: Rows = &[
     ("ScheduleActor", A(SCHEDULER, "schedule_actor")),
     ("GetNodeCapacity", SYSTEM_ONLY),
@@ -250,13 +272,19 @@ const SCHEDULING: Rows = &[
 ];
 
 /// The module cache is content-addressed (the SHA-256 of the module bytes) and node-wide; a
-/// module is code, not tenant data, the request has no namespace and the handler reads no caller
-/// context (the policy row is `TenantAdmin`). Whether a tenant admin may add code to the
-/// node-wide cache is decided with the deployed-code pass; until then the row is pinned here.
-const WASM_RUNTIME: Rows = &[("DeployModule", Gap)];
+/// module is code, not tenant data, and is inert until an application carries it with an
+/// `allowed_namespaces` grant, so the grant lives on the application and the row is `TenantAdmin`
+/// only. Rejected: keying the module store by tenant and namespace (duplicates identical code
+/// per scope and moves no authority, since the application grant is what confines the code).
+const WASM_RUNTIME: Rows = &[(
+    "DeployModule",
+    E("node-wide content-addressed code; inert without an application grant (TenantAdmin only)"),
+)];
+
+const APPLICATION_DEPLOY: Rows =
+    &[("DeployApplication", A("services/src/application_service/deploy.rs", "deploy_with"))];
 
 const APPLICATIONS: Rows = &[
-    ("DeployApplication", A("services/src/application_service/deploy.rs", "deploy_with")),
     ("UndeployApplication", A("services/src/application_service/undeploy.rs", "undeploy")),
     (
         "ListApplications",
@@ -310,7 +338,6 @@ const PROCESS_GROUPS: Rows = &[
 const NODE: Rows = &[
     ("Ping", SYSTEM_ONLY),
     ("PingReq", SYSTEM_ONLY),
-    ("SyncMembership", SYSTEM_ONLY),
     ("SendHeartbeat", SYSTEM_ONLY),
     ("GetMetrics", SYSTEM_ONLY),
     ("RegisterNodes", SYSTEM_ONLY),
@@ -403,13 +430,15 @@ const USERS: Rows = &[
 ];
 
 /// Every service and the rows of its methods.
-const SERVICES: [(&str, Rows); 18] = [
+const SERVICES: [(&str, Rows); 20] = [
     ("grpc.health.v1.Health", HEALTH),
     ("plexspaces.actor.v1.ActorService", ACTORS),
     ("plexspaces.tuplespace.v1.TupleSpaceService", TUPLE_SPACE),
     ("plexspaces.keyvalue.v1.KeyValueService", KEY_VALUE),
+    ("plexspaces.pool.v1.PoolService", POOL),
     ("plexspaces.scheduling.v1.SchedulingService", SCHEDULING),
     ("plexspaces.wasm.v1.WasmRuntimeService", WASM_RUNTIME),
+    ("plexspaces.application.v1.ApplicationDeployService", APPLICATION_DEPLOY),
     ("plexspaces.application.v1.ApplicationService", APPLICATIONS),
     ("plexspaces.system.v1.SystemService", SYSTEM),
     ("plexspaces.metrics.v1.MetricsService", METRICS),
@@ -435,8 +464,9 @@ pub(crate) fn namespace_sources() -> Vec<(String, NsSource)> {
         .collect()
 }
 
-/// The methods whose handler does not authorize a namespace it uses.
-const UNAUTHORIZED: [&str; 1] = ["/plexspaces.wasm.v1.WasmRuntimeService/DeployModule"];
+/// The methods whose handler does not authorize a namespace it uses. Intentionally empty: it is
+/// the guard, so a new gap must be listed here (with `NsSource::None`) to pass the test.
+const UNAUTHORIZED: [&str; 0] = [];
 
 /// The methods whose rows are filtered below the handler, which this guard does not follow.
 const ROW_FILTERED: [&str; 11] = [
@@ -495,7 +525,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    use crate::test_sources::{
+    use plexspaces_test_utils::source_scan::{
         crates_dir, is_test_only, parse_source as parse, rust_files_under,
     };
     use plexspaces_proto::prost_types::{field_descriptor_proto::Type, DescriptorProto};
@@ -878,14 +908,19 @@ mod tests {
     // --- The mounted services -----------------------------------------------------------------
 
     /// Server type (as written at the mount) and the service it mounts.
-    const MOUNTED: [(&str, &str); 17] = [
+    const MOUNTED: [(&str, &str); 19] = [
         ("ActorServiceServer", "plexspaces.actor.v1.ActorService"),
         ("TupleSpaceServiceServer", "plexspaces.tuplespace.v1.TupleSpaceService"),
         ("KeyValueServiceServer", "plexspaces.keyvalue.v1.KeyValueService"),
+        ("PoolServiceServer", "plexspaces.pool.v1.PoolService"),
         ("SchedulingServiceServer", "plexspaces.scheduling.v1.SchedulingService"),
         ("WasmRuntimeServiceServer", "plexspaces.wasm.v1.WasmRuntimeService"),
         // Split so `policy_gate`'s scan for users of the application service skips this file.
         (concat!("Application", "ServiceServer"), "plexspaces.application.v1.ApplicationService"),
+        (
+            concat!("ApplicationDeploy", "ServiceServer"),
+            "plexspaces.application.v1.ApplicationDeployService",
+        ),
         ("HealthServer", "grpc.health.v1.Health"),
         ("SystemServiceServer", "plexspaces.system.v1.SystemService"),
         ("MetricsServiceServer", "plexspaces.metrics.v1.MetricsService"),
@@ -988,16 +1023,10 @@ mod tests {
         by_file
     }
 
-    /// The Firecracker server is constructed and kept alive by `SharedServices` (feature
-    /// `firecracker`) but never handed to the gRPC server.
-    const CONSTRUCTED_NOT_MOUNTED: (&str, &str) =
-        ("FirecrackerVmServiceServer", "node/src/node/grpc_services.rs");
-
     #[test]
     fn the_mounted_services_are_exactly_the_classified_ones_and_have_rows() {
-        let mut expected: BTreeSet<String> =
+        let expected: BTreeSet<String> =
             MOUNTED.iter().map(|(server, _)| server.to_string()).collect();
-        expected.insert(CONSTRUCTED_NOT_MOUNTED.0.to_string());
         let constructed: BTreeSet<String> =
             constructed_servers_by_file().into_values().flatten().collect();
         assert_eq!(
@@ -1045,18 +1074,15 @@ mod tests {
     }
 
     #[test]
-    fn firecracker_is_not_mounted() {
-        let (server, allowed_file) = CONSTRUCTED_NOT_MOUNTED;
+    fn firecracker_is_not_constructed() {
         let files: Vec<String> = constructed_servers_by_file()
             .into_iter()
-            .filter(|(_, servers)| servers.contains(server))
+            .filter(|(_, servers)| servers.contains("FirecrackerVmServiceServer"))
             .map(|(file, _)| file)
             .collect();
-        assert_eq!(
-            files,
-            [allowed_file.to_string()],
-            "FirecrackerVmService has no operator role: it may be constructed in {allowed_file} \
-             only, never mounted"
+        assert!(
+            files.is_empty(),
+            "FirecrackerVmService has no operator role: {files:?} must not construct it"
         );
     }
 

@@ -90,6 +90,9 @@ impl SupervisionStrategy {
 /// Restart-intensity window applied when `SupervisorSpec.max_restart_window` is unset.
 const DEFAULT_RESTART_WINDOW_SECS: u64 = 60;
 
+/// Longest restart-intensity window accepted (one hour, the bound the application manager uses).
+const MAX_RESTART_WINDOW_SECS: i64 = 3600;
+
 /// Learning rate applied when `SupervisorSpec.adaptive` is unset.
 const DEFAULT_ADAPTIVE_LEARNING_RATE: f64 = 0.1;
 
@@ -106,10 +109,18 @@ impl TryFrom<&plexspaces_proto::supervision::v1::SupervisorSpec> for Supervision
         use plexspaces_proto::supervision::v1::SupervisionStrategy as Proto;
 
         let max_restarts = spec.max_restarts;
-        let within_seconds = spec
-            .max_restart_window
-            .as_ref()
-            .map_or(DEFAULT_RESTART_WINDOW_SECS, |d| d.seconds as u64);
+        // A zero window empties the restart log on every crash (the budget never trips) and a
+        // negative one wraps to a window that never expires, so both are refused.
+        let within_seconds = match spec.max_restart_window.as_ref() {
+            None => DEFAULT_RESTART_WINDOW_SECS,
+            Some(d) if (1..=MAX_RESTART_WINDOW_SECS).contains(&d.seconds) => d.seconds as u64,
+            Some(d) => {
+                return Err(SupervisorError::ConfigError(format!(
+                    "max_restart_window must be 1 to {MAX_RESTART_WINDOW_SECS} seconds, got {}",
+                    d.seconds
+                )))
+            }
+        };
         let one_for_one = || SupervisionStrategy::OneForOne {
             max_restarts,
             within_seconds,

@@ -18,24 +18,35 @@ pub fn calculator_wasm_path() -> PathBuf {
         .join("../wasm-runtime/tests/fixtures/calculator_actor.wasm")
 }
 
+/// Reads a checked-in fixture; a missing one is a broken checkout, so it fails the test.
+fn read_fixture(path: PathBuf) -> Vec<u8> {
+    std::fs::read(&path).unwrap_or_else(|e| {
+        panic!("checked-in fixture {} is missing or unreadable: {e}", path.display())
+    })
+}
+
 /// Bytes of the calculator actor component, read once per test process and shared.
-///
-/// The read is synchronous and holds no lock across an `.await`: concurrent first callers
-/// block briefly on the one-time initialisation, later callers get the cached slice.
 ///
 /// # Panics
 /// When the checked-in fixture is missing or unreadable.
 pub fn calculator_wasm_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES.get_or_init(|| {
-        let path = calculator_wasm_path();
-        std::fs::read(&path).unwrap_or_else(|e| {
-            panic!(
-                "checked-in fixture {} is missing or unreadable: {e}",
-                path.display()
-            )
-        })
-    })
+    BYTES.get_or_init(|| read_fixture(calculator_wasm_path()))
+}
+
+/// Path of the pre-built two-class dispatch actor component (`PingActor`, `EchoActor`).
+pub fn dispatch_test_wasm_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../wasm-runtime/tests/fixtures/dispatch_test/dispatch_test_actor.wasm")
+}
+
+/// Bytes of the dispatch actor component, read once per test process and shared.
+///
+/// # Panics
+/// When the checked-in fixture is missing or unreadable.
+pub fn dispatch_test_wasm_bytes() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| read_fixture(dispatch_test_wasm_path()))
 }
 
 #[cfg(test)]
@@ -47,5 +58,12 @@ mod tests {
         let bytes = calculator_wasm_bytes();
         assert_eq!(&bytes[..4], b"\0asm");
         assert!(std::ptr::eq(bytes, calculator_wasm_bytes()), "bytes are cached");
+    }
+
+    #[test]
+    fn dispatch_test_fixture_is_a_wasm_binary() {
+        let bytes = dispatch_test_wasm_bytes();
+        assert_eq!(&bytes[..4], b"\0asm");
+        assert!(std::ptr::eq(bytes, dispatch_test_wasm_bytes()), "bytes are cached");
     }
 }

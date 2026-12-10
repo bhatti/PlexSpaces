@@ -38,7 +38,7 @@ showing native Tokio throughput as the performance ceiling.
 ## Build
 
 ```bash
-# Requires a GitHub tag v0.1.0 to exist on https://github.com/plexobject/plexspaces
+# Requires a GitHub tag v0.1.0 to exist on https://github.com/bhatti/PlexSpaces
 # Cargo resolves the full workspace from the single git reference.
 cargo build --release
 ```
@@ -103,9 +103,9 @@ Step 4: Results
 ```toml
 # Cargo.toml — no local checkout required
 [dependencies]
-plexspaces-sdk  = { git = "https://github.com/plexobject/plexspaces", tag = "v0.1.0" }
-plexspaces-node = { git = "https://github.com/plexobject/plexspaces", tag = "v0.1.0" }
-plexspaces-actor = { git = "https://github.com/plexobject/plexspaces", tag = "v0.1.0" }
+plexspaces-sdk  = { git = "https://github.com/bhatti/PlexSpaces", tag = "v0.1.0" }
+plexspaces-node = { git = "https://github.com/bhatti/PlexSpaces", tag = "v0.1.0" }
+plexspaces-actor = { git = "https://github.com/bhatti/PlexSpaces", tag = "v0.1.0" }
 ```
 
 ## References

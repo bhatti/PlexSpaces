@@ -205,22 +205,9 @@ impl DashboardServiceImpl {
         &self,
         include_non_critical: bool,
     ) -> DetailedHealthCheck {
-        // Use health reporter access if available
-        if let Some(health_access) = &self.health_reporter_access {
-            health_access
-                .get_detailed_health(include_non_critical)
-                .await
-        } else {
-            // Fallback: return empty health check if health reporter not available
-            DetailedHealthCheck {
-                overall_status: plexspaces_proto::system::v1::HealthStatus::HealthStatusUnhealthy
-                    as i32,
-                component_checks: vec![],
-                dependency_checks: vec![],
-                critical_dependencies_healthy: false,
-                non_critical_dependencies_healthy: false,
-            }
-        }
+        self.health_reporter_access
+            .get_detailed_health(include_non_critical)
+            .await
     }
 
     /// The `system_metrics` of a node dashboard.

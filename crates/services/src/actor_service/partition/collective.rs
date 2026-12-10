@@ -35,11 +35,19 @@ use plexspaces_proto::actor::v1::{
 };
 use tonic::Status;
 
-use super::key::{shard_group_not_found, ShardGroupKey};
+use super::key::{is_stopping, shard_group_not_found, shard_group_stopping, ShardGroupKey};
 use super::scatter::timeout_or;
 use crate::actor_service::ActorServiceImpl;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Most barrier ids a group records a round for. A guest names the id and each one stays in the
+/// group for its life, so the count is capped; the rounds of a known id keep running.
+pub(in crate::actor_service) const MAX_BARRIERS_PER_GROUP: usize = 1_000;
+
+/// Longest barrier id in bytes. Each recorded id and every barrier message carries it, so a guest
+/// cannot make the group's state or the shard traffic as large as it likes.
+pub(in crate::actor_service) const MAX_BARRIER_ID_BYTES: usize = 256;
 
 impl ActorServiceImpl {
     pub(in crate::actor_service) async fn broadcast_shard_group_internal(
@@ -47,6 +55,7 @@ impl ActorServiceImpl {
         ctx: &RequestContext,
         req: BroadcastShardGroupRequest,
     ) -> Result<BroadcastShardGroupResponse, BoxError> {
+        Self::authorize_messages(ctx, req.message.iter())?;
         let request_id = req.request_id.clone();
         let group = self.scoped_shard_group(ctx, &req.group_id).await?;
         let timeout = timeout_or(req.timeout, Duration::from_secs(5));
@@ -82,6 +91,7 @@ impl ActorServiceImpl {
         ctx: &RequestContext,
         req: ReduceShardGroupRequest,
     ) -> Result<ReduceShardGroupResponse, BoxError> {
+        Self::authorize_messages(ctx, req.map_function.iter())?;
         let request_id = req.request_id.clone();
         let group = self.scoped_shard_group(ctx, &req.group_id).await?;
         let timeout = timeout_or(req.timeout, Duration::from_secs(5));
@@ -136,6 +146,7 @@ impl ActorServiceImpl {
         ctx: &RequestContext,
         req: AllReduceShardGroupRequest,
     ) -> Result<AllReduceShardGroupResponse, BoxError> {
+        // Authorized by the reduce and broadcast steps below.
         let request_id = req.request_id.clone();
         let reduce_req = ReduceShardGroupRequest {
             request_id: ulid::Ulid::new().to_string(),
@@ -188,6 +199,18 @@ impl ActorServiceImpl {
         let group = groups
             .get(key)
             .ok_or_else(|| shard_group_not_found(&req.group_id))?;
+        if is_stopping(group) {
+            return Err(shard_group_stopping().into());
+        }
+        if !group.barrier_rounds.contains_key(&req.barrier_id)
+            && group.barrier_rounds.len() >= MAX_BARRIERS_PER_GROUP
+        {
+            return Err(Status::resource_exhausted(format!(
+                "group {} already records {MAX_BARRIERS_PER_GROUP} barrier ids",
+                req.group_id
+            ))
+            .into());
+        }
         let last_completed = group.barrier_rounds.get(&req.barrier_id).copied().unwrap_or(0);
         let round = resolve_barrier_round(last_completed, req.round)
             .map_err(Status::failed_precondition)?;
@@ -201,10 +224,10 @@ impl ActorServiceImpl {
     ///
     /// A barrier is a drain of this coordinator's view of the shard mailboxes, not a rendezvous
     /// between coordinators: concurrent coordinators each run their own drain. The round is
-    /// resolved against one consistent snapshot of the group state and recorded monotonically
-    /// (never lowered), so concurrent callers need no reservation: equal explicit rounds, or
-    /// round 0 while that round is still the next one, resolve to the same round and all succeed. The round is recorded, monotonically, only
-    /// when the barrier succeeds, so a failed barrier can be retried with the same round.
+    /// resolved against one consistent snapshot of the group state, so concurrent callers need
+    /// no reservation: equal explicit rounds, or round 0 while that round is still the next
+    /// one, resolve to the same round and all succeed. It is recorded only when the barrier
+    /// succeeds, and never lowered, so a failed barrier can be retried with the same round.
     ///
     /// # Errors
     /// `NOT_FOUND` for an unknown group in the caller's scope, `INVALID_ARGUMENT` for an empty
@@ -218,6 +241,12 @@ impl ActorServiceImpl {
     ) -> Result<BarrierShardGroupResponse, BoxError> {
         if req.barrier_id.is_empty() {
             return Err(Status::invalid_argument("barrier_id is required").into());
+        }
+        if req.barrier_id.len() > MAX_BARRIER_ID_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "barrier_id must be at most {MAX_BARRIER_ID_BYTES} bytes"
+            ))
+            .into());
         }
         let key = ShardGroupKey::new(ctx, &req.group_id);
         let (round, shard_actor_ids) = self.barrier_round_and_shards(&key, &req).await?;
@@ -258,8 +287,13 @@ impl ActorServiceImpl {
             .into());
         }
         if let Some(group) = self.shard_groups.write().await.get_mut(&key) {
-            let recorded = group.barrier_rounds.entry(req.barrier_id.clone()).or_insert(0);
-            *recorded = (*recorded).max(round);
+            // Concurrent first rounds of new ids may all have passed the check at the start.
+            if group.barrier_rounds.contains_key(&req.barrier_id)
+                || group.barrier_rounds.len() < MAX_BARRIERS_PER_GROUP
+            {
+                let recorded = group.barrier_rounds.entry(req.barrier_id.clone()).or_insert(0);
+                *recorded = (*recorded).max(round);
+            }
         }
         Ok(BarrierShardGroupResponse {
             request_id: req.request_id,

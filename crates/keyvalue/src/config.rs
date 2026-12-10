@@ -274,7 +274,11 @@ mod tests {
         ));
         let postgres = backend_from_shared_db(&shared("postgres://u@h/db")).unwrap();
         assert!(matches!(postgres, BackendType::PostgreSQL { pool_size: 10, .. }));
-        assert!(backend_from_shared_db(&shared("mysql://nope")).is_err());
+        assert!(matches!(
+            backend_from_shared_db(&shared("mysql://nope")),
+            Err(plexspaces_common::KeyValueStoreError::StorageError(m)) if m == "configuration: unsupported shared database \
+                connection string 'mysql://nope': expected sqlite:// or postgres://"
+        ));
     }
 
     #[test]
@@ -283,7 +287,11 @@ mod tests {
             provider: StorageProvider::StorageProviderRedis as i32,
             config: None,
         };
-        assert!(backend_from_storage_provider(&redis, None).is_err());
+        assert!(matches!(
+            backend_from_storage_provider(&redis, None),
+            Err(plexspaces_common::KeyValueStoreError::StorageError(m))
+                if m == "configuration: redis keyvalue provider requires redis config"
+        ));
 
         let inferred = StorageProviderConfig {
             provider: StorageProvider::StorageProviderUnspecified as i32,
@@ -298,7 +306,12 @@ mod tests {
         ));
 
         let nothing = StorageProviderConfig::default();
-        assert!(backend_from_storage_provider(&nothing, None).is_err());
+        assert!(matches!(
+            backend_from_storage_provider(&nothing, None),
+            Err(plexspaces_common::KeyValueStoreError::StorageError(m))
+                if m == "configuration: keyvalue storage requires the shared db when no \
+                         provider is set"
+        ));
         assert!(backend_from_storage_provider(&nothing, Some(&shared("sqlite::memory:"))).is_ok());
     }
 

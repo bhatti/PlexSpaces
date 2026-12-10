@@ -53,8 +53,10 @@ interface channels {
     /// # Returns
     /// `ok(message-id)` on success.
     ///
-    /// The host rejects messages above its size limit and a channel above the actor's
-    /// per-namespace channel quota (`actor-error`).
+    /// Failures are `actor-error`s whose code says whether to retry: `resource-exhausted` (full
+    /// channel or the actor's per-namespace channel quota), `timeout`, `invalid-message` (above
+    /// the host's size limit), `delivery-failed` (closed channel), `not-supported`, `internal`.
+    /// `channel-receive` and `channel-publish` use the same codes.
     channel-send: func(
         ctx: string,
         channel-name: string,

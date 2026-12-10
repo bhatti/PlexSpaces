@@ -268,7 +268,15 @@ async fn interception_without_attach_fails() {
 
     let err = facet.before_method("m", &[], &HashMap::new()).await.unwrap_err();
     assert!(matches!(err, plexspaces_facet::FacetError::InterceptionFailed(_)));
-    assert!(facet.on_error("m", "e").await.is_err());
+    let err = facet.on_error("m", "e").await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            plexspaces_facet::FacetError::InterceptionFailed(m)
+                if m == "durability facet is not attached"
+        ),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
@@ -406,5 +414,8 @@ async fn exit_without_adapter_state_writes_no_checkpoint() {
 
     facet.on_exit("actor-1", "peer", &ExitReason::Normal).await.unwrap();
 
-    assert!(storage.get_latest_checkpoint(&ctx(), "actor-1").await.is_err());
+    assert!(matches!(
+        storage.get_latest_checkpoint(&ctx(), "actor-1").await,
+        Err(plexspaces_service_traits::JournalError::CheckpointNotFound(id)) if id == "actor-1"
+    ));
 }

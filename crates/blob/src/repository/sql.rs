@@ -596,6 +596,13 @@ mod tests {
         let ts = datetime_to_timestamp(from_epoch_millis("t", ms).unwrap());
         assert_eq!(epoch_millis(Some(ts)), Some(ms));
         assert_eq!(epoch_millis(None), None);
-        assert!(from_epoch_millis("t", i64::MAX).is_err());
+        let out_of_range = from_epoch_millis("t", i64::MAX).unwrap_err();
+        assert!(
+            matches!(
+                &out_of_range,
+                BlobError::InternalError(m) if m.starts_with("t out of range:")
+            ),
+            "{out_of_range:?}"
+        );
     }
 }

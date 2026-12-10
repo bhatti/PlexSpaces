@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::MessageSender for ScriptedSender {
+    impl crate::GuestMessageSender for ScriptedSender {
         async fn send_message(&self, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.script.lock().unwrap().pop_front().unwrap_or(Ok(()))
@@ -345,7 +345,7 @@ mod tests {
             Ok(1)
         }
 
-        async fn demonitor_actor(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
+        async fn demonitor_actor(&self, _: &str, _: u64) -> Result<(), String> {
             Ok(())
         }
     }

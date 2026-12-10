@@ -136,10 +136,23 @@ mod tests {
 
     #[test]
     fn parse_duration_rejects_bad_input() {
-        for bad in ["", "5", "s", "-5s", "1.5s", "5d", "5 s"] {
-            assert!(parse_duration(bad).is_err(), "{bad}");
+        // No unit at all.
+        for bad in ["", "5"] {
+            assert!(parse_duration(bad).unwrap_err().contains("needs a unit"), "{bad}");
         }
-        assert!(parse_duration("18446744073709551615h").is_err(), "overflow must not wrap");
+        // Not led by a whole number.
+        for bad in ["s", "-5s"] {
+            let err = parse_duration(bad).unwrap_err();
+            assert!(err.contains("does not start with a whole number"), "{bad}: {err}");
+        }
+        // The fraction's dot is read as the start of a unit.
+        for bad in ["1.5s", "5d", "5 s"] {
+            assert!(parse_duration(bad).unwrap_err().contains("unknown unit"), "{bad}");
+        }
+        assert!(
+            parse_duration("18446744073709551615h").unwrap_err().contains("too large"),
+            "overflow must not wrap"
+        );
     }
 
     #[test]

@@ -135,11 +135,11 @@ let actor_ref = spawn(&ctx, service_locator, actor_id, "namespace", MyActor::new
 
 // Fire-and-forget (tell) - use cast_message()
 let event = cast_message(json!({ "event": "user_login" }));
-actor_ref.tell(event).await?;
+actor_ref.tell(&ctx, event).await?;
 
 // Request-reply (ask) - use call_message()
 let request = call_message(json!({ "action": "get_balance" }));
-let reply = actor_ref.ask(request, Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
 ```
 
 **Note**: For examples and user code, use SDK patterns (`spawn`, `call_message`, `cast_message`). `ActorFactory` is for framework code only.
@@ -247,22 +247,22 @@ let actor_ref = spawn_with_facets(
 Actors are defined in `ApplicationSpec` and spawned automatically. Applications can be:
 
 **Native Rust Applications (Embedded):**
-- Actor type is derived from `child.id` in `ChildSpec`
+- Actor type is `ChildSpec.actor_identity.actor_type`
 - Behaviors must be **explicitly registered** in `BehaviorRegistry` before spawning
 - Registration pattern:
   ```rust
-  use plexspaces_actor::BehaviorRegistry;
-  use std::sync::Arc;
-  
-  let behavior_registry = BehaviorRegistry::new();
-  behavior_registry.register_simple("worker", || {
-      WorkerActor::new()
-  }).await;
-  
-  node.service_locator().register_behavior_registry(Arc::new(behavior_registry)).await;
+  use plexspaces_actor::ServiceLocator;
+
+  // The service locator owns the node's one registry; register the class in the
+  // tenant and namespace (the application name) the children spawn in.
+  let behavior_registry = node.service_locator().get_behavior_registry().await.unwrap();
+  behavior_registry.register_simple(&scope, "my-app", "worker", || async {
+      Ok(Box::new(WorkerActor::new()) as Box<dyn Actor>)
+  }).await?;
   ```
 - `BehaviorRegistry` is used by the framework (and Node) when spawning by actor type name
-- If behavior is not registered, `spawn_actor` will fail with a clear error message
+- If a child's class is not registered, `spawn_actor` and the application start fail with an error naming the class
+- Native applications that spawn their actors directly use a spec without children
 - Use SDK helper `spawn_with_behavior_type()` with an actor name; the runtime constructs the canonical `ActorId`
 
 **WASM Applications:**
@@ -272,7 +272,7 @@ Actors are defined in `ApplicationSpec` and spawned automatically. Applications 
 - Instance **name** comes from **`actor_identity.name`**; together with namespace + node they form the canonical **`ActorId`**
 - Actors are instantiated from the deployed WASM module using `module_hash`
 - Behaviors are **automatically registered** from supervisor tree during `start()` using those **`actor_type`** slugs
-- **`ChildType`** (worker vs supervisor) selects supervision policy only — it is **not** the registry key
+- A child with `ChildSpec.supervisor` set is a nested supervisor; every other child is a worker. Neither is the registry key
 
 ```protobuf
 // Deploy WASM application
@@ -297,8 +297,7 @@ message SupervisorSpec {
 message ChildSpec {
   // Declaration-time identity: instance name + behavior-class slug (→ ActorId at deploy).
   plexspaces.common.v1.ActorIdentity actor_identity = 1;
-  // Structural supervision only (restart/shutdown paths), not the registry key.
-  ChildType type = 2;
+  string role = 2;
   map<string, string> args = 3;
   RestartPolicy restart = 4;
   google.protobuf.Duration shutdown_timeout = 5;
@@ -339,7 +338,7 @@ let actor_ref = spawn_with_facets(
 // Actor is addressable but not yet active
 // First message triggers activation
 let event = cast_message(json!({ "event": "activate" }));
-actor_ref.tell(event).await?;  // Activates actor automatically
+actor_ref.tell(&ctx, event).await?;  // Activates actor automatically
 ```
 
 ### Graceful Shutdown
@@ -360,7 +359,7 @@ actor.stop().await?;
 supervisor.stop_child(&actor_id).await?;
 ```
 
-**Drain timeout**: messages still queued after the 5 s drain deadline are dropped, logged and counted in `plexspaces_actor_drain_dropped_total`, and a handler still running then is cancelled after another 5 s (its message nacked; an in-memory mailbox cannot redeliver it, so it is counted as dropped too). A durable mailbox keeps both for the next incarnation. Crashes, EXIT-signal terminations and supervisor `BrutalKill` do not drain.
+**Drain timeout**: messages still queued after the 5 s drain deadline are dropped, logged and counted in `plexspaces_actor_drain_dropped_total`, and a handler still running then is cancelled after another 5 s (its message nacked; an in-memory mailbox cannot redeliver it, so it is counted as dropped too). The asks waiting on the dropped in-memory messages fail at once with `ActorStopped` (not at their own timeout). A durable mailbox keeps both for the next incarnation. An actor whose owner handle is dropped without a stop tears itself down and tells its links `ExitReason::Error("owner dropped")`, so a supervisor applies its restart rules. Crashes, EXIT-signal terminations and supervisor `BrutalKill` do not drain.
 
 **The teardown is cancel-safe**: the sequence above runs in a task of its own, so a caller that times out only stops waiting, and a second stop of an actor that is already being torn down joins the running teardown instead of starting another (`terminate()` runs once).
 
@@ -495,9 +494,10 @@ Supervisors track restart intensity to prevent restart loops:
 - **Escalation**: When a child supervisor exhausts its budget, its parent restarts that child supervisor within the parent's own budget; when the parent's budget is spent too, the exhaustion is reported to the grandparent, up the tree
 
 ```rust
-// The label is the supervisor's canonical ActorId string; the registries come from the node.
+// The first argument is the supervisor's own `ActorId`; it must not equal the id of any of its
+// children. The registries come from the node.
 let (supervisor, events) = Supervisor::new(
-    root_supervisor_id.to_string(),
+    root_supervisor_id,
     SupervisionStrategy::OneForOne {
         max_restarts: 5,
         within_seconds: 60,
@@ -549,7 +549,7 @@ sequenceDiagram
 
 #### Applications are named per tenant
 
-`ApplicationManager` keys applications by `(tenant, name)`. Two tenants may deploy the same name and each starts, stops, health-checks and undeploys its own independently. Every operation that names an application (`start`, `stop`, `health_check`, `unregister`, `update_metrics`, `merge_metrics`, `update_actor_count`, `update_supervisor_count`, `with_application`, `get_state`, `get_application_info`, `get_application_metrics`, `list_applications`, ...) takes the caller's `RequestContext` and looks the name up under that context's tenant only; an application of another tenant is `NotFound` (the error carries only the name asked for, never the owning tenant), and a context without a tenant, including the system scope, reaches no application. Node-internal paths use the tenant their source names: the release config uses the `tenant_id` of the application spec (or the no-auth tenant when authentication is disabled, the rule a startup deploy registers under), and node shutdown stops every tenant's running applications by their stored keys. The detailed layout is in the [`plexspaces-application` README](../crates/application/README.md).
+`ApplicationManager` keys applications by `(tenant, name)`. Two tenants may deploy the same name and each starts, stops, health-checks and undeploys its own independently. Every operation that names an application (`start`, `stop`, `health_check`, `unregister`, `update_metrics`, `merge_metrics`, `update_actor_count`, `update_supervisor_count`, `with_application`, `get_state`, `get_application_info`, `get_application_metrics`, `list_applications`, ...) takes the caller's `RequestContext` and looks the name up under that context's tenant only; an application of another tenant is `NotFound` (the error carries only the name asked for, never the owning tenant; `get_application_metrics` of such a name answers `Application 'x' not found`), and a context without a tenant, including the system scope, reaches no application. Node-internal paths use the tenant their source names: the release config uses the `tenant_id` of the application spec (or the no-auth tenant when authentication is disabled, the rule a startup deploy registers under), and node shutdown stops every tenant's running applications by their stored keys. The detailed layout is in the [`plexspaces-application` README](../crates/application/README.md).
 
 ### ApplicationSpec Example
 
@@ -566,8 +566,7 @@ message ApplicationSpec {
     
     children: [
       {
-        id: "worker-1";
-        type: CHILD_TYPE_WORKER;
+        actor_identity: { name: "worker-1", actor_type: "my_worker" };
         restart: RESTART_POLICY_PERMANENT;
         facets: [
           {
@@ -578,14 +577,12 @@ message ApplicationSpec {
         ];
       },
       {
-        id: "supervisor-1";
-        type: CHILD_TYPE_SUPERVISOR;
+        actor_identity: { name: "supervisor-1", actor_type: "supervisor" };
         supervisor: {
           strategy: SUPERVISION_STRATEGY_ONE_FOR_ALL;
           children: [
             {
-              id: "child-1";
-              type: CHILD_TYPE_WORKER;
+              actor_identity: { name: "child-1", actor_type: "my_worker" };
             }
           ];
         };
@@ -605,69 +602,40 @@ message ApplicationSpec {
 
 Erlang/OTP-style request/reply pattern:
 
-```rust
-use plexspaces_behavior::GenServer;
+The trait is `plexspaces_actor::behavior::GenServer` (`crates/actor/src/behavior/genserver.rs`); use the SDK annotation instead of implementing it by hand:
 
+```rust
+use plexspaces_sdk::{gen_server_actor, plexspaces_handlers, handler, json};
+
+#[gen_server_actor]
 struct Counter {
     count: i32,
 }
 
-#[async_trait]
-impl GenServer for Counter {
-    async fn handle_request(
-        &mut self,
-        ctx: &ActorContext,
-        msg: Message,
-    ) -> Result<(), BehaviorError> {
-        match msg.payload() {
-            b"increment" => {
-                self.count += 1;
-                ctx.reply(call_message(json!({ "status": "ok" }))).await?;
-            }
-            b"get" => {
-                ctx.reply(call_message(json!({ "count": self.count }))).await?;
-            }
-            _ => {}
-        }
-        Ok(())
+#[plexspaces_handlers]
+impl Counter {
+    #[handler("increment")]
+    async fn increment(&mut self, _ctx: &plexspaces_sdk::ActorContext, _msg: &plexspaces_sdk::Message)
+        -> Result<serde_json::Value, plexspaces_sdk::BehaviorError> {
+        self.count += 1;
+        Ok(json!({ "status": "ok" }))
+    }
+
+    #[handler("get")]
+    async fn get(&mut self, _ctx: &plexspaces_sdk::ActorContext, _msg: &plexspaces_sdk::Message)
+        -> Result<serde_json::Value, plexspaces_sdk::BehaviorError> {
+        Ok(json!({ "count": self.count }))
     }
 }
 ```
 
 ### GenFSM Behavior
 
-Finite state machine:
+Finite state machine (`GenStateMachineBehavior<S, E>` and the `StateHandler<S, E>` trait in `crates/actor/src/behavior/genfsm.rs`); declare it with the SDK annotation:
 
 ```rust
-enum State {
-    Idle,
-    Processing,
-    Done,
-}
-
-struct Processor {
-    state: State,
-}
-
-#[async_trait]
-impl GenFSM for Processor {
-    async fn handle_state(
-        &mut self,
-        ctx: &ActorContext,
-        msg: Message,
-    ) -> Result<State, BehaviorError> {
-        match (&self.state, msg.payload()) {
-            (State::Idle, b"start") => {
-                self.start_processing().await?;
-                Ok(State::Processing)
-            }
-            (State::Processing, b"complete") => {
-                Ok(State::Done)
-            }
-            _ => Ok(self.state.clone())
-        }
-    }
-}
+#[fsm_actor(states = ["idle", "processing", "done"], initial = "idle")]
+struct Processor { /* ... */ }
 ```
 
 ### Behavior Registration
@@ -679,17 +647,13 @@ Behaviors must be registered in `BehaviorRegistry` before actors can be spawned 
 Native Rust applications must explicitly register behaviors:
 
 ```rust
-use plexspaces_actor::BehaviorRegistry;
-use std::sync::Arc;
+use plexspaces_actor::ServiceLocator;
 
-// Create registry and register behaviors
-let behavior_registry = BehaviorRegistry::new();
-behavior_registry.register_simple("worker", || {
-    WorkerActor::new()
-}).await;
-
-// Register with ServiceLocator (required for Node/spawn when using type-name)
-node.service_locator().register_behavior_registry(Arc::new(behavior_registry)).await;
+// The service locator owns the node's one registry (required for spawn by type name)
+let behavior_registry = node.service_locator().get_behavior_registry().await.unwrap();
+behavior_registry.register_simple(&scope, "my-app", "worker", || async {
+    Ok(Box::new(WorkerActor::new()) as Box<dyn Actor>)
+}).await?;
 
 // In examples and app code, use Node and SDK spawn helpers (spawn, spawn_with_facets).
 // Framework code may use ActorFactory for type-name spawn when servicing gRPC spawn requests.
@@ -710,11 +674,9 @@ supervisor: {
   children: [
     {
       actor_identity: { name: "worker-1", actor_type: "my_worker" }
-      type: CHILD_TYPE_WORKER
     },
     {
       actor_identity: { name: "processor-1", actor_type: "stream_processor" }
-      type: CHILD_TYPE_WORKER
     }
   ]
 }
@@ -725,26 +687,35 @@ After deployment, behavior factories are keyed by **`my_worker`**, **`stream_pro
 #### BehaviorRegistry API
 
 ```rust
+// `scope` is a RequestContext (tenant + namespace); `owner` is the application that owns the entry.
+
 // Register simple behavior (no arguments)
-registry.register_simple("my_actor", || MyActor::new()).await;
+registry.register_simple(&scope, "my-app", "my_actor", || async {
+    Ok(Box::new(MyActor::new()) as Box<dyn Actor>)
+}).await?;
 
-// Register behavior with arguments
-registry.register("my_actor", |args: &[u8]| {
-    let config: MyConfig = deserialize(args)?;
-    Ok(Box::new(MyActor::new(config)))
-}).await;
+// Register behavior with arguments; the constructor also receives the spawn scope
+registry.register(&scope, "my-app", "my_actor", |_scope, args: &[u8]| {
+    let config: MyConfig = deserialize(args);
+    async move { Ok(Box::new(MyActor::new(config?)) as Box<dyn Actor>) }
+}).await?;
 
-// Check if behavior is registered
-if registry.is_registered("my_actor").await {
+// Check if behavior is registered in this scope (BehaviorFactory)
+if registry.is_registered(&scope, "my_actor").await {
     // Behavior exists
 }
 
-// Create behavior instance
-let behavior = registry.create("my_actor", &[]).await?;
+// Create behavior instance (BehaviorFactory)
+let behavior = registry.create(&scope, "my_actor", &[]).await?;
 
-// List all registered behaviors
-let modules = registry.registered_modules().await;
+// List the behaviors registered in this scope
+let modules = registry.registered_modules(&scope).await;
+
+// Remove every entry an application registered in this scope (undeploy)
+registry.unregister_owner(&scope, "my-app").await;
 ```
+
+An entry belongs to the first `owner` that registers its (tenant, namespace, class) key; the same owner replaces it and another owner gets `BehaviorFactoryError::AlreadyRegistered`. The `ServiceLocator` owns the node's one registry (`get_behavior_registry()`), so every application registers into it.
 
 **Note**: `BehaviorRegistry` uses interior mutability (`Arc<RwLock<HashMap>>`), so methods take `&self` (not `&mut self`), enabling sharing via `Arc`.
 
@@ -753,15 +724,15 @@ let modules = registry.registered_modules().await;
 Event-driven processing:
 
 ```rust
-#[async_trait]
-impl GenEvent for EventHandler {
-    async fn handle_event(
-        &mut self,
-        ctx: &ActorContext,
-        event: Message,
-    ) -> Result<(), BehaviorError> {
+#[event_actor]
+struct AuditLogger { /* ... */ }
+
+#[plexspaces_handlers(event)]
+impl AuditLogger {
+    #[handler("log", cast)]
+    async fn handle_log(&mut self, _ctx: &plexspaces_sdk::ActorContext, _msg: &plexspaces_sdk::Message)
+        -> Result<(), plexspaces_sdk::BehaviorError> {
         // Process event (fire-and-forget)
-        self.process_event(event).await?;
         Ok(())
     }
 }
@@ -777,28 +748,28 @@ impl GenEvent for EventHandler {
 
 ```
 Virtual Actor = Actor + VirtualActorFacet
-Durable Workflow = Actor + DurabilityFacet + WorkflowFacet
+Durable Workflow = Actor (Workflow behavior) + DurabilityFacet
 Timer-Based Actor = Actor + TimerFacet
 ```
 
 ### Facet Execution Order
 
-Facets execute in priority order (higher priority = runs first):
+Facets execute in priority order (higher priority = runs first); the default priorities are listed under [Facet Execution Order](#default-priorities):
 
 ```mermaid
 graph LR
-    M[Message] --> F1[Security Facet<br/>Priority: 1000]
-    F1 --> F2[Logging Facet<br/>Priority: 900]
-    F2 --> F3[Metrics Facet<br/>Priority: 800]
-    F3 --> F4[Business Logic<br/>Priority: 100-500]
-    F4 --> F5[Persistence Facet<br/>Priority: 1-99]
+    M[Message] --> F1[Logging Facet<br/>Priority: 900]
+    F1 --> F2[Metrics Facet<br/>Priority: 800]
+    F2 --> F3[Virtual Actor Facet<br/>Priority: 100]
+    F3 --> F4[Durability Facet<br/>Priority: 90]
+    F4 --> F5[Timer / Reminder Facets<br/>Priority: 50]
     F5 --> A[Actor Behavior]
     
-    style F1 fill:#FF6B6B,stroke:#C92A2A,stroke-width:2px,color:#fff
-    style F2 fill:#FCE38A,stroke:#F38181,stroke-width:2px,color:#000
-    style F3 fill:#4ECDC4,stroke:#2D9CDB,stroke-width:2px,color:#fff
-    style F4 fill:#AA96DA,stroke:#C44569,stroke-width:2px,color:#fff
-    style F5 fill:#95E1D3,stroke:#2D9CDB,stroke-width:2px,color:#000
+    style F1 fill:#FCE38A,stroke:#F38181,stroke-width:2px,color:#000
+    style F2 fill:#4ECDC4,stroke:#2D9CDB,stroke-width:2px,color:#fff
+    style F3 fill:#AA96DA,stroke:#C44569,stroke-width:2px,color:#fff
+    style F4 fill:#95E1D3,stroke:#2D9CDB,stroke-width:2px,color:#000
+    style F5 fill:#74B9FF,stroke:#0984E3,stroke-width:2px,color:#000
 ```
 
 ### Virtual Actor Facet
@@ -855,7 +826,7 @@ let actor_ref = spawn_with_facets(
 // Actor is addressable but not yet active
 // First message triggers activation
 let event = cast_message(json!({ "event": "activate" }));
-actor_ref.tell(event).await?;  // Activates automatically
+actor_ref.tell(&ctx, event).await?;  // Activates automatically
 ```
 
 ### Durability Facet
@@ -961,27 +932,9 @@ let reminder_facet = registry.create_facet("reminder", serde_json::json!({})).aw
 
 See [Durability](durability.md#reminders) for the lease and delivery semantics.
 
-### Workflow Facet
+### Workflows
 
-Durable workflow orchestration (Temporal/Restate-inspired):
-
-**Features**:
-- Multi-step workflows
-- Exactly-once execution
-- Automatic retries
-- Compensation on failure
-
-**Example**:
-```rust
-let workflow_facet = Box::new(WorkflowFacet::new(
-    workflow_service,
-    serde_json::json!({
-        "workflow_type": "order-processing",
-        "timeout": "1h"
-    }),
-    100, // priority
-));
-```
+There is no workflow facet. Durable workflows are actors with the Workflow behavior (`#[workflow_actor]`) plus `DurabilityFacet`, run by the node's `WorkflowRunner`; see [Detailed Design](detailed-design.md) and [Durability](durability.md).
 
 ### Capability Facets (Message Interception Pattern)
 
@@ -1022,14 +975,15 @@ config = {}
 
 ```rust
 // Actor sends message - facet intercepts it
-let msg = Message::json(&json!({
+use plexspaces_sdk::{json, new_message};
+
+let msg = new_message("acquire_lock", json!({
     "lock_key": "job:job-123",
     "holder_id": "worker-1",
     "lease_duration_secs": 300
-}))
-.with_message_type("acquire_lock");
+}));
 
-let reply = actor_ref.ask(msg.to_proto(), Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, msg, Duration::from_secs(5)).await?;
 // LockFacet handled the operation, actor's handle() was never called
 ```
 
@@ -1059,21 +1013,22 @@ Distributed pub/sub and group messaging (Erlang pg2-style).
 ```toml
 # app-config.toml
 [[supervisor.children.facets]]
-type = "process_groups"
+type = "process_group"
 priority = 50
 config = {}
 ```
 
 ```rust
 // Actor sends message - facet intercepts it
-let msg = Message::json(&json!({
+use plexspaces_sdk::{json, new_message};
+
+let msg = new_message("join_group", json!({
     "group_name": "chat-room-1",
     "actor_id": "user-123",
     "topics": ["general", "announcements"]
-}))
-.with_message_type("join_group");
+}));
 
-let reply = actor_ref.ask(msg.to_proto(), Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, msg, Duration::from_secs(5)).await?;
 // ProcessGroupFacet handled the operation
 ```
 
@@ -1105,14 +1060,15 @@ config = {}
 
 ```rust
 // Actor sends message - facet intercepts it
-let msg = Message::json(&json!({
+use plexspaces_sdk::{json, new_message};
+
+let msg = new_message("register_object", json!({
     "object_id": "payment-service",
     "object_type": "Service",
     "grpc_address": "http://payment-service:50051"
-}))
-.with_message_type("register_object");
+}));
 
-let reply = actor_ref.ask(msg.to_proto(), Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, msg, Duration::from_secs(5)).await?;
 // RegistryFacet handled the operation
 ```
 
@@ -1218,7 +1174,7 @@ use plexspaces_sdk::{spawn, cast_message, json};
 
 let actor_ref = spawn(&ctx, service_locator, actor_id, "namespace", Counter::new()).await?;
 let event = cast_message(json!({ "action": "increment" }));
-actor_ref.tell(event).await?;
+actor_ref.tell(&ctx, event).await?;
 ```
 
 **Characteristics**:
@@ -1234,7 +1190,7 @@ Async, but waits for response:
 use plexspaces_sdk::{call_message, json};
 
 let request = call_message(json!({ "action": "get_count" }));
-let reply = actor_ref.ask(request, Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
 ```
 
 **Characteristics**:
@@ -1252,10 +1208,10 @@ Used by `ActorRef` for framework-level request-reply. This is the primary ask im
 
 ```rust
 // ActorRef uses core::MessageSender::ask() internally
-let reply = actor_ref.ask(request, Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
 ```
 
-**2. `wasm_runtime::MessageSender::ask()` (WASM Host Functions)**
+**2. `wasm_runtime::GuestMessageSender::ask()` (WASM Host Functions)**
 
 Used by WASM host functions to provide JSON-in/JSON-out ask semantics. When a WASM actor calls the `ask` host function, this implementation:
 1. Accepts a JSON request from the WASM guest
@@ -1278,16 +1234,16 @@ HTTP ask operations (via the REST API) support a configurable timeout through th
 
 - **Default**: 5 seconds
 - **Maximum**: 3600 seconds (1 hour)
-- **Usage**: `POST /v1/actors/{actor_id}/ask?timeout=30`
+- **Usage**: `POST /api/v1/actors/{namespace}/{actor_type}/ask?timeout=30`
 
 ```bash
 # Ask with default 5-second timeout
-curl -X POST http://localhost:8080/v1/actors/counter//counter::default@node1/ask \
+curl -X POST http://localhost:8000/api/v1/actors/default/counter/ask \
   -H "Content-Type: application/json" \
   -d '{"action": "get_count"}'
 
 # Ask with custom 30-second timeout
-curl -X POST http://localhost:8080/v1/actors/counter//counter::default@node1/ask?timeout=30 \
+curl -X POST "http://localhost:8000/api/v1/actors/default/counter/ask?timeout=30" \
   -H "Content-Type: application/json" \
   -d '{"action": "get_count"}'
 ```
@@ -1324,9 +1280,8 @@ graph TB
 **Routing Details**:
 - **Local Actors**: Direct local-runtime delivery through the registered `ActorRef`
 - **Remote Actors**: gRPC via ActorService (location-transparent)
-- **Client Caching**: gRPC clients are cached (TTL: 30-60 seconds)
-- **Connection Pooling**: Reuses connections for performance
-- **Failure Handling**: Retry with exponential backoff, circuit breaker
+- **Connection Pooling**: `GrpcConnectionManager` keeps a bounded pool of lazily connected channels per service type and node, handed out round-robin (default 2 channels)
+- **Failure Handling**: A failed remote hop returns `RemoteNodeUnavailable` to the caller; the routing layer does not retry (retry and backoff are the caller's policy)
 
 ---
 
@@ -1384,7 +1339,7 @@ PlexSpaces exposes comprehensive metrics in Prometheus format:
 
 #### Unified collection
 
-Counters and gauges are recorded with the in-process `metrics` crate and rendered as Prometheus text from a single process-wide handle installed via `metrics_service::install_metrics_recorder` (see [Metrics and Prometheus export](metrics.md)). `MetricsService` and `MetricsPrometheusRenderer` on `ServiceLocator` share that handle. Node and actor aggregates for the dashboard and `NodeService.GetMetrics` are derived from that exposition (plus sysinfo for host resources), not from a second in-memory metrics store. Actor registry updates Prometheus counters for spawn/active alongside mailbox lifecycle.
+Counters and gauges are recorded with the in-process `metrics` crate and rendered as Prometheus text from a single process-wide handle installed via `metrics_service::install_metrics_recorder` (see [Metrics and Prometheus export](metrics.md)). `MetricsService` and every in-process reader (through `MetricsServiceAccess`, injected by the node) share that handle. Node and actor aggregates for the dashboard and `NodeService.GetMetrics` are derived from that exposition (plus sysinfo for host resources), not from a second in-memory metrics store. Actor registry updates Prometheus counters for spawn/active alongside mailbox lifecycle.
 
 #### Actor Metrics
 
@@ -1529,9 +1484,9 @@ let actor_ref = spawn(&ctx, service_locator, "counter", "namespace", Counter::ne
 
 // Send messages using SDK helpers
 let event = cast_message(json!({ "action": "increment" }));
-actor_ref.tell(event).await?;
+actor_ref.tell(&ctx, event).await?;
 let request = call_message(json!({ "action": "get" }));
-let count = actor_ref.ask(request, Duration::from_secs(5)).await?;
+let count = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
 ```
 
 ### Example 2: Virtual Actor with Timer
@@ -1578,14 +1533,6 @@ let durability_facet = Box::new(DurabilityFacet::new(
     50,
 ));
 
-let workflow_facet = Box::new(WorkflowFacet::new(
-    workflow_service,
-    serde_json::json!({
-        "workflow_type": "order-processing"
-    }),
-    100,
-));
-
 // Spawn actor using SDK (recommended)
 use plexspaces_sdk::{spawn_with_facets, DurabilityFacet};
 #[workflow_actor(facets = ["durability"])]
@@ -1626,8 +1573,7 @@ message DeployApplicationRequest {
       max_restarts: 5;
       children: [
         {
-          id: "worker-1";
-          type: CHILD_TYPE_WORKER;
+          actor_identity: { name: "worker-1", actor_type: "my_worker" };
           restart: RESTART_POLICY_PERMANENT;
           facets: [
             {
@@ -1637,14 +1583,12 @@ message DeployApplicationRequest {
           ];
         },
         {
-          id: "supervisor-1";
-          type: CHILD_TYPE_SUPERVISOR;
+          actor_identity: { name: "supervisor-1", actor_type: "supervisor" };
           supervisor: {
             strategy: SUPERVISION_STRATEGY_ONE_FOR_ALL;
             children: [
               {
-                id: "child-1";
-                type: CHILD_TYPE_WORKER;
+                actor_identity: { name: "child-1", actor_type: "my_worker" };
               }
             ];
           };
@@ -1665,34 +1609,29 @@ message DeployApplicationRequest {
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Creating: spawn_actor
-    Creating --> Activating: init succeeds
-    Creating --> Failed: init fails
-    Activating --> Active: activation complete
-    Activating --> Failed: activation fails
-    Active --> Deactivating: idle timeout
-    Active --> Stopping: stop called
-    Active --> Migrating: migration started
-    Active --> Failed: error crash
-    Deactivating --> Inactive: deactivation complete
-    Inactive --> Activating: first message
-    Stopping --> Terminated: shutdown complete
-    Migrating --> Active: migration complete
-    Failed --> Active: supervisor restart
-    Failed --> Terminated: permanent failure
+    [*] --> Creating: instance created
+    Creating --> Activating: start()
+    Activating --> Active: init() succeeds, facets notified
+    Activating --> Failed: init() fails
+    Active --> Stopping: stop()
+    Inactive --> Stopping: stop()
+    Stopping --> Deactivating: teardown (drain, terminate, detach facets)
+    Deactivating --> Terminated: deactivation complete
     Terminated --> [*]
 ```
 
+These are the transitions of `ActorInstance` (`crates/actor/src/actor_instance/state.rs`, `startup.rs`, `lifecycle.rs`, `shutdown.rs`): `start()` runs only from `Creating`, `stop()` only from `Active` or `Inactive`, and an actor whose `init()` fails is never registered. A supervisor restart creates a new instance instead of moving a `Failed` one back to `Active`.
+
 ### State-Specific Behaviors
 
-- **Creating**: Actor is being initialized, cannot receive messages
-- **Activating**: Loading state, running `on_activate()`, cannot receive messages
+- **Creating**: Actor is created but not started, cannot receive messages
+- **Activating**: Running `init()` and the facet start hooks, cannot receive messages
 - **Active**: Processing messages normally
-- **Deactivating**: Saving state, running `on_deactivate()`, cannot receive messages
-- **Inactive**: Not processing messages, can be activated on demand
-- **Stopping**: Shutdown in progress, processing remaining messages
-- **Migrating**: Moving to another node, state transfer in progress
-- **Failed**: Crashed with error, supervisor will restart if policy allows
+- **Stopping**: Teardown in progress: the mailbox is closed to new messages and queued ones are drained within a bounded time, then facets and behavior are terminated
+- **Deactivating**: Final step before `Terminated` (`on_deactivate`), after the facets are detached
+- **Inactive**: The state `GetActorStates` reports for an actor that is registered but has no live state handle (for example a virtual actor that is not activated); it is activated on demand by the next message
+- **Migrating**: Defined in the `ActorState` enum for node migration; no code path sets it
+- **Failed**: `init()` failed; the error message is available through `ActorInstance::error_message`
 - **Terminated**: Permanently stopped, cannot be restarted
 
 ---
@@ -1754,40 +1693,56 @@ Always implement graceful shutdown:
 
 ## Facet Execution Order
 
-Facets execute in a well-defined interceptor chain based on priority:
+Facets execute in a well-defined interceptor chain based on priority (higher priority runs first before the actor; the after-hooks run in reverse order):
 
 ```mermaid
 graph LR
-    M[Message] --> F1[Security Facet<br/>Priority: 1000]
-    F1 --> F2[Logging Facet<br/>Priority: 900]
-    F2 --> F3[Metrics Facet<br/>Priority: 800]
-    F3 --> F4[Business Logic<br/>Priority: 100-500]
-    F4 --> F5[Persistence Facet<br/>Priority: 1-99]
+    M[Message] --> F1[Logging Facet<br/>Priority: 900]
+    F1 --> F2[Metrics Facet<br/>Priority: 800]
+    F2 --> F3[Virtual Actor Facet<br/>Priority: 100]
+    F3 --> F4[Durability Facet<br/>Priority: 90]
+    F4 --> F5[Timer / Reminder Facets<br/>Priority: 50]
     F5 --> A[Actor Behavior]
     
-    style F1 fill:#FF6B6B,stroke:#C92A2A,stroke-width:2px,color:#fff
-    style F2 fill:#FCE38A,stroke:#F38181,stroke-width:2px,color:#000
-    style F3 fill:#4ECDC4,stroke:#2D9CDB,stroke-width:2px,color:#fff
-    style F4 fill:#AA96DA,stroke:#C44569,stroke-width:2px,color:#fff
-    style F5 fill:#95E1D3,stroke:#2D9CDB,stroke-width:2px,color:#000
+    style F1 fill:#FCE38A,stroke:#F38181,stroke-width:2px,color:#000
+    style F2 fill:#4ECDC4,stroke:#2D9CDB,stroke-width:2px,color:#fff
+    style F3 fill:#AA96DA,stroke:#C44569,stroke-width:2px,color:#fff
+    style F4 fill:#95E1D3,stroke:#2D9CDB,stroke-width:2px,color:#000
+    style F5 fill:#74B9FF,stroke:#0984E3,stroke-width:2px,color:#000
 ```
 
-### Priority Ranges
+### Default priorities
 
-- **1000+**: Security/Auth facets (run first, can block execution)
-- **900-999**: Logging/Tracing facets (capture all events)
-- **800-899**: Metrics facets (collect performance data)
-- **100-500**: Business logic facets (domain-specific processing)
-- **50-99**: Capability facets (LockFacet, ProcessGroupFacet, RegistryFacet - message interception)
-- **1-49**: Persistence facets (run last, commit after business logic)
+A facet's priority is the `priority` of its configuration, else the default of its type; equal priorities keep their attach order.
+
+| Facet | Default priority |
+|-------|------------------|
+| `logging` | 900 |
+| `metrics` | 800 |
+| `virtual_actor` | 100 |
+| `schema_validation` | 95 |
+| `durability` | 90 |
+| `execution_trace` | 85 |
+| `timer`, `reminder` | 50 |
+| `locks`, `process_group`, `registry`, `keyvalue`, `transaction` (capability facets, message interception) | 30 |
+| `streaming`, `stateless_worker` | 25 |
+| `http_client`, `blob_storage`, `secrets` | 20 |
+| `event_emitter` | 10 |
 
 ### Facet Interceptor Chain
 
-Each facet can:
-- **Continue**: Pass message to next facet
-- **Block**: Stop message processing (e.g., security check failed)
-- **Modify**: Change message before passing to next facet
-- **Transform**: Replace message with different message
+Each facet's `before_method` returns an `InterceptResult`:
+- **`Continue`**: Pass the message to the next facet
+- **`ReplaceArgs`**: Change the message arguments before the next facet and the actor see them
+- **`ShortCircuit`**: Stop here and return the given result without calling the actor (the capability facets and caches answer this way); the sender gets a normal reply
+- **`Reject(FacetRejection)`**: Stop here and refuse the message. The `FacetRejection` carries a `FacetRejectionCode` (`INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `RESOURCE_EXHAUSTED`, `ABORTED`) and a message. The handler does not run; facets that already saw the message (durability) get the error-path close, so recovery does not replay it. An ask receives an `error_reply` whose JSON payload is `{"error": <message>, "success": false, "code": <lowercase code>}`; a cast is logged at `warn` and the actor keeps running. The message is counted in `plexspaces_actor_messages_rejected_total{facet,code}` and as `processed_total{outcome="rejected"}`, never as a success.
+- **`ReplaceResult`**: Replace the actor's result (valid in `after_method` only)
+
+A result a stage cannot honour (`ReplaceResult` from `before_method`; `ReplaceArgs`, `ShortCircuit` or `Reject` from `after_method`) is a facet error: it is logged at `warn`, counted as an `error` intercept, and handled like any other facet error (a before-method error stops the message, an after-method error is counted in `plexspaces_actor_after_method_errors_total`).
+
+A facet that returns an error stops processing and the error reaches the caller.
+
+**Why a separate `Reject`**: a `ShortCircuit` that carries error JSON is indistinguishable from a successful answer, so the runtime could not count it as a failure, close it through the error path or give the asker a typed error. A generic error type per facet was rejected: the runtime cannot map an arbitrary facet error to a reply or a metric label, so the closed code enum is the shared contract.
 
 ---
 
@@ -1833,7 +1788,7 @@ AskReplyRequest { actor_type: "abstractions".to_string(), actor_name: "cart-1".t
 Virtual actors are activated on demand through `AskReply` and `SendMessage`. Supply `actor_name` and `actor_type` as separate fields to target a specific instance; the framework activates it if not already live.
 
 ```rust
-use plexspaces_proto::v1::actor_service::{ActorServiceClient, AskReplyRequest};
+use plexspaces_proto::actor::v1::{actor_service_client::ActorServiceClient, AskReplyRequest};
 use tonic::Request;
 
 let mut client = ActorServiceClient::connect("http://localhost:9000").await?;
@@ -1844,11 +1799,7 @@ let request = AskReplyRequest {
     actor_type: "user-session".to_string(),
     http_method: "GET".to_string(),
     payload: vec![],
-    headers: Default::default(),
-    query_params: Default::default(),
-    path: String::new(),
-    subpath: String::new(),
-    timeout: None,
+    ..Default::default()
 };
 
 let response = client.ask_reply(Request::new(request)).await?;
@@ -1859,16 +1810,15 @@ println!("Success: {}", response_inner.success);
 ```
 
 **Behavior:**
-- If actor exists and is active: Returns actor details, `was_activated = false`
-- If actor exists but is inactive: Activates the actor, returns details, `was_activated = true`
-- If actor doesn't exist: Creates and activates the actor, returns details, `was_activated = true`
-- If `force_activation = true`: Forces activation even if actor is already active
+- The target is `actor_name:actor_type` (or the bare `actor_type` when `actor_name` is empty); the reply carries the resolved canonical `actor_id`.
+- A live instance receives the message directly.
+- A named instance that is not live and whose type is registered as virtual is activated before delivery.
+- A target that matches no live or virtual actor is `NOT_FOUND`.
+- `timeout` unset means 5 seconds.
 
 **Use Cases:**
 - Virtual actor activation on first access
 - Lazy initialization of actors
-- Actor creation with type information
-- Idempotent actor access patterns
 
 ### Activation Strategies
 
@@ -1876,38 +1826,34 @@ Virtual actors support three activation strategies:
 
 1. **Lazy** (Default): Activate on first message
 2. **Eager**: Activate immediately after creation
-3. **Prewarm**: Activate based on predicted load
+3. **Prewarm**: Activate at spawn, like Eager (`virtual_spawn.rs` starts both eagerly)
 
 ### Activation Process
 
 ```mermaid
 sequenceDiagram
     participant Client
-    participant ActorRef
-    participant VirtualFacet
+    participant Registry as ActorRegistry
+    participant Manager as VirtualActorManager
     participant Actor
-    participant Storage
     
-    Client->>ActorRef: tell(message)
-    ActorRef->>VirtualFacet: check activation
-    alt Actor is inactive
-        VirtualFacet->>Storage: load_state(actor_id)
-        Storage-->>VirtualFacet: state_data
-        VirtualFacet->>Actor: on_activate(state)
-        Actor-->>VirtualFacet: activated
-        VirtualFacet->>Actor: process message
-    else Actor is active
-        VirtualFacet->>Actor: process message
+    Client->>Registry: tell(message)
+    alt Actor is not live
+        Registry->>Manager: activate from the registered definition
+        Manager->>Actor: spawn, init, facets attached
+        Actor-->>Registry: Active
+        Registry->>Actor: deliver message
+    else Actor is live
+        Registry->>Actor: deliver message
     end
     Actor-->>Client: response (if ask)
 ```
 
+The `VirtualActorFacet` only tracks lifecycle state (activation count, idle timeout); the node performs the activation and deactivation (`crates/journaling/src/virtual_actor_facet.rs`).
+
 ### State Loading/Saving
 
-- **Loading**: State is loaded from journal/storage during activation
-- **Saving**: State is saved to journal/storage during deactivation
-- **Format**: State is serialized as `Vec<u8>` (format-agnostic)
-- **Schema Versioning**: State includes schema version for format evolution
+The virtual actor facet persists nothing itself. An actor that must keep state across deactivation also carries the `durability` facet, which journals messages and checkpoints and recovers state by replay (see [Durability](durability.md)).
 
 ---
 
@@ -1940,61 +1886,55 @@ graph TB
     style GRPC fill:#FCE38A,stroke:#F38181,stroke-width:2px,color:#000
 ```
 
-### gRPC Client Caching
+### gRPC Connection Pooling
 
-- **Cache TTL**: 30-60 seconds (configurable)
-- **Connection Pooling**: Reuses connections for performance
-- **Automatic Cleanup**: Expired clients are removed
-- **Failure Handling**: Failed connections are retried with backoff
+- **Pool**: one pool per (service type, node id) in `GrpcConnectionManager` (`crates/actor/src/grpc_connection_manager.rs`)
+- **Lazy connect**: a channel opens its connection on the first RPC
+- **Bounded**: the pool grows to `pool_size` channels (default 2) and hands them out round-robin, so file-descriptor use is bounded by `pool_size x service types x nodes`
 
 ### Network Failure Handling
 
-- **Retry Policy**: Exponential backoff (3 retries by default)
-- **Circuit Breaker**: Opens after consecutive failures
-- **Timeout**: Configurable per-message timeout
-- **Dead Letter Queue**: Failed messages can be sent to DLQ
+- **Failed remote hop**: `ActorRegistry::tell` / `ask` return `ActorRegistryError::RemoteNodeUnavailable` (a fixed text, the transport detail goes to the debug log); the routing layer does not retry, so retries and circuit breaking belong to the caller
+- **Timeout**: `ask` takes a per-call timeout and returns `ActorRefError::Timeout` when no reply arrives in time
 
 ---
 
 ## Supervision Tree Building
 
-### Bottom-Up Building Process
+### Spawning the Tree from an Application
 
-Supervision trees are built bottom-up (workers first, then supervisors):
+An application spawns the actors of its `SupervisorSpec` in `initialize_supervisor_tree` (`crates/application/src/application_impl.rs`):
 
 ```mermaid
 sequenceDiagram
     participant App
     participant Builder
-    participant Supervisor
-    participant Actor
+    participant Factory
     
-    App->>Builder: initialize_supervisor_tree
-    Builder->>Builder: breadth_first_traversal
+    App->>Builder: initialize_supervisor_tree(spec)
     
-    loop For each level
-        Builder->>Actor: spawn_worker
-        Actor-->>Builder: actor_id
-        Builder->>Supervisor: register_child
+    loop For each child in spec order
+        Builder->>Factory: spawn_actor (worker or nested supervisor)
+        Factory-->>Builder: actor_id
+        opt child is a nested supervisor
+            Builder->>Builder: initialize_supervisor_tree(nested spec)
+        end
     end
     
-    Builder->>Supervisor: start
-    Supervisor->>Supervisor: monitor_children
-    Supervisor-->>App: tree_initialized
+    Builder-->>App: spawned actor ids
 ```
 
-### Breadth-First Traversal
+- **Order**: children are spawned in spec order and a nested supervisor's children are spawned right after it (depth first), not level by level.
+- **Namespace**: the namespace of every spawned actor is the application name.
+- **Class registration**: each child's actor class must be registered in the locator's behavior registry under the application's tenant and name; an unregistered class fails the start and names the class.
 
-1. **Level 0**: Root supervisor spec
-2. **Level 1**: All direct children (workers and supervisors)
-3. **Level 2**: Children of level 1 supervisors
-4. **Continue**: Until all levels are processed
+### Starting a Supervisor
 
-### Link Establishment
+`Supervisor::start` (`crates/actor/src/supervisor/tree/lifecycle.rs`) starts bottom-up: nested supervisors start first, then it verifies that its actors started. A failure rolls back everything started so far, in reverse order, and `start` returns the error. On success it returns a lifetime task that parks without polling; child failure handling is event-driven (`handle_failure()` is invoked when an actor task exits and applies the restart strategy). The restart budget, backoff and escalation that decision follows are described in [Restart Intensity](#restart-intensity).
 
-- **Parent-Child Links**: Established when child is registered
-- **Monitoring**: Supervisor monitors all children
-- **Bidirectional**: Links are bidirectional (cascading failures)
+### Parent-Child Relationships
+
+- **Registration**: `add_child` records the child under its supervisor in the `ActorRegistry` hierarchy (`register_parent_child`); `remove_child` unregisters it.
 
 ---
 
@@ -2013,7 +1953,7 @@ The PlexSpaces unified actor system provides:
 
 1. **Unified Model**: All actors share the same core structure; differences come from facets
 2. **Virtual Actors**: Orleans-style activation/deactivation for millions of instances
-3. **Durable Execution**: Restate-style journaling for exactly-once semantics
+3. **Durable Execution**: Restate-style journaling (at-least-once for the message in flight at a crash, effectively-once per completed `ctx.run` step)
 4. **Supervision Trees**: Erlang/OTP-style fault tolerance with restart strategies
 5. **Facet System**: wasmCloud-style composable capabilities
 6. **Observability**: Prometheus metrics, structured logging, health checks

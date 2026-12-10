@@ -22,8 +22,8 @@ use super::test_helpers::app_request_with_tenant;
 use plexspaces_actor::RequestContextExt;
 use plexspaces_node::NodeBuilder;
 use plexspaces_proto::application::v1::{
-    application_service_server::ApplicationService, ApplicationSpec, ApplicationType,
-    DeployApplicationRequest,
+    application_deploy_service_server::ApplicationDeployService, ApplicationSpec,
+    ApplicationType, DeployApplicationRequest,
 };
 use plexspaces_proto::common::v1::{Message, Metadata};
 use plexspaces_proto::supervision::v1::{
@@ -104,9 +104,11 @@ async fn test_wasm_ask_single_message_id_flow() {
         }),
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     };
     let wasm_module = WasmModule {
         name: "calc-ask-test".to_string(),
@@ -128,18 +130,21 @@ async fn test_wasm_ask_single_message_id_flow() {
         size_bytes: 0,
     };
 
-    let service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    let service = ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    );
     let deploy_req = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: "calc-ask-test".to_string(),
-        name: "calc-ask-test".to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: Some(app_spec),
         initial_state: vec![],
     };
 
-    let deploy_resp = service
+    let deploy_resp = super::test_helpers::deployer(&service)
         .deploy_application(app_request_with_tenant(deploy_req))
         .await
         .expect("deploy should succeed");

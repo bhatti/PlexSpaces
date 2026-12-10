@@ -14,7 +14,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use plexspaces_actor::ActorRef;
 use plexspaces_application::{Application, ApplicationError, ApplicationNode};
-use plexspaces_actor::{BehaviorRegistry, RequestContext, RequestContextExt};
+use plexspaces_actor::{RequestContext, RequestContextExt, ServiceLocator};
 use plexspaces_node::CoordinationComputeTracker;
 use plexspaces_sdk::{call_message, cast_message, json, spawn_with_behavior_type, ActorId};
 use std::collections::HashMap;
@@ -95,9 +95,14 @@ impl Application for ByzantineApplication {
 
         let source_id = 0usize;
         let num_rounds = self.config.num_rounds;
-        let behavior_registry = BehaviorRegistry::new();
+        let behavior_registry = service_locator.get_behavior_registry().await.ok_or_else(|| {
+            ApplicationError::StartupFailed("The service locator has no behavior registry".to_string())
+        })?;
+        // The registry is keyed by the scope the generals are spawned in.
+        let ctx =
+            RequestContext::new_without_auth("byzantine".to_string(), "consensus".to_string());
         behavior_registry
-            .register(BYZANTINE_GENERAL_BEHAVIOR, move |init_payload: &[u8]| {
+            .register(&ctx, "byzantine", BYZANTINE_GENERAL_BEHAVIOR, move |_scope, init_payload: &[u8]| {
                 let init_payload = init_payload.to_vec();
                 Box::pin(async move {
                     let invalid = |reason: String| {
@@ -125,13 +130,10 @@ impl Application for ByzantineApplication {
                         as Box<dyn plexspaces_actor::Actor>)
                 })
             })
-            .await;
-        node.initializable_service_locator()
-            .ok_or_else(|| {
-                ApplicationError::StartupFailed("InitializableServiceLocator not available".to_string())
-            })?
-            .register_behavior_registry(Arc::new(behavior_registry))
-            .await;
+            .await
+            .map_err(|e| {
+                ApplicationError::StartupFailed(format!("Failed to register general behavior: {e}"))
+            })?;
 
         let register_time = register_start.elapsed();
         metrics_tracker.end_coordinate();
@@ -146,9 +148,6 @@ impl Application for ByzantineApplication {
         // =====================================================================
         metrics_tracker.start_coordinate();
         let spawn_start = Instant::now();
-
-        let ctx =
-            RequestContext::new_without_auth("byzantine".to_string(), "consensus".to_string());
 
         let mut general_refs: Vec<ActorRef> = Vec::new();
 
@@ -584,7 +583,8 @@ impl Application for ByzantineApplication {
         Ok(())
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    /// Waits for nothing, so `_limit` has nothing to bound.
+    async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
         info!("🛑 Stopping Byzantine Generals Application");
         info!("✅ Stopped");
         Ok(())

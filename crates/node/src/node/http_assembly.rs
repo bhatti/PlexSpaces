@@ -28,7 +28,7 @@ use super::definition::Node;
 use super::error::NodeError;
 use crate::http_routes::AuthRouteState;
 use crate::ws_registry::WsRegistry;
-use crate::ws_transport_client::PendingAsks;
+use crate::ws_transport_client::WsPendingAsks;
 use plexspaces_actor::ServiceLocator as _;
 use plexspaces_grpc_middleware::JwtKeyPair;
 use plexspaces_services::actor_service::ActorServiceImpl;
@@ -39,8 +39,10 @@ use std::sync::Arc;
 /// Everything the HTTP routes are built from.
 pub(super) struct HttpGatewayInputs {
     pub(super) actor_service: Arc<ActorServiceImpl>,
-    pub(super) node_connectivity: Arc<dyn plexspaces_actor::NodeConnectivity>,
+    /// The instance the gRPC server hosts, so both transports share one metric-label bound.
+    pub(super) application: Arc<plexspaces_services::application_service::ApplicationServiceImpl>,
     pub(super) node_service: Arc<plexspaces_services::node_service::NodeServiceImpl>,
+    pub(super) metrics: Arc<plexspaces_services::metrics_service::MetricsServiceImpl>,
     pub(super) auth_disabled: bool,
     pub(super) jwt_key_pair: Option<Arc<JwtKeyPair>>,
     pub(super) auth_route_state: Option<AuthRouteState>,
@@ -62,7 +64,7 @@ impl Node {
         inputs: HttpGatewayInputs,
     ) -> Result<axum::Router, NodeError> {
         let ws_registry = self.create_ws_registry();
-        let pending_asks = Arc::new(PendingAsks::new());
+        let pending_asks = Arc::new(WsPendingAsks::new());
         let ws_state = self
             .create_ws_route_state(&inputs, ws_registry.clone(), pending_asks.clone())
             .await;
@@ -76,7 +78,8 @@ impl Node {
             inputs.actor_service.clone(),
             self.service_locator.clone(),
             inputs.node_service,
-            inputs.node_connectivity,
+            inputs.metrics,
+            &inputs.application,
             inputs.auth_disabled,
             inputs.jwt_key_pair.clone(),
             inputs.auth_route_state,
@@ -92,13 +95,21 @@ impl Node {
             inputs.dashboard_http,
             inputs.token_repo,
         );
-        Ok(Self::with_gateway_auth(http_routes, gateway_state))
+        Ok(crate::http_serve::limit_body_idle(
+            Self::with_gateway_auth(http_routes, gateway_state),
+            crate::http_serve::REST_BODY_IDLE_TIMEOUT,
+        ))
     }
 
     /// Construct WS registry for WebSocket thin-client support, with a stale-session reaper
     /// that uses 3× the heartbeat interval as the staleness threshold.
     fn create_ws_registry(&self) -> Arc<WsRegistry> {
-        let ws_registry = Arc::new(WsRegistry::new());
+        let ws_registry = Arc::new(WsRegistry::with_limits(
+            crate::ws_registry::SessionLimits::from_config(
+                self.config.max_thin_sessions_per_tenant,
+                self.config.max_thin_sessions,
+            ),
+        ));
         WsRegistry::spawn_reaper(
             ws_registry.clone(),
             std::time::Duration::from_millis(heartbeat_interval_ms(&self.config) * 3),
@@ -110,7 +121,7 @@ impl Node {
         &self,
         inputs: &HttpGatewayInputs,
         ws_registry: Arc<WsRegistry>,
-        pending_asks: Arc<PendingAsks>,
+        pending_asks: Arc<WsPendingAsks>,
     ) -> crate::http_routes::WsRouteState {
         let ws_node_registry = self.service_locator.get_node_registry().await;
         crate::http_routes::WsRouteState {
@@ -126,6 +137,9 @@ impl Node {
             )),
             token_repo: inputs.token_repo.clone(),
             clock: self.service_locator.clock(),
+            cors_allowed_origins: self.cors_allowed_origins().await.into(),
+            served_hosts: self.served_hosts().await.into(),
+            loopback_bind: super::auth::bind_is_loopback(&self.config.listen_addr),
         }
     }
 
@@ -133,17 +147,17 @@ impl Node {
     async fn register_ws_transport_clients(
         &self,
         ws_registry: Arc<WsRegistry>,
-        pending_asks: Arc<PendingAsks>,
+        pending_asks: Arc<WsPendingAsks>,
         auth_disabled: bool,
     ) -> Result<(), NodeError> {
         use crate::ws_transport_client::{WsActorTransportClient, WsNodeTransportClient};
-        use plexspaces_actor::InitializableServiceLocator;
 
-        let (grpc_actor, grpc_node) = self
+        let clients = self
             .service_locator
-            .grpc_transport_clients()
+            .get_clients_manager()
             .await
-            .map_err(NodeError::ConfigError)?;
+            .ok_or_else(|| NodeError::ConfigError("ClientsManager is not initialized".to_string()))?;
+        let (grpc_actor, grpc_node) = clients.grpc_transport_clients();
 
         let ws_actor = std::sync::Arc::new(WsActorTransportClient::new(
             ws_registry.clone(),
@@ -157,12 +171,12 @@ impl Node {
             grpc_node as std::sync::Arc<dyn plexspaces_service_traits::NodeTransportClient>,
         ));
 
-        self.service_locator
+        clients
             .register_actor_transport_client(
                 ws_actor as std::sync::Arc<dyn plexspaces_service_traits::ActorTransportClient>,
             )
             .await;
-        self.service_locator
+        clients
             .register_node_transport_client(
                 ws_node as std::sync::Arc<dyn plexspaces_service_traits::NodeTransportClient>,
             )
@@ -217,7 +231,9 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http_gateway::test_support::{bearer, gateway_state, request, test_key};
+    use crate::http_gateway::test_support::{
+        auth_route_state, bearer, gateway_state, request, test_key,
+    };
     use crate::http_routes::ws_routes::CachedSysinfo;
     use crate::http_routes::{policy_gate, WsRouteState};
     use axum::http::{HeaderMap, StatusCode};
@@ -225,33 +241,21 @@ mod tests {
 
     const PROBE_PATH: &str = "/api/v1/dashboard/probe";
 
-    struct NoConnectivity;
-
-    #[async_trait::async_trait]
-    impl plexspaces_actor::NodeConnectivity for NoConnectivity {
-        async fn connect_to_nodes(
-            &self,
-            _: Vec<String>,
-            _: Option<u64>,
-        ) -> Result<plexspaces_actor::ConnectNodesResult, String> {
-            Err("not connected in this test".to_string())
-        }
-    }
-
     /// The identity headers the handler sees, as `tenant|admin`.
     async fn echo_identity(headers: HeaderMap) -> String {
         let value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
         format!("{}|{}", value("x-tenant-id"), value("x-admin"))
     }
 
-    /// The node's routes plus the probe, inside `with_gateway_auth`, authentication on.
-    fn assembled(key: &Arc<JwtKeyPair>) -> axum::Router {
+    /// The node's routes (with the user-service routes and the tracing control, as a node that
+    /// has both) plus the probe, inside `with_gateway_auth`, authentication on.
+    async fn assembled(key: &Arc<JwtKeyPair>) -> axum::Router {
         let state = gateway_state(Some(key.clone()), Ok(false));
         let (actor_service, auth_disabled, jwt_key_pair, locator, _, token_repo) = state.clone();
         let ws_state = WsRouteState {
             actor_service: actor_service.clone(),
             ws_registry: Arc::new(WsRegistry::new()),
-            pending_asks: Arc::new(PendingAsks::new()),
+            pending_asks: Arc::new(WsPendingAsks::new()),
             service_locator: locator.clone(),
             node_registry: None,
             auth_disabled,
@@ -259,27 +263,36 @@ mod tests {
             sysinfo_cache: Arc::new(tokio::sync::RwLock::new(CachedSysinfo::new())),
             token_repo,
             clock: Arc::new(plexspaces_common::SystemClock),
+            cors_allowed_origins: Arc::from(vec![LISTED_ORIGIN.to_string()]),
+            served_hosts: Arc::default(),
+            loopback_bind: false,
         };
+        let (host_metrics, process_sampler) = plexspaces_services::host_metrics::test_samplers();
         let node_service = Arc::new(plexspaces_services::node_service::NodeServiceImpl::new(
             locator.clone(),
             "test-node".to_string(),
             tokio::time::Instant::now(),
-            Arc::new(plexspaces_services::host_metrics::HostMetricsSampler::new()),
-            Arc::new(std::sync::Mutex::new(
-                plexspaces_actor::ProcessResourceSampler::new().expect("current process"),
-            )),
+            host_metrics,
+            process_sampler, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
         ));
+        let application = plexspaces_services::application_service::ApplicationServiceImpl::new(
+            locator.clone(),
+            None,
+            std::time::Duration::from_secs(25),
+            Arc::new(plexspaces_actor::NoMetricScopes),
+        );
         let routes = crate::http_routes::all_http_routes(
             actor_service,
             locator,
             node_service,
-            Arc::new(NoConnectivity),
+            Arc::new(plexspaces_actor::FixedMetricsText("")),
+            &application,
             auth_disabled,
             jwt_key_pair,
-            None,
+            Some(auth_route_state(key).await),
             ws_state,
             Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-            None,
+            Some(Arc::new(TracingControlServiceImpl::new())),
         );
         let probe = axum::Router::new().route(PROBE_PATH, axum::routing::get(echo_identity));
         Node::with_gateway_auth(routes.merge(probe), state)
@@ -294,8 +307,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_assembly_refuses_a_request_without_a_token_on_every_kind_of_route() {
-        let router = assembled(&test_key());
-        let undeploy = policy_gate::UNDEPLOY.path.replace(":application_id", "x");
+        let router = assembled(&test_key()).await;
+        let undeploy = policy_gate::UNDEPLOY.path.replace("{application_id}", "x");
         for (method, uri) in [
             ("DELETE", undeploy.as_str()),
             ("GET", "/api/v1/dashboard/summary"),
@@ -307,83 +320,62 @@ mod tests {
         }
     }
 
-    /// The string literals that follow `marker` in `source`.
-    fn literals_after(source: &str, marker: &str) -> Vec<String> {
-        source
-            .split(marker)
-            .skip(1)
-            .filter_map(|rest| rest.trim_start().strip_prefix('"'))
-            .filter_map(|rest| rest.split('"').next())
-            .filter(|literal| literal.starts_with('/'))
-            .map(str::to_string)
-            .collect()
-    }
-
     /// A request path that matches the route `pattern`.
     fn path_matching(pattern: &str) -> String {
         pattern
             .split('/')
-            .map(|segment| match segment.chars().next() {
-                Some(':') => "x".to_string(),
-                Some('*') => "x/y".to_string(),
-                _ => segment.to_string(),
+            .map(|segment| match segment {
+                s if s.starts_with("{*") => "x/y".to_string(),
+                s if s.starts_with('{') => "x".to_string(),
+                s => s.to_string(),
             })
             .collect::<Vec<_>>()
             .join("/")
     }
 
-    /// Whether the route is registered only by a node with a tracing control or user service.
-    fn conditional_group(pattern: &str) -> bool {
-        pattern.starts_with("/api/v1/admin/tracing/") || pattern.starts_with("/api/v1/auth/")
-    }
-
-    /// Every route the node registers is public (listed in `PUBLIC_ROUTES`) or answers 401
-    /// without a token. The patterns are read from the sources that register them: the route
-    /// table of `policy_gate` and the dashboard router.
+    /// Every route the node and the dashboard declare, through the real `all_http_routes` and
+    /// dashboard router with authentication on: a pattern is public (a `Public` row) and answers
+    /// without a token, or answers 401 without one, and each public row answers by its own
+    /// method. The OIDC rows are registered only for a node with OIDC configured, which this
+    /// assembly has not: they reach the router's 404, not the gateway's 401.
     #[tokio::test]
-    async fn every_registered_route_is_listed_as_public_or_refuses_a_request_without_a_token() {
-        let mut patterns = literals_after(include_str!("../http_routes/policy_gate.rs"), "path:");
+    async fn every_declared_route_is_public_or_refuses_a_request_without_a_token() {
+        use crate::http_routes::policy_gate::{GATED_ROUTES, OPEN_ROUTES};
+        let router = assembled(&test_key()).await;
+        let mut patterns: std::collections::BTreeSet<&str> = GATED_ROUTES
+            .iter()
+            .map(|route| route.path)
+            .chain(OPEN_ROUTES.iter().map(|route| route.path))
+            .collect();
         #[cfg(feature = "dashboard")]
-        patterns.extend(literals_after(
-            include_str!("../../../dashboard/src/dashboard_handlers.rs"),
-            ".route(",
-        ));
-        assert!(patterns.len() > 25, "the route sources were not read: {patterns:?}");
-        let router = assembled(&test_key());
+        patterns.extend(plexspaces_dashboard::DASHBOARD_HTTP_ROUTES.iter().map(|r| r.path));
+        assert!(patterns.contains(policy_gate::WS.path), "the WebSocket route is probed");
 
-        for pattern in &patterns {
+        for pattern in patterns {
             let uri = path_matching(pattern);
             let (status, _) = answer(&router, request("GET", &uri, None, None)).await;
-            let public = crate::http_gateway::PUBLIC_ROUTES.iter().any(|route| {
-                route.pattern == pattern && route.method == axum::http::Method::GET
-            });
+            let public = crate::http_gateway::public_routes()
+                .any(|route| route.is_public_for(&axum::http::Method::GET, pattern));
             if public {
-                assert_ne!(status, StatusCode::UNAUTHORIZED, "{pattern} is public");
-            } else if conditional_group(pattern) {
-                // Registered only when the node has a tracing control service or a user
-                // service, which this assembly has not.
-                assert!(
-                    [StatusCode::UNAUTHORIZED, StatusCode::NOT_FOUND].contains(&status),
-                    "{pattern}: {status}"
-                );
+                assert_ne!(status, StatusCode::UNAUTHORIZED, "GET {pattern} is public");
             } else {
-                assert_eq!(status, StatusCode::UNAUTHORIZED, "{pattern} is not listed as public");
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "GET {pattern} is not public");
             }
         }
-        // Every listed public route is a registered one.
-        for route in crate::http_gateway::PUBLIC_ROUTES.iter() {
-            let registered = patterns.iter().any(|pattern| pattern == route.pattern)
-                || route.pattern.starts_with("/apps/");
-            assert!(registered || !cfg!(feature = "dashboard"), "{} is not registered", route.pattern);
+        for route in crate::http_gateway::public_routes() {
+            let uri = path_matching(route.path);
+            let req = request(route.method.as_str(), &uri, None, None);
+            let (status, _) = answer(&router, req).await;
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{} {} is public", route.method, uri);
         }
     }
 
-    /// `all_http_routes` registers no fallback: an unknown URL is the router's 404 here, so in
-    /// the real server (where tonic's fallback is merged) it is tonic's guard that answers it
-    /// (see `an_unknown_path_is_answered_by_the_grpc_guard_not_by_a_router_404`).
+    /// `all_http_routes` registers no fallback: the sealed server answers an unknown plain HTTP
+    /// URL with a 404 and sends only gRPC requests to the gRPC guard (see
+    /// `an_unknown_path_is_a_404_for_http_and_the_grpc_guard_for_grpc`).
     #[tokio::test]
     async fn the_http_routes_register_no_fallback() {
-        let router = assembled(&test_key());
+        let router = assembled(&test_key()).await;
 
         let (status, _) = answer(&router, request("GET", "/no/such/route", None, None)).await;
 
@@ -393,9 +385,9 @@ mod tests {
     #[tokio::test]
     async fn the_assembly_refuses_a_member_on_a_tenant_admin_route() {
         let key = test_key();
-        let router = assembled(&key);
+        let router = assembled(&key).await;
         let member = bearer(&key, false);
-        let uri = policy_gate::UNDEPLOY.path.replace(":application_id", "x");
+        let uri = policy_gate::UNDEPLOY.path.replace("{application_id}", "x");
         let (status, _) = answer(&router, request("DELETE", &uri, Some(&member), None)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
@@ -404,7 +396,7 @@ mod tests {
     #[tokio::test]
     async fn the_assembly_lets_a_member_reach_the_dashboard_handlers() {
         let key = test_key();
-        let router = assembled(&key);
+        let router = assembled(&key).await;
         let member = bearer(&key, false);
         let req = request("GET", "/api/v1/dashboard/summary", Some(&member), None);
         let (status, _) = answer(&router, req).await;
@@ -412,10 +404,38 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    /// The browser origin the assembled node lists in `cors_allowed_origins`.
+    const LISTED_ORIGIN: &str = "https://console.example.com";
+
+    fn ws_request(authorization: Option<&str>, origin: &str) -> axum::extract::Request {
+        let mut req = request("GET", "/ws", authorization, None);
+        req.headers_mut().insert("origin", origin.parse().unwrap());
+        req
+    }
+
+    #[tokio::test]
+    async fn the_assembly_judges_the_origin_of_a_ws_upgrade_after_the_token() {
+        let key = test_key();
+        let router = assembled(&key).await;
+        let member = bearer(&key, false);
+
+        let (status, body) = answer(&router, ws_request(Some(&member), "https://evil.example")).await;
+        assert_eq!((status, body.as_str()), (StatusCode::FORBIDDEN, r#"{"error":"origin not allowed"}"#));
+
+        // Without a token the caller gets the authentication answer, whatever the origin.
+        let (status, _) = answer(&router, ws_request(None, "https://evil.example")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // A listed origin gets past the layer; the handler then refuses the plain GET.
+        let (status, _) = answer(&router, ws_request(Some(&member), LISTED_ORIGIN)).await;
+        assert_ne!(status, StatusCode::FORBIDDEN);
+        assert_ne!(status, StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn the_assembly_replaces_forged_identity_headers_with_the_claims() {
         let key = test_key();
-        let router = assembled(&key);
+        let router = assembled(&key).await;
         let member = bearer(&key, false);
         let mut req = request("GET", PROBE_PATH, Some(&member), None);
         req.headers_mut().insert("x-tenant-id", "tenant-evil".parse().unwrap());

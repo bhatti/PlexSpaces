@@ -21,7 +21,7 @@
 
 use tonic::{Request, Response, Status};
 
-use plexspaces_actor::{ActorId, ActorRegistryError, RequestContext};
+use plexspaces_actor::{ActorId, RequestContext};
 use plexspaces_proto::actor::v1::{
     ActorDownNotification, DemonitorActorRequest, LinkActorRequest, LinkActorResponse,
     MonitorActorRequest, MonitorActorResponse, UnlinkActorRequest, UnlinkActorResponse,
@@ -32,15 +32,11 @@ use super::service::ActorServiceImpl;
 use super::supervision;
 use plexspaces_actor::grpc_request_context::authorize;
 
-/// The gRPC status of a failed link or monitor operation: visibility and link/monitor denials
-/// are `PERMISSION_DENIED`, anything else is `INTERNAL`.
-fn link_error_status(operation: &str, error: ActorRegistryError) -> Status {
-    match error {
-        ActorRegistryError::LinkMonitorDenied(m) => Status::permission_denied(m),
-        ActorRegistryError::VisibilityDenied(m) => Status::permission_denied(m),
-        other => Status::internal(format!("{operation} failed: {other}")),
-    }
-}
+/// Why a link `__EXIT__` is refused: no link of the two actors was recorded on this node.
+const NOT_LINKED: &str = "the actors are not linked";
+
+/// Why a `__DOWN__` is refused: this node issued no monitor it answers.
+const NOT_MONITORED: &str = "the actor is not monitored";
 
 /// Authorizes the namespace of every operand of a link or monitor operation.
 ///
@@ -77,7 +73,7 @@ impl ActorServiceImpl {
         let monitor_ref = registry
             .monitor(&routing_ctx, &target_id, &supervisor_id)
             .await
-            .map_err(|e| link_error_status("monitor", e))?;
+            .map_err(Status::from)?;
 
         Ok(Response::new(MonitorActorResponse {
             request_id: req.request_id.clone(),
@@ -117,7 +113,7 @@ impl ActorServiceImpl {
         registry
             .demonitor(&routing_ctx, &target_id, &supervisor_id, &req.monitor_ref)
             .await
-            .map_err(|e| link_error_status("demonitor", e))?;
+            .map_err(Status::from)?;
 
         Ok(Response::new(Empty {}))
     }
@@ -145,15 +141,27 @@ impl ActorServiceImpl {
             // A normal or shutdown exit does not propagate over links.
             return Ok(Response::new(Empty {}));
         };
+        // An exit signal comes only from a peer this node linked the actor to: without a link
+        // any caller of the namespace could kill the actor with a forged `__EXIT__`.
+        if req.is_link_signal
+            && !registry.get_links(&routing_ctx, &supervisor_id).await.contains(&terminated_id)
+        {
+            return Err(Status::failed_precondition(NOT_LINKED));
+        }
+        // A DOWN comes only for a monitor this node issued, and answers it once.
+        if !req.is_link_signal
+            && !registry
+                .actor_monitor()
+                .forget_outgoing_monitor(&routing_ctx, &supervisor_id, &terminated_id, &req.monitor_ref)
+        {
+            return Err(Status::failed_precondition(NOT_MONITORED));
+        }
         // A link EXIT is delivered like any exit signal: the linked actor either traps it or
         // terminates, and its termination watcher then notifies its own monitors and links.
         registry
             .tell(&routing_ctx, &supervisor_id, message)
             .await
-            .map_err(|e| match e {
-                ActorRegistryError::VisibilityDenied(m) => Status::permission_denied(m),
-                other => Status::internal(format!("tell failed: {}", other)),
-            })?;
+            .map_err(Status::from)?;
 
         Ok(Response::new(Empty {}))
     }
@@ -167,21 +175,25 @@ impl ActorServiceImpl {
             .caller_context(request.metadata(), request.extensions(), &Default::default())
             .await?;
         let req = request.into_inner();
+        let (a, b) = self.authorized_operands(&routing_ctx, &req.actor_id, &req.linked_actor_id)?;
+        self.get_actor_registry().await.link(&routing_ctx, &a, &b).await.map_err(Status::from)?;
+        Ok(Response::new(LinkActorResponse { request_id: req.request_id, success: true }))
+    }
 
-        let a = self.parse_canonical_actor_id(&req.actor_id)?;
-        let b = self.parse_canonical_actor_id(&req.linked_actor_id)?;
-        authorize_operands(&routing_ctx, &[&a, &b])?;
-
-        self.get_actor_registry()
-            .await
-            .link(&routing_ctx, &a, &b)
-            .await
-            .map_err(|e| link_error_status("link", e))?;
-
-        Ok(Response::new(LinkActorResponse {
-            request_id: req.request_id.clone(),
-            success: true,
-        }))
+    /// The peer half of a link another node issued: records this node's half and calls nobody
+    /// back. Node-to-node only (the auth policy refuses user tokens).
+    pub(super) async fn peer_link_actor_rpc(
+        &self,
+        request: Request<LinkActorRequest>,
+    ) -> Result<Response<LinkActorResponse>, Status> {
+        self.check_accepting_requests().await?;
+        let routing_ctx = self
+            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .await?;
+        let req = request.into_inner();
+        let (a, b) = self.authorized_operands(&routing_ctx, &req.actor_id, &req.linked_actor_id)?;
+        self.get_actor_registry().await.link_from_peer(&routing_ctx, &a, &b).await.map_err(Status::from)?;
+        Ok(Response::new(LinkActorResponse { request_id: req.request_id, success: true }))
     }
 
     pub(super) async fn unlink_actor_rpc(
@@ -193,20 +205,36 @@ impl ActorServiceImpl {
             .caller_context(request.metadata(), request.extensions(), &Default::default())
             .await?;
         let req = request.into_inner();
+        let (a, b) = self.authorized_operands(&routing_ctx, &req.actor_id, &req.linked_actor_id)?;
+        self.get_actor_registry().await.unlink(&routing_ctx, &a, &b).await.map_err(Status::from)?;
+        Ok(Response::new(UnlinkActorResponse { request_id: req.request_id, success: true }))
+    }
 
-        let a = self.parse_canonical_actor_id(&req.actor_id)?;
-        let b = self.parse_canonical_actor_id(&req.linked_actor_id)?;
-        authorize_operands(&routing_ctx, &[&a, &b])?;
+    /// The peer half of an unlink another node issued (see [`Self::peer_link_actor_rpc`]).
+    pub(super) async fn peer_unlink_actor_rpc(
+        &self,
+        request: Request<UnlinkActorRequest>,
+    ) -> Result<Response<UnlinkActorResponse>, Status> {
+        self.check_accepting_requests().await?;
+        let routing_ctx = self
+            .caller_context(request.metadata(), request.extensions(), &Default::default())
+            .await?;
+        let req = request.into_inner();
+        let (a, b) = self.authorized_operands(&routing_ctx, &req.actor_id, &req.linked_actor_id)?;
+        self.get_actor_registry().await.unlink_from_peer(&routing_ctx, &a, &b).await.map_err(Status::from)?;
+        Ok(Response::new(UnlinkActorResponse { request_id: req.request_id, success: true }))
+    }
 
-        self.get_actor_registry()
-            .await
-            .unlink(&routing_ctx, &a, &b)
-            .await
-            .map_err(|e| link_error_status("unlink", e))?;
-
-        Ok(Response::new(UnlinkActorResponse {
-            request_id: req.request_id.clone(),
-            success: true,
-        }))
+    /// Parses the two operands of a link or unlink and authorizes their namespaces.
+    fn authorized_operands(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &str,
+        linked_actor_id: &str,
+    ) -> Result<(ActorId, ActorId), Status> {
+        let a = self.parse_canonical_actor_id(actor_id)?;
+        let b = self.parse_canonical_actor_id(linked_actor_id)?;
+        authorize_operands(ctx, &[&a, &b])?;
+        Ok((a, b))
     }
 }

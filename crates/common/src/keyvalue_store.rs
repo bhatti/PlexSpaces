@@ -49,6 +49,10 @@ pub enum KeyValueStoreError {
     /// CAS (compare-and-swap) conflict.
     #[error("CAS conflict: expected value mismatch")]
     CasConflict,
+
+    /// The context carries no tenant, so the key has no owner scope.
+    #[error("Tenant required: key-value access requires a non-empty tenant_id")]
+    TenantRequired,
 }
 
 impl KeyValueStoreError {
@@ -65,6 +69,9 @@ impl KeyValueStoreError {
             }
             KeyValueStoreError::CasConflict => {
                 KeyValueStoreErrorCode::KeyValueStoreErrorCasConflict
+            }
+            KeyValueStoreError::TenantRequired => {
+                KeyValueStoreErrorCode::KeyValueStoreErrorTenantRequired
             }
         }
     }

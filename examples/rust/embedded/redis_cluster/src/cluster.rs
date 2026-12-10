@@ -9,9 +9,6 @@
 use crate::storage::StorageActor;
 use crate::RedisResult;
 use anyhow::{Context, Result};
-use plexspaces_actor::{
-    behavior_factory::BehaviorRegistry, InitializableServiceLocator,
-};
 use plexspaces_proto::actor::v1::{
     CollectiveReduction, DataParallelConfig, NodePlacement, NodePlacementStrategy,
     PartitionStrategy, RebalancePolicy, ShardGroup,
@@ -25,7 +22,7 @@ use std::sync::Arc;
 pub use plexspaces_sdk::ShardGroupClientTrait as _;
 
 /// Create a shard group using a caller-supplied `RequestContext` (with proper tenant/namespace).
-/// Bypasses `ShardGroupClientLocal::create_shard_group` which uses the empty-namespace system context.
+/// Used where the caller needs a per-call context rather than the client's fixed tenant/namespace.
 async fn create_shard_group_with_ctx(
     actor_service: Arc<dyn plexspaces_actor::ActorService>,
     ctx: &RequestContext,
@@ -123,19 +120,21 @@ pub async fn register_storage_behavior(
     role: &'static str,
 ) -> Result<()> {
     let counter = Arc::new(AtomicUsize::new(0));
-    let registry = BehaviorRegistry::new();
+    let registry = plexspaces_actor::ServiceLocator::get_behavior_registry(&*node.service_locator())
+        .await
+        .ok_or_else(|| anyhow::anyhow!("the service locator has no behavior registry"))?;
+    // The registry is keyed by the scope the shard groups spawn in (see `setup_redis_cluster`).
+    let scope = RequestContext::new_without_auth("redis-tenant".to_string(), "redis".to_string());
     registry
-        .register_simple("storage_actor", move || {
+        .register_simple(&scope, "redis_cluster", "storage_actor", move || {
             let id = counter.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 Ok(Box::new(StorageActor::new_with_id(id, role))
                     as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(registry))
-        .await;
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to register the storage behavior: {}", e))?;
     Ok(())
 }
 
@@ -212,10 +211,9 @@ pub async fn setup_redis_cluster(
         "redis".to_string(),
     );
 
-    let mut sg_client = ShardGroupClientLocal::new(master_node.service_locator())
+    let mut sg_client = ShardGroupClientLocal::new(master_node.service_locator(), "redis-tenant", "redis")
         .await
-        .context("failed to create ShardGroupClientLocal")?
-        .with_namespace("redis-tenant", "redis");
+        .context("failed to create ShardGroupClientLocal")?;
 
     let actor_service = master_node
         .service_locator()

@@ -5,7 +5,7 @@ edition = "2021"
 license = "AGPL-3.0-or-later"
 authors = ["Shahzad A. Bhatti <bhatti@plexobject.com>"]
 description = "S3-compatible blob storage service for PlexSpaces framework"
-repository = "https://github.com/plexobject/plexspaces"
+repository = "https://github.com/bhatti/PlexSpaces"
 
 [dependencies]
 async-trait = { workspace = true }
@@ -18,7 +18,7 @@ chrono = { workspace = true }
 ulid = { workspace = true }
 sha2 = "0.10"
 hex = "0.4"
-bytes = "1.5"
+bytes = { workspace = true }
 tempfile = "3.10"
 which = "6"
 reqwest = { version = "0.12", features = ["json"] }
@@ -50,7 +50,7 @@ plexspaces-keyvalue = { path = "../keyvalue", features = ["blob-backend"] }
 
 # HTTP server support (optional, for HTTP handlers)
 tonic = { workspace = true, optional = true }
-axum = { version = "0.7", features = ["multipart"], optional = true }
+axum = { workspace = true, optional = true }
 
 [dev-dependencies]
 futures = { workspace = true }
@@ -58,9 +58,9 @@ futures = { workspace = true }
 sqlx = { workspace = true }
 # Applies the unified migrations to the PostgreSQL test database
 plexspaces-db = { path = "../../db" }
-tower = { version = "0.4", features = ["util"] }
-# Test helpers for checking DynamoDB Local availability
-plexspaces-common = { path = "../common", features = ["test-helpers"] }
+tower = { workspace = true }
+# Route-table guard test scans the production sources
+plexspaces-test-utils = { path = "../test-utils" }
 
 [features]
 default = []

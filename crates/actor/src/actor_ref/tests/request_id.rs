@@ -20,7 +20,6 @@
 
 use plexspaces_proto::common::v1::Message;
 
-use crate::actor_ref::ask::ask_error_from_registry;
 use crate::actor_ref::request_id::ensure_request_id;
 use crate::actor_ref::ActorRefError;
 use crate::actor_registry::ActorRegistryError;
@@ -63,32 +62,39 @@ fn target() -> ActorId {
 
 #[test]
 fn registry_timeout_maps_to_ref_timeout() {
-    let mapped = ask_error_from_registry(ActorRegistryError::Timeout, &target());
+    let mapped = ActorRegistryError::Timeout.into_ref_error(&target());
     assert!(matches!(mapped, ActorRefError::Timeout));
 }
 
 #[test]
 fn registry_not_found_keeps_a_parsable_actor_id() {
     let id = target();
-    let mapped =
-        ask_error_from_registry(ActorRegistryError::ActorNotFound(id.to_string()), &target());
+    let mapped = ActorRegistryError::ActorNotFound(id.to_string()).into_ref_error(&target());
     assert!(matches!(mapped, ActorRefError::ActorNotFound(found) if found == id));
 }
 
 #[test]
 fn registry_not_found_with_unparsable_id_still_names_an_actor() {
-    let mapped = ask_error_from_registry(
-        ActorRegistryError::ActorNotFound("???".to_string()),
-        &target(),
-    );
+    let mapped = ActorRegistryError::ActorNotFound("???".to_string()).into_ref_error(&target());
     assert!(matches!(mapped, ActorRefError::ActorNotFound(_)));
 }
 
 #[test]
 fn other_registry_errors_become_send_failures() {
-    let mapped = ask_error_from_registry(
-        ActorRegistryError::SendFailed("boom".to_string()),
-        &target(),
-    );
+    let mapped = ActorRegistryError::SendFailed("boom".to_string()).into_ref_error(&target());
     assert!(matches!(mapped, ActorRefError::SendFailed(m) if m.contains("boom")));
+}
+
+#[test]
+fn a_full_mailbox_and_a_visibility_denial_keep_their_kind() {
+    let full = ActorRegistryError::MailboxFull { depth: 3, capacity: 4, retry_after_ms: 9 }
+        .into_ref_error(&target());
+    assert!(matches!(
+        full,
+        ActorRefError::MailboxFull { depth: 3, capacity: 4, retry_after_ms: 9 }
+    ));
+    let denied = ActorRegistryError::VisibilityDenied("no".to_string()).into_ref_error(&target());
+    assert!(matches!(denied, ActorRefError::VisibilityDenied(m) if m == "no"));
+    let namespace = ActorRegistryError::NamespaceNotAllowed.into_ref_error(&target());
+    assert!(matches!(namespace, ActorRefError::NamespaceNotAllowed));
 }

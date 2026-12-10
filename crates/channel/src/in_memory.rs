@@ -29,9 +29,10 @@
 //! ## Design
 //! - One queue under a short `std::sync::Mutex` (never held across an await): `ready` ordered by
 //!   send sequence (so a requeued or expired message returns to its original position),
-//!   `claimed` ordered by expiry, and a bounded list of dead letters.
+//!   `claimed` ordered by expiry, `delayed` (nacked with a delay) ordered by due time, and a
+//!   bounded list of dead letters.
 //! - Expiry is lazy: every operation first releases claims whose expiry passed according to the
-//!   injected [`Clock`]. A blocked receiver sleeps until the earliest expiry or a wake-up.
+//!   injected [`Clock`]. A blocked receiver sleeps until the earliest expiry or due time, or a wake-up.
 //! - `capacity > 0` bounds unsettled messages (waiting plus claimed) with a semaphore, so a send
 //!   blocks (or times out) until a consumer acks or the retry budget is spent.
 
@@ -96,6 +97,8 @@ struct QueueState {
     next_seq: u64,
     ready: BTreeMap<u64, Entry>,
     claimed: BTreeMap<ClaimKey, Entry>,
+    /// Nacked messages hidden until their key's epoch millisecond, then moved to `ready`.
+    delayed: BTreeMap<ClaimKey, Entry>,
     /// Claim keys by message id, in claim order.
     claims_by_id: HashMap<String, Vec<ClaimKey>>,
     dead_letters: VecDeque<Message>,
@@ -104,16 +107,26 @@ struct QueueState {
 
 impl QueueState {
     fn unsettled(&self) -> u64 {
-        (self.ready.len() + self.claimed.len()) as u64
+        (self.ready.len() + self.claimed.len() + self.delayed.len()) as u64
     }
 
     /// Routes a message that was not acked: back to `ready` while its retry budget lasts, else
-    /// to the dead letters (when `dlq`) or nowhere. Returns the fate and the new delivery count.
-    fn fail(&mut self, mut entry: Entry, requeue: bool, budget: &Budget) -> (Fate, u32) {
+    /// to the dead letters (when `dlq`) or nowhere. A requeue with `visible_at` (epoch ms) stays
+    /// hidden until then. Returns the fate and the new delivery count.
+    fn fail(
+        &mut self,
+        mut entry: Entry,
+        requeue: bool,
+        budget: &Budget,
+        visible_at: Option<i64>,
+    ) -> (Fate, u32) {
         let delivered = entry.delivered;
         if requeue && delivered < budget.max_retries {
             entry.delivered += 1;
-            self.ready.insert(entry.seq, entry);
+            match visible_at {
+                Some(at) => self.delayed.insert((at, entry.seq), entry),
+                None => self.ready.insert(entry.seq, entry),
+            };
             return (Fate::Requeued, delivered + 1);
         }
         if budget.dlq {
@@ -143,13 +156,28 @@ impl QueueState {
         while let Some(entry) = self.claimed.first_entry().filter(|e| e.key().0 <= now_ms) {
             let (key, entry) = entry.remove_entry();
             self.forget_claim(&entry.message.id, key);
-            match self.fail(entry, true, budget).0 {
+            match self.fail(entry, true, budget, None).0 {
                 Fate::Requeued => expired.requeued += 1,
                 Fate::DeadLettered => expired.dead_lettered += 1,
                 Fate::Dropped => expired.dropped += 1,
             }
         }
         expired
+    }
+
+    /// Makes every delayed message whose time has come claimable again, at its send position.
+    fn release_due(&mut self, now_ms: i64) {
+        while let Some(due) = self.delayed.first_entry().filter(|e| e.key().0 <= now_ms) {
+            let entry = due.remove();
+            self.ready.insert(entry.seq, entry);
+        }
+    }
+
+    /// Milliseconds until the earliest delayed message becomes claimable.
+    fn next_due_in(&self, now_ms: i64) -> Option<Duration> {
+        self.delayed
+            .first_key_value()
+            .map(|((at, _), _)| Duration::from_millis((at - now_ms).max(0) as u64))
     }
 
     /// Takes the claim of `id` (the earliest one) out of the table.
@@ -334,6 +362,7 @@ impl InMemoryChannel {
         let now = self.clock.now_ms();
         let mut state = self.lock();
         let expired = state.release_expired(now, &self.budget);
+        state.release_due(now);
         let mut batch = Vec::new();
         while batch.len() < max as usize {
             let Some((_, mut entry)) = state.ready.pop_first() else { break };
@@ -352,7 +381,10 @@ impl InMemoryChannel {
         let next_expiry = state
             .claimed
             .first_key_value()
-            .map(|((expires, _), _)| Duration::from_millis((expires - now).max(0) as u64));
+            .map(|((expires, _), _)| Duration::from_millis((expires - now).max(0) as u64))
+            .into_iter()
+            .chain(state.next_due_in(now))
+            .min();
         drop(state);
         self.settle_expired(&expired);
         if !self.claims {
@@ -512,16 +544,18 @@ impl Channel for InMemoryChannel {
         Ok(())
     }
 
-    /// Requeues or dead-letters; the redelivery `delay` is ignored (see
-    /// `capabilities().delayed_redelivery`).
-    async fn nack(&self, message_id: &str, requeue: bool, _delay: Option<Duration>) -> ChannelResult<()> {
+    /// Requeues or dead-letters; a requeue with a `delay` stays hidden for that long.
+    async fn nack(&self, message_id: &str, requeue: bool, delay: Option<Duration>) -> ChannelResult<()> {
         if !self.claims {
             return Ok(());
         }
         let entry = self
             .take_live_claim(message_id)
             .inspect_err(|_| self.telemetry.failed(ChannelOperation::Nack))?;
-        let (fate, delivered) = self.lock().fail(entry, requeue, &self.budget);
+        let visible_at = delay
+            .filter(|d| !d.is_zero())
+            .map(|d| self.clock.now_ms().saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)));
+        let (fate, delivered) = self.lock().fail(entry, requeue, &self.budget, visible_at);
         match fate {
             Fate::Requeued => {
                 self.available.notify_waiters();
@@ -895,6 +929,17 @@ mod tests {
             channel.send(message(&i.to_string())).await.unwrap();
         }
         assert_eq!(channel.get_stats().await.unwrap().messages_pending, 5_000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_receiver_wakes_when_a_delayed_nack_comes_due() {
+        let channel = Arc::new(claiming(0, Arc::new(PausedClock::start())).await);
+        channel.send(message("m")).await.unwrap();
+        let first = channel.receive(1).await.unwrap();
+        channel.nack(&first[0].id, true, Some(Duration::from_secs(5))).await.unwrap();
+        // Nothing is claimable until the delay ends; paused time jumps there once idle.
+        let again = channel.receive(1).await.unwrap();
+        assert_eq!((again[0].id.as_str(), again[0].delivery_count), ("m", 1));
     }
 
     #[tokio::test(start_paused = true)]

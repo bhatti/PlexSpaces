@@ -72,11 +72,11 @@ let actor_ref = spawn(&ctx, service_locator, actor_id, "ns", Counter { count: 0 
 
 // Request-reply (ask)
 let request = call_message(json!({ "action": "increment" }));
-let reply = actor_ref.ask(request, Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
 
 // Fire-and-forget (tell)
 let event = cast_message(json!({ "action": "increment" }));
-actor_ref.tell(event).await?;
+actor_ref.tell(&ctx, event).await?;
 ```
 
 ## Actor Annotations
@@ -105,7 +105,7 @@ Facets add capabilities to actors:
 **Example:**
 
 ```rust
-#[gen_server_actor(facets = ["virtual_actor", "durability", "timer")]
+#[gen_server_actor(facets = ["virtual_actor", "durability", "timer"])]
 struct BankAccount {
     balance: i64,
 }
@@ -186,12 +186,12 @@ PlexSpaces follows Erlang/OTP patterns for message passing:
 
 The `Message.message_type` field serves two purposes:
 
-1. **Message pattern** (when set to `"call"` or `"cast"`): Controls routing to `handle_request()` vs `handle_cast()` in GenServer
+1. **Message pattern** (when set to `"call"` or `"cast"`): Selects call or cast handling in GenServer (both reach `handle_request()`)
 2. **Operation name** (when set to other values): Used directly as the operation name for handler dispatch
 
 ### HTTP Gateway Mapping
 
-The HTTP Gateway now separates ask and tell behavior by endpoint:
+The HTTP Gateway separates ask and tell behavior by endpoint:
 
 | HTTP Endpoint | `message_type` | Behavior |
 |-------------|----------------|----------|
@@ -283,7 +283,7 @@ Uses facets declared in `#[gen_server_actor(facets = [...])]` annotation.
 ```rust
 use plexspaces_sdk::{spawn_with_facets, create_facets};
 
-let facets = create_facets(&["timer", "durability"], &config)?;
+let facets = create_facets(&["timer", "durability"], &config, service_locator.clone()).await?;
 let actor_ref = spawn_with_facets(
     &ctx, 
     service_locator, 
@@ -365,8 +365,8 @@ The SDK provides helper functions for creating messages with correct call or cas
 
 | Function | Description | Use With |
 |----------|-------------|----------|
-| `call_message(payload)` | Create request-reply message (`message_type = "call"`) | `actor_ref.ask()` |
-| `cast_message(payload)` | Create fire-and-forget message (`message_type = "cast"`) | `actor_ref.tell()` |
+| `call_message(payload)` | Create request-reply message (`message_type = "call"`) | `actor_ref.ask(&ctx, )` |
+| `cast_message(payload)` | Create fire-and-forget message (`message_type = "cast"`) | `actor_ref.tell(&ctx, )` |
 | `new_message(invocation, payload)` | Create message with custom invocation type | Either |
 
 **Example:**
@@ -377,11 +377,11 @@ use std::time::Duration;
 
 // Request-reply: use call_message() with ask()
 let request = call_message(json!({ "action": "get_balance" }));
-let reply = actor_ref.ask(request, Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
 
 // Fire-and-forget: use cast_message() with tell()
 let event = cast_message(json!({ "event": "user_login", "user_id": "123" }));
-actor_ref.tell(event).await?;
+actor_ref.tell(&ctx, event).await?;
 ```
 
 ## Communication Patterns
@@ -393,7 +393,7 @@ actor_ref.tell(event).await?;
 let request = call_message(json!({ "action": "get_balance" }));
 
 // Send and wait for reply
-let reply = actor_ref.ask(request, Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
 
 // Parse reply
 let result: Value = serde_json::from_slice(&reply.payload)?;
@@ -418,7 +418,7 @@ async fn get_balance(&mut self, _ctx: &ActorContext, _msg: &Message)
 let event = cast_message(json!({ "event": "user_login", "user_id": "123" }));
 
 // Send without waiting
-actor_ref.tell(event).await?;
+actor_ref.tell(&ctx, event).await?;
 ```
 
 **Handler side:**
@@ -443,7 +443,8 @@ The SDK uses the shard-group client APIs directly for data-parallel operations:
 use plexspaces_sdk::{ShardGroupClientLocal, ShardGroupClientTrait};
 use plexspaces_proto::actor::v1::PartitionStrategy;
 
-let mut client = ShardGroupClientLocal::new(service_locator).await?;
+// Tenant and namespace are mandatory: an empty tenant is refused (no implicit admin scope)
+let mut client = ShardGroupClientLocal::new(service_locator, "acme", "workers").await?;
 
 let group = client.create_shard_group(
     "worker-pool".to_string(),
@@ -458,14 +459,14 @@ let results = client.map(
     json!({ "action": "process", "data": items }),
 ).await?;
 
-// Reduce operation (aggregate results)
-let final_result = client.reduce(
-    &ctx,
-    "worker-pool",
-    "namespace",
+// Reduce operation: the framework combines the shard answers with a built-in reduction
+use plexspaces_proto::actor::v1::CollectiveReduction;
+let total = client.reduce(
+    "worker-pool".to_string(),
     json!({ "action": "aggregate" }),
-    results,
-    Duration::from_secs(30),
+    CollectiveReduction::CollectiveReductionSum,
+    None, // target shard; None reduces at the caller
+    4,    // min_responses
 ).await?;
 ```
 
@@ -476,8 +477,8 @@ See [examples/rust/apps/data_parallel_worker](../../../examples/rust/apps/data_p
 For **one logical run** with work split across nodes, the **first node** is the leader. Use `plexspaces_sdk::leader_worker` (feature `grpc`):
 
 - **`list_worker_node_ids(ctx, service_locator, cluster, page_size)`** — Node IDs from the registry (after ConnectNodes). Leader uses this to distribute work.
-- **Virtual actors are lazy** — No explicit ensure. Deploy the worker type as virtual on all nodes; the leader sends to `worker/chunk@node_id` and the target node creates the actor on first message receive. Same in all SDKs (Rust, Python, TypeScript, Go).
-- **`spawn_actor_on_node(...)`** — Spawn a non-virtual worker on a given node (calls that node’s SpawnActor). Use only when not using virtual actors.
+- **Virtual actors are lazy** — No explicit ensure. Deploy the worker type as virtual on all nodes; the leader sends to the canonical actor ID of the shard (for example `chunk-1//worker::default@node_id`) and the target node creates the actor on first message receive. Same in all SDKs (Rust, Python, TypeScript, Go).
+- **`spawn_actor_on_node(...)`** — Spawn a non-virtual worker on a given node from a typed `ActorSpawnSpec` (calls that node’s SpawnActor). Use only when not using virtual actors.
 
 Core logic is in main crates (NodeRegistry, ActorService); the SDK wraps it. See [docs/sdk.md](../../../docs/sdk.md#leader-worker-multi-node-one-run) and [examples/README.md](../../../examples/README.md) for cross-language semantics and patterns.
 
@@ -599,6 +600,30 @@ let (events, cursor): (Vec<serde_json::Value>, i64) =
 ```
 
 `EventLog` is defined in `simple_actor.rs` alongside the `ActorWorldApp` trait and `export_actor_world_app!` macro. See [docs/sdk.md](../../../docs/sdk.md#tier-1-wasm-actor-helpers-simple_actor) for the full cross-language comparison.
+
+### Durable journal and side effects (`host-durability`)
+
+The application must declare the durability facet, otherwise calls fail with `not-configured`.
+Host errors are returned unchanged as `String`s with a stable prefix (`invalid-argument`,
+`limit-exceeded`, `conflict`, `storage`, `side-effect-failed`, `side-effect-diverged`). See the
+[SDK guide](../../../docs/sdk.md).
+
+| Function | Description |
+|----------|-------------|
+| `journal_append(event_type, data)` | Append an event; returns its sequence |
+| `journal_append_batch(&[(type, data)])` | Append up to 100 events atomically; returns the last sequence |
+| `journal_read(from_sequence, limit)` | Decoded `JournalReadResponse { events, next_sequence }` |
+| `journal_last_sequence()` / `journal_compact(through)` | Newest sequence (0 if empty) / deleted count |
+| `is_replaying()` | True while the journal is replayed after a crash |
+| `side_effect_lookup(name)` / `side_effect_record(name, outcome)` / `side_effect_record_failure(name, message)` | The two-phase side effect |
+| `run_side_effect(name, \|\| ...)` | Lookup, else run the closure and record its outcome or failure |
+
+```rust,ignore
+let receipt = run_side_effect("charge", || bill_card(&order).map(|r| r.into_bytes()))?;
+let page = journal_read(1, 100)?; // page.events, page.next_sequence
+```
+
+The imports exist only on wasm32, so native tests cover the decoding and `run_side_effect` logic.
 
 ## Design Philosophy
 

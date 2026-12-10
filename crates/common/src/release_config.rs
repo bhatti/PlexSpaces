@@ -52,6 +52,41 @@ pub const DEFAULT_SHUTDOWN_GRPC_DRAIN_TIMEOUT_SECONDS: u64 = 10;
 /// Largest accepted value of any shutdown timeout, in seconds.
 pub const MAX_SHUTDOWN_TIMEOUT_SECONDS: u64 = 3600;
 
+/// `limit` capped at [`MAX_SHUTDOWN_TIMEOUT_SECONDS`]: a limit is a ceiling, not a wish to wait
+/// for years, and a bounded value can always be added to an `Instant`.
+pub fn bounded_shutdown_limit(limit: std::time::Duration) -> std::time::Duration {
+    limit.min(std::time::Duration::from_secs(MAX_SHUTDOWN_TIMEOUT_SECONDS))
+}
+
+/// The shutdown limit a proto `Duration` states, bounded by [`bounded_shutdown_limit`]; zero stays
+/// zero (the caller decides what it means). The one conversion of a declared shutdown limit, so
+/// no signed field is ever cast to `u64`.
+///
+/// Both fields must be non-negative. Not `Duration::try_from`: prost normalizes first, and that
+/// negation overflows for `i64::MIN` seconds (a panic on a value a client can send).
+///
+/// # Errors
+/// A message when a field is negative (the proto rule is one sign across both).
+pub fn shutdown_limit(limit: &prost_types::Duration) -> Result<std::time::Duration, String> {
+    let (Ok(seconds), Ok(nanos)) = (u64::try_from(limit.seconds), u32::try_from(limit.nanos)) else {
+        return Err(format!(
+            "shutdown limit of {} s {} ns is negative or invalid",
+            limit.seconds, limit.nanos
+        ));
+    };
+    // `nanos` above a second carry into the seconds: at most 2 s on top of an `i64`, no overflow.
+    Ok(bounded_shutdown_limit(std::time::Duration::new(seconds, nanos)))
+}
+
+/// The limit a proto `Duration` states: `None` when it is unset, zero, negative or has nanos of
+/// another sign, otherwise bounded as in [`shutdown_limit`]. The one rule for "no limit of its
+/// own" shared by the node's shutdown and undeploy.
+pub fn positive_duration(limit: Option<&prost_types::Duration>) -> Option<std::time::Duration> {
+    limit
+        .and_then(|limit| shutdown_limit(limit).ok())
+        .filter(|limit| !limit.is_zero())
+}
+
 /// Fills the unset (zero) shutdown limits with their defaults and checks the result.
 ///
 /// Design decision: the three limits nest, `global` > `grace` and `drain`: `global` bounds the
@@ -173,11 +208,15 @@ fn default_runtime(listen_addr: String) -> RuntimeConfig {
             address: listen_addr,
             max_connections: 100,
             keepalive_interval_seconds: 30,
-            middleware: vec![],
+            rate_limit: None,
+            tracing: None,
             // Compression stays off until an operator rolls it out cluster-wide.
             compression: None,
             // No CORS headers: only same-origin browser pages may call the node.
             cors_allowed_origins: vec![],
+            // Loopback only, and the default backlog.
+            served_hosts: vec![],
+            tcp_backlog: 0,
         }),
         health: Some(HealthConfig {
             heartbeat_interval_seconds: 5,
@@ -295,6 +334,53 @@ mod tests {
             ),
             (30, 25, 10)
         );
+    }
+
+    #[test]
+    fn only_a_positive_duration_is_a_limit() {
+        let secs = |seconds, nanos| Some(prost_types::Duration { seconds, nanos });
+        assert_eq!(positive_duration(None), None);
+        assert_eq!(positive_duration(secs(0, 0).as_ref()), None);
+        assert_eq!(positive_duration(secs(-3, 0).as_ref()), None);
+        assert_eq!(positive_duration(secs(7, 0).as_ref()), Some(std::time::Duration::from_secs(7)));
+        assert_eq!(
+            positive_duration(secs(0, 500_000_000).as_ref()),
+            Some(std::time::Duration::from_millis(500))
+        );
+        assert_eq!(
+            positive_duration(secs(i64::MAX, 0).as_ref()),
+            Some(std::time::Duration::from_secs(MAX_SHUTDOWN_TIMEOUT_SECONDS))
+        );
+    }
+
+    #[test]
+    fn a_stated_shutdown_limit_is_exact_zero_stays_zero_and_a_huge_one_is_clamped() {
+        let max = std::time::Duration::from_secs(MAX_SHUTDOWN_TIMEOUT_SECONDS);
+        let limit = |seconds, nanos| shutdown_limit(&prost_types::Duration { seconds, nanos });
+        assert_eq!(limit(7, 500_000_000), Ok(std::time::Duration::new(7, 500_000_000)));
+        assert_eq!(limit(0, 0), Ok(std::time::Duration::ZERO));
+        assert_eq!(limit(MAX_SHUTDOWN_TIMEOUT_SECONDS as i64, 0), Ok(max));
+        assert_eq!(limit(1 << 61, 0), Ok(max));
+        assert_eq!(limit(i64::MAX, 999_999_999), Ok(max));
+        // Nanos beyond a second carry into the seconds instead of overflowing.
+        assert_eq!(limit(i64::MAX, i32::MAX), Ok(max));
+    }
+
+    #[test]
+    fn a_limit_is_bounded_so_it_can_be_added_to_an_instant() {
+        let max = std::time::Duration::from_secs(MAX_SHUTDOWN_TIMEOUT_SECONDS);
+        assert_eq!(bounded_shutdown_limit(std::time::Duration::MAX), max);
+        assert_eq!(bounded_shutdown_limit(std::time::Duration::from_secs(5)), std::time::Duration::from_secs(5));
+        assert!(std::time::Instant::now().checked_add(bounded_shutdown_limit(std::time::Duration::MAX)).is_some());
+    }
+
+    #[test]
+    fn a_negative_shutdown_limit_is_an_error_not_a_wrapped_value() {
+        let limit = |seconds, nanos| shutdown_limit(&prost_types::Duration { seconds, nanos });
+        for (seconds, nanos) in [(-1, 0), (i64::MIN, 0), (-1, 5), (0, -1), (1, -5)] {
+            let message = limit(seconds, nanos).unwrap_err();
+            assert!(message.contains("negative or invalid"), "{seconds} {nanos}: {message}");
+        }
     }
 
     fn shutdown(global: u64, grace: u64, drain: u64) -> ShutdownConfig {

@@ -142,6 +142,20 @@ impl ActorServiceTrait for ActorServiceImpl {
         self.unlink_actor_rpc(request).await
     }
 
+    async fn peer_link_actor(
+        &self,
+        request: Request<LinkActorRequest>,
+    ) -> Result<Response<LinkActorResponse>, Status> {
+        self.peer_link_actor_rpc(request).await
+    }
+
+    async fn peer_unlink_actor(
+        &self,
+        request: Request<UnlinkActorRequest>,
+    ) -> Result<Response<UnlinkActorResponse>, Status> {
+        self.peer_unlink_actor_rpc(request).await
+    }
+
     async fn get_actor_states(
         &self,
         request: Request<GetActorStatesRequest>,

@@ -39,6 +39,17 @@ pub(super) const GAUGE_NAMES: [&str; 5] = [
     "plexspaces_application_uptime_seconds_snapshot",
 ];
 
+/// The actor total of a metrics report: its `total` entry, else the sum of the per-kind counts
+/// (saturating), capped at `u32::MAX` for the manager's tracked count. A wrapped sum or a
+/// truncating cast would make a huge report look like an idle application.
+fn actor_total(actor_counts: &std::collections::HashMap<String, u64>) -> u32 {
+    let total = actor_counts
+        .get("total")
+        .copied()
+        .unwrap_or_else(|| actor_counts.values().fold(0u64, |a, b| a.saturating_add(*b)));
+    u32::try_from(total).unwrap_or(u32::MAX)
+}
+
 impl ApplicationManagerImpl {
     pub(super) fn default_application_metrics(
         tracked_actor_count: u32,
@@ -47,7 +58,7 @@ impl ApplicationManagerImpl {
     ) -> plexspaces_proto::application::v1::ApplicationMetrics {
         let mut actor_counts = HashMap::new();
         if tracked_actor_count > 0 {
-            actor_counts.insert("total".to_string(), tracked_actor_count as u64);
+            actor_counts.insert("total".to_string(), u64::from(tracked_actor_count));
         }
 
         plexspaces_proto::application::v1::ApplicationMetrics {
@@ -72,7 +83,7 @@ impl ApplicationManagerImpl {
         if tracked_actor_count > 0 {
             metrics
                 .actor_counts
-                .insert("total".to_string(), tracked_actor_count as u64);
+                .insert("total".to_string(), u64::from(tracked_actor_count));
         } else {
             metrics.actor_counts.remove("total");
         }
@@ -93,20 +104,20 @@ impl ApplicationManagerImpl {
         target: &mut plexspaces_proto::application::v1::ApplicationMetrics,
         delta: &plexspaces_proto::application::v1::ApplicationMetrics,
     ) {
-        Self::merge_u64_maps(&mut target.actor_counts, &delta.actor_counts, |a, b| a + b);
+        Self::merge_u64_maps(&mut target.actor_counts, &delta.actor_counts, |a, b| a.saturating_add(b));
         target.supervisor_count = target.supervisor_count.max(delta.supervisor_count);
         target.uptime_seconds = target.uptime_seconds.max(delta.uptime_seconds);
-        target.message_count += delta.message_count;
-        target.error_count += delta.error_count;
+        target.message_count = target.message_count.saturating_add(delta.message_count);
+        target.error_count = target.error_count.saturating_add(delta.error_count);
         Self::merge_u64_maps(
             &mut target.counter_metrics,
             &delta.counter_metrics,
-            |a, b| a + b,
+            |a, b| a.saturating_add(b),
         );
         Self::merge_u64_maps(
             &mut target.latency_totals_ms,
             &delta.latency_totals_ms,
-            |a, b| a + b,
+            |a, b| a.saturating_add(b),
         );
         Self::merge_u64_maps(&mut target.latency_max_ms, &delta.latency_max_ms, |a, b| {
             a.max(b)
@@ -114,7 +125,7 @@ impl ApplicationManagerImpl {
         Self::merge_u64_maps(
             &mut target.latency_samples,
             &delta.latency_samples,
-            |a, b| a + b,
+            |a, b| a.saturating_add(b),
         );
     }
 
@@ -127,15 +138,9 @@ impl ApplicationManagerImpl {
     /// Gives a registered application's scope its own series in the node's metrics service
     /// (a separate set from `metric_scopes`, which only labels this manager's lifecycle
     /// metrics). Registration is the trusted point: the tenant is the verified deployer's.
-    pub(super) async fn admit_metrics_service_scope(&self, key: &AppKey) {
-        let Some(node_context) = self.node_context.read().await.clone() else {
-            return;
-        };
-        let Some(service_locator) = node_context.service_locator() else {
-            return;
-        };
-        if let Some(metrics) = service_locator.get_metrics_service_access().await {
-            metrics.admit_scope(&key.tenant_id, &key.name);
+    pub(super) fn admit_metrics_service_scope(&self, key: &AppKey) {
+        if let Some(admission) = self.metric_admission.get() {
+            admission.admit_scope(&key.tenant_id, &key.name);
         }
     }
 
@@ -158,7 +163,7 @@ impl ApplicationManagerImpl {
             .actor_counts
             .get("total")
             .copied()
-            .unwrap_or_else(|| metrics.actor_counts.values().copied().sum::<u64>());
+            .unwrap_or_else(|| metrics.actor_counts.values().fold(0u64, |a, b| a.saturating_add(*b)));
         let current = [
             actor_count as f64,
             metrics.supervisor_count as f64,
@@ -236,12 +241,7 @@ impl ApplicationManagerImpl {
         // Update tracked counts from metrics
         let old_supervisor_count = instance.tracked_supervisor_count;
         let old_actor_count = instance.tracked_actor_count;
-        instance.tracked_actor_count = metrics
-            .actor_counts
-            .get("total")
-            .copied()
-            .unwrap_or_else(|| metrics.actor_counts.values().copied().sum::<u64>())
-            as u32;
+        instance.tracked_actor_count = actor_total(&metrics.actor_counts);
         instance.tracked_supervisor_count = metrics.supervisor_count;
         let mut stored_metrics = metrics.clone();
         Self::sync_tracked_counts_into_metrics(
@@ -295,12 +295,7 @@ impl ApplicationManagerImpl {
         });
         Self::merge_application_metrics_in_place(&mut stored_metrics, &metrics);
         stored_metrics.uptime_seconds = uptime_seconds;
-        instance.tracked_actor_count = stored_metrics
-            .actor_counts
-            .get("total")
-            .copied()
-            .unwrap_or_else(|| stored_metrics.actor_counts.values().copied().sum::<u64>())
-            as u32;
+        instance.tracked_actor_count = actor_total(&stored_metrics.actor_counts);
         Self::sync_tracked_counts_into_metrics(
             &mut stored_metrics,
             instance.tracked_actor_count,
@@ -421,5 +416,23 @@ impl ApplicationManagerImpl {
         );
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::actor_total;
+    use std::collections::HashMap;
+
+    #[test]
+    fn the_actor_total_prefers_its_entry_and_never_wraps_or_truncates() {
+        let counts = |pairs: &[(&str, u64)]| -> HashMap<String, u64> {
+            pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        };
+        assert_eq!(actor_total(&counts(&[("total", 7), ("worker", 99)])), 7);
+        assert_eq!(actor_total(&counts(&[("a", 2), ("b", 3)])), 5);
+        assert_eq!(actor_total(&counts(&[("a", u64::MAX), ("b", 1)])), u32::MAX, "sum saturates");
+        assert_eq!(actor_total(&counts(&[("total", u64::from(u32::MAX) + 1)])), u32::MAX);
+        assert_eq!(actor_total(&HashMap::new()), 0);
     }
 }

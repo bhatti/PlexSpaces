@@ -140,7 +140,10 @@ mod tests {
 
         // Test non-renewable lease
         let mut non_renewable = Lease::new(Duration::seconds(10));
-        assert!(non_renewable.renew(Duration::seconds(20)).is_err());
+        assert_eq!(
+            non_renewable.renew(Duration::seconds(20)),
+            Err("Lease is not renewable".to_string())
+        );
     }
 
     #[test]

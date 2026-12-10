@@ -38,7 +38,7 @@ See [SDK guide](sdk.md) and [AGENTS.md](../AGENTS.md) for conventions.
 
 ### Metrics, dashboard, and APIs
 
-Observability uses one Prometheus-oriented pipeline: process-local recording through the `metrics` crate with a single install path (`metrics_service::install_metrics_recorder`), export via `MetricsService`, and parsing/overlay for dashboard and node APIs (see [Metrics and Prometheus export](metrics.md) and [Actor System — Observability](actor-system.md#observability)). gRPC services that emit or route work must obtain `RequestContext` from metadata through the shared helper (`request_context_from_grpc_request`) so tenant isolation matches [Security — gRPC](security.md#grpc-middleware-plexspaces-grpc-middleware).
+Observability uses one Prometheus-oriented pipeline: process-local recording through the `metrics` crate with a single install path (`metrics_service::install_metrics_recorder`), export via `MetricsService`, and parsing/overlay for dashboard and node APIs (see [Metrics and Prometheus export](metrics.md) and [Actor System — Observability](actor-system.md#observability)). gRPC services that emit or route work must obtain `RequestContext` from metadata through the shared helper (`request_context_from_grpc_request`) so tenant isolation matches [Security — gRPC](security.md#grpc-authentication-nodegrpc_auth).
 
 For how workspace crates depend on each other (including dev-dependency edges), run `cargo metadata` or `cargo tree -p <crate>`; the crate list is under [Crate Authority](#crate-authority).
 
@@ -68,7 +68,7 @@ graph TB
             B1["GenServer"] ~~~ B2["GenEvent"] ~~~ B3["GenFSM"] ~~~ B4["Workflow"]
         end
         subgraph FacetRow["Facets (Runtime)"]
-            F1["Virtual<br/>Actor"] ~~~ F2["Durability"] ~~~ F3["Mobility"] ~~~ F4["Timer /<br/>Reminder"] ~~~ F5["Metrics /<br/>Tracing"] ~~~ F6["AuthN /<br/>AuthZ"] ~~~ F7["Event<br/>Emitter"]
+            F1["Virtual<br/>Actor"] ~~~ F2["Durability"] ~~~ F4["Timer /<br/>Reminder"] ~~~ F5["Metrics /<br/>Logging"] ~~~ F7["Event<br/>Emitter"]
         end
         ActorCore --- BehaviorRow
         ActorCore --- FacetRow
@@ -79,7 +79,7 @@ graph TB
     end
 
     subgraph Services["🔧 Batteries Included"]
-        IS1["Key-Value Store<br/>SQLite·PG·Redis·DDB"] ~~~ IS2["Blob Storage<br/>S3·GCS·Azure"] ~~~ IS3["Object Registry<br/>Discovery + Gossip"] ~~~ IS4["Journal Storage<br/>Checkpoints"] ~~~ IS5["Node Registry<br/>Health + Capacity"]
+        IS1["Key-Value Store<br/>SQLite·PG·Redis·DDB"] ~~~ IS2["Blob Storage<br/>S3·GCS·Azure"] ~~~ IS3["Object Registry<br/>Discovery"] ~~~ IS4["Journal Storage<br/>Checkpoints"] ~~~ IS5["Node Registry<br/>Health + Capacity"]
     end
 
     subgraph Pillars["🏛️ Five Foundational Pillars"]
@@ -145,10 +145,8 @@ graph TB
 
     style F1 fill:#a855f7,stroke:#c084fc,color:#fff
     style F2 fill:#a855f7,stroke:#c084fc,color:#fff
-    style F3 fill:#a855f7,stroke:#c084fc,color:#fff
     style F4 fill:#a855f7,stroke:#c084fc,color:#fff
     style F5 fill:#a855f7,stroke:#c084fc,color:#fff
-    style F6 fill:#a855f7,stroke:#c084fc,color:#fff
     style F7 fill:#a855f7,stroke:#c084fc,color:#fff
 
     style CO1 fill:#ea580c,stroke:#fb923c,color:#fff
@@ -208,8 +206,8 @@ Decoupled communication via associative memory:
 - **Spatial Decoupling**: Actors don't need to know each other
 - **Temporal Decoupling**: Actors don't need to be active simultaneously
 - **Pattern Matching**: Flexible tuple retrieval
-- **Blocking Operations**: `read()` and `take()` wait for matching tuples
-- **Non-blocking Operations**: `read_if_exists()` and `take_if_exists()` for non-blocking access
+- **Non-blocking Operations**: the in-process `TupleSpace::read()` and `take()` return `Option<Tuple>` (`None` when nothing matches)
+- **Blocking Operations**: the gRPC `Read` and `Take` RPCs take `blocking` and a `timeout` (at most 1 hour) in `ReadRequest`
 
 ### 2. Erlang/OTP Philosophy
 
@@ -273,11 +271,11 @@ graph LR
     style Actor fill:#10b981,stroke:#34d399,stroke-width:2px,color:#000
 ```
 
-Restate-inspired journaling for exactly-once semantics:
+Restate-inspired journaling (at-least-once for the message in flight at a crash, effectively-once for each completed `ctx.run` step):
 
 - **Event Sourcing**: Complete audit trail
 - **Deterministic Replay**: Recover from any point
-- **Exactly-Once**: Guaranteed message processing
+- **Durable side effects**: A completed `ctx.run` step is returned from the journal on replay instead of running again
 - **Time-Travel Debugging**: Replay past executions
 
 For comprehensive documentation on durability, journaling, recovery, and channel-based mailboxes, see [Durability Documentation](durability.md).
@@ -410,7 +408,7 @@ graph TB
         
         subgraph ServiceLayer["Service Layer (plexspaces-services)"]
             GRPCServices["gRPC Services<br/>(Actor, Application, TupleSpace, ProcessGroup, etc.)"]
-            ServiceLocator["Service Locator<br/>(Discovery & Client Pooling)"]
+            ServiceLocator["Service Locator<br/>(Typed service slots)"]
         end
     end
     
@@ -575,15 +573,13 @@ Composable capabilities that extend actor behavior at runtime:
   - Supports LRU eviction when max pool size per actor type is exceeded
   - Spawn parameters (actor type, namespace, args, labels, facets, placement) are unified in a single `ActorSpawnSpec` proto message that serves as the source of truth for both initial spawn and subsequent reactivations
 - **DurabilityFacet**: Automatic persistence and recovery (Restate-inspired)
-- **MobilityFacet**: Actor migration between nodes
 
 **Capability Facets** (Message Interception Pattern):
 - **LockFacet**: Distributed lock coordination (task queues, resource coordination, leader election)
 - **ProcessGroupFacet**: Distributed pub/sub and group messaging (Erlang pg2-style)
 - **RegistryFacet**: Service discovery and object registration
-- **HttpClientFacet**: HTTP client for outbound requests
+- **HttpClientFacet**: tenant-scoped outbound HTTP through the node's service links
 - **KeyValueFacet**: Key-value store access
-- **BlobStorageFacet**: Blob storage access
 
 **Capability Facet Design**:
 - Facets intercept messages with specific types (e.g., `"acquire_lock"`, `"join_group"`, `"register_object"`)
@@ -596,13 +592,9 @@ Composable capabilities that extend actor behavior at runtime:
 - **ReminderFacet**: Persistent scheduled reminders
 
 **Observability Facets**:
-- **MetricsFacet**: Prometheus metrics collection
-- **TracingFacet**: Distributed tracing (OpenTelemetry)
-- **LoggingFacet**: Structured logging
-
-**Security Facets**:
-- **AuthenticationFacet**: Identity verification
-- **AuthorizationFacet**: Permission checking
+- **MetricsFacet**: Call and error counters
+- **LoggingFacet**: Per-call debug logging
+- **ExecutionTraceFacet**: Ordered lifecycle capture
 
 **Event Facets**:
 - **EventEmitterFacet**: Event-driven communication
@@ -705,13 +697,13 @@ sequenceDiagram
 ### Tell (Fire-and-Forget)
 
 ```rust
-actor_ref.tell(message).await?;
+actor_ref.tell(&ctx, message).await?;
 ```
 
 ### Ask (Request-Reply)
 
 ```rust
-let reply = actor_ref.ask(request, Duration::from_secs(5)).await?;
+let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
 ```
 
 ### TupleSpace Coordination
@@ -720,10 +712,10 @@ let reply = actor_ref.ask(request, Duration::from_secs(5)).await?;
 // Write tuple
 tuplespace.write(Tuple::new(vec!["order", order_id])).await?;
 
-// Read tuple (non-blocking)
-let tuple = tuplespace.read_if_exists(pattern).await?;
+// Read tuple (non-destructive; None when nothing matches)
+let tuple = tuplespace.read(pattern).await?;
 
-// Take tuple (blocking)
+// Take tuple (destructive; None when nothing matches)
 let tuple = tuplespace.take(pattern).await?;
 ```
 
@@ -795,7 +787,7 @@ PlexSpaces supports WebSocket as a first-class transport for **thin clients** �
     └──────────────────────┘  └───────────────────────┘
 ```
 
-Routing is transparent to services: `WsRegistry.get_sender(node_id) → Some` routes via WebSocket; `None` falls back to gRPC. Full nodes never appear in `WsRegistry`.
+Routing is transparent to services: `WsRegistry::get_route(node_id) → Some` routes via WebSocket; `None` falls back to gRPC. Full nodes never appear in `WsRegistry`.
 
 ### Thin Nodes
 
@@ -862,8 +854,7 @@ Actors are isolated:
 
 Stopping an application or an actor always drains: the mailbox closes to new messages, the
 messages already queued are handled (up to 5 s per actor), then the actor terminates.
-There is no per-application "graceful vs. immediate" shutdown strategy; the former
-`shutdown_strategy` setting was never honoured and was removed so that no configuration can
+There is no per-application "graceful vs. immediate" shutdown strategy, so no configuration can
 promise a drop-on-stop mode the runtime does not have. Only a supervisor child spec's
 `BrutalKill` skips the drain, and crashes do not drain.
 
@@ -876,8 +867,11 @@ first, both for explicit calls and for node shutdown. Details:
 The drain is always bounded, and at node shutdown it runs within the node grace budget: the
 whole shutdown has a hard bound (`global_timeout_seconds`, 30 s by default), the applications
 share one stop budget inside it (`grace_period_seconds`, 25 s) and an application's own
-`shutdown_timeout` can only shorten its share. An application that does not finish in its share
-is abandoned and reported by name, never allowed to hold the node past its bound. Before the
+`shutdown_timeout` can only shorten its share. Each share is a hard bound that includes a
+force-stop allowance (a fifth of the share, at most 5 s): an application that does not finish in
+its share is force-stopped there, ends `Failed` and is reported by name, never allowed to hold
+the node past its bound (rejected: a cancel 5 s after the share, which made the real bound
+longer than the declared one). Before the
 applications stop, the node waits (at most `grpc_drain_timeout_seconds`, 10 s) for the requests
 its server is handling: one layer on the single-port gRPC and HTTP server counts a request while
 its handler runs, so streams (`Health/Watch`, subscriptions, WebSocket sessions) never hold the
@@ -912,12 +906,15 @@ Lightweight, location-transparent handle to an actor:
 ```rust
 pub struct ActorRef {
     id: ActorId,
+    tenant_id: String,
+    namespace: String,
+    // ... send path and registration metadata
 }
 ```
 
 **Operations**:
-- `tell(message)` - Fire-and-forget messaging
-- `ask(message, timeout)` - Request-reply messaging
+- `tell(&ctx, message)` - Fire-and-forget messaging
+- `ask(&ctx, message, timeout)` - Request-reply messaging
 - `id()` - Get structured actor identity
 - `namespace()` - Get actor namespace from the identity
 
@@ -933,13 +930,13 @@ actor_ref.tell(&ctx, message).await?;
 Provides actors with access to all system services:
 
 ```rust
-pub trait ActorContext {
-    fn actor_service(&self) -> &dyn ActorService;
-    fn object_registry(&self) -> &dyn ObjectRegistry;
-    fn tuplespace(&self) -> &dyn TupleSpaceProvider;
-    fn channel_service(&self) -> &dyn ChannelService;
-    fn process_group_service(&self) -> &dyn ProcessGroupService;
-    fn facet_service(&self) -> &dyn FacetService;
+// A cloneable struct (crates/actor/src/actor_context.rs) holding node_id, tenant_id,
+// namespace, an Arc<dyn ServiceLocator> and the actor's self_ref.
+impl ActorContext {
+    pub async fn get_actor_service(&self) -> Option<Arc<dyn ActorService>>;
+    pub async fn get_channel_service(&self) -> Option<Arc<dyn ChannelService>>;
+    pub async fn get_tuplespace(&self) -> Option<Arc<dyn TupleSpaceProvider>>;
+    // other services (object registry, process groups) come from `service_locator`
 }
 ```
 
@@ -1059,14 +1056,14 @@ All data contracts in PlexSpaces are defined in Protocol Buffers first, then imp
 | Application types | `proto/plexspaces/v1/application/application.proto` | `plexspaces_application` |
 | Workflow types | `proto/plexspaces/v1/workflow/workflow.proto` | `plexspaces_workflow` |
 | Config (AWS, SQS, node) | `proto/plexspaces/v1/config/config.proto` | `plexspaces_node` |
-| Request context | `proto/plexspaces/v1/common.proto` | `plexspaces_actor` (via `RequestContextExt`) |
+| Request context | `proto/plexspaces/v1/common/common.proto` | `plexspaces_actor` (via `RequestContextExt`) |
 | Node/scheduler errors | `proto/plexspaces/v1/node/types.proto` | `plexspaces_node`, `plexspaces_scheduler` |
 | Service names | `proto/plexspaces/prv/services/services.proto` | `plexspaces_actor` |
 
 ### Crate Authority
 
 The `plexspaces_actor` crate (`crates/actor`) is the single entry point for:
-- `ActorContext`, `ActorRef`, `Actor` trait, `BehaviorError`, the OTP-style behaviors (`behavior/`), supervision (`supervisor/`), the object registry (`object_registry/`), `GrpcConnectionManager`
+- `ActorContext`, `ActorRef`, `Actor` trait, `BehaviorError`, the OTP-style behaviors (`behavior/`), supervision (`supervisor/`), the object registry (`object_registry/`), `GrpcConnectionManager`, `ClientsManager` (peer channels, transport clients and the outbound HTTP client, built from the object registry, node registry and connection manager and reached through `ServiceLocator::get_clients_manager()`)
 - `ServiceLocator` (trait)
 - Re-exports of `ActorId` and the service traits (`ChannelService`, `ProcessGroupService`, `ActorService`, ...), which are defined in `plexspaces_service_traits`, and of `RequestContext` / `RequestContextExt`, defined in `plexspaces_common`
 
@@ -1189,6 +1186,7 @@ PUT  /api/v1/actors/{namespace}/{actor_type}/ask
 - **POST/PUT** on `/api/v1/actors/{...}`: Request body is delivered through `SendMessage`.
 - **POST/PUT** on `/api/v1/actors/{...}/ask`: Request body is delivered through `AskReply`.
 - The route selects the service directly. The gateway does not infer ask vs tell from a generic `invocation` flag.
+- A body that cannot be read answers 400, and a body over the size limit (2 MiB, set explicitly on the actor router by `ACTOR_BODY_LIMIT_BYTES` so it does not move with the framework's default) answers 413, both with a fixed message and after authentication and after the target is parsed. A body that failed to arrive must never reach the actor as an empty message, because the actor would act on data the caller did not send. Rejected: treating an unreadable body as absent (an extractor that yields an absent body when reading fails), which hides truncated and oversized requests.
 
 ### Actor Discovery
 
@@ -1202,13 +1200,13 @@ Actors receive full HTTP path information for custom routing:
 
 - `message.uri_path`: Full URL path (e.g., "/api/v1/actors/default/counter/metrics")
 - `message.uri_method`: HTTP method (GET, POST, PUT, DELETE)
-- `message.metadata["http_subpath"]`: Path after actor_type (for future routing)
+- `message.headers["http_path"]` and `message.headers["http_subpath"]`: set from the request's `path` and `subpath` fields when they are non-empty (the HTTP gateway sends no `subpath`)
 
 ### Routing Patterns
 
 #### HTTP Gateway Architecture
 
-gRPC and HTTP/REST share a **single TCP port**. `GrpcHttpServerBuilder` (in `crates/grpc-middleware`) uses tonic's `Routes::into_axum_router()` to merge all gRPC services into an Axum router; modular HTTP route handlers are merged on top before `axum::serve` is called.
+gRPC and HTTP/REST share a **single TCP port**. `GrpcHttpServerBuilder` (in `crates/grpc-middleware`) uses tonic's `Routes::into_axum_router()` to merge all gRPC services into an Axum router; modular HTTP route handlers are merged on top before `http_serve::serve_connections` (the node's own accept loop over hyper-util) serves them.
 
 ```mermaid
 graph TB
@@ -1239,7 +1237,7 @@ graph TB
 - **Modular HTTP Routes**: Each domain has its own handler module under `crates/node/src/http_routes/` (`actor_routes`, `node_routes`, `deploy_routes`) composed by `all_http_routes()`
 - **Shared State**: All handlers share the same `ActorServiceImpl` / `ServiceLocator` instances via `Arc`
 - **Direct Service Calls**: HTTP handlers call `ActorServiceImpl` directly — no internal gRPC round-trip
-- **Deploy stays HTTP-only**: WASM binaries can exceed the 5 MB gRPC message limit; deploy/undeploy endpoints are REST-only with a 100 MB body limit
+- **Large modules over gRPC**: the request size is a per-METHOD property of the auth policy table (`Policy::max_request_bytes`): 5 MiB for every method except the two tenant-admin methods that take a WASM module (`DeployApplication`, `DeployModule`), which take the runtime's module limit (128 MiB) plus 1 MiB, so a real component deploys over gRPC as well as over the HTTP upload (100 MB body limit; the CLI still uses HTTP above 5 MiB). Each of those methods is the only kind of method on its own single-purpose service (`ApplicationDeployService`, `WasmRuntimeService`), because tonic applies the decode and decompression limit per service: only these two services are registered with the module-sized limit and every other service, `ApplicationService` included, with 5 MiB. The per-method cap stays in front because it refuses an oversized request before the caller is admitted (RESOURCE_EXHAUSTED). A test walks the policy table so a service with the module-sized limit hosts module methods only. Rejected: a limit per method through a custom codec wrapper (a second decoding path to maintain), a module-sized limit on `ApplicationService` (members would get 129 MiB on the same service), raising it node-wide, and refusing real modules over gRPC. The layer cap is per gRPC message and counts bytes on the wire: for native gRPC it reads each 5-byte message header (compressed flag, big-endian length) and ends the call with RESOURCE_EXHAUSTED ("request too large", fixed text) at a header declaring more than the method's limit, before any of that message's payload is read, so a client-streaming or bidirectional call may send any number of messages that each fit; gRPC-Web has no client streaming and is capped as one body (the base64 text flavour at the encoded size of the limit, `ceil(limit * 4 / 3) + 4`). A body error that is not the limit (client reset, protocol error) keeps its own status. Rejected: exempting streaming methods from the cap (nothing would bound what an unauthenticated caller makes the node buffer before admission) and a whole-stream byte total (it would end a legitimate long stream). Tonic 0.14.9 then bounds the decompressed message by the service's decode limit (5 MiB, module-sized only on the two module services), so a compressed request never inflates past the limit of the method it calls.
 
 #### Request Flow
 
@@ -1252,26 +1250,22 @@ graph TB
    - HTTP method, headers, path, and subpath as request metadata
 4. **Service Invocation**: Call `ActorServiceImpl::ask_reply` or `ActorServiceImpl::send_message` directly (not via gRPC)
 5. **Response Conversion**: Convert `AskReplyResponse` or `SendMessageResponse` to HTTP/JSON:
-   - `payload` (bytes) → JSON value (UTF-8 decode or base64 encode)
-   - `success` → HTTP status code (200 for success, 500 for errors)
-   - `error_message` → HTTP error response body
+   - `payload` (bytes) → JSON value (parsed JSON when it parses, else the UTF-8 text, else base64)
+   - A successful call answers `200` with a JSON body of `success`, `payload`, `headers`, `actor_id` and `error_message`
+   - A failed call answers the HTTP status of the gRPC status code (one shared table, `plexspaces_grpc_middleware::http_status::http_status_of_code`) with the JSON body `{"code": <gRPC code>, "message": ...}`
 
 #### Actor Discovery Pattern
 
 ```rust
-// 1. Type-based lookup
-let actors = actor_registry.discover_actors_by_type(
-    tenant_id, 
-    namespace, 
-    actor_type
-).await;
+// 1. Type-based lookup (`ctx` carries tenant and namespace; returns Vec<ActorId>)
+let actors = actor_registry.discover_actors_by_type(&ctx, actor_type).await;
 
 // 2. Random selection (load balancing)
 let selected_actor = actors.choose(&mut rng)
     .ok_or_else(|| "No actors found")?;
 
-// 3. Message delivery
-actor_ref.ask(message, timeout).await
+// 3. Message delivery to the selected actor
+actor_ref.ask(&ctx, message, timeout).await
 ```
 
 #### Endpoint Routing
@@ -1284,6 +1278,7 @@ HTTP routes map to actor runtime services:
 | `GET /api/v1/actors/{...}/ask` | AskReply | Yes |
 | `POST/PUT /api/v1/actors/{...}` | SendMessage | No |
 | `POST/PUT /api/v1/actors/{...}/ask` | AskReply | Yes |
+| `DELETE /api/v1/actors/{...}` | Stop the actor | No |
 
 **Behavior Routing**:
 - `GenServer::route_message` handles both `Call` and `Cast`
@@ -1358,13 +1353,13 @@ See [Concepts: FaaS-Style Invocation](concepts.md#faas-style-invocation) and [De
 
 ### Node Management Architecture
 
-PlexSpaces provides a comprehensive node management layer with caching, gossip protocol support, and production-grade observability.
+PlexSpaces provides a comprehensive node management layer with caching, SWIM probe-based liveness, and production-grade observability.
 
 ```mermaid
 graph TB
     subgraph NodeManagement["Node Management Layer"]
         NodeService["NodeService<br/>(gRPC Service)"]
-        NodeRegistry["NodeRegistry<br/>(TTL Cache + Gossip)"]
+        NodeRegistry["NodeRegistry<br/>(TTL Cache + Probes)"]
         ObjectRegistry["ObjectRegistry<br/>(Persistent Storage)"]
     end
     
@@ -1385,7 +1380,7 @@ graph TB
     NodeService --> SL
     SL --> NodeRegistry
     NodeRegistry -->|"Cache Miss"| ObjectRegistry
-    NodeRegistry -->|"Gossip"| RemoteNodes
+    NodeRegistry -->|"Ping probes"| RemoteNodes
     
     style NodeManagement fill:#7c3aed,stroke:#a78bfa,stroke-width:3px,color:#fff
     style ServiceLocator fill:#059669,stroke:#10b981,stroke-width:2px,color:#fff
@@ -1411,6 +1406,7 @@ The `NodeService` gRPC service provides comprehensive node management operations
 | `ConnectNodes` | Connect to remote nodes (Erlang-style net_adm:ping) |
 | `DisconnectNodes` | Disconnect from nodes |
 | `Ping` | SWIM protocol ping for failure detection |
+| `PingReq` | SWIM indirect probe (answers `Unimplemented` until the SWIM engine is served over RPC; see [Services](services.md#nodeservice)) |
 
 **Health-Aware Connection**: The SDK's `NodeClient` provides production-grade health-aware connection:
 - Pre-checks liveness using `SystemService.liveness_probe()` (avoids unnecessary connection attempts)
@@ -1436,8 +1432,10 @@ The `ObjectRegistry` provides unified service discovery for actors, services, no
 - `DEGRADED` → `DEAD` when failure count reaches `max_heartbeat_failures`
 - Successful heartbeat resets failure count and restores `HEALTHY`
 - NODE going `DEAD` cascades: all objects on that node are marked `DEAD`
+- The node's periodic loops (idle passivation every 10 s, the stale scan) share one runner (`StoppableTask::spawn_periodic`): a pass that overruns its interval is followed by one pass at the next free tick, never a burst of catch-up passes (`MissedTickBehavior::Delay`), and stopping the node drops a pass in flight instead of waiting for it, so a hung pass cannot hold shutdown (every pass must be cancel-safe). Rejected: a copy of the loop per task (the two had drifted apart only by their first tick) and awaiting the pass on stop (the slowest actor stop would set the shutdown time).
 - Node death is detected by a stale scan on its own task per node (one scan per heartbeat interval over registrations silent for three intervals); one live node, the ring successor of the stale node in the sorted live node ids, records each interval's failure, so DEAD arrives after `max_heartbeat_failures` intervals whatever the number of nodes or clusters
-- The ring is read from the registry's node entries of every cluster (namespace) with a keyset cursor, only when a stale peer exists. A node is electable when it is `HEALTHY`, its last heartbeat is younger than 1.5 heartbeat intervals (a node that just died leaves the ring within about 1.5 intervals instead of 3), it is not a thin node (`ws://` address; no scan runs there) or an `_unknown_` placeholder, and it is not stale; the scanning node is always in its own ring unless stale (the freshness rule is applied to peers only). The miss is counted on the stale row in its own tenant and namespace. Decision: the scanning node always counts itself in its ring, whatever its own heartbeat age. A scanning node whose own heartbeat is 1.5 to 3 intervals old therefore still counts itself while its peers already leave it out, so for up to 1.5 intervals the rings differ and a stale node can receive one failure too many (never one too few). Rejected alternative: applying the freshness rule to self too, which would leave a single node, or a node registered late, without a recorder. The duplicate is harmless because the failure record is idempotent: `ObjectRegistry::record_stale_heartbeat_failure` takes a `StaleObservation` (the `last_heartbeat` the scanner read and the slot, `(now - observed heartbeat) / heartbeat interval`) and, in one atomic write per backend, counts the failure only while the stored `last_heartbeat` still equals the observed one and the stored `failure_slot` is empty or smaller than the slot, then stores the slot. A second recorder of the same interval, or one that raced a heartbeat, gets `HeartbeatFailureOutcome::AlreadyRecorded` and writes nothing (benign; counted by `plexspaces_node_stale_heartbeat_failures_total{outcome}`). SQLite and PostgreSQL do it in one `UPDATE ... WHERE ... RETURNING`; DynamoDB in its existing read-then-conditional-update cycle with the two guards added to the condition. A heartbeat or a re-registration clears `failure_slot`. The slot is internal (a column and an attribute, not a proto field) and the `object_registrations` table gains the column in its creating migration, so existing databases must be recreated. Rejected: a compare-and-set on the failure count (it does not stop a recorder that reads after the first one wrote). The unconditional `record_heartbeat_failure` remains for a node judging its own actors, where a single recorder exists by construction. Time: one `Clock` serves the whole path. The node registry stamps heartbeats from it, the object registry (and every backend: SQLite, PostgreSQL, DynamoDB) stamps `updated_at`, heartbeats and the staleness cut-off from it, and the scan judges electability with it; production injects the node's `SystemClock` (`ServiceLocator::clock()`), tests share one `ManualClock`. The repository owns the clock (constructor argument) and `ObjectRegistryImpl` reads time through `ObjectRegistryRepository::clock()`, so a registry and its repository cannot disagree about "now". The registry judges staleness strictly ("older than" three intervals) and the election's freshness strictly ("younger than" 1.5 intervals), both at whole-second resolution of the stored heartbeat. Remaining windows: ring disagreement for one interval while membership changes, and clock skew between nodes shifts the freshness bound and, across a slot boundary, can still let two recorders count one interval twice
+- Startup sweep of thin-node rows: once at every node start, after the node registered itself and before it serves, the node removes the thin rows (`thin:` ids) whose `owner_node_id` is itself, empty, or a node gone (no non-DEAD row with a heartbeat within max(3 heartbeat intervals, 30 s), found so on two looks one interval apart; a peer that heartbeats between them keeps its rows), and marks their objects dead; it runs unconditionally, with no setting. See [Security: Thin node registration](security.md#thin-node-registration).
+- The ring is read from the registry's node entries of every cluster (namespace) with a keyset cursor, only when a stale peer exists. A node is electable when it is `HEALTHY`, its last heartbeat is younger than 1.5 heartbeat intervals (a node that just died leaves the ring within about 1.5 intervals instead of 3), it is not a thin node (`thin:` id; no scan runs there) or an `_unknown_` placeholder, and it is not stale; the scanning node is always in its own ring unless stale (the freshness rule is applied to peers only). The miss is counted on the stale row in its own tenant and namespace. Decision: the scanning node always counts itself in its ring, whatever its own heartbeat age. A scanning node whose own heartbeat is 1.5 to 3 intervals old therefore still counts itself while its peers already leave it out, so for up to 1.5 intervals the rings differ and a stale node can receive one failure too many (never one too few). Rejected alternative: applying the freshness rule to self too, which would leave a single node, or a node registered late, without a recorder. The duplicate is harmless because the failure record is idempotent: `ObjectRegistry::record_stale_heartbeat_failure` takes a `StaleObservation` (the `last_heartbeat` the scanner read and the slot, `(now - observed heartbeat) / heartbeat interval`) and, in one atomic write per backend, counts the failure only while the stored `last_heartbeat` still equals the observed one and the stored `failure_slot` is empty or smaller than the slot, then stores the slot. A second recorder of the same interval, or one that raced a heartbeat, gets `HeartbeatFailureOutcome::AlreadyRecorded` and writes nothing (benign; counted by `plexspaces_node_stale_heartbeat_failures_total{outcome}`). SQLite and PostgreSQL do it in one `UPDATE ... WHERE ... RETURNING`; DynamoDB in its existing read-then-conditional-update cycle with the two guards added to the condition. A heartbeat or a re-registration clears `failure_slot`. The slot is internal (a column and an attribute, not a proto field) and the `object_registrations` table gains the column in its creating migration, so existing databases must be recreated. Rejected: a compare-and-set on the failure count (it does not stop a recorder that reads after the first one wrote). The unconditional `record_heartbeat_failure` remains for a node judging its own actors, where a single recorder exists by construction. Time: one `Clock` serves the whole path. The node registry stamps heartbeats from it, the object registry (and every backend: SQLite, PostgreSQL, DynamoDB) stamps `updated_at`, heartbeats and the staleness cut-off from it, and the scan judges electability with it; production injects the node's `SystemClock` (`ServiceLocator::clock()`), tests share one `ManualClock`. The repository owns the clock (constructor argument) and `ObjectRegistryImpl` reads time through `ObjectRegistryRepository::clock()`, so a registry and its repository cannot disagree about "now". The registry judges staleness strictly ("older than" three intervals) and the election's freshness strictly ("younger than" 1.5 intervals), both at whole-second resolution of the stored heartbeat. Remaining windows: ring disagreement for one interval while membership changes, and clock skew between nodes shifts the freshness bound and, across a slot boundary, can still let two recorders count one interval twice
 - A graceful shutdown unregisters only the shutting-down node
 - `HealthStatus` enum values: `UNKNOWN=0, HEALTHY=1, DEGRADED=2, DEAD=3, STARTING=4, STOPPING=5`
 
@@ -1453,11 +1451,7 @@ The `ObjectRegistry` provides unified service discovery for actors, services, no
 - `lookup()` / `lookup_by_alias()` - O(1) primary key / unique index lookup
 - `find_stale()` - Fast query using `last_heartbeat` index
 
-**Environment Variables**:
-- `PLEXSPACES_OBJECT_REGISTRY_BACKEND`: `memory`, `sqlite`, `postgres`, `dynamodb`
-- `PLEXSPACES_OBJECT_REGISTRY_SQLITE_PATH`: SQLite database path
-- `PLEXSPACES_OBJECT_REGISTRY_POSTGRES_URL`: PostgreSQL connection string
-- `PLEXSPACES_OBJECT_REGISTRY_DDB_TABLE`: DynamoDB table name
+**Configuration**: the node stores the registry in the shared database (`RuntimeConfig.db`, SQLite or PostgreSQL; `create_repository_from_shared_db` in `crates/actor/src/object_registry/config.rs`). There are no object-registry-specific environment variables.
 
 See [Database Models and ER Diagram](detailed-design.md#database-models-and-er-diagram) for schema details.
 
@@ -1466,7 +1460,7 @@ See [Database Models and ER Diagram](detailed-design.md#database-models-and-er-d
 The `NodeRegistry` wraps `ObjectRegistry` with:
 
 - **TTL-based Caching**: Configurable cache duration (default 60s)
-- **Gossip Protocol Support**: Peer-to-peer liveness checking
+- **Probe-based liveness**: SWIM `Ping` probes between peers (membership has no gossip or anti-entropy exchange; see [Services](services.md#nodeservice))
 - **Cache Statistics**: Hits, misses, evictions for observability
 - **Atomic Operations**: Lock-free where possible
 
@@ -1479,7 +1473,7 @@ let (nodes, next_token) = node_registry.list_nodes(&ctx, None, 100, "").await?;
 
 #### Node connectivity and seed nodes
 
-**Ownership**: Node connectivity is implemented by **NodeServiceImpl** (not ServiceLocator). The node creates NodeServiceImpl, calls `register_node_connectivity(self)` so the instance is the connectivity provider, and passes it into **ApplicationServiceImpl** at construction so deploy can connect to `ApplicationSpec.seed_nodes`.
+**Ownership**: Node connectivity is implemented by **NodeServiceImpl** (not ServiceLocator). The node creates NodeServiceImpl from its own start instant and samplers (the same ones the dashboard uses, and the same instance backs `GET /api/v1/nodes`, so every view reports one uptime), calls `register_node_connectivity(self)` so the instance is the connectivity provider, and passes it into **ApplicationServiceImpl** at construction so deploy can connect to `ApplicationSpec.seed_nodes`.
 
 **Automatic connection**:
 - **Node startup**: Connects to `ReleaseSpec.node.cluster_seed_nodes` via `connect_to_node_addresses` after the gRPC server is up.
@@ -1488,7 +1482,7 @@ let (nodes, next_token) = node_registry.list_nodes(&ctx, None, 100, "").await?;
 
 **Connect timeout**: 1 second per address, minimum 5s, maximum 5 minutes. See [Services Reference](services.md#node-connectivity-and-seed-nodes).
 
-**Cluster matching**: NodeServiceImpl holds `local_cluster` (from release spec when using `with_release_spec`). After a successful ping, the remote node is registered only if the remote cluster matches the effective local cluster (or either is unspecified). Address lookup for "already registered" uses exact match (no scheme normalization).
+**Cluster matching**: NodeServiceImpl holds `local_cluster` (from release spec when using `with_release_spec`). After a successful ping, the remote node is registered only if the remote cluster matches the effective local cluster (or either is unspecified). Address lookup for "already registered" compares canonical keys (`node_addresses_equivalent`): the scheme is ignored and loopback aliases (`localhost`, `127.0.0.1`, `0.0.0.0`, `::1`) are equal.
 
 ### Channel Factory Architecture
 
@@ -1532,19 +1526,20 @@ graph LR
 All API responses containing sensitive data use the `SecretMasker` utility:
 
 ```rust
-use plexspaces_actor::{mask_release_spec, SecretMasker};
+use plexspaces_actor::{mask_release_spec, SecretMasker, DEFAULT_MASK};
 
 // Mask all secrets in ReleaseSpec before returning via API
 let masked_spec = mask_release_spec(release_spec);
 
-// Custom masking patterns
-let masker = SecretMasker::new()
-    .with_pattern("api_key")
-    .with_pattern("connection_string");
-let masked = masker.mask("password", sensitive_value);
+// Custom masking patterns (matched case-insensitively as substrings of field names)
+let masker = SecretMasker::new(
+    vec!["api_key".into(), "connection_string".into()],
+    DEFAULT_MASK.to_string(),
+);
+let masked = masker.mask_field("password", sensitive_value);
 ```
 
-**Default Masked Fields**: `password`, `secret`, `token`, `key`, `api_key`, `access_key`, `secret_key`, `private_key`, `credential`, `auth`
+**Default Masked Field Patterns** (`SecretMasker::default()`): `password`, `secret`, `token`, `key`, `credential`, `auth`, `private`, `api_key`, `apikey`, `access_key`, `accesskey`, `secret_key`, `secretkey`, `bearer`, `jwt`, `certificate`, `cert`, `private_key`, `privatekey`. The mask is `***REDACTED***`.
 
 ## Security
 
@@ -1563,7 +1558,7 @@ See [Multi-Tenancy Architecture](#multi-tenancy-architecture) and [Security Guid
 
 PlexSpaces signs and verifies JWTs with **ES256** only (asymmetric ECDSA P-256). The private key signs tokens; the public key verifies them and is exposed on a JWKS endpoint so external services can verify PlexSpaces-issued tokens. HS256 shared secrets are rejected.
 
-**Key Resolution Order** (first match wins):
+**Key Resolution Order** (the release config fields `private_key_pem` / `private_key_file` win; the two env vars are read only when both fields are blank; first match wins):
 1. `PLEXSPACES_JWT_PRIVATE_KEY` env var (inline PEM for Docker/K8s secrets)
 2. `PLEXSPACES_JWT_PRIVATE_KEY_FILE` env var or config (path to PEM file; generated and saved if the file is missing, but only on a node without seed nodes)
 3. An ephemeral in-memory ES256 key if `auto_generate_key: true`, honoured only when authentication is disabled. With authentication enabled and no persistent key the node refuses to start.
@@ -1580,7 +1575,7 @@ security:
 
 ### Network Security
 
-- Node-to-node calls carry a node token over TLS (outbound client certificates from `PLEXSPACES_MTLS_*`); inbound mTLS is not enforced (see [Security Guide](security.md#what-is-and-is-not-enforced))
+- Node-to-node calls carry a node token over TLS (outbound client certificates from `PLEXSPACES_MTLS_*`); inbound TLS/mTLS is opt-in (`runtime.security.mtls.inbound_tls`, default `off`; see [Security Guide](security.md#what-is-and-is-not-enforced))
 - Service mesh integration
 - Firewall rules
 
@@ -1636,7 +1631,7 @@ Node-to-node traffic with large payloads can be compressed on the wire with `run
 - **`Mailbox`** — sender side, `Arc`-shareable; used by all message senders
 - **`MailboxReceiver`** — consumer side, `!Clone !Sync`, owned exclusively by the actor task
 
-This eliminates two `tokio::sync::Mutex` acquisitions per dequeue that existed previously. The actor loop uses a single flat `tokio::select!` over ctrl and data channels — no nested select state machines.
+This needs no `tokio::sync::Mutex` per dequeue. The actor loop uses a single flat `tokio::select!` over ctrl and data channels — no nested select state machines.
 
 ### Delivery Semantics
 
@@ -1644,7 +1639,7 @@ This eliminates two `tokio::sync::Mutex` acquisitions per dequeue that existed p
 |------|-----------|
 | In-memory mailbox | at most once; a crash loses queued messages |
 | Durable mailbox (persistent channel) | **at least once**: acked after the handler succeeded, nacked on failure, redelivered after the visibility timeout if neither happened |
-| Messages with an `idempotency_key` + idempotency store | processed once per key while the key is remembered; a redelivery of a completed key is acked and skipped |
+| Messages with an `idempotency_key` | processed once per key while the node's idempotency store remembers it (in-memory, 10,000 keys per tenant and namespace, 300 s); a redelivery of a completed key is acked and skipped; messages without a key never touch the store |
 
 Durable handlers must be idempotent. Asking for a durable mailbox (`enable_persistence`, an injected
 channel, or a persistent `channel_provider`) from a backend that cannot persist and redeliver fails
@@ -1724,7 +1719,7 @@ See [Detailed Design — PartitionedOutboxRelay](detailed-design.md) for configu
 
 ### Retry Policy
 
-All retry/backoff configuration uses the canonical `RetryPolicy` from `common.proto` (consolidating 6 prior duplicate types). The Rust implementation in `plexspaces-common::retry` provides exponential backoff with configurable jitter ratio, max delay cap, and error-type filtering.
+All retry/backoff configuration uses the canonical `RetryPolicy` from `common.proto` (the one retry type). The Rust implementation in `plexspaces-common::retry` provides exponential backoff with configurable jitter ratio, max delay cap, and error-type filtering.
 
 ## See Also
 

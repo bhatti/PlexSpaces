@@ -27,8 +27,8 @@ use plexspaces_proto::supervision::v1::{SupervisorEvent, SupervisorEventType};
 use tokio::sync::RwLock;
 use tracing::warn;
 
-use super::super::tree::SupervisedChild;
 use super::super::{SupervisedSupervisor, Supervisor, SupervisorError};
+use super::child_restart::REPLACEMENT_NOT_STARTED;
 use super::policy::{calculate_backoff_delay, RestartPolicy};
 use crate::ActorId;
 
@@ -70,8 +70,8 @@ pub(crate) fn restart_action_for(policy: &RestartPolicy, restart_count: u32) -> 
 /// Decides what to do about a failed child supervisor and records the attempt, all under the
 /// write lock (released before any async work). `None` when the child no longer exists.
 async fn next_restart_action(
-    child_supervisors: &RwLock<IndexMap<String, SupervisedSupervisor>>,
-    supervisor_id: &str,
+    child_supervisors: &RwLock<IndexMap<ActorId, SupervisedSupervisor>>,
+    supervisor_id: &ActorId,
     max_restarts: u32,
     window: Duration,
 ) -> Option<RestartAction> {
@@ -88,10 +88,20 @@ async fn next_restart_action(
     supervised.restart_timestamps.push(now);
     supervised.restart_count += 1;
     supervised.last_restart = Some(now);
-    Some(restart_action_for(
-        &supervised.restart,
-        supervised.restart_count,
-    ))
+    let action = restart_action_for(&supervised.restart, supervised.restart_count);
+    // The backoff follows the restarts inside the window, like a worker's (`backoff_delay`), so a
+    // child supervisor failing once a day does not stay at the maximum delay; the reported
+    // restart_count stays the lifetime total.
+    Some(match (&supervised.restart, action) {
+        (RestartPolicy::ExponentialBackoff { initial_delay_ms, max_delay_ms, factor }, _) => {
+            let recent = supervised.restart_timestamps.len().saturating_sub(1) as u32;
+            RestartAction::Restart {
+                delay_ms: calculate_backoff_delay(recent, *initial_delay_ms, *max_delay_ms, *factor),
+                restart_count: supervised.restart_count,
+            }
+        }
+        (_, action) => action,
+    })
 }
 
 /// Reports to the parent supervisor, if any, that `subject` (a child of `self_id`) exhausted its
@@ -101,7 +111,7 @@ async fn next_restart_action(
 /// Boxed because the escalation recurses through the supervision tree.
 pub(super) fn notify_parent_of_exhaustion<'a>(
     parent: Option<&'a Supervisor>,
-    self_id: &'a str,
+    self_id: &'a ActorId,
     subject: &'a str,
 ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
@@ -129,15 +139,14 @@ impl Supervisor {
     /// supervisor in backoff does not hold up the failure handling of the other children.
     pub(in crate::supervisor) async fn handle_supervisor_failure(
         &self,
-        supervisor_id: &str,
+        supervisor_id: &ActorId,
         reason: String,
     ) -> Result<(), SupervisorError> {
         let (max_restarts, within_seconds) = self.strategy.read().await.restart_budget();
         let action = {
             let _turn = self.restart_turn.lock().await;
-            let failed = ActorId::from(supervisor_id.to_string());
             let exit_reason = crate::ExitReason::Error(reason.clone());
-            self.record_failure(&failed, &reason, Some(&exit_reason)).await;
+            self.record_failure(supervisor_id, &reason, Some(&exit_reason)).await;
             next_restart_action(
                 &self.child_supervisors,
                 supervisor_id,
@@ -158,7 +167,7 @@ impl Supervisor {
     /// already removed is left alone.
     pub async fn restart_supervisor(
         &self,
-        supervisor_id: &str,
+        supervisor_id: &ActorId,
         max_restarts: u32,
         within_seconds: u64,
     ) -> Result<(), SupervisorError> {
@@ -175,37 +184,45 @@ impl Supervisor {
     /// Executes the decision of `next_restart_action`, without holding any lock while waiting.
     async fn carry_out_supervisor_restart(
         &self,
-        supervisor_id: &str,
+        supervisor_id: &ActorId,
         action: Option<RestartAction>,
     ) -> Result<(), SupervisorError> {
         match action {
             // Already removed via remove_supervisor_child.
             None | Some(RestartAction::Skip) => Ok(()),
             Some(RestartAction::Exceeded) => {
+                self.mark_failed();
                 self.emit(
                     SupervisorEventType::SupervisorEventMaxRestartsExceeded,
                     supervisor_id.to_string(),
                 );
-                notify_parent_of_exhaustion(self.parent.as_deref(), &self.id, supervisor_id).await;
+                let parent = self.parent_supervisor();
+                notify_parent_of_exhaustion(parent.as_ref(), &self.id, supervisor_id).await;
                 Err(SupervisorError::MaxRestartsExceeded)
             }
             Some(RestartAction::Restart {
                 delay_ms,
                 restart_count,
             }) => {
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                if delay_ms > 0
+                    && !self.sleep_unless_shut_down(Duration::from_millis(delay_ms)).await
+                {
+                    return Ok(());
                 }
                 self.start_child_supervisor_again(supervisor_id, restart_count)
-                    .await;
-                Ok(())
+                    .await
             }
         }
     }
 
-    /// Starts the child supervisor again and reports it restarted. A child that vanished or
-    /// failed to start is logged and left stopped.
-    async fn start_child_supervisor_again(&self, supervisor_id: &str, restart_count: u32) {
+    /// Rebuilds the child supervisor's subtree from its specs and reports it restarted only when
+    /// that worked. A child that vanished is skipped; one that cannot be rebuilt is reported
+    /// (`CHILD_RESTART_FAILED`), latched failed here and returned so the failure escalates.
+    async fn start_child_supervisor_again(
+        &self,
+        supervisor_id: &ActorId,
+        restart_count: u32,
+    ) -> Result<(), SupervisorError> {
         let Some(supervisor_arc) = self
             .child_supervisors
             .read()
@@ -213,21 +230,30 @@ impl Supervisor {
             .get(supervisor_id)
             .map(|s| s.supervisor.clone())
         else {
-            return;
+            return Ok(());
         };
-        let started = supervisor_arc.write().await.start().await;
-        match started {
-            Ok(_task) => self.publish(SupervisorEvent {
-                event_type: SupervisorEventType::SupervisorEventChildRestarted as i32,
-                actor_id: supervisor_id.to_string(),
-                restart_count,
-                ..Default::default()
-            }),
-            Err(e) => warn!(
-                child_supervisor_id = %supervisor_id,
-                error = %e.message,
-                "Failed to restart child supervisor"
-            ),
+        let rebuilt = supervisor_arc.read().await.rebuild_subtree().await;
+        match rebuilt {
+            Ok(()) => {
+                self.publish(SupervisorEvent {
+                    event_type: SupervisorEventType::SupervisorEventChildRestarted as i32,
+                    actor_id: supervisor_id.to_string(),
+                    restart_count,
+                    ..Default::default()
+                });
+                Ok(())
+            }
+            Err(e) => {
+                warn!(
+                    child_supervisor_id = %supervisor_id,
+                    error = %e,
+                    "Failed to restart child supervisor"
+                );
+                self.report_restart_failed(supervisor_id, REPLACEMENT_NOT_STARTED);
+                // The subtree is lost for good: this supervisor answers for it now.
+                self.mark_failed();
+                Err(SupervisorError::RestartFailed(e.to_string()))
+            }
         }
     }
 }

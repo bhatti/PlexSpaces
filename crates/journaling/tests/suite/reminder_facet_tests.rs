@@ -23,7 +23,7 @@
 
 use async_trait::async_trait;
 use plexspaces_actor::{
-    ActorFactory, ActorId, ActorService, ActorStateChecker, Message, ServiceTraitsActorRef,
+    ActorFactory, ActorId, ActorService, ActorStateChecker, Message, SpawnedActorRef,
 };
 use plexspaces_facet::Facet;
 use crate::suite::test_ctx;
@@ -31,6 +31,7 @@ use plexspaces_journaling::{
     JournalStorage, ReminderError, ReminderFacet, ReminderRegistration, ReminderService,
     SqliteJournalStorage,
 };
+use plexspaces_journaling::ReminderStore;
 use plexspaces_proto::prost_types;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -50,7 +51,7 @@ impl ActorService for ChannelService {
         &self,
         _ctx: &plexspaces_actor::RequestContext,
         _spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
-    ) -> Result<ServiceTraitsActorRef, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<SpawnedActorRef, Box<dyn std::error::Error + Send + Sync>> {
         Err("Not implemented for tests".into())
     }
 
@@ -59,7 +60,7 @@ impl ActorService for ChannelService {
         _ctx: &plexspaces_actor::RequestContext,
         _actor_id: &str,
         message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<String, plexspaces_service_traits::ActorSendError> {
         let _ = self.sent.send(message);
         Ok("message-id".to_string())
     }
@@ -84,7 +85,7 @@ impl ActorFactory for NoopActorFactory {
         &self,
         _ctx: &plexspaces_actor::RequestContext,
         _actor_id: &ActorId,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
         Ok(())
     }
 
@@ -95,7 +96,7 @@ impl ActorFactory for NoopActorFactory {
         _facets: Vec<Box<dyn Facet>>,
     ) -> Result<
         Arc<dyn plexspaces_actor::MessageSender>,
-        Box<dyn std::error::Error + Send + Sync>,
+        plexspaces_service_traits::ActorFactoryError,
     > {
         Err("spawn_actor not used in reminder tests".into())
     }
@@ -104,7 +105,7 @@ impl ActorFactory for NoopActorFactory {
         &self,
         _ctx: &plexspaces_actor::RequestContext,
         _actor_id: &ActorId,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
         Ok(())
     }
 }

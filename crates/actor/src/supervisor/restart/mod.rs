@@ -41,7 +41,7 @@
 //! bounded (`plexspaces_supervisor_retire_timeouts_total`).
 
 mod child_exit;
-mod child_restart;
+pub(in crate::supervisor) mod child_restart;
 mod failure;
 mod policy;
 mod supervisor_restart;
@@ -50,3 +50,5 @@ mod supervisor_restart;
 mod tests;
 
 pub use policy::RestartPolicy;
+#[cfg(test)]
+pub(in crate::supervisor) use child_restart::RETIRE_PHASE_TIMEOUT;

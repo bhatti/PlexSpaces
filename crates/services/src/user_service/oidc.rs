@@ -219,7 +219,7 @@ async fn do_callback(
     };
 
     let token = plexspaces_grpc_middleware::sign_jwt_with_keypair(&oidc.jwt_key_pair, &jwt_claims)
-        .map_err(|e| OidcCallbackError::JwtCreation(e))?;
+        .map_err(|e| OidcCallbackError::JwtCreation(e.to_string()))?;
 
     metrics::counter!("plexspaces_auth_logins_total", "status" => "oidc_success").increment(1);
     tracing::info!(
@@ -374,12 +374,21 @@ fn session_redirect(oidc: &OidcState, token: &str) -> Response {
         "plexspaces_token={}; Path=/; HttpOnly; SameSite={}; Max-Age=3600{}",
         token, samesite, secure_flag
     );
+    redirect_to_dashboard_with_cookie(cookie)
+}
+
+/// The redirect response; a cookie that is not a valid header value (a token with a control
+/// character) is a 500, not a panic in the request task.
+fn redirect_to_dashboard_with_cookie(cookie: String) -> Response {
     Response::builder()
         .status(axum::http::StatusCode::FOUND)
         .header(axum::http::header::LOCATION, "/dashboard")
         .header(axum::http::header::SET_COOKIE, cookie)
         .body(axum::body::Body::empty())
-        .unwrap()
+        .unwrap_or_else(|_| {
+            tracing::error!("session cookie is not a valid header value");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
 }
 
 // ─── Error types ──────────────────────────────────────────────────────────────
@@ -426,7 +435,12 @@ impl IntoResponse for OidcCallbackError {
             Self::InvalidState | Self::TokenExchange(_) => {
                 // Stale/replayed authorization codes or CSRF mismatch — redirect back to
                 // login so the user gets a fresh flow instead of seeing a bare error page.
-                Redirect::temporary("/api/v1/auth/oidc/login").into_response()
+                // Decision: these two are made by the caller's `state` and `code`, so they count
+                // toward the failed-auth limiter; provider and server faults do not.
+                // docs/security.md, "Failed-auth limiter".
+                let mut response = Redirect::temporary("/api/v1/auth/oidc/login").into_response();
+                response.extensions_mut().insert(plexspaces_common::CountedAuthFailure);
+                response
             }
             Self::ClaimVerification(_) => (
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -478,6 +492,19 @@ mod tests {
     }
 
     #[test]
+    fn a_valid_cookie_redirects_to_the_dashboard() {
+        let response = redirect_to_dashboard_with_cookie("plexspaces_token=abc; Path=/".to_string());
+        assert_eq!(response.status(), axum::http::StatusCode::FOUND);
+        assert_eq!(response.headers()[axum::http::header::LOCATION], "/dashboard");
+    }
+
+    #[test]
+    fn a_cookie_that_is_not_a_valid_header_value_is_a_server_error_not_a_panic() {
+        let response = redirect_to_dashboard_with_cookie("plexspaces_token=a\nb".to_string());
+        assert_eq!(response.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
     fn login_namespaces_unite_user_row_and_group_mappings_sorted_and_deduplicated() {
         let config = config_with(&[("devs", &["b", "a"]), ("ops", &["c", "a"]), ("other", &["z"])]);
         let got = login_namespaces(&config, &user(&["ops", "devs"], &["d", "a"]));
@@ -489,6 +516,20 @@ mod tests {
         let config = config_with(&[("devs", &["a"])]);
         assert!(login_namespaces(&config, &user(&["unmapped"], &[])).is_empty());
         assert!(login_namespaces(&OidcConfig::default(), &user(&["devs"], &[])).is_empty());
+    }
+
+    #[test]
+    fn only_failures_made_by_the_callers_state_and_code_count_against_the_limiter() {
+        use plexspaces_common::CountedAuthFailure;
+        let counted = |error: OidcCallbackError| {
+            error.into_response().extensions().get::<CountedAuthFailure>().is_some()
+        };
+        assert!(counted(OidcCallbackError::InvalidState));
+        assert!(counted(OidcCallbackError::TokenExchange("bad code".into())));
+        assert!(!counted(OidcCallbackError::ClaimVerification("x".into())));
+        assert!(!counted(OidcCallbackError::MissingEmail));
+        assert!(!counted(OidcCallbackError::UserCreation("x".into())));
+        assert!(!counted(OidcCallbackError::JwtCreation("x".into())));
     }
 
     #[test]

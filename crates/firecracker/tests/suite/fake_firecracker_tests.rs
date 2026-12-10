@@ -377,7 +377,10 @@ async fn a_rejected_configuration_call_kills_the_process_and_removes_socket_and_
 async fn a_failed_start_can_be_retried_in_the_same_runtime_directory() {
     let h = Harness::with(json!({ "fail_on": ["PUT /boot-source"] }));
     let mut vm = h.vm(h.config("vm-1")).await;
-    assert!(vm.start_firecracker().await.is_err());
+    assert!(matches!(
+        vm.start_firecracker().await,
+        Err(FirecrackerError::ConfigurationError(_))
+    ));
     h.assert_exited(h.next_process().await).await;
 
     // The fix of the cause (here: the fake stops failing) is all a retry needs.

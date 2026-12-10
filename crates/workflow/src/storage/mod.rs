@@ -40,6 +40,7 @@ pub mod definition_codec;
 pub mod factory;
 #[cfg(any(test, feature = "ddb-backend"))]
 mod merge;
+mod transient;
 pub mod paging;
 pub mod recovery_scope;
 pub mod sql;
@@ -48,7 +49,7 @@ pub mod workflow_storage;
 #[cfg(feature = "ddb-backend")]
 pub mod ddb;
 
-pub use paging::PageRequest;
+pub use paging::CursorPageRequest;
 pub use recovery_scope::RecoveryScope;
 pub use sql::SqlWorkflowStorage;
 pub use workflow_storage::{ClaimDecision, WorkflowStorage};

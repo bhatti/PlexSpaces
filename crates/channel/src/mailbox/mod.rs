@@ -41,6 +41,7 @@
 //! | `error` | [`MailboxError`] |
 //! | `builder` | [`MailboxBuilder`] fluent construction |
 //! | `in_memory_idempotency_store`, `sqlite_idempotency_store` | [`IdempotencyStore`] backends |
+//! | `idempotency_config` | `create_idempotency_store`: the node's store from `IdempotencyConfig` |
 //!
 //! [`IdempotencyStore`]: plexspaces_service_traits::IdempotencyStore
 
@@ -50,6 +51,7 @@ mod config;
 mod dedup;
 mod durable;
 mod error;
+mod idempotency_config;
 pub mod in_memory_idempotency_store;
 mod message;
 mod metrics;
@@ -70,6 +72,7 @@ pub use builder::MailboxBuilder;
 pub use config::mailbox_config_default;
 pub use dedup::idempotency_store_key;
 pub use error::MailboxError;
+pub use idempotency_config::create_idempotency_store;
 pub use in_memory_idempotency_store::InMemoryIdempotencyStore;
 pub use sender::Mailbox;
 pub use message::{get_ttl, is_exit, is_expired, new_message, try_parse_exit};

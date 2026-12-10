@@ -52,7 +52,7 @@ impl NodeRegistry {
         }
 
         NodeRegistration {
-            node_role: 0,
+            node_role: Self::node_role_of(&obj_reg.object_id),
             node_id: obj_reg.object_id.clone(),
             node_address: obj_reg.grpc_address.clone(),
             capabilities,
@@ -66,13 +66,33 @@ impl NodeRegistry {
         }
     }
 
+    /// The role a node id implies: the id prefix is the one source of truth for a thin node, so a
+    /// row read back from the database keeps its role.
+    fn node_role_of(node_id: &str) -> i32 {
+        use plexspaces_proto::node::v1::NodeRole;
+        if plexspaces_common::is_thin_node_id(node_id) {
+            NodeRole::NodeRoleThin as i32
+        } else {
+            NodeRole::NodeRoleFull as i32
+        }
+    }
+
+    /// Whether a system row names an id of the thin namespace without the owning full node a
+    /// thin row always carries: a full node wrote it, so it is never adopted into the cache or
+    /// SWIM (the registration path refuses the same pair, `require_may_register`).
+    pub(super) fn is_full_row_with_thin_id(obj_reg: &ObjectRegistration) -> bool {
+        plexspaces_common::is_thin_node_id(&obj_reg.object_id) && obj_reg.owner_node_id.is_empty()
+    }
+
     /// Convert NodeRegistration to ObjectRegistration.
     /// Capabilities (e.g. "cluster") are mirrored into metadata.labels so resource-based
     /// routing (NodeSelector, CapacityTracker) and list_nodes cluster filter stay aligned.
+    /// `owner_node_id` is the full node that holds a thin node's socket ("" for a full node).
     pub(super) fn to_object_registration(
         clock: &dyn Clock,
         node_reg: &NodeRegistration,
         ctx: &RequestContext,
+        owner_node_id: &str,
     ) -> ObjectRegistration {
         let timestamp = Self::now_timestamp(clock);
 
@@ -100,6 +120,7 @@ impl NodeRegistry {
             created_at: node_reg.registered_at.or(Some(timestamp)),
             updated_at: Some(timestamp),
             last_heartbeat: node_reg.last_heartbeat.or(Some(timestamp)),
+            owner_node_id: owner_node_id.to_string(),
             ..Default::default()
         }
     }
@@ -115,7 +136,7 @@ impl NodeRegistry {
         };
 
         NodeRegistration {
-            node_role: 0,
+            node_role: Self::node_role_of(&member.node_id),
             node_id: member.node_id.clone(),
             node_address: member.address.clone(),
             capabilities: member.metadata.clone(),
@@ -142,10 +163,6 @@ impl NodeRegistry {
 
     pub(super) fn addresses_match(left: &str, right: &str) -> bool {
         canonical_node_address_key(left) == canonical_node_address_key(right)
-    }
-
-    pub(super) fn looks_like_address(target: &str) -> bool {
-        target.starts_with("http://") || target.starts_with("https://") || target.contains(':')
     }
 
     /// The injected clock's current time. Decision: every heartbeat this registry stamps or

@@ -28,7 +28,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, warn};
 
 use plexspaces_actor::{
-    DiscoverOptions, ObjectRegistry, RequestContext, RequestContextExt, ServiceLocator,
+    DiscoverCursor, DiscoverOptions, ObjectRegistry, RequestContext, RequestContextExt, ServiceLocator,
 };
 use plexspaces_common::Clock;
 use plexspaces_proto::node::v1::{NodeCapacity, NodeRegistration};
@@ -58,7 +58,7 @@ impl NodeRegistry {
             }
         }
 
-        if !Self::looks_like_address(target) {
+        if !plexspaces_actor::looks_like_node_address(target) {
             return Ok(None);
         }
 
@@ -76,7 +76,13 @@ impl NodeRegistry {
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { format!("{}", e).into() })?;
         let target_address_key = canonical_node_address_key(target);
         let mut fallback = None;
-        for registration in registrations.into_iter().filter(is_system_node_row) {
+        // A full row with a thin id is never a match (the caller refuses it); skipping it here
+        // lets a genuine row at the same address still be found.
+        for registration in registrations
+            .into_iter()
+            .filter(is_system_node_row)
+            .filter(|registration| !Self::is_full_row_with_thin_id(registration))
+        {
             if canonical_node_address_key(&registration.grpc_address) != target_address_key {
                 continue;
             }
@@ -147,54 +153,68 @@ impl NodeRegistry {
         clock: &dyn Clock,
         registry_ctx: &RequestContext,
         registration: &NodeRegistration,
+        owner_node_id: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let target_key = canonical_node_address_key(&registration.node_address);
-        let existing = object_registry
-            .discover(
-                registry_ctx,
-                DiscoverOptions {
-                    object_type: Some(ObjectType::ObjectTypeNode),
-                    limit: plexspaces_common::MAX_PAGE_SIZE,
-                    ..Default::default()
-                },
-            )
-            .await?;
+        // Every page is scanned (keyset cursor), so a duplicate past the first page is found and
+        // thin rows cannot crowd the full nodes out of the scan.
+        let mut cursor = DiscoverCursor::First;
+        loop {
+            let page = object_registry
+                .discover(
+                    registry_ctx,
+                    DiscoverOptions {
+                        object_type: Some(ObjectType::ObjectTypeNode),
+                        cursor: Some(cursor),
+                        limit: plexspaces_common::MAX_PAGE_SIZE,
+                        ..Default::default()
+                    },
+                )
+                .await?;
 
-        // A NODE row of a tenant is not a node, so it cannot make a registration a duplicate.
-        for candidate in existing.into_iter().filter(is_system_node_row) {
-            if candidate.object_id == registration.node_id {
-                continue;
-            }
-            if canonical_node_address_key(&candidate.grpc_address) != target_key {
-                continue;
+            // A NODE row of a tenant is not a node, so it cannot make a registration a duplicate.
+            for candidate in page.iter().filter(|row| is_system_node_row(row)) {
+                if candidate.object_id == registration.node_id {
+                    continue;
+                }
+                if canonical_node_address_key(&candidate.grpc_address) != target_key {
+                    continue;
+                }
+
+                let candidate_unknown = Self::is_unknown_node_id(&candidate.object_id);
+                let registration_unknown = Self::is_unknown_node_id(&registration.node_id);
+                match (candidate_unknown, registration_unknown) {
+                    (true, false) => {
+                        object_registry
+                            .unregister(
+                                registry_ctx,
+                                ObjectType::ObjectTypeNode,
+                                &candidate.object_id,
+                            )
+                            .await?;
+                    }
+                    (false, true) => {
+                        return Ok(());
+                    }
+                    (true, true) | (false, false) => {
+                        // Two node IDs of the same kind share the same canonical address.
+                        // Keep the existing registration; silently drop the new one.
+                        // This handles eventual-consistency races where the same physical node
+                        // re-registers under a slightly different address form.
+                        return Ok(());
+                    }
+                }
             }
 
-            let candidate_unknown = Self::is_unknown_node_id(&candidate.object_id);
-            let registration_unknown = Self::is_unknown_node_id(&registration.node_id);
-            match (candidate_unknown, registration_unknown) {
-                (true, false) => {
-                    object_registry
-                        .unregister(
-                            registry_ctx,
-                            ObjectType::ObjectTypeNode,
-                            &candidate.object_id,
-                        )
-                        .await?;
+            match page.last() {
+                Some(last) if page.len() >= plexspaces_common::MAX_PAGE_SIZE => {
+                    cursor = DiscoverCursor::after(last);
                 }
-                (false, true) => {
-                    return Ok(());
-                }
-                _ => {
-                    // Two concrete (non-unknown) node IDs share the same canonical address.
-                    // Keep the existing registration; silently drop the new one.
-                    // This handles eventual-consistency races where the same physical node
-                    // re-registers under a slightly different address form.
-                    return Ok(());
-                }
+                _ => break,
             }
         }
 
-        let obj_reg = Self::to_object_registration(clock, registration, registry_ctx);
+        let obj_reg = Self::to_object_registration(clock, registration, registry_ctx, owner_node_id);
         object_registry.register(registry_ctx, obj_reg).await?;
         Ok(())
     }
@@ -463,7 +483,7 @@ impl NodeRegistry {
         }
     }
 
-    /// Sync local state with database (anti-entropy)
+    /// Syncs local state with the database
     pub(super) async fn sync_with_db(
         &self,
         _ctx: &RequestContext,
@@ -500,6 +520,7 @@ impl NodeRegistry {
         for obj_reg in registrations
             .into_iter()
             .filter(plexspaces_actor::object_registrations::is_system_node_row)
+            .filter(|obj_reg| !Self::is_full_row_with_thin_id(obj_reg))
         {
             let node_reg = Self::to_node_registration(&obj_reg);
 
@@ -520,7 +541,7 @@ impl NodeRegistry {
         Ok(())
     }
 
-    fn swim_member_from_db(
+    pub(super) fn swim_member_from_db(
         obj_reg: &plexspaces_proto::object_registry::v1::ObjectRegistration,
         node_reg: &NodeRegistration,
     ) -> SwimMember {

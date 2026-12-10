@@ -177,8 +177,9 @@ async fn test_builder_spawn_error_when_services_not_registered() {
         .spawn(&ctx, service_locator.clone())
         .await;
 
-    assert!(
-        result.is_err(),
+    assert_eq!(
+        result.as_ref().unwrap_err().to_string(),
+        "ActorRegistry not found in ServiceLocator. Ensure Node::start() has been called.",
         "Should fail when required services are not in ServiceLocator"
     );
     let error_msg = result.unwrap_err().to_string();

@@ -53,12 +53,12 @@ import "google/api/annotations.proto";
 import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/supervision/supervision.proto";
 import "plexspaces/v1/wasm/wasm.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/application/application;plexspaces_application_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/application/application;plexspaces_application_v1";
 
 // Application specification (Erlang/OTP .app file equivalent)
 //
@@ -173,6 +173,40 @@ message ApplicationSpec {
   // abandoned, the application is stopped best-effort and marked failed. Applies to every
   // start: a plain start, a dependency started for another application, and a restart.
   google.protobuf.Duration start_timeout = 16;
+
+  // Namespaces of the application's own tenant, beyond its own namespace, that the
+  // application's actors may send to. Spawns, links and monitors stay inside the
+  // application's own namespace. Deployed code runs with exactly its own namespace plus
+  // these; there is no wildcard ("*" is rejected) and the
+  // tenant is never part of the grant. Each name must be a valid namespace and, for an API
+  // deployment, within the deployer's own namespace authority; operator-owned specs (apps
+  // directory, release YAML) may name any namespace of the application's tenant. The name
+  // charset is validated by plexspaces-common (scope_names), not duplicated here.
+  repeated string allowed_namespaces = 17 [
+    (google.api.field_behavior) = OPTIONAL,
+    (buf.validate.field).repeated = {max_items: 64, items: {string: {min_len: 1, max_len: 128}}},
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {description: "Extra namespaces of the application's tenant that its code may address (own namespace is always allowed); explicit names only."}
+  ];
+
+  // What the node does when the supervision tree of this running application loses a child for
+  // good (a restart budget of the tree is spent or a replacement cannot start). Unset: the
+  // application is marked failed and stays so until it is redeployed.
+  optional ApplicationRestartPolicy restart_policy = 18;
+}
+
+// Restart budget of one application: the node stops the application (and the applications
+// running on it) and starts them again, at most `max_restarts` times within `window`; the
+// failure after that leaves it failed. Declarative like a Kubernetes restart policy: the tree's
+// own restart budgets handle single child crashes, this handles the loss of the whole tree.
+message ApplicationRestartPolicy {
+  // Restarts allowed within `window`. 0 means never restart.
+  uint32 max_restarts = 1;
+
+  // Sliding window the restarts are counted in. Unset or 0 means 60 s; at most 3600 s.
+  google.protobuf.Duration window = 2;
+
+  // Wait between the stop and the start. Unset or 0 means 1 s; at most 3600 s.
+  google.protobuf.Duration backoff = 3;
 }
 
 // Reference to a runtime service link by logical name (see RuntimeConfig.service_links).
@@ -398,20 +432,14 @@ message ApplicationRuntimeState {
   map<string, string> env = 5;
 }
 
-// Application deployment service
+// Deploys an application that carries a WASM module.
 //
-// ## Purpose
-// gRPC service for deploying, undeploying, and managing applications on a node.
-// Enables AWS Lambda-like deployment model where applications (not individual actors)
-// are the unit of deployment.
-//
-// ## Design Philosophy
-// - Application as unit: Deploy entire applications (supervisors + actors + config)
-// - Multi-tenant: Multiple applications per node
-// - Graceful shutdown: Undeploy performs graceful shutdown
-// - WASM support: Applications can be deployed as WASM modules
-// - Release config support: Can pass release-level configuration
-service ApplicationService {
+// ## Why a separate service
+// tonic bounds the decoded (and decompressed) size per SERVICE, and a module is far larger than
+// any other request. This service is the only one with a module-sized limit besides
+// WasmRuntimeService, so a compressed member-level request on ApplicationService can never
+// inflate to module size. Keep it to module-carrying methods (a test enforces it).
+service ApplicationDeployService {
   // Deploy an application (like AWS Lambda deploy)
   //
   // ## Purpose
@@ -433,7 +461,23 @@ service ApplicationService {
       body: "*"
     };
   }
+}
 
+// Application management service
+//
+// ## Purpose
+// gRPC service for undeploying and managing applications on a node (deploying is
+// ApplicationDeployService).
+// Enables AWS Lambda-like deployment model where applications (not individual actors)
+// are the unit of deployment.
+//
+// ## Design Philosophy
+// - Application as unit: Deploy entire applications (supervisors + actors + config)
+// - Multi-tenant: Multiple applications per node
+// - Graceful shutdown: Undeploy performs graceful shutdown
+// - WASM support: Applications can be deployed as WASM modules
+// - Release config support: Can pass release-level configuration
+service ApplicationService {
   // Undeploy an application (graceful shutdown)
   //
   // ## Purpose
@@ -474,24 +518,21 @@ message DeployApplicationRequest {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   string application_id = 2;
 
-  // Application name
-  string name = 3;
-
   // Application version
-  string version = 4;
+  string version = 3;
 
   // WASM module (if WASM application)
   // If provided, application code is loaded from WASM.
   // If not provided, application must be pre-registered (native Rust).
-  optional plexspaces.wasm.v1.WasmModule wasm_module = 5;
+  optional plexspaces.wasm.v1.WasmModule wasm_module = 4;
 
   // Application configuration
   // Defines supervision tree, dependencies, environment variables, etc.
-  ApplicationSpec config = 6;
+  ApplicationSpec config = 5;
 
   // Initial state (optional, for stateful applications)
   // Passed to application's start() method.
-  bytes initial_state = 7;
+  bytes initial_state = 6;
 }
 
 // Deploy application response
@@ -663,4 +704,8 @@ enum ApplicationErrorCode {
   APPLICATION_ERROR_ACTOR_SPAWN_FAILED = 7;
   APPLICATION_ERROR_ACTOR_STOP_FAILED = 8;
   APPLICATION_ERROR_OTHER = 9;
+  // An application of this name is already registered for the tenant.
+  APPLICATION_ERROR_ALREADY_REGISTERED = 10;
+  // The application's state does not allow the operation (e.g. start while running).
+  APPLICATION_ERROR_INVALID_STATE = 11;
 }

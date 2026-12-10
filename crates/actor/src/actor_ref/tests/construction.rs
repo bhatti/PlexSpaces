@@ -136,6 +136,41 @@ async fn test_remote_actor_ref_does_not_expose_local_state_handle() {
     assert!(sender.local_state_handle().is_none());
 }
 
+/// A local reference reports the messages queued in its mailbox; a remote one has none to read.
+#[tokio::test]
+async fn test_queue_depth_counts_queued_messages_and_is_none_for_a_remote_ref() {
+    let (mailbox, mut receiver) = create_test_mailbox().await;
+    let registry = create_test_registry().await;
+    let local = ActorRef::local(
+        test_actor_id("depth-actor", "test-node"),
+        "",
+        "test",
+        mailbox,
+        registry.clone(),
+        ActorVisibility::ActorVisibilityPublic,
+    );
+    assert_eq!(local.queue_depth(), Some(0));
+
+    let ctx = tell_test_ctx();
+    local.tell(&ctx, create_test_message(b"a".to_vec())).await.unwrap();
+    local.tell(&ctx, create_test_message(b"b".to_vec())).await.unwrap();
+    let sender: Arc<dyn MessageSender> = Arc::new(local);
+    assert_eq!(sender.queue_depth(), Some(2));
+
+    receiver.dequeue().await.expect("a queued message");
+    assert_eq!(sender.queue_depth(), Some(1));
+
+    let remote = ActorRef::remote(
+        test_actor_id("depth-remote", "node-2"),
+        "",
+        "test",
+        "node-2",
+        registry,
+        ActorVisibility::ActorVisibilityPublic,
+    );
+    assert_eq!(remote.queue_depth(), None);
+}
+
 // Helper struct for testing - need to make it accessible
 /// Helper to create test ActorContext
 /// TEST 4: ActorRef is cloneable
@@ -170,7 +205,7 @@ async fn test_actor_ref_is_cloneable() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     // Clone it
@@ -298,7 +333,14 @@ async fn a_reference_does_not_keep_the_registry_alive() {
     drop(registry);
 
     assert!(weak.upgrade().is_none(), "the registry must be freed");
-    assert!(actor_ref.routing_registry().is_err());
+    let Err(error) = actor_ref.routing_registry() else {
+        panic!("the registry is gone, routing must fail");
+    };
+    assert!(
+        matches!(&error, crate::ActorRefError::SendFailed(text)
+            if *text == format!("the actor registry of '{}' no longer exists", actor_ref.id())),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
@@ -319,7 +361,11 @@ async fn sending_through_a_dropped_registry_fails_cleanly() {
         .await
         .unwrap_err();
 
-    assert!(error.to_string().contains("no longer exists"), "{error}");
+    assert!(
+        matches!(&error, crate::ActorRefError::SendFailed(text)
+            if *text == format!("the actor registry of '{}' no longer exists", actor_ref.id())),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]

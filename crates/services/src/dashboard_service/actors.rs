@@ -188,7 +188,7 @@ impl DashboardServiceImpl {
 
         // Phase 2: paginate on the cheap candidate list, then enrich only the page subset.
         let total_size = candidates.len();
-        let (offset, limit) = Self::page_window(req.page.as_ref());
+        let (offset, limit) = Self::page_window(req.page.as_ref())?;
         let start = offset.min(total_size);
         let end = (start + limit).min(total_size);
         let has_next = end < total_size;
@@ -447,7 +447,7 @@ impl DashboardServiceImpl {
             .await
             .map(|config| config.id)
             .filter(|id| !id.is_empty());
-        let exposition = self.prometheus_exposition().await;
+        let exposition = Some(self.prometheus_exposition().await);
         let live_actors = match self.service_locator.actor_registry().await {
             Some(registry) => registry.live_actor_entries().await,
             None => Vec::new(),

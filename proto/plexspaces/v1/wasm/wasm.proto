@@ -52,7 +52,7 @@
 //
 // ## Performance Targets
 // - **Cold Start**: < 100ms (module compilation + instantiation)
-// - **Warm Start**: < 10ms (instance from pool)
+// - **Warm Start**: < 10ms (module already compiled and linked; fresh instance per actor)
 // - **Migration**: < 10ms (state transfer only, code cached everywhere)
 // - **Memory Efficiency**: 2MB per actor (32x better than JavaNow's 64MB)
 // - **Throughput**: > 10,000 actors per node, > 100,000 messages/sec
@@ -71,10 +71,10 @@ import "google/api/annotations.proto";
 import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/wasm/wasm;plexspaces_wasm_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/wasm/wasm;plexspaces_wasm_v1";
 option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   info: {
     title: "PlexSpaces WASM Runtime API"
@@ -281,11 +281,6 @@ message ResourceLimits {
   //
   // Default: 10,000 (enough for most actors)
   uint32 max_table_elements = 5;
-
-  // Maximum number of instances in instance pool
-  //
-  // For warm start optimization. Default: 10 per actor type.
-  uint32 max_pooled_instances = 6;
 }
 
 // WASM actor configuration
@@ -312,41 +307,24 @@ message WasmConfig {
   // Allows reusing configurations across actors.
   string profile_name = 2;
 
-  // Enable instance pooling for warm starts
-  //
-  // If true, pre-instantiate instances for faster spawning.
-  // Trade-off: Memory usage vs latency.
-  bool enable_pooling = 3;
-
   // Enable ahead-of-time (AOT) compilation
   //
   // If true, compile module to native code on deployment.
   // Trade-off: Deployment time vs execution speed.
-  bool enable_aot = 4;
+  bool enable_aot = 3;
 
   // Enable checkpoint/restore durability (load on init, save on terminate).
   //
   // Off by default for performance. When true, actor state is loaded from
   // journal on init and saved on terminate (Cloudflare Durable Objects pattern).
-  bool durability_enabled = 5;
+  bool durability_enabled = 4;
 
-  // Use pre-instantiated instance pool (InstancePool) when spawning actors.
+  // Maximum concurrent Wasmtime instantiations (initial and re-instantiation) per runtime.
   //
-  // On by default. When true, runtime may checkout from a per-module pool instead
-  // of instantiating each time (faster spawn when pool has capacity). Requires
-  // deploy-path integration; until then, only engine-level pooling (enable_pooling)
-  // is active for HTTP/deploy.
-  bool use_instance_pool = 6;
-
-  // Maximum concurrent instantiations (initial + re-instantiation) when pooling is enabled.
-  //
-  // Limits total concurrent Wasmtime instantiations to avoid hitting Wasmtime's memory-stripe
-  // limit (default 10). Per-actor re-instantiation lock serializes per actor; this global cap
-  // prevents N actors from re-instantiating at once. Default: 8 (stays under Wasmtime's limit
-  // with headroom). Only used when enable_pooling is true.
-  //
-  // When 0 or not set, uses code default of 8.
-  uint32 max_concurrent_instantiations = 7;
+  // Back-pressure for spawn bursts: extra instantiations wait for a permit instead of
+  // exhausting CPU and memory. Per-actor re-instantiation is still serialized separately.
+  // When 0, the code default (7) applies.
+  uint32 max_concurrent_instantiations = 5;
 }
 
 // Deploy WASM module request

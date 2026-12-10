@@ -40,8 +40,12 @@ fn forward_all_forwards_every_event() {
 }
 
 #[test]
-fn filter_critical_forwards_only_failures_and_exhausted_budgets() {
+fn filter_critical_forwards_only_failures_exhausted_budgets_and_failed_replacements() {
     let filter = EventPropagation::EventPropagationFilterCritical;
+    assert!(should_forward(
+        &filter,
+        event(SupervisorEventType::SupervisorEventChildRestartFailed)
+    ));
     assert!(should_forward(
         &filter,
         event(SupervisorEventType::SupervisorEventChildFailed)

@@ -72,19 +72,3 @@ pub fn install_metrics_recorder(config: &MetricsConfig) -> PrometheusHandle {
         })
         .clone()
 }
-
-/// Bridges [`PrometheusHandle`] to [`plexspaces_actor::MetricsPrometheusRenderer`].
-pub struct PrometheusHandleRenderer(PrometheusHandle);
-
-impl PrometheusHandleRenderer {
-    /// Creates a renderer that shares the same underlying recorder as [`super::MetricsServiceImpl`].
-    pub fn new(handle: PrometheusHandle) -> Self {
-        Self(handle)
-    }
-}
-
-impl plexspaces_actor::MetricsPrometheusRenderer for PrometheusHandleRenderer {
-    fn render_prometheus_text(&self) -> String {
-        self.0.render()
-    }
-}

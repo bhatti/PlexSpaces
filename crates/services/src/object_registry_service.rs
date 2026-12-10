@@ -96,7 +96,11 @@ async fn count_by_type(
 fn registry_status(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Status {
     match error.downcast_ref::<ObjectRegistryError>() {
         Some(ObjectRegistryError::InvalidInput(message)) => Status::invalid_argument(message.clone()),
-        _ => Status::internal(error.to_string()),
+        // The backend's own text (table names, connection details) stays in the log.
+        _ => {
+            tracing::error!(%error, "object registry call failed");
+            Status::internal("object registry failure")
+        }
     }
 }
 
@@ -368,17 +372,15 @@ impl ObjectRegistryGrpc for ObjectRegistryServiceImpl {
                 request_id: body.request_id.clone(),
                 unregistered: true,
             })),
-            Err(e) => {
-                let msg = e.to_string().to_lowercase();
-                if msg.contains("not found") || msg.contains("does not exist") {
-                    Ok(Response::new(UnregisterResponse {
-                        request_id: body.request_id.clone(),
-                        unregistered: false,
-                    }))
-                } else {
-                    Err(Status::internal(e.to_string()))
-                }
-            }
+            // The typed error decides, never its text: a storage failure whose message happens
+            // to say "not found" must not read as a successful no-op.
+            Err(e) => match e.downcast_ref::<ObjectRegistryError>() {
+                Some(ObjectRegistryError::ObjectNotFound(_)) => Ok(Response::new(UnregisterResponse {
+                    request_id: body.request_id.clone(),
+                    unregistered: false,
+                })),
+                _ => Err(registry_status(e.as_ref())),
+            },
         }
     }
 
@@ -419,7 +421,7 @@ impl ObjectRegistryGrpc for ObjectRegistryServiceImpl {
                     registration: None,
                     found: false,
                 })),
-                Err(e) => Err(Status::internal(e.to_string())),
+                Err(e) => Err(registry_status(e.as_ref())),
             };
         }
 
@@ -444,7 +446,7 @@ impl ObjectRegistryGrpc for ObjectRegistryServiceImpl {
                 registration: None,
                 found: false,
             })),
-            Err(e) => Err(Status::internal(e.to_string())),
+            Err(e) => Err(registry_status(e.as_ref())),
         }
     }
 
@@ -517,7 +519,7 @@ impl ObjectRegistryGrpc for ObjectRegistryServiceImpl {
                         registration: None,
                     }))
                 } else {
-                    Err(Status::internal(e.to_string()))
+                    Err(registry_status(e.as_ref()))
                 }
             }
         }

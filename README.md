@@ -5,8 +5,8 @@
 **A unified distributed actor framework for building scalable, fault-tolerant systems**
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
-[![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg)](https://www.rust-lang.org/)
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://github.com/plexobject/plexspaces)
+[![Rust](https://img.shields.io/badge/rust-1.93-orange.svg)](https://www.rust-lang.org/)
+[![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://github.com/bhatti/PlexSpaces)
 [![API Docs](https://img.shields.io/badge/API-Swagger-green.svg)](https://petstore.swagger.io/?url=https://raw.githubusercontent.com/bhatti/PlexSpaces/main/docs/openapi.json)
 
 [Features](#features) • [Quick Start](#quick-start) • [Documentation](#documentation) • [Examples](#examples) • [Comparison](#comparison)
@@ -42,18 +42,18 @@ PlexSpaces is a distributed actor framework that unifies the best patterns from 
 ### 🧩 Abstractions
 
 **Behaviors** (Compile-time patterns):
-- **GenServerBehavior**: Erlang/OTP-style request/reply
-- **GenFSMBehavior**: Finite state machine
+- **GenServer**: Erlang/OTP-style request/reply
+- **GenStateMachineBehavior**: Finite state machine
 - **GenEventBehavior**: Event-driven processing
-- **WorkflowBehavior**: Durable workflow orchestration
+- **Workflow**: Durable workflow orchestration
 
 **Facets** (Runtime capabilities):
-- **Infrastructure**: VirtualActorFacet, DurabilityFacet, MobilityFacet
+- **Infrastructure**: VirtualActorFacet, DurabilityFacet
 - **Python WASM durability**: Use `@actor(facets=["durability"])` and enable via `WasmConfig.durability_enabled` in release/node config — see [Durability](docs/durability.md#durability-facet-parameter-polyglot-sdks) and [Bank Account example](examples/python/apps/bank_account/README.md)
-- **Capabilities**: HttpClientFacet, KeyValueFacet, BlobStorageFacet
+- **Capabilities**: HttpClientFacet, KeyValueFacet, LockFacet, ProcessGroupFacet, RegistryFacet
 - **Timers/Reminders**: TimerFacet, ReminderFacet
-- **Observability**: MetricsFacet, TracingFacet, LoggingFacet
-- **Security**: AuthenticationFacet, AuthorizationFacet
+- **Observability**: MetricsFacet, LoggingFacet, ExecutionTraceFacet
+- **Validation**: SchemaValidationFacet
 - **Events**: EventEmitterFacet
 
 **Primitives**:
@@ -86,8 +86,7 @@ PlexSpaces is a distributed actor framework that unifies the best patterns from 
 - **Observability**: Built-in metrics (unified Prometheus pipeline; see [Metrics](docs/metrics.md)), tracing, and health checks
 - **gRPC-First**: All APIs defined in Protocol Buffers for type safety and multi-language support
 - **WebSocket Transport**: Thin-client support for browsers and edge devices via `/ws` endpoint with binary Protobuf frames (see [WebSocket Transport](docs/websocket.md))
-- **Capability Providers**: HTTP, KeyValue, BlobStorage facets for I/O operations
-- **Security Facets**: Authentication, authorization, and encryption support
+- **Capability Providers**: HTTP, KeyValue, Lock, ProcessGroup and Registry facets for I/O operations
 - **Event-Driven**: EventEmitter facet for reactive programming patterns
 - **Graceful Shutdown**: Actors using non-memory channels stop accepting new messages but complete in-progress work
 - **UDP Multicast Channels**: Low-latency pub/sub for cluster-wide messaging
@@ -135,10 +134,10 @@ Get PlexSpaces running in under 5 minutes:
 
 ```bash
 # Using Docker (recommended)
-docker run -p 8000:8000 plexspaces/node:latest
+docker run -p 8000:8000 plexobject/plexspaces:latest
 
 # Or build from source
-git clone https://github.com/plexobject/plexspaces.git
+git clone https://github.com/bhatti/PlexSpaces.git
 cd plexspaces && make build
 ```
 
@@ -147,10 +146,9 @@ cd plexspaces && make build
 ```rust
 use plexspaces_sdk::{
     gen_server_actor, plexspaces_handlers, handler,
-    NodeBuilder, RequestContext, ActorId,
+    NodeBuilder, RequestContext, RequestContextExt,
     spawn_with_facets, call_message, json,
 };
-use std::sync::Arc;
 use std::time::Duration;
 
 // Define actor with SDK annotations (like Python decorators)
@@ -172,7 +170,8 @@ impl Counter {
         _ctx: &plexspaces_sdk::ActorContext,
         msg: &plexspaces_sdk::Message,
     ) -> Result<serde_json::Value, plexspaces_sdk::BehaviorError> {
-        let payload: serde_json::Value = serde_json::from_slice(&msg.payload)?;
+        let payload: serde_json::Value = serde_json::from_slice(&msg.payload)
+            .map_err(|e| BehaviorError::ProcessingError(e.to_string()))?;
         self.count += payload["amount"].as_i64().unwrap_or(1) as i32;
         Ok(json!({ "count": self.count }))
     }
@@ -181,14 +180,12 @@ impl Counter {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create and start node
-    let node = Arc::new(NodeBuilder::new("node1").build().await);
+    let node = NodeBuilder::new("node1")
+        .with_clustering_enabled(false)
+        .build_started()
+        .await;
     let service_locator = node.service_locator();
-    
-    // Spawn node in background
-    let node_clone = node.clone();
-    tokio::spawn(async move { node_clone.start().await });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    
+
     // Create request context (tenant isolation required)
     let ctx = RequestContext::new_without_auth("my-tenant".into(), "default".into());
     
@@ -201,10 +198,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     
     // Send request-reply message using SDK helper
     let request = call_message(json!({ "action": "increment", "amount": 5 }));
-    let reply = actor_ref.ask(request, Duration::from_secs(5)).await?;
+    let reply = actor_ref.ask(&ctx, request, Duration::from_secs(5)).await?;
     let result: serde_json::Value = serde_json::from_slice(&reply.payload)?;
     println!("Count: {}", result["count"]);
-    
+
+    node.shutdown(Duration::from_secs(3)).await?;
     Ok(())
 }
 ```
@@ -243,12 +241,12 @@ plexspaces-py build counter_actor.py -o counter.wasm
 #   The deploy upload is a zip: the .wasm at the top level plus an optional app-config.toml.
 #   With auth enabled add: -H "Authorization: Bearer $TOKEN"
 zip -j counter-app.zip counter.wasm app-config.toml
-curl -X POST http://localhost:8094/api/v1/applications/deploy \
-  -F "application_id=default" -F "name=counter" -F "version=1.0.0" \
+curl -X POST http://localhost:8091/api/v1/applications/deploy \
+  -F "application_id=default" -F "version=1.0.0" \
   -F "app_file=@counter-app.zip"
 
 # Invoke via HTTP (request-reply; the application_id is the namespace in the URL)
-curl -X POST "http://localhost:8094/api/v1/actors/default/counter/ask" \
+curl -X POST "http://localhost:8091/api/v1/actors/default/counter/ask" \
   -H "Content-Type: application/json" \
   -d '{"msg_type": "increment", "amount": 5}'
 ```
@@ -376,12 +374,12 @@ PlexSpaces unifies patterns from multiple frameworks:
 
 | Framework | Pattern | PlexSpaces Abstraction |
 |-----------|---------|----------------------|
-| Erlang/OTP | GenServer, Supervision | `GenServerBehavior`, `Supervisor` |
+| Erlang/OTP | GenServer, Supervision | `GenServer`, `Supervisor` |
 | Akka | Actor Model, Message Passing | `Actor`, `ActorRef`, `tell()`/`ask()` |
 | Orleans | Virtual Actors | `VirtualActorFacet` |
-| Temporal | Durable Workflows | `WorkflowBehavior`, `DurabilityFacet` |
+| Temporal | Durable Workflows | `Workflow`, `DurabilityFacet` |
 | Restate | Durable Execution | `DurabilityFacet`, `Journaling` |
-| Ray | Distributed ML | `GenServerBehavior`, `TupleSpace` |
+| Ray | Distributed ML | `GenServer`, `TupleSpace` |
 | Cloudflare Workers | Durable Objects | `VirtualActorFacet`, `DurabilityFacet` |
 
 See the `migrating_*` examples in the [Examples Gallery](examples/README.md) for detailed side-by-side comparisons.
@@ -391,8 +389,8 @@ See the `migrating_*` examples in the [Examples Gallery](examples/README.md) for
 ### Docker (Recommended)
 
 ```bash
-docker pull plexspaces/node:latest
-docker run -p 8080:8080 plexspaces/node:latest
+docker pull plexobject/plexspaces:latest
+docker run -p 8000:8000 plexobject/plexspaces:latest
 ```
 
 ### Kubernetes
@@ -404,7 +402,7 @@ kubectl apply -f k8s/deployment.yaml
 ### From Source
 
 ```bash
-git clone https://github.com/plexobject/plexspaces.git
+git clone https://github.com/bhatti/PlexSpaces.git
 cd plexspaces
 cargo build --release
 ```
@@ -419,7 +417,7 @@ We welcome contributions! See the development setup below.
 
 ```bash
 # Clone and build
-git clone https://github.com/plexobject/plexspaces.git
+git clone https://github.com/bhatti/PlexSpaces.git
 cd plexspaces
 # Workspace crates + polyglot SDK builds; excludes embedded comparison crates in examples/ (Makefile: CARGO_EXCLUDE_EXAMPLES)
 make build
@@ -441,8 +439,8 @@ Every script starts with a usage header (purpose, usage, example).
 | Script | Purpose |
 |--------|---------|
 | `scripts/hygiene-check.sh` | Read-only hygiene gate, never runs cargo. Checks: `new-without-auth` (a context built without the caller's grant in non-test code), `spdx`, `allow-no-reason`, `eprintln` and `doc-links` (relative markdown links to missing files) block; `fn-length` (functions over 60 code lines), `test-time` (sleep / clock reads in tests), `bare-is-err` and `removed-names` only report counts. Options: `--blocking` (the gate: exit 1 only for the blocking checks), `--self-test` (run the checks against fixture sources), `--check <name>` (repeatable), `--summary`, `--clippy`, a path to restrict the Rust checks; without `--blocking` any finding exits 1. `make hygiene` runs `--self-test` then `--blocking`. Example: `scripts/hygiene-check.sh --check doc-links` |
-| `scripts/pre-commit.sh` | format, proto lint, clippy, `make test`, audit |
-| `scripts/setup.sh` | one-time setup (`make deps`, `generate`, `build`, `test`) |
+| `scripts/pre-commit.sh` | `make pre-commit` (format check, clippy, proto lint, tests), audit |
+| `scripts/setup.sh` | one-time setup (`make setup`, then `make test`) |
 | `scripts/coverage-baseline.sh` | per-crate and workspace coverage with `cargo llvm-cov` |
 | `scripts/check-duplicate-deps.sh` | dependencies declared in 3 or more crates |
 | `scripts/extract-todos.sh` | TODO/FIXME/XXX/HACK comments to `PHASE1_TODOS_EXTRACTED.md` |
@@ -456,7 +454,7 @@ PlexSpaces logs detailed information when initializing storage backends. To see 
 RUST_LOG=info cargo run -p plexspaces-cli -- start --node-id test-node --listen-addr 0.0.0.0:8090
 
 # Run an example with logging
-cd examples/rust/embedded/durable_actor
+cd examples/rust/embedded/bank_account
 RUST_LOG=info cargo run
 ```
 
@@ -470,6 +468,10 @@ INFO plexspaces_blob: Blob storage initialized backend="embedded" bucket="plexsp
 ```
 
 Supported backends: SQLite, PostgreSQL, Redis, DynamoDB, embedded object store (rustfs)/S3/GCP/Azure (blob), InMemory.
+
+### Local helper scripts
+
+The `*.sh` files in the repository root (`copy.sh`, `copy2.sh`, `diff.sh`, `gadd.sh`, `reset.sh`, `server1.sh`, `server2.sh`, `aws.sh`, `deploy.sh`, `docker.sh`, `loc.sh`, `test_framework.sh`, `test_wasm_deploy.sh`) are maintainer helpers for a local checkout, not part of the framework or its tests; the supported entry points are `make` and `scripts/`. Read a script before running it: `server1.sh` runs `rm -rf ~/plexspaces/* /tmp/*`.
 
 ## License
 
@@ -491,7 +493,7 @@ PlexSpaces incorporates patterns from:
 
 ## Community
 
-- **GitHub Issues**: [Report bugs and request features](https://github.com/plexobject/plexspaces/issues)
-- **Discussions**: [Ask questions and share ideas](https://github.com/plexobject/plexspaces/discussions)
+- **GitHub Issues**: [Report bugs and request features](https://github.com/bhatti/PlexSpaces/issues)
+- **Discussions**: [Ask questions and share ideas](https://github.com/bhatti/PlexSpaces/discussions)
 - **Documentation**: [Full documentation](https://plexspaces.readthedocs.io/)
 

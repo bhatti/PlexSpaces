@@ -20,7 +20,7 @@
 //! so tenant and namespace isolation is enforced in one place.
 
 use plexspaces_actor::{RequestContext, RequestContextExt};
-use plexspaces_proto::actor::v1::ShardGroup;
+use plexspaces_proto::actor::v1::{ShardGroup, ShardGroupState};
 use tonic::Status;
 
 use crate::actor_service::ActorServiceImpl;
@@ -64,22 +64,43 @@ pub(super) fn shard_group_not_found(group_id: &str) -> Status {
     Status::not_found(format!("ShardGroup {group_id} not found"))
 }
 
+/// The one text of every refusal of an operation on a group that is being stopped.
+pub(in crate::actor_service) const STOPPING_REFUSAL: &str =
+    "The ShardGroup is being stopped; delete it again to finish";
+
+/// The `FAILED_PRECONDITION` status for an operation on a group in `ShardGroupStateStopping`.
+pub(in crate::actor_service) fn shard_group_stopping() -> Status {
+    Status::failed_precondition(STOPPING_REFUSAL)
+}
+
+/// Whether `group` is being stopped by a delete.
+pub(in crate::actor_service) fn is_stopping(group: &ShardGroup) -> bool {
+    group.state == ShardGroupState::ShardGroupStateStopping as i32
+}
+
 impl ActorServiceImpl {
     /// Looks up a ShardGroup in the caller's tenant and namespace.
     ///
     /// # Errors
     /// `NOT_FOUND` when no such group exists in the caller's scope; a group of another scope
-    /// is indistinguishable from a missing one.
+    /// is indistinguishable from a missing one. `FAILED_PRECONDITION` while the group is being
+    /// stopped: every reader goes through here, so a delete that left shards running cannot be
+    /// used through the group (only a delete may touch it).
     pub(in crate::actor_service) async fn scoped_shard_group(
         &self,
         ctx: &RequestContext,
         group_id: &str,
     ) -> Result<ShardGroup, Status> {
-        self.shard_groups
+        let group = self
+            .shard_groups
             .read()
             .await
             .get(&ShardGroupKey::new(ctx, group_id))
             .cloned()
-            .ok_or_else(|| shard_group_not_found(group_id))
+            .ok_or_else(|| shard_group_not_found(group_id))?;
+        if is_stopping(&group) {
+            return Err(shard_group_stopping());
+        }
+        Ok(group)
     }
 }

@@ -31,6 +31,7 @@ use plexspaces_proto::actor::v1::{
     MonitorActorRequest, SpawnActorRequest, SpawnActorsRequest, UnlinkActorRequest,
 };
 use plexspaces_proto::common::v1::ActorIdentity;
+use crate::actor_service::supervision::{MAX_SPAWN_INSTANCES, MAX_SPAWN_REQUESTS};
 use tonic::Code;
 
 async fn auth_service() -> ActorServiceImpl {
@@ -178,8 +179,8 @@ async fn a_canonical_id_in_actor_type_is_authorized_like_a_body_namespace() {
 #[tokio::test]
 async fn delete_actor_authorizes_the_body_namespace_and_the_embedded_id() {
     let service = auth_service().await;
-    // A caller that passes reaches the factory, which cannot stop an actor that is not running.
-    let reached = [Code::Internal];
+    // A caller that passes reaches the factory, which has no actor of that id to stop.
+    let reached = [Code::NotFound];
     for_every_caller_and_case(&reached, |caller, case| {
         let service = &service;
         async move {
@@ -230,9 +231,9 @@ async fn a_refused_delete_leaves_the_actor_and_answers_alike_for_a_missing_one()
 #[tokio::test]
 async fn spawn_actor_authorizes_the_body_namespace_and_the_embedded_id() {
     let service = auth_service().await;
-    // A caller that passes reaches the factory (Internal: no behavior is registered here) or,
+    // A caller that passes reaches the factory (FAILED_PRECONDITION: no behavior is registered here) or,
     // naming no namespace at all, fails to build an actor id (InvalidArgument).
-    let reached = [Code::Internal, Code::InvalidArgument];
+    let reached = [Code::Internal, Code::InvalidArgument, Code::FailedPrecondition];
     for_every_caller_and_case(&reached, |caller, case| {
         let service = &service;
         async move {
@@ -267,6 +268,8 @@ async fn spawn_actor_authorizes_the_body_namespace_and_the_embedded_id() {
 #[derive(Default)]
 struct RecordingFactory {
     spawns: std::sync::atomic::AtomicUsize,
+    /// When set, a spawn fails with this registry refusal (e.g. the tenant's actor cap).
+    refusal: Option<&'static str>,
 }
 
 impl RecordingFactory {
@@ -281,7 +284,7 @@ impl plexspaces_actor::ActorFactory for RecordingFactory {
         &self,
         _ctx: &RequestContext,
         _actor_id: &ActorId,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
         Err("recording factory".into())
     }
 
@@ -290,16 +293,19 @@ impl plexspaces_actor::ActorFactory for RecordingFactory {
         _ctx: &RequestContext,
         _spec: &plexspaces_actor::ActorSpawnSpec,
         _facets: Vec<Box<dyn plexspaces_facet::Facet>>,
-    ) -> Result<Arc<dyn MessageSender>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Arc<dyn MessageSender>, plexspaces_service_traits::ActorFactoryError> {
         self.spawns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Err("recording factory".into())
+        match self.refusal {
+            Some(text) => Err(plexspaces_actor::ActorFactoryError::LimitReached(text)),
+            None => Err("recording factory".into()),
+        }
     }
 
     async fn stop_actor(
         &self,
         _ctx: &RequestContext,
         _actor_id: &ActorId,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
         Err("recording factory".into())
     }
 }
@@ -432,6 +438,71 @@ async fn spawn_actors_authorizes_every_request_before_it_spawns_any() {
     assert_eq!((denied.code(), denied.message()), (Code::PermissionDenied, denied_message().as_str()));
 }
 
+/// Sends `batch` through the gRPC entry and the in-process trait; each answers the number of
+/// results or the refusal code.
+async fn spawn_through_both_entries(
+    service: &ActorServiceImpl,
+    batch: SpawnActorsRequest,
+) -> [Result<usize, Code>; 2] {
+    let grpc = ActorServiceTrait::spawn_actors(service, request(&CALLERS[0], Case::Own, batch.clone()))
+        .await
+        .map(|response| response.into_inner().results.len())
+        .map_err(|status| status.code());
+    let in_process = plexspaces_actor::actor_context::ActorService::spawn_actors(
+        service,
+        &scope(OWN),
+        batch,
+    )
+    .await
+    .map(|response| response.results.len())
+    .map_err(|error| error.downcast_ref::<tonic::Status>().expect("a status").code());
+    [grpc, in_process]
+}
+
+fn instances_of(count: u32) -> SpawnActorsRequest {
+    SpawnActorsRequest {
+        requests: vec![SpawnActorRequest {
+            spec: Some(spawn_spec("w")),
+            namespace: OWN.to_string(),
+            instances_count: count,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn spawn_actors_bounds_the_instances_of_a_request_through_both_entries() {
+    let (service, factory) = service_with_recording_factory().await;
+    // Zero means one; each answer is one result per instance (the factory fails each spawn).
+    for (asked, spawned) in [(0, 1), (1, 1), (MAX_SPAWN_INSTANCES, MAX_SPAWN_INSTANCES as usize)] {
+        let before = factory.spawns();
+        let answers = spawn_through_both_entries(&service, instances_of(asked)).await;
+        assert_eq!(answers, [Ok(spawned), Ok(spawned)], "instances_count {asked}");
+        assert_eq!(factory.spawns() - before, 2 * spawned);
+    }
+    let before = factory.spawns();
+    let answers = spawn_through_both_entries(&service, instances_of(MAX_SPAWN_INSTANCES + 1)).await;
+    assert_eq!(answers, [Err(Code::InvalidArgument), Err(Code::InvalidArgument)]);
+    assert_eq!(factory.spawns(), before, "a refused batch spawns nothing");
+}
+
+#[tokio::test]
+async fn spawn_actors_bounds_the_requests_of_a_call_through_both_entries() {
+    let service = auth_service().await;
+    let batch = |count: usize| SpawnActorsRequest {
+        requests: vec![SpawnActorRequest::default(); count],
+        ..Default::default()
+    };
+    // A request without a spec fails on its own, so the batch size is all that differs.
+    for count in [0, 1, MAX_SPAWN_REQUESTS] {
+        let answers = spawn_through_both_entries(&service, batch(count)).await;
+        assert_eq!(answers, [Ok(count), Ok(count)], "{count} requests");
+    }
+    let answers = spawn_through_both_entries(&service, batch(MAX_SPAWN_REQUESTS + 1)).await;
+    assert_eq!(answers, [Err(Code::InvalidArgument), Err(Code::InvalidArgument)]);
+}
+
 #[tokio::test]
 async fn get_actor_states_authorizes_every_id() {
     let service = auth_service().await;
@@ -464,7 +535,7 @@ async fn get_actor_states_authorizes_every_id() {
 /// namespace the case names. A caller that passes may still meet the registry's own operand
 /// scope rule (`PermissionDenied` with another message, or `NotFound` for an actor that is not
 /// running), so those codes are accepted for it; the fixed denial is not.
-const OPERAND_REACHED: [Code; 3] = [Code::Ok, Code::PermissionDenied, Code::Internal];
+const OPERAND_REACHED: [Code; 3] = [Code::Ok, Code::PermissionDenied, Code::NotFound];
 
 fn operands(case: Case) -> (String, String) {
     (id_in("a", OWN), id_in("b", case.embedded()))
@@ -544,6 +615,71 @@ async fn a_down_notification_authorizes_both_operands() {
     .await;
 }
 
+#[tokio::test]
+async fn an_exit_signal_is_accepted_only_for_actors_that_are_linked() {
+    let service = auth_service().await;
+    let (linked_to, _receiver) = register_live_actor(&service, "a", OWN).await;
+    let (terminated, _terminated_receiver) = register_live_actor(&service, "b", OWN).await;
+    let restricted = &CALLERS[0];
+    let notification = || ActorDownNotification {
+        supervisor_id: linked_to.to_string(),
+        actor_id: terminated.to_string(),
+        is_link_signal: true,
+        reason: "boom".to_string(),
+        ..Default::default()
+    };
+
+    let forged = ActorServiceTrait::notify_actor_down(&service, request(restricted, Case::Own, notification()))
+        .await
+        .unwrap_err();
+    assert_eq!(forged.code(), Code::FailedPrecondition, "{forged:?}");
+
+    let registry = service.get_actor_registry().await;
+    registry.local_link(&scope(OWN), &linked_to, &terminated).await.unwrap();
+    ActorServiceTrait::notify_actor_down(&service, request(restricted, Case::Own, notification()))
+        .await
+        .expect("the actors are linked");
+}
+
+#[tokio::test]
+async fn a_down_signal_is_accepted_only_once_for_a_monitor_this_node_issued() {
+    let service = auth_service().await;
+    let (watcher, mut receiver) = register_live_actor(&service, "watcher", OWN).await;
+    let target = test_actor_id("remote-target", "worker", OWN, "node2");
+    let restricted = &CALLERS[0];
+    let notification = |monitor_ref: &str| ActorDownNotification {
+        supervisor_id: watcher.to_string(),
+        actor_id: target.to_string(),
+        monitor_ref: monitor_ref.to_string(),
+        reason: "boom".to_string(),
+        ..Default::default()
+    };
+
+    let forged = ActorServiceTrait::notify_actor_down(&service, request(restricted, Case::Own, notification("ref")))
+        .await
+        .unwrap_err();
+    assert_eq!(forged.code(), Code::FailedPrecondition, "{forged:?}");
+
+    let registry = service.get_actor_registry().await;
+    let monitor = registry.actor_monitor();
+    monitor.begin_outgoing_monitor(&scope(OWN), &watcher, &target).unwrap();
+    monitor.finish_outgoing_monitor(&scope(OWN), &watcher, &target, Some("ref"));
+    let wrong_ref = ActorServiceTrait::notify_actor_down(&service, request(restricted, Case::Own, notification("other")))
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_ref.code(), Code::FailedPrecondition, "{wrong_ref:?}");
+
+    ActorServiceTrait::notify_actor_down(&service, request(restricted, Case::Own, notification("ref")))
+        .await
+        .expect("the monitor was issued by this node");
+    let down = receiver.dequeue().await.expect("the DOWN reaches the watcher");
+    assert_eq!(down.message_type, "__DOWN__");
+    let replay = ActorServiceTrait::notify_actor_down(&service, request(restricted, Case::Own, notification("ref")))
+        .await
+        .unwrap_err();
+    assert_eq!(replay.code(), Code::FailedPrecondition, "{replay:?}");
+}
+
 /// Operand `a` (the actor or supervisor the caller acts on) is authorized like `b`: a restricted
 /// caller naming an actor of another namespace there is refused before the registry sees it.
 #[tokio::test]
@@ -620,6 +756,92 @@ async fn a_refused_link_or_monitor_changes_nothing() {
     let registry = service.get_actor_registry().await;
     assert!(registry.get_links(&scope(OTHER), &b1).await.is_empty());
     assert!(registry.actor_monitor().get_monitors(&scope(OTHER), &b1).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_peer_link_records_only_the_local_half_and_never_forwards() {
+    let service = auth_service().await;
+    let (local, _receiver) = register_live_actor(&service, "a", OWN).await;
+    let remote = test_actor_id("r", "worker", OWN, "node2");
+    let restricted = &CALLERS[0];
+    let registry = service.get_actor_registry().await;
+
+    // A user-facing link forwards the peer's half, and this service has no transport.
+    let forwarded = ActorServiceTrait::link_actor(
+        &service,
+        request(restricted, Case::Own, LinkActorRequest {
+            actor_id: local.to_string(),
+            linked_actor_id: remote.to_string(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(forwarded.code(), Code::Internal, "{forwarded:?}");
+    assert!(registry.get_links(&scope(OWN), &local).await.is_empty(), "the refused call left no half");
+
+    let peer_link = LinkActorRequest {
+        actor_id: local.to_string(),
+        linked_actor_id: remote.to_string(),
+        ..Default::default()
+    };
+    ActorServiceTrait::peer_link_actor(&service, request(restricted, Case::Own, peer_link))
+        .await
+        .expect("a peer's half needs no return call");
+    assert_eq!(registry.get_links(&scope(OWN), &local).await, [remote.clone()]);
+
+    let peer_unlink = UnlinkActorRequest {
+        actor_id: local.to_string(),
+        linked_actor_id: remote.to_string(),
+        ..Default::default()
+    };
+    ActorServiceTrait::peer_unlink_actor(&service, request(restricted, Case::Own, peer_unlink))
+        .await
+        .expect("a peer's half needs no return call");
+    assert!(registry.get_links(&scope(OWN), &local).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_peer_rpc_widens_nothing_for_a_restricted_caller() {
+    let service = auth_service().await;
+    let (own, _own_receiver) = register_live_actor(&service, "own", OWN).await;
+    let (foreign, _foreign_receiver) = register_live_actor(&service, "foreign", OTHER).await;
+    let remote_own = test_actor_id("r", "worker", OWN, "node2");
+    let remote_foreign = test_actor_id("r", "worker", OTHER, "node2");
+    let restricted = &CALLERS[0];
+    let registry = service.get_actor_registry().await;
+    let link = |a: &ActorId, b: &ActorId| LinkActorRequest {
+        actor_id: a.to_string(),
+        linked_actor_id: b.to_string(),
+        ..Default::default()
+    };
+
+    // A caller refused by the user-facing link is refused by the peer link, with the same message.
+    for (a, b) in [
+        (&foreign, &remote_own),
+        (&own, &remote_foreign),
+        (&foreign, &remote_foreign),
+        (&own, &foreign),
+    ] {
+        let plain = ActorServiceTrait::link_actor(&service, request(restricted, Case::Own, link(a, b)))
+            .await
+            .unwrap_err();
+        let peer = ActorServiceTrait::peer_link_actor(&service, request(restricted, Case::Own, link(a, b)))
+            .await
+            .unwrap_err();
+        assert_eq!((plain.code(), plain.message()), (peer.code(), peer.message()), "{a} {b}");
+    }
+    // The actor a peer names must live on this node: the peer link never turns into a relay.
+    let relay = ActorServiceTrait::peer_link_actor(
+        &service,
+        request(restricted, Case::Own, link(&remote_own, &own)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(relay.code(), Code::PermissionDenied, "{relay:?}");
+
+    assert!(registry.get_links(&scope(OWN), &own).await.is_empty());
+    assert!(registry.get_links(&scope(OTHER), &foreign).await.is_empty());
 }
 
 #[tokio::test]
@@ -761,4 +983,104 @@ async fn shard_group_rpcs_refuse_a_restricted_token_without_a_namespace() {
         assert_outcome(&format!("list / {case:?}"), listed.map(|r| r.into_inner()), denied, &permitted);
         assert_outcome(&format!("send / {case:?}"), sent.map(|r| r.into_inner()), denied, &permitted);
     }
+}
+
+/// A peer that answers an ask with a refusal whose text names an internal node.
+struct RefusingPeer;
+
+#[async_trait::async_trait]
+impl plexspaces_service_traits::ActorTransportClient for RefusingPeer {
+    async fn send_message(
+        &self,
+        _: &str,
+        _: tonic::Request<SendMessageRequest>,
+    ) -> Result<tonic::Response<plexspaces_proto::actor::v1::SendMessageResponse>, tonic::Status> {
+        Err(tonic::Status::unavailable("not used"))
+    }
+
+    async fn ask_reply(
+        &self,
+        _: &str,
+        _: tonic::Request<AskReplyRequest>,
+    ) -> Result<tonic::Response<plexspaces_proto::actor::v1::AskReplyResponse>, tonic::Status> {
+        Ok(tonic::Response::new(plexspaces_proto::actor::v1::AskReplyResponse {
+            success: false,
+            error_message: "refused by internal-node-7".to_string(),
+            ..Default::default()
+        }))
+    }
+}
+
+#[tokio::test]
+async fn a_remote_ask_the_peer_refused_gives_every_caller_the_fixed_text_only() {
+    use crate::actor_service::routing::{remote_ask, RemoteTarget};
+    let target_id = test_actor_id("victim", "worker", OWN, "node2");
+    let ask = |ctx: RequestContext| {
+        let target_id = target_id.clone();
+        async move {
+            let target = RemoteTarget { ctx: &ctx, node_id: "node2", target_id: &target_id };
+            remote_ask(&RefusingPeer, &target, Default::default(), None).await.unwrap_err()
+        }
+    };
+
+    let restricted = ask(RequestContext::deployed_code(TENANT.to_string(), OWN.to_string(), &[])).await;
+    let operator = ask(scope(OWN)).await;
+    for status in [restricted, operator] {
+        assert!(!status.message().contains("internal-node-7"), "{}", status.message());
+        assert!(status.message().ends_with("remote node is unavailable"), "{}", status.message());
+    }
+}
+
+/// A peer that answers every tell with the given gRPC code.
+struct AnsweringPeer(tonic::Code);
+
+#[async_trait::async_trait]
+impl plexspaces_service_traits::ActorTransportClient for AnsweringPeer {
+    async fn send_message(
+        &self,
+        _: &str,
+        _: tonic::Request<SendMessageRequest>,
+    ) -> Result<tonic::Response<plexspaces_proto::actor::v1::SendMessageResponse>, tonic::Status> {
+        Err(tonic::Status::new(self.0, "peer detail that must not travel"))
+    }
+
+    async fn ask_reply(
+        &self,
+        _: &str,
+        _: tonic::Request<AskReplyRequest>,
+    ) -> Result<tonic::Response<plexspaces_proto::actor::v1::AskReplyResponse>, tonic::Status> {
+        Err(tonic::Status::new(self.0, "peer detail that must not travel"))
+    }
+}
+
+#[tokio::test]
+async fn a_failed_remote_hop_is_internal_for_public_callers_and_typed_for_in_process_senders() {
+    use crate::actor_service::routing::{peer_code, remote_send, RemoteTarget};
+    let target_id = test_actor_id("gone", "worker", OWN, "node2");
+    let ctx = scope(OWN);
+    let target = RemoteTarget { ctx: &ctx, node_id: "node2", target_id: &target_id };
+
+    for code in [tonic::Code::NotFound, tonic::Code::Unavailable, tonic::Code::Aborted] {
+        let status = remote_send(&AnsweringPeer(code), &target, Default::default()).await.unwrap_err();
+
+        assert_eq!(status.code(), Code::Internal, "public callers see INTERNAL");
+        assert!(!status.message().contains("peer detail"), "{}", status.message());
+        assert_eq!(peer_code(&status), Some(code), "in-process senders get the peer's kind");
+    }
+    assert_eq!(peer_code(&tonic::Status::internal("local failure")), None);
+}
+
+#[tokio::test]
+async fn a_registry_cap_refusal_from_the_factory_maps_to_resource_exhausted_for_a_restricted_caller() {
+    let service = auth_service().await;
+    let factory = Arc::new(RecordingFactory { refusal: Some("the actor limit of the tenant is reached"), ..Default::default() });
+    service.service_locator.register_actor_factory(factory.clone()).await;
+
+    let refused = ActorServiceTrait::spawn_actor(&service, request(&CALLERS[0], Case::Own, spawn_in(OWN, "w1")))
+        .await
+        .unwrap_err();
+
+    assert_eq!(refused.code(), Code::ResourceExhausted);
+    assert_eq!(refused.message(), "the actor limit of the tenant is reached");
+    assert_eq!(factory.spawns(), 1);
 }

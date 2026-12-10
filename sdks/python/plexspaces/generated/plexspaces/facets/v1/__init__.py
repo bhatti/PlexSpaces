@@ -76,6 +76,31 @@ class BuiltInFacetType(betterproto.Enum):
     """
 
 
+class FacetRejectionCode(betterproto.Enum):
+    """
+    Why a facet refused to let a message reach the actor's handler (`InterceptResult::Reject`).
+     The sender of an ask receives it as a typed error reply; a cast is logged and counted.
+    """
+
+    UNSPECIFIED = 0
+    INVALID_ARGUMENT = 1
+    """The message is malformed or violates a schema."""
+
+    FAILED_PRECONDITION = 2
+    """The actor or message is in a state the facet does not allow."""
+
+    PERMISSION_DENIED = 3
+    """The caller may not send this message."""
+
+    RESOURCE_EXHAUSTED = 4
+    """A quota or rate of the facet is used up."""
+
+    ABORTED = 5
+    """
+    The facet could not admit the message now (for example a conflict); a retry can succeed.
+    """
+
+
 @dataclass(eq=False, repr=False)
 class FacetDefinition(betterproto.Message):
     """Facet definition"""

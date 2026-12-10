@@ -27,7 +27,7 @@ docker run -d \
 ### Docker Compose (Production Setup)
 
 ```bash
-# Start node with PostgreSQL and embedded object store
+# Start node with PostgreSQL and the RustFS object store
 docker-compose up -d
 
 # Check status
@@ -83,6 +83,7 @@ docker run -d \
   -p 8000:8000 \
   -e PLEXSPACES_NODE_ID=node1 \
   -e PLEXSPACES_LISTEN_ADDR=0.0.0.0:8000 \
+  -e PLEXSPACES_DISABLE_AUTH=0 \
   -e PLEXSPACES_JWT_PRIVATE_KEY_FILE=/app/certs/jwt-es256.pem \
   -v /path/to/certs:/app/certs:ro \
   -e PLEXSPACES_MTLS_CA_CERT=/app/certs/ca.crt \
@@ -92,9 +93,9 @@ docker run -d \
 # Outbound TLS also needs runtime.security.mtls.enable_mtls: true in the release config
 ```
 
-#### Docker Compose (Multi-Node with Dependencies)
+#### Docker Compose (Single Node with Dependencies)
 
-The `docker-compose.yml` file provides a production-ready setup with PostgreSQL and the embedded object store (rustfs):
+The `docker-compose.yml` file provides a production-ready setup with PostgreSQL and the RustFS object store (one node, authentication on):
 
 ```bash
 # Start all services (auth enabled by default)
@@ -112,20 +113,21 @@ docker-compose down
 
 The compose file includes:
 - **PlexSpaces Node**: Empty node ready for WASM deployments
-- **PostgreSQL**: Shared database for scheduler, workflow, journaling, etc.
-- **Embedded object store (rustfs)**: S3-compatible blob storage (auto-started by the node when no external endpoint is configured)
+- **PostgreSQL**: Shared database for scheduler, workflow, object registry, journaling, blob metadata, locks and the key-value store (`LOCKS_BACKEND`, `KEYVALUE_BACKEND` and their `*_DATABASE_URL` variables point at it)
+- **RustFS (`object-store` service)**: S3-compatible blob storage on port 9000, reached through `BLOB_BACKEND=embedded` and `BLOB_ENDPOINT=http://object-store:9000`
+- **In the node itself**: in-memory channels (`CHANNEL_BACKEND=in_memory`) and tuple spaces in a SQLite file under `/app/data` (the `plexspaces-data` volume)
 
 **Configuration**:
-- Auth is **enabled by default** in `docker-compose.yml` (production-ready)
-- To disable auth for testing, override at runtime:
+- Auth is **enabled by default** in `docker-compose.yml` (production-ready); the node needs the ES256 key file named in the header of the compose file
+- To disable auth for testing, override at runtime (the node listens on a non-loopback address, so disabling auth also needs `PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1`):
   ```bash
-  # Option 1: Override via environment variable
-  PLEXSPACES_DISABLE_AUTH=1 docker-compose up
+  # Option 1: Override via environment variables
+  PLEXSPACES_DISABLE_AUTH=1 PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1 docker-compose up
   
   # Option 2: Run one-off container with override
-  docker-compose run -e PLEXSPACES_DISABLE_AUTH=1 plexspaces-node
+  docker-compose run -e PLEXSPACES_DISABLE_AUTH=1 -e PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1 plexspaces-node
   
-  # Option 3: Modify docker-compose.yml to uncomment PLEXSPACES_DISABLE_AUTH=1
+  # Option 3: Put both variables in a `.env` file next to docker-compose.yml
   ```
 - To enable debug logs (similar to `scripts/server.sh`):
   ```bash
@@ -210,12 +212,13 @@ curl -I http://localhost:8000/dashboard   # public page (no /api/v1/health route
 
 ```bash
 # Start with auth disabled and debug logs
-PLEXSPACES_DISABLE_AUTH=1 \
+PLEXSPACES_DISABLE_AUTH=1 PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1 \
 RUST_LOG=warn,plexspaces_actor=debug,plexspaces_node=debug,plexspaces_services=debug,plexspaces_wasm_runtime=debug,plexspaces_actor=debug,plexspaces_application=debug,plexspaces_facet=debug,plexspaces_mailbox=debug \
 docker-compose up
 
 # Or run a one-off container with overrides
 docker-compose run -e PLEXSPACES_DISABLE_AUTH=1 \
+  -e PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1 \
   -e RUST_LOG=warn,plexspaces_actor=debug,plexspaces_node=debug,plexspaces_services=debug,plexspaces_wasm_runtime=debug,plexspaces_actor=debug,plexspaces_application=debug,plexspaces_facet=debug,plexspaces_mailbox=debug \
   plexspaces-node
 ```
@@ -252,7 +255,6 @@ zip -j /tmp/calculator-app.zip \
   examples/python/apps/calculator/app-config.toml
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -F "application_id=calculator-app" \
-  -F "name=calculator" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/calculator-app.zip"
 ```
@@ -293,8 +295,8 @@ kubectl set image deployment/plexspaces-node plexspaces=plexspaces:v0.1.0
 kubectl set image statefulset/plexspaces-node plexspaces=plexspaces:v0.1.0
 ```
 
-- `k8s/deployment.yaml`: stateless pods that do not form a cluster (no seed nodes). Needs only the `plexspaces-jwt` Secret.
-- `k8s/statefulset.yaml`: a three-node cluster with stable pod names and a headless Service (`publishNotReadyAddresses: true`, so the nodes find each other while starting). It also needs the `plexspaces-db-credentials` Secret (the ConfigMap builds the shared Postgres URL from it):
+- `k8s/deployment.yaml`: stateless pods that do not form a cluster (no seed nodes), listening on port 8000 behind a ClusterIP Service. Needs only the `plexspaces-jwt` Secret.
+- `k8s/statefulset.yaml`: a three-node cluster listening on port 9001, with stable pod names, a 10Gi `data` volume per pod (`volumeClaimTemplates`) and a headless Service (`publishNotReadyAddresses: true`, so the nodes find each other while starting). It also needs the `plexspaces-db-credentials` Secret (the ConfigMap builds the shared Postgres URL from it):
 
 ```bash
 kubectl create secret generic plexspaces-db-credentials \
@@ -305,13 +307,13 @@ kubectl create secret generic plexspaces-db-credentials \
 
 The two files use different `component` labels (`deployment-node`, `statefulset-node`), so a Service of one never selects the pods of the other. `k8s/secrets.yaml` only shows the shape of the Secrets; do not apply it over Secrets you have already filled in, as its empty values would reset them.
 
-**Cluster transport security (StatefulSet).** The nodes have no inbound TLS yet, and a node with authentication on and seed nodes refuses to start unless it dials peers over TLS or sets `allow_insecure_node_transport`. Outbound-only TLS would make every peer call fail, so the StatefulSet ConfigMap sets `allow_insecure_node_transport: true`: the node token travels in plaintext to the seed nodes. **Run it only in an isolated cluster, and use a service mesh or a TLS sidecar for transport security.** The manifests were checked by reading and by loading their embedded release config in a test; they are not exercised against a live cluster.
+**Cluster transport security (StatefulSet).** The StatefulSet ConfigMap leaves inbound TLS off (`runtime.security.mtls.inbound_tls`, see [Inbound TLS](#inbound-tls)), so the listeners accept plaintext only, and a node with authentication on and seed nodes refuses to start unless it dials peers over TLS or sets `allow_insecure_node_transport`. Outbound-only TLS would make every peer call fail, so the StatefulSet ConfigMap sets `allow_insecure_node_transport: true`: the node token travels in plaintext to the seed nodes. **Run it only in an isolated cluster, and use a service mesh or a TLS sidecar for transport security.** The manifests were checked by reading and by loading their embedded release config in a test; they are not exercised against a live cluster.
 
 ### 3. From Source
 
 #### Prerequisites
 
-- Rust 1.70+
+- Rust 1.93.0 (pinned by `rust-toolchain.toml`; rustup installs it)
 - Protocol Buffers compiler (`buf` CLI recommended)
 - Git
 - **macOS only**: CA certificates for SSL (see SSL Certificate Configuration below)
@@ -405,10 +407,11 @@ cargo run --release --bin plexspaces -- start \
   --node-id my-node-1 \
   --listen-addr 0.0.0.0:8000
 
-# With release config file (if supported)
+# With a release config file
 cargo run --release --bin plexspaces -- start \
   --node-id my-node-1 \
-  --listen-addr 0.0.0.0:8000
+  --listen-addr 0.0.0.0:8000 \
+  --release-config release.yaml
 ```
 
 **Default port:**
@@ -427,7 +430,7 @@ open http://localhost:8000
 
 PlexSpaces provides comprehensive security features including:
 
-- **Node-to-Node Authentication**: a short-lived node token (signed with the cluster JWT key) that is sent over TLS (outbound client certificates, enabled by `mtls.enable_mtls: true`; paths from the config or `PLEXSPACES_MTLS_*`) or, for development only, over plaintext to the configured seed nodes with `allow_insecure_node_transport: true`. Inbound mTLS is not enforced: the node does not request or verify client certificates.
+- **Node-to-Node Authentication**: a short-lived node token (signed with the cluster JWT key) that is sent over TLS (outbound client certificates, enabled by `mtls.enable_mtls: true`; paths from the config or `PLEXSPACES_MTLS_*`) or, for development only, over plaintext to the configured seed nodes with `allow_insecure_node_transport: true`. Inbound TLS and mTLS are opt-in (`mtls.inbound_tls`, see [Inbound TLS](#inbound-tls)); with the default `off` the node does not request or verify client certificates.
 - **User API Authentication**: ES256 JWT-based authentication for user-facing HTTP and gRPC APIs (identity comes from the verified JWT, never from a certificate)
 - **Tenant Isolation**: Mandatory tenant isolation for all operations
 - **Security Validation**: Automatic validation that the required JWT key is configured
@@ -470,6 +473,8 @@ A node with authentication disabled serves every caller as an administrator of e
 | `PLEXSPACES_DISABLE_AUTH` | Disable auth validation (testing only) | Never in production |
 | `PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND` | Let a node with auth disabled listen on a non-loopback address (config: `runtime.security.allow_unauthenticated_public_bind`) | Never in production |
 
+Behind a load balancer or reverse proxy set `runtime.security.trusted_proxies` (IP addresses or CIDR ranges, for example `["10.0.0.0/8"]`) so the failed-authentication limit counts each client and not the balancer's address; without it the node warns at startup. A reverse proxy on the same host (loopback) must be listed too (for example `["127.0.0.1"]`): unlisted, every client looks like loopback, which is exempt, and the limiter is off. See [Security: Failed-auth limiter](security.md#failed-auth-limiter).
+
 #### Docker Security Configuration
 
 **Image default (local development only)**: the `Dockerfile` ships with authentication **off** (`PLEXSPACES_DISABLE_AUTH=1` and `PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1`) so that `docker run` works on a laptop without a key. This is labelled as a local-development default in the `Dockerfile`; anyone who can reach the port is an administrator of every tenant. `docker-compose.yml` and the Kubernetes manifests override it (see below), and so must any other deployment.
@@ -504,7 +509,7 @@ A single node without seed nodes needs nothing more. A cluster with seed nodes a
 - For a cluster set `mtls.enable_mtls: true` in the release config and add the `PLEXSPACES_MTLS_*` variables (commented in the file). A path set under `runtime.security.mtls` in the release config wins over these variables; the variables only fill what the file leaves blank.
 - The node logs a startup note (info, not a warning, because it has no seed nodes) that tuplespace storage is a node-local SQLite file while the shared database is Postgres. That is intended for this single node (see [Changed defaults](#changed-defaults-storage-families-and-the-shared-database)).
 
-**Kubernetes** (`k8s/`): `deployment.yaml` and `statefulset.yaml` set `PLEXSPACES_DISABLE_AUTH=0`, mount the `plexspaces-jwt` Secret read-only at `/app/jwt` and point `PLEXSPACES_JWT_PRIVATE_KEY_FILE` at it. The StatefulSet also sets the seed nodes and `allow_insecure_node_transport: true` in its ConfigMap, because the nodes have no inbound TLS: it is for an **isolated cluster only; use a service mesh or sidecar for transport security** (see [Kubernetes](#2-kubernetes)). Create the Secrets before applying (`./scripts/deploy-k8s.sh` checks them); the file mode `0440` of the mounted key is accepted without a warning (the node warns only when the group can write the key or others can access it). These manifests have not been run in CI; their embedded release config is loaded by a test.
+**Kubernetes** (`k8s/`): `deployment.yaml` and `statefulset.yaml` set `PLEXSPACES_DISABLE_AUTH=0`, mount the `plexspaces-jwt` Secret read-only at `/app/jwt` and point `PLEXSPACES_JWT_PRIVATE_KEY_FILE` at it. The StatefulSet also sets the seed nodes and `allow_insecure_node_transport: true` in its ConfigMap, because the manifest leaves inbound TLS off: it is for an **isolated cluster only; use a service mesh or sidecar for transport security** (see [Kubernetes](#2-kubernetes)). Create the Secrets before applying (`./scripts/deploy-k8s.sh` checks them); the file mode `0440` of the mounted key is accepted without a warning (the node warns only when the group can write the key or others can access it). These manifests have not been run in CI; their embedded release config is loaded by a test.
 
 #### JWT Configuration
 
@@ -551,7 +556,7 @@ Supported providers: Google, Okta, Auth0, Keycloak, or any OIDC-compliant provid
 
 #### API Token Configuration
 
-API tokens (`psx_` prefix) provide long-lived programmatic access. No additional configuration is needed beyond enabling JWT (tokens are validated by hashing and looking up in the database).
+API tokens provide long-lived programmatic access. They are ES256 JWTs signed with the node's JWT key, so no additional configuration is needed beyond the key (a token is verified like any JWT, then checked for revocation in the database).
 
 Create tokens via the dashboard (`/dashboard/tokens`) or API:
 
@@ -566,7 +571,7 @@ See [Security Guide](security.md#api-tokens-programmatic-access) for full detail
 
 #### mTLS Configuration
 
-The node does **not** enforce inbound mTLS: it serves gRPC and HTTP on one plain listener and never requests or verifies client certificates. Run a TLS-terminating proxy or mesh in front of it if you need TLS on the inbound side. What the node does implement is **outbound** TLS for node-to-node calls, plus the node token that proves a caller is a cluster node (see the [Security Guide](security.md#what-is-and-is-not-enforced)).
+By default (`inbound_tls: off`) the node serves gRPC and HTTP on one plain listener and never requests or verifies client certificates; set `inbound_tls` to `tls` or `mtls` to terminate TLS in the node (see [Inbound TLS](#inbound-tls)), or run a TLS-terminating proxy or mesh in front of it. This section covers **outbound** TLS for node-to-node calls, plus the node token that proves a caller is a cluster node (see the [Security Guide](security.md#what-is-and-is-not-enforced)).
 
 **Outbound TLS: provide certificate files**
 
@@ -590,7 +595,7 @@ export PLEXSPACES_MTLS_SERVER_KEY="/path/to/server.key"
 
 **Outbound TLS is on only when `runtime.security.mtls.enable_mtls` is explicitly `true`.** The node then dials peers over TLS, presenting that certificate and verifying the peer against the CA. Certificate defaults alone (for example `auto_generate_certs` without `enable_mtls`) and leftover `PLEXSPACES_MTLS_*` variables never switch the transport. If `enable_mtls` is true but one of the three files is missing, the node logs a warning and stays on plaintext (and, with authentication and seed nodes, then refuses to start unless `allow_insecure_node_transport` is set).
 
-**Precedence: the release config first, then the environment** (the same rule as the JWT key). A path set under `runtime.security.mtls` (`ca_certificate`, `client_certificate`, `client_private_key`, `cert_dir`) wins; the `PLEXSPACES_MTLS_*` variables only fill what the file leaves blank, so a stale variable in the shell or image can no longer replace what a reviewed release file names. The startup check (below) and the code that dials peers resolve the paths through the same function (`MtlsFilePaths::resolve`), so what is validated is what is loaded.
+**Precedence: the release config first, then the environment** (the same rule as the JWT key). A path set under `runtime.security.mtls` (`ca_certificate`, `client_certificate`, `client_private_key`, `cert_dir`) wins; the `PLEXSPACES_MTLS_*` variables only fill what the file leaves blank, so a stale variable in the shell or image cannot replace what a reviewed release file names. The startup check (below) and the code that dials peers resolve the paths through the same function (`MtlsFilePaths::resolve`), so what is validated is what is loaded.
 
 With authentication enabled and `cluster_seed_nodes` configured, the node refuses to start unless this outbound TLS is configured or the development-only opt-in `allow_insecure_node_transport: true` is set (the node token is then sent over plaintext to `cluster_seed_nodes` only). A single node without seed nodes needs neither: it never sends a node token, and a call to a peer that is not reachable over TLS or a trusted seed is refused rather than sent without credentials:
 
@@ -639,7 +644,7 @@ PlexSpaces uses a centralized configuration manager (`config_manager::initialize
 2. **Configuration File** (release.yaml) - Default settings
 3. **Built-in Defaults** - Sensible defaults for all settings
 
-**Key Design Principle**: `config_manager` (`crates/common/src/config_manager.rs`) owns the node-level `PLEXSPACES_*` overrides of the release config: node ID, listen and advertised addresses, directories, database URL, auth and mTLS settings, and static directories. Some components also read their own variables directly: the CLI client (`PLEXSPACES_TOKEN`, `PLEXSPACES_TLS_CA`, `PLEXSPACES_ALLOW_PLAINTEXT_TOKEN`, see [CLI](cli.md#client-environment-variables)), the OIDC login settings, the storage and channel backends (for example `PLEXSPACES_REDIS_URL`, `PLEXSPACES_KAFKA_BROKERS`, `SQS_ENDPOINT_URL`), and the release-config loader (`PLEXSPACES_RELEASE_CONFIG_PATH`). Settings that have no environment variable (the journal backend, channel and mailbox providers, seed nodes, tuple space backend) are configured only in the release file.
+**Key Design Principle**: `config_manager` (`crates/common/src/config_manager.rs`) owns the node-level `PLEXSPACES_*` overrides of the release config: node ID, listen and advertised addresses, directories, database URL, auth and mTLS settings, and static directories. Some components also read their own variables directly: the CLI client (`PLEXSPACES_TOKEN`, `PLEXSPACES_TLS_CA`, `PLEXSPACES_ALLOW_PLAINTEXT_TOKEN`, see [CLI](cli.md#client-environment-variables)), the OIDC login settings, the storage and channel backends (for example `PLEXSPACES_REDIS_URL`, `PLEXSPACES_KAFKA_BROKERS`, `SQS_ENDPOINT_URL`), and the release-config loader (`PLEXSPACES_RELEASE_CONFIG_PATH`). Settings that have no environment variable (channel and mailbox providers, seed nodes, tuple space backend) are configured only in the release file.
 
 ### Environment Variables
 
@@ -670,13 +675,13 @@ PlexSpaces uses a centralized configuration manager (`config_manager::initialize
 | `AWS_REGION` | AWS region used by the AWS SDK clients (does not select a backend; use `provider_type`) | - |
 | `AWS_ACCESS_KEY_ID` | AWS access key (use IAM roles in production) | - |
 | `AWS_SECRET_ACCESS_KEY` | AWS secret key (use IAM roles in production) | - |
-| `DYNAMODB_ENDPOINT_URL` | DynamoDB endpoint (for local testing) | - |
-| `SQS_ENDPOINT_URL` | SQS endpoint (for local testing) | - |
-| `S3_ENDPOINT_URL` | S3 endpoint (for local testing) | - |
+| `DYNAMODB_ENDPOINT_URL` | DynamoDB endpoint read by the test utilities (the node reads `endpoint_url` of its `dynamodb` provider block) | - |
+| `SQS_ENDPOINT_URL` | SQS endpoint of the SQS channel backend (for local testing) | - |
+| `S3_ENDPOINT_URL` | S3 endpoint read by the test utilities (the node reads `runtime.blob.endpoint`) | - |
 
 ### Channel Providers
 
-PlexSpaces supports multiple channel providers (renamed from "backends"):
+PlexSpaces supports multiple channel providers:
 
 | Provider | Enum Value | Description |
 |----------|------------|-------------|
@@ -689,6 +694,9 @@ PlexSpaces supports multiple channel providers (renamed from "backends"):
 | `SQS` | 6 | AWS-managed, auto-scaling |
 | `PROCESS_GROUP` | 7 | In-cluster multicast |
 | `POSTGRES` | 8 | PostgreSQL-based durable messaging |
+| `CUSTOM` | 99 | User-provided implementation (not selectable from the release YAML) |
+
+In the release YAML the provider is a name, matched ignoring case: `in_memory` (or `memory`), `redis`, `kafka`, `nats`, `sqlite`, `postgres` (or `postgresql`), `sqs`, `udp` or `process_group`. An unset, empty or unrecognized name selects `in_memory`.
 
 ### HTTP Endpoints
 
@@ -725,6 +733,28 @@ node:
   id: node1
   listen_address: "0.0.0.0:8091"
   cluster_seed_nodes: []
+  # Concurrent /ws (thin node) sessions: one tenant, and all tenants on this node.
+  # 0 = default (256 and 4096). Over the limit an upgrade gets 429 or 503.
+  max_thin_sessions_per_tenant: 0
+  max_thin_sessions: 0
+  # Actors one tenant may have registered on this node (every cap must be positive;
+  # absent = 100,000). An override replaces the default for that tenant id.
+  # actor_quota:
+  #   default_max_actors: 100000
+  #   tenant_overrides:
+  #     big-tenant: 1000000
+  # Shape of a deployable supervision tree, checked before any child starts
+  # (0 or absent = default: depth 8, at most 64; children 10000, at most 1000000;
+  # a value above a maximum is refused with a configuration error).
+  # supervision_limits:
+  #   max_tree_depth: 8
+  #   max_tree_children: 10000
+  # Scheduler: claims of one request before it is ended FAILED ("abandoned"; default 5, max 1000)
+  # and requests one sweep handles per page (default 100, max 10000). A request whose claims
+  # keep lapsing (a scheduler dying on it) is bounded by the `attempts` count stored with it.
+  # scheduling_limits:
+  #   max_attempts: 5
+  #   sweep_limit: 100
 
 runtime:
   # Base directory for all data (overridable via PLEXSPACES_BASE_DIR)
@@ -751,7 +781,7 @@ runtime:
   grpc:
     enabled: true
     address: "0.0.0.0:8091"
-    max_connections: 100
+    max_connections: 10000
     keepalive_interval_seconds: 30
     # Optional wire compression (default off); see "gRPC compression" below
     # compression:
@@ -761,6 +791,13 @@ runtime:
     # (default: none, same-origin only; see docs/security.md "Browser access (CORS)")
     # cors_allowed_origins:
     #   - https://console.example.com
+    # Host names (host[:port], as in the Host header) the node's own pages are reached under;
+    # a WebSocket whose Origin equals its Host is accepted only for these (default: loopback
+    # only, and only when listen_addr is loopback; see docs/security.md "Browser access (CORS)")
+    # served_hosts:
+    #   - node1.example.com:8000
+    # Listen backlog of the TCP socket (default 0 = 1024; the kernel caps it at somaxconn).
+    # tcp_backlog: 4096
   
   # Health check configuration
   health:
@@ -802,7 +839,7 @@ Rules:
 
 - A missing `shutdown:` block, a missing key and `0` all mean the default.
 - `grace_period_seconds` and `grpc_drain_timeout_seconds` must not exceed `global_timeout_seconds`, and no value may exceed 3600; the node refuses to load a file that breaks either rule and names the key. Setting only `global_timeout_seconds: 20` therefore fails (the default grace of 25 is above it): lower `grace_period_seconds` with it.
-- An application entry may set `dependencies` (registered applications of the same tenant that start first and stop last) and `start_timeout_seconds` (limit for one start; unset or `0` means 60 s, at most 3600; a start that exceeds it is abandoned, the application is stopped best-effort and marked failed).
+- An application entry may set `dependencies` (registered applications of the same tenant that start first and stop last) `restart_policy` (`max_restarts`, `window_seconds`, `backoff_seconds`: the node restarts the application, up to `max_restarts` times within the window, when its supervision tree loses a child for good; unset means it stays `Failed`) and `start_timeout_seconds` (limit for one start; unset or `0` means 60 s, at most 3600; a start that exceeds it is abandoned, the application is stopped best-effort and marked failed).
 - An application entry may set `shutdown_timeout_seconds`. Unset or `0` means no own limit: the application gets what is left of the grace period. A larger value than the grace period is capped by it. It can only shorten an application's share.
 - Applications stop one after another, last listed first; an application that finishes early gives its time to the next. One that exceeds its limit is abandoned and marked failed, and applications not reached when the grace period ends are not stopped and are logged by name. The last 2 s of `global_timeout_seconds` (a quarter of it for a bound under 8 s) are reserved for the teardown: the drain and the applications end by `global_timeout_seconds - 2`, so a hung application cannot keep the node from unregistering and closing its channels. A `grace_period_seconds` above `global_timeout_seconds - 2` is cut at that point (startup warning). If `global_timeout_seconds` passes in the first two stages or in the teardown itself, the node logs one summary, skips the later stages and leaves the node registered (peers remove it after the heartbeat timeout); what is still running is abandoned. `Node::shutdown(timeout)` called from code treats `timeout` as the bound even when it is zero, while a configured `0` means the default. The listener stops accepting connections after NOT_SERVING is published; requests already accepted finish during the drain.
 - A grace period or an application limit below 10 s, and a deliberate `grpc_drain_timeout_seconds + grace_period_seconds` above `global_timeout_seconds`, are accepted with a startup warning. The defaults overlap on purpose, because a drain with nothing in flight ends at once.
@@ -827,7 +864,7 @@ Design and metrics: [Detailed Design: Application shutdown](detailed-design.md#a
 
 ### Release YAML validation
 
-**Unknown keys are errors.** Every section of a release YAML rejects keys the loader does not know, and the error names the key, for example an "unknown field" error naming `locks_backend`. The reason: serde ignores unknown keys by default, so a misspelled option, or one that was removed (an HS256 `secret`, the old `*_backend` blocks, `disable_auth_for_testing`, `security.api_keys` (the proto field is gone too), `security.authz_config`, `service_identity.public_key`, an application's `config_path`; none of them was ever read), used to start the node with the setting silently doing nothing. Renaming or removing a key therefore breaks files that still use it; the shipped YAML and these docs are updated in the same change. The accepted keys are the fields of the structs in `crates/node/src/config/yaml.rs`.
+**Unknown keys are errors.** Every section of a release YAML rejects keys the loader does not know, and the error names the key, for example an "unknown field" error naming `locks_backend`. The reason: serde ignores unknown keys by default, so a misspelled option, or a key that nothing reads (an HS256 `secret`, `*_backend` blocks, `disable_auth_for_testing`, `security.api_keys`, `security.authz_config`, `service_identity.public_key`, an application's `config_path`), would start the node with the setting silently doing nothing. The accepted keys are the fields of the structs in `crates/node/src/config/yaml.rs`.
 
 **Shipped files that must load.** Every file named `*release*.yaml` in the repository root and in `config/` (today `release.yaml`, `release-auth.yaml` and `config/release.yaml`) is discovered and loaded by the `test_every_shipped_release_yaml_loads` test (`crates/node/tests/suite/config_loader_tests.rs`), so a new shipped config needs no test change; give snippets and templates that are not releases a different name. The file generated by `plexspaces generate-release-config` has its own load test in the CLI crate. The release config embedded in the Kubernetes manifests (`data."release.yaml"` of the ConfigMap in `k8s/deployment.yaml` and `k8s/statefulset.yaml`) is extracted and loaded by `test_release_yaml_embedded_in_the_k8s_manifests_loads`; add a manifest to `SHIPPED_K8S_MANIFESTS`. Snippets in these docs are illustrative; keep them to keys from `yaml.rs`.
 
@@ -835,9 +872,95 @@ Design and metrics: [Detailed Design: Application shutdown](detailed-design.md#a
 
 **Per-service providers (`config/release.yaml`).** The file mounted by `docker-compose.yml` selects storage with real `*_provider` blocks: `locks_provider`, `keyvalue_provider` and `tuplespace_provider` take a `provider_type` (`sqlite`, `postgres`, `redis`, `dynamodb`) and a block of the same family, and `channel_provider` is a plain name. For SQL providers the `postgres:` block carries a connection string of either engine (the scheme `sqlite://` or `postgres://` decides), which is why one environment variable pair per service, `<SERVICE>_BACKEND` and `<SERVICE>_DATABASE_URL`, is enough to move a service to PostgreSQL. A provider type must match its block (a `redis` type with only a `sqlite` block fails at startup), so switching a service to Redis or DynamoDB means editing the block, not just an environment variable.
 
+### gRPC server layers
+
+The node's gRPC stack is tower/axum layers over its final router, in this order from the outside in: the failed-auth limiter (per client address, before the token is read), the call lifecycle layer (`grpc_server_*` metrics and the OpenTelemetry server span), the in-flight counter for the shutdown drain, then, per gRPC service, authentication (`node::grpc_auth`) and inside it the per-tenant rate limit. Two are configured under `runtime.grpc`; unset means off, and an unknown key (for example a `middleware` list) fails config loading.
+
+```yaml
+runtime:
+  grpc:
+    rate_limit:
+      requests_per_second: 200    # sustained, per tenant
+      burst: 400                  # calls a tenant may make at once after idling
+      max_tenants: 10000          # buckets kept; 0 = 10000, least recently used is dropped
+    tracing:
+      otlp_endpoint: http://otel-collector:4317   # OTLP/gRPC collector
+      service_name: plexspaces-node               # default
+      sampling_rate: 0.1          # new traces; a caller's sampled trace is always continued
+```
+
+**Rate limit.** A token bucket per VERIFIED tenant: the layer runs after authentication, which replaces any client-sent identity header, so a caller cannot choose its bucket. A refused call fails with `RESOURCE_EXHAUSTED` and `grpc-retry-pushback-ms` (the gRPC push-back hint; clients that honour it back off), counted in `grpc_server_rate_limited_total`. Calls of peer nodes are exempt (they carry cluster work such as placement), and so is the public liveness check (an anonymous flood must not starve the orchestrator's probes; the failed-auth limiter and the body limit bound it). With authentication off there is no tenant and all callers share one bucket. The limit is node-local: N nodes admit up to N times the rate. Time comes from the node's injected clock, so tests move a `ManualClock` instead of sleeping. Rejected alternatives: keying by client address (tenants behind one proxy would share a bucket, one tenant behind many addresses would escape it; the failed-auth limiter already covers addresses) and the `governor` crate (real clock only, one more dependency).
+
+**Tracing.** Each gRPC call gets an OpenTelemetry server span (`service/method`, `rpc.*` attributes, the numeric status; only UNKNOWN, DEADLINE_EXCEEDED, UNIMPLEMENTED, INTERNAL, UNAVAILABLE and DATA_LOSS mark it as an error) that continues the caller's W3C `traceparent`. The handler runs inside the span's context, and `NodeTokenInterceptor` adds the current `traceparent` to every node-to-node call made from it, so one trace spans the cluster (a call from a task the handler spawns loses the context). Spans are exported over OTLP/gRPC by a batch processor and flushed when the node stops. The spans are native OpenTelemetry spans, not `tracing` spans: the node may be embedded in an application that owns the process-wide `tracing` subscriber, so the exporter does not depend on a layer installed there; `tracing` log spans therefore do not nest under the RPC span. Unsampled calls (caller unsampled and below `sampling_rate`) cost one span-context check. Span names and attributes use the policy-table service and method, never the client's path.
+
+### Connection limits
+
+`runtime.grpc.max_connections` (0 or absent = 10000) is the number of open connections each public listener (the main HTTP/gRPC port and the blob REST port) accepts at once; at the limit the node stops accepting and new clients wait in the kernel backlog, so a connection flood queues instead of exhausting file descriptors (`plexspaces_http_connection_limit_reached_total` counts the pauses; size the process `ulimit -n` above twice the value). `runtime.grpc.keepalive_interval_seconds` (0 or absent = 30) is the HTTP/2 PING interval: a connection silent that long is pinged and closed when the client does not answer within 20 s. A client has 10 s to send its request head, and a REST request body may stall at most 30 s between frames. See [security](security.md) "Slow clients".
+
+### Inbound TLS
+
+`runtime.security.mtls.inbound_tls` makes the node terminate TLS on its HTTP/gRPC port and its blob REST port: `off` (default, plain TCP; a proxy in front terminates TLS), `tls` (server certificate; browsers and clients without certificates connect) or `mtls` (every client must present a certificate signed by the CA). It reuses the certificate, key and CA paths of the outbound connections (`server_certificate_path`, `server_key_path`, `ca_certificate_path`, or `PLEXSPACES_MTLS_SERVER_CERT`/`_SERVER_KEY`/`_CA_CERT`); a missing path or a bad file fails startup naming the key. Peers that dial a TLS node must use TLS (`enable_mtls: true`); a client certificate gates the connection only, it does not authenticate calls. The YAML keys are `inbound_tls`, `client_certificate` (the certificate the node presents), `client_private_key` and `ca_certificate`; they fill the proto fields `inbound_tls_mode`, `server_certificate_path`, `server_key_path` and `ca_certificate_path` that the startup errors name.
+
+Requirements of the one certificate: peers verify a node as the name `plexspaces.local` (so the certificate needs that SAN as well as the names clients use), and under `mtls` it is also the client certificate of the node's own dials, so it must be valid for both server and client authentication (extended key usage `serverAuth` and `clientAuth`, or none). The node re-reads the certificate, key, CA and CRL files every `inbound_tls_reload_interval_seconds` (default 60) and serves a renewed set to new connections without a restart; a bad new set is refused and the old one keeps serving. Under `mtls`, list PEM certificate revocation lists in `inbound_tls_crl_paths`: a revoked client certificate is refused, and so is one whose issuer has no list among them, and an expired list is an error, so keep the lists fresh (they are reloaded with the certificate).
+
+**Health probes with inbound TLS.** Kubernetes native `grpc:` probes and `grpc_health_probe` without TLS flags speak plaintext HTTP/2 and fail against a TLS or mTLS listener, so liveness would restart the pod in a loop. Probe with `grpc_health_probe -tls -tls-ca-cert ... [-tls-client-cert ... -tls-client-key ...]` through an `exec` probe, or keep probes on a plain listener of a sidecar.
+
+```yaml
+runtime:
+  security:
+    mtls:
+      enable_mtls: true
+      inbound_tls: mtls
+      ca_certificate: /certs/ca.crt
+      client_certificate: /certs/node.crt     # the certificate the node presents, in and out
+      client_private_key: /certs/node.key
+      inbound_tls_crl_paths: [/certs/ca.crl]  # optional, mtls only
+      inbound_tls_reload_interval_seconds: 60
+```
+
+### Worker pools
+
+`runtime.pools` defines pool templates that WASM guests (`pool-checkout`) and embedded code (`ElasticPoolClient`) check workers out of. A template is only a definition: the pool of a (tenant, namespace) is created, with real actors as workers, on that scope's first checkout of the template's name, so scopes never share workers.
+
+```yaml
+runtime:
+  pools:
+    - name: inference          # letters, digits, '_' and '-', at most 64 characters
+      actor_type: Inferencer   # a behavior class registered in the scope (for example a WASM actor)
+      min_size: 1
+      max_size: 8
+      initial_size: 2          # defaults to min_size
+      checkout_timeout_seconds: 5  # longest a checkout waits, whatever the guest asks
+  pool_quota:                  # per (tenant, namespace); 0 or absent = the defaults
+    max_pools: 16
+    max_workers: 256           # the sum of max_size over the scope's pools
+```
+
+A template that could never create a pool (blank, repeated or ill-formed name, blank `actor_type`, sizes that do not satisfy `min_size <= initial_size <= max_size` with `max_size >= 1`, or a `max_size` above `pool_quota.max_workers`) fails startup naming the template. `scaling_threshold` and `scale_down_threshold` default to 0.8 and 0.3; `scale_to`/`scale_by` are clamped to `min_size..=max_size`. A checkout of a name without a template is `PoolNotFound`; a pool over the quota is `QuotaExceeded`. See [Detailed design](detailed-design.md#elastic-pool).
+
+### Secrets
+
+```yaml
+runtime:
+  secrets:
+    env:                       # or `directory: {path: /etc/plexspaces/secrets}` (<path>/<tenant>/<name>)
+      prefix: PLEXSPACES_SECRET_   # variables <prefix><TENANT>__<NAME>; default shown
+    grants:                    # a tenant not listed reads nothing; an ungranted name is "not found"
+      - tenant_id: acme
+        names: [db-password, api.key]
+```
+
+Exactly one of `env` and `directory`. A name is 1..128 characters of `[A-Za-z0-9._-]` not starting with `.`; a blank or repeated tenant, a bad name, two grants that map to one environment variable, or no provider fails startup. See [Detailed design](detailed-design.md#secretsfacet).
+
+### TCP backlog and served hosts
+
+`runtime.grpc.tcp_backlog` sets the listen backlog (0 or absent = 1024; the kernel caps it at `somaxconn`). The environment variable `PLEXSPACES_TCP_BACKLOG` is not read: a node that finds it set logs a `warn` (fields `variable`, `config_key`) and ignores it, so the value belongs in the release config. Rationale: one place for server settings, and an unparsable variable would be dropped silently. Rejected: keeping the variable as an override (two sources that can disagree).
+
+`runtime.grpc.served_hosts` lists the `Host` values (`host[:port]`, compared ignoring case; port must match) under which browsers reach the node's own pages. A WebSocket upgrade whose `Origin` equals its `Host` is accepted only for a listed host, or a loopback host when `listen_addr` is loopback; any other origin must be in `cors_allowed_origins`. A node behind a proxy or DNS name that serves the dashboard must list that name. Entries with a scheme, path, user info or whitespace fail startup. See [security](security.md) "Browser access (CORS)".
+
 ### gRPC compression
 
-`runtime.grpc.compression` turns on tonic's message compression for every gRPC service the node serves and for the node-to-node clients (`GrpcConnectionManager`). It is a transport setting: the interceptor library's `CompressionInterceptor` does not compress anything.
+`runtime.grpc.compression` turns on tonic's message compression for every gRPC service the node serves and for the node-to-node clients (`GrpcConnectionManager`). It is a transport setting of tonic's codec, not a middleware: a layer sees only the framed bytes.
 
 | `mode` | Server (inbound) | Client (outbound) |
 |--------|------------------|-------------------|
@@ -847,20 +970,16 @@ Design and metrics: [Detailed Design: Application shutdown](detailed-design.md#a
 
 A tonic client cannot learn whether a server accepts compressed requests, so a node in `enabled` mode fails calls to a peer in `off` mode with `UNIMPLEMENTED`. Roll a cluster out in two steps: set `accept_only` on every node, then switch to `enabled`. Old and new peers keep interoperating in `off`/`accept_only` because responses are only compressed for callers that asked for it.
 
-Cost: tonic has no size threshold, so every message is compressed, including small control messages. Enable it for clusters whose traffic is dominated by large payloads over constrained links. The `min_size_bytes` and `compression_level` fields of the proto `CompressionMiddlewareConfig` are not supported by the transport and are ignored. gRPC-Web browser clients are unaffected: they send no `grpc-encoding`.
+Cost: tonic has no size threshold, so every message is compressed, including small control messages. Enable it for clusters whose traffic is dominated by large payloads over constrained links. The `min_size_bytes` and `compression_level` fields of the proto `CompressionMiddlewareConfig` are not supported by the transport and are ignored. gRPC-Web browser clients are unaffected: they send no `grpc-encoding`. The receiving side bounds decompression (a message inflates at most to the server's decode limit); see [Proto generation and gRPC transport](detailed-design.md#proto-generation-and-grpc-transport).
 
-### Key Configuration Changes (v0.2+)
+### Key Configuration Names
 
-The following field names were updated for clarity:
-
-| Old Name | New Name | Location |
-|----------|----------|----------|
-| `shared_database` | `db` | `runtime.db` |
-| `channel_backend` | `channel_provider` | `runtime.channel_provider` |
-| `mailbox_backend` | `mailbox_provider` | `runtime.mailbox_provider` |
-| `wasm_apps_directory` | `wasm_apps_directory` | `runtime.wasm_apps_directory` (moved from `node`) |
-| `save_wasm_apps` | `save_wasm_apps` | `runtime.save_wasm_apps` (default: false, testing only) |
-| `ChannelBackend` enum | `ChannelProvider` enum | Proto files |
+| Setting | Location |
+|---------|----------|
+| Shared database | `runtime.db` |
+| Channel provider | `runtime.channel_provider` |
+| Mailbox provider | `runtime.mailbox_provider` |
+| WASM applications directory | `runtime.wasm_apps_directory` |
 
 Release configs generated by the CLI also use the shared database under `${base_dir}/db/plexspaces.db?mode=rwc`. PlexSpaces does not place the runtime SQLite database in `/tmp`.
 
@@ -884,10 +1003,12 @@ The release YAML has no top-level `aws:` or `udp:` section (the loader rejects t
 
 ### Journaling Backends
 
+The node opens its journal storage in the shared database (`runtime.db`), so the backend is the one that database uses:
+
 - **SQLite**: File-based, single-node (default)
 - **PostgreSQL**: Multi-node, production-ready
-- **DynamoDB**: AWS-managed, auto-scaling, serverless (selected with `provider_type: dynamodb`; needs a region)
-- **InMemory**: Testing only
+
+The journaling crate also contains a DynamoDB storage that the release config does not select.
 
 ### TupleSpace Backends
 
@@ -904,10 +1025,14 @@ The release YAML has no top-level `aws:` or `udp:` section (the loader rejects t
 - **SQLite**: Single-node, durable, file-based persistence
 - **NATS**: Multi-node, lightweight, pub/sub
 - **UDP**: Multi-node, low-latency multicast pub/sub (best-effort, non-durable)
-- **SQS**: AWS-managed, auto-scaling, serverless with DLQ support (selected with the SQS channel backend; needs a region)
+- **PostgreSQL**: Multi-node, durable
+- **SQS**: AWS-managed, auto-scaling, serverless with DLQ support (needs a region)
+
+The release config selects one with `runtime.channel_provider` (`in_memory`, `redis`, `kafka`, `nats`, `sqlite`, `postgres`, `sqs`, `udp` or `process_group`; an unrecognised value falls back to `in_memory`).
 
 ### KeyValue Backends
 
+- **Shared database**: SQLite or PostgreSQL through `runtime.db` (default when `runtime.keyvalue_provider` is unset)
 - **InMemory**: Single-node, testing
 - **Redis**: Multi-node, production-ready
 - **DynamoDB**: AWS-managed, auto-scaling, serverless (selected with `provider_type: dynamodb`; needs a region)
@@ -915,7 +1040,10 @@ The release YAML has no top-level `aws:` or `udp:` section (the loader rejects t
 ### Blob Storage Backends
 
 - **FileSystem**: Local file storage, single-node
-- **S3**: AWS object storage with DynamoDB metadata (selected with `runtime.blob`; needs a region)
+- **S3**: AWS object storage (`runtime.blob.backend: s3`; needs a region)
+- **Embedded**: S3-compatible object store the node starts itself (`backend: embedded`)
+
+Blob metadata lives in the shared database (`runtime.db`) for every backend.
 
 **Channel Selection Guide**:
 - **Development/Testing**: InMemory or SQLite
@@ -927,7 +1055,7 @@ The release YAML has no top-level `aws:` or `udp:` section (the loader rejects t
 
 **AWS Backend Selection**:
 - **Selection**: each component's `provider_type` (or the `runtime.blob` backend) in the release config selects its backend. `AWS_REGION` only supplies the region; setting it alone switches nothing.
-- **Full AWS Stack**: set `provider_type: dynamodb` (and the SQS channel and S3 blob backends) on every component
+- **Full AWS Stack**: set `provider_type: dynamodb` on the locks, key-value, tuple space and workflow providers, `channel_provider: sqs` and `blob.backend: s3`
 - **Hybrid**: Mix AWS and other backends by configuring individual components
 - **Cost-Effective**: DynamoDB On-Demand, SQS Standard, S3 Standard
 
@@ -937,7 +1065,7 @@ The release YAML has no top-level `aws:` or `udp:` section (the loader rejects t
 
 PlexSpaces supports full AWS deployment using DynamoDB, SQS, and S3 as backends. All tables, queues, and buckets are automatically created on first use.
 
-> **Workflow tables from an earlier build must be deleted and recreated (pre-release, no migration).** The workflow storage's global secondary indexes are keyed as follows: the executions table's `status_index` is keyed by `status_scope` / `created_key`, its `node_index` by `node_owner` / `created_key`, and the definitions table's `scope_index` by `tenant_namespace` / `definition_order`. At startup the storage checks every index and fails naming the one whose keys differ, rather than failing later on a query. Delete the `<prefix>-definitions` and `<prefix>-executions` tables (the step and signal tables are not affected) and let the node create them again; SQL databases likewise must be recreated, because the keyset indexes, including `(tenant_id, namespace, created_at, execution_id)`, are part of the creating migrations. The status write that ends an execution removes its `node_owner`, so the `node_index` holds in-flight executions only; recreate the executions table to drop finished entries an earlier build left there. See the [workflow crate README](../crates/workflow/README.md#database-support).
+> **Workflow tables must be created from the current schema (there is no migration).** The workflow storage's global secondary indexes are keyed as follows: the executions table's `status_index` is keyed by `status_scope` / `created_key`, its `node_index` by `node_owner` / `created_key`, and the definitions table's `scope_index` by `tenant_namespace` / `definition_order`. At startup the storage checks every index and fails naming the one whose keys differ, rather than failing later on a query. Delete the `<prefix>-definitions` and `<prefix>-executions` tables (the step and signal tables are not affected) and let the node create them again; SQL databases likewise must be recreated, because the keyset indexes, including `(tenant_id, namespace, created_at, execution_id)`, are part of the creating migrations. The status write that ends an execution removes its `node_owner`, so the `node_index` holds in-flight executions only; a table whose `node_index` still holds finished entries must be recreated. See the [workflow crate README](../crates/workflow/README.md#database-support).
 
 #### Prerequisites
 
@@ -1013,12 +1141,11 @@ runtime:
   like the rest of PlexSpaces; an empty `region` is refused; an empty `table_prefix` means the
   default `plexspaces`. The store appends `-` to the prefix (`{prefix}-definitions`), so the
   default gives `plexspaces-definitions`; give an explicit prefix without a trailing `-`.
-- DynamoDB tables are created on first use. Pre-release, tables and databases created before
-  the tenant-scoped key layouts (see the workflow crate README) must still be recreated; the
-  `workflow_provider` work changed no schema (labels use the existing
-  `workflow_execution_labels` table and the existing DynamoDB `labels` attribute). The DynamoDB path is compile-checked and unit-tested; the conformance suite against
+- DynamoDB tables are created on first use. Tables and databases must use the tenant-scoped key
+  layouts (see the workflow crate README); labels use the `workflow_execution_labels` table and
+  the DynamoDB `labels` attribute. The DynamoDB path is compile-checked and unit-tested; the conformance suite against
   DynamoDB Local (`make test-aws-local`, then `cargo test -p plexspaces-workflow --features
-  ddb-backend --test integration_tests ddb_conformance -- --include-ignored`) has not been run.
+  ddb-backend --test integration_tests ddb_conformance -- --include-ignored`) is not part of the default test run.
 
 ##### Workflow runner
 
@@ -1033,14 +1160,17 @@ key means the default:
 runtime:
   workflow_runner:
     stale_threshold_seconds: 300      # an execution silent this long is stale (max 86400)
-    scan_interval_seconds: 150        # default stale_threshold / 2, jittered down by up to 20 %
+    scan_interval_seconds: 150        # default stale_threshold / 2, jittered down by up to 20 % (max 86400)
     heartbeat_interval_seconds: 30    # default stale_threshold / 3, at most 30 (max 3600)
-    max_concurrent_runs: 256          # executions started on this node that run at once
-    max_concurrent_resumes: 16        # executions taken over from dead nodes that run at once
-    drain_seconds: 0                  # at shutdown let runs finish this long before aborting them
+    max_concurrent_runs: 256          # executions started on this node that run at once (max 100000)
+    max_concurrent_resumes: 16        # executions taken over from dead nodes that run at once (max 10000)
+    drain_seconds: 0                  # at shutdown let runs finish this long before aborting them (max 3600)
     max_resume_attempts: 5            # takeovers of one execution before it is failed (max 1000)
-    resume_backoff_initial_seconds: 300  # default stale_threshold; wait after the first takeover
+    resume_backoff_initial_seconds: 300  # default stale_threshold; wait after the first takeover (max 86400)
     resume_backoff_max_seconds: 3600  # longest wait between two takeovers (max 86400); unset = 3600 or the initial wait if longer
+    max_map_concurrency: 64           # items of one map step that run at once; a step asking for more is refused (max 10000)
+    max_map_items: 1000               # items one map step may have (max 1000000; the save-time width limit is 1000)
+    max_parallel_branches: 256        # branches of one parallel step (max 10000)
 ```
 
 - A heartbeat interval at or above the stale threshold is a **startup configuration error**
@@ -1052,6 +1182,10 @@ runtime:
   runs BEFORE the workflow storage is opened: a bad block refuses the start also on a node whose
   workflow storage cannot be opened. A program that builds the config in code gets the same
   checks from `WorkflowRunner::new` and the same defaults from `RunnerConfig::defaults_for`.
+- **Signal waits.** A signal step is woken when its storage stores the signal (a bell rung by
+  `send_signal`), and re-checks on a backoff capped at 30 s for signals stored by another node
+  (1 s on a storage without a bell). The bell is registered before each check, so a signal
+  stored in between is not missed.
 - **Per-tenant quota (not built).** `max_concurrent_runs` is node-wide: one tenant can use all of
   it. A per-tenant run quota is a hard prerequisite of mounting `WorkflowService` on the public
   API (see PROJECT_TRACKER.md).
@@ -1077,10 +1211,10 @@ runtime:
   the initial wait when that is longer. With the defaults the first wait equals the stale
   threshold. A manual `Resume` of an execution this node already owns is not counted (a known
   limit); the unattended stale scan is bounded.
-  **The two new columns/attributes need new tables:** existing workflow databases (SQLite,
-  PostgreSQL) and DynamoDB execution tables created by an earlier build must be recreated (the
-  `recovery_index` of DynamoDB now also projects `not_before`; the storage refuses to start on
-  a table with the old index and names it).
+  **The two columns/attributes need the current tables:** workflow databases (SQLite,
+  PostgreSQL) and DynamoDB execution tables must be created from the current schema (the
+  `recovery_index` of DynamoDB projects `not_before`; the storage refuses to start on
+  a table whose index lacks it and names it).
 - Metrics: `plexspaces_workflow_runs_active`, `plexspaces_workflow_runs_total`,
   `plexspaces_workflow_recovery_scans_total`, `plexspaces_workflow_claims_total` (with
   `result="exhausted"`), `plexspaces_workflow_executions_exhausted_total` (see
@@ -1092,16 +1226,16 @@ Object storage is configured under `runtime.blob` (`backend`, `bucket`, `region`
 
 #### Enable AWS Backends
 
-The release config selects the backends (`provider_type: dynamodb` per component, SQS channel, S3 blob); `AWS_REGION` only supplies the region (and enables the DynamoDB and SQS health checks). With every component set to AWS the stack is:
+The release config selects the backends (`provider_type: dynamodb` per provider, `channel_provider: sqs`, `blob.backend: s3`); `AWS_REGION` only supplies the region (and enables the DynamoDB and SQS health checks). With every selectable component set to AWS the stack is:
 
-- **Locks**: DynamoDB
-- **Scheduler**: DynamoDB
-- **KeyValue**: DynamoDB
+- **Locks**: DynamoDB (`runtime.locks_provider`)
+- **KeyValue**: DynamoDB (`runtime.keyvalue_provider`)
 - **Channel**: SQS (with DLQ support)
 - **Workflow**: DynamoDB (selected with `runtime.workflow_provider`, see [Workflow storage provider](#workflow-storage-provider))
-- **Journaling**: DynamoDB
-- **Blob Storage**: DynamoDB (metadata) + S3 (object storage)
-- **TupleSpace**: DynamoDB
+- **Blob Storage**: S3 (object storage)
+- **TupleSpace**: DynamoDB (`runtime.tuplespace_provider`)
+
+The scheduler state, journal and blob metadata stay in the shared database (`runtime.db`).
 
 #### Deployment Steps
 
@@ -1160,8 +1294,8 @@ eksctl create iamserviceaccount \
 # Deploy with IAM role (create the plexspaces-jwt Secret first, see Kubernetes above)
 kubectl apply -f k8s/deployment.yaml
 
-# Expose via LoadBalancer
-kubectl expose deployment plexspaces --type=LoadBalancer
+# Expose via LoadBalancer (the manifest's own Service `plexspaces` is ClusterIP)
+kubectl expose deployment plexspaces-node --name=plexspaces-lb --type=LoadBalancer
 ```
 
 #### Kubernetes Deployment with AWS
@@ -1173,7 +1307,7 @@ Start from `k8s/deployment.yaml` (authentication on, key Secret mounted) and cha
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: plexspaces
+  name: plexspaces-node
   labels:
     app: plexspaces
 spec:
@@ -1190,8 +1324,8 @@ spec:
       securityContext:
         fsGroup: 1000                    # lets uid 1000 read the mounted key
       containers:
-      - name: plexspaces-node
-        image: plexspaces/node:latest
+      - name: plexspaces
+        image: plexspaces:latest
         ports:
         - containerPort: 8000
           name: http-grpc
@@ -1272,13 +1406,13 @@ export AWS_REGION=us-east-1
 export AWS_ACCESS_KEY_ID=test
 export AWS_SECRET_ACCESS_KEY=test
 
-# Run tests
-./scripts/test-aws-integration.sh
+# Run the DynamoDB workflow storage tests against DynamoDB Local
+make test-aws-local
 ```
 
 See [docker-compose.aws-local.README.md](../docker-compose.aws-local.README.md) for details.
 
-### AWS EKS (Legacy)
+### AWS EKS
 
 ```bash
 # Create EKS cluster
@@ -1288,7 +1422,7 @@ eksctl create cluster --name plexspaces-cluster
 kubectl apply -f k8s/deployment.yaml
 
 # Expose via LoadBalancer
-kubectl expose deployment plexspaces --type=LoadBalancer
+kubectl expose deployment plexspaces-node --name=plexspaces-lb --type=LoadBalancer
 ```
 
 ### GCP GKE
@@ -1358,8 +1492,8 @@ The node answers the `grpc.health.v1` service names `startup`, `liveness` and `r
 ```bash
 # Prometheus metrics (authentication off: the whole registry; with authentication on a
 # bearer token is required and only that token's tenant is returned)
-curl http://localhost:8080/metrics
-curl -H "Authorization: Bearer $PLEXSPACES_TOKEN" http://localhost:8080/metrics
+curl http://localhost:8000/metrics
+curl -H "Authorization: Bearer $PLEXSPACES_TOKEN" http://localhost:8000/metrics
 ```
 
 ### Logging
@@ -1418,7 +1552,6 @@ zip -j /tmp/calculator-app.zip \
 # (see scripts/gen-test-jwt.sh and examples/python/apps/calculator/test.sh)
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -F "application_id=calculator-app" \
-  -F "name=calculator" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/calculator-app.zip"
 ```
@@ -1434,7 +1567,6 @@ curl -X POST http://localhost:8000/api/v1/applications/deploy \
 ./target/release/plexspaces deploy \
   --node localhost:8000 \
   --app-id calculator-app \
-  --name calculator \
   --version 1.0.0 \
   --wasm crates/wasm-runtime/tests/fixtures/calculator_actor.wasm
 
@@ -1442,7 +1574,6 @@ curl -X POST http://localhost:8000/api/v1/applications/deploy \
 ./target/release/plexspaces deploy \
   --node localhost:8000 \
   --app-id calculator-app \
-  --name calculator \
   --wasm-module crates/wasm-runtime/tests/fixtures/calculator_actor.wasm
 ```
 
@@ -1478,7 +1609,6 @@ WASM_BASE64=$(base64 -w 0 calculator_actor.wasm)
 grpcurl -plaintext \
   -d "{
     \"application_id\": \"calculator-app\",
-    \"name\": \"calculator\",
     \"version\": \"1.0.0\",
     \"wasm_module\": {
       \"name\": \"calculator\",
@@ -1487,29 +1617,10 @@ grpcurl -plaintext \
     }
   }" \
   localhost:8000 \
-  plexspaces.application.v1.ApplicationService/DeployApplication
+  plexspaces.application.v1.ApplicationDeployService/DeployApplication
 ```
 
-### Method 5: Using HTTP API (gRPC-Gateway) - Small Files Only
-
-```bash
-# Encode WASM file
-WASM_BASE64=$(base64 -w 0 calculator_actor.wasm)
-
-# Deploy via HTTP
-curl -X POST http://localhost:8000/api/v1/applications \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"application_id\": \"calculator-app\",
-    \"name\": \"calculator\",
-    \"version\": \"1.0.0\",
-    \"wasm_module\": {
-      \"name\": \"calculator\",
-      \"version\": \"1.0.0\",
-      \"module_bytes\": \"${WASM_BASE64}\"
-    }
-  }"
-```
+The node's HTTP gateway serves no JSON deploy route: HTTP deploys use the multipart `POST /api/v1/applications/deploy` of Method 1.
 
 ## Deploying Python WASM Actors
 
@@ -1539,7 +1650,6 @@ zip -j /tmp/calculator-app.zip calculator_actor.wasm app-config.toml
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   ${PLEXSPACES_TEST_TOKEN:+-H "Authorization: Bearer $PLEXSPACES_TEST_TOKEN"} \
   -F "application_id=calculator-app" \
-  -F "name=calculator" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/calculator-app.zip"
 ```
@@ -1572,7 +1682,7 @@ When a node starts, it automatically scans the `wasm_apps_directory` and deploys
 **Supported Format**:
 - **Subdirectories**: `apps/<tenant>/<application-id>/app.wasm` + `apps/<tenant>/<application-id>/application-spec.toml`
 - Tenant and application directory names must be `[A-Za-z0-9._-]`, at most 128 bytes, not only dots; other entries and symlinked directories are skipped. A spec whose `tenant_id` differs from its tenant directory is rejected; a spec without one takes the directory's tenant.
-- **Upgrading from the flat layout** (`apps/<application-id>/app.wasm`): that layout is no longer read, and nothing converts it. Move each application into its tenant's directory (`mkdir -p apps/acme && mv apps/payment-handler apps/acme/`), adding `tenant_id = "acme"` to its `application-spec.toml` if you want the file to say so, or redeploy it through the API.
+- **Flat layout** (`apps/<application-id>/app.wasm`): not read. Each application must be in its tenant's directory (`mkdir -p apps/acme && mv apps/payment-handler apps/acme/`); `tenant_id = "acme"` in its `application-spec.toml` is optional.
 
 **Configuration**:
 - **Environment Variable**: `PLEXSPACES_WASM_APPS_DIR` (default: `${base_dir}/apps`)
@@ -1596,7 +1706,7 @@ When deploying WASM applications via HTTP/gRPC API, you can optionally save the 
 
 **Configuration**:
 - **Environment Variable**: `PLEXSPACES_SAVE_WASM_APPS=1` (default: disabled)
-- **Config File**: `runtime.save_wasm_apps: true` in `release.yaml`
+- There is no release YAML key for this setting (the environment variable is the only switch)
 
 **Important Notes**:
 - ⚠️ **Only saves during API deployments** (HTTP/gRPC) - NOT during auto-deploy
@@ -1620,7 +1730,6 @@ docker run -d \
 # Deploy via API as tenant "acme" - files will be saved to /app/data/apps/acme/payment-handler/app.wasm and application-spec.toml
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -F "application_id=payment-handler" \
-  -F "name=payment-handler" \
   -F "version=1.0.0" \
   -F "app_file=@payment-handler.zip"   # zip containing the .wasm (+ optional app-config.toml)
 
@@ -1674,7 +1783,6 @@ cd examples/python/apps/calculator
 zip -j /tmp/calculator-app.zip calculator_actor.wasm app-config.toml
 curl -X POST http://localhost:8000/api/v1/applications/deploy \
   -F "application_id=calculator-app" \
-  -F "name=calculator" \
   -F "version=1.0.0" \
   -F "app_file=@/tmp/calculator-app.zip"
 
@@ -1717,7 +1825,7 @@ ls -lh crates/wasm-runtime/tests/fixtures/*.wasm examples/python/apps/*/*.wasm
 - **Image**: `plexobject/plexspaces:latest`
 - **Registry**: Docker Hub (https://hub.docker.com/r/plexobject/plexspaces)
 - **Default Behavior**: Starts empty node, ready for WASM deployments
-- **Authentication**: Enabled by default (override with `PLEXSPACES_DISABLE_AUTH=1` for testing)
+- **Authentication**: The image sets `PLEXSPACES_DISABLE_AUTH=1` (and `PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1`) for local development; run with `-e PLEXSPACES_DISABLE_AUTH=0` and a JWT key to enable it. `docker-compose.yml` enables it by default.
 
 ### Common Docker Commands
 
@@ -1730,6 +1838,7 @@ docker run -d \
   --name plexspaces-node \
   -p 8000:8000 \
   -v /path/to/certs:/app/certs:ro \
+  -e PLEXSPACES_DISABLE_AUTH=0 \
   -e PLEXSPACES_JWT_PRIVATE_KEY_FILE=/app/certs/jwt-es256.pem \
   plexobject/plexspaces:latest
 
@@ -1752,7 +1861,7 @@ docker run -d \
 docker-compose up -d
 
 # Run docker-compose with auth disabled (testing)
-PLEXSPACES_DISABLE_AUTH=1 docker-compose up
+PLEXSPACES_DISABLE_AUTH=1 PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1 docker-compose up
 
 # View logs
 docker logs -f plexspaces-node
@@ -1824,7 +1933,7 @@ docker build --progress=plain -t plexobject/plexspaces:latest .
 
 **Note**: By default, the Dockerfile builds with `plexspaces-node/dashboard` enabled and Firecracker disabled. Set `ENABLE_FIRECRACKER=1` to include both `plexspaces-cli/firecracker` and `plexspaces-node/firecracker`. Firecracker is opt-in everywhere: `plexspaces-node` has `default = ["dashboard"]` and `plexspaces-cli` has no default features, so a plain `cargo build` links no VM code (for a source build, `cargo build -p plexspaces-cli --features firecracker`). Even when enabled, the node does not register the Firecracker gRPC service (see [Services](services.md#firecrackervmservice)); the `plexspaces vm` commands need a Linux host with KVM.
 
-**Entrypoint** (`Dockerfile`, `Dockerfile.firecracker`, `Dockerfile.firecracker.optimized`): the entrypoint is a shell that runs `exec plexspaces start --node-id "$PLEXSPACES_NODE_ID" --listen-addr "$PLEXSPACES_LISTEN_ADDR" --release-config "$PLEXSPACES_RELEASE_CONFIG_PATH"`, so `-e PLEXSPACES_NODE_ID=...` (and the other two variables) change what the node starts with, and the node stays PID 1 and receives SIGTERM. Arguments given after the image name (or `args:` in a Kubernetes manifest) are appended, so repeating one of those flags duplicates it: set the variables instead. The shipped `k8s/` manifests set `PLEXSPACES_NODE_ID` from the pod name this way. (Before this entrypoint the main image's `CMD` hard-coded `--node-id node1`, so the variable had no effect there.)
+**Entrypoint** (`Dockerfile`, `Dockerfile.firecracker`, `Dockerfile.firecracker.optimized`): the entrypoint is a shell that runs `exec plexspaces start --node-id "$PLEXSPACES_NODE_ID" --listen-addr "$PLEXSPACES_LISTEN_ADDR" --release-config "$PLEXSPACES_RELEASE_CONFIG_PATH"`, so `-e PLEXSPACES_NODE_ID=...` (and the other two variables) change what the node starts with, and the node stays PID 1 and receives SIGTERM. Arguments given after the image name (or `args:` in a Kubernetes manifest) are appended, so repeating one of those flags duplicates it: set the variables instead. The shipped `k8s/` manifests set `PLEXSPACES_NODE_ID` from the pod name this way.
 
 **Firecracker images** (`Dockerfile.firecracker`, `Dockerfile.firecracker.optimized`): unlike the main image they do not turn authentication off, so a node started from them refuses to run without a key. Mount an ES256 key and set `PLEXSPACES_JWT_PRIVATE_KEY_FILE`, or for local development only set `PLEXSPACES_DISABLE_AUTH=1` together with `PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1` (as `docker-compose.firecracker-test.yml` does, labelled as local testing). Both install Firecracker v1.4.0.
 

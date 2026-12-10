@@ -57,6 +57,12 @@ const DEFAULT_MAX_CONCURRENT_RESUMES: usize = 16;
 /// Takeovers of one execution before it is failed as exhausted, unless configured.
 const DEFAULT_MAX_RESUME_ATTEMPTS: u32 = 5;
 
+/// Fan-out defaults: items of one map step at once, items of one map step, branches of one
+/// parallel step (the item default is the save-time width limit, so it only ever lowers it).
+const DEFAULT_MAX_MAP_CONCURRENCY: usize = crate::DEFAULT_MAP_CONCURRENCY;
+const DEFAULT_MAX_MAP_ITEMS: usize = crate::MAX_STEP_WIDTH;
+const DEFAULT_MAX_PARALLEL_BRANCHES: usize = 256;
+
 /// The longest wait between two takeovers of one execution unless configured (raised to the
 /// initial wait if that is longer).
 const DEFAULT_RESUME_BACKOFF_MAX: Duration = Duration::from_secs(3600);
@@ -72,6 +78,9 @@ const MAX_RESUMES: u32 = 10_000;
 const MAX_DRAIN_SECONDS: u32 = 3_600;
 const MAX_RESUME_ATTEMPTS: u32 = 1_000;
 const MAX_RESUME_BACKOFF_SECONDS: u32 = 86_400;
+const MAX_MAP_CONCURRENCY: u32 = 10_000;
+const MAX_MAP_ITEMS: u32 = 1_000_000;
+const MAX_PARALLEL_BRANCHES: u32 = 10_000;
 
 /// Effective settings of a [`WorkflowRunner`](super::WorkflowRunner).
 ///
@@ -106,6 +115,12 @@ pub struct RunnerConfig {
     pub resume_backoff_initial: Duration,
     /// The longest wait between two takeovers of one execution.
     pub resume_backoff_max: Duration,
+    /// Most items of one map step that run at once; a step asking for more is refused.
+    pub max_map_concurrency: usize,
+    /// Most items one map step may have.
+    pub max_map_items: usize,
+    /// Most branches one parallel step may have.
+    pub max_parallel_branches: usize,
 }
 
 impl Default for RunnerConfig {
@@ -140,6 +155,9 @@ impl RunnerConfig {
             max_resume_attempts: DEFAULT_MAX_RESUME_ATTEMPTS,
             resume_backoff_initial: stale_threshold,
             resume_backoff_max: DEFAULT_RESUME_BACKOFF_MAX.max(stale_threshold),
+            max_map_concurrency: DEFAULT_MAX_MAP_CONCURRENCY,
+            max_map_items: DEFAULT_MAX_MAP_ITEMS,
+            max_parallel_branches: DEFAULT_MAX_PARALLEL_BRANCHES,
         }
     }
 
@@ -171,6 +189,15 @@ impl RunnerConfig {
             effective.max_concurrent_resumes = raw.max_concurrent_resumes as usize;
         }
         effective.drain = seconds(raw.drain_seconds);
+        if raw.max_map_concurrency != 0 {
+            effective.max_map_concurrency = raw.max_map_concurrency as usize;
+        }
+        if raw.max_map_items != 0 {
+            effective.max_map_items = raw.max_map_items as usize;
+        }
+        if raw.max_parallel_branches != 0 {
+            effective.max_parallel_branches = raw.max_parallel_branches as usize;
+        }
         if raw.max_resume_attempts != 0 {
             effective.max_resume_attempts = raw.max_resume_attempts;
         }
@@ -209,6 +236,9 @@ impl RunnerConfig {
         }
         if self.max_concurrent_runs == 0 || self.max_concurrent_resumes == 0 {
             return Err(invalid("the concurrency limits must be at least 1"));
+        }
+        if self.max_map_concurrency == 0 || self.max_map_items == 0 || self.max_parallel_branches == 0 {
+            return Err(invalid("the fan-out limits must be at least 1"));
         }
         self.check_upper_bounds()?;
         self.check_resume_backoff()?;
@@ -250,6 +280,9 @@ impl RunnerConfig {
             ("max_concurrent_runs", self.max_concurrent_runs, MAX_RUNS),
             ("max_concurrent_resumes", self.max_concurrent_resumes, MAX_RESUMES),
             ("max_resume_attempts", self.max_resume_attempts as usize, MAX_RESUME_ATTEMPTS),
+            ("max_map_concurrency", self.max_map_concurrency, MAX_MAP_CONCURRENCY),
+            ("max_map_items", self.max_map_items, MAX_MAP_ITEMS),
+            ("max_parallel_branches", self.max_parallel_branches, MAX_PARALLEL_BRANCHES),
         ];
         for (name, value, max) in counts {
             if value > max as usize {
@@ -298,6 +331,9 @@ fn check_bounds(raw: &WorkflowRunnerConfig) -> Result<(), WorkflowError> {
         ("max_concurrent_resumes", raw.max_concurrent_resumes, MAX_RESUMES),
         ("drain_seconds", raw.drain_seconds, MAX_DRAIN_SECONDS),
         ("max_resume_attempts", raw.max_resume_attempts, MAX_RESUME_ATTEMPTS),
+        ("max_map_concurrency", raw.max_map_concurrency, MAX_MAP_CONCURRENCY),
+        ("max_map_items", raw.max_map_items, MAX_MAP_ITEMS),
+        ("max_parallel_branches", raw.max_parallel_branches, MAX_PARALLEL_BRANCHES),
         (
             "resume_backoff_initial_seconds",
             raw.resume_backoff_initial_seconds,
@@ -441,8 +477,15 @@ mod tests {
             max_resume_attempts: 3,
             resume_backoff_initial_seconds: 20,
             resume_backoff_max_seconds: 80,
+            max_map_concurrency: 8,
+            max_map_items: 50,
+            max_parallel_branches: 4,
         }))
         .unwrap();
+        assert_eq!(
+            (config.max_map_concurrency, config.max_map_items, config.max_parallel_branches),
+            (8, 50, 4)
+        );
         assert_eq!(config.max_resume_attempts, 3);
         assert_eq!(config.resume_backoff_initial, Duration::from_secs(20));
         assert_eq!(config.resume_backoff_max, Duration::from_secs(80));

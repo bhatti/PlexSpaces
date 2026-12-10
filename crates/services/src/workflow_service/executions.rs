@@ -157,6 +157,14 @@ impl WorkflowServiceImpl {
         let ctx = self.ctx_from_request(&request).await?;
         let req = request.into_inner();
 
+        // The storage cannot filter by label or start time yet; answering unfiltered pages would
+        // pass every execution off as a match.
+        if !req.label_filter.is_empty() || req.started_after.is_some() || req.started_before.is_some() {
+            return Err(Status::invalid_argument(
+                "label_filter, started_after and started_before are not supported yet",
+            ));
+        }
+
         // Build status filter using proto enum values
         let statuses = if req.status == 0 {
             // No status filter - list all statuses
@@ -188,7 +196,6 @@ impl WorkflowServiceImpl {
             .await
             .map_err(Self::workflow_error_to_status)?;
 
-        // The timestamp and label filters of the request are still not applied.
         Ok(Response::new(ListExecutionsResponse {
             request_id: req.request_id.clone(),
             executions: page.items,
@@ -248,7 +255,8 @@ impl WorkflowServiceImpl {
             .await
             .map_err(Self::workflow_error_to_status)?;
 
-        // The signal is stored; a workflow actor waiting for it is not notified.
+        // The signal is stored for the execution; the workflow reads it by polling
+        // (`check_signal`), a waiting actor is not woken by the RPC.
 
         Ok(Response::new(Empty {}))
     }

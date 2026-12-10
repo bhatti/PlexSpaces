@@ -51,10 +51,11 @@ struct ApplicationWindow {
 }
 
 impl ApplicationWindow {
-    fn of(req: &GetApplicationsRequest) -> Self {
+    #[allow(clippy::result_large_err)] // tonic::Status is the canonical gRPC error type
+    fn of(req: &GetApplicationsRequest) -> Result<Self, Status> {
         let page_request = req.page.as_ref();
         let (offset, limit) = if page_request.is_some() {
-            DashboardServiceImpl::page_window(page_request)
+            DashboardServiceImpl::page_window(page_request)?
         } else {
             (0, usize::MAX)
         };
@@ -63,11 +64,11 @@ impl ApplicationWindow {
         } else {
             limit.max(100)
         };
-        Self {
+        Ok(Self {
             offset,
             limit,
             batch_size,
-        }
+        })
     }
 
     /// A window that admits no row: only the total of the matching rows is of interest.
@@ -261,7 +262,7 @@ impl DashboardServiceImpl {
         authorize_requested(&scope.caller, &req.namespace)?;
 
         let scan = self
-            .scan_applications(&req, &scope, ApplicationWindow::of(&req))
+            .scan_applications(&req, &scope, ApplicationWindow::of(&req)?)
             .await?;
 
         Ok(Response::new(GetApplicationsResponse {
@@ -581,7 +582,7 @@ impl DashboardServiceImpl {
             .await
             .map(|cfg| cfg.id)
             .unwrap_or_default();
-        let exposition = self.prometheus_exposition().await;
+        let exposition = Some(self.prometheus_exposition().await);
         let actors = match self.service_locator.actor_registry().await {
             Some(registry) => Some(registry.registered_actor_entries().await),
             None => None,

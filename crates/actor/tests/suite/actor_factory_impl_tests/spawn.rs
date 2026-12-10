@@ -23,7 +23,7 @@ use super::*;
 #[tokio::test]
 async fn test_spawn_actor_success() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
 
     let actor_id = test_actor_id("spawned-actor");
     let ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
@@ -39,7 +39,7 @@ async fn test_spawn_actor_success() {
 #[tokio::test]
 async fn spawned_actor_is_registered_in_the_resolved_scope() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone()).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
 
     let actor_id = test_actor_id("scoped-actor");
     let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "caller-ns".to_string());
@@ -66,7 +66,7 @@ async fn spawned_actor_is_registered_in_the_resolved_scope() {
 #[tokio::test]
 async fn the_system_scope_stops_an_actor_only_when_one_tenant_has_it() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone()).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
     let registry = service_locator.actor_registry().await.expect("registry");
     let actor_id = test_actor_id("shared-name");
     let tenant_a = RequestContext::new_without_auth("tenant-a".to_string(), "default".to_string());
@@ -98,7 +98,7 @@ async fn the_system_scope_stops_an_actor_only_when_one_tenant_has_it() {
 #[tokio::test]
 async fn a_tenant_cannot_stop_the_actor_of_another_tenant() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone()).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
     let registry = service_locator.actor_registry().await.expect("registry");
     let actor_id = test_actor_id("owned");
     let owner = RequestContext::new_without_auth("tenant-a".to_string(), "default".to_string());
@@ -108,26 +108,49 @@ async fn a_tenant_cannot_stop_the_actor_of_another_tenant() {
     factory.spawn_actor(&owner, &spec, vec![]).await.expect("spawn");
     let id = ActorId::new("owned", "test-type", "default", "test-node").unwrap();
 
-    assert!(factory.stop_actor(&intruder, &id).await.is_err());
+    let error = factory.stop_actor(&intruder, &id).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            plexspaces_actor::ActorFactoryError::NotFound(found) if *found == id.to_string()
+        ),
+        "another tenant's actor is not found, not forbidden: {error}"
+    );
     assert!(registry.lookup_actor(&owner, &id).await.is_some());
 }
 
 #[tokio::test]
 async fn spawn_for_another_tenant_or_without_a_tenant_is_refused() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
     let actor_id = test_actor_id("refused-actor");
 
     let mut spec = make_spawn_spec(&actor_id, "test-type", None, HashMap::new());
     spec.tenant_id = "tenant-b".to_string();
     let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "ns".to_string());
     let error = factory.spawn_actor(&ctx, &spec, vec![]).await.err().expect("refused");
-    assert!(error.to_string().contains("Tenant isolation violation"), "{error}");
+    assert!(matches!(&error, plexspaces_actor::ActorFactoryError::ScopeViolation(text)
+        if text.contains("Tenant isolation violation")), "{error}");
 
     let spec = make_spawn_spec(&actor_id, "test-type", None, HashMap::new());
     let no_tenant = RequestContext::new_without_auth(String::new(), "ns".to_string());
     let error = factory.spawn_actor(&no_tenant, &spec, vec![]).await.err().expect("refused");
-    assert!(error.to_string().contains("requires a caller tenant"), "{error}");
+    assert!(matches!(&error, plexspaces_actor::ActorFactoryError::ScopeViolation(text)
+        if text.contains("requires a caller tenant")), "{error}");
+}
+
+#[tokio::test]
+async fn a_spawn_of_an_unregistered_class_names_the_class() {
+    let factory = ActorFactoryImpl::new_arc(create_test_service_locator().await, None, None).await;
+    let actor_id = test_actor_id("no-class");
+    let spec = make_spawn_spec(&actor_id, "never-registered", None, HashMap::new());
+    let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "default".to_string());
+    let error = factory.spawn_actor(&ctx, &spec, vec![]).await.err().expect("refused");
+    assert!(
+        matches!(&error, plexspaces_actor::ActorFactoryError::ClassNotRegistered(c)
+            if c == "never-registered"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -138,10 +161,11 @@ async fn test_spawn_actor_sets_self_ref_before_init() {
         .get_behavior_registry()
         .await
         .expect("behavior registry should be registered for test service locator");
+    let ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
     behavior_registry
-        .register("self_ref_init", {
+        .register(&ctx, "test", "self_ref_init", {
             let observed_ids = observed_ids.clone();
-            move |_args| {
+            move |_scope, _args| {
                 let observed_ids = observed_ids.clone();
                 Box::pin(async move {
                     Ok(Box::new(InitReadsActorIdBehavior {
@@ -150,10 +174,10 @@ async fn test_spawn_actor_sets_self_ref_before_init() {
                 })
             }
         })
-        .await;
+        .await
+        .unwrap();
 
-    let factory = ActorFactoryImpl::new_arc(service_locator).await;
-    let ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
+    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
     // Build spec directly — actor_type from spec drives the spawned ActorId
     use plexspaces_proto::common::v1::ActorIdentity;
     let spec = plexspaces_actor::ActorSpawnSpec {
@@ -192,7 +216,7 @@ async fn test_spawn_actor_sets_self_ref_before_init() {
 #[tokio::test]
 async fn test_spawn_actor_with_config() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
 
     let actor_id = test_actor_id("spawned-actor-config");
     let config = Some(plexspaces_proto::v1::actor::ActorConfig {
@@ -211,7 +235,7 @@ async fn test_spawn_actor_with_config() {
 #[tokio::test]
 async fn test_spawn_actor_with_labels() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
 
     let actor_id = test_actor_id("spawned-actor-labels");
     let mut labels = HashMap::new();
@@ -228,7 +252,7 @@ async fn test_spawn_actor_with_labels() {
 #[tokio::test]
 async fn test_spawn_actor_normalize_id() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
 
     // Test with actor ID without @ format
     let actor_id = test_actor_id("spawned-actor");
@@ -237,4 +261,74 @@ async fn test_spawn_actor_normalize_id() {
     let result = factory.spawn_actor(&ctx, &spec, vec![]).await;
 
     assert!(result.is_ok(), "Spawn should normalize actor ID");
+}
+
+/// A class an application registered in its own tenant and namespace is spawnable there and
+/// nowhere else: another namespace of the tenant and another tenant get the same "unknown
+/// class" as for a class nobody registered, and no behavior is created for them.
+#[tokio::test]
+async fn a_class_is_spawnable_only_in_the_scope_it_was_registered_in() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let service_locator = create_test_service_locator().await;
+    let created = Arc::new(AtomicUsize::new(0));
+    let owner = RequestContext::new_without_auth("tenant-a".to_string(), "ns-a".to_string());
+    service_locator
+        .get_behavior_registry()
+        .await
+        .expect("behavior registry")
+        .register(&owner, "app-a", "private-class", {
+            let created = created.clone();
+            move |_scope, _args| {
+                created.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(Box::new(TestBehavior::new()) as Box<dyn ActorTrait>) })
+            }
+        })
+        .await
+        .unwrap();
+    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
+    let spawn_in = |ctx: RequestContext, name: &str| {
+        let id = ActorId::new(name, "private-class", ctx.namespace(), "test-node").unwrap();
+        let spec = make_spawn_spec(&id, "private-class", None, HashMap::new());
+        let factory = factory.clone();
+        async move { factory.spawn_actor(&ctx, &spec, vec![]).await }
+    };
+
+    for (tenant, namespace) in [("tenant-a", "ns-b"), ("tenant-b", "ns-a")] {
+        let ctx = RequestContext::new_without_auth(tenant.to_string(), namespace.to_string());
+        let error = spawn_in(ctx, "intruder").await.err().expect("must be refused");
+        assert!(
+            matches!(&error, plexspaces_actor::ActorFactoryError::ClassNotRegistered(c)
+                if c == "private-class"),
+            "{error}"
+        );
+    }
+    assert_eq!(created.load(Ordering::SeqCst), 0, "a refused spawn created a behavior");
+
+    spawn_in(owner.clone(), "own").await.expect("the owner spawns its own class");
+    assert_eq!(created.load(Ordering::SeqCst), 1);
+}
+
+/// The build step a supervisor restarts from creates the actor in the spec's scope but neither
+/// starts nor registers it, and refuses what a spawn refuses.
+#[tokio::test]
+async fn building_from_a_spec_creates_an_unregistered_actor_and_refuses_a_foreign_tenant() {
+    let service_locator = create_test_service_locator().await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
+    let registry = service_locator.actor_registry().await.expect("registry");
+    let actor_id = test_actor_id("built-only");
+    let ctx = RequestContext::new_without_auth("tenant-a".to_string(), "caller-ns".to_string());
+    let mut spec = make_spawn_spec(&actor_id, "test-type", None, HashMap::new());
+    spec.tenant_id = "tenant-a".to_string();
+
+    let actor = factory.build_actor_from_spec(&ctx, &spec).await.expect("build");
+
+    assert_eq!(actor.context().tenant_id, "tenant-a");
+    assert_eq!(actor.context().namespace, "default");
+    let scope = RequestContext::new_without_auth("tenant-a".to_string(), "default".to_string());
+    assert!(registry.lookup_actor(&scope, actor.id()).await.is_none());
+
+    spec.tenant_id = "tenant-b".to_string();
+    let error = factory.build_actor_from_spec(&ctx, &spec).await.err().expect("refused");
+    assert!(error.to_string().contains("Tenant isolation violation"), "{error}");
 }

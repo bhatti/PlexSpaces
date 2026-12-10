@@ -20,6 +20,7 @@
 
 use crate::{BlobError, BlobResult};
 use async_trait::async_trait;
+pub use plexspaces_common::blob::ListFilters;
 use plexspaces_common::RequestContext;
 use plexspaces_proto::storage::v1::BlobMetadata;
 
@@ -62,21 +63,6 @@ pub trait BlobRepository: Send + Sync {
         page_size: i64,
         offset: i64,
     ) -> BlobResult<(Vec<BlobMetadata>, i64)>;
-}
-
-/// Filters for listing blobs; all set filters must match.
-#[derive(Debug, Clone, Default)]
-pub struct ListFilters {
-    /// Case-sensitive exact blob name
-    pub name: Option<String>,
-    /// Case-sensitive name prefix
-    pub name_prefix: Option<String>,
-    /// Exact blob group
-    pub blob_group: Option<String>,
-    /// Exact blob kind
-    pub kind: Option<String>,
-    /// Exact content hash (lowercase hex SHA-256)
-    pub sha256: Option<String>,
 }
 
 /// Rejects a page window that cannot be served: `page_size` must be positive, `offset` non-negative.

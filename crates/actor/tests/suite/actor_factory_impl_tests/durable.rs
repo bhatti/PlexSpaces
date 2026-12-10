@@ -26,7 +26,17 @@ fn persistent_config() -> Option<plexspaces_proto::v1::actor::ActorConfig> {
 
 #[tokio::test]
 async fn enable_persistence_spawns_a_durable_actor_on_the_nodes_channel_repository() {
-    let factory = ActorFactoryImpl::new_arc(create_test_service_locator().await).await;
+    let repository = plexspaces_channel::create_channel_repository_from_shared_db(
+        &plexspaces_proto::storage::v1::SharedDbConfig {
+            connection_string: "sqlite::memory:".to_string(),
+            auto_migrate: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("an in-memory channel repository");
+    let factory =
+        ActorFactoryImpl::new_arc(create_test_service_locator().await, Some(repository), None).await;
     let ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
     let spec = make_spawn_spec(&test_actor_id("durable-actor"), "test-type", persistent_config(), HashMap::new());
 
@@ -55,19 +65,17 @@ impl plexspaces_channel::ChannelRepository for InMemoryOnlyRepository {
 
 #[tokio::test]
 async fn enable_persistence_with_a_non_durable_channel_fails_with_a_persistence_error() {
-    use plexspaces_actor::InitializableServiceLocator;
+    use plexspaces_actor::ServiceLocator;
     use plexspaces_node::create_default_service_locator;
 
     let locator = create_default_service_locator(Some("test-node".to_string()), None).await;
-    locator.register_channel_repository(Arc::new(InMemoryOnlyRepository)).await;
-    let registry = Arc::new(plexspaces_actor::BehaviorRegistry::new());
-    registry
-        .register("test-type", |_args| {
-            Box::pin(async move { Ok(Box::new(TestBehavior::new()) as Box<dyn plexspaces_actor::Actor>) })
-        })
-        .await;
-    locator.register_behavior_registry(registry).await;
-    let factory = ActorFactoryImpl::new_arc(locator as Arc<dyn plexspaces_actor::ServiceLocator>).await;
+    register_test_type(locator.get_behavior_registry().await.unwrap()).await;
+    let factory = ActorFactoryImpl::new_arc(
+        locator as Arc<dyn plexspaces_actor::ServiceLocator>,
+        Some(Arc::new(InMemoryOnlyRepository)),
+        None,
+    )
+    .await;
     let ctx = RequestContext::new_without_auth("internal".to_string(), "system".to_string());
     let spec = make_spawn_spec(&test_actor_id("non-durable"), "test-type", persistent_config(), HashMap::new());
 
@@ -91,18 +99,28 @@ impl plexspaces_channel::ChannelRepository for ScopeRecordingRepository {
 }
 
 async fn factory_with_repository(repo: Arc<dyn plexspaces_channel::ChannelRepository>) -> Arc<ActorFactoryImpl> {
-    use plexspaces_actor::InitializableServiceLocator;
+    use plexspaces_actor::ServiceLocator;
     use plexspaces_node::create_default_service_locator;
     let locator = create_default_service_locator(Some("test-node".to_string()), None).await;
-    locator.register_channel_repository(repo).await;
-    let registry = Arc::new(plexspaces_actor::BehaviorRegistry::new());
+    register_test_type(locator.get_behavior_registry().await.unwrap()).await;
+    ActorFactoryImpl::new_arc(locator as Arc<dyn plexspaces_actor::ServiceLocator>, Some(repo), None).await
+}
+
+/// Registers `test-type` in every scope these tests spawn in (the registry is keyed by scope).
+async fn register_test_type(
+    registry: Arc<plexspaces_actor::BehaviorRegistry>,
+) -> Arc<plexspaces_actor::BehaviorRegistry> {
+    for scope in super::fixture_scopes() {
+        registry
+            .register(&scope, "test", "test-type", |_scope, _args| {
+                Box::pin(async move {
+                    Ok(Box::new(TestBehavior::new()) as Box<dyn plexspaces_actor::Actor>)
+                })
+            })
+            .await
+            .unwrap();
+    }
     registry
-        .register("test-type", |_args| {
-            Box::pin(async move { Ok(Box::new(TestBehavior::new()) as Box<dyn plexspaces_actor::Actor>) })
-        })
-        .await;
-    locator.register_behavior_registry(registry).await;
-    ActorFactoryImpl::new_arc(locator as Arc<dyn plexspaces_actor::ServiceLocator>).await
 }
 
 #[tokio::test]
@@ -114,7 +132,12 @@ async fn a_durable_actors_channel_is_scoped_to_the_tenant_and_namespace_its_mail
     spec.tenant_id = String::new();
     spec.namespace = "actor-ns".to_string();
 
-    assert!(factory.spawn_actor(&ctx, &spec, vec![]).await.is_err());
+    let error = factory.spawn_actor(&ctx, &spec, vec![]).await.err().expect("the repository refuses");
+    assert!(
+        error.to_string().contains("Failed to open the durable channel")
+            && error.to_string().contains("recording only"),
+        "{error}"
+    );
 
     // The actor is created in its own namespace; the channel must be stored there too, not under
     // the caller's namespace, or the mailbox and its channel would describe different actors.

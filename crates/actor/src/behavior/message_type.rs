@@ -76,15 +76,15 @@ impl MessageTypeExt for Message {
             "cast" => MessageType::Cast,
             "info" => MessageType::Info,
             "workflow_run" => MessageType::WorkflowRun,
-            s if s.starts_with("workflow_signal:") => {
-                let name = s.strip_prefix("workflow_signal:").unwrap();
-                MessageType::WorkflowSignal(name.to_string())
+            other => {
+                if let Some(name) = other.strip_prefix("workflow_signal:") {
+                    MessageType::WorkflowSignal(name.to_string())
+                } else if let Some(name) = other.strip_prefix("workflow_query:") {
+                    MessageType::WorkflowQuery(name.to_string())
+                } else {
+                    MessageType::Cast
+                }
             }
-            s if s.starts_with("workflow_query:") => {
-                let name = s.strip_prefix("workflow_query:").unwrap();
-                MessageType::WorkflowQuery(name.to_string())
-            }
-            _ => MessageType::Cast,
         }
     }
 }

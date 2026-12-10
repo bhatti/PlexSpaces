@@ -22,7 +22,7 @@
 //! Tests cover registration, unregistration, firing, and lifecycle.
 
 use async_trait::async_trait;
-use plexspaces_actor::{ActorId, ActorService, Message, ServiceTraitsActorRef};
+use plexspaces_actor::{ActorId, ActorService, Message, SpawnedActorRef};
 use plexspaces_facet::Facet;
 use plexspaces_journaling::{TimerError, TimerFacet, TimerRegistration};
 use plexspaces_proto::prost_types;
@@ -47,7 +47,7 @@ impl ActorService for MockActorService {
         &self,
         _ctx: &plexspaces_actor::RequestContext,
         _spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
-    ) -> Result<ServiceTraitsActorRef, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<SpawnedActorRef, Box<dyn std::error::Error + Send + Sync>> {
         Err("Not implemented for tests".into())
     }
 
@@ -56,7 +56,7 @@ impl ActorService for MockActorService {
         _ctx: &plexspaces_actor::RequestContext,
         _actor_id: &str,
         message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<String, plexspaces_service_traits::ActorSendError> {
         self.sent_messages.write().await.push(message);
         Ok("message-id".to_string())
     }
@@ -169,7 +169,6 @@ async fn test_register_duplicate_timer_fails() {
 
     // Second registration with same name should fail
     let result2 = facet.register_timer(registration).await;
-    assert!(result2.is_err());
     assert!(matches!(result2.unwrap_err(), TimerError::TimerExists(_)));
 }
 
@@ -195,7 +194,6 @@ async fn test_unregister_nonexistent_timer_fails() {
         .unwrap();
 
     let result = facet.unregister_timer("nonexistent").await;
-    assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), TimerError::TimerNotFound(_)));
 }
 
@@ -206,7 +204,6 @@ async fn test_periodic_timer_requires_interval() {
     let registration = timer_registration("invalid-periodic", 0, 0, true);
 
     let result = facet.register_timer(registration).await;
-    assert!(result.is_err());
     assert!(matches!(
         result.unwrap_err(),
         TimerError::InvalidRegistration(_)
@@ -270,7 +267,7 @@ async fn test_timers_cleared_on_detach() {
 
     // Attempting to unregister should fail (timer was cleared)
     let result = facet.unregister_timer("detach-timer").await;
-    assert!(result.is_err());
+    assert!(matches!(result, Err(TimerError::TimerNotFound(name)) if name == "detach-timer"));
 }
 
 #[tokio::test]

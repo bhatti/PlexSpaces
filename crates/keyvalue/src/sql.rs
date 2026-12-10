@@ -512,7 +512,10 @@ mod tests {
             .await
             .unwrap();
         store.upsert(&ctx, "old", b"v", Some(0)).await.unwrap();
-        assert!(store.purge_expired(&ctx).await.is_err());
+        assert!(matches!(
+            store.purge_expired(&ctx).await,
+            Err(plexspaces_common::KeyValueStoreError::StorageError(m)) if m.starts_with("purge expired: ")
+        ));
         for i in 0..PURGE_EVERY {
             store.put_with_ttl(&ctx, &format!("k{i}"), b"v".to_vec(), Duration::from_secs(60)).await.unwrap();
         }

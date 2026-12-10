@@ -226,7 +226,11 @@ async fn repeated_shutdown_signals_queue_exactly_one() {
     handle.signal_shutdown(deadline);
 
     assert!(shutdown_rx.try_recv().is_ok());
-    assert!(shutdown_rx.try_recv().is_err(), "the extra signals were dropped, not queued");
+    assert_eq!(
+        shutdown_rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
+        "the extra signals were dropped, not queued"
+    );
     task.abort();
 }
 

@@ -28,12 +28,13 @@ plexspaces-firecracker = { workspace = true, optional = true }
 plexspaces-scheduler = { path = "../scheduler" }
 plexspaces-db = { path = "../../db" }
 plexspaces-http-client = { workspace = true }
+plexspaces-elastic-pool = { workspace = true }
 plexspaces-grpc-middleware = { path = "../grpc-middleware" }
 sysinfo = "0.30"
 dashmap = "5"
 
 # Blob service dependencies
-bytes = "1.5"
+bytes = { workspace = true }
 object_store = { version = "0.10", features = ["aws", "gcp", "azure"] }
 sha2 = "0.10"
 regex = "1.10"
@@ -47,7 +48,7 @@ axum = { workspace = true }
 
 # Async
 tokio = { workspace = true }
-tokio-stream = "0.1"
+tokio-stream = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
@@ -88,11 +89,15 @@ libc = "0.2"
 # Tests build actor contexts over TestServiceLocatorStub.
 plexspaces-actor = { path = "../actor", features = ["test-support"] }  # also the metric label recorder
 plexspaces-test-utils = { workspace = true }
+# The simulated step dispatcher the workflow service tests run their runner with
+plexspaces-workflow = { workspace = true, features = ["test-support"] }
 tokio-test = "0.4"
+tokio = { workspace = true, features = ["process"] }  # harness awaits a node_runner child's exit
 plexspaces-grpc-middleware = { path = "../grpc-middleware" }
 plexspaces-scheduler = { path = "../scheduler" }
 jsonwebtoken = "9.0"
 tempfile = "3.8"
+serial_test = "3.0"  # env-var tests run `#[serial]` with a scoped EnvGuard
 metrics-util = { version = "0.17", default-features = false, features = ["debugging"] }  # Metric label assertions
 plexspaces-node = { path = "../node" }
 plexspaces-sdk = { path = "../../sdks/rust/plexspaces-sdk", features = ["native"] }
@@ -109,20 +114,28 @@ postgres-backend = []
 redis-backend = ["plexspaces-keyvalue/redis-backend", "plexspaces-tuplespace/redis-backend"]
 ddb-backend = ["plexspaces-keyvalue/ddb-backend", "plexspaces-tuplespace/ddb-backend", "plexspaces-workflow/ddb-backend"]
 kafka-backend = []
+# The `node_runner` test binary needs the actor crate's in-memory registry.
+test-support = ["plexspaces-actor/test-support"]
 
 [lib]
 name = "plexspaces_services"
 path = "src/lib.rs"
 
-# Binary used by integration_tests (auth_tests, ask_reply_grpc_tests) to spawn nodes
+# Binary used by integration_tests (ask_reply_grpc_tests, span_cloning_panic_test) to spawn nodes
 [[bin]]
 name = "node_runner"
 path = "tests/actor_service/integration/node_runner.rs"
+required-features = ["test-support"]
 
 # Test binaries under tests/actor_service/ (not auto-discovered by Cargo)
+# Gating: this binary spawns the `node_runner` process (the harness takes its path from
+# `CARGO_BIN_EXE_node_runner`, which Cargo builds first), and `node_runner` needs `test-support`.
+# Without the feature Cargo does not build this target, and asking for it by name
+# (`--test integration_tests`) fails with a message naming the feature.
 [[test]]
 name = "integration_tests"
 path = "tests/actor_service/integration_tests.rs"
+required-features = ["test-support"]
 
 [[test]]
 name = "actor_service_spawn_tests"
@@ -136,9 +149,16 @@ path = "tests/actor_service/ask_reply_tests.rs"
 name = "spawn_with_facets_tests"
 path = "tests/actor_service/spawn_with_facets_tests.rs"
 
+# Both build the node service with `host_metrics::test_samplers`, which needs `test-support`.
 [[test]]
 name = "node_service_integration_tests"
 path = "tests/node_service_integration_tests.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "node_registry_swim_cluster_integration"
+path = "tests/node_registry_swim_cluster_integration.rs"
+required-features = ["test-support"]
 
 [[test]]
 name = "shard_group_tests"

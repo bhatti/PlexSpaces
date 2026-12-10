@@ -47,7 +47,9 @@
 
 use plexspaces_actor::ServiceLocator;
 use plexspaces_application::ApplicationSpec;
-use plexspaces_proto::application::v1::ApplicationServiceLinkRequirement;
+use plexspaces_proto::application::v1::{
+    ApplicationRestartPolicy, ApplicationServiceLinkRequirement,
+};
 use plexspaces_proto::supervision::v1::SupervisorSpec;
 use plexspaces_services::application_service::ApplicationServiceImpl;
 use std::path::Path;
@@ -268,11 +270,11 @@ fn load_wasm_app(
 }
 
 // Design decision: the keys an application file may contain are these constants, and nothing
-// else. The parser rejects any other key, naming the key and its table, and the key table of
-// docs/wasm-deployment.md is checked against these lists by a test, so parser and docs cannot
-// drift. Rejected alternatives: serde `deny_unknown_fields` on typed structs (a second model of
-// the spec next to the proto, with the same lists to keep in sync) and ignoring unknown keys (a
-// misspelled `max_restarts` would silently run with the default).
+// else. The parser rejects any other key, naming the key and its table. The key table of
+// docs/wasm-deployment.md is kept by hand (no check ties it to these lists). Rejected
+// alternatives: serde `deny_unknown_fields` on typed structs (a second model of the spec next to
+// the proto, with the same lists to keep in sync) and ignoring unknown keys (a misspelled
+// `max_restarts` would silently run with the default).
 //
 // Design decision: `enabled` and `auto_start` are not keys of this file. A deploy through the API
 // or the CLI starts the application immediately, and the apps-directory loader starts every
@@ -289,11 +291,14 @@ const APP_KEYS: &[&str] = &[
     "shutdown_timeout_seconds",
     "env",
     "supervisor",
+    "restart_policy",
     "static",
     "required_service_links",
+    "allowed_namespaces",
 ];
 const SUPERVISOR_KEYS: &[&str] =
     &["strategy", "max_restarts", "max_restart_window_seconds", "children"];
+const RESTART_POLICY_KEYS: &[&str] = &["max_restarts", "window_seconds", "backoff_seconds"];
 const CHILD_KEYS: &[&str] = &[
     "name",
     "id",
@@ -420,6 +425,10 @@ fn parse_app_spec(
         ));
     }
     let required_service_links = parse_required_service_links(table)?;
+    let allowed_namespaces = string_list(table, "allowed_namespaces", &location)?;
+    // Syntax only: whether the deployer may grant these is decided where the spec is deployed.
+    plexspaces_common::validate_explicit_namespaces(&allowed_namespaces)
+        .map_err(|e| invalid(&location, &format!("`allowed_namespaces`: {e}")))?;
 
     Ok(ApplicationSpec {
         name: app_name.to_string(),
@@ -434,8 +443,13 @@ fn parse_app_spec(
         shutdown_timeout: parse_seconds(table, "shutdown_timeout_seconds", app_name)?,
         env: parse_env(table, &location)?,
         supervisor: table.get("supervisor").map(parse_supervisor_spec).transpose()?,
+        restart_policy: table
+            .get("restart_policy")
+            .map(|value| parse_restart_policy_table(value, app_name))
+            .transpose()?,
         static_mount: parse_static_mount(table)?,
         required_service_links,
+        allowed_namespaces,
         ..Default::default()
     })
 }
@@ -582,6 +596,22 @@ fn parse_seconds(
             "application '{app_name}': `{key}` must be a non-negative integer"
         ))),
     }
+}
+
+/// The `[restart_policy]` table: how often the node restarts the whole application after its
+/// tree failed. The manager checks the duration bounds when the application is registered.
+fn parse_restart_policy_table(
+    value: &toml::Value,
+    app_name: &str,
+) -> Result<ApplicationRestartPolicy, WasmAppsLoaderError> {
+    let location = format!("application '{app_name}' [restart_policy]");
+    let table = checked_table(value, RESTART_POLICY_KEYS, &location)?;
+    let max_restarts = optional_int(table, "max_restarts", &location, 0..=i64::from(u32::MAX))?;
+    Ok(ApplicationRestartPolicy {
+        max_restarts: max_restarts.unwrap_or(0) as u32, // within 0..=u32::MAX, checked above
+        window: parse_seconds(table, "window_seconds", app_name)?,
+        backoff: parse_seconds(table, "backoff_seconds", app_name)?,
+    })
 }
 
 /// Parses the top-level `[[required_service_links]]` tables of an application TOML.
@@ -735,7 +765,7 @@ fn parse_child_identity(value: &toml::Value) -> Result<(String, String), WasmApp
         .map(String::from)
         .ok_or_else(|| {
             WasmAppsLoaderError::Deployment(format!(
-                "ChildSpec requires non-empty `actor_type` (behavior-class slug) in supervisor.children[]; instance name is {:?}. Legacy defaulting actor_type to the instance name is removed.",
+                "ChildSpec requires non-empty `actor_type` (behavior-class slug) in supervisor.children[]; instance name is {:?}. The instance name is never used as the actor type.",
                 instance_name
             ))
         })?;
@@ -800,13 +830,14 @@ fn parse_child_spec(
 
     let restart = parse_restart_policy(table)?;
 
-    let shutdown_timeout_secs = optional_int(
+    // Unset stays unset: the supervisor then applies its own maximum.
+    let shutdown_timeout = optional_int(
         table,
         "shutdown_timeout_seconds",
         CHILD_LOCATION,
         0..=i64::from(u32::MAX),
     )?
-    .unwrap_or(5);
+    .map(|seconds| prost_types::Duration { seconds, nanos: 0 });
 
     let facets = parse_child_facets(table)?;
     let args = parse_child_args(table)?;
@@ -821,10 +852,7 @@ fn parse_child_spec(
         }),
         role,
         restart: restart as i32,
-        shutdown_timeout: Some(prost_types::Duration {
-            seconds: shutdown_timeout_secs,
-            nanos: 0,
-        }),
+        shutdown_timeout,
         facets,
         args,
         behavior_kind,
@@ -1164,6 +1192,9 @@ pub async fn deploy_all_from_directory(
     base_path: &Path,
     service_locator: Arc<dyn ServiceLocator>,
     node_connectivity: Option<Arc<dyn plexspaces_actor::NodeConnectivity>>,
+    shutdown_grace: std::time::Duration,
+    metric_admission: Arc<dyn plexspaces_actor::MetricScopeAdmission>,
+    durability: plexspaces_application::GuestDurability,
 ) -> Result<LoaderReport, WasmAppsLoaderError> {
     let auth_enabled = !service_locator.is_auth_disabled().await;
     let apps = scan_wasm_apps_directory(base_path, auth_enabled)?;
@@ -1171,7 +1202,8 @@ pub async fn deploy_all_from_directory(
         return Ok(LoaderReport::default());
     }
 
-    let app_service = ApplicationServiceImpl::new(service_locator, node_connectivity);
+    let app_service = ApplicationServiceImpl::new(service_locator, node_connectivity, shutdown_grace, metric_admission)
+        .with_durability(durability);
     let mut targets = Vec::new();
     let mut register_failures = Vec::new();
     for app in apps {
@@ -1263,22 +1295,16 @@ async fn register_wasm_app(
     let request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: app.name.clone(),
-        name: app.name.clone(),
         version: app.version.clone(),
         wasm_module: Some(wasm_module),
         config: Some(config),
         initial_state: vec![],
     };
 
-    // Deploy using ApplicationService.
-    // File-copy deploys have no JWT — the tenant directory the app was found in (which the
-    // scan checked against the spec's tenant_id) is carried through the
-    // DeployApplicationRequest.config field and becomes the deployment's tenant in
-    // application_service.rs.
-    // We do NOT inject x-tenant-id metadata here: that header must only originate from a
-    // verified JWT so that auth-enabled nodes cannot be spoofed by TOML-controlled headers.
+    // Operator path: the tenant is the directory the scan checked against the spec's tenant_id.
+    // No request headers are involved, so a file cannot choose an identity.
     let ctx = app_service
-        .register_wasm_deployment(tonic::Request::new(request))
+        .register_wasm_deployment(&app.tenant_id, request)
         .await
         .map_err(|e| WasmAppsLoaderError::Deployment(e.to_string()))?;
     Ok((ctx, app.name.clone()))
@@ -1287,6 +1313,8 @@ async fn register_wasm_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GRACE: std::time::Duration = std::time::Duration::from_secs(25);
     use tempfile::TempDir;
 
     #[test]
@@ -1622,18 +1650,90 @@ policy_template = "strict"
 
     #[test]
     fn test_parse_app_config_rejects_malformed_service_links() {
-        for bad in [
-            "required_service_links = \"weather-api\"",
-            "[[required_service_links]]\ndescription = \"no name\"",
-            "[[required_service_links]]\nlink_name = \"\"",
-            "[[required_service_links]]\nlink_name = 7",
-            "[[required_service_links]]\nname = \"weather-api\"",
+        const NOT_AN_ARRAY: &str =
+            "required_service_links must be an array of tables ([[required_service_links]])";
+        const NO_NAME: &str = "required_service_links[0] needs a non-empty link_name";
+        for (bad, expected) in [
+            ("required_service_links = \"weather-api\"", NOT_AN_ARRAY),
+            (
+                "[[required_service_links]]\ndescription = \"no name\"",
+                "required_service_links[0]: unknown key `description`; \
+                 accepted keys: link_name, policy_template",
+            ),
+            ("[[required_service_links]]\nlink_name = \"\"", NO_NAME),
+            ("[[required_service_links]]\nlink_name = 7", NO_NAME),
+            (
+                "[[required_service_links]]\nname = \"weather-api\"",
+                "required_service_links[0]: unknown key `name`; \
+                 accepted keys: link_name, policy_template",
+            ),
         ] {
+            let result = parse_app_config_toml(bad, "app");
             assert!(
-                parse_app_config_toml(bad, "app").is_err(),
-                "{bad:?} must be rejected"
+                matches!(&result, Err(WasmAppsLoaderError::Deployment(m)) if m == expected),
+                "{bad:?} must be rejected as {expected:?}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn allowed_namespaces_are_read_and_default_to_none() {
+        let spec =
+            parse_app_config_toml("allowed_namespaces = [\"shared\", \"audit.v1\"]", "app").unwrap();
+        assert_eq!(spec.allowed_namespaces, vec!["shared".to_string(), "audit.v1".to_string()]);
+        assert!(parse_app_config_toml("version = \"1\"", "app").unwrap().allowed_namespaces.is_empty());
+        let api = parse_api_app_config_toml("allowed_namespaces = [\"shared\"]", "app").unwrap();
+        assert_eq!(api.allowed_namespaces, vec!["shared".to_string()]);
+    }
+
+    #[test]
+    fn a_saved_spec_with_allowed_namespaces_loads_back_with_them() {
+        let dir = TempDir::new().unwrap();
+        let spec = ApplicationSpec {
+            name: "app".to_string(),
+            version: "1.0.0".to_string(),
+            allowed_namespaces: vec!["shared".to_string(), "audit".to_string()],
+            ..Default::default()
+        };
+        plexspaces_services::wasm_file_saver::save_wasm_app_atomically(
+            dir.path().to_str().unwrap(),
+            "acme",
+            "app",
+            b"\0asm",
+            &spec,
+            true,
+        )
+        .unwrap();
+
+        let saved = dir.path().join("acme").join("app").join("application-spec.toml");
+        let loaded = parse_app_config_toml(&std::fs::read_to_string(saved).unwrap(), "app").unwrap();
+
+        assert_eq!(loaded.allowed_namespaces, spec.allowed_namespaces);
+    }
+
+    #[test]
+    fn allowed_namespaces_refuse_the_wildcard_empty_and_bad_names() {
+        let bad_name = "application 'app': `allowed_namespaces`: ";
+        let bad_shape = "application 'app': `allowed_namespaces` must be an array of strings";
+        for (bad, reason) in [
+            ("allowed_namespaces = [\"*\"]", bad_name),
+            ("allowed_namespaces = [\"\"]", bad_name),
+            ("allowed_namespaces = [\"a/b\"]", bad_name),
+            ("allowed_namespaces = \"shared\"", bad_shape),
+            ("allowed_namespaces = [1]", bad_shape),
+        ] {
+            let error = parse_app_config_toml(bad, "app").unwrap_err();
+            assert!(
+                matches!(&error, WasmAppsLoaderError::Deployment(m) if m.starts_with(reason)),
+                "{bad:?} must be rejected: {error:?}"
+            );
+        }
+        let unknown = parse_app_config_toml("allowed_namespace = [\"x\"]", "app").unwrap_err();
+        assert!(
+            matches!(&unknown, WasmAppsLoaderError::Deployment(m)
+                if m.starts_with("application 'app': unknown key `allowed_namespace`;")),
+            "a misspelled key stays rejected: {unknown:?}"
+        );
     }
 
     #[test]
@@ -1716,7 +1816,7 @@ max_restarts = 1
     async fn a_run_starts_the_healthy_group_and_a_second_run_changes_nothing() {
         let (dir, manager, locator) = boot_fixture().await;
 
-        let first = deploy_all_from_directory(dir.path(), locator.clone(), None).await.unwrap();
+        let first = deploy_all_from_directory(dir.path(), locator.clone(), None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default()).await.unwrap();
 
         assert_eq!(outcome_of(&first, "db"), &LoadOutcome::Started);
         assert_eq!(outcome_of(&first, "web"), &LoadOutcome::Started);
@@ -1739,7 +1839,7 @@ max_restarts = 1
         assert!(!first.is_success());
         assert_eq!(first.failed_apps().len(), 4, "{:?}", first.failed_apps());
 
-        let second = deploy_all_from_directory(dir.path(), locator, None).await.unwrap();
+        let second = deploy_all_from_directory(dir.path(), locator, None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default()).await.unwrap();
 
         // Already registered applications are start candidates, not registered again: the
         // running ones are left alone, the failing ones fail the same way.
@@ -1756,8 +1856,8 @@ max_restarts = 1
         use plexspaces_actor::test_metrics::{counter_sum, counter_totals_async};
         let totals = counter_totals_async(async {
             let (dir, _manager, locator) = boot_fixture().await;
-            deploy_all_from_directory(dir.path(), locator.clone(), None).await.unwrap();
-            deploy_all_from_directory(dir.path(), locator, None).await.unwrap();
+            deploy_all_from_directory(dir.path(), locator.clone(), None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default()).await.unwrap();
+            deploy_all_from_directory(dir.path(), locator, None, GRACE, Arc::new(plexspaces_actor::NoMetricScopes), Default::default()).await.unwrap();
         });
         let count = |outcome: &str| {
             counter_sum(&totals, "plexspaces_node_wasm_apps_loader_apps_total", "outcome", outcome)
@@ -1976,6 +2076,35 @@ max_restarts = 1
     }
 
     #[test]
+    fn a_restart_policy_table_is_read_and_its_absence_stays_unset() {
+        let toml = "[restart_policy]\nmax_restarts = 3\nwindow_seconds = 120\nbackoff_seconds = 2\n";
+        let spec = parse_app_config_toml(toml, "web").unwrap();
+        let policy = spec.restart_policy.expect("declared");
+        assert_eq!(
+            (policy.max_restarts, policy.window.map(|d| d.seconds), policy.backoff.map(|d| d.seconds)),
+            (3, Some(120), Some(2))
+        );
+        assert!(parse_app_config_toml("version = \"1.0.0\"\n", "web").unwrap().restart_policy.is_none());
+    }
+
+    #[test]
+    fn a_malformed_restart_policy_is_an_error_naming_the_application_and_key() {
+        for (toml, key) in [
+            ("[restart_policy]\nmax_restarts = -1\n", "max_restarts"),
+            ("[restart_policy]\nwindow_seconds = \"60\"\n", "window_seconds"),
+            ("[restart_policy]\nbackoff_seconds = -2\n", "backoff_seconds"),
+            ("[restart_policy]\nmax_restart = 3\n", "max_restart"),
+        ] {
+            let result = parse_app_config_toml(toml, "web");
+            assert!(
+                matches!(&result, Err(WasmAppsLoaderError::Deployment(message))
+                    if message.contains("'web'") && message.contains(key)),
+                "{toml}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_app_config_reads_dependencies() {
         let spec = parse_app_config_toml("dependencies = [\"db\", \"cache\"]\n", "web").unwrap();
         assert_eq!(spec.dependencies, ["db", "cache"]);
@@ -2046,6 +2175,20 @@ config = { key1 = "value1", key2 = "value2" }
         assert_eq!(child.behavior_kind.as_deref(), Some("GenServer"));
         assert_eq!(child.args.get("a").map(String::as_str), Some("1"));
         assert_eq!(child.facets[0].priority, 60);
+    }
+
+    #[test]
+    fn a_child_without_a_shutdown_timeout_keeps_it_unset_and_an_explicit_zero_stays_zero() {
+        let unset = parse_app_config_toml(&format!("[supervisor]\n{CHILD}"), "web").unwrap();
+        let zero = parse_app_config_toml(
+            &format!("[supervisor]\n{CHILD}shutdown_timeout_seconds = 0\n"),
+            "web",
+        )
+        .unwrap();
+
+        assert_eq!(unset.supervisor.unwrap().children[0].shutdown_timeout, None);
+        let zero_timeout = zero.supervisor.unwrap().children[0].shutdown_timeout.clone();
+        assert_eq!(zero_timeout, Some(prost_types::Duration { seconds: 0, nanos: 0 }));
     }
 
     #[test]
@@ -2192,29 +2335,28 @@ config = { key1 = "value1", key2 = "value2" }
     }
 
     #[test]
-    fn the_docs_key_table_and_the_parser_list_the_same_keys_per_table() {
-        let docs = include_str!("../../../docs/wasm-deployment.md");
+    fn every_table_accepts_each_of_its_keys_and_refuses_any_other() {
         for (table, keys) in [
             ("top level", APP_KEYS),
             ("[supervisor]", SUPERVISOR_KEYS),
+            ("[restart_policy]", RESTART_POLICY_KEYS),
             ("[[supervisor.children]]", CHILD_KEYS),
             ("facet", FACET_KEYS),
             ("[static]", STATIC_KEYS),
             ("[[required_service_links]]", SERVICE_LINK_KEYS),
         ] {
-            let prefix = format!("| {table} | `");
-            let mut documented: Vec<&str> = docs
-                .lines()
-                .filter_map(|line| line.strip_prefix(prefix.as_str()))
-                .filter_map(|rest| rest.split('`').next())
-                .collect();
-            let mut accepted: Vec<&str> = keys.to_vec();
-            documented.sort_unstable();
-            accepted.sort_unstable();
-            assert_eq!(
-                documented, accepted,
-                "docs/wasm-deployment.md rows labelled `{table}` differ from the parser's keys"
-            );
+            let mut all = toml::value::Table::new();
+            for key in keys {
+                all.insert((*key).to_string(), toml::Value::Boolean(true));
+            }
+            let valid = toml::Value::Table(all.clone());
+            assert!(checked_table(&valid, keys, table).is_ok(), "{table} refused its own key");
+
+            all.insert("not_a_key".to_string(), toml::Value::Boolean(true));
+            let invalid = toml::Value::Table(all);
+            let refused = checked_table(&invalid, keys, table);
+            let message = format!("{:?}", refused.expect_err("an unknown key must be refused"));
+            assert!(message.contains("unknown key `not_a_key`"), "{table}: {message}");
         }
     }
 

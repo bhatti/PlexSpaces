@@ -21,7 +21,20 @@
 //! Kept as free functions because they depend on the configuration only, not on a running
 //! node, and several node modules (initialization, blob wiring, heartbeats) need them.
 
+use super::error::NodeError;
 use std::collections::HashMap;
+
+/// Refuses a full node id inside the thin-node namespace, which the registry reserves for
+/// WebSocket clients (`require_may_register`); failing at startup beats a registration refused
+/// later.
+pub(super) fn validate_full_node_id(id: &str) -> Result<(), NodeError> {
+    if plexspaces_common::is_thin_node_id(id) {
+        return Err(NodeError::ConfigError(format!(
+            "node id '{id}' is in the thin-node namespace reserved for WebSocket clients"
+        )));
+    }
+    Ok(())
+}
 
 /// Helper function to create default NodeConfig
 /// (Can't implement Default trait for proto-generated types)
@@ -39,9 +52,14 @@ pub fn default_node_config() -> plexspaces_proto::node::v1::NodeConfig {
         heartbeat_interval_ms: 0, // resolved by config_manager::initialize()
         clustering_enabled: true,
         metadata: HashMap::new(),
-        node_registry: None,         // Use defaults from NodeRegistryConfig
+        node_registry: None,         // Use defaults from NodeRegistryRuntimeConfig
         grpc_address: String::new(), // Derived from listen_addr if empty
         blob_http_port: 0,           // 0 = derive as grpc_port + 100
+        max_thin_sessions_per_tenant: 0,
+        max_thin_sessions: 0,
+        actor_quota: None,
+        supervision_limits: None,
+        scheduling_limits: None,
     }
 }
 
@@ -69,5 +87,18 @@ pub(super) fn heartbeat_interval_ms(config: &plexspaces_proto::node::v1::NodeCon
         config.heartbeat_interval_ms
     } else {
         plexspaces_common::config_manager::DEFAULT_HEARTBEAT_INTERVAL_MS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_node_id_in_the_thin_namespace_is_refused_at_startup() {
+        assert!(validate_full_node_id("node-1").is_ok());
+        assert!(validate_full_node_id("thinner").is_ok(), "only the prefix is reserved");
+        let refused = validate_full_node_id(&plexspaces_common::thin_node_id("acme", "c1"));
+        assert!(matches!(refused, Err(NodeError::ConfigError(_))), "{refused:?}");
     }
 }

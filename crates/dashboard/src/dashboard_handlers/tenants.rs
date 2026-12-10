@@ -30,15 +30,8 @@ use std::collections::HashMap;
 
 use plexspaces_proto::object_registry::v1::ObjectType;
 
-use super::request::{caller_of, int_param, internal_failure, limit_param};
+use super::request::{caller_of, internal_failure, page_bounds, ApiError};
 use super::HttpGatewayState;
-
-/// `offset` (>= 0, default 0) and `limit` (see [`limit_param`]) of the tenant list; 400 for a
-/// value that is not an integer or a negative limit.
-fn tenant_page_bounds(params: &HashMap<String, String>) -> Result<(usize, usize), StatusCode> {
-    let offset = int_param(params, "offset")?.unwrap_or(0).max(0) as usize;
-    Ok((offset, limit_param(params)?))
-}
 
 /// API: List tenants visible to the current caller.
 pub(super) async fn api_tenants(
@@ -47,13 +40,13 @@ pub(super) async fn api_tenants(
     >,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let dashboard_service = dashboard_service_opt.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let object_registry = service_locator
         .get_object_registry()
         .await
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let (offset, limit) = tenant_page_bounds(&params)?;
+    let (offset, limit) = page_bounds(&params)?;
     // The caller is the one the dashboard service builds for every dashboard request, from the
     // forwarded identity and the HTTP auth middleware's marker (`!auth_disabled`).
     let ctx = caller_of(&dashboard_service, &headers, !auth_disabled).await?;
@@ -94,7 +87,7 @@ mod tests {
                 params.insert(key.to_string(), value.to_string());
             }
         }
-        tenant_page_bounds(&params)
+        page_bounds(&params).map_err(|error| error.status)
     }
 
     #[test]
@@ -102,7 +95,8 @@ mod tests {
         let default = plexspaces_common::DEFAULT_PAGE_SIZE;
         let max = plexspaces_common::MAX_PAGE_SIZE;
         assert_eq!(bounds(None, None), Ok((0, default)));
-        assert_eq!(bounds(Some("-4"), Some("0")), Ok((0, default)));
+        assert_eq!(bounds(Some("4"), Some("0")), Ok((4, default)));
+        assert_eq!(bounds(Some("-4"), Some("0")), Err(StatusCode::BAD_REQUEST));
         assert_eq!(bounds(Some("2"), Some("5")), Ok((2, 5)));
         assert_eq!(bounds(None, Some(&(max + 1).to_string())), Ok((0, max)));
         assert_eq!(bounds(None, Some("-1")), Err(StatusCode::BAD_REQUEST));

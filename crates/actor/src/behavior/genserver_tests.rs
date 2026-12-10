@@ -167,7 +167,7 @@ mod tests {
         )
         .expect("genserver test actor id should be valid");
         let self_ref =
-            crate::ServiceTraitsActorRef::new(actor_id).expect("genserver test ActorContext self_ref should be valid");
+            crate::SpawnedActorRef::new(actor_id).expect("genserver test ActorContext self_ref should be valid");
 
         // Create context with ServiceLocator and spawned-actor self_ref.
         let ctx = Arc::new(
@@ -247,7 +247,7 @@ mod tests {
 
         // Handle should return error
         let result = behavior.handle_message(&*ctx, msg_actual).await;
-        assert!(result.is_err());
+        assert!(matches!(result, Err(BehaviorError::ProcessingError(ref text)) if text == "Simulated error"));
         assert_eq!(behavior.call_count, 1); // State was still mutated
     }
 

@@ -44,6 +44,7 @@
 //! the default `embedded` backend the embedded object store itself owns the blob HTTP port.
 
 use std::sync::Arc;
+use plexspaces_grpc_middleware::JwtClaimsExt as _;
 
 use axum::{
     extract::{Request, State},
@@ -55,11 +56,13 @@ use axum::{
 use plexspaces_actor::AuthLayerApplied;
 use plexspaces_blob::server::http_axum::{create_blob_router, DEFAULT_MAX_UPLOAD_BYTES};
 use plexspaces_blob::BlobService;
+use plexspaces_common::{AuthDecision, CountedAuthFailure};
 use plexspaces_grpc_middleware::JwtKeyPair;
 use plexspaces_services::user_service::ApiTokenRepository;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+use crate::failed_auth_limiter::FailedAuthGuard;
 use crate::http_gateway::{check_request_namespaces, verify_request_claims};
 
 /// How the blob REST server authenticates its callers; mirrors the node's HTTP auth state.
@@ -89,9 +92,12 @@ async fn authenticate(State(auth): State<BlobHttpAuth>, mut req: Request, next: 
     req.extensions_mut().remove::<AuthLayerApplied>();
     req.extensions_mut().insert(AuthLayerApplied::new(!auth.auth_disabled));
     if auth.auth_disabled {
+        AuthDecision::report(req.extensions(), false);
+        crate::grpc_auth::strip_privileged_headers(req.headers_mut());
         return next.run(req).await;
     }
     if !req.method().is_safe() && !has_bearer_token(req.headers()) {
+        AuthDecision::report(req.extensions(), false);
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
@@ -101,13 +107,23 @@ async fn authenticate(State(auth): State<BlobHttpAuth>, mut req: Request, next: 
             .into_response();
     }
     let path = req.uri().path().to_string();
-    match verify_request_claims(req.headers(), &path, &auth.jwt_key_pair, &auth.token_repo).await {
+    let verified =
+        verify_request_claims(req.headers(), &path, &auth.jwt_key_pair, &auth.token_repo).await;
+    AuthDecision::report(
+        req.extensions(),
+        verified
+            .as_ref()
+            .err()
+            .is_some_and(|response| response.extensions().get::<CountedAuthFailure>().is_some()),
+    );
+    match verified {
         Ok(claims) => {
             // The blob handlers scope by `x-namespace`, so the same tier-1 check as the node's
             // HTTP middleware runs before the identity is stamped.
             if let Err(response) = check_request_namespaces(&claims, &path, req.headers()) {
                 return response;
             }
+            crate::grpc_auth::strip_identity_headers(req.headers_mut());
             claims.stamp_identity_headers(req.headers_mut());
             next.run(req).await
         }
@@ -121,22 +137,42 @@ pub fn blob_router(blob_service: Arc<BlobService>, auth: BlobHttpAuth) -> Router
         .layer(from_fn_with_state(auth, authenticate))
 }
 
-/// Bind `http_addr` and serve [`blob_router`] on a background task.
+/// [`blob_router`] behind the node's failed-auth limiter, when authentication is on.
+///
+/// Decision: the blob port shares the main listener's limiter instance, so token guessing is
+/// limited across both ports together. Rejected alternative: a limiter of its own (an attacker
+/// would get a second budget). See docs/security.md "Failed-auth limiter".
+pub fn limited_blob_router(
+    blob_service: Arc<BlobService>,
+    auth: BlobHttpAuth,
+    failed_auth: Option<&FailedAuthGuard>,
+) -> Router {
+    let router = crate::http_serve::limit_body_idle(
+        blob_router(blob_service, auth),
+        crate::http_serve::REST_BODY_IDLE_TIMEOUT,
+    );
+    match failed_auth {
+        Some(guard) => crate::failed_auth_limiter::limit_failed_auth(router, guard),
+        None => router,
+    }
+}
+
+/// Bind `http_addr` and serve `router` (see [`limited_blob_router`]) on a background task until
+/// `stop` completes; the requests open then run to completion.
 ///
 /// # Errors
 /// The bind error when the address cannot be listened on.
-pub async fn start_blob_http_server(
-    blob_service: Arc<BlobService>,
-    auth: BlobHttpAuth,
+pub(crate) async fn serve_blob_router(
+    router: Router,
     http_addr: std::net::SocketAddr,
+    limits: crate::http_serve::ServeLimits,
+    tls: Option<crate::http_serve::ReloadableAcceptor>,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<JoinHandle<()>> {
     let listener = TcpListener::bind(http_addr).await?;
-    let router = blob_router(blob_service, auth);
-    Ok(tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router).await {
-            tracing::error!(error = %e, "Blob HTTP server error");
-        }
-    }))
+    Ok(tokio::spawn(crate::http_serve::serve_connections(
+        listener, router, limits, tls, stop,
+    )))
 }
 
 #[cfg(test)]
@@ -313,6 +349,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_guessing_on_the_blob_port_is_limited_with_the_main_listeners_count() {
+        use crate::failed_auth_limiter::{limit_failed_auth, FAILED_AUTH_MAX};
+        use axum::extract::ConnectInfo;
+
+        let kp = Arc::new(JwtKeyPair::generate_es256().unwrap());
+        let guesser = JwtKeyPair::generate_es256().unwrap();
+        let (service, _dir) = service().await;
+        let guard = FailedAuthGuard::new(
+            Arc::new(plexspaces_common::ManualClock::new()),
+            plexspaces_common::TrustedProxies::default(),
+        );
+        let blob = limited_blob_router(service, enabled(&kp), Some(&guard));
+        let main = limit_failed_auth(
+            Router::new().route("/ok", axum::routing::get(|| async { "ok" })),
+            &guard,
+        );
+        let peer: std::net::SocketAddr = "203.0.113.9:4000".parse().unwrap();
+        let from_peer = |mut request: HttpRequest<Body>| {
+            request.extensions_mut().insert(ConnectInfo(peer));
+            request
+        };
+
+        for _ in 0..FAILED_AUTH_MAX {
+            let guess = from_peer(download("any", &[bearer(&guesser, "alice")]));
+            let response = blob.clone().oneshot(guess).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // The answer comes before the token is read, so even a valid token is refused, and the
+        // count is the one of the main listener.
+        let valid = from_peer(download("any", &[bearer(&kp, "alice")]));
+        let response = blob.oneshot(valid).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let ok = from_peer(HttpRequest::get("/ok").body(Body::empty()).unwrap());
+        assert_eq!(main.oneshot(ok).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
     async fn token_signed_with_another_key_is_rejected() {
         let kp = Arc::new(JwtKeyPair::generate_es256().unwrap());
         let other = JwtKeyPair::generate_es256().unwrap();
@@ -351,9 +425,10 @@ mod tests {
             service.get_metadata(&alice, &blob_id).await.is_ok(),
             "stored under the verified tenant"
         );
+        let forged = service.get_metadata(&bob, &blob_id).await;
         assert!(
-            service.get_metadata(&bob, &blob_id).await.is_err(),
-            "the forged tenant got nothing"
+            matches!(&forged, Err(plexspaces_blob::BlobError::NotFound(id)) if *id == blob_id),
+            "the forged tenant got nothing: {forged:?}"
         );
 
         // bob, authenticated, cannot download alice's blob even while forging alice's header
@@ -452,5 +527,79 @@ mod tests {
         assert_eq!(empty.status(), StatusCode::UNAUTHORIZED);
         let missing = router.oneshot(upload(&[])).await.unwrap();
         assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn disabled_auth_strips_privilege_headers_and_keeps_tenant_and_user() {
+        use plexspaces_grpc_middleware::jwt::IDENTITY_HEADERS;
+        async fn echo(headers: axum::http::HeaderMap) -> String {
+            let mut seen: Vec<&str> = IDENTITY_HEADERS
+                .iter()
+                .chain([&plexspaces_actor::NODE_CALL_KIND_HEADER])
+                .filter(|name| headers.contains_key(**name))
+                .copied()
+                .collect();
+            seen.sort_unstable();
+            seen.join(",")
+        }
+        let auth = BlobHttpAuth { auth_disabled: true, jwt_key_pair: None, token_repo: None };
+        let router = Router::new()
+            .route("/probe", axum::routing::get(echo))
+            .layer(from_fn_with_state(auth, authenticate));
+        let mut forged = HttpRequest::get("/probe").body(Body::empty()).unwrap();
+        for name in IDENTITY_HEADERS.iter().chain([&plexspaces_actor::NODE_CALL_KIND_HEADER]) {
+            forged.headers_mut().insert(*name, "forged".parse().unwrap());
+        }
+
+        let response = router.oneshot(forged).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+        assert_eq!(body.as_ref(), b"x-tenant-id,x-user-id");
+    }
+
+    /// The blob route table against the live router: every row refuses a request without a token
+    /// and is served for a valid one, so a row for a route the router lacks fails here.
+    #[tokio::test]
+    async fn every_blob_route_row_is_served_behind_the_authentication() {
+        use plexspaces_blob::BLOB_HTTP_ROUTES;
+        let kp = Arc::new(JwtKeyPair::generate_es256().unwrap());
+        let (service, _dir) = service().await;
+        let router = blob_router(service, enabled(&kp));
+        let auth = [bearer(&kp, "alice")];
+
+        // The uploads run first: a download needs the id of the blob the last upload stored.
+        let uploads = BLOB_HTTP_ROUTES.iter().filter(|r| r.method == axum::http::Method::POST);
+        let downloads = BLOB_HTTP_ROUTES.iter().filter(|r| r.method != axum::http::Method::POST);
+        let mut blob_id = String::new();
+        for route in uploads.chain(downloads) {
+            assert!(route.requires_token(), "{} {}", route.method, route.path);
+            let uri = route.path.replace("{blob_id}", &blob_id);
+            let request = |headers: &[(&str, String)]| {
+                let mut builder = HttpRequest::builder().method(route.method.clone()).uri(&uri);
+                let mut body = String::new();
+                if route.method == axum::http::Method::POST {
+                    builder = builder.header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={BOUNDARY}"),
+                    );
+                    body = format!(
+                        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
+                         filename=\"f.txt\"\r\n\r\nhello\r\n--{BOUNDARY}--\r\n"
+                    );
+                }
+                for (name, value) in headers {
+                    builder = builder.header(*name, value);
+                }
+                builder.body(Body::from(body)).unwrap()
+            };
+
+            let refused = router.clone().oneshot(request(&[])).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{}", route.path);
+            let served = router.clone().oneshot(request(&auth)).await.unwrap();
+            assert_eq!(served.status(), StatusCode::OK, "{} {uri}", route.method);
+            if route.method == axum::http::Method::POST {
+                blob_id = blob_id_of(served).await;
+            }
+        }
     }
 }

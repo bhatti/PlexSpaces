@@ -88,7 +88,10 @@ async fn disabled_manager_never_checkpoints() {
 
     assert!(!manager.is_due(100));
     assert_eq!(manager.maybe_checkpoint(100, vec![1]).await.unwrap(), None);
-    assert!(storage.get_latest_checkpoint(&ctx(), "actor-1").await.is_err());
+    assert!(matches!(
+        storage.get_latest_checkpoint(&ctx(), "actor-1").await,
+        Err(JournalError::CheckpointNotFound(id)) if id == "actor-1"
+    ));
 }
 
 #[tokio::test]

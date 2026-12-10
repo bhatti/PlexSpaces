@@ -26,8 +26,9 @@
 //! ## Architecture Context
 //! This crate provides the scheduling service that runs on every node:
 //! - **gRPC Service**: SchedulingService for actor placement requests
-//! - **Background Scheduler**: Processes requests asynchronously with lease-based coordination
-//! - **State Store**: Tracks scheduling requests and status
+//! - **Background Scheduler**: Processes requests asynchronously; schedulers on several nodes
+//!   coordinate through a claim on each request in the state store, not a lock or lease
+//! - **State Store**: Tracks scheduling requests and status, and arbitrates the claims
 //! - **Node Selector**: Selects best node based on resources and labels
 //! - **Capacity Tracker**: Tracks node capacity via ObjectRegistry
 
@@ -38,8 +39,8 @@ pub mod service;
 pub mod state_store;
 pub mod task_router;
 
-pub use service::SchedulingServiceImpl;
-pub use task_router::{RoutingStrategy, TaskRouter, TaskRouterError, TaskRouterResult};
+pub use service::{internal_failure, SchedulingServiceImpl};
+pub use task_router::{RoutingStrategy, TaskDelivery, TaskRouter, TaskRouterError, TaskRouterResult};
 
 #[cfg(any(feature = "sqlite-backend", feature = "postgres-backend"))]
 pub use state_store::sql::SqliteSchedulingStateStore;
@@ -47,4 +48,6 @@ pub use state_store::sql::SqliteSchedulingStateStore;
 #[cfg(feature = "ddb-backend")]
 pub use state_store::ddb::DynamoDBSchedulingStateStore;
 
-pub use state_store::{create_state_store_from_shared_db, SchedulingStateStore};
+pub use state_store::{
+    create_state_store_from_shared_db, SchedulingStateStore, SchedulingStoreError,
+};

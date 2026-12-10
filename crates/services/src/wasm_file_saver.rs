@@ -226,6 +226,9 @@ struct SpecToml<'a> {
     // Without the declared links a restarted node would reload the app unable to use any link.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     required_service_links: Vec<ServiceLinkToml<'a>>,
+    // Without them a restarted node would confine the app to its own namespace.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    allowed_namespaces: &'a [String],
 }
 // Design decision: `spec.static_mount` is not persisted. The mount is a directory path of the
 // node that deployed the app; the API deploy stores the static files under the app directory
@@ -317,6 +320,7 @@ fn serialize_application_spec_to_toml(
                 policy_template: requirement.policy_template.as_deref(),
             })
             .collect(),
+        allowed_namespaces: &spec.allowed_namespaces,
     };
     toml::to_string(&document).map_err(|e| format!("Failed to serialize application spec: {e}"))
 }
@@ -459,7 +463,6 @@ mod tests {
 
         // Should fail gracefully when directory is empty
         let result = save_wasm_app_atomically("", "acme", "test-app", wasm_bytes, &spec, true);
-        assert!(result.is_err());
         assert!(result.unwrap_err().contains("wasm_apps_directory is empty"));
     }
 
@@ -478,7 +481,13 @@ mod tests {
                 &spec,
                 true,
             );
-            assert!(result.is_err(), "{tenant:?}/{app:?} must be refused");
+            let error = result.expect_err(&format!("{tenant:?}/{app:?} must be refused"));
+            assert!(
+                error.starts_with(&format!(
+                    "Refusing to save application '{app}' of tenant '{tenant}': "
+                )),
+                "{tenant:?}/{app:?}: {error}"
+            );
         }
         assert!(!base.exists(), "a refused save creates nothing");
     }
@@ -623,6 +632,27 @@ mod tests {
             plexspaces_node::wasm_apps_loader::parse_app_config_toml(&toml, "test-app").unwrap();
 
         assert_eq!(reparsed.required_service_links, spec.required_service_links);
+    }
+
+    #[test]
+    fn allowed_namespaces_are_persisted_and_omitted_when_empty() {
+        let spec = ApplicationSpec {
+            allowed_namespaces: vec!["shared".to_string(), "audit".to_string()],
+            supervisor: Some(SupervisorSpec::default()),
+            ..create_test_spec()
+        };
+        let document: toml::Value =
+            toml::from_str(&serialize_application_spec_to_toml("acme", &spec).unwrap()).unwrap();
+        let persisted: Vec<&str> = document["allowed_namespaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert_eq!(persisted, ["shared", "audit"]);
+
+        let unset = serialize_application_spec_to_toml("acme", &create_test_spec()).unwrap();
+        assert!(!unset.contains("allowed_namespaces"), "{unset}");
     }
 
     /// Strings that try to end their TOML value and inject keys or tables.

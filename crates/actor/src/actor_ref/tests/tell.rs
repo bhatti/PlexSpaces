@@ -64,7 +64,7 @@ async fn test_tell_sends_message_local() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     let message = create_test_message(b"hello".to_vec());
@@ -111,7 +111,7 @@ async fn test_tell_with_context_local() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     let message = create_test_message(b"hello".to_vec());
@@ -122,6 +122,59 @@ async fn test_tell_with_context_local() {
 
     let received = receiver.dequeue().await.unwrap();
     assert_eq!(received.id, format!("req-{}", message_id));
+}
+
+/// The grant of a restricted (guest) context decides before the mailbox is touched: a foreign
+/// namespace, a declared extra and a claimed sender outside the grant.
+#[tokio::test]
+async fn a_local_tell_is_refused_outside_the_grant_and_for_a_forged_sender() {
+    use crate::{ActorRefError, RequestContext};
+    let (mailbox, mut receiver) = create_test_mailbox().await;
+    let registry = create_test_registry().await;
+    // The ref lives in namespace `test`.
+    let actor_ref = ActorRef::local(
+        test_actor_id("target-actor", "node1"),
+        "t1",
+        "test",
+        mailbox,
+        registry,
+        ActorVisibility::ActorVisibilityPublic,
+    );
+    let foreign_guest = RequestContext::deployed_code("t1".to_string(), "other".to_string(), &[]);
+    let extra_guest =
+        RequestContext::deployed_code("t1".to_string(), "other".to_string(), &["test".to_string()]);
+
+    let refused = actor_ref.tell(&foreign_guest, create_test_message(b"x".to_vec())).await;
+    assert!(matches!(refused, Err(ActorRefError::NamespaceNotAllowed)), "{refused:?}");
+
+    let victim = crate::ActorId::new("victim", "worker", "secret", "node1").unwrap();
+    let forged = Message { sender_id: victim.to_string(), ..create_test_message(b"y".to_vec()) };
+    let refused = actor_ref.tell(&extra_guest, forged).await;
+    assert!(matches!(refused, Err(ActorRefError::NamespaceNotAllowed)), "{refused:?}");
+
+    actor_ref.tell(&extra_guest, create_test_message(b"z".to_vec())).await.unwrap();
+    // The first delivery is the allowed one: the refused messages never reached the mailbox.
+    assert_eq!(receiver.dequeue().await.unwrap().payload, b"z");
+}
+
+/// A remote ref refuses outside the grant before any hop (the remote path shares the check).
+#[tokio::test]
+async fn a_remote_tell_is_refused_outside_the_grant() {
+    use crate::{ActorRefError, RequestContext};
+    // A reference does not keep the registry alive, so the test does.
+    let registry = create_test_registry().await;
+    let actor_ref = ActorRef::remote(
+        test_actor_id("target-actor", "node2"),
+        "t1".to_string(),
+        "test".to_string(),
+        "node2".to_string(),
+        registry.clone(),
+        ActorVisibility::ActorVisibilityPublic,
+    );
+    let guest = RequestContext::deployed_code("t1".to_string(), "other".to_string(), &[]);
+
+    let refused = actor_ref.tell(&guest, create_test_message(b"x".to_vec())).await;
+    assert!(matches!(refused, Err(ActorRefError::NamespaceNotAllowed)), "{refused:?}");
 }
 
 /// TEST 12: tell() - remote actor (different node) using unified API
@@ -141,17 +194,24 @@ async fn test_tell_remote() {
         "test".to_string(), // tenant_id
         "test".to_string(), // namespace
         "node2".to_string(),
-        registry,
+        // A reference does not keep the registry alive, so the test does.
+        registry.clone(),
         ActorVisibility::ActorVisibilityPublic,
     );
 
     let message = create_test_message(b"remote hello".to_vec());
     // Remote tell will fail (no server), but that's expected in unit test
-    let ctx = tell_test_ctx();
+    // The caller is in the tenant of the reference, so the visibility check passes and the
+    // failure is the remote hop itself.
+    let ctx = crate::RequestContext::new_without_auth("test".to_string(), "test".to_string());
     let result = actor_ref.tell(&ctx, message.clone()).await;
-    // Should fail with connection error (no server running)
-    // The remote ActorRef tries to connect via gRPC, which fails without a server
-    assert!(result.is_err());
+    // No ActorService is wired, so the remote hop fails with the one fixed text.
+    match result {
+        Err(crate::ActorRefError::SendFailed(text)) => {
+            assert_eq!(text, "Send failed: remote node is unavailable")
+        }
+        other => panic!("expected the fixed remote-hop failure, got {other:?}"),
+    }
 }
 
 /// Helper to create test ActorContext with custom ActorService
@@ -204,7 +264,7 @@ async fn test_tell_reply_routing() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     // Send reply message with correlation_id (simulating reply from another actor)
@@ -256,7 +316,7 @@ async fn test_tell_node_id_comparison() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     let ctx = tell_test_ctx();
@@ -318,14 +378,14 @@ fn routing_series_carry_exactly_tenant_namespace_and_closed_reasons() {
             registry.clone(),
             ActorVisibility::ActorVisibilityPublic,
         );
-        remote
-            .tell(&ctx, create_test_message(b"fails".to_vec()))
-            .await
-            .unwrap_err();
-        remote
-            .ask(&ctx, create_test_message(b"unanswered".to_vec()), std::time::Duration::from_millis(1))
-            .await
-            .unwrap_err();
+        let told = remote.tell(&ctx, create_test_message(b"fails".to_vec())).await;
+        assert!(matches!(told, Err(crate::ActorRefError::SendFailed(_))), "{told:?}");
+        // An ask names the caller's namespace in its reply address, so it needs a non-empty one.
+        let ask_ctx = crate::RequestContext::new_without_auth("t1".to_string(), "test".to_string());
+        let asked = remote
+            .ask(&ask_ctx,create_test_message(b"unanswered".to_vec()), std::time::Duration::from_millis(1))
+            .await;
+        assert!(matches!(asked, Err(crate::ActorRefError::SendFailed(_))), "{asked:?}");
     });
 
     let scope = keys(&["tenant_id", "namespace"]);

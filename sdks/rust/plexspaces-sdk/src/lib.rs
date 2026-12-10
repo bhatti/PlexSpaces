@@ -158,14 +158,14 @@ pub use plexspaces_actor::actor_types::Actor;
 ///     "action": "deposit",
 ///     "amount": 100,
 /// }));
-/// let reply = actor_ref.ask(msg, Duration::from_secs(5)).await?;
+/// let reply = actor_ref.ask(&ctx, msg, Duration::from_secs(5)).await?;
 ///
 /// // For fire-and-forget
 /// let msg = new_message("cast", json!({
 ///     "action": "log_event",
 ///     "event": "user_login",
 /// }));
-/// actor_ref.tell(msg).await?;
+/// actor_ref.tell(&ctx, msg).await?;
 /// ```
 #[cfg(feature = "native")]
 pub fn new_message(invocation: &str, payload: serde_json::Value) -> Message {
@@ -186,7 +186,7 @@ pub fn new_message(invocation: &str, payload: serde_json::Value) -> Message {
 /// use plexspaces_sdk::{call_message, json};
 ///
 /// let msg = call_message(json!({ "action": "get_balance" }));
-/// let reply = actor_ref.ask(msg, Duration::from_secs(5)).await?;
+/// let reply = actor_ref.ask(&ctx, msg, Duration::from_secs(5)).await?;
 /// ```
 #[cfg(feature = "native")]
 pub fn call_message(payload: serde_json::Value) -> Message {
@@ -202,7 +202,7 @@ pub fn call_message(payload: serde_json::Value) -> Message {
 /// use plexspaces_sdk::{cast_message, json};
 ///
 /// let msg = cast_message(json!({ "event": "user_login" }));
-/// actor_ref.tell(msg).await?;
+/// actor_ref.tell(&ctx, msg).await?;
 /// ```
 #[cfg(feature = "native")]
 pub fn cast_message(payload: serde_json::Value) -> Message {
@@ -564,12 +564,13 @@ where
 ///
 /// ## Example
 /// ```ignore
-/// // Register behavior first
-/// let registry = BehaviorRegistry::new();
+/// // Register the class in the node's one behavior registry first
+/// let registry = service_locator.get_behavior_registry().await.unwrap();
 /// registry
-///     .register_simple("MyBehavior", || async { Ok(Box::new(MyActor::new()) as Box<dyn Actor>) })
-///     .await;
-/// service_locator.register_behavior_registry(Arc::new(registry)).await;
+///     .register_simple(&ctx, "my-app", "MyBehavior", || async {
+///         Ok(Box::new(MyActor::new()) as Box<dyn Actor>)
+///     })
+///     .await?;
 ///
 /// // Then spawn using behavior type name
 /// let actor_ref = spawn_with_behavior_type(
@@ -952,11 +953,17 @@ pub mod ws_thin_client;
 #[cfg(feature = "native")]
 pub use ws_thin_client::{ThinNodePingResult, WsThinClient, WsThinClientOptions};
 #[cfg(feature = "grpc")]
+pub mod grpc_client;
+#[cfg(feature = "grpc")]
+pub use grpc_client::{AuthedChannel, BearerInterceptor, GrpcClientConfig};
+#[cfg(feature = "grpc")]
 pub mod leader_worker;
 #[cfg(feature = "grpc")]
 pub mod node_client;
 #[cfg(feature = "native")]
 pub mod shard_group;
+#[cfg(feature = "native")]
+pub mod parallel;
 
 #[cfg(feature = "native")]
 pub use elastic_pool_client::ElasticPoolClient;

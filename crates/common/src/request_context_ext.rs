@@ -94,6 +94,20 @@ pub trait RequestContextExt: Sized {
     /// anything derived from a client request.
     fn system_admin() -> RequestContext;
 
+    /// The context deployed (guest) code acts under: `tenant_id`, its own `namespace`, and the
+    /// grant "own namespace plus `extra_namespaces`".
+    ///
+    /// `auth_enabled` is true whatever the node's auth mode, because the grant is the
+    /// application's declared confinement, not a caller's login. The result is neither admin
+    /// nor internal; the tenant is never part of the grant; a `"*"` or empty entry in
+    /// `extra_namespaces` is dropped, so deployed code never holds a wildcard.
+    ///
+    /// Decision: one constructor shared by every host that runs guest code, so the confinement
+    /// cannot differ per host. Rejected alternative: `new_without_auth` plus a per-registry rule
+    /// (unrestricted by construction, so a missed host is open).
+    fn deployed_code(tenant_id: String, namespace: String, extra_namespaces: &[String])
+        -> RequestContext;
+
     /// Create a `RequestContext` from what the auth layer verified (multi-tenancy entry point).
     ///
     /// `skeleton` is the proto message carrying the request's identity: its `tenant_id`,
@@ -146,6 +160,15 @@ pub trait RequestContextExt: Sized {
 
     /// Returns `true` when the internal flag is set.
     fn is_internal(&self) -> bool;
+
+    /// Returns `true` for a caller whose requests are subject to the authentication checks:
+    /// authentication is on and the context is neither admin nor internal.
+    fn is_restricted(&self) -> bool;
+
+    /// Returns `true` when authentication is on and the context is not the system scope.
+    /// Unlike [`is_restricted`](RequestContextExt::is_restricted), a tenant admin is still scoped:
+    /// it never gains another tenant's data.
+    fn is_scoped_to_tenant(&self) -> bool;
 
     /// Returns `true` for the cross-tenant system scope built by
     /// [`system_admin`](RequestContextExt::system_admin): an admin context with no tenant.
@@ -285,6 +308,23 @@ impl RequestContextExt for RequestContext {
         make_context(String::new(), String::new(), false).with_admin(true)
     }
 
+    fn deployed_code(
+        tenant_id: String,
+        namespace: String,
+        extra_namespaces: &[String],
+    ) -> RequestContext {
+        let mut ctx = make_context(tenant_id, namespace, true);
+        let own = std::iter::once(&ctx.namespace).chain(extra_namespaces);
+        let mut grant: Vec<String> = Vec::new();
+        for entry in own {
+            if !entry.is_empty() && entry != crate::NAMESPACE_WILDCARD && !grant.contains(entry) {
+                grant.push(entry.clone());
+            }
+        }
+        ctx.allowed_namespaces = grant;
+        ctx
+    }
+
     fn from_auth(
         skeleton: RequestContext,
         auth_enabled: bool,
@@ -350,6 +390,14 @@ impl RequestContextExt for RequestContext {
 
     fn is_internal(&self) -> bool {
         self.internal
+    }
+
+    fn is_restricted(&self) -> bool {
+        self.auth_enabled && !self.admin && !self.internal
+    }
+
+    fn is_scoped_to_tenant(&self) -> bool {
+        self.auth_enabled && !self.is_system_admin()
     }
 
     fn is_system_admin(&self) -> bool {
@@ -587,7 +635,7 @@ mod tests {
     #[test]
     fn test_new_auth_enabled_missing_tenant_id_includes_hint() {
         let result = RequestContext::new(String::new(), "ns".to_string(), true);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(RequestContextError::MissingTenantId)));
         let err = result.unwrap_err();
         assert!(
             err.to_string().contains("PLEXSPACES_DISABLE_AUTH"),
@@ -954,6 +1002,64 @@ mod tests {
         assert!(t2.derive_in_namespace("a").is_ok());
         assert!(is_denied(&t2.derive_in_namespace("b")));
         assert!(!t2.derive_in_namespace("a").unwrap().admin);
+    }
+
+    #[test]
+    fn deployed_code_context_covers_own_and_extra_namespaces_only() {
+        let ctx = RequestContext::deployed_code("t1".into(), "own".into(), &list(&["extra"]));
+        assert_eq!((ctx.tenant_id(), ctx.namespace()), ("t1", "own"));
+        assert!(ctx.authorize_namespace("own").is_ok());
+        assert!(ctx.authorize_namespace("extra").is_ok());
+        assert!(is_denied(&ctx.authorize_namespace("other")));
+        assert!(is_denied(&ctx.authorize_namespace("")));
+        assert!(ctx.derive_in_namespace("extra").is_ok());
+        assert!(is_denied(&ctx.derive_in_namespace("other")));
+    }
+
+    #[test]
+    fn deployed_code_context_is_an_authenticated_non_admin_scoped_to_its_namespace() {
+        let ctx = RequestContext::deployed_code("t1".into(), "own".into(), &[]);
+        assert!(ctx.auth_enabled);
+        assert!(!ctx.is_admin() && !ctx.is_internal() && !ctx.is_system_admin());
+        assert_eq!(ctx.allowed_namespaces, list(&["own"]));
+    }
+
+    #[test]
+    fn a_tenant_admin_is_scoped_to_its_tenant_but_not_restricted() {
+        let tenant_admin = RequestContext::deployed_code("t1".into(), "own".into(), &[]).with_admin(true);
+        assert!(!tenant_admin.is_restricted());
+        assert!(tenant_admin.is_scoped_to_tenant());
+        let system = RequestContext::system_admin();
+        assert!(!system.is_restricted() && !system.is_scoped_to_tenant());
+        let mut system_with_auth = system;
+        system_with_auth.auth_enabled = true;
+        assert!(!system_with_auth.is_scoped_to_tenant());
+        let plain = RequestContext::deployed_code("t1".into(), "own".into(), &[]);
+        assert!(plain.is_restricted() && plain.is_scoped_to_tenant());
+        let no_auth = RequestContext::new_without_auth("t1".into(), "ns".into());
+        assert!(!no_auth.is_restricted() && !no_auth.is_scoped_to_tenant());
+    }
+
+    #[test]
+    fn only_an_authenticated_non_admin_non_internal_caller_is_restricted() {
+        let deployed = RequestContext::deployed_code("t1".into(), "own".into(), &[]);
+        assert!(deployed.is_restricted());
+        assert!(!RequestContext::new_without_auth("t1".into(), "ns".into()).is_restricted());
+        assert!(!RequestContext::system_admin().is_restricted());
+        assert!(!deployed.clone().with_admin(true).is_restricted());
+        let mut internal = deployed;
+        internal.internal = true;
+        assert!(!internal.is_restricted());
+    }
+
+    #[test]
+    fn deployed_code_context_never_holds_a_wildcard_or_empty_entry() {
+        let ctx = RequestContext::deployed_code("t1".into(), "own".into(), &list(&["*", "", "own"]));
+        assert_eq!(ctx.allowed_namespaces, list(&["own"]));
+        assert!(is_denied(&ctx.authorize_namespace("anything")));
+        let no_own = RequestContext::deployed_code("t1".into(), String::new(), &list(&["x"]));
+        assert_eq!(no_own.allowed_namespaces, list(&["x"]));
+        assert!(is_denied(&no_own.authorize_namespace("")));
     }
 
     #[test]

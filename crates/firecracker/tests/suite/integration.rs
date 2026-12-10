@@ -387,7 +387,6 @@ async fn test_vm_invalid_config_validation() {
     };
 
     let result = FirecrackerVm::create(config).await;
-    assert!(result.is_err());
     assert!(matches!(
         result.unwrap_err(),
         plexspaces_firecracker::FirecrackerError::ConfigurationError(_)
@@ -401,7 +400,10 @@ async fn test_vm_invalid_config_validation() {
     };
 
     let result = FirecrackerVm::create(config).await;
-    assert!(result.is_err());
+    assert!(matches!(
+        result.unwrap_err(),
+        plexspaces_firecracker::FirecrackerError::ConfigurationError(_)
+    ));
 }
 
 /// Test: Boot fails if Firecracker not started
@@ -421,7 +423,10 @@ async fn test_vm_boot_requires_ready_state() {
 
     // Try to boot without starting Firecracker
     let result = vm.boot().await;
-    assert!(result.is_err());
+    assert!(matches!(
+        result.unwrap_err(),
+        plexspaces_firecracker::FirecrackerError::VmOperationFailed(_)
+    ));
 }
 
 // ============================================================================

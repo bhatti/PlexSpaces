@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
-use plexspaces_actor::{InitializableServiceLocator, NodeConnectivity, RequestContext};
+use plexspaces_actor::{NodeConnectivity, RequestContext};
 use plexspaces_common::RequestContextExt;
 use plexspaces_proto::node::v1::node_service_server::NodeService as NodeServiceTrait;
 use plexspaces_proto::node::v1::{
@@ -34,23 +34,25 @@ use std::collections::HashMap;
 use super::NodeServiceImpl;
 use crate::node_address::{dialable_node_address, node_addresses_equivalent};
 
-/// The node-wide samplers a test node service is given.
-pub(crate) fn test_samplers() -> (
-    Arc<crate::host_metrics::HostMetricsSampler>,
-    Arc<std::sync::Mutex<plexspaces_actor::ProcessResourceSampler>>,
-) {
-    (
-        Arc::new(crate::host_metrics::HostMetricsSampler::new()),
-        Arc::new(std::sync::Mutex::new(
-            plexspaces_actor::ProcessResourceSampler::new().expect("current process"),
-        )),
-    )
-}
+pub(crate) use crate::host_metrics::test_samplers;
 
 /// A node service started now, with its own samplers.
 pub(crate) fn new_service(
     service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
     node_id: String,
+) -> NodeServiceImpl {
+    new_service_over(
+        service_locator,
+        node_id,
+        Arc::new(plexspaces_actor::FixedMetricsText("")),
+    )
+}
+
+/// A node service reading its operational counters from `metrics`.
+fn new_service_over(
+    service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
+    node_id: String,
+    metrics: Arc<dyn plexspaces_actor::MetricsServiceAccess>,
 ) -> NodeServiceImpl {
     let (host_metrics, process_sampler) = test_samplers();
     NodeServiceImpl::new(
@@ -59,6 +61,7 @@ pub(crate) fn new_service(
         tokio::time::Instant::now(),
         host_metrics,
         process_sampler,
+        metrics,
     )
 }
 
@@ -76,6 +79,7 @@ fn new_service_with_spec(
         tokio::time::Instant::now(),
         host_metrics,
         process_sampler,
+        Arc::new(plexspaces_actor::FixedMetricsText("")),
     )
 }
 
@@ -143,13 +147,9 @@ fn new_service_with_spec(
     async fn test_node_service_increment_metrics() {
         let h = crate::metrics_service::install_metrics_recorder(&Default::default());
         let service_locator = Arc::new(crate::service_locator::ServiceLocatorImpl::new());
-        service_locator
-            .register_metrics_prometheus_renderer(Arc::new(
-                crate::metrics_service::PrometheusHandleRenderer::new(h),
-            ))
-            .await;
         let node_id = format!("test-node-inc-metrics-{}", ulid::Ulid::new());
-        let service = new_service(service_locator, node_id);
+        let metrics = Arc::new(crate::metrics_service::MetricsServiceImpl::new(h));
+        let service = new_service_over(service_locator, node_id, metrics);
 
         service.increment_messages_routed();
         service.increment_messages_routed();
@@ -201,6 +201,7 @@ fn new_service_with_spec(
             started_at,
             sampler,
             process_sampler,
+            Arc::new(plexspaces_actor::FixedMetricsText("")),
         );
 
         let metrics = service.get_metrics_internal().await;
@@ -230,13 +231,9 @@ fn new_service_with_spec(
     async fn test_get_metrics_internal() {
         let h = crate::metrics_service::install_metrics_recorder(&Default::default());
         let service_locator = Arc::new(crate::service_locator::ServiceLocatorImpl::new());
-        service_locator
-            .register_metrics_prometheus_renderer(Arc::new(
-                crate::metrics_service::PrometheusHandleRenderer::new(h),
-            ))
-            .await;
         let node_id = format!("test-node-get-metrics-{}", ulid::Ulid::new());
-        let service = new_service(service_locator, node_id.clone());
+        let metrics = Arc::new(crate::metrics_service::MetricsServiceImpl::new(h));
+        let service = new_service_over(service_locator, node_id.clone(), metrics);
 
         service.increment_messages_routed();
         service.increment_local_deliveries();
@@ -352,7 +349,6 @@ fn new_service_with_spec(
 
         let result = service.connect_nodes(request).await;
 
-        assert!(result.is_err());
         let status = result.unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert!(status.message().contains("At least one node address"));
@@ -380,7 +376,6 @@ fn new_service_with_spec(
         let result = service.connect_nodes(request).await;
 
         // Should fail because NodeRegistry is not available
-        assert!(result.is_err());
         let status = result.unwrap_err();
         assert_eq!(status.code(), tonic::Code::Internal);
         assert!(status.message().contains("NodeRegistry not available"));
@@ -400,7 +395,7 @@ fn new_service_with_spec(
 
     /// Helper to create a test NodeRegistry with SQLite backend
     async fn create_test_node_registry(node_id: &str) -> Arc<crate::node_registry::NodeRegistry> {
-        use crate::node_registry::{NodeRegistry, NodeRegistryConfig};
+        use crate::node_registry::{NodeRegistry, NodeRegistryRuntimeConfig};
         use plexspaces_actor::ObjectRegistry as ObjectRegistryTrait;
 
         let object_repo = Arc::new(
@@ -411,10 +406,10 @@ fn new_service_with_spec(
         let object_registry: Arc<dyn ObjectRegistryTrait> =
             Arc::new(ObjectRegistryImpl::new(object_repo));
 
-        let config = NodeRegistryConfig {
+        let config = NodeRegistryRuntimeConfig {
             cache_ttl: std::time::Duration::from_secs(60),
             gossip_enabled: false,
-            ..NodeRegistryConfig::default()
+            ..NodeRegistryRuntimeConfig::default()
         };
         Arc::new(NodeRegistry::new(
             object_registry,
@@ -485,19 +480,6 @@ fn new_service_with_spec(
         {
             Err("not scripted".into())
         }
-
-        async fn sync_membership(
-            &self,
-            _node_id: &str,
-            _address: &str,
-            _request: plexspaces_proto::node::v1::SyncMembershipRequest,
-            _timeout: std::time::Duration,
-        ) -> Result<
-            plexspaces_proto::node::v1::SyncMembershipResponse,
-            Box<dyn std::error::Error + Send + Sync>,
-        > {
-            Err("not scripted".into())
-        }
     }
 
     /// Gives the locator a transport that answers every ping.
@@ -519,8 +501,24 @@ fn new_service_with_spec(
             in_flight: Default::default(),
             max_in_flight: Default::default(),
         });
-        service_locator.register_node_transport_client(transport.clone()).await;
+        clients_for(service_locator).await.register_node_transport_client(transport.clone()).await;
         transport
+    }
+
+    /// Gives `service_locator` a `ClientsManager` over its node registry (an in-memory object
+    /// registry and a fresh connection manager back the parts the test does not exercise).
+    async fn clients_for(
+        service_locator: &Arc<crate::service_locator::ServiceLocatorImpl>,
+    ) -> Arc<plexspaces_actor::ClientsManager> {
+        use plexspaces_actor::ServiceLocator as _;
+        let nodes = service_locator.get_node_registry().await.expect("node registry registered");
+        let clients = Arc::new(plexspaces_actor::ClientsManager::new(
+            plexspaces_actor::in_memory_object_registry().await,
+            nodes,
+            Arc::new(plexspaces_actor::GrpcConnectionManager::new(None)),
+        ));
+        service_locator.register_clients_manager(clients.clone()).await;
+        clients
     }
 
     #[tokio::test]
@@ -590,7 +588,6 @@ fn new_service_with_spec(
 
         let result = service.disconnect_nodes(request).await;
 
-        assert!(result.is_err());
         let status = result.unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert!(status.message().contains("At least one node_id"));
@@ -612,7 +609,6 @@ fn new_service_with_spec(
 
         let result = service.disconnect_nodes(request).await;
 
-        assert!(result.is_err());
         let status = result.unwrap_err();
         assert_eq!(status.code(), tonic::Code::Internal);
         assert!(status.message().contains("NodeRegistry not available"));
@@ -721,7 +717,8 @@ fn new_service_with_spec(
         service_locator
             .register_grpc_connection_manager(connections.clone())
             .await;
-        service_locator
+        clients_for(&service_locator)
+            .await
             .register_node_transport_client(Arc::new(plexspaces_actor::GrpcNodeTransportClient::new(
                 connections,
             )))
@@ -898,7 +895,6 @@ fn new_service_with_spec(
 
     #[tokio::test]
     async fn test_notify_disconnect_unreachable() {
-        use plexspaces_actor::InitializableServiceLocator;
         let service_locator = Arc::new(crate::service_locator::ServiceLocatorImpl::new());
         service_locator
             .register_grpc_connection_manager(Arc::new(
@@ -910,7 +906,7 @@ fn new_service_with_spec(
         // Port 1 refuses connections, so the ping fails without waiting for a timeout.
         let result = service.notify_disconnect("peer", "127.0.0.1:1").await;
 
-        assert!(result.is_err());
+        assert!(result.unwrap_err().starts_with("Notification failed: "));
     }
 
     // ============================================================================
@@ -919,12 +915,13 @@ fn new_service_with_spec(
 
     #[test]
     fn test_looks_like_address() {
-        assert!(NodeServiceImpl::looks_like_address("localhost:8091"));
-        assert!(NodeServiceImpl::looks_like_address("192.168.1.1:8000"));
-        assert!(NodeServiceImpl::looks_like_address("http://host:80"));
-        assert!(NodeServiceImpl::looks_like_address("https://host:443"));
-        assert!(!NodeServiceImpl::looks_like_address("node-1"));
-        assert!(!NodeServiceImpl::looks_like_address("my-node"));
+        use plexspaces_actor::looks_like_node_address as looks_like_address;
+        assert!(looks_like_address("localhost:8091"));
+        assert!(looks_like_address("192.168.1.1:8000"));
+        assert!(looks_like_address("http://host:80"));
+        assert!(looks_like_address("https://host:443"));
+        assert!(!looks_like_address("node-1"));
+        assert!(!looks_like_address("my-node"));
     }
 
     #[tokio::test]

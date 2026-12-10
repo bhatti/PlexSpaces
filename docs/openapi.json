@@ -24,6 +24,9 @@
       "name": "WasmRuntimeService"
     },
     {
+      "name": "ApplicationDeployService"
+    },
+    {
       "name": "ApplicationService"
     },
     {
@@ -31,6 +34,9 @@
     },
     {
       "name": "ServiceLinkService"
+    },
+    {
+      "name": "PoolService"
     },
     {
       "name": "BlobService"
@@ -67,9 +73,6 @@
     },
     {
       "name": "TimerService"
-    },
-    {
-      "name": "PoolService"
     },
     {
       "name": "ProcessGroupService",
@@ -134,7 +137,7 @@
           },
           {
             "name": "pageRequest.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -1153,7 +1156,7 @@
           }
         ],
         "tags": [
-          "ApplicationService"
+          "ApplicationDeployService"
         ]
       }
     },
@@ -1283,7 +1286,7 @@
           },
           {
             "name": "page.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -1350,7 +1353,7 @@
           },
           {
             "name": "page.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -1486,7 +1489,7 @@
           },
           {
             "name": "page.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -1702,7 +1705,7 @@
           },
           {
             "name": "page.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -2022,7 +2025,7 @@
           },
           {
             "name": "page.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -2125,7 +2128,7 @@
           },
           {
             "name": "page.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -2254,7 +2257,7 @@
           },
           {
             "name": "page.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -2396,7 +2399,7 @@
           },
           {
             "name": "page.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -2652,7 +2655,7 @@
           },
           {
             "name": "page.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -2762,7 +2765,7 @@
           },
           {
             "name": "page.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -4562,40 +4565,6 @@
         ]
       }
     },
-    "/api/v1/nodes:sync": {
-      "post": {
-        "summary": "Sync membership state",
-        "description": "Full membership state sync for anti-entropy",
-        "operationId": "SyncMembership",
-        "responses": {
-          "200": {
-            "description": "A successful response.",
-            "schema": {
-              "$ref": "#/definitions/SyncMembershipResponse"
-            }
-          },
-          "default": {
-            "description": "An unexpected error response.",
-            "schema": {
-              "$ref": "#/definitions/Status"
-            }
-          }
-        },
-        "parameters": [
-          {
-            "name": "body",
-            "in": "body",
-            "required": true,
-            "schema": {
-              "$ref": "#/definitions/SyncMembershipRequest"
-            }
-          }
-        ],
-        "tags": [
-          "NodeService"
-        ]
-      }
-    },
     "/api/v1/pools": {
       "post": {
         "summary": "Create a new pool",
@@ -4715,7 +4684,7 @@
           },
           {
             "name": "interval",
-            "description": "Update frequency",
+            "description": "Sampling period; clamped to 1 s..1 h, default 5 s. The stream sends one sample at once and\nends with the pool.",
             "in": "query",
             "required": false,
             "type": "string"
@@ -4843,7 +4812,7 @@
     },
     "/api/v1/pools/{poolName}:drain": {
       "post": {
-        "summary": "Drain pool (stop accepting new checkouts)",
+        "summary": "Drain pool: refuse new checkouts and wait for every worker to be checked in. A drain that\ntimes out fails with DEADLINE_EXCEEDED (the pool keeps refusing checkouts); `drained` is\ntrue on success.",
         "operationId": "Drain",
         "responses": {
           "200": {
@@ -6152,7 +6121,7 @@
           },
           {
             "name": "page.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -6313,7 +6282,7 @@
           },
           {
             "name": "page.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -6781,7 +6750,7 @@
     "/api/v1/shard-groups/{groupId}:send": {
       "post": {
         "summary": "Send To Shard",
-        "description": "Route a message to a shard selected by partition key",
+        "description": "Route a message to a shard selected by partition key or load balancing strategy",
         "operationId": "SendToShard",
         "responses": {
           "200": {
@@ -6860,7 +6829,7 @@
           },
           {
             "name": "pageRequest.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -7343,7 +7312,7 @@
           },
           {
             "name": "pageRequest.limit",
-            "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000.",
+            "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT.",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -8798,6 +8767,76 @@
         ]
       }
     },
+    "/plexspaces.actor.v1.ActorService/PeerLinkActor": {
+      "post": {
+        "summary": "Peer Link Actor",
+        "description": "Internal: record the local half of a link set up by a peer node",
+        "operationId": "PeerLinkActor",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/LinkActorResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/Status"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "description": "Request to link two actors for cascading failures",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/LinkActorRequest"
+            }
+          }
+        ],
+        "tags": [
+          "Supervision"
+        ]
+      }
+    },
+    "/plexspaces.actor.v1.ActorService/PeerUnlinkActor": {
+      "post": {
+        "summary": "Peer Unlink Actor",
+        "description": "Internal: remove the local half of a link removed by a peer node",
+        "operationId": "PeerUnlinkActor",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/UnlinkActorResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/Status"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "description": "Request to unlink two actors",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/UnlinkActorRequest"
+            }
+          }
+        ],
+        "tags": [
+          "Supervision"
+        ]
+      }
+    },
     "/plexspaces.actor.v1.ActorService/StreamMessages": {
       "post": {
         "summary": "Stream Messages",
@@ -10156,6 +10195,25 @@
         "targetNode"
       ]
     },
+    "ActorQuota": {
+      "type": "object",
+      "properties": {
+        "defaultMaxActors": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Cap of every tenant without an override."
+        },
+        "tenantOverrides": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "description": "Cap per tenant id; replaces the default for that tenant."
+        }
+      },
+      "description": "Per-tenant cap on the actors registered on one node (running and passivated virtual actors).\nA spawn or shard-group creation over the cap is refused with RESOURCE_EXHAUSTED; there is no\n\"unlimited\": every value must be positive."
+    },
     "ActorResourceRequirements": {
       "type": "object",
       "properties": {
@@ -10557,6 +10615,25 @@
       },
       "title": "Application metrics"
     },
+    "ApplicationRestartPolicy": {
+      "type": "object",
+      "properties": {
+        "maxRestarts": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Restarts allowed within `window`. 0 means never restart."
+        },
+        "window": {
+          "type": "string",
+          "description": "Sliding window the restarts are counted in. Unset or 0 means 60 s; at most 3600 s."
+        },
+        "backoff": {
+          "type": "string",
+          "description": "Wait between the stop and the start. Unset or 0 means 1 s; at most 3600 s."
+        }
+      },
+      "description": "Restart budget of one application: the node stops the application (and the applications\nrunning on it) and starts them again, at most `max_restarts` times within `window`; the\nfailure after that leaves it failed. Declarative like a Kubernetes restart policy: the tree's\nown restart budgets handle single child crashes, this handles the loss of the whole tree."
+    },
     "ApplicationRuntimeState": {
       "type": "object",
       "properties": {
@@ -10686,6 +10763,17 @@
         "startTimeout": {
           "type": "string",
           "description": "Limit for ONE start of this application (its `start()` returning). Unset or 0 means the\nmanager's default (60 s). Positive values up to 3600 s are accepted; a negative or larger\nvalue is rejected when the application is registered. When it is exceeded the start is\nabandoned, the application is stopped best-effort and marked failed. Applies to every\nstart: a plain start, a dependency started for another application, and a restart."
+        },
+        "allowedNamespaces": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra namespaces of the application's tenant that its code may address (own namespace is always allowed); explicit names only."
+        },
+        "restartPolicy": {
+          "$ref": "#/definitions/ApplicationRestartPolicy",
+          "description": "What the node does when the supervision tree of this running application loses a child for\ngood (a restart budget of the tree is spent or a replacement cannot start). Unset: the\napplication is marked failed and stays so until it is redeployed."
         }
       },
       "description": "## Purpose\nComplete definition of a PlexSpaces application. Analogous to\nErlang .app files, defines metadata, dependencies, supervision tree,\nand deployment configuration (enabled, auto_start, shutdown settings).\n\n## Why This Exists\n- Reusable components with clear boundaries\n- Dependency management (start in correct order)\n- Declarative supervision tree\n- Supports both library and active applications\n\n## Configuration keys\nThe release YAML (`applications:` entries) reads name, version, description, enabled,\nauto_start, dependencies, start_timeout_seconds, shutdown_timeout_seconds and\nrequired_service_links. A WASM application's `app-config.toml` reads these top-level keys\nand rejects any other key (docs/wasm-deployment.md lists every key of every table):\n```toml\nversion = \"1.0.0\"\ndescription = \"Chat rooms\"\nseed_nodes = [\"host:8000\"]\ndependencies = [\"database\"]   # registered applications of the same tenant, not libraries\nstart_timeout_seconds = 120   # limit for one start; unset or 0 means the default\nshutdown_timeout_seconds = 30 # own limit for stopping at node shutdown\nenv = { LOG = \"debug\" }\n```\nplus the `[supervisor]`, `[static]` and `[[required_service_links]]` tables. A `tenant_id`\nkey is only valid in an apps-directory file (the directory loader's tenant check); API\ndeploys take the tenant from the token and reject the key.",
@@ -11610,7 +11698,7 @@
         },
         "healthy": {
           "type": "boolean",
-          "title": "Optional: actor health status"
+          "description": "Health of the worker as the holder saw it. Must be set explicitly: an unset (false) value\nreports the worker unhealthy and the pool replaces it."
         }
       },
       "title": "Checkin request"
@@ -12128,11 +12216,8 @@
           "title": "Token metadata (without the secret)"
         },
         "token": {
-          "$ref": "#/definitions/ApiToken"
-        },
-        "plaintext": {
-          "type": "string",
-          "description": "The plaintext token (psx_\u003csecret\u003e). Shown ONCE — store it now."
+          "$ref": "#/definitions/ApiToken",
+          "description": "The revocable row. Its `token_id` becomes the `jti` of the signed JWT, which only the HTTP\nroute (the node holds the signing key) returns."
         }
       }
     },
@@ -12699,6 +12784,16 @@
       "description": "## Purpose\nExtends HealthCheck to include dependency checks for detailed diagnostics.",
       "title": "Health check result with dependency breakdown"
     },
+    "DirectorySecrets": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute path of the mounted directory."
+        }
+      },
+      "description": "Directory-mounted secrets."
+    },
     "DisableTracingRequest": {
       "type": "object",
       "properties": {
@@ -13016,6 +13111,16 @@
           "type": "string"
         }
       }
+    },
+    "EnvSecrets": {
+      "type": "object",
+      "properties": {
+        "prefix": {
+          "type": "string",
+          "description": "Variable-name prefix. Default \"PLEXSPACES_SECRET_\"."
+        }
+      },
+      "description": "Environment-variable secrets."
     },
     "ErrorType": {
       "type": "string",
@@ -14079,20 +14184,16 @@
         "maxConnections": {
           "type": "integer",
           "format": "int64",
-          "title": "Maximum concurrent connections"
+          "description": "Maximum concurrent connections on the node's HTTP/gRPC port and its blob REST port (each\nlistener counts its own). At the limit the node stops accepting until one closes, so\nfurther clients wait in the kernel backlog instead of exhausting descriptors. 0 means the\ndefault (10000)."
         },
         "keepaliveIntervalSeconds": {
           "type": "string",
           "format": "uint64",
-          "title": "Keepalive interval (seconds)"
+          "description": "HTTP/2 keepalive: the server pings a connection that is silent this long and closes it\nwhen the ping is not answered within 20 s, so a client that goes silent cannot hold a\nconnection forever. 0 means the default (30)."
         },
-        "middleware": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "$ref": "#/definitions/node.v1.MiddlewareConfig"
-          },
-          "title": "Middleware stack (order matters!)"
+        "rateLimit": {
+          "$ref": "#/definitions/GrpcRateLimitConfig",
+          "description": "Per-tenant limit on user gRPC calls. Unset means no limit."
         },
         "compression": {
           "$ref": "#/definitions/GrpcCompressionConfig",
@@ -14104,9 +14205,65 @@
             "type": "string"
           },
           "description": "Browser origins (for example \"https://console.example.com\") allowed to call the node's\nHTTP and gRPC-Web endpoints cross-origin. Empty (the default) sends no CORS headers, so\nbrowsers only allow same-origin pages. The single entry \"*\" allows any origin and is\nmeant for local development only. Native gRPC clients are not subject to CORS."
+        },
+        "tracing": {
+          "$ref": "#/definitions/GrpcTracingConfig",
+          "description": "Distributed tracing of node gRPC (OTLP export). Unset means no tracing."
+        },
+        "servedHosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Host names (the `Host` header, with a port when it is not the default) this node is\nreached under, for example \"node1.example.com:8000\". A browser WebSocket whose Origin has\nthe same authority as its Host is accepted only when that Host is listed here (or is a\nloopback address on a loopback bind); any other Origin must be in `cors_allowed_origins`.\nEmpty means loopback only. This closes DNS rebinding: an attacker page sends its own\nname as both Origin and Host."
+        },
+        "tcpBacklog": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Listen backlog of the TCP socket. 0 means the default (1024)."
         }
       },
       "title": "gRPC server configuration"
+    },
+    "GrpcRateLimitConfig": {
+      "type": "object",
+      "properties": {
+        "requestsPerSecond": {
+          "type": "number",
+          "format": "double",
+          "description": "Sustained calls per second per tenant. Must be greater than 0."
+        },
+        "burst": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Bucket size: calls a tenant may make at once after an idle period. Must be at least 1."
+        },
+        "maxTenants": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Tenants tracked at once; the least recently used bucket is dropped beyond that (the tenant\nthen restarts with a full bucket). 0 means 10000."
+        }
+      },
+      "description": "Per-tenant rate limit of user gRPC calls (token bucket).\n\n## Design\n- Keyed by the VERIFIED tenant of the call: the layer runs after authentication, so a caller\n  cannot choose its bucket. Calls of peer nodes are never limited (they carry cluster work).\n  With authentication off there is no tenant and every caller shares one bucket.\n- A refused call fails with RESOURCE_EXHAUSTED and `grpc-retry-pushback-ms`.\n- Node-local: a cluster of N nodes admits up to N times the rate. A distributed limit needs a\n  shared store and is not provided."
+    },
+    "GrpcTracingConfig": {
+      "type": "object",
+      "properties": {
+        "otlpEndpoint": {
+          "type": "string",
+          "description": "OTLP/gRPC collector endpoint (for example \"http://otel-collector:4317\"). Required."
+        },
+        "serviceName": {
+          "type": "string",
+          "description": "`service.name` of the exported spans. Empty means \"plexspaces-node\"."
+        },
+        "samplingRate": {
+          "type": "number",
+          "format": "double",
+          "description": "Fraction (0.0 to 1.0) of calls without a sampled caller trace that start a new trace; a\ncall whose caller already sampled the trace always continues it."
+        }
+      },
+      "description": "Distributed tracing of node gRPC through OpenTelemetry.\n\n## Design\n- One server span per call, a child of the caller's W3C `traceparent` when present, and the\n  node injects `traceparent` into its own node-to-node calls, so one trace spans the cluster.\n- Spans are exported over OTLP/gRPC."
     },
     "HalfOpenConfig": {
       "type": "object",
@@ -14311,6 +14468,16 @@
         }
       },
       "title": "In-memory channel configuration"
+    },
+    "InboundTlsMode": {
+      "type": "string",
+      "enum": [
+        "INBOUND_TLS_MODE_OFF",
+        "INBOUND_TLS_MODE_TLS",
+        "INBOUND_TLS_MODE_MTLS"
+      ],
+      "default": "INBOUND_TLS_MODE_OFF",
+      "description": "How the node's listeners treat TLS.\n\n - INBOUND_TLS_MODE_OFF: Plain TCP.\n - INBOUND_TLS_MODE_TLS: TLS with the server certificate only: browsers and clients without certificates connect.\n - INBOUND_TLS_MODE_MTLS: Mutual TLS: a client must present a certificate signed by `ca_certificate_path`."
     },
     "IncrementRequest": {
       "type": "object",
@@ -14621,6 +14788,26 @@
         "linkedActorId"
       ]
     },
+    "LinkActorRequest": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "actorId": {
+          "type": "string"
+        },
+        "linkedActorId": {
+          "type": "string"
+        }
+      },
+      "description": "Request to link two actors for cascading failures",
+      "title": "Link Actor Request",
+      "required": [
+        "actorId",
+        "linkedActorId"
+      ]
+    },
     "LinkActorResponse": {
       "type": "object",
       "properties": {
@@ -14746,7 +14933,7 @@
         "totalCount": {
           "type": "integer",
           "format": "int32",
-          "title": "Total count (if available)"
+          "description": "Number of entries in THIS page (not a count across pages; use next_page_token to continue)."
         }
       },
       "title": "ListConnectedNodes response"
@@ -14844,7 +15031,8 @@
         },
         "totalCount": {
           "type": "integer",
-          "format": "int32"
+          "format": "int32",
+          "description": "Number of entries in THIS page (not a count across pages; use next_page_token to continue)."
         }
       },
       "title": "ListNodeApplications response"
@@ -15092,7 +15280,7 @@
           "format": "date-time"
         },
         "level": {
-          "$ref": "#/definitions/system.v1.LogLevel"
+          "$ref": "#/definitions/LogLevel"
         },
         "component": {
           "type": "string"
@@ -15113,6 +15301,19 @@
       },
       "description": "A log entry from the system",
       "title": "Log Entry"
+    },
+    "LogLevel": {
+      "type": "string",
+      "enum": [
+        "LOG_LEVEL_UNSPECIFIED",
+        "LOG_LEVEL_TRACE",
+        "LOG_LEVEL_DEBUG",
+        "LOG_LEVEL_INFO",
+        "LOG_LEVEL_WARN",
+        "LOG_LEVEL_ERROR",
+        "LOG_LEVEL_FATAL"
+      ],
+      "default": "LOG_LEVEL_UNSPECIFIED"
     },
     "LookupResponse": {
       "type": "object",
@@ -15537,7 +15738,7 @@
           "title": "Metric name (e.g., \"plexspaces_actor_spawn_total\")"
         },
         "type": {
-          "$ref": "#/definitions/metrics.v1.MetricType",
+          "$ref": "#/definitions/MetricType",
           "title": "Metric type"
         },
         "help": {
@@ -15567,6 +15768,19 @@
         "type",
         "help"
       ]
+    },
+    "MetricType": {
+      "type": "string",
+      "enum": [
+        "METRIC_TYPE_UNSPECIFIED",
+        "METRIC_TYPE_COUNTER",
+        "METRIC_TYPE_GAUGE",
+        "METRIC_TYPE_HISTOGRAM",
+        "METRIC_TYPE_SUMMARY"
+      ],
+      "default": "METRIC_TYPE_UNSPECIFIED",
+      "description": "- METRIC_TYPE_COUNTER: Monotonically increasing value\n - METRIC_TYPE_GAUGE: Can go up and down\n - METRIC_TYPE_HISTOGRAM: Distribution of values\n - METRIC_TYPE_SUMMARY: Similar to histogram but with quantiles",
+      "title": "Metric type enumeration"
     },
     "MetricsConfig": {
       "type": "object",
@@ -15651,7 +15865,7 @@
         },
         "certificateRotationInterval": {
           "type": "string",
-          "title": "Certificate rotation interval"
+          "description": "How often the node's listeners re-read the certificate, key, CA and CRL files and swap in\nchanged ones (renewals need no restart). A new set that fails to load is refused and the old\none keeps serving. Unset or zero: 60 s. Only used with `inbound_tls_mode` TLS or MTLS."
         },
         "trustedServices": {
           "type": "array",
@@ -15659,6 +15873,17 @@
             "type": "string"
           },
           "title": "Trusted service IDs (for service-to-service auth)"
+        },
+        "inboundTlsMode": {
+          "$ref": "#/definitions/InboundTlsMode",
+          "description": "Whether the node's own listeners (the HTTP/gRPC port and the blob REST port) terminate TLS,\nwith the certificate and key above. OFF (the default) keeps plain TCP: TLS is then the job of\na proxy in front of the node."
+        },
+        "crlPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "PEM certificate revocation lists (one or more files) the mutual-TLS client verifier checks:\na client certificate listed in one is refused, a certificate whose issuer has no CRL here is\nrefused too (unknown status is denied). Only the client certificate is checked, not the CA\nchain above it. A file without a PEM CRL, or a CRL past its nextUpdate, refuses the set (a\nstartup fails, a reload keeps the previous set). Reloaded with the certificate. Only valid\nwith `inbound_tls_mode` MTLS; with TLS the node refuses to start."
         }
       },
       "description": "Configuration for mutual TLS authentication",
@@ -16119,6 +16344,28 @@
           "type": "integer",
           "format": "int64",
           "description": "Port for blob HTTP: the PlexSpaces blob REST API (non-embedded) or the\nembedded rustfs S3-compatible subprocess (when backend = \"embedded\").\n\nSet to 0 (default) to derive automatically as listen_addr port + 100.\nExample: if listen_addr is \"0.0.0.0:8000\", blob_http_port defaults to 8100."
+        },
+        "maxThinSessionsPerTenant": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Maximum concurrent /ws (thin node) sessions one tenant may hold on this node.\n0 = default (256). A further upgrade is refused so one tenant cannot fill the node table."
+        },
+        "maxThinSessions": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Maximum concurrent /ws (thin node) sessions on this node across all tenants.\n0 = default (4096)."
+        },
+        "actorQuota": {
+          "$ref": "#/definitions/ActorQuota",
+          "description": "Per-tenant limit on registered actors on this node. Absent = built-in finite default."
+        },
+        "supervisionLimits": {
+          "$ref": "#/definitions/SupervisionLimits",
+          "description": "Bounds on the shape of a supervision tree a deploy may declare. Absent = built-in defaults."
+        },
+        "schedulingLimits": {
+          "$ref": "#/definitions/SchedulingLimits",
+          "description": "Bounds of the scheduler's work per sweep. Absent = built-in defaults."
         }
       },
       "description": "## Purpose\nDefines node identity, cluster membership, and runtime operational settings.",
@@ -16423,7 +16670,7 @@
           "format": "int64",
           "default": "30",
           "description": "DB sync interval in seconds",
-          "title": "Anti-entropy sync interval in seconds",
+          "title": "Database sync interval in seconds",
           "maximum": 600,
           "minimum": 5
         },
@@ -16631,6 +16878,10 @@
           "format": "int64",
           "description": "Current consecutive heartbeat failure count (managed by registry, not client).",
           "readOnly": true
+        },
+        "ownerNodeId": {
+          "type": "string",
+          "description": "Full node that holds the live session behind this row (set for thin-node rows,\nwhose `node_id` is a server-assigned `thin:{tenant}:{id}`). A startup sweep removes\nrows whose owner is this node (restart) or is no longer a live node (crash)."
         }
       },
       "description": "This message represents ANY registered object in PlexSpaces (actor, tuplespace, service).\nType-specific fields use `object_category` and `capabilities` for differentiation.\n\n==================== IDENTITY ====================",
@@ -16819,7 +17070,7 @@
         "limit": {
           "type": "integer",
           "format": "int32",
-          "description": "Limit/Page size: 0 (unset) or a negative value means the default of 100\n(plexspaces_common::paging::DEFAULT_PAGE_SIZE); a value above 1000 is clamped to 1000."
+          "description": "Limit/Page size: 0 (unset) means the default of 100 (plexspaces_common::paging::DEFAULT_PAGE_SIZE);\na value above 1000 is clamped to 1000; a negative value is rejected with INVALID_ARGUMENT."
         },
         "filter": {
           "type": "string",
@@ -17240,6 +17491,31 @@
         }
       },
       "title": "Pool metrics (for monitoring and auto-scaling decisions)"
+    },
+    "PoolQuotaConfig": {
+      "type": "object",
+      "properties": {
+        "maxPools": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Most pools alive at once in one scope. 0 means the default (16)."
+        },
+        "maxWorkers": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Most workers over all pools of one scope (each pool counts its `max_size`). 0 means the\ndefault (256)."
+        }
+      },
+      "description": "What one (tenant, namespace) may hold, so one scope cannot exhaust the node."
+    },
+    "PoolTemplate": {
+      "type": "object",
+      "properties": {
+        "pool": {
+          "$ref": "#/definitions/PoolConfig"
+        }
+      },
+      "description": "A pool definition, named by `pool.name`; `pool.actor_config.actor_type` is the behavior class\nevery worker is spawned from (it must be a class the node can spawn)."
     },
     "PreWarmStrategy": {
       "type": "string",
@@ -18059,7 +18335,7 @@
         },
         "runtime": {
           "$ref": "#/definitions/RuntimeConfig",
-          "title": "Runtime configuration (gRPC, middleware, health)"
+          "title": "Runtime configuration (gRPC, health)"
         },
         "systemApplications": {
           "type": "array",
@@ -18470,9 +18746,25 @@
         "workflowRunner": {
           "$ref": "#/definitions/WorkflowRunnerConfig",
           "description": "Settings of the node's workflow runner (heartbeats, crash recovery, graceful release of the\nworkflow executions the node runs). The runner starts whenever the workflow storage opens at\nnode start; unset means every default of WorkflowRunnerConfig."
+        },
+        "pools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/PoolTemplate"
+          },
+          "description": "Worker pools every (tenant, namespace) can check out of. A template is only a definition:\nthe pool of a scope is created, with real actors as workers, on that scope's first checkout\nof the template's name, so scopes never share workers. Empty means the node offers no pools\nand a guest's pool call fails with POOL_NOT_FOUND."
+        },
+        "poolQuota": {
+          "$ref": "#/definitions/PoolQuotaConfig",
+          "description": "Per-scope limits on pools; unset means every default of PoolQuotaConfig."
+        },
+        "secrets": {
+          "$ref": "#/definitions/SecretsConfig",
+          "description": "Where guests and actors read secrets from (the SECRETS facet). Unset means the node has no\nsecrets and the facet fails to attach."
         }
       },
-      "description": "## Purpose\nDefines runtime services (gRPC, middleware, health monitoring, security, blob storage,\nand unified storage backends).",
+      "description": "## Purpose\nDefines runtime services (gRPC, health monitoring, security, blob storage,\nand unified storage backends).",
       "title": "Runtime configuration"
     },
     "ScaleBody": {
@@ -18716,6 +19008,22 @@
       },
       "title": "Response for schedule actor request"
     },
+    "SchedulingLimits": {
+      "type": "object",
+      "properties": {
+        "maxAttempts": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Claims of one request that may fail before it ends FAILED. Default 5."
+        },
+        "sweepLimit": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Requests loaded per sweep (keyset-paged), so a backlog is never held in memory at once.\nDefault 100."
+        }
+      },
+      "description": "Bounds of the background scheduler. A zero value means the built-in default."
+    },
     "SchedulingRequest": {
       "type": "object",
       "properties": {
@@ -18763,6 +19071,20 @@
         "namespace": {
           "type": "string",
           "description": "Namespace for storage isolation (set from gRPC metadata when request is created)\nNOTE: This is NOT an API input field - namespace comes from request metadata.\nStored here for tracking, isolation, and state store operations."
+        },
+        "claimedBy": {
+          "type": "string",
+          "description": "Scheduler that holds the claim while status is SCHEDULING_STATUS_CLAIMED."
+        },
+        "claimExpiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When the claim lapses: a CLAIMED request past this time is claimable again (its scheduler\ndied before it finished)."
+        },
+        "attempts": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Times a scheduler claimed this request and failed to finish it. At the configured maximum\nthe request ends FAILED instead of being claimed again (poison request)."
         }
       },
       "title": "Scheduling request stored in state store"
@@ -18773,11 +19095,50 @@
         "SCHEDULING_STATUS_UNSPECIFIED",
         "SCHEDULING_STATUS_PENDING",
         "SCHEDULING_STATUS_SCHEDULED",
-        "SCHEDULING_STATUS_FAILED"
+        "SCHEDULING_STATUS_FAILED",
+        "SCHEDULING_STATUS_CLAIMED"
       ],
       "default": "SCHEDULING_STATUS_UNSPECIFIED",
-      "description": "- SCHEDULING_STATUS_PENDING: Request accepted, queued for processing\n - SCHEDULING_STATUS_SCHEDULED: Successfully scheduled (node selected, actor will be spawned)\n - SCHEDULING_STATUS_FAILED: Scheduling failed (no matching node, invalid request, etc.)",
+      "description": "- SCHEDULING_STATUS_PENDING: Request accepted, queued for processing\n - SCHEDULING_STATUS_SCHEDULED: Successfully scheduled (node selected, actor will be spawned)\n - SCHEDULING_STATUS_FAILED: Scheduling failed (no matching node, invalid request, etc.)\n - SCHEDULING_STATUS_CLAIMED: A scheduler claimed the request and is processing it. The claim is one conditional write\nin the state store, so two schedulers never process the same request; it lapses at\n`claim_expires_at`.",
       "title": "Scheduling status enum"
+    },
+    "SecretGrant": {
+      "type": "object",
+      "properties": {
+        "tenantId": {
+          "type": "string"
+        },
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Allowed names; each is 1..128 characters of `[A-Za-z0-9._-]`, not starting with `.`."
+        }
+      },
+      "description": "The secret names one tenant may read."
+    },
+    "SecretsConfig": {
+      "type": "object",
+      "properties": {
+        "env": {
+          "$ref": "#/definitions/EnvSecrets",
+          "description": "Environment variables named `\u003cprefix\u003e\u003cTENANT\u003e__\u003cNAME\u003e` (tenant and name upper-cased, any\nother character than A-Z, 0-9 mapped to `_`)."
+        },
+        "directory": {
+          "$ref": "#/definitions/DirectorySecrets",
+          "description": "A mounted directory `\u003cpath\u003e/\u003ctenant\u003e/\u003cname\u003e` (the Kubernetes secret-volume layout).\nA path is resolved and must stay inside `\u003cpath\u003e/\u003ctenant\u003e`: a Kubernetes volume's\n`name -\u003e ..data/name` links work, a link that leaves the tenant's directory is NOT_FOUND."
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/SecretGrant"
+          },
+          "description": "Names each tenant may read. A tenant without a grant reads nothing."
+        }
+      },
+      "description": "Read-only, tenant-scoped secrets.\n\n## Purpose\nOne provider and the names each tenant may read. A name that is not granted is NOT_FOUND,\nthe same as a missing one, so a caller cannot probe which secrets exist."
     },
     "SecurityConfig": {
       "type": "object",
@@ -18789,12 +19150,12 @@
         },
         "mtls": {
           "$ref": "#/definitions/MtlsConfig",
-          "description": "Configures mutual TLS for service-to-service communication.\nRequired if mTLS is enabled in middleware.",
+          "description": "Configures mutual TLS for service-to-service communication.\nRequired if mTLS is enabled.",
           "title": "mTLS configuration"
         },
         "jwt": {
           "$ref": "#/definitions/JwtConfig",
-          "description": "Configures JWT authentication for external/public APIs.\nRequired if JWT authentication is enabled in middleware.",
+          "description": "Configures JWT authentication for external/public APIs.\nRequired if JWT authentication is enabled.",
           "title": "JWT configuration for public APIs"
         },
         "disableAuth": {
@@ -18813,6 +19174,13 @@
         "allowUnauthenticatedPublicBind": {
           "type": "boolean",
           "description": "Allow disabled authentication on a non-loopback bind (default: false).\n\nWith disable_auth the node serves every caller as a tenant admin. A node bound to a\nloopback address is reachable only from its own host, so that is allowed; a node bound to\nany other address (0.0.0.0, a LAN or public address) refuses to start unless this is set.\nSetting it logs a prominent warning at startup. Only for isolated development networks."
+        },
+        "trustedProxies": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Reverse proxies and load balancers whose X-Forwarded-For header the node trusts, as IP\naddresses or CIDR ranges (e.g. \"10.0.0.0/8\"). Empty = no proxy: the failed-authentication\nlimiter keys on the socket peer. Behind a load balancer set this, otherwise every client\nshares the balancer's address and one attacker can block them all (the node logs a warning\nat startup when authentication is on and this is empty). The release loader rejects an\nentry that is neither an IP nor a CIDR."
         }
       },
       "description": "## Purpose\nDefines authentication and authorization settings for the node.\nEach node can have its own security configuration (secrets/keys).\n\n## Design\n- Service-to-service: mTLS with X.509 certificates\n- Public APIs: JWT authentication\n- No static API keys: tokens are signed JWTs\n\n## Security Best Practices\n- Store secrets in environment variables or secret management systems\n- Use file paths for certificates (not inline in config)\n- Rotate certificates regularly\n- Auth enabled by default (can disable for local testing)",
@@ -18984,7 +19352,8 @@
         },
         "partitionKey": {
           "type": "string",
-          "format": "byte"
+          "format": "byte",
+          "description": "Routes by key: the same key always reaches the same shard. Exactly one of `partition_key`\nand `load_balancing` must be set."
         },
         "message": {
           "$ref": "#/definitions/Message"
@@ -18994,12 +19363,15 @@
         },
         "timeout": {
           "type": "string"
+        },
+        "loadBalancing": {
+          "$ref": "#/definitions/LoadBalancingStrategy",
+          "description": "Routes to one shard by load instead of by key (round robin, least loaded by mailbox depth,\nrandom), for tasks that do not need a stable shard. Exactly one of `partition_key` and\n`load_balancing` must be set."
         }
       },
-      "description": "Request to route a message to a shard by partition key",
+      "description": "Request to route a message to one shard, by partition key or by load balancing strategy",
       "title": "Send To Shard Request",
       "required": [
-        "partitionKey",
         "message"
       ]
     },
@@ -20291,6 +20663,22 @@
       },
       "title": "Summary value"
     },
+    "SupervisionLimits": {
+      "type": "object",
+      "properties": {
+        "maxTreeDepth": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Deepest nesting of supervisors below the root supervisor. Default 8."
+        },
+        "maxTreeChildren": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Most children (workers and nested supervisors together) in one tree. Default 10000."
+        }
+      },
+      "description": "Bounds on a supervision tree, checked before any child of it starts. A tenant-authored spec\ncould otherwise declare a tree deep or wide enough to exhaust memory or the stack during\nvalidation, before the actor cap applies. A zero value means the built-in default."
+    },
     "SupervisionStrategy": {
       "type": "string",
       "enum": [
@@ -20302,7 +20690,7 @@
         "SUPERVISION_STRATEGY_ADAPTIVE"
       ],
       "default": "SUPERVISION_STRATEGY_UNSPECIFIED",
-      "description": "- SUPERVISION_STRATEGY_ONE_FOR_ONE: Restart only the failed child (default, most common)\n - SUPERVISION_STRATEGY_ONE_FOR_ALL: Restart all children if one fails\n - SUPERVISION_STRATEGY_REST_FOR_ONE: Restart failed child and all children started after it\n - SUPERVISION_STRATEGY_SIMPLE_ONE_FOR_ONE: Simple one-for-one: all children are identical (worker pools)\n - SUPERVISION_STRATEGY_ADAPTIVE: Adaptive: learns from failure patterns and adapts strategy automatically",
+      "description": "- SUPERVISION_STRATEGY_ONE_FOR_ONE: Restart only the failed child (default, most common)\n - SUPERVISION_STRATEGY_ONE_FOR_ALL: Restart all children if one fails\n - SUPERVISION_STRATEGY_REST_FOR_ONE: Restart failed child and all children started after it\n - SUPERVISION_STRATEGY_SIMPLE_ONE_FOR_ONE: Simple one-for-one: all children are identical (worker pools); restarts like ONE_FOR_ONE\n - SUPERVISION_STRATEGY_ADAPTIVE: Adaptive: learns from failure patterns and adapts strategy automatically",
       "title": "Supervision strategy determines how supervisor handles child failures"
     },
     "SupervisorSpec": {
@@ -20430,66 +20818,10 @@
           "title": "Broadcast limit for membership updates",
           "maximum": 20,
           "minimum": 1
-        },
-        "antiEntropyIntervalSeconds": {
-          "type": "integer",
-          "format": "int64",
-          "default": "30",
-          "description": "Anti-entropy sync interval in seconds",
-          "title": "Anti-entropy sync interval in seconds",
-          "maximum": 600,
-          "minimum": 10
         }
       },
       "description": "Configuration for SWIM failure detection protocol",
       "title": "SWIM Protocol Configuration"
-    },
-    "SyncMembershipRequest": {
-      "type": "object",
-      "properties": {
-        "requestId": {
-          "type": "string",
-          "title": "Requesting node's ID"
-        },
-        "sourceNodeId": {
-          "type": "string"
-        },
-        "members": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "$ref": "#/definitions/MembershipUpdate"
-          },
-          "title": "Requesting node's full membership state"
-        },
-        "isPush": {
-          "type": "boolean",
-          "title": "Whether this is a push (true) or pull (false) sync"
-        }
-      },
-      "title": "Sync membership request - Full state exchange"
-    },
-    "SyncMembershipResponse": {
-      "type": "object",
-      "properties": {
-        "requestId": {
-          "type": "string",
-          "title": "Responding node's full membership state"
-        },
-        "members": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "$ref": "#/definitions/MembershipUpdate"
-          }
-        },
-        "updatesApplied": {
-          "type": "integer",
-          "format": "int32",
-          "title": "Number of updates received that were new/updated"
-        }
-      },
-      "title": "Sync membership response"
     },
     "SystemInfo": {
       "type": "object",
@@ -20829,6 +21161,26 @@
         }
       },
       "title": "UDP configuration (for multicast pub/sub within a cluster)"
+    },
+    "UnlinkActorRequest": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "actorId": {
+          "type": "string"
+        },
+        "linkedActorId": {
+          "type": "string"
+        }
+      },
+      "description": "Request to unlink two actors",
+      "title": "Unlink Actor Request",
+      "required": [
+        "actorId",
+        "linkedActorId"
+      ]
     },
     "UnlinkActorResponse": {
       "type": "object",
@@ -21616,6 +21968,21 @@
           "type": "integer",
           "format": "int64",
           "description": "Longest such wait in seconds. Default 3600, raised to resume_backoff_initial_seconds when\nthat is longer; an explicit value below the initial wait is refused."
+        },
+        "maxMapConcurrency": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Most items of one map step that run at the same time; a definition asking for more is\nrefused as invalid. Default 64."
+        },
+        "maxMapItems": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Most items one map step may fan out over. Default 1000."
+        },
+        "maxParallelBranches": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Most branches of one parallel step. Default 256."
         }
       },
       "description": "Settings of the node's workflow runner.\n\n## Purpose\nThe runner owns the workflow executions a node runs: it creates them owned by the node, keeps\ntheir heartbeat fresh, takes over the executions of nodes that died (stale scan) and releases\nits own executions when the node shuts down. These values tune that.\n\n## Defaults\nEvery field left at 0 takes its default, filled in by RunnerConfig::from_proto (the workflow\ncrate; the YAML/config layer passes the zeros through), not by proto3:\nstale_threshold_seconds 300; scan_interval_seconds stale_threshold / 2; heartbeat_interval_seconds\nstale_threshold / 3 capped at 30; max_concurrent_runs 256; max_concurrent_resumes 16;\ndrain_seconds 0 (abort the runs at once when the node stops); max_resume_attempts 5;\nresume_backoff_initial_seconds stale_threshold; resume_backoff_max_seconds 3600, or the\ninitial wait when that is longer.\n\n## Validation (at node start)\nA heartbeat interval at or above the stale threshold (in whole seconds, as the storage compares\nit) is refused (a live run would be claimed away from under itself). The check runs BEFORE the\nworkflow storage is opened, so a bad block refuses the start on a node without workflow storage\ntoo. A threshold below 3 x the heartbeat interval is accepted with a\nwarning (one late or lost beat is then enough to get a live run claimed). A backoff initial\nabove an explicit backoff maximum is refused; an unset maximum is raised to the initial wait.\n\n## Poison executions\nEach takeover is counted in the execution row and delays the next one (the model of a queue's\nmaximum receive count plus visibility timeout). An execution taken over max_resume_attempts\ntimes is marked FAILED with the reason in its error field, loses its owner (so the node that\nlast ran it stops at its next heartbeat) and is never recovered again. The\ncount is reset when a run outlives its backoff (a heartbeat after the wait) or the node\nreleases the execution on a graceful stop. Existing workflow databases and tables must be\nrecreated for the two new columns."
@@ -21786,10 +22153,6 @@
         },
         "applicationId": {
           "type": "string"
-        },
-        "name": {
-          "type": "string",
-          "title": "Application name"
         },
         "version": {
           "type": "string",
@@ -22120,19 +22483,6 @@
         }
       }
     },
-    "metrics.v1.MetricType": {
-      "type": "string",
-      "enum": [
-        "METRIC_TYPE_UNSPECIFIED",
-        "METRIC_TYPE_COUNTER",
-        "METRIC_TYPE_GAUGE",
-        "METRIC_TYPE_HISTOGRAM",
-        "METRIC_TYPE_SUMMARY"
-      ],
-      "default": "METRIC_TYPE_UNSPECIFIED",
-      "description": "- METRIC_TYPE_COUNTER: Monotonically increasing value\n - METRIC_TYPE_GAUGE: Can go up and down\n - METRIC_TYPE_HISTOGRAM: Distribution of values\n - METRIC_TYPE_SUMMARY: Similar to histogram but with quantiles",
-      "title": "Metric type enumeration"
-    },
     "node.v1.GetHealthResponse": {
       "type": "object",
       "properties": {
@@ -22157,28 +22507,6 @@
         }
       },
       "title": "GetHealth response"
-    },
-    "node.v1.MiddlewareConfig": {
-      "type": "object",
-      "properties": {
-        "type": {
-          "type": "string",
-          "title": "Middleware type (e.g., \"metrics\", \"tracing\", \"mtls\")"
-        },
-        "enabled": {
-          "type": "boolean",
-          "title": "Enable this middleware"
-        },
-        "config": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
-          "title": "Middleware-specific configuration (JSON or map)"
-        }
-      },
-      "description": "## Purpose\nDeclarative middleware configuration for gRPC server.\nMiddleware executes in the order specified.\n\n## Supported Middleware Types\n- \"metrics\": Prometheus metrics collection\n- \"tracing\": OpenTelemetry distributed tracing\n- \"mtls\": Mutual TLS authentication\n- \"compression\": gzip/brotli compression\n- \"rate_limiting\": Request rate limiting",
-      "title": "Middleware configuration"
     },
     "object_registry.v1.HealthStatus": {
       "type": "string",
@@ -22324,19 +22652,6 @@
         "HEALTH_STATUS_UNKNOWN"
       ],
       "default": "HEALTH_STATUS_UNSPECIFIED"
-    },
-    "system.v1.LogLevel": {
-      "type": "string",
-      "enum": [
-        "LOG_LEVEL_UNSPECIFIED",
-        "LOG_LEVEL_TRACE",
-        "LOG_LEVEL_DEBUG",
-        "LOG_LEVEL_INFO",
-        "LOG_LEVEL_WARN",
-        "LOG_LEVEL_ERROR",
-        "LOG_LEVEL_FATAL"
-      ],
-      "default": "LOG_LEVEL_UNSPECIFIED"
     },
     "tuplespace.v1.ExistsRequest": {
       "type": "object",

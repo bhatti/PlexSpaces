@@ -38,10 +38,10 @@ import "google/api/annotations.proto";
 import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/security/security;plexspaces_security_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/security/security;plexspaces_security_v1";
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.security.v1";
 
@@ -181,9 +181,9 @@ message UpdateUserRequest {
   string user_id = 2 [(google.api.field_behavior) = REQUIRED];
 
   // Fields to update (only non-empty/set fields are applied)
-  string display_name = 3;
+  string display_name = 3 [(buf.validate.field).string.max_len = 256];
   optional bool admin = 4;
-  string avatar_url = 5;
+  string avatar_url = 5 [(buf.validate.field).string.max_len = 2048];
 }
 
 message UpdateUserResponse {
@@ -268,7 +268,8 @@ message Tenant {
 }
 
 // Long-lived API token for programmatic access (CI/CD, scripts, SDKs).
-// Token format: psx_<32-byte-base64url>. Shown ONCE at creation, never stored in plaintext.
+// The token is a signed ES256 JWT carrying a `jti`; it is validated by signature and a
+// revocation check on `jti`. Shown ONCE at creation, never stored in plaintext.
 message ApiToken {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
@@ -381,10 +382,9 @@ message CreateApiTokenRequest {
 message CreateApiTokenResponse {
   // Token metadata (without the secret)
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
+  // The revocable row. Its `token_id` becomes the `jti` of the signed JWT, which only the HTTP
+  // route (the node holds the signing key) returns.
   ApiToken token = 2;
-
-  // The plaintext token (psx_<secret>). Shown ONCE — store it now.
-  string plaintext = 3;
 }
 
 message DeleteApiTokenRequest {

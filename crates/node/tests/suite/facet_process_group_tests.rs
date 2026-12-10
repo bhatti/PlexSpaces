@@ -9,7 +9,7 @@
 
 use super::test_helpers::{build_facet_test_node, json_message, spawn_facet_actor};
 use plexspaces_actor::{RequestContext, RequestContextExt};
-use plexspaces_facet::capabilities::process_groups::{ProcessGroupFacet, ProcessGroupRegistry};
+use plexspaces_facet::capabilities::process_groups::{ProcessGroupBackend, ProcessGroupFacet};
 use plexspaces_node::Node;
 use serde_json::json;
 use std::collections::HashMap;
@@ -30,7 +30,7 @@ impl TestProcessGroupRegistry {
 }
 
 #[async_trait::async_trait]
-impl ProcessGroupRegistry for TestProcessGroupRegistry {
+impl ProcessGroupBackend for TestProcessGroupRegistry {
     async fn create_group(&self, _ctx: &RequestContext, group_name: &str) -> Result<(), String> {
         let mut groups = self.groups.write().await;
         if groups.contains_key(group_name) {

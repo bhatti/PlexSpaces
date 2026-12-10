@@ -58,9 +58,6 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// Page size used when the request leaves `limit` at 0.
-const DEFAULT_PAGE_SIZE: i32 = 50;
-
 /// Convert a `SystemTime` to Unix milliseconds (clamped to 0 before the epoch).
 pub(crate) fn system_time_to_unix_ms(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
@@ -121,8 +118,8 @@ pub(crate) fn sequence_bounds(sequences: &[u64]) -> (u64, u64) {
 
 /// Skip/take window derived from a `PageRequest`.
 ///
-/// `offset` is the number of events to skip (not a sequence number) and `limit`
-/// is `1..=1000`, defaulting to 50 when the request carries none.
+/// `offset` is the number of events to skip (not a sequence number) and `limit` follows the
+/// common page-size rule (0 is the default, capped at the maximum, negative is refused).
 pub(crate) struct PageWindow {
     /// Events to skip.
     pub skip: i64,
@@ -132,14 +129,13 @@ pub(crate) struct PageWindow {
 
 impl PageWindow {
     /// Derive the window from a request.
-    pub(crate) fn from_request(request: &PageRequest) -> Self {
-        Self {
-            skip: i64::from(request.offset.max(0)),
-            size: i64::from(match request.limit {
-                l if l <= 0 => DEFAULT_PAGE_SIZE,
-                l => l.min(plexspaces_common::MAX_PAGE_SIZE as i32),
-            }),
-        }
+    ///
+    /// # Errors
+    /// [`JournalError::Configuration`] when the offset or the limit is negative.
+    pub(crate) fn from_request(request: &PageRequest) -> JournalResult<Self> {
+        let (skip, size) = plexspaces_common::page_window(request.offset, request.limit)
+            .map_err(|e| JournalError::Configuration(e.to_string()))?;
+        Ok(Self { skip: skip as i64, size: size as i64 })
     }
 
     /// Turn `size + 1` fetched rows into the page and its response.

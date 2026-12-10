@@ -71,12 +71,18 @@ mod tests {
         let ask_result: Result<Vec<u8>, ActorError> = messaging
             .ask("target".to_string(), "msg".to_string(), vec![], 1000)
             .await;
-        assert!(ask_result.is_err()); // Expected without message sender
+        assert_eq!(
+            ask_result.unwrap_err(),
+            r#"{"code":"internal","message":"Message sender not configured for ask"}"#
+        );
 
         // Test reply (will fail without pending ask, which is expected behavior)
         let reply_result: Result<(), ActorError> =
             messaging.reply("corr-123".to_string(), vec![]).await;
-        assert!(reply_result.is_err()); // Reply fails without pending ask (expected behavior)
+        assert_eq!(
+            reply_result.unwrap_err(),
+            r#"{"code":"internal","message":"No pending ask found for correlation_id: corr-123"}"#
+        );
 
         // Test spawn (should return error without message sender)
         let spawn_options = SpawnOptions {
@@ -89,19 +95,35 @@ mod tests {
         let spawn_result: Result<String, ActorError> = messaging
             .spawn("module@1.0.0".to_string(), vec![], spawn_options)
             .await;
-        assert!(spawn_result.is_err()); // Expected without message sender
+        assert_eq!(
+            spawn_result.unwrap_err(),
+            r#"{"code":"internal","message":"Message sender not configured for spawn_actor"}"#
+        );
 
         // Test stop (should return error without message sender)
         let stop_result = messaging.stop("target".to_string(), 5000).await;
-        assert!(stop_result.is_err()); // Expected without message sender
+        assert_eq!(
+            stop_result.unwrap_err(),
+            r#"{"code":"internal","message":"Message sender not configured for stop_actor"}"#
+        );
 
         // Test link/unlink/monitor/demonitor (all return error without message sender)
-        assert!(messaging.link("target".to_string()).await.is_err()); // Requires message sender
-        assert!(messaging.unlink("target".to_string()).await.is_err()); // Requires message sender
-                                                                        // monitor returns error without message sender
-        assert!(messaging.monitor("target".to_string()).await.is_err());
-        // demonitor returns error (not implemented)
-        assert!(messaging.demonitor(0).await.is_err());
+        assert_eq!(
+            messaging.link("target".to_string()).await.unwrap_err(),
+            r#"{"code":"internal","message":"Failed to link actor: Message sender not configured for link_actor"}"#
+        );
+        assert_eq!(
+            messaging.unlink("target".to_string()).await.unwrap_err(),
+            r#"{"code":"internal","message":"Failed to unlink actor: Message sender not configured for unlink_actor"}"#
+        );
+        assert_eq!(
+            messaging.monitor("target".to_string()).await.unwrap_err(),
+            r#"{"code":"internal","message":"Failed to monitor actor: Message sender not configured for monitor_actor"}"#
+        );
+        assert_eq!(
+            messaging.demonitor(0).await.unwrap_err(),
+            r#"{"code":"internal","message":"Failed to demonitor actor: Message sender not configured for demonitor_actor"}"#
+        );
 
         // Test send_after/cancel_timer
         let timer_id = messaging

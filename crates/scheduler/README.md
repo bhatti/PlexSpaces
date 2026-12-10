@@ -8,8 +8,9 @@
 
 This crate provides the scheduling service that runs on every node:
 - **gRPC Service**: SchedulingService for actor placement requests
-- **Background Scheduler**: Processes requests asynchronously with lease-based coordination
-- **State Store**: Tracks scheduling requests and status
+- **Background Scheduler**: Processes requests asynchronously; schedulers on several nodes
+  coordinate through a claim on each request in the state store
+- **State Store**: Tracks scheduling requests and status, and arbitrates the claims
 - **Node Selector**: Selects best node based on resources and labels
 - **Capacity Tracker**: Tracks node capacity via ObjectRegistry
 
@@ -50,24 +51,70 @@ namespaces of one tenant) can use the same group id without sharing anything. Ev
 takes a `&RequestContext` first; an empty tenant fails with `TaskRouterError::MissingTenant`.
 
 ```rust
-pub enum RoutingStrategy { RoundRobin, LeastLoaded, Random, Hash, Broadcast }
+pub enum RoutingStrategy { RoundRobin, LeastLoaded, Random }   // member selection
+pub enum TaskDelivery { Broadcast, Queue }                      // channel delivery
 
 // TaskRouter::new(|scope: ChannelScope, group_id: String| async { /* channel in `scope` */ })
 async fn register_group(&self, ctx: &RequestContext, group: ShardGroup) -> TaskRouterResult<()>;
+// Broadcast: every subscriber of the group channel; Queue: ONE competing consumer.
 async fn route_task(&self, ctx: &RequestContext, group_id: &str, payload: Vec<u8>,
-                    strategy: RoutingStrategy) -> TaskRouterResult<u32>;
+                    delivery: TaskDelivery) -> TaskRouterResult<u32>;
+// Selects one member and sends nothing; `SendToShard` with `load_balancing` calls it.
+async fn select_shard_actor(&self, ctx: &RequestContext, group_id: &str,
+                            strategy: RoutingStrategy,
+                            queue_depths: &HashMap<String, u32>) -> TaskRouterResult<String>;
+```
+
+`select_shard_actor` takes the mailbox depth of each member the caller can read (the actor
+service reads it from the `ActorRegistry`). A member without an entry (on another node) uses the
+last depth set with `update_actor_load`, else 0, so it looks idle until a load is reported;
+rejected: probing remote depth per request. There is no hash strategy: key routing is
+`SendToShard` with a `partition_key`, through the partitioners of the actor service. See
+[Detailed design](../../docs/detailed-design.md#sendtoshard-key-routing-and-load-balancing).
+
+#### Pull-style work queue over a shard group
+
+`route_task(.., TaskDelivery::Queue)` is the embedded API for a work queue: the task is queued on
+the group's channel and the workers pull it with `channel.receive(1)`; each task is claimed by
+exactly one of them, so a busy worker simply takes the next task later (competing consumers).
+`Broadcast` publishes to every subscriber (`channel.subscribe`) instead. The claim is the
+channel's contract (see the queue contract on `Channel` in `plexspaces-channel`; backends
+without `explicit_ack` hand the task to one `receive` caller without redelivery). Use `SendToShard` (with `partition_key` or `load_balancing`) when the
+sender should pick the member and push to its mailbox; both exist because they differ in who
+decides (the sender vs. the worker's own pace). Decision: no RPC for `Queue`; remote and guest
+senders use `SendToShard`, so a second network surface for the same job is not added.
+
+```rust
+let router = TaskRouter::new(|scope, group| async move { /* the group's channel in `scope` */ });
+router.register_group(&ctx, group).await?;
+let delivered = router.route_task(&ctx, "workers", payload, TaskDelivery::Queue).await?;
 ```
 
 ### Background Scheduler
 
-Processes scheduling requests asynchronously:
+Processes scheduling requests asynchronously. It sweeps the state store for requests that need a
+scheduler (PENDING, or CLAIMED with a lapsed claim) on start, every poll interval and whenever a
+request is published, and calls `claim_request` for each one: the single conditional write in the
+store decides which scheduler processes it, so any number of nodes can run one over the same store.
 
 ```rust
-pub struct BackgroundScheduler {
-    state_store: Arc<dyn SchedulingStateStore>,
-    lock_manager: Arc<dyn LockManager>,
-}
+let scheduler = Arc::new(BackgroundScheduler::new(
+    node_id, state_store, capacity_tracker, request_channel,
+    Duration::from_secs(60), // claim lease: must outlast one request's processing
+    Duration::from_secs(5),  // poll interval
+));
+scheduler.start().await?; // returns after `stop()`; the request in flight finishes first
 ```
+
+A finished request (SCHEDULED or FAILED) carries no claim. The outcome is written with
+`finish_request(ctx, request, claimant)`, one conditional write that applies only while the
+request is still CLAIMED by that scheduler: a worker whose claim lapsed and was taken over gets
+`Ok(false)`, writes nothing, logs a warning and counts `plexspaces_scheduler_claim_lost_total`. A
+scheduler that dies mid-request leaves a CLAIMED request that the next sweep of any scheduler
+takes over once the claim lapses. `wait_stopped()` returns when the worker has ended (node
+shutdown awaits it). Rejected: lease renewal as the only guard, a per-request lock in the KV lock
+manager and a lease per node (see
+[Detailed design](../../docs/detailed-design.md#scheduling-requests-claims-in-the-state-store)).
 
 ## Usage Examples
 
@@ -97,14 +144,14 @@ let response = scheduler.schedule_actor(request).await?;
 
 ```rust
 use plexspaces_common::{RequestContext, RequestContextExt};
-use plexspaces_scheduler::{RoutingStrategy, TaskRouter};
+use plexspaces_scheduler::{TaskDelivery, TaskRouter};
 
 let ctx = RequestContext::new_without_auth("tenant".into(), "namespace".into());
 let router = TaskRouter::new(|scope, name| async move { /* get channel `name` in `scope` */ });
 
 router.register_group(&ctx, shard_group).await?;
 let delivered = router
-    .route_task(&ctx, "workers", vec![1, 2, 3], RoutingStrategy::LeastLoaded)
+    .route_task(&ctx, "workers", vec![1, 2, 3], TaskDelivery::Queue)
     .await?;
 ```
 
@@ -112,7 +159,6 @@ let delivered = router
 
 This crate depends on:
 - `plexspaces_proto`: Protocol buffer definitions
-- `plexspaces_keyvalue::locks`: Distributed locks for coordination
 - `plexspaces_actor::object_registry`: Node capacity tracking
 - `sqlx`: SQL backends (optional)
 
@@ -127,3 +173,4 @@ This crate is used by:
 - Implementation: `crates/scheduler/src/`
 - Tests: `crates/scheduler/tests/`
 - Proto definitions: `proto/plexspaces/v1/scheduling/scheduling.proto`
+- [Architecture](../../docs/architecture.md)

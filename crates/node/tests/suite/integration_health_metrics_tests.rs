@@ -416,7 +416,6 @@ async fn test_grpc_service_rejects_requests_during_shutdown() {
     .await;
 
     // Should return unavailable error
-    assert!(result.is_err());
     let status = result.unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unavailable);
     assert!(status.message().contains("shutting down"));

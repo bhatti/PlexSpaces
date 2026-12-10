@@ -48,6 +48,30 @@ pub fn check_actor_visibility_for_messaging(
     }
 }
 
+/// Whether the sender's grant covers `target_namespace`, decided on the SENDER side before any
+/// local or remote hop (the same answer for an existing and a missing target).
+///
+/// Only the sender's grant counts, so a restricted context (deployed guest code) cannot name a
+/// foreign namespace whatever the target's visibility says. `internal` is the node's own system
+/// scope, as in [`enforce_visibility_for_actor_ref_messaging`]; auth-off and system contexts are
+/// unrestricted by [`RequestContextExt::authorize_namespace`].
+pub fn namespace_reachable_for_messaging(ctx: &RequestContext, target_namespace: &str) -> bool {
+    ctx.is_internal() || ctx.can_see_namespace(target_namespace)
+}
+
+/// Whether the sender a message CLAIMS (`sender_id`) lies in a namespace the grant covers.
+///
+/// The recipient answers a message with `send_reply`, which is deliberately unrestricted (the
+/// reply goes to the caller that addressed it), so a guest that forged `sender_id` would reach a
+/// foreign namespace through the recipient's reply. Checking the claim here, at the origin,
+/// closes that. A claim that does not parse names no namespace and cannot be replied to.
+pub fn claimed_sender_reachable_for_messaging(ctx: &RequestContext, sender_id: &str) -> bool {
+    match crate::ActorId::from_canonical(sender_id) {
+        Ok(sender) => namespace_reachable_for_messaging(ctx, sender.namespace()),
+        Err(_) => true,
+    }
+}
+
 /// Enforces tell/ask visibility for a concrete actor handle (`ActorRef` in the actor crate).
 ///
 /// Uses only the spawn-time owner tenant, namespace and visibility carried on the ref. Internal
@@ -101,8 +125,11 @@ mod tests {
             PRIVATE,
             ActorVisibility::ActorVisibilityUnspecified as i32,
         ] {
-            assert!(
-                check_actor_visibility_for_messaging(visibility, "t1", "ns1", "t2", "ns1").is_err(),
+            assert_eq!(
+                check_actor_visibility_for_messaging(visibility, "t1", "ns1", "t2", "ns1"),
+                Err("Tenant isolation violation: the actor belongs to a different tenant than the \
+                     caller ('t2')"
+                    .to_string()),
                 "visibility {visibility} must not cross tenants"
             );
         }
@@ -120,7 +147,10 @@ mod tests {
     #[test]
     fn private_requires_the_actors_namespace() {
         assert!(check_actor_visibility_for_messaging(PRIVATE, "t1", "ns1", "t1", "ns1").is_ok());
-        assert!(check_actor_visibility_for_messaging(PRIVATE, "t1", "ns1", "t1", "ns2").is_err());
+        assert_eq!(
+            check_actor_visibility_for_messaging(PRIVATE, "t1", "ns1", "t1", "ns2"),
+            Err("PRIVATE actor requires caller namespace to match actor namespace".to_string())
+        );
     }
 
     #[test]
@@ -129,15 +159,40 @@ mod tests {
     }
 
     #[test]
+    fn the_sender_grant_decides_which_namespaces_are_reachable() {
+        let guest = RequestContext::deployed_code("t1".into(), "own".into(), &["extra".to_string()]);
+        assert!(namespace_reachable_for_messaging(&guest, "own"));
+        assert!(namespace_reachable_for_messaging(&guest, "extra"));
+        assert!(!namespace_reachable_for_messaging(&guest, "other"));
+        assert!(!namespace_reachable_for_messaging(&guest, ""));
+        let unrestricted = RequestContext::new_without_auth("t1".into(), "own".into());
+        assert!(namespace_reachable_for_messaging(&unrestricted, "other"));
+        assert!(namespace_reachable_for_messaging(&RequestContext::system_admin(), "other"));
+        assert!(namespace_reachable_for_messaging(&guest.with_internal(true), "other"));
+    }
+
+    #[test]
+    fn a_claimed_sender_outside_the_grant_is_refused() {
+        let guest = RequestContext::deployed_code("t1".into(), "own".into(), &[]);
+        assert!(claimed_sender_reachable_for_messaging(&guest, "a//worker::own@n1"));
+        assert!(!claimed_sender_reachable_for_messaging(&guest, "a//worker::other@n1"));
+        assert!(claimed_sender_reachable_for_messaging(&guest, ""));
+    }
+
+    #[test]
     fn enforce_lets_only_the_system_scope_cross_tenants() {
         let other = RequestContext::new_without_auth("t2".to_string(), "ns1".to_string());
-        assert!(enforce_visibility_for_actor_ref_messaging(
-            &other,
-            "t1",
-            "ns1",
-            ActorVisibility::ActorVisibilityPublic
-        )
-        .is_err());
+        assert_eq!(
+            enforce_visibility_for_actor_ref_messaging(
+                &other,
+                "t1",
+                "ns1",
+                ActorVisibility::ActorVisibilityPublic
+            ),
+            Err("Tenant isolation violation: the actor belongs to a different tenant than the \
+                 caller ('t2')"
+                .to_string())
+        );
 
         let admin = RequestContext::system_admin();
         assert!(enforce_visibility_for_actor_ref_messaging(

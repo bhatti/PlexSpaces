@@ -70,7 +70,7 @@ async fn test_actor_ref_remote_tell_uses_service_locator() {
         object_id: "remote-node".to_string(),
         object_type: ObjectType::ObjectTypeNode as i32,
         object_category: "Node".to_string(),
-        grpc_address: "http://127.0.0.1:9999".to_string(),
+        grpc_address: unreachable_node_address(),
         ..Default::default()
     };
     object_registry_impl
@@ -95,35 +95,27 @@ async fn test_actor_ref_remote_tell_uses_service_locator() {
         ActorVisibility::ActorVisibilityPublic,
     );
 
-    // Send message (will fail to connect, but should use ServiceLocator)
-    // Use timeout to prevent hanging
+    // No ActorService reaches the node, so the hop fails at once (nothing to wait for).
     let message = create_test_message(b"test".to_vec());
     let tell_ctx =
         plexspaces_actor::RequestContext::new_without_auth("test".to_string(), "default".to_string());
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        actor_ref.tell(&tell_ctx, message),
-    )
-    .await;
+    let result = actor_ref.tell(&tell_ctx, message).await;
+    assert_remote_hop_failed(result);
+}
 
-    // Should fail with timeout or connection error (no server), but should have used ServiceLocator
+/// The caller sees the one fixed remote-hop failure, never the transport or node detail.
+fn assert_remote_hop_failed<T: std::fmt::Debug>(result: Result<T, plexspaces_actor::ActorRefError>) {
     match result {
-        Ok(Err(e)) => {
-            // Connection error is expected
-            assert!(
-                e.to_string().contains("Connection")
-                    || e.to_string().contains("connection")
-                    || e.to_string().contains("Failed")
-                    || e.to_string().contains("gRPC")
-            );
+        Err(plexspaces_actor::ActorRefError::SendFailed(text)) => {
+            assert_eq!(text, "Send failed: remote node is unavailable")
         }
-        Err(_) => {
-            // Timeout is also acceptable - connection attempt was made
-        }
-        Ok(Ok(_)) => {
-            panic!("Expected connection failure, but tell() succeeded");
-        }
+        other => panic!("expected the fixed remote-hop failure, got {other:?}"),
     }
+}
+
+/// Address of a node nobody listens on: a port that was free a moment ago (never a fixed port).
+fn unreachable_node_address() -> String {
+    format!("http://127.0.0.1:{}", plexspaces_test_utils::net::reserve_free_port())
 }
 
 #[tokio::test]
@@ -145,7 +137,7 @@ async fn test_actor_ref_remote_ask_uses_service_locator() {
         object_id: "remote-node".to_string(),
         object_type: ObjectType::ObjectTypeNode as i32,
         object_category: "Node".to_string(),
-        grpc_address: "http://127.0.0.1:9999".to_string(),
+        grpc_address: unreachable_node_address(),
         ..Default::default()
     };
     object_registry_impl
@@ -170,34 +162,11 @@ async fn test_actor_ref_remote_ask_uses_service_locator() {
         ActorVisibility::ActorVisibilityPublic,
     );
 
-    // Send ask request (will fail to connect, but should use ServiceLocator)
-    // Use timeout to prevent hanging (ask already has timeout, but wrap in additional timeout for safety)
+    // No ActorService reaches the node: the ask fails at once with the fixed remote-hop failure,
+    // it does not wait for its 1 s timeout.
     let message = create_test_message(b"test".to_vec());
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        actor_ref.ask(&ctx, message, std::time::Duration::from_secs(1)),
-    )
-    .await;
-
-    // Should fail with connection error or timeout (no server), but should have used ServiceLocator
-    match result {
-        Ok(Err(e)) => {
-            // Connection error or timeout is expected
-            assert!(
-                e.to_string().contains("Connection")
-                    || e.to_string().contains("connection")
-                    || e.to_string().contains("Failed")
-                    || e.to_string().contains("Timeout")
-                    || e.to_string().contains("gRPC")
-            );
-        }
-        Err(_) => {
-            // Outer timeout is also acceptable - connection attempt was made
-        }
-        Ok(Ok(_)) => {
-            panic!("Expected connection failure, but ask() succeeded");
-        }
-    }
+    let result = actor_ref.ask(&ctx, message, std::time::Duration::from_secs(1)).await;
+    assert_remote_hop_failed(result);
 }
 
 #[tokio::test]
@@ -243,7 +212,7 @@ async fn test_actor_ref_local_unchanged() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     // Send message should work

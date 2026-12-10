@@ -24,8 +24,8 @@
 use super::error::ObjectRegistryError;
 use super::registry::ObjectRegistryImpl;
 use crate::{
-    DiscoverOptions, HeartbeatFailureOutcome, ObjectRegistration, ObjectRegistry, RegisterResult,
-    Service, StaleObservation,
+    DiscoverOptions, HeartbeatFailureOutcome, ObjectRegistration, ObjectRegistry,
+    RegisterResult, Service, StaleObservation,
 };
 use async_trait::async_trait;
 use plexspaces_common::RequestContext;

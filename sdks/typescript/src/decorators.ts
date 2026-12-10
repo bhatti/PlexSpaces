@@ -23,17 +23,42 @@ export interface ActorDefinitionMetadata {
 
 const ACTOR_METADATA = Symbol.for('plexspaces.actor.metadata');
 
+// Metadata whose behavior type was set by an explicit @actor-style decorator, not by default.
+const explicitBehavior = new WeakSet<ActorDefinitionMetadata>();
+// Classes whose static FSM declarations were already applied.
+const appliedStatics = new WeakSet<object>();
+
+function cloneMetadata(source: ActorDefinitionMetadata): ActorDefinitionMetadata {
+  const copy: ActorDefinitionMetadata = {
+    ...source,
+    facets: [...source.facets],
+    handlers: Object.fromEntries(
+      Object.entries(source.handlers).map(([k, h]) => [k, { ...h, msgTypes: [...h.msgTypes] }]),
+    ),
+    signalHandlers: { ...source.signalHandlers },
+    queryHandlers: { ...source.queryHandlers },
+  };
+  if (source.fsmStates !== undefined) copy.fsmStates = [...source.fsmStates];
+  if (explicitBehavior.has(source)) explicitBehavior.add(copy);
+  return copy;
+}
+
+// Own-property lookup with copy-on-write: a subclass must never mutate its parent's metadata.
 function ensureMetadata(target: object): ActorDefinitionMetadata {
   const ctor = typeof target === 'function' ? target : (target as { constructor: object }).constructor;
-  const existing = Reflect.get(ctor, ACTOR_METADATA) as ActorDefinitionMetadata | undefined;
-  if (existing) return existing;
-  const created: ActorDefinitionMetadata = {
-    behaviorType: 'GenServer',
-    facets: [],
-    handlers: {},
-    signalHandlers: {},
-    queryHandlers: {},
-  };
+  if (Object.prototype.hasOwnProperty.call(ctor, ACTOR_METADATA)) {
+    return Reflect.get(ctor, ACTOR_METADATA) as ActorDefinitionMetadata;
+  }
+  const inherited = Reflect.get(ctor, ACTOR_METADATA) as ActorDefinitionMetadata | undefined;
+  const created: ActorDefinitionMetadata = inherited
+    ? cloneMetadata(inherited)
+    : {
+        behaviorType: 'GenServer',
+        facets: [],
+        handlers: {},
+        signalHandlers: {},
+        queryHandlers: {},
+      };
   Reflect.set(ctor, ACTOR_METADATA, created);
   return created;
 }
@@ -43,6 +68,7 @@ function actorDecorator(behaviorType: BehaviorType, facets: string[] = []) {
     const metadata = ensureMetadata(target);
     metadata.behaviorType = behaviorType;
     metadata.facets = [...facets];
+    explicitBehavior.add(metadata);
     return target;
   };
 }
@@ -59,16 +85,47 @@ export function event_actor(options: { facets?: string[] } = {}) {
   return actorDecorator('GenEvent', options.facets ?? []);
 }
 
+// Single place that records FSM states/initial; shared by @fsm_actor and the static form.
+function recordFsm(target: object, states?: readonly string[], initial?: string): void {
+  const metadata = ensureMetadata(target);
+  if (states !== undefined) metadata.fsmStates = [...states];
+  if (initial !== undefined) metadata.fsmInitial = initial;
+}
+
 export function fsm_actor(options: { facets?: string[]; states?: string[]; initial?: string } = {}) {
   return function <T extends Function>(target: T): T {
     const result = actorDecorator('GenStateMachine', options.facets ?? [])(target);
-    if (options.states !== undefined || options.initial !== undefined) {
-      const metadata = ensureMetadata(result);
-      if (options.states !== undefined) metadata.fsmStates = [...options.states];
-      if (options.initial !== undefined) metadata.fsmInitial = options.initial;
-    }
+    recordFsm(result, options.states, options.initial);
     return result;
   };
+}
+
+/**
+ * Records static `FSM_STATES` / `FSM_INITIAL` of a class-based FSM actor exactly as `@fsm_actor`
+ * does, once per class. Values set by the decorator win; a class with neither static is left
+ * untouched. Throws if the class is explicitly decorated with a non-FSM actor decorator.
+ */
+export function applyStaticFsm(ctor: object): void {
+  if (appliedStatics.has(ctor)) return;
+  const statics = ctor as { FSM_STATES?: readonly string[]; FSM_INITIAL?: string };
+  if (statics.FSM_STATES === undefined && statics.FSM_INITIAL === undefined) return;
+  const metadata = ensureMetadata(ctor);
+  if (metadata.behaviorType !== 'GenStateMachine') {
+    if (explicitBehavior.has(metadata)) {
+      const name = (ctor as { name?: string }).name ?? '<anonymous>';
+      throw new Error(
+        `${name} declares FSM_STATES/FSM_INITIAL but is decorated as ${metadata.behaviorType}; ` +
+          'use @fsm_actor or drop the decorator',
+      );
+    }
+    metadata.behaviorType = 'GenStateMachine';
+  }
+  appliedStatics.add(ctor);
+  recordFsm(
+    ctor,
+    metadata.fsmStates === undefined ? statics.FSM_STATES : undefined,
+    metadata.fsmInitial === undefined ? statics.FSM_INITIAL : undefined,
+  );
 }
 
 export function workflow_actor(options: { facets?: string[] } = {}) {

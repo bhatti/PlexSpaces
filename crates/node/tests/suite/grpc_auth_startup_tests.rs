@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use plexspaces_test_utils::net::reserve_free_port;
+
 use plexspaces_grpc_middleware::jwt::{sign_jwt_with_keypair, JwtClaims};
 use plexspaces_grpc_middleware::JwtKeyPair;
 use plexspaces_node::grpc_auth::classified_paths;
@@ -32,30 +34,39 @@ pub(super) struct AuthNode {
     _dir: tempfile::TempDir,
 }
 
-pub(super) fn reserve_free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
-}
-
 /// A node with authentication enabled (not started). `key_file` decides whether a persistent
 /// JWT key is configured; `allow_insecure` is `allow_insecure_node_transport`.
 pub(super) async fn auth_node(name: &str, key_file: bool, allow_insecure: bool) -> AuthNode {
+    auth_node_with(name, key_file, allow_insecure, None).await
+}
+
+/// Like [`auth_node`], on a node built from `release` (e.g. an actor quota) when given.
+pub(super) async fn auth_node_with(
+    name: &str,
+    key_file: bool,
+    allow_insecure: bool,
+    release: Option<plexspaces_proto::node::v1::ReleaseSpec>,
+) -> AuthNode {
     let db = TestDb::new();
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("jwt-es256.pem");
     let key = JwtKeyPair::load_or_generate(&key_path).unwrap();
     let port = reserve_free_port();
+    let mut builder = NodeBuilder::new(name);
+    // The release spec goes first: the db connection is merged into it, not the other way round.
+    if let Some(release) = release {
+        builder = builder.with_release_spec(release);
+    }
     let node = Arc::new(
-        NodeBuilder::new(name)
+        builder
             .with_shared_db_connection_string(db.url())
             .with_listen_addr(format!("127.0.0.1:{port}"))
             .build()
             .await,
     );
-    node.service_locator()
-        .register_security_config(SecurityConfig {
+    super::test_helpers::set_node_security(
+        &node,
+        SecurityConfig {
             disable_auth: false,
             jwt: key_file.then(|| JwtConfig {
                 private_key_file: key_path.to_string_lossy().to_string(),
@@ -63,8 +74,9 @@ pub(super) async fn auth_node(name: &str, key_file: bool, allow_insecure: bool) 
             }),
             allow_insecure_node_transport: allow_insecure,
             ..Default::default()
-        })
-        .await;
+        },
+    )
+    .await;
     AuthNode { node, port, key, db, _dir: dir }
 }
 
@@ -115,9 +127,9 @@ async fn a_node_without_seed_nodes_needs_neither_tls_nor_the_plaintext_opt_in() 
 
 /// Points the node's JWT config at `key_path`, which need not exist.
 async fn use_key_file(auth: &AuthNode, key_path: &std::path::Path) {
-    auth.node
-        .service_locator()
-        .register_security_config(SecurityConfig {
+    super::test_helpers::set_node_security(
+        &auth.node,
+        SecurityConfig {
             disable_auth: false,
             jwt: Some(JwtConfig {
                 private_key_file: key_path.to_string_lossy().to_string(),
@@ -125,8 +137,9 @@ async fn use_key_file(auth: &AuthNode, key_path: &std::path::Path) {
             }),
             allow_insecure_node_transport: true,
             ..Default::default()
-        })
-        .await;
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -168,13 +181,15 @@ async fn unauthenticated_node(name: &str, listen_addr: &str, allow_public_bind: 
             .build()
             .await,
     );
-    node.service_locator()
-        .register_security_config(SecurityConfig {
+    super::test_helpers::set_node_security(
+        &node,
+        SecurityConfig {
             disable_auth: true,
             allow_unauthenticated_public_bind: allow_public_bind,
             ..Default::default()
-        })
-        .await;
+        },
+    )
+    .await;
     AuthNode {
         node,
         port,
@@ -318,6 +333,16 @@ pub(super) fn user_token(key: &JwtKeyPair, admin: bool) -> String {
 
 /// A user token of `tenant-a` that holds exactly `namespaces` (empty: none).
 pub(super) fn user_token_holding(key: &JwtKeyPair, admin: bool, namespaces: &[&str]) -> String {
+    tenant_token(key, "tenant-a", admin, namespaces)
+}
+
+/// A user token of `tenant_id` holding exactly `namespaces`, signed with the node's `key`.
+pub(super) fn tenant_token(
+    key: &JwtKeyPair,
+    tenant_id: &str,
+    admin: bool,
+    namespaces: &[&str],
+) -> String {
     let now = chrono::Utc::now().timestamp();
     sign_jwt_with_keypair(
         key,
@@ -327,7 +352,7 @@ pub(super) fn user_token_holding(key: &JwtKeyPair, admin: bool, namespaces: &[&s
             iat: now,
             iss: "plexspaces".into(),
             aud: vec![],
-            tenant_id: "tenant-a".into(),
+            tenant_id: tenant_id.into(),
             roles: vec![],
             groups: vec![],
             is_admin: admin,
@@ -486,7 +511,10 @@ impl plexspaces_application::Application for Idle {
     ) -> Result<(), plexspaces_application::ApplicationError> {
         Ok(())
     }
-    async fn stop(&mut self) -> Result<(), plexspaces_application::ApplicationError> {
+    async fn stop(
+        &mut self,
+        _limit: std::time::Duration,
+    ) -> Result<(), plexspaces_application::ApplicationError> {
         Ok(())
     }
     fn as_any(&self) -> &dyn std::any::Any {
@@ -496,7 +524,7 @@ impl plexspaces_application::Application for Idle {
 
 /// `message` as a client sends it with `token`, naming `namespace` ("" = none) in `x-namespace`
 /// and forging a wildcard grant header, which the layer must strip.
-fn with_token<T>(message: T, token: &str, namespace: &str) -> tonic::Request<T> {
+pub(super) fn with_token<T>(message: T, token: &str, namespace: &str) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
     let metadata = request.metadata_mut();
     metadata.insert("authorization", format!("Bearer {token}").parse().unwrap());

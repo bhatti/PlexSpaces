@@ -201,18 +201,26 @@ pub async fn unregister_application<T: ObjectRegistryTrait + ?Sized>(
     app_name: &str,
     node_id: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-
-    object_registry
+    let removed = object_registry
         .unregister(
             ctx,
             ObjectType::ObjectTypeApplication,
             &format!("{app_name}@{node_id}"),
         )
-        .await
-        .map_err(|e| {
-            Box::new(std::io::Error::other(e.to_string()))
-                as Box<dyn std::error::Error + Send + Sync>
-        })
+        .await;
+    match removed {
+        // Idempotent: the namespace cleanup of an undeploy may already have removed the row.
+        Err(e)
+            if matches!(
+                e.downcast_ref::<crate::object_registry::ObjectRegistryError>(),
+                Some(crate::object_registry::ObjectRegistryError::ObjectNotFound(_))
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(Box::new(std::io::Error::other(e.to_string()))),
+        Ok(()) => Ok(()),
+    }
 }
 
 /// Build the canonical alias key for an actor identity.

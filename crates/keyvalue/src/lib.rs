@@ -30,7 +30,9 @@
 //! ## Multi-Tenancy
 //! Every operation takes a [`plexspaces_common::RequestContext`]; keys are scoped to its
 //! `(tenant_id, namespace)` in every backend, and nothing is visible across either boundary. A
-//! context with an empty `tenant_id` is refused by every operation of every backend.
+//! context with an empty `tenant_id` is refused by every operation of every backend with the typed
+//! `KeyValueStoreError::TenantRequired` (proto code `KEY_VALUE_STORE_ERROR_TENANT_REQUIRED`;
+//! `LockError::TenantRequired` for the lock managers), not a generic storage error.
 //!
 //! ## Backends
 //! All implement the same trait and pass the same conformance suite (`conformance.rs`):

@@ -21,6 +21,7 @@
 mod applications;
 mod capacity;
 mod heartbeat;
+mod inbound_tls;
 mod lifecycle_events;
 mod monitoring;
 mod readiness;

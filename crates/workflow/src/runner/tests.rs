@@ -43,7 +43,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::storage::definition_codec::{make_step, make_workflow_definition};
-use crate::storage::{ClaimDecision, PageRequest, RecoveryScope, SqlWorkflowStorage};
+use crate::storage::{ClaimDecision, CursorPageRequest, RecoveryScope, SqlWorkflowStorage};
 use crate::types::{
     ExecutionStatus, StepExecution, StepStatus, StepType, WorkflowDefinition, WorkflowExecution,
 };
@@ -190,7 +190,7 @@ impl WorkflowStorage for Spy {
         &self,
         ctx: &RequestContext,
         id: &str,
-        page: PageRequest,
+        page: CursorPageRequest,
     ) -> Result<Page<String>, WorkflowError> {
         self.inner.list_definition_versions(ctx, id, page).await
     }
@@ -199,7 +199,7 @@ impl WorkflowStorage for Spy {
         &self,
         ctx: &RequestContext,
         name_prefix: Option<&str>,
-        page: PageRequest,
+        page: CursorPageRequest,
     ) -> Result<Page<WorkflowDefinition>, WorkflowError> {
         self.inner.list_definitions(ctx, name_prefix, page).await
     }
@@ -261,6 +261,15 @@ impl WorkflowStorage for Spy {
         self.inner
             .update_execution_output_with_version(ctx, execution_id, output, expected_version)
             .await
+    }
+
+    async fn complete_execution(
+        &self,
+        ctx: &RequestContext,
+        execution_id: &str,
+        output: Value,
+    ) -> Result<(), WorkflowError> {
+        self.inner.complete_execution(ctx, execution_id, output).await
     }
 
     async fn update_heartbeat(
@@ -346,7 +355,7 @@ impl WorkflowStorage for Spy {
         &self,
         ctx: &RequestContext,
         execution_id: &str,
-        page: PageRequest,
+        page: CursorPageRequest,
     ) -> Result<Page<StepExecution>, WorkflowError> {
         if self.fail_history.load(Ordering::SeqCst) {
             return Err(WorkflowError::Storage("injected history failure".into()));
@@ -382,7 +391,7 @@ impl WorkflowStorage for Spy {
         statuses: Vec<ExecutionStatus>,
         node_id: Option<&str>,
         definition_id: Option<&str>,
-        page: PageRequest,
+        page: CursorPageRequest,
     ) -> Result<Page<WorkflowExecution>, WorkflowError> {
         self.inner
             .list_executions_by_status(ctx, statuses, node_id, definition_id, page)
@@ -395,7 +404,7 @@ impl WorkflowStorage for Spy {
         only_scope: Option<(&str, &str)>,
         stale_threshold_seconds: u64,
         statuses: Vec<ExecutionStatus>,
-        page: PageRequest,
+        page: CursorPageRequest,
     ) -> Result<Page<(RequestContext, WorkflowExecution)>, WorkflowError> {
         self.stale_requests.lock().unwrap().push((page.limit, page.after.clone()));
         self.stale_instants.lock().unwrap().push(Instant::now());
@@ -406,7 +415,7 @@ impl WorkflowStorage for Spy {
             return Err(WorkflowError::Storage("injected scan failure".into()));
         }
         let cap = *self.stale_page_cap.lock().unwrap();
-        let page = PageRequest {
+        let page = CursorPageRequest {
             limit: cap.map_or(page.limit, |cap| cap.min(page.limit)),
             after: page.after,
         };
@@ -540,6 +549,7 @@ impl Fixture {
         let recorder = Recorder::writing_to(self.spy.events.clone());
         let runner = WorkflowRunner::with_metrics(
             self.storage.clone(),
+            Arc::new(crate::simulated::SimulatedStepDispatcher),
             node_id,
             Arc::new(ManualClock::new()),
             config,
@@ -959,7 +969,7 @@ async fn assert_stopping_drops_the_branches(
     fx.spy.open_gate();
     let rows = fx
         .storage
-        .get_step_execution_history(&ctx(), &id, PageRequest::first(50))
+        .get_step_execution_history(&ctx(), &id, CursorPageRequest::first(50))
         .await
         .unwrap();
     let steps: Vec<_> = rows.items.iter().map(|row| row.step_id.as_str()).collect();
@@ -1287,7 +1297,7 @@ async fn resuming_an_execution_this_node_already_finished_is_refused_and_leaves_
     wait_idle(&runner).await;
     let finished = fx.execution(&ctx(), &id).await;
     assert_eq!(finished.status, ExecutionStatus::ExecutionStatusCompleted as i32);
-    let history = PageRequest::first(50);
+    let history = CursorPageRequest::first(50);
     let rows_before = fx.storage.get_step_execution_history(&ctx(), &id, history.clone()).await.unwrap();
 
     // The node owns the execution (a finished row keeps its node), so no claim is made; the
@@ -1334,6 +1344,9 @@ async fn the_drain_is_bounded_and_then_the_runs_are_aborted() {
         drain: Duration::from_secs(10),
         ..config()
     };
+    // A real database call inside the paused window lets the clock jump to the deadline, which
+    // times the release out; the real release is covered by the tests that stop under no clock
+    fx.spy.fake_releases.store(true, Ordering::SeqCst);
     let (runner, recorder) = fx.runner(NODE_A, draining);
     start(&runner, &ctx()).await.unwrap();
     wait_for_parked(&fx.spy, 1).await;
@@ -1348,6 +1361,7 @@ async fn the_drain_is_bounded_and_then_the_runs_are_aborted() {
     assert!(waited >= Duration::from_secs(10), "{waited:?}");
     assert!(waited < Duration::from_secs(60), "{waited:?}");
     assert_eq!((report.runs_stopped, report.released), (1, 1));
+    assert!(report.is_complete(), "{report:?}");
     assert_eq!(recorder.outcomes(), vec![RunOutcome::Aborted]);
 }
 
@@ -1401,7 +1415,7 @@ async fn claims_are_capped_by_free_resume_capacity() {
     let running = vec![ExecutionStatus::ExecutionStatusRunning];
     let left = fx
         .storage
-        .list_stale_executions(&proof, None, 30, running, PageRequest::first(10))
+        .list_stale_executions(&proof, None, 30, running, CursorPageRequest::first(10))
         .await
         .unwrap();
     assert_eq!(left.items.len(), 1);
@@ -1472,6 +1486,12 @@ async fn a_hand_built_invalid_configuration_is_refused_when_the_runner_is_built(
         ..RunnerConfig::default()
     };
     let fx = Fixture::new().await;
-    let built = WorkflowRunner::new(fx.storage.clone(), NODE_A, Arc::new(ManualClock::new()), broken);
+    let built = WorkflowRunner::new(
+        fx.storage.clone(),
+        Arc::new(crate::simulated::SimulatedStepDispatcher),
+        NODE_A,
+        Arc::new(ManualClock::new()),
+        broken,
+    );
     assert!(matches!(built, Err(WorkflowError::Storage(_))));
 }

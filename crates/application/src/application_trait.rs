@@ -64,7 +64,7 @@
 //!         Ok(())
 //!     }
 //!
-//!     async fn stop(&mut self) -> Result<(), ApplicationError> {
+//!     async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
 //!         // Graceful shutdown: drain work, save state
 //!         Ok(())
 //!     }
@@ -76,7 +76,7 @@
 //! ```
 
 use async_trait::async_trait;
-use plexspaces_actor::{BlobServiceTrait, InitializableServiceLocator};
+pub use plexspaces_actor::ApplicationNode;
 use prost_types;
 use std::sync::Arc;
 use thiserror::Error;
@@ -99,7 +99,7 @@ pub use plexspaces_proto::v1::application::{
 /// 4. **Stop**: `stop()` called, application drains work and saves state
 ///
 /// ## Design Notes
-/// - Applications receive a reference to `ApplicationNode` (minimal Node interface)
+/// - Applications receive a reference to `ApplicationNode` (the Node interface)
 /// - Applications are responsible for their own supervision trees
 /// - Applications should implement graceful shutdown (drain in-flight work)
 /// - Applications can be tested with mock `ApplicationNode` implementations
@@ -157,10 +157,12 @@ pub trait Application: Send + Sync {
     /// 4. Stop supervision tree and actors
     /// 5. Disconnect from external services
     ///
-    /// ## Timeout
-    /// Applications have `shutdown_timeout` from `ApplicationSpec` to complete.
-    /// If exceeded, node may force kill the application.
-    async fn stop(&mut self) -> Result<(), ApplicationError>;
+    /// ## Limit
+    /// `limit` is the graceful budget: the caller's own bound minus the time it reserves for the
+    /// force-stop, and the caller drops this future at that bound, a little after `limit`. An
+    /// implementation divides `limit` among its own steps, force-stops what is still running
+    /// when it ends and never adds a time constant of its own.
+    async fn stop(&mut self, limit: std::time::Duration) -> Result<(), ApplicationError>;
 
     /// Cleanup application-owned durable state during explicit undeploy.
     ///
@@ -215,6 +217,13 @@ pub trait Application: Send + Sync {
         None
     }
 
+    /// Turns `true`, and stays, once the application's supervision tree lost a child for good (a
+    /// restart budget was spent). The manager marks the application `Failed` then. The sender
+    /// drops with a stopped tree, which ends the watch. Applications without a tree return `None`.
+    async fn tree_failure(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        None
+    }
+
     /// The root supervisor this application declares, from which the manager counts the
     /// supervisors it tracks. Applications that declare none return `None`.
     fn supervisor_spec(&self) -> Option<&plexspaces_proto::supervision::v1::SupervisorSpec> {
@@ -243,6 +252,12 @@ pub struct ApplicationSettings<'a> {
     /// Own limit for one start (`ApplicationSpec.start_timeout`); `None` means the manager's
     /// default. The manager validates it at registration.
     pub start_timeout: Option<&'a prost_types::Duration>,
+    /// Own limit for one stop (`ApplicationSpec.shutdown_timeout`); `None`, zero or negative means
+    /// the caller's limit alone applies.
+    pub shutdown_timeout: Option<&'a prost_types::Duration>,
+    /// What to do when the supervision tree loses a child for good
+    /// (`ApplicationSpec.restart_policy`); `None` means mark the application failed and leave it.
+    pub restart_policy: Option<&'a plexspaces_proto::application::v1::ApplicationRestartPolicy>,
 }
 
 impl<'a> ApplicationSettings<'a> {
@@ -251,6 +266,8 @@ impl<'a> ApplicationSettings<'a> {
         Self {
             dependencies: &spec.dependencies,
             start_timeout: spec.start_timeout.as_ref(),
+            shutdown_timeout: spec.shutdown_timeout.as_ref(),
+            restart_policy: spec.restart_policy.as_ref(),
         }
     }
 }
@@ -262,79 +279,26 @@ pub enum FailureCause {
     /// `start()` failed or timed out and the cleanup `stop()` succeeded: restartable.
     StartFailed,
     /// `start()` failed or timed out and the cleanup `stop()` failed or timed out: it may have
-    /// left actors or registrations behind.
+    /// left actors or registrations behind. Also an unregister that began its cleanup and then
+    /// failed or was dropped: the cleanup may have destroyed part of what the application owned.
     CleanupFailed,
     /// `stop()` failed or timed out.
     StopFailed,
     /// A start or stop was abandoned (a panic in the application or its task).
     Abandoned,
+    /// A running application's supervision tree spent a restart budget and lost a child for good.
+    TreeFailed,
 }
 
 impl std::fmt::Display for FailureCause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             FailureCause::StartFailed => "its start failed",
-            FailureCause::CleanupFailed => "its start failed and the cleanup stop failed",
+            FailureCause::CleanupFailed => "a cleanup step failed",
             FailureCause::StopFailed => "its stop failed",
             FailureCause::Abandoned => "a start or stop was abandoned",
+            FailureCause::TreeFailed => "its supervision tree lost a child for good",
         })
-    }
-}
-
-/// Minimal Node interface needed by Applications
-///
-/// ## Purpose
-/// Defines the minimal infrastructure services that Applications need from the Node.
-/// This trait allows applications to be tested with mock implementations.
-///
-/// ## Design Notes
-/// - Applications should NOT access Node internals directly
-/// - This trait provides a stable interface for application development
-/// - Mock implementations can be used for testing applications in isolation
-/// - `ActorFactory` and other services are accessed via `service_locator().get_actor_factory()`,
-///   not as a direct method on `ApplicationNode` — keeping this trait minimal and stable
-#[async_trait]
-pub trait ApplicationNode: Send + Sync {
-    /// Get node ID
-    fn id(&self) -> &str;
-
-    /// Get node listen address (gRPC server address)
-    fn listen_addr(&self) -> &str;
-
-    /// Get ServiceLocator (optional - only Node implements this)
-    ///
-    /// ## Purpose
-    /// Allows applications to access ServiceLocator for other services.
-    /// Node implementations return Some(service_locator), mocks return None.
-    ///
-    /// ## Returns
-    /// Some(ServiceLocator) if available, None otherwise
-    fn service_locator(&self) -> Option<Arc<dyn plexspaces_actor::ServiceLocator>> {
-        None
-    }
-
-    /// Get InitializableServiceLocator (optional - only Node implements this)
-    ///
-    /// ## Purpose
-    /// Allows startup/initialization code to register services.
-    /// Node implementations return Some(...), mocks return None.
-    ///
-    /// ## Returns
-    /// Some(InitializableServiceLocator) if available, None otherwise
-    fn initializable_service_locator(&self) -> Option<Arc<dyn InitializableServiceLocator>> {
-        None
-    }
-
-    /// Get BlobService if available.
-    ///
-    /// ## Purpose
-    /// WASM actors need BlobService for blob_upload, blob_download, blob_list, etc.
-    /// Node implementations return Some(blob_service), mocks return None.
-    ///
-    /// ## Returns
-    /// Some(BlobServiceTrait) if available, None otherwise
-    async fn blob_service(&self) -> Option<Arc<dyn BlobServiceTrait>> {
-        None
     }
 }
 
@@ -356,6 +320,11 @@ pub enum ApplicationError {
     /// Application shutdown failed
     #[error("Application shutdown failed: {0}")]
     ShutdownFailed(String),
+
+    /// The tenant's actor cap refused an actor of the application (the registry's fixed text, no
+    /// counts and nothing about other tenants), so a deploy can answer RESOURCE_EXHAUSTED.
+    #[error("{0}")]
+    ActorLimitReached(&'static str),
 
     /// Application not found
     #[error("Application not found: {0}")]
@@ -455,6 +424,18 @@ pub enum ApplicationError {
         stopped: Vec<String>,
     },
 
+    /// An application of this name is already registered for the tenant.
+    #[error("Application '{0}' already registered")]
+    AlreadyRegistered(String),
+
+    /// The manager has no node context, so no application can start.
+    #[error("Node context not set. Call set_node_context() before starting applications.")]
+    NodeContextNotSet,
+
+    /// The task that ran a start or stop panicked or was cancelled.
+    #[error("{0}")]
+    LifecycleTaskFailed(String),
+
     /// Generic application error
     #[error("Application error: {0}")]
     Other(String),
@@ -479,7 +460,7 @@ impl ApplicationError {
             ApplicationError::ShutdownTimeout(_) => {
                 ApplicationErrorCode::ApplicationErrorShutdownTimeout
             }
-            ApplicationError::ActorSpawnFailed(_, _) => {
+            ApplicationError::ActorSpawnFailed(_, _) | ApplicationError::ActorLimitReached(_) => {
                 ApplicationErrorCode::ApplicationErrorActorSpawnFailed
             }
             ApplicationError::ActorStopFailed(_, _) => {
@@ -488,12 +469,19 @@ impl ApplicationError {
             ApplicationError::DependencyCycle(_) | ApplicationError::MissingDependency { .. } => {
                 ApplicationErrorCode::ApplicationErrorDependencyFailed
             }
-            ApplicationError::StartTimeout(_) => ApplicationErrorCode::ApplicationErrorStartupFailed,
+            ApplicationError::StartTimeout(_) | ApplicationError::NodeContextNotSet => {
+                ApplicationErrorCode::ApplicationErrorStartupFailed
+            }
             ApplicationError::StartAborted { cause, .. }
             | ApplicationError::StopAborted { cause, .. } => cause.code(),
-            ApplicationError::NotRestartable { .. }
-            | ApplicationError::ShuttingDown
-            | ApplicationError::InvalidState { .. }
+            ApplicationError::AlreadyRegistered(_) => {
+                ApplicationErrorCode::ApplicationErrorAlreadyRegistered
+            }
+            ApplicationError::NotRestartable { .. } | ApplicationError::InvalidState { .. } => {
+                ApplicationErrorCode::ApplicationErrorInvalidState
+            }
+            ApplicationError::ShuttingDown
+            | ApplicationError::LifecycleTaskFailed(_)
             | ApplicationError::Other(_) => {
                 ApplicationErrorCode::ApplicationErrorOther
             }
@@ -504,6 +492,12 @@ impl ApplicationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text holds for a cleanup that failed after a start and for one that failed in an unregister.
+    #[test]
+    fn test_cleanup_failed_text_does_not_name_a_start_or_a_stop() {
+        assert_eq!(FailureCause::CleanupFailed.to_string(), "a cleanup step failed");
+    }
 
     struct MockNode {
         id: String,
@@ -540,7 +534,7 @@ mod tests {
             Ok(())
         }
 
-        async fn stop(&mut self) -> Result<(), ApplicationError> {
+        async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
             Ok(())
         }
 
@@ -566,7 +560,7 @@ mod tests {
 
         app.start(node.clone()).await.unwrap();
         assert_eq!(app.health_check().await, HealthStatus::HealthStatusHealthy);
-        app.stop().await.unwrap();
+        app.stop(std::time::Duration::from_secs(1)).await.unwrap();
     }
 
     #[test]

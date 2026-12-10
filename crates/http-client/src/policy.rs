@@ -187,7 +187,10 @@ mod tests {
                 policy_template: None,
             },
         ];
-        assert!(validate_application_service_links(&rt, "acme", &bad).is_err());
+        assert_eq!(
+            validate_application_service_links(&rt, "acme", &bad).unwrap_err(),
+            "required_service_links: link \"missing\" is not available to tenant \"acme\""
+        );
     }
 
     #[test]
@@ -243,6 +246,9 @@ mod tests {
                 policy_template: Some("nope".to_string()),
             },
         ];
-        assert!(validate_application_service_links(&rt, "acme", &bad).is_err());
+        assert_eq!(
+            validate_application_service_links(&rt, "acme", &bad).unwrap_err(),
+            "required_service_links: unknown policy_template \"nope\" for link \"api\""
+        );
     }
 }

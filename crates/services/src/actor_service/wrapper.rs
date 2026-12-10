@@ -165,6 +165,20 @@ impl ActorServiceTrait for ActorServiceWrapper {
         self.0.unlink_actor(request).await
     }
 
+    async fn peer_link_actor(
+        &self,
+        request: Request<LinkActorRequest>,
+    ) -> Result<Response<LinkActorResponse>, Status> {
+        self.0.peer_link_actor(request).await
+    }
+
+    async fn peer_unlink_actor(
+        &self,
+        request: Request<UnlinkActorRequest>,
+    ) -> Result<Response<UnlinkActorResponse>, Status> {
+        self.0.peer_unlink_actor(request).await
+    }
+
     async fn check_actor_exists(
         &self,
         request: Request<CheckActorExistsRequest>,

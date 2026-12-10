@@ -28,7 +28,8 @@ use plexspaces_actor::ApplicationManager;
 use plexspaces_dashboard::{DashboardServiceImpl, HealthReporterAccess};
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::application::v1::{
-    application_service_server::ApplicationService, ApplicationSpec, DeployApplicationRequest,
+    application_deploy_service_server::ApplicationDeployService, ApplicationSpec,
+    DeployApplicationRequest,
 };
 use plexspaces_proto::common::v1::ActorIdentity;
 use plexspaces_proto::dashboard::v1::{
@@ -120,15 +121,14 @@ async fn create_dashboard_service(node: Arc<Node>) -> DashboardServiceImpl {
     let health_reporter_access: Arc<dyn HealthReporterAccess + Send + Sync> =
         Arc::new(HealthReporterAccessImpl { health_reporter });
 
+    let (host_metrics, process_sampler) = plexspaces_services::host_metrics::test_samplers();
     DashboardServiceImpl::with_health_reporter(
         service_locator,
         health_reporter_access,
-        Arc::new(plexspaces_services::host_metrics::HostMetricsSampler::new()),
-        Arc::new(std::sync::Mutex::new(
-            plexspaces_actor::ProcessResourceSampler::new().expect("current process"),
-        )),
+        host_metrics,
+        process_sampler,
         None,
-        tokio::time::Instant::now(),
+        tokio::time::Instant::now(), std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
     )
 }
 
@@ -196,17 +196,25 @@ async fn test_wasm_deployment_with_applicationspec_creates_actors() {
         }),
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         metadata: None,
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     };
 
     // Get WASM file or create minimal one (use shared module for performance)
     let wasm_bytes = calculator_wasm_bytes().to_vec();
 
     // Deploy via gRPC ApplicationService (more reliable than HTTP for ApplicationSpec)
-    use plexspaces_services::application_service::ApplicationServiceImpl;
-    let app_service = ApplicationServiceImpl::new(node.service_locator().clone(), None);
+    use plexspaces_services::application_service::{
+        ApplicationDeployServiceImpl, ApplicationServiceImpl,
+    };
+    let app_service = ApplicationDeployServiceImpl::new(ApplicationServiceImpl::new(
+        node.service_locator().clone(),
+        None,
+        node.configured_shutdown_grace().await, std::sync::Arc::new(plexspaces_actor::NoMetricScopes),
+    ));
 
     let wasm_module = WasmModule {
         name: "test-wasm-app".to_string(),
@@ -219,7 +227,6 @@ async fn test_wasm_deployment_with_applicationspec_creates_actors() {
     let deploy_request = DeployApplicationRequest {
         request_id: ulid::Ulid::new().to_string(),
         application_id: "test-wasm-app-001".to_string(),
-        name: "test-wasm-app".to_string(),
         version: "1.0.0".to_string(),
         wasm_module: Some(wasm_module),
         config: Some(app_spec.clone()),
@@ -227,8 +234,10 @@ async fn test_wasm_deployment_with_applicationspec_creates_actors() {
     };
 
     // ACT: Deploy application
-    let deploy_response =
-        ApplicationService::deploy_application(&app_service, Request::new(deploy_request)).await;
+    // An API request is one the auth layer processed; this node runs without authentication.
+    let mut api_request = Request::new(deploy_request);
+    api_request.extensions_mut().insert(plexspaces_actor::AuthLayerApplied::new(false));
+    let deploy_response = ApplicationDeployService::deploy_application(&app_service, api_request).await;
     let deploy_result = deploy_response
         .expect("deploying the calculator component must succeed")
         .into_inner();

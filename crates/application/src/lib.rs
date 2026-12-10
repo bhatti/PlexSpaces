@@ -31,8 +31,8 @@
 //! - Applications have lifecycle hooks (start, stop)
 //!
 //! ## Design Notes
-//! - Application trait is defined in `plexspaces-actor` (core types)
-//! - This crate provides the management and application implementations
+//! - The `Application` trait and the management and application implementations are all
+//!   defined in this crate
 //! - Uses proto-generated types from `plexspaces_proto`
 
 // Application trait is defined in this crate (application_trait.rs)
@@ -50,10 +50,14 @@ pub use application_manager::ApplicationManagerImpl;
 pub type ApplicationManager = ApplicationManagerImpl;
 
 pub mod child_spec_util;
+pub(crate) mod root_slot;
+pub(crate) mod tree_assembly;
 pub mod lifecycle_report;
 
 #[cfg(test)]
 mod test_recorder;
+#[cfg(test)]
+mod test_stop_factory;
 
 // Application implementations
 pub mod application_impl;
@@ -64,7 +68,7 @@ pub mod wasm_message_sender;
 // Re-export application implementations
 pub use application_impl::SpecApplication;
 pub use application_manager_ext::ApplicationManagerExt;
-pub use wasm_application::WasmApplication;
+pub use wasm_application::{GuestDurability, WasmApplication};
 
 // Re-export proto types for convenience
 pub use plexspaces_proto::application::v1::{

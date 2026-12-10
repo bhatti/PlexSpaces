@@ -22,7 +22,7 @@
 use super::*;
 use crate::SqliteJournalStorage;
 use plexspaces_common::RequestContextExt;
-use plexspaces_service_traits::SideEffectOpError;
+use plexspaces_service_traits::{SideEffectOp, SideEffectOpError};
 use std::sync::atomic::AtomicU32;
 
 const CALL: SideEffectType = SideEffectType::SideEffectTypeExternalCall;
@@ -208,4 +208,134 @@ async fn unbinding_releases_the_actor_and_its_message() {
 
     assert!(ctx.state().message.is_none());
     assert_eq!(&*ctx.state().actor_id, "");
+}
+
+// ── claim / record: the two-step form a WASM guest drives ────────────────────
+
+use plexspaces_service_traits::SideEffectClaim;
+
+#[tokio::test]
+async fn a_live_claim_then_record_journals_the_outcome_at_the_next_sequence() {
+    let (ctx, storage) = context(true).await;
+    ctx.begin_message(1);
+    ctx.restore_sequence(1);
+
+    let SideEffectClaim::Live(step) = ctx.claim("fetch").await.unwrap() else {
+        panic!("a live message claims a live step");
+    };
+    ctx.record(step, "fetch", CALL, Ok(b"data".to_vec())).await.unwrap();
+
+    let entries = storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].sequence, 2);
+    let Some(Entry::SideEffectExecuted(effect)) = &entries[0].entry else { panic!() };
+    assert_eq!((effect.effect_id.as_str(), effect.response.as_slice()), ("fetch", &b"data"[..]));
+}
+
+#[tokio::test]
+async fn a_replayed_claim_serves_the_journaled_outcome_and_writes_nothing() {
+    let (ctx, storage) = context(true).await;
+    ctx.begin_replayed_message(7, vec![step("fetch", b"journaled")], false);
+
+    let claim = ctx.claim("fetch").await.unwrap();
+
+    assert!(matches!(claim, SideEffectClaim::Replayed(Ok(ref v)) if v == b"journaled"));
+    assert!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_recorded_failure_replays_as_the_same_failure() {
+    let (ctx, _) = context(true).await;
+    ctx.begin_message(1);
+    let SideEffectClaim::Live(step) = ctx.claim("call").await.unwrap() else { panic!() };
+    ctx.record(step, "call", CALL, Err("no route".to_string())).await.unwrap();
+    ctx.end_message();
+
+    let entries = ctx.storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap();
+    let Some(Entry::SideEffectExecuted(effect)) = &entries[0].entry else { panic!() };
+    ctx.begin_replayed_message(
+        1,
+        vec![ReplayedStep { name: "call".into(), outcome: Err(effect.error.clone()) }],
+        false,
+    );
+
+    let claim = ctx.claim("call").await.unwrap();
+
+    assert!(matches!(claim, SideEffectClaim::Replayed(Err(ref m)) if m == "no route"));
+}
+
+#[tokio::test]
+async fn a_record_after_its_message_ended_is_rejected() {
+    let (ctx, storage) = context(true).await;
+    ctx.begin_message(1);
+    let SideEffectClaim::Live(step) = ctx.claim("late").await.unwrap() else { panic!() };
+    ctx.end_message();
+
+    let err = ctx.record(step, "late", CALL, Ok(Vec::new())).await.unwrap_err();
+
+    assert!(matches!(err, SideEffectError::OutsideMessage(name) if name == "late"));
+    assert!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_record_with_a_step_of_another_message_is_rejected() {
+    let (ctx, storage) = context(true).await;
+    ctx.begin_message(1);
+    let SideEffectClaim::Live(old) = ctx.claim("a").await.unwrap() else { panic!() };
+    ctx.end_message();
+    ctx.begin_message(2);
+
+    let err = ctx.record(old, "a", CALL, Ok(Vec::new())).await.unwrap_err();
+
+    assert!(matches!(err, SideEffectError::StaleStep { sequence: 1, step: 0, .. }), "{err}");
+    assert!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn without_caching_a_claim_is_live_and_a_record_writes_nothing() {
+    let (ctx, storage) = context(false).await;
+
+    let SideEffectClaim::Live(step) = ctx.claim("x").await.unwrap() else { panic!() };
+    ctx.record(step, "x", CALL, Ok(b"v".to_vec())).await.unwrap();
+
+    assert!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn records_must_follow_the_claim_order_and_each_step_records_once() {
+    let (ctx, storage) = context(true).await;
+    ctx.begin_message(1);
+    let SideEffectClaim::Live(first) = ctx.claim("a").await.unwrap() else { panic!() };
+    let SideEffectClaim::Live(second) = ctx.claim("b").await.unwrap() else { panic!() };
+
+    let early = ctx.record(second, "b", CALL, Ok(Vec::new())).await.unwrap_err();
+    assert!(matches!(early, SideEffectError::OutOfOrder { step: 1, .. }), "{early}");
+    ctx.record(first, "a", CALL, Ok(Vec::new())).await.unwrap();
+    let twice = ctx.record(first, "a", CALL, Ok(Vec::new())).await.unwrap_err();
+    assert!(matches!(twice, SideEffectError::OutOfOrder { step: 0, .. }), "{twice}");
+    ctx.record(second, "b", CALL, Ok(Vec::new())).await.unwrap();
+
+    let names: Vec<_> = storage
+        .replay_from(&req_ctx(), "actor-1", 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.entry {
+            Some(Entry::SideEffectExecuted(effect)) => Some(effect.effect_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["a", "b"], "the journal holds each step once, in claim order");
+}
+
+#[tokio::test]
+async fn a_record_for_a_different_name_than_the_claim_is_rejected() {
+    let (ctx, storage) = context(true).await;
+    ctx.begin_message(1);
+    let SideEffectClaim::Live(step) = ctx.claim("a").await.unwrap() else { panic!() };
+
+    let err = ctx.record(step, "other", CALL, Ok(Vec::new())).await.unwrap_err();
+
+    assert!(matches!(err, SideEffectError::OutOfOrder { step: 0, .. }), "{err}");
+    assert!(storage.replay_from(&req_ctx(), "actor-1", 0).await.unwrap().is_empty());
 }

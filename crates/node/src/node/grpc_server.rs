@@ -27,29 +27,47 @@ use super::definition::Node;
 use super::error::NodeError;
 use super::grpc_services::{GrpcServices, PlatformServices, WorkloadServices};
 use crate::http_routes::AuthRouteState;
-use plexspaces_actor::{GrpcCompression, InitializableServiceLocator as _};
+use plexspaces_actor::GrpcCompression;
 use plexspaces_grpc_middleware::{GrpcHttpServerBuilder, JwtKeyPair};
 use plexspaces_proto::{ActorServiceServer, ProcessGroupServiceServer, TupleSpaceServiceServer};
 use std::sync::Arc;
+use tower::Layer as _;
 
-/// Maximum gRPC message size: 5MB, larger than the 4MB default for flexibility.
-/// For large WASM file uploads (>5MB), use the HTTP multipart endpoint instead.
-const GRPC_MAX_MESSAGE_SIZE: usize = 5 * 1024 * 1024;
+/// The message size limit a generated server is registered with: module-sized for the
+/// single-purpose module services, 5 MiB for every other (`grpc_auth::service_decode_limit`).
+fn message_limit_of<S: tonic::server::NamedService>(_server: &S) -> usize {
+    limit_of_type::<S>()
+}
 
-/// Registers one generated gRPC server on a builder with the node-wide compression and
-/// message size limits.
+/// [`message_limit_of`] for a server type.
+fn limit_of_type<S: tonic::server::NamedService>() -> usize {
+    crate::grpc_auth::service_decode_limit(S::NAME)
+}
+
+/// Registers one generated gRPC server on a builder with the node-wide compression and the
+/// message size limit of its service.
 ///
 /// A macro because each generated server is a distinct type with its own
 /// `max_*_message_size` methods; a generic function could not name them.
 macro_rules! add_service {
-    ($builder:expr, $compression:expr, $server:expr) => {
-        $builder.grpc_service(tonic_web::enable(plexspaces_actor::grpc_server!(
-            $server
-                .max_decoding_message_size(GRPC_MAX_MESSAGE_SIZE)
-                .max_encoding_message_size(GRPC_MAX_MESSAGE_SIZE),
+    ($builder:expr, $compression:expr, $server:expr) => {{
+        let server = $server;
+        let limit = message_limit_of(&server);
+        $builder.grpc_service(grpc_web(plexspaces_actor::grpc_server!(
+            server
+                .max_decoding_message_size(limit)
+                .max_encoding_message_size(limit),
             $compression
         )))
-    };
+    }};
+}
+
+/// Serves `service` to browsers too: gRPC-Web requests are translated to native gRPC.
+fn grpc_web<S>(service: S) -> <tonic_web::GrpcWebLayer as tower::Layer<S>>::Service
+where
+    tonic_web::GrpcWebLayer: tower::Layer<S>,
+{
+    tonic_web::GrpcWebLayer::new().layer(service)
 }
 
 /// What the user-service registration produces for the HTTP side of the node.
@@ -71,7 +89,8 @@ impl Node {
         blob_service: Option<&Arc<plexspaces_blob::BlobService>>,
     ) -> GrpcHttpServerBuilder {
         let compression = services.compression.clone();
-        let builder = Self::register_core_services(GrpcHttpServerBuilder::new(addr), services);
+        let builder = GrpcHttpServerBuilder::new(addr).tcp_backlog(self.tcp_backlog().await);
+        let builder = Self::register_core_services(builder, services);
         let builder = Self::register_blob_service(builder, blob_service, &compression);
         let builder = self.register_service_link_service(builder, &compression).await;
         self.register_object_registry_service(builder, &compression)
@@ -97,8 +116,11 @@ impl Node {
         workload: WorkloadServices,
         c: &GrpcCompression,
     ) -> GrpcHttpServerBuilder {
+        use plexspaces_proto::application::v1::application_deploy_service_server::ApplicationDeployServiceServer;
         use plexspaces_proto::application::v1::application_service_server::ApplicationServiceServer;
+        use plexspaces_services::application_service::ApplicationDeployServiceImpl;
         use plexspaces_proto::keyvalue::v1::key_value_service_server::KeyValueServiceServer;
+        use plexspaces_proto::pool::v1::pool_service_server::PoolServiceServer;
         use plexspaces_proto::scheduling::v1::scheduling_service_server::SchedulingServiceServer;
         use plexspaces_proto::wasm::v1::wasm_runtime_service_server::WasmRuntimeServiceServer;
         use plexspaces_services::actor_service::ActorServiceWrapper;
@@ -110,11 +132,15 @@ impl Node {
         );
         let builder = add_service!(builder, c, TupleSpaceServiceServer::new(workload.tuplespace));
         let builder = add_service!(builder, c, KeyValueServiceServer::new(workload.keyvalue));
+        let builder = add_service!(builder, c, PoolServiceServer::new(workload.pools));
         let builder = add_service!(builder, c, SchedulingServiceServer::new(workload.scheduling));
+        let builder = add_service!(builder, c, WasmRuntimeServiceServer::new(workload.wasm_runtime));
         let builder = add_service!(
             builder,
             c,
-            WasmRuntimeServiceServer::new(workload.wasm_runtime)
+            ApplicationDeployServiceServer::new(ApplicationDeployServiceImpl::new(
+                workload.application.as_ref().clone()
+            ))
         );
         add_service!(
             builder,
@@ -140,7 +166,7 @@ impl Node {
             HealthServer::new(platform.standard_health),
             c
         );
-        let builder = builder.grpc_service(tonic_web::enable(standard_health_service));
+        let builder = builder.grpc_service(grpc_web(standard_health_service));
         let builder = add_service!(builder, c, SystemServiceServer::new(platform.system));
         let builder = add_service!(builder, c, MetricsServiceServer::from_arc(platform.metrics));
         let builder = add_service!(
@@ -207,10 +233,7 @@ impl Node {
     ) -> GrpcHttpServerBuilder {
         use plexspaces_proto::node::v1::service_link_service_server::ServiceLinkServiceServer;
         use plexspaces_services::service_link_service::ServiceLinkServiceImpl;
-        let sls = ServiceLinkServiceImpl::new(
-            self.service_locator.clone() as Arc<dyn plexspaces_actor::InitializableServiceLocator>,
-        )
-        .await;
+        let sls = ServiceLinkServiceImpl::new(self.service_locator.clone()).await;
         // Register in ServiceLocator so dashboard can query live service links
         self.service_locator
             .register_service_link_service(Arc::new(sls.clone()))
@@ -360,8 +383,9 @@ impl Node {
 
         let oidc_cfg = self
             .service_locator
-            .get_security_config()
+            .get_runtime_config()
             .await
+            .and_then(|runtime| runtime.security)
             .and_then(|sc| sc.oidc);
         if let (Some(cfg), Some(kp)) = (oidc_cfg, key_pair) {
             match build_oidc_state(&cfg, user_repo.clone(), tenant_repo.clone(), kp).await {
@@ -387,6 +411,8 @@ impl Node {
         http_routes: axum::Router,
         grpc_auth: crate::grpc_auth::GrpcAuthState,
         cors_allowed_origins: Vec<String>,
+        rate_limit: Option<Arc<super::grpc_rate_limit_layer::TenantRateLimiter>>,
+        tracer: Option<Arc<super::grpc_tracing::GrpcTracer>>,
     ) -> Result<(tokio::net::TcpListener, axum::Router), NodeError> {
         crate::grpc_auth::ensure_services_classified(builder.service_names()).map_err(
             |missing| {
@@ -398,7 +424,21 @@ impl Node {
         )?;
         builder
             .cors_allowed_origins(cors_allowed_origins)
-            .wrap_grpc_routes(move |routes| crate::grpc_auth::guard_grpc_routes(routes, grpc_auth))
+            .wrap_grpc_routes(move |routes| {
+                // Both go on first so the auth layer wraps them: they then see the verified
+                // caller (the tenant to limit, the callers whose trace context is trusted).
+                let routes = match rate_limit {
+                    Some(limiter) => {
+                        super::grpc_rate_limit_layer::limit_tenant_calls(routes, limiter)
+                    }
+                    None => routes,
+                };
+                let routes = match tracer {
+                    Some(tracer) => super::grpc_tracing::trace_authenticated_calls(routes, tracer),
+                    None => routes,
+                };
+                crate::grpc_auth::guard_grpc_routes(routes, grpc_auth)
+            })
             .http_routes(http_routes)
             .build()
             .await
@@ -511,6 +551,27 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
 
+    #[test]
+    fn only_the_module_services_are_registered_with_a_module_sized_limit() {
+        use plexspaces_proto::application::v1::application_deploy_service_server::ApplicationDeployServiceServer;
+        use plexspaces_proto::application::v1::application_service_server::ApplicationServiceServer;
+        use plexspaces_proto::wasm::v1::wasm_runtime_service_server::WasmRuntimeServiceServer;
+        use plexspaces_services::application_service::{
+            ApplicationDeployServiceImpl, ApplicationServiceImpl,
+        };
+
+        let module = crate::grpc_auth::MODULE_MAX_REQUEST_BYTES;
+        assert_eq!(limit_of_type::<ApplicationDeployServiceServer<ApplicationDeployServiceImpl>>(), module);
+        assert_eq!(
+            limit_of_type::<WasmRuntimeServiceServer<plexspaces_wasm_runtime::grpc_service::WasmRuntimeServiceImpl>>(),
+            module
+        );
+        assert_eq!(
+            limit_of_type::<ApplicationServiceServer<ApplicationServiceImpl>>(),
+            5 * 1024 * 1024
+        );
+    }
+
     async fn has_tenants_table(pool: &sqlx::SqlitePool) -> bool {
         sqlx::query("SELECT 1 FROM tenants LIMIT 1").fetch_optional(pool).await.is_ok()
     }
@@ -546,11 +607,12 @@ mod tests {
     }
 
     /// The status and `grpc-status` of `GET path` on the sealed server (a tonic health service
-    /// and no HTTP routes), with `authorization` when given.
+    /// and no HTTP routes), with `authorization` when given and the gRPC content type when `grpc`.
     async fn sealed_answer(
         key: &Arc<JwtKeyPair>,
         path: &str,
         authorization: Option<&str>,
+        grpc: bool,
     ) -> (StatusCode, String) {
         use crate::http_gateway::test_support::request;
         use tower::ServiceExt;
@@ -564,10 +626,17 @@ mod tests {
             clock: Arc::new(plexspaces_common::SystemClock),
         };
         let (_listener, router) =
-            Node::seal_grpc_http_server(builder, axum::Router::new(), state, Vec::new())
+            Node::seal_grpc_http_server(builder, axum::Router::new(), state, Vec::new(), None, None)
                 .await
                 .unwrap();
-        let response = router.oneshot(request("GET", path, authorization, None)).await.unwrap();
+        let mut request = request("GET", path, authorization, None);
+        if grpc {
+            request.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/grpc"),
+            );
+        }
+        let response = router.oneshot(request).await.unwrap();
         let grpc_status = response
             .headers()
             .get("grpc-status")
@@ -577,26 +646,23 @@ mod tests {
         (response.status(), grpc_status)
     }
 
-    /// In the real server an unknown URL is answered by the gRPC guard of tonic's fallback, not
-    /// by a bare router 404 (docs/security.md, "HTTP gateway"): it never answers 404 and never
-    /// serves anything, with or without a credential.
+    /// A plain HTTP request to an unknown URL is a 404 whatever its credential; a gRPC request
+    /// to an unclassified method is refused by the guard before the credential is looked at
+    /// (docs/security.md, "HTTP gateway").
     #[tokio::test]
-    async fn an_unknown_path_is_answered_by_the_grpc_guard_not_by_a_router_404() {
+    async fn an_unknown_path_is_a_404_for_http_and_the_grpc_guard_for_grpc() {
         use crate::http_gateway::test_support::{bearer, test_key};
 
         let key = test_key();
         let valid = bearer(&key, false);
-        let without_token = sealed_answer(&key, "/no/such/route", None).await;
-        let bad_token = sealed_answer(&key, "/no/such/route", Some("Bearer not-a-token")).await;
-        let valid_token = sealed_answer(&key, "/no/such/route", Some(&valid)).await;
-
-        // A gRPC refusal is HTTP 200 with the status in `grpc-status` (7: permission denied).
-        // An unclassified method is refused before the credential is looked at, so the answer
-        // is the same with no token, a bad one and a valid one: no credential oracle.
-        let refused = (StatusCode::OK, "7".to_string());
-        assert_eq!(without_token, refused);
-        assert_eq!(bad_token, refused);
-        assert_eq!(valid_token, refused);
+        for authorization in [None, Some("Bearer not-a-token"), Some(valid.as_str())] {
+            let plain = sealed_answer(&key, "/no/such/route", authorization, false).await;
+            assert_eq!(plain, (StatusCode::NOT_FOUND, "-".to_string()), "{authorization:?}");
+            // A gRPC refusal is HTTP 200 with the status in `grpc-status` (7: permission denied),
+            // the same with no token, a bad one and a valid one: no credential oracle.
+            let grpc = sealed_answer(&key, "/no/such/route", authorization, true).await;
+            assert_eq!(grpc, (StatusCode::OK, "7".to_string()), "{authorization:?}");
+        }
     }
 
     #[tokio::test]

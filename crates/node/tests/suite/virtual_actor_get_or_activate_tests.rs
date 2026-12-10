@@ -10,8 +10,7 @@ use plexspaces_actor::Message;
 use plexspaces_actor::ActorBuilder;
 use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType,
-    InitializableServiceLocator, RequestContextExt,
+    Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType, RequestContextExt,
 };
 use plexspaces_journaling::VirtualActorFacet;
 use plexspaces_node::NodeBuilder;
@@ -173,18 +172,16 @@ async fn test_get_or_activate_with_virtual_facet_lazy() {
 
     // Register BehaviorRegistry so that activate_virtual_actor can rebuild the actor
     // from its stored actor_type ("GenServer") when the lazy actor receives its first message.
-    use plexspaces_actor::behavior_factory::BehaviorRegistry;
-    let registry = BehaviorRegistry::new();
+    use plexspaces_actor::ServiceLocator;
+    let registry = node.service_locator().get_behavior_registry().await.unwrap();
     registry
-        .register_simple("gen_server", || {
+        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", || {
             Box::pin(
                 async move { Ok(Box::new(TestActor::new()) as Box<dyn plexspaces_actor::Actor>) },
             )
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(registry))
-        .await;
+        .await
+        .unwrap();
 
     let actor_id = test_runtime_actor_id("test-actor-lazy", "test-node");
 

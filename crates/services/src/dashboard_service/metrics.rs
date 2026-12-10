@@ -131,17 +131,9 @@ impl DashboardMetricsQuery {
 }
 
 impl DashboardServiceImpl {
-    /// The node's Prometheus exposition text, from its metrics service or, failing that, its
-    /// bare renderer; `None` when neither is registered.
-    pub(super) async fn prometheus_exposition(&self) -> Option<String> {
-        if let Some(access) = self.service_locator.get_metrics_service_access().await {
-            Some(access.export_prometheus_text().await)
-        } else if let Some(renderer) = self.service_locator.get_metrics_prometheus_renderer().await
-        {
-            Some(renderer.render_prometheus_text())
-        } else {
-            None
-        }
+    /// The node's Prometheus exposition text, from its metrics service.
+    pub(super) async fn prometheus_exposition(&self) -> String {
+        self.metrics.export_prometheus_text().await
     }
 
     pub(super) async fn get_dashboard_metrics_impl(
@@ -157,11 +149,7 @@ impl DashboardServiceImpl {
         let query =
             DashboardMetricsQuery::from_request(req, MetricsVisibility::of_caller(&scope.caller))?;
 
-        let exposition = self.prometheus_exposition().await.ok_or_else(|| {
-            Status::failed_precondition(
-                "metrics service not registered (no Prometheus recorder on this node)",
-            )
-        })?;
+        let exposition = self.prometheus_exposition().await;
         Ok(Response::new(query.answer(&exposition)))
     }
 

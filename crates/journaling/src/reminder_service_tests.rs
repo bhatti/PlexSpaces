@@ -29,7 +29,7 @@ use crate::test_mocks::{MockActorFactory, MockStateChecker};
 use crate::SqliteJournalStorage;
 use async_trait::async_trait;
 use plexspaces_proto::common::v1::Message as ProtoMessage;
-use plexspaces_service_traits::ActorRef;
+use plexspaces_service_traits::SpawnedActorRef;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
@@ -45,10 +45,12 @@ struct Delivery {
     reminder: String,
 }
 
-/// `ActorService` recording deliveries, with a switch to fail every send.
+/// `ActorService` recording deliveries, with switches to fail every send (`failing`) or to
+/// answer that the target actor does not exist (`gone`).
 struct RecordingService {
     sent: mpsc::UnboundedSender<Delivery>,
     failing: AtomicBool,
+    gone: AtomicBool,
     attempts: AtomicUsize,
 }
 
@@ -58,6 +60,7 @@ impl RecordingService {
         let service = Arc::new(Self {
             sent,
             failing: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
             attempts: AtomicUsize::new(0),
         });
         (service, received)
@@ -70,7 +73,7 @@ impl ActorService for RecordingService {
         &self,
         _ctx: &RequestContext,
         _spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
-    ) -> Result<ActorRef, BoxError> {
+    ) -> Result<SpawnedActorRef, BoxError> {
         Err("spawn_actor not implemented for tests".into())
     }
 
@@ -79,8 +82,13 @@ impl ActorService for RecordingService {
         ctx: &RequestContext,
         actor_id: &str,
         message: ProtoMessage,
-    ) -> Result<String, BoxError> {
+    ) -> Result<String, plexspaces_service_traits::ActorSendError> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.gone.load(Ordering::SeqCst) {
+            return Err(plexspaces_service_traits::ActorSendError::NotFound(
+                "Actor not found".to_string(),
+            ));
+        }
         if self.failing.load(Ordering::SeqCst) {
             return Err("injected send failure".into());
         }
@@ -110,7 +118,11 @@ impl ActorStateChecker for InactiveActors {
 
 #[async_trait]
 impl ActorFactory for InactiveActors {
-    async fn activate_virtual_actor(&self, _ctx: &RequestContext, _actor_id: &ActorId) -> Result<(), BoxError> {
+    async fn activate_virtual_actor(
+        &self,
+        _ctx: &RequestContext,
+        _actor_id: &ActorId,
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
         self.activations.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -120,11 +132,18 @@ impl ActorFactory for InactiveActors {
         ctx: &RequestContext,
         spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
         facets: Vec<Box<dyn plexspaces_facet::Facet>>,
-    ) -> Result<Arc<dyn plexspaces_service_traits::MessageSender>, BoxError> {
+    ) -> Result<
+        Arc<dyn plexspaces_service_traits::MessageSender>,
+        plexspaces_service_traits::ActorFactoryError,
+    > {
         MockActorFactory.spawn_actor(ctx, spec, facets).await
     }
 
-    async fn stop_actor(&self, ctx: &RequestContext, actor_id: &ActorId) -> Result<(), BoxError> {
+    async fn stop_actor(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
         MockActorFactory.stop_actor(ctx, actor_id).await
     }
 }
@@ -364,6 +383,33 @@ fn lease_doubles_per_failed_attempt_up_to_the_backoff_cap() {
     let secs: Vec<u64> = (0..9).map(|attempts| lease_for(attempts).as_secs()).collect();
     assert_eq!(secs, [30, 60, 120, 240, 480, 960, 1920, 3600, 3600]);
     assert_eq!(lease_for(u32::MAX), MAX_BACKOFF);
+}
+
+#[tokio::test]
+async fn a_reminder_whose_actor_stays_missing_is_retired_after_three_attempts_not_ten() {
+    let storage = memory_storage().await;
+    let (service, _received) = RecordingService::new();
+    service.gone.store(true, Ordering::SeqCst);
+    let dispatcher = dispatcher_over(storage.clone(), service.clone());
+    let actor = canonical("a1");
+    register(&storage, SCOPE_A, &state(SCOPE_A, &actor, "r", Some(3600), 0, at(0))).await;
+    let neighbour = canonical("a2");
+    register(&storage, SCOPE_B, &state(SCOPE_B, &neighbour, "r", Some(3600), 0, at(0))).await;
+
+    let mut now = at(0);
+    for attempt in 0..GONE_RETIRE_AFTER_ATTEMPTS {
+        dispatcher.poll_once(now).await;
+        assert_eq!(service.attempts.load(Ordering::SeqCst), 2 * (attempt as usize + 1));
+        if attempt + 1 < GONE_RETIRE_AFTER_ATTEMPTS {
+            assert_eq!(stored(&storage, SCOPE_A, &actor).await.len(), 1, "one answer is not proof");
+            now += lease_for(attempt);
+        }
+    }
+
+    assert!(stored(&storage, SCOPE_A, &actor).await.is_empty(), "retired on the third answer");
+    assert!(stored(&storage, SCOPE_B, &neighbour).await.is_empty(), "each scope retires its own");
+    dispatcher.poll_once(now + MAX_BACKOFF * 2).await;
+    assert_eq!(service.attempts.load(Ordering::SeqCst), 2 * GONE_RETIRE_AFTER_ATTEMPTS as usize);
 }
 
 #[tokio::test]
@@ -732,7 +778,7 @@ impl ActorService for HangingService {
         &self,
         ctx: &RequestContext,
         spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
-    ) -> Result<ActorRef, BoxError> {
+    ) -> Result<SpawnedActorRef, BoxError> {
         self.inner.spawn_actor(ctx, spec).await
     }
 
@@ -741,7 +787,7 @@ impl ActorService for HangingService {
         ctx: &RequestContext,
         actor_id: &str,
         message: ProtoMessage,
-    ) -> Result<String, BoxError> {
+    ) -> Result<String, plexspaces_service_traits::ActorSendError> {
         if actor_id == self.hung {
             std::future::pending::<()>().await;
         }
@@ -799,7 +845,11 @@ impl ActorStateChecker for HangingActivation {
 
 #[async_trait]
 impl ActorFactory for HangingActivation {
-    async fn activate_virtual_actor(&self, _ctx: &RequestContext, _actor_id: &ActorId) -> Result<(), BoxError> {
+    async fn activate_virtual_actor(
+        &self,
+        _ctx: &RequestContext,
+        _actor_id: &ActorId,
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
         self.started.fetch_add(1, Ordering::SeqCst);
         std::future::pending().await
     }
@@ -809,11 +859,18 @@ impl ActorFactory for HangingActivation {
         ctx: &RequestContext,
         spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
         facets: Vec<Box<dyn plexspaces_facet::Facet>>,
-    ) -> Result<Arc<dyn plexspaces_service_traits::MessageSender>, BoxError> {
+    ) -> Result<
+        Arc<dyn plexspaces_service_traits::MessageSender>,
+        plexspaces_service_traits::ActorFactoryError,
+    > {
         MockActorFactory.spawn_actor(ctx, spec, facets).await
     }
 
-    async fn stop_actor(&self, ctx: &RequestContext, actor_id: &ActorId) -> Result<(), BoxError> {
+    async fn stop_actor(
+        &self,
+        ctx: &RequestContext,
+        actor_id: &ActorId,
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
         MockActorFactory.stop_actor(ctx, actor_id).await
     }
 }

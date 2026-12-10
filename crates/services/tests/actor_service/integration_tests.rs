@@ -5,16 +5,16 @@
 //!
 //! These tests spawn actual ActorService processes and test real gRPC communication.
 //!
-//! To run:
-//!   make test
-//! or (build node_runner first):
-//!   cargo build --bin node_runner -p plexspaces-services --all-features
-//!   cargo test -p plexspaces-services --test integration_tests -- auth_tests -- --test-threads=1
+//! To run (this target requires the `test-support` feature; `make test` passes `--all-features`):
+//!   cargo test -p plexspaces-services --features test-support --test integration_tests
 //!
-//! Note: Use --test-threads=1 to avoid port conflicts when tests spawn processes.
+//! Cargo builds `node_runner` first; each harness reserves its own port range.
 
 #[path = "integration/harness.rs"]
 mod harness;
+
+#[path = "integration/span_cloning_panic_test.rs"]
+mod span_cloning_panic_test;
 
 #[path = "integration/helpers.rs"]
 mod helpers;
@@ -24,9 +24,6 @@ mod multi_node_tests;
 
 #[path = "integration/ask_reply_grpc_tests.rs"]
 mod ask_reply_grpc_tests;
-
-#[path = "integration/auth_tests.rs"]
-mod auth_tests;
 
 pub use harness::{NodeProcess, TestHarness};
 pub use helpers::*;

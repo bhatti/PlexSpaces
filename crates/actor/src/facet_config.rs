@@ -105,53 +105,51 @@ fn proto_config_to_value(config_map: &HashMap<String, String>) -> Value {
     Value::Object(map)
 }
 
-/// Create multiple facets from proto configurations
+/// A declared facet that could not be created: its type and why.
+#[derive(Debug, thiserror::Error)]
+#[error("facet '{facet_type}' could not be created: {source}")]
+pub struct FacetCreateError {
+    /// The declared facet type.
+    pub facet_type: String,
+    /// The registry's reason.
+    pub source: FacetError,
+}
+
+/// Creates the facets declared in `proto_facets`, in order, all or none.
 ///
-/// ## Purpose
-/// Creates multiple facet instances from proto Facet configurations.
-/// Facets are created in the order provided, but should be sorted by priority
-/// before calling this function for proper attachment order.
-///
-/// ## Arguments
-/// * `proto_facets` - Vector of proto Facet configurations
-/// * `facet_registry` - FacetRegistry to create facet instances
-///
-/// ## Returns
-/// `Vec<Box<dyn Facet>>` with all successfully created facets
-/// Errors are logged but don't stop creation of other facets
+/// A facet that cannot be created fails the whole set (the first failure is returned): a
+/// child must never run without a facet it declared, durability being the one that matters.
 pub async fn create_facets_from_proto(
     proto_facets: &[ProtoFacet],
     facet_registry: &FacetRegistry,
-) -> Vec<Box<dyn Facet>> {
-    let mut facets = Vec::new();
-    let mut created_types: Vec<String> = Vec::new();
-
+) -> Result<Vec<Box<dyn Facet>>, FacetCreateError> {
+    let mut facets = Vec::with_capacity(proto_facets.len());
     for proto_facet in proto_facets {
-        match create_facet_from_proto(proto_facet, facet_registry).await {
-            Ok(facet) => {
-                created_types.push(format!("{}({})", proto_facet.r#type, proto_facet.priority));
-                facets.push(facet);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    facet_type = %proto_facet.r#type,
-                    error = %e,
-                    "Failed to create facet from proto configuration (skipping)"
-                );
-            }
-        }
+        let facet = create_facet_from_proto(proto_facet, facet_registry).await.map_err(|source| {
+            FacetCreateError { facet_type: proto_facet.r#type.clone(), source }
+        })?;
+        facets.push(facet);
     }
-
-    if tracing::enabled!(tracing::Level::TRACE) && !created_types.is_empty() {
-        tracing::trace!(
-            facets = %created_types.join(", "),
-            total = proto_facets.len(),
-            created = facets.len(),
-            "Created facets from proto configurations"
-        );
+    if tracing::enabled!(tracing::Level::TRACE) && !facets.is_empty() {
+        tracing::trace!(created = facets.len(), "Created facets from proto configurations");
     }
+    Ok(facets)
+}
 
-    facets
+/// Checks that the registry has a factory for every declared type, creating nothing, so a
+/// deploy fails before any child starts. The first missing type is returned.
+pub fn validate_facet_types(
+    proto_facets: &[ProtoFacet],
+    facet_registry: &FacetRegistry,
+) -> Result<(), FacetCreateError> {
+    let known = facet_registry.list_types();
+    match proto_facets.iter().find(|facet| !known.contains(&facet.r#type)) {
+        None => Ok(()),
+        Some(facet) => Err(FacetCreateError {
+            facet_type: facet.r#type.clone(),
+            source: FacetError::NotFound(facet.r#type.clone()),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -271,7 +269,6 @@ mod tests {
         };
 
         let result = create_facet_from_proto(&proto_facet, &registry).await;
-        assert!(result.is_err());
         // Check error type without requiring Debug on Ok type
         match &result {
             Ok(_) => panic!("Expected NotFound error, got success"),
@@ -311,8 +308,25 @@ mod tests {
             },
         ];
 
-        let facets = create_facets_from_proto(&proto_facets, &registry).await;
-        // Should create 2 facets (test, test) and skip nonexistent
-        assert_eq!(facets.len(), 2);
+        // One unknown type fails the whole set: no child runs without a declared facet.
+        let failed = create_facets_from_proto(&proto_facets, &registry).await.err().unwrap();
+        assert_eq!(failed.facet_type, "nonexistent");
+        assert!(matches!(failed.source, FacetError::NotFound(_)));
+
+        let known = [proto_facets[0].clone(), proto_facets[2].clone()];
+        assert_eq!(create_facets_from_proto(&known, &registry).await.ok().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn validation_names_the_first_declared_type_the_registry_lacks() {
+        let mut registry = FacetRegistry::new();
+        registry.register("test".to_string(), Arc::new(TestFacetFactory));
+        let facet = |t: &str| ProtoFacet { r#type: t.to_string(), ..Default::default() };
+
+        assert!(validate_facet_types(&[facet("test")], &registry).is_ok());
+        let missing = validate_facet_types(&[facet("test"), facet("a"), facet("b")], &registry)
+            .unwrap_err();
+        assert_eq!(missing.facet_type, "a");
+        assert!(matches!(missing.source, FacetError::NotFound(_)));
     }
 }

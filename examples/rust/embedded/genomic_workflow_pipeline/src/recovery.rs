@@ -95,7 +95,8 @@ impl WorkflowRecoveryService {
     ) -> Result<Self, WorkflowError> {
         // The library owns the derivation of the scan and heartbeat intervals from the threshold
         let config = RunnerConfig::defaults_for(stale_threshold);
-        let runner = WorkflowRunner::new(storage, node_id, Arc::new(SystemClock), config)?;
+        let dispatcher = Arc::new(plexspaces_workflow::simulated::SimulatedStepDispatcher);
+        let runner = WorkflowRunner::new(storage, dispatcher, node_id, Arc::new(SystemClock), config)?;
         Ok(Self {
             runner,
             ctx,
@@ -177,7 +178,7 @@ impl WorkflowRecoveryService {
     pub async fn update_heartbeats(&self) -> Result<usize, WorkflowError> {
         let storage = self.runner.storage();
         let mut updated = 0;
-        let mut request = PageRequest::first(CHECK_SCAN_LIMIT);
+        let mut request = CursorPageRequest::first(CHECK_SCAN_LIMIT);
         loop {
             let owned = storage
                 .list_executions_by_status(
@@ -190,7 +191,7 @@ impl WorkflowRecoveryService {
                 .await?;
             // The ids and the cursor of a page are in hand before the first heartbeat is written
             let ids: Vec<&str> = owned.items.iter().map(|e| e.execution_id.as_str()).collect();
-            let next = PageRequest::following(CHECK_SCAN_LIMIT, owned.next.clone());
+            let next = CursorPageRequest::following(CHECK_SCAN_LIMIT, owned.next.clone());
             for execution_id in ids {
                 match storage.update_heartbeat(&self.ctx, execution_id, self.runner.node_id()).await {
                     Ok(()) => updated += 1,
@@ -218,7 +219,7 @@ impl WorkflowRecoveryService {
         // This is node recovery code: the scan takes the system scope, limited to the scope of
         // this service so that no other tenant's rows are loaded
         let recovery = RecoveryScope::from_system_context(&RequestContext::system_admin())?;
-        let mut request = PageRequest::first(CHECK_SCAN_LIMIT);
+        let mut request = CursorPageRequest::first(CHECK_SCAN_LIMIT);
         let stale = loop {
             let page = self
                 .runner
@@ -234,7 +235,7 @@ impl WorkflowRecoveryService {
             if !page.items.is_empty() {
                 break page.items;
             }
-            match PageRequest::following(CHECK_SCAN_LIMIT, page.next) {
+            match CursorPageRequest::following(CHECK_SCAN_LIMIT, page.next) {
                 Some(next) => request = next,
                 None => break Vec::new(),
             }

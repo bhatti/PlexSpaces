@@ -55,6 +55,24 @@ fn make_actor_error(code: &str, message: impl Into<String>) -> String {
     )
 }
 
+/// The `actor-error` code a guest sees for a failed channel call.
+///
+/// A full channel is `resource-exhausted` and an expired wait is `timeout`, so a guest can retry
+/// or back off; a rejected message or a closed channel is not retryable and says so; everything
+/// else is `internal`.
+#[cfg(feature = "component-model")]
+fn channel_error_code(code: plexspaces_proto::channel::v1::ChannelErrorCode) -> &'static str {
+    use plexspaces_proto::channel::v1::ChannelErrorCode as Code;
+    match code {
+        Code::ChannelErrorFull => "resource-exhausted",
+        Code::ChannelErrorTimeout => "timeout",
+        Code::ChannelErrorPayloadTooLarge | Code::ChannelErrorInvalidConfiguration => "invalid-message",
+        Code::ChannelErrorClosed => "delivery-failed",
+        Code::ChannelErrorNotSupported => "not-supported",
+        _ => "internal",
+    }
+}
+
 /// Longest prefix of guest-supplied text that is written to logs.
 #[cfg(feature = "component-model")]
 const MAX_LOGGED_GUEST_CHARS: usize = 64;
@@ -94,6 +112,8 @@ impl PlexspacesHost {
 // Path is relative to Cargo.toml (crates/wasm-runtime/)
 // This generates the plexspaces::actor::* module with all WIT types
 // The bindgen macro generates types like PlexspacesActor, plexspaces::actor::registry::ObjectType, etc.
+// Every host impl ignores the guest's `context` record (`_ctx`): the actor's host-set tenant and
+// namespace apply, so a guest cannot pick another scope.
 #[cfg(feature = "component-model")]
 wasmtime::component::bindgen!({
     world: "plexspaces-actor",
@@ -302,8 +322,6 @@ pub struct MessagingImpl {
     timers: Arc<tokio::sync::RwLock<std::collections::HashMap<u64, tokio::task::JoinHandle<()>>>>,
     /// Pending ask requests: correlation_id -> (sender_id, reply_tx)
     pending_asks: PendingAsksMap,
-    /// Monitor references: monitor_ref_u64 -> (target_id, monitor_ref_string)
-    monitor_refs: Arc<tokio::sync::RwLock<std::collections::HashMap<u64, (ActorId, String)>>>,
 }
 
 #[cfg(feature = "component-model")]
@@ -314,7 +332,6 @@ impl MessagingImpl {
             host_functions,
             timers: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             pending_asks: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-            monitor_refs: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         }
     }
 }
@@ -834,21 +851,6 @@ impl plexspaces::actor::messaging::Host for MessagingImpl {
             .await
         {
             Ok(monitor_ref) => {
-                // Store mapping: monitor_ref_u64 -> target_id
-                // The actual monitor_ref_string is stored in wasm_message_sender.rs
-                // We just need to track the target_id here for validation
-                let target_id = ActorId::from_canonical(&actor_id).map_err(|err| {
-                    make_actor_error(
-                        "invalid-message",
-                        format!("invalid monitor target actor id '{actor_id}': {err}"),
-                    )
-                })?;
-                {
-                    let mut monitor_refs = self.monitor_refs.write().await;
-                    // Store with placeholder string - actual string is in wasm_message_sender
-                    monitor_refs.insert(monitor_ref, (target_id, monitor_ref.to_string()));
-                }
-
                 let duration = start_time.elapsed();
                 metrics::histogram!("plexspaces_wasm_messaging_monitor_duration_seconds")
                     .record(duration.as_secs_f64());
@@ -882,68 +884,41 @@ impl plexspaces::actor::messaging::Host for MessagingImpl {
         // Drop span before await to ensure Send
         drop(_span);
 
-        // Look up the target_id and monitor_ref_string from our mapping
-        let monitor_info = {
-            let monitor_refs = self.monitor_refs.read().await;
-            monitor_refs.get(&monitor_ref).cloned()
-        };
-
-        if let Some((target_id, _monitor_ref_string)) = monitor_info {
-            // Remove from mapping
-            {
-                let mut monitor_refs = self.monitor_refs.write().await;
-                monitor_refs.remove(&monitor_ref);
-            }
-
-            // Call demonitor via host_functions
-            match self
-                .host_functions
-                .demonitor_actor(&self.actor_id, &target_id, monitor_ref)
-                .await
-            {
-                Ok(()) => {
-                    let duration = start_time.elapsed();
-                    metrics::histogram!("plexspaces_wasm_messaging_demonitor_duration_seconds")
-                        .record(duration.as_secs_f64());
-                    metrics::counter!("plexspaces_wasm_messaging_demonitor_success_total")
-                        .increment(1);
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        tracing::debug!(
-                            actor_id = %self.actor_id,
-                            target_id = %target_id,
-                            monitor_ref = monitor_ref,
-                            "Demonitor successful"
-                        );
-                    }
-                    Ok(())
-                }
-                Err(e) => {
-                    metrics::counter!("plexspaces_wasm_messaging_demonitor_errors_total")
-                        .increment(1);
-                    tracing::warn!(
+        // The message sender owns the reference table and keeps it when the call fails.
+        match self
+            .host_functions
+            .demonitor_actor(&self.actor_id, monitor_ref)
+            .await
+        {
+            Ok(()) => {
+                let duration = start_time.elapsed();
+                metrics::histogram!("plexspaces_wasm_messaging_demonitor_duration_seconds")
+                    .record(duration.as_secs_f64());
+                metrics::counter!("plexspaces_wasm_messaging_demonitor_success_total")
+                    .increment(1);
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    tracing::debug!(
                         actor_id = %self.actor_id,
-                        target_id = %target_id,
                         monitor_ref = monitor_ref,
-                        error = %e,
-                        "Demonitor failed"
+                        "Demonitor successful"
                     );
-                    Err(make_actor_error(
-                        "internal",
-                        format!("Failed to demonitor actor: {}", e),
-                    ))
                 }
+                Ok(())
             }
-        } else {
-            metrics::counter!("plexspaces_wasm_messaging_demonitor_errors_total").increment(1);
-            tracing::warn!(
-                actor_id = %self.actor_id,
-                monitor_ref = monitor_ref,
-                "Monitor reference not found"
-            );
-            Err(make_actor_error(
-                "actor-not-found",
-                format!("Monitor reference {} not found", monitor_ref),
-            ))
+            Err(e) => {
+                metrics::counter!("plexspaces_wasm_messaging_demonitor_errors_total")
+                    .increment(1);
+                tracing::warn!(
+                    actor_id = %self.actor_id,
+                    monitor_ref = monitor_ref,
+                    error = %e,
+                    "Demonitor failed"
+                );
+                Err(make_actor_error(
+                    "internal",
+                    format!("Failed to demonitor actor: {}", e),
+                ))
+            }
         }
     }
 
@@ -1901,7 +1876,7 @@ impl plexspaces::actor::channels::Host for ChannelsImpl {
             }
             Err(e) => {
                 tracing::warn!(channel = %channel_name, error = %e, "channel_send failed");
-                Err(make_actor_error("internal", e))
+                Err(make_actor_error(channel_error_code(e.code), e.message))
             }
         }
     }
@@ -1966,7 +1941,7 @@ impl plexspaces::actor::channels::Host for ChannelsImpl {
             Ok(None) => Ok(None),
             Err(e) => {
                 tracing::warn!(channel = %channel_name, error = %e, "channel_receive failed");
-                Err(make_actor_error("internal", e))
+                Err(make_actor_error(channel_error_code(e.code), e.message))
             }
         }
     }
@@ -2014,7 +1989,7 @@ impl plexspaces::actor::channels::Host for ChannelsImpl {
             }
             Err(e) => {
                 tracing::warn!(channel = %channel_name, error = %e, "channel_publish failed");
-                Err(make_actor_error("internal", e))
+                Err(make_actor_error(channel_error_code(e.code), e.message))
             }
         }
     }
@@ -2108,7 +2083,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
             match blob_service
                 .upload_blob(
                     &request_ctx,
-                    plexspaces_blob::UploadBlobParams {
+                    plexspaces_common::blob::UploadBlobParams {
                         name: key.clone(),
                         data: data.clone().into(),
                         content_type: content_type.clone(),
@@ -2250,9 +2225,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
                 }
                 Err(e) => {
                     metrics::counter!("plexspaces_wasm_blob_download_errors_total").increment(1);
-                    let error_code = if e.to_string().contains("not found")
-                        || e.to_string().contains("NotFound")
-                    {
+                    let error_code = if e.is_not_found() {
                         "actor-not-found"
                     } else {
                         "internal"
@@ -2336,9 +2309,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
                 }
                 Err(e) => {
                     metrics::counter!("plexspaces_wasm_blob_delete_errors_total").increment(1);
-                    let error_code = if e.to_string().contains("not found")
-                        || e.to_string().contains("NotFound")
-                    {
+                    let error_code = if e.is_not_found() {
                         "actor-not-found"
                     } else {
                         "internal"
@@ -2393,7 +2364,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
             {
                 Ok(_metadata) => Ok(true),
                 Err(e) => {
-                    if e.to_string().contains("not found") || e.to_string().contains("NotFound") {
+                    if e.is_not_found() {
                         Ok(false)
                     } else {
                         Err(make_actor_error(
@@ -2435,7 +2406,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
         // Get BlobService from host_functions
         let blob_service = self.host_functions.blob_service();
         if let Some(blob_service) = blob_service {
-            use plexspaces_blob::repository::ListFilters;
+            use plexspaces_common::blob::ListFilters;
 
             // Guest-supplied ctx tenant/namespace are ignored; the actor's deploy-time scope is trusted
             let request_ctx = self.host_functions.request_context();
@@ -2594,9 +2565,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
                 }
                 Err(e) => {
                     metrics::counter!("plexspaces_wasm_blob_metadata_errors_total").increment(1);
-                    let error_code = if e.to_string().contains("not found")
-                        || e.to_string().contains("NotFound")
-                    {
+                    let error_code = if e.is_not_found() {
                         "actor-not-found"
                     } else {
                         "internal"
@@ -2666,9 +2635,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
                 .get_metadata(&request_ctx, &effective_source_blob_id)
                 .await
                 .map_err(|e| {
-                    let error_code = if e.to_string().contains("not found")
-                        || e.to_string().contains("NotFound")
-                    {
+                    let error_code = if e.is_not_found() {
                         "actor-not-found"
                     } else {
                         "internal"
@@ -2697,7 +2664,7 @@ impl plexspaces::actor::blob::Host for BlobImpl {
             match blob_service
                 .upload_blob(
                     &request_ctx,
-                    plexspaces_blob::UploadBlobParams {
+                    plexspaces_common::blob::UploadBlobParams {
                         name: dest_key.clone(),
                         data: data.into(),
                         content_type,
@@ -5031,11 +4998,13 @@ impl RegistryImpl {
         } else {
             &host_functions.default_namespace
         };
-        // tenant-source: the deploy-time tenant and the deployed namespace, never guest values.
-        // The context carries no namespace grant: deployed code is confined to its deployed
-        // scope by construction here, not by a grant (docs/security.md, "Namespaces confine API
-        // callers, not deployed code").
-        RequestContext::new_without_auth(host_functions.tenant_id.clone(), ns.to_string())
+        // The deployed-code context: the deploy-time tenant and namespace (never guest values)
+        // with the application's declared grant.
+        RequestContext::deployed_code(
+            host_functions.tenant_id.clone(),
+            ns.to_string(),
+            host_functions.allowed_namespaces(),
+        )
     }
 
     /// Encode a proto ObjectRegistration as proto wire bytes for return to WASM guest.
@@ -5105,6 +5074,12 @@ impl plexspaces::actor::registry::Host for RegistryImpl {
         })?;
 
         let request_ctx = Self::request_ctx(&self.host_functions, &self.actor_id);
+        // As the gRPC service does: an id that parses as a canonical actor id names a namespace.
+        plexspaces_actor::grpc_request_context::authorize_if_canonical(
+            &request_ctx,
+            &registration.object_id,
+        )
+        .map_err(|denied| make_actor_error("invalid-input", denied.message().to_string()))?;
 
         match registry.register(&request_ctx, registration).await {
             Ok(()) => {
@@ -5434,7 +5409,11 @@ mod guest_object_type_tests {
             ObjectType::ObjectTypeApplication
         );
         for unnamed in [ObjectType::ObjectTypeUnspecified as i32, 9_999] {
-            assert!(guest_object_type(unnamed).is_err(), "{unnamed} is refused, not treated as an actor");
+            assert_eq!(
+                guest_object_type(unnamed).unwrap_err(),
+                r#"{"code":"invalid-input","message":"object_type is required"}"#,
+                "{unnamed} is refused, not treated as an actor"
+            );
         }
     }
 }

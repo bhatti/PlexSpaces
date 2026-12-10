@@ -413,9 +413,20 @@ mod tests {
             multicast_port: port,
             ..Default::default()
         };
-        assert!(resolve_endpoint(&cfg("10.0.0.1", 1)).is_err());
-        assert!(resolve_endpoint(&cfg("not-an-ip", 1)).is_err());
-        assert!(resolve_endpoint(&cfg("239.1.1.1", 70000)).is_err());
+        assert!(matches!(
+            resolve_endpoint(&cfg("10.0.0.1", 1)),
+            Err(ChannelError::InvalidConfiguration(m))
+                if m.starts_with("Address 10.0.0.1 is not a multicast address")
+        ));
+        assert!(matches!(
+            resolve_endpoint(&cfg("not-an-ip", 1)),
+            Err(ChannelError::InvalidConfiguration(m))
+                if m.starts_with("Invalid multicast address 'not-an-ip'")
+        ));
+        assert!(matches!(
+            resolve_endpoint(&cfg("239.1.1.1", 70000)),
+            Err(ChannelError::InvalidConfiguration(m)) if m == "Invalid multicast port 70000"
+        ));
         let defaults = resolve_endpoint(&cfg("", 0)).unwrap();
         assert_eq!((defaults.multicast_ip, defaults.port), (DEFAULT_MULTICAST, DEFAULT_PORT));
     }

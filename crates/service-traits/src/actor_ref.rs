@@ -18,7 +18,7 @@
 
 //! Lightweight actor reference.
 //!
-//! `ActorRef` is a pure data type — it carries only the structured identity
+//! `SpawnedActorRef` is a pure data type — it carries only the structured identity
 //! of an actor and has no service dependencies. Methods that need to actually
 //! communicate with the actor live in `plexspaces-actor`'s richer `ActorRef`
 //! implementation (which wraps a mailbox and message sender).
@@ -32,15 +32,15 @@ use serde::{Deserialize, Serialize};
 /// Returned by `ActorService::spawn_actor` so callers can track the spawned
 /// actor's identity without depending on the full actor runtime.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActorRef {
+pub struct SpawnedActorRef {
     /// Structured actor identity.
     pub id: ActorId,
 }
 
-impl ActorRef {
-    /// Create an ActorRef from an identity.
+impl SpawnedActorRef {
+    /// Create a SpawnedActorRef from an identity.
     pub fn new(id: ActorId) -> Result<Self, ActorIdError> {
-        Ok(ActorRef { id })
+        Ok(SpawnedActorRef { id })
     }
 
     /// Returns `true` when the actor is on a different node than `current_node_id`.

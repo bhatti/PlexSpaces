@@ -51,7 +51,7 @@ pub async fn status(node_addr: &str) -> Result<()> {
         .context("Failed to get node status")?
         .into_inner();
 
-    println!("   Overall Status: {:?}", response.overall_status);
+    println!("   Overall Status: {}", response.overall_status().as_str_name());
     println!("   Health Checks: {}", response.checks.len());
 
     Ok(())
@@ -63,15 +63,7 @@ pub async fn start(node_id: &str, listen_addr: &str, release_config: Option<&str
     info!("╔════════════════════════════════════════════════════════════════╗");
     info!("║     Starting PlexSpaces Node                                  ║");
     info!("╚════════════════════════════════════════════════════════════════╝");
-    info!("WASM: SimpleActor reinstantiation deadlock fix active (get_state before drop, no mid-path lock)");
     info!(node_id = %node_id, listen_addr = %listen_addr, "Node starting");
-
-    // Create shutdown channel for fatal errors FIRST (before any initialization)
-    // This allows fatal errors during node construction to signal the main thread to exit
-    // CRITICAL: Must be registered BEFORE NodeBuilder::build() which calls initialize_services()
-    let (fatal_error_tx, mut fatal_error_rx) = tokio::sync::oneshot::channel::<String>();
-    use plexspaces_services::service_locator::register_fatal_error_channel;
-    register_fatal_error_channel(fatal_error_tx);
 
     let spec = release_spec(node_id, listen_addr, release_config).await;
     let builder = NodeBuilder::new(node_id.to_string())
@@ -83,8 +75,8 @@ pub async fn start(node_id: &str, listen_addr: &str, release_config: Option<&str
     // the process without a shutdown).
     let mut stop_signals = StopSignals::install().context("Cannot listen for SIGTERM/SIGINT")?;
 
-    // Create node using NodeBuilder (this may call fatal_exit() if security validation fails)
-    // Note: build() returns Node directly, not Result - fatal errors are handled via fatal_exit()
+    // build() returns the Node directly: a fatal configuration error ends the process inside it
+    // (`fatal_exit` writes the reason to stderr and exits 1), so there is nothing to handle here.
     let node = Arc::new(builder.build().await);
     // The bounds come from the node, which normalizes the release config the same way for its
     // shutdown, so the process never gives up on the node earlier than the node does.
@@ -117,20 +109,15 @@ pub async fn start(node_id: &str, listen_addr: &str, release_config: Option<&str
     let shut_down = || async {
         let _ = node.shutdown(shutdown_bound).await;
     };
-    // Wait for the node to end OR a fatal error from anywhere
-    // This follows the Go graceful shutdown pattern where the main thread listens
-    // for both OS signals and internal fatal error signals
-    let exit = tokio::select! {
-        exit = supervise_node(
-            node_task,
-            announce_ready,
-            stop_signal,
-            shut_down,
-            || node.shutdown_result(),
-            exit_bound,
-        ) => exit,
-        fatal_error = &mut fatal_error_rx => exit_on_fatal_error(fatal_error),
-    };
+    let exit = supervise_node(
+        node_task,
+        announce_ready,
+        stop_signal,
+        shut_down,
+        || node.shutdown_result(),
+        exit_bound,
+    )
+    .await;
     finish(exit)
 }
 
@@ -143,23 +130,6 @@ fn init_tracing() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .init();
-}
-
-/// A fatal error from anywhere in the process ends it at once with exit code 1.
-fn exit_on_fatal_error(fatal_error: Result<String, tokio::sync::oneshot::error::RecvError>) -> ! {
-    match fatal_error {
-        Ok(msg) => {
-            tracing::error!("Fatal error during startup: {}", msg);
-            eprintln!("FATAL: {}", msg);
-        }
-        Err(_) => {
-            // Channel closed - fatal_exit was called (sender dropped)
-            // This happens when fatal_exit() calls _exit() after sending
-            tracing::error!("Fatal error channel closed - fatal_exit() was called");
-            eprintln!("FATAL: Process terminated due to fatal initialization error");
-        }
-    }
-    std::process::exit(1);
 }
 
 /// Turns how the node ended into the process result: `Ok` for a clean shutdown, exit code 1
@@ -838,10 +808,12 @@ pub async fn disconnect_nodes(
     if !inner.disconnected.is_empty() {
         println!("✅ Disconnected: {:?}", inner.disconnected);
     }
-    if !inner.failed.is_empty() {
-        for (id, err) in &inner.failed {
-            eprintln!("❌ {}: {}", id, err);
-        }
+    for (id, err) in &inner.failed {
+        eprintln!("❌ {}: {}", id, err);
+    }
+    // Like `connect`: exit non-zero when nothing was disconnected.
+    if inner.disconnected.is_empty() && !inner.failed.is_empty() {
+        anyhow::bail!("Could not disconnect any of the {} node(s)", inner.failed.len());
     }
     Ok(())
 }

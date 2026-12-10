@@ -38,10 +38,7 @@ use plexspaces_proto::actor::v1::{
     AskReplyRequest, AskReplyResponse, SendMessageRequest, SendMessageResponse,
 };
 use plexspaces_proto::node::v1::node_service_client::NodeServiceClient;
-use plexspaces_proto::node::v1::{
-    PingReqRequest, PingReqResponse, PingRequest, PingResponse, SyncMembershipRequest,
-    SyncMembershipResponse,
-};
+use plexspaces_proto::node::v1::{PingReqRequest, PingReqResponse, PingRequest, PingResponse};
 use plexspaces_service_traits::{ActorTransportClient, NodeTransportClient};
 
 use crate::actor_context::ObjectRegistry;
@@ -95,13 +92,18 @@ pub async fn actor_service_channel(
         Some(registration) => dialable_node_address(&registration.grpc_address),
         None => {
             let node_registry = node_registry.ok_or_else(|| {
-                format!("Node not found: {node_id} (no ObjectRegistry or NodeRegistry)")
+                // UNAVAILABLE, not NOT_FOUND: a node that is not (yet) registered can join, so a
+                // retry can succeed, and a caller must not mistake it for a missing actor (the
+                // reminder dispatcher retires a reminder on NOT_FOUND).
+                tonic::Status::unavailable(format!(
+                    "Node not found: {node_id} (no ObjectRegistry or NodeRegistry)"
+                ))
             })?;
             let registration = node_registry
                 .lookup_node(&ctx, node_id)
                 .await
                 .map_err(|e| format!("NodeRegistry lookup failed: {}", e))?
-                .ok_or_else(|| format!("Node not found: {}", node_id))?;
+                .ok_or_else(|| tonic::Status::unavailable(format!("Node not found: {node_id}")))?;
             dialable_node_address(registration.node_address.trim())
         }
     };
@@ -125,7 +127,7 @@ pub async fn actor_service_channel(
 ///
 /// # Lifecycle
 /// Constructed at node startup and registered via
-/// `InitializableServiceLocator::register_actor_transport_client()`.
+/// `ClientsManager::register_actor_transport_client()`.
 pub struct GrpcActorTransportClient {
     object_registry: Arc<dyn ObjectRegistry>,
     node_registry: Arc<dyn NodeRegistryTrait>,
@@ -232,8 +234,12 @@ impl NodeTransportClient for GrpcNodeTransportClient {
         let mut client = crate::grpc_client!(NodeServiceClient, channel);
         let response = tokio::time::timeout(timeout, client.ping(internal_request(request)))
             .await
-            .map_err(|_| "Ping timeout")?
-            .map_err(|e| format!("Ping to '{}' failed: {}", node_id, e))?;
+            .map_err(|_| tonic::Status::deadline_exceeded("Ping timeout"))?
+            // Keeps the gRPC code (as a `tonic::Status`): callers and tests read the kind, never
+            // the rendered text, which tonic changes between releases.
+            .map_err(|e| {
+                tonic::Status::new(e.code(), format!("Ping to '{}' failed: {}", node_id, e.message()))
+            })?;
         Ok(response.into_inner())
     }
 
@@ -248,31 +254,12 @@ impl NodeTransportClient for GrpcNodeTransportClient {
         let mut client = crate::grpc_client!(NodeServiceClient, channel);
         let response = tokio::time::timeout(timeout, client.ping_req(internal_request(request)))
             .await
-            .map_err(|_| "PingReq timeout")?
+            .map_err(|_| tonic::Status::deadline_exceeded("PingReq timeout"))?
             // Keeps the gRPC code (as a `tonic::Status`) so the failure detector can tell an
             // intermediary that cannot probe (`Unimplemented`) from one that failed.
             .map_err(|e| {
                 tonic::Status::new(e.code(), format!("PingReq to '{}' failed: {}", node_id, e.message()))
             })?;
-        Ok(response.into_inner())
-    }
-
-    async fn sync_membership(
-        &self,
-        node_id: &str,
-        address: &str,
-        request: SyncMembershipRequest,
-        timeout: Duration,
-    ) -> Result<SyncMembershipResponse, Box<dyn std::error::Error + Send + Sync>> {
-        let channel = self.node_channel(node_id, address).await?;
-        let mut client = crate::grpc_client!(NodeServiceClient, channel);
-        let response = tokio::time::timeout(
-            timeout,
-            client.sync_membership(internal_request(request)),
-        )
-        .await
-        .map_err(|_| "SyncMembership timeout")?
-        .map_err(|e| format!("SyncMembership to '{}' failed: {}", node_id, e))?;
         Ok(response.into_inner())
     }
 }
@@ -294,6 +281,42 @@ mod tests {
     #[test]
     fn grpc_node_transport_client_is_send_sync() {
         assert_send_sync::<GrpcNodeTransportClient>();
+    }
+
+    #[tokio::test]
+    async fn a_nodes_address_is_read_from_a_system_row_never_from_a_tenants() {
+        let connections = GrpcConnectionManager::new(None);
+
+        // No NodeRegistry to fall back on: the tenant's row alone would have been dialed.
+        let refused = actor_service_channel(
+            Some(&plexspaces_test_utils::object_registry_stub::TenantNodeRowRegistry),
+            None,
+            &connections,
+            "victim",
+        )
+        .await;
+
+        let error = refused.err().expect("a tenant's NODE row is not a node");
+        let status = error.downcast::<tonic::Status>().expect("an unavailable status");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+    }
+
+    /// A probe of a peer that accepts the connection and never answers: both probes end with
+    /// the same `DeadlineExceeded` kind a failed call carries as a `tonic::Status`.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_times_out_is_a_deadline_exceeded_status() {
+        let silent_peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = silent_peer.local_addr().unwrap().to_string();
+        let client = GrpcNodeTransportClient::new(Arc::new(GrpcConnectionManager::new(Some(1))));
+        let timeout = Duration::from_secs(1);
+
+        let ping = client.ping("peer", &address, PingRequest::default(), timeout).await;
+        let status = ping.err().expect("a timeout").downcast::<tonic::Status>();
+        assert_eq!(status.expect("a status").code(), tonic::Code::DeadlineExceeded);
+
+        let ping_req = client.ping_req("peer", &address, PingReqRequest::default(), timeout).await;
+        let status = ping_req.err().expect("a timeout").downcast::<tonic::Status>();
+        assert_eq!(status.expect("a status").code(), tonic::Code::DeadlineExceeded);
     }
 
     #[test]

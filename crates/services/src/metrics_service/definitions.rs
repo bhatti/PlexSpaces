@@ -131,6 +131,16 @@ fn grpc_metric_definitions() -> Vec<MetricDefinition> {
             &[0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0],
         ),
         gauge("grpc_server_active_requests", "Active gRPC requests", GRPC_LABELS),
+        counter(
+            "grpc_server_rate_limited_total",
+            "gRPC calls refused by the per-tenant rate limit",
+            &[],
+        ),
+        counter(
+            "plexspaces_http_connection_limit_reached_total",
+            "Times a listener paused accepting at runtime.grpc.max_connections",
+            &[],
+        ),
         counter("grpc_server_msg_received_total", "gRPC stream messages received", GRPC_LABELS),
         counter("grpc_server_msg_sent_total", "gRPC stream messages sent", GRPC_LABELS),
     ]

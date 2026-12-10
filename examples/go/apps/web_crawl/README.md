@@ -1,5 +1,7 @@
 # Web Crawler (Go WASM)
 
+> **Note:** worker pools (`pool_checkout`/`pool_checkin`) are not available on a node yet: the calls fail with "Elastic pool service not configured" and this example runs through its fallback (process-group broadcast and the tuple space). See the project tracker TODO "Elastic pool".
+
 A parallel web crawler compiled to WASM with TinyGo, using ElasticPool (fetcher pool),
 TupleSpace (URL queue), ShardGroup (map-reduce word frequency), and a **ScatterGather
 scaling benchmark** (1/4/8/16 workers, Amdahl's Law metrics).
@@ -90,7 +92,7 @@ Web crawl (Go) test passed.
 // go.mod — no replace directive needed once tag is pushed
 module your/module
 
-require github.com/bhatti/plexspaces/sdks/go v0.1.1
+require github.com/bhatti/PlexSpaces/sdks/go v0.1.1
 ```
 
 ## References

@@ -937,7 +937,6 @@ mod tests {
         };
 
         let result = FirecrackerVm::create(config).await;
-        assert!(result.is_err());
         assert!(matches!(
             result.unwrap_err(),
             FirecrackerError::ConfigurationError(_)
@@ -965,7 +964,10 @@ mod tests {
 
         // Cannot boot before starting Firecracker
         let result = vm.boot().await;
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "VM operation failed: Cannot boot VM in state Created"
+        );
     }
 
     #[tokio::test]

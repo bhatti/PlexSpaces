@@ -54,8 +54,20 @@ impl TryFrom<&plexspaces_proto::supervision::v1::ChildSpec> for RestartPolicy {
     fn try_from(child: &plexspaces_proto::supervision::v1::ChildSpec) -> Result<Self, Self::Error> {
         use plexspaces_proto::supervision::v1::RestartPolicy as Proto;
 
-        let duration_ms =
-            |d: &prost_types::Duration| (d.seconds as u64) * 1000 + (d.nanos as u64) / 1_000_000;
+        let config_error = |what: &str| {
+            crate::supervisor::SupervisorError::ConfigError(format!(
+                "Invalid {what} for child {:?}",
+                child.actor_identity.as_ref().map(|i| i.name.as_str())
+            ))
+        };
+        // Negative or overflowing durations are refused instead of wrapping
+        let duration_ms = |d: &prost_types::Duration| -> Result<u64, Self::Error> {
+            u64::try_from(d.seconds)
+                .ok()
+                .and_then(|seconds| seconds.checked_mul(1000))
+                .and_then(|ms| ms.checked_add(u64::try_from(d.nanos).ok()? / 1_000_000))
+                .ok_or_else(|| config_error("backoff delay"))
+        };
         match Proto::try_from(child.restart) {
             Ok(Proto::RestartPolicyUnspecified) | Ok(Proto::RestartPolicyPermanent) => {
                 Ok(RestartPolicy::Permanent)
@@ -64,15 +76,23 @@ impl TryFrom<&plexspaces_proto::supervision::v1::ChildSpec> for RestartPolicy {
             Ok(Proto::RestartPolicyTemporary) => Ok(RestartPolicy::Temporary),
             Ok(Proto::RestartPolicyExponentialBackoff) => {
                 let backoff = child.exponential_backoff.as_ref();
-                Ok(RestartPolicy::ExponentialBackoff {
-                    initial_delay_ms: backoff
-                        .and_then(|b| b.initial_delay.as_ref())
-                        .map_or(DEFAULT_BACKOFF_INITIAL_DELAY_MS, duration_ms),
-                    max_delay_ms: backoff
-                        .and_then(|b| b.max_delay.as_ref())
-                        .map_or(DEFAULT_BACKOFF_MAX_DELAY_MS, duration_ms),
-                    factor: backoff.map_or(DEFAULT_BACKOFF_FACTOR, |b| b.backoff_multiplier),
-                })
+                let initial_delay_ms = match backoff.and_then(|b| b.initial_delay.as_ref()) {
+                    Some(d) => duration_ms(d)?,
+                    None => DEFAULT_BACKOFF_INITIAL_DELAY_MS,
+                };
+                let max_delay_ms = match backoff.and_then(|b| b.max_delay.as_ref()) {
+                    Some(d) => duration_ms(d)?,
+                    None => DEFAULT_BACKOFF_MAX_DELAY_MS,
+                };
+                // 0 is proto3 "unset"
+                let factor = backoff
+                    .map(|b| b.backoff_multiplier)
+                    .filter(|factor| *factor != 0.0)
+                    .unwrap_or(DEFAULT_BACKOFF_FACTOR);
+                if !factor.is_finite() || factor < 1.0 {
+                    return Err(config_error("backoff multiplier (must be finite and at least 1)"));
+                }
+                Ok(RestartPolicy::ExponentialBackoff { initial_delay_ms, max_delay_ms, factor })
             }
             Err(_) => Err(crate::supervisor::SupervisorError::ConfigError(format!(
                 "Unknown restart policy for child {:?}: {}",

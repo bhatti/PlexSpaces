@@ -14,8 +14,7 @@
 //! Example:
 //!   node_runner node1 9001
 
-use plexspaces_actor::{ActorRegistry, InitializableServiceLocator, RequestContextExt};
-use plexspaces_common::ServiceNameExt;
+use plexspaces_actor::{ActorRegistry, RequestContextExt};
 use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 use plexspaces_proto::object_registry::v1::{
     ObjectRegistration as ProtoObjectRegistration, ObjectType,
@@ -26,7 +25,7 @@ use std::sync::Arc;
 use tonic::transport::Server;
 
 /// Register this node in the registry for discovery by other nodes.
-/// Uses object_id = node_id and ObjectTypeNode so get_actor_service_client(node_id) can resolve.
+/// Uses object_id = node_id and ObjectTypeNode so ClientsManager::actor_service_client(node_id) can resolve.
 /// Uses empty tenant/namespace to match request_context_for_system_operations used by client lookup.
 async fn register_node(
     registry: &plexspaces_actor::object_registry::ObjectRegistryImpl,
@@ -43,7 +42,9 @@ async fn register_node(
         ..Default::default()
     };
 
-    let ctx = plexspaces_actor::RequestContext::new_without_auth(String::new(), String::new());
+    // system-scope: only the system scope registers node rows.
+    let ctx = plexspaces_actor::RequestContext::new_without_auth(String::new(), String::new())
+        .with_admin(true);
     registry.register(&ctx, registration).await?;
 
     println!("Registered node {} at {}", node_id, node_address);
@@ -89,14 +90,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use plexspaces_services::ServiceLocatorImpl;
     let service_locator_impl = Arc::new(ServiceLocatorImpl::new());
 
-    // Register ObjectRegistry (required for get_actor_service_client)
+    // Register ObjectRegistry (required for ClientsManager::actor_service_client)
     let object_registry_trait: Arc<dyn plexspaces_actor::ObjectRegistry> =
         object_registry_impl.clone();
     service_locator_impl
         .register_object_registry(object_registry_trait)
         .await;
 
-    // Register GrpcConnectionManager (required for get_actor_service_client)
+    // Register GrpcConnectionManager (required for ClientsManager::actor_service_client)
     // NOTE: default_tenant_id and default_namespace have been removed.
     // Tenant comes from auth (JWT/mTLS); namespace from application/actor.
     let connection_manager = Arc::new(GrpcConnectionManager::new(Some(2)));
@@ -104,17 +105,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .register_grpc_connection_manager(connection_manager)
         .await;
 
-    // Register services using service_locator_impl directly (not trait object)
-    // because register_service has `where Self: Sized` constraint
+    // Register services on the concrete locator (the registration methods are not on the trait object)
     service_locator_impl
-        .register_service(actor_registry.clone())
+        .register_actor_registry(actor_registry.clone())
         .await;
 
     // Register VirtualActorManager
     use plexspaces_actor::VirtualActorManager;
     let virtual_actor_manager = Arc::new(VirtualActorManager::new(actor_registry.clone(), Arc::new(plexspaces_common::ManualClock::new())));
     service_locator_impl
-        .register_service(virtual_actor_manager)
+        .register_virtual_actor_manager(virtual_actor_manager)
         .await;
 
     // Register FacetManager (from ActorRegistry) - use wrapper since FacetManager doesn't implement Service
@@ -122,23 +122,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let facet_manager = actor_registry.facet_manager().clone();
     let facet_manager_wrapper = Arc::new(FacetManagerServiceWrapper::new(facet_manager));
     service_locator_impl
-        .register_service_by_name(
-            plexspaces_actor::ServiceName::ServiceNameFacetManager.as_str(),
-            facet_manager_wrapper,
-        )
+        .register_facet_manager(facet_manager_wrapper)
         .await;
 
     // Register ActorFactoryImpl
     use plexspaces_actor::{actor_factory_impl::ActorFactoryImpl, ActorFactory};
     // Cast to trait object for ActorFactoryImpl::new_arc (which needs ServiceLocator trait)
     let service_locator: Arc<dyn ServiceLocatorTrait> = service_locator_impl.clone();
-    let actor_factory = ActorFactoryImpl::new_arc(service_locator.clone()).await;
+    let actor_factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
     // Use service_locator_impl for registration (has Sized constraint)
     service_locator_impl
-        .register_service_by_name(
-            plexspaces_actor::ServiceName::ServiceNameActorFactoryImpl.as_str(),
-            actor_factory.clone(),
-        )
+        .register_actor_factory_impl(actor_factory.clone())
         .await;
     let factory_trait: Arc<dyn ActorFactory> = actor_factory.clone();
     service_locator_impl

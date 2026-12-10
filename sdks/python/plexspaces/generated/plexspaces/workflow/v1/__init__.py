@@ -40,6 +40,29 @@ class StepType(betterproto.Enum):
     SIGNAL = 6
 
 
+class StepDispatchErrorCode(betterproto.Enum):
+    """
+    Why a TASK step's dispatch failed; it decides whether the step's retry policy applies.
+    """
+
+    UNSPECIFIED = 0
+    STEP_FAILED = 1
+    """
+    The step ran and failed (the target answered with an error); the retry policy applies.
+    """
+
+    TARGET_UNAVAILABLE = 2
+    """
+    The target could not be reached (missing or unavailable actor, timeout); the retry policy
+     applies.
+    """
+
+    INVALID_STEP = 3
+    """
+    The step is not runnable as configured (no actor or method); retrying cannot help.
+    """
+
+
 class ExecutionStatus(betterproto.Enum):
     """Execution status"""
 
@@ -87,16 +110,30 @@ class WorkflowError(betterproto.Enum):
     """Invalid workflow definition"""
 
     EXECUTION = 5
-    """
-    Execution error (runtime failure)
-     Execution error (runtime failure)
-    """
+    """Execution error (runtime failure)"""
 
     CONCURRENT_UPDATE = 6
     """Concurrent update conflict (optimistic locking failure)"""
 
     PERMISSION_DENIED = 7
     """Caller's tenant/namespace scope is missing, malformed or not allowed"""
+
+    SHUTTING_DOWN = 8
+    """
+    The node is stopping and starts no new execution; a retry on another node can succeed.
+    """
+
+    AT_CAPACITY = 9
+    """
+    The node runs its configured maximum of executions; a retry later can succeed.
+    """
+
+    STORAGE_UNAVAILABLE = 10
+    """
+    The storage backend refused or lost the operation for a transient cause (pool exhausted,
+     database busy or locked, serialization conflict, throttling); the same call can succeed on
+     retry. Other storage failures are WORKFLOW_ERROR_STORAGE.
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -168,6 +205,30 @@ class Step(betterproto.Message):
 
     config: "betterproto_lib_google_protobuf.Value" = betterproto.message_field(8)
     """Type-specific configuration (any JSON value)"""
+
+
+@dataclass(eq=False, repr=False)
+class TaskStepConfig(betterproto.Message):
+    """
+    `config` of a TASK step that the actor dispatcher runs: send `method` to `actor` and use the
+     reply as the step output.
+
+     ## Design
+     - The message is a call (request-reply) whose payload is
+       `{"action": method, "input": <step input>, "idempotency_key": "<execution>:<step>"}`, so a
+       handler can drop a redelivery of the same step; the key is the same for every attempt.
+     - The call runs in the workflow's own tenant and namespace scope; a step cannot name another
+       tenant's actor.
+    """
+
+    actor: str = betterproto.string_field(1)
+    """Canonical actor id. Required."""
+
+    method: str = betterproto.string_field(2)
+    """Handler name, sent as the message `action`. Required."""
+
+    timeout_ms: int = betterproto.uint64_field(3)
+    """How long to wait for the reply (milliseconds). 0 means 30000."""
 
 
 @dataclass(eq=False, repr=False)
@@ -459,6 +520,103 @@ class GetStepExecutionsResponse(betterproto.Message):
     request_id: str = betterproto.string_field(1)
     step_executions: List["StepExecution"] = betterproto.message_field(2)
     next_page_token: str = betterproto.string_field(3)
+
+
+@dataclass(eq=False, repr=False)
+class WorkflowControlRequest(betterproto.Message):
+    """
+    Request to the workflow control actor: the actor-model way to drive workflows. Sent as a `call`
+     message whose JSON payload is the proto3 JSON of this message; the reply is a
+     `WorkflowControlReply`. The actor works in the tenant and namespace it was spawned in.
+    """
+
+    start: "WorkflowControlStart" = betterproto.message_field(1, group="request")
+    query: "WorkflowControlQuery" = betterproto.message_field(2, group="request")
+    cancel: "WorkflowControlCancel" = betterproto.message_field(3, group="request")
+    signal: "WorkflowControlSignal" = betterproto.message_field(4, group="request")
+    resume: "WorkflowControlResume" = betterproto.message_field(5, group="request")
+
+
+@dataclass(eq=False, repr=False)
+class WorkflowControlStart(betterproto.Message):
+    """
+    Starts a new execution; it runs detached and the reply carries its id while it is RUNNING.
+    """
+
+    definition_id: str = betterproto.string_field(1)
+    definition_version: str = betterproto.string_field(2)
+    input: "betterproto_lib_google_protobuf.Value" = betterproto.message_field(3)
+
+
+@dataclass(eq=False, repr=False)
+class WorkflowControlQuery(betterproto.Message):
+    """Reads the status (and output, once completed) of an execution."""
+
+    execution_id: str = betterproto.string_field(1)
+
+
+@dataclass(eq=False, repr=False)
+class WorkflowControlCancel(betterproto.Message):
+    """Stops a running execution and marks it CANCELLED."""
+
+    execution_id: str = betterproto.string_field(1)
+
+
+@dataclass(eq=False, repr=False)
+class WorkflowControlSignal(betterproto.Message):
+    """Delivers a signal to an execution waiting for it."""
+
+    execution_id: str = betterproto.string_field(1)
+    signal_name: str = betterproto.string_field(2)
+    payload: "betterproto_lib_google_protobuf.Value" = betterproto.message_field(3)
+
+
+@dataclass(eq=False, repr=False)
+class WorkflowControlResume(betterproto.Message):
+    """
+    Resumes an interrupted execution: finished steps are skipped, the rest run.
+    """
+
+    execution_id: str = betterproto.string_field(1)
+
+
+@dataclass(eq=False, repr=False)
+class WorkflowControlReply(betterproto.Message):
+    """Answer of the workflow control actor."""
+
+    started: "WorkflowControlStarted" = betterproto.message_field(1, group="reply")
+    status: "WorkflowControlStatus" = betterproto.message_field(2, group="reply")
+    cancelled: "WorkflowControlDone" = betterproto.message_field(3, group="reply")
+    signal_sent: "WorkflowControlDone" = betterproto.message_field(4, group="reply")
+    resumed: "WorkflowControlDone" = betterproto.message_field(5, group="reply")
+    failure: "WorkflowControlFailure" = betterproto.message_field(6, group="reply")
+
+
+@dataclass(eq=False, repr=False)
+class WorkflowControlStarted(betterproto.Message):
+    execution_id: str = betterproto.string_field(1)
+
+
+@dataclass(eq=False, repr=False)
+class WorkflowControlStatus(betterproto.Message):
+    status: "ExecutionStatus" = betterproto.enum_field(1)
+    output: "betterproto_lib_google_protobuf.Value" = betterproto.message_field(2)
+    """Output of a COMPLETED execution; absent otherwise."""
+
+
+@dataclass(eq=False, repr=False)
+class WorkflowControlDone(betterproto.Message):
+    """Acknowledgement without data."""
+
+    pass
+
+
+@dataclass(eq=False, repr=False)
+class WorkflowControlFailure(betterproto.Message):
+    """The request failed; `code` is the typed reason."""
+
+    code: "WorkflowError" = betterproto.enum_field(1)
+    message: str = betterproto.string_field(2)
 
 
 class WorkflowServiceStub(betterproto.ServiceStub):

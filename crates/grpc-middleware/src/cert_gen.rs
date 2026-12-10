@@ -131,10 +131,14 @@ fn replace_set(others: Vec<StagedFile>, last: StagedFile) -> Result<(), CertGenE
     last.commit()
 }
 
+/// The CA name when the caller gives none.
+const DEFAULT_CA_COMMON_NAME: &str = "PlexSpaces CA";
+
 /// Generates mTLS certificates using `rcgen`.
 #[derive(Debug)]
 pub struct CertificateGenerator {
     cert_dir: PathBuf,
+    ca_common_name: String,
 }
 
 impl CertificateGenerator {
@@ -150,7 +154,16 @@ impl CertificateGenerator {
                 cert_dir.display()
             )));
         }
-        Ok(Self { cert_dir })
+        Ok(Self {
+            cert_dir,
+            ca_common_name: DEFAULT_CA_COMMON_NAME.to_string(),
+        })
+    }
+
+    /// Names the generated CA (default `PlexSpaces CA`).
+    pub fn with_ca_common_name(mut self, common_name: impl Into<String>) -> Self {
+        self.ca_common_name = common_name.into();
+        self
     }
 
     /// Generate a self-signed CA certificate + key, writing PEM files to `cert_dir`.
@@ -168,7 +181,7 @@ impl CertificateGenerator {
             return Ok(paths);
         }
 
-        let cn = common_name.unwrap_or("PlexSpaces CA");
+        let cn = common_name.unwrap_or(&self.ca_common_name);
         let days = validity_days.unwrap_or(365) as i64;
         let (cert_pem, key_pem) = Self::make_ca_pem(cn, days)?;
 
@@ -189,11 +202,55 @@ impl CertificateGenerator {
         san_dns_names: Vec<String>,
         validity_days: Option<u32>,
     ) -> Result<CertificatePaths, CertGenError> {
+        let now = time::OffsetDateTime::now_utc();
+        let days = validity_days.unwrap_or(90) as i64;
+        self.write_server_set(
+            common_name,
+            san_dns_names,
+            now,
+            now + time::Duration::days(days),
+        )
+    }
+
+    /// Like [`Self::generate_server_cert`], valid exactly from `not_before` to `not_after` (the CA
+    /// keeps its usual window); mints expired or not-yet-valid certificates. Takes std types only.
+    pub fn generate_server_cert_valid_between(
+        &self,
+        common_name: &str,
+        san_dns_names: Vec<String>,
+        not_before: std::time::SystemTime,
+        not_after: std::time::SystemTime,
+    ) -> Result<CertificatePaths, CertGenError> {
+        if not_after <= not_before {
+            return Err(CertGenError::GenerationFailed(
+                "not_after must be later than not_before".to_string(),
+            ));
+        }
+        self.write_server_set(
+            common_name,
+            san_dns_names,
+            not_before.into(),
+            not_after.into(),
+        )
+    }
+
+    fn write_server_set(
+        &self,
+        common_name: &str,
+        san_dns_names: Vec<String>,
+        not_before: time::OffsetDateTime,
+        not_after: time::OffsetDateTime,
+    ) -> Result<CertificatePaths, CertGenError> {
         // Always regenerate both CA and server cert together so the CA can sign the server.
         let paths = CertificatePaths::new(&self.cert_dir);
-        let days = validity_days.unwrap_or(90) as i64;
         let (ca_cert_pem, ca_key_pem, server_cert_pem, server_key_pem) =
-            Self::make_ca_and_server_pem(common_name, san_dns_names, days)?;
+            Self::make_ca_and_server_pem(
+                &self.ca_common_name,
+                common_name,
+                san_dns_names,
+                not_before,
+                not_after,
+            )?;
 
         let ca_key = stage_file(&paths.ca_key, ca_key_pem.as_bytes(), true)?;
         let ca_cert = stage_file(&paths.ca_cert, ca_cert_pem.as_bytes(), false)?;
@@ -239,9 +296,11 @@ impl CertificateGenerator {
     }
 
     fn make_ca_and_server_pem(
+        ca_cn: &str,
         server_cn: &str,
         san_dns_names: Vec<String>,
-        server_days: i64,
+        server_not_before: time::OffsetDateTime,
+        server_not_after: time::OffsetDateTime,
     ) -> Result<(String, String, String, String), CertGenError> {
         // Generate CA key + cert.
         let ca_key =
@@ -250,12 +309,14 @@ impl CertificateGenerator {
             .map_err(|e| CertGenError::GenerationFailed(e.to_string()))?;
         {
             let mut dn = DistinguishedName::new();
-            dn.push(DnType::CommonName, "PlexSpaces CA");
+            dn.push(DnType::CommonName, ca_cn);
             ca_params.distinguished_name = dn;
         }
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         ca_params.not_before = time::OffsetDateTime::now_utc();
-        ca_params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(365);
+        // The CA must outlive what it signs, or the server certificate is cut short.
+        ca_params.not_after = (time::OffsetDateTime::now_utc() + time::Duration::days(365))
+            .max(server_not_after);
         let ca_cert = ca_params
             .self_signed(&ca_key)
             .map_err(|e| CertGenError::GenerationFailed(e.to_string()))?;
@@ -280,9 +341,8 @@ impl CertificateGenerator {
             server_params.distinguished_name = dn;
         }
         server_params.subject_alt_names = sans;
-        server_params.not_before = time::OffsetDateTime::now_utc();
-        server_params.not_after =
-            time::OffsetDateTime::now_utc() + time::Duration::days(server_days);
+        server_params.not_before = server_not_before;
+        server_params.not_after = server_not_after;
         let server_cert = server_params
             .signed_by(&server_key, &ca_cert, &ca_key)
             .map_err(|e| CertGenError::GenerationFailed(e.to_string()))?;
@@ -300,6 +360,38 @@ impl CertificateGenerator {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// What the CLI relies on: the CA carries the given name and outlives a long server
+    /// certificate, and the server certificate names `plexspaces.local` when asked.
+    #[test]
+    fn a_named_ca_outlives_the_server_certificate_it_signed() {
+        use x509_parser::pem::parse_x509_pem;
+        let dir = TempDir::new().unwrap();
+        let paths = CertificateGenerator::new(dir.path())
+            .unwrap()
+            .with_ca_common_name("Acme CA")
+            .generate_server_cert(
+                "node-1",
+                vec!["plexspaces.local".to_string()],
+                Some(1000),
+            )
+            .unwrap();
+
+        let ca_pem = fs::read(&paths.ca_cert).unwrap();
+        let server_pem = fs::read(&paths.server_cert).unwrap();
+        let (_, ca) = parse_x509_pem(&ca_pem).unwrap();
+        let (_, server) = parse_x509_pem(&server_pem).unwrap();
+        let ca = ca.parse_x509().unwrap();
+        let server = server.parse_x509().unwrap();
+
+        assert!(ca.subject().to_string().contains("Acme CA"));
+        assert!(ca.validity().not_after >= server.validity().not_after);
+        let names = server.subject_alternative_name().unwrap().unwrap().value.general_names.clone();
+        assert!(
+            names.iter().any(|n| n.to_string().contains("plexspaces.local")),
+            "{names:?}"
+        );
+    }
 
     #[test]
     fn test_certificate_paths_new() {
@@ -341,7 +433,6 @@ mod tests {
         let file_path = temp_dir.path().join("file.txt");
         fs::write(&file_path, "test").unwrap();
         let result = CertificateGenerator::new(&file_path);
-        assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Not a directory"));
     }
 
@@ -445,7 +536,7 @@ mod tests {
         fs::create_dir(&paths.server_key).unwrap();
         let result = gen.generate_server_cert("svc", vec![], None);
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(CertGenError::Io(_))));
         assert!(
             !paths.all_exist(),
             "the old server certificate must not pair with the new CA"
@@ -469,6 +560,132 @@ mod tests {
             .filter(|name| name.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// Splits one DER element into (tag, content, rest).
+    fn der_element(bytes: &[u8]) -> (u8, &[u8], &[u8]) {
+        let tag = bytes[0];
+        let (len, header) = if bytes[1] < 0x80 {
+            (bytes[1] as usize, 2)
+        } else {
+            let n = (bytes[1] & 0x7f) as usize;
+            let len = bytes[2..2 + n].iter().fold(0usize, |l, b| (l << 8) | *b as usize);
+            (len, 2 + n)
+        };
+        (tag, &bytes[header..header + len], &bytes[header + len..])
+    }
+
+    /// Parses a DER UTCTime/GeneralizedTime (`[YY]YYMMDDHHMMSSZ`) into unix seconds.
+    fn der_time_to_unix(tag: u8, content: &[u8]) -> i64 {
+        let text = std::str::from_utf8(content).unwrap();
+        let (year, rest) = match tag {
+            0x17 => {
+                let yy: i32 = text[..2].parse().unwrap();
+                (if yy < 50 { 2000 + yy } else { 1900 + yy }, &text[2..])
+            }
+            0x18 => (text[..4].parse().unwrap(), &text[4..]),
+            other => panic!("unexpected time tag {other:#x}"),
+        };
+        let field = |i: usize| -> u8 { rest[i * 2..i * 2 + 2].parse().unwrap() };
+        let date = time::Date::from_calendar_date(
+            year,
+            time::Month::try_from(field(0)).unwrap(),
+            field(1),
+        )
+        .unwrap();
+        date.with_hms(field(2), field(3), field(4)).unwrap().assume_utc().unix_timestamp()
+    }
+
+    /// Reads (notBefore, notAfter) as unix seconds out of a PEM certificate.
+    fn validity_of(cert_path: &Path) -> (i64, i64) {
+        let mut reader = std::io::BufReader::new(fs::File::open(cert_path).unwrap());
+        let der = rustls_pemfile::certs(&mut reader).next().unwrap().unwrap();
+        let (_, certificate, _) = der_element(der.as_ref());
+        let (_, tbs, _) = der_element(certificate);
+        let mut rest = tbs;
+        // Skip the optional [0] version, then serial, signature algorithm and issuer.
+        if rest[0] == 0xa0 {
+            rest = der_element(rest).2;
+        }
+        for _ in 0..3 {
+            rest = der_element(rest).2;
+        }
+        let (_, validity, _) = der_element(rest);
+        let (not_before_tag, not_before, rest) = der_element(validity);
+        let (not_after_tag, not_after, _) = der_element(rest);
+        (
+            der_time_to_unix(not_before_tag, not_before),
+            der_time_to_unix(not_after_tag, not_after),
+        )
+    }
+
+    fn unix(t: std::time::SystemTime) -> i64 {
+        match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        }
+    }
+
+    #[test]
+    fn explicit_validity_is_written_into_the_certificate() {
+        use std::time::{Duration, SystemTime};
+        let temp_dir = TempDir::new().unwrap();
+        let gen = CertificateGenerator::new(temp_dir.path()).unwrap();
+        let day = Duration::from_secs(86_400);
+        let now = SystemTime::now();
+        let (not_before, not_after) = (now - 3 * day, now - day);
+
+        let paths = gen
+            .generate_server_cert_valid_between("svc", vec![], not_before, not_after)
+            .unwrap();
+
+        let (read_before, read_after) = validity_of(&paths.server_cert);
+        assert_eq!(read_before, unix(not_before));
+        assert_eq!(read_after, unix(not_after));
+        assert!(read_after < unix(now), "the certificate is already expired");
+        let (ca_before, ca_after) = validity_of(&paths.ca_cert);
+        assert!(ca_before <= unix(now) && unix(now) < ca_after, "the CA keeps its usual window");
+    }
+
+    #[test]
+    fn a_not_yet_valid_window_is_written_into_the_certificate() {
+        use std::time::{Duration, SystemTime};
+        let temp_dir = TempDir::new().unwrap();
+        let gen = CertificateGenerator::new(temp_dir.path()).unwrap();
+        let day = Duration::from_secs(86_400);
+        let now = SystemTime::now();
+
+        let paths = gen
+            .generate_server_cert_valid_between("svc", vec![], now + day, now + 2 * day)
+            .unwrap();
+
+        let (read_before, _) = validity_of(&paths.server_cert);
+        assert!(read_before > unix(now), "the certificate is not valid yet");
+    }
+
+    #[test]
+    fn whole_days_api_still_starts_now_and_lasts_the_given_days() {
+        let temp_dir = TempDir::new().unwrap();
+        let gen = CertificateGenerator::new(temp_dir.path()).unwrap();
+        let before = unix(std::time::SystemTime::now());
+        let paths = gen.generate_server_cert("svc", vec![], Some(30)).unwrap();
+        let after = unix(std::time::SystemTime::now());
+
+        let (not_before, not_after) = validity_of(&paths.server_cert);
+        assert!(before <= not_before && not_before <= after);
+        assert_eq!(not_after - not_before, 30 * 86_400);
+    }
+
+    #[test]
+    fn an_empty_or_inverted_validity_window_is_rejected() {
+        let temp_dir = TempDir::new().unwrap();
+        let gen = CertificateGenerator::new(temp_dir.path()).unwrap();
+        let now = std::time::SystemTime::now();
+        let err = gen
+            .generate_server_cert_valid_between("svc", vec![], now, now)
+            .unwrap_err();
+        assert!(err.to_string().contains("not_after must be later"), "{err}");
+        assert!(!CertificatePaths::new(temp_dir.path()).server_cert.exists());
     }
 
     #[test]

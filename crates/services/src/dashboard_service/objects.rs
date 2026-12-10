@@ -459,7 +459,7 @@ impl DashboardServiceImpl {
             health_status: health_status_from_label(&req.health_status),
             namespaces: listable_namespaces(ctx),
         };
-        let (offset, limit) = Self::page_window(req.page.as_ref());
+        let (offset, limit) = Self::page_window(req.page.as_ref())?;
         let pattern = req.id_pattern.to_lowercase();
 
         // Without a pattern the registry pages for us: fetch one look-ahead row to decide
@@ -490,7 +490,7 @@ impl DashboardServiceImpl {
         req: &GetObjectsRequest,
         ctx: &RequestContext,
     ) -> Result<Response<GetObjectsResponse>, Status> {
-        let (offset, limit) = Self::page_window(req.page.as_ref());
+        let (offset, limit) = Self::page_window(req.page.as_ref())?;
         check_scan_window(offset, limit)?;
         let namespaces = peer_namespaces(ctx)?;
         let wanted = offset.saturating_add(limit).saturating_add(1);

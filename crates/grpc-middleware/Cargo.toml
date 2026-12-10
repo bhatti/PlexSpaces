@@ -5,7 +5,7 @@ name = "plexspaces-grpc-middleware"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "Production-ready gRPC middleware for PlexSpaces with metrics, auth, rate limiting, and tracing"
+description = "Authentication building blocks (JWT, node tokens) and the single-port gRPC + HTTP server builder for PlexSpaces"
 
 [lib]
 name = "plexspaces_grpc_middleware"
@@ -25,29 +25,16 @@ tonic-web = { workspace = true }
 
 # Async
 tokio = { workspace = true, features = ["net"] }
-async-trait = { workspace = true }
-
-# Metrics (unified with MetricsService / `metrics` recorder)
-metrics = { workspace = true }
-prometheus = { version = "0.13", features = ["process"] }
 
 # Tracing
 tracing = { workspace = true }
-opentelemetry = { version = "0.27", features = ["trace", "metrics"] }
 
 # Auth
 jsonwebtoken = "9.3"
-ring = { workspace = true }
+p256 = { workspace = true }
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
-
-# Rate limiting
-governor = "0.6"
-
-# Compression
-flate2 = "1.0"  # gzip
-zstd = "0.13"   # zstd
 
 # Error handling
 thiserror = { workspace = true }
@@ -65,23 +52,22 @@ ulid = { workspace = true }
 # Certificate generation (for mTLS auto-generation)
 rcgen = "0.13"
 time = "0.3"
+# CRL nextUpdate: webpki keeps it private, and an expired list must be refused at load.
+x509-parser = "0.16"
 
 # TLS server support
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
-# Reads subjectAltName/subject of the verified peer certificate (already in the lockfile via rustls)
-rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 
 # TCP listener tuning (SO_REUSEADDR, custom backlog)
 socket2 = "0.5"
 
 [dev-dependencies]
-tokio-test = "0.4"
-hyper = "1.0"
 tempfile = "3.10"
 # Serializes tests that set the JWT key environment variables.
 serial_test = "3.0"
-metrics-exporter-prometheus = { workspace = true }
 tonic-health = { workspace = true }
 # Serves the TLS wire tests on a pre-bound listener (already a workspace dependency).
 tokio-stream = { workspace = true }
+# The no-route guard test scans the production sources
+plexspaces-test-utils = { path = "../test-utils" }

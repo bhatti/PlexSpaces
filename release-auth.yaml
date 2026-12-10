@@ -77,9 +77,8 @@ runtime:
   grpc:
     enabled: true
     address: 0.0.0.0:8091
-    max_connections: 100
+    max_connections: 10000
     keepalive_interval_seconds: 30
-    middleware: []
     # Optional wire compression (default off). Roll out as accept_only on every node first,
     # then enabled. See docs/installation.md#grpc-compression.
     # compression:
@@ -179,11 +178,11 @@ runtime:
       default_tenant_id: "acme"
 
     # ─── API Tokens (programmatic access) ──────────────────────────────
-    # No additional config needed. API tokens (psx_ prefix) are:
+    # No additional config needed. API tokens are signed ES256 JWTs:
     # - Created via POST /api/v1/auth/tokens (or /dashboard/tokens UI)
-    # - Validated by hashing + DB lookup (uses same JWT claims interface)
+    # - Validated by signature, then a revocation check on the token's jti
     # - Scoped, expirable, revocable
-    # - Stored as SHA-256 hash only (plaintext shown once at creation)
+    # - The token itself is shown once at creation and not stored
 
     # Auth master switch - NEVER set to true in production. With it on, a node listening on a
     # non-loopback address (this file listens on 0.0.0.0) refuses to start unless

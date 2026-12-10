@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use plexspaces_actor::ServiceLocator;
-use plexspaces_common::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE};
+use plexspaces_common::page_window;
 use plexspaces_proto::common::v1::{PageRequest, PageResponse};
 use tonic::{metadata::MetadataMap, Status};
 
@@ -43,7 +43,7 @@ impl UserServiceImpl {
         self.tenant_repo.clone()
     }
 
-    /// Expose the API token repository so the HTTP gateway can validate psx_ tokens.
+    /// Expose the API token repository so the HTTP gateway can check API tokens for revocation.
     pub fn token_repo(&self) -> Arc<dyn ApiTokenRepository> {
         self.token_repo.clone()
     }
@@ -67,17 +67,14 @@ impl UserServiceImpl {
     }
 }
 
-/// `(offset, limit)` of a page request: a negative offset is 0 and the limit defaults to
-/// [`DEFAULT_PAGE_SIZE`] and is capped at [`MAX_PAGE_SIZE`].
-pub(super) fn page_bounds(page: Option<PageRequest>) -> (i32, i32) {
+/// `(offset, limit)` of a page request under the common page rule; a negative offset or limit
+/// is `INVALID_ARGUMENT`.
+#[allow(clippy::result_large_err)] // tonic::Status is the canonical gRPC error type
+pub(super) fn page_bounds(page: Option<PageRequest>) -> Result<(i32, i32), tonic::Status> {
     let page = page.unwrap_or_default();
-    let offset = page.offset.max(0);
-    let limit = if page.limit <= 0 {
-        DEFAULT_PAGE_SIZE as i32
-    } else {
-        page.limit.min(MAX_PAGE_SIZE as i32)
-    };
-    (offset, limit)
+    let (offset, limit) = page_window(page.offset, page.limit)
+        .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+    Ok((offset as i32, limit as i32))
 }
 
 pub(super) fn build_page_response(total: i32, offset: i32, limit: i32) -> PageResponse {

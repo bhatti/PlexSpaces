@@ -32,13 +32,58 @@ use plexspaces_proto::actor::v1::{AskReplyRequest, SendMessageRequest};
 use plexspaces_proto::common::v1::Message;
 
 /// The actor a remote delivery addresses and the context it is sent under.
-struct RemoteTarget<'a> {
-    ctx: &'a RequestContext,
-    node_id: &'a str,
-    target_id: &'a ActorId,
+pub(super) struct RemoteTarget<'a> {
+    pub(super) ctx: &'a RequestContext,
+    pub(super) node_id: &'a str,
+    pub(super) target_id: &'a ActorId,
 }
 
-async fn remote_ask(
+/// What the peer answered when a hop failed: its gRPC code, kept as the local-only `source` of
+/// the hop status (a `source` is never serialized, so no caller of a public RPC sees it).
+#[derive(Debug)]
+struct PeerCode(tonic::Code);
+
+impl std::fmt::Display for PeerCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "peer answered {:?}", self.0)
+    }
+}
+
+impl std::error::Error for PeerCode {}
+
+/// The code the peer answered with when `status` is a failed hop, `None` for any other status.
+pub(super) fn peer_code(status: &Status) -> Option<tonic::Code> {
+    std::error::Error::source(status)?.downcast_ref::<PeerCode>().map(|c| c.0)
+}
+
+/// The status of a failed hop to the target's node: the fixed text of
+/// `ActorRegistry::remote_hop_error` for every caller, never the transport text (a node-existence
+/// oracle). The code is always `INTERNAL`, also when the peer itself refused the call: a peer's
+/// code or text could carry remote detail, so neither is passed on to a public RPC.
+///
+/// Design decision: the peer's code is kept as the status's local-only source ([`PeerCode`]) for
+/// `ActorService::send`, whose callers (the reminder dispatcher) are in-process and need the
+/// kind to retire a reminder of a removed actor. Rejected: a typed field on the wire (visible to
+/// tenant-facing clients, weakening the probe protection) and passing the code on (the probe).
+fn remote_hop_status(
+    target: &RemoteTarget<'_>,
+    op: &str,
+    error: impl std::fmt::Display,
+    peer: Option<tonic::Code>,
+) -> Status {
+    // `format_args!` renders only when the debug log is enabled.
+    let error = ActorRegistry::remote_hop_error(
+        target.target_id,
+        format_args!("Remote {} to '{}' failed: {}", op, target.node_id, error),
+    );
+    let mut status = Status::internal(error.to_string());
+    if let Some(code) = peer {
+        status.set_source(std::sync::Arc::new(PeerCode(code)));
+    }
+    status
+}
+
+pub(super) async fn remote_ask(
     transport: &dyn plexspaces_service_traits::ActorTransportClient,
     target: &RemoteTarget<'_>,
     message: Message,
@@ -76,13 +121,13 @@ async fn remote_ask(
     let resp = transport
         .ask_reply(node_id, req)
         .await
-        .map_err(|e| Status::internal(format!("Remote ask to '{}' failed: {}", node_id, e)))?
+        .map_err(|e| {
+            let code = e.code();
+            remote_hop_status(target, "ask", e, Some(code))
+        })?
         .into_inner();
     if !resp.success {
-        return Err(Status::internal(format!(
-            "Remote ask failed: {}",
-            resp.error_message
-        )));
+        return Err(remote_hop_status(target, "ask", resp.error_message, None));
     }
     Ok(plexspaces_proto::common::v1::Message {
         id: ulid::Ulid::new().to_string(),
@@ -93,7 +138,7 @@ async fn remote_ask(
     })
 }
 
-async fn remote_send(
+pub(super) async fn remote_send(
     transport: &dyn plexspaces_service_traits::ActorTransportClient,
     target: &RemoteTarget<'_>,
     message: Message,
@@ -118,19 +163,11 @@ async fn remote_send(
     transport
         .send_message(node_id, req)
         .await
-        .map_err(|e| Status::internal(format!("Remote send to '{}' failed: {}", node_id, e)))?;
+        .map_err(|e| {
+            let code = e.code();
+            remote_hop_status(target, "send", e, Some(code))
+        })?;
     Ok(())
-}
-
-/// `RESOURCE_EXHAUSTED` carrying the retry hint callers use to back off.
-fn mailbox_full_status(retry_after_ms: u64) -> Status {
-    let mut status =
-        Status::resource_exhausted(format!("Mailbox full; retry after {}ms", retry_after_ms));
-    status.metadata_mut().insert(
-        "retry-after-ms",
-        retry_after_ms.to_string().parse().unwrap(),
-    );
-    status
 }
 
 impl ActorServiceImpl {
@@ -524,7 +561,8 @@ impl ActorServiceImpl {
         actor_id: &str,
         message: Message,
         routing_ctx: &RequestContext,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<String, plexspaces_service_traits::ActorSendError> {
+        use plexspaces_service_traits::ActorSendError;
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(
                 "🟪 [ACTOR_SERVICE::send_message] START: message_id={}, actor_id={}, sender={:?}, receiver={}, message_type={}, correlation_id={:?}",
@@ -548,11 +586,23 @@ impl ActorServiceImpl {
         let routed_actor_id = self
             .canonical_actor_id_for_runtime_target(&ctx, actor_id)
             .await
-            .map_err(|e| format!("Failed to resolve actor target: {}", e))?;
+            .map_err(|e| ActorSendError::NotFound(format!("Failed to resolve actor target: {}", e)))?;
         let (msg_id, _) = self
             .route_message(ctx, &routed_actor_id, message, false, None)
             .await
-            .map_err(|e| format!("Failed to send message: {}", e))?;
+            .map_err(|status| {
+                // The status code carries the kind; only the text is rendered for the caller.
+                let text = format!("Failed to send message: {}", status.message());
+                // A failed remote hop is INTERNAL for public callers; the peer's own code, kept
+                // as the status source, tells this in-process caller the kind.
+                match peer_code(&status).unwrap_or_else(|| status.code()) {
+                    tonic::Code::NotFound => ActorSendError::NotFound(text),
+                    tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
+                        ActorSendError::Unavailable(text)
+                    }
+                    _ => ActorSendError::Failed(text),
+                }
+            })?;
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(
                 "🟪 [ACTOR_SERVICE::send_message] COMPLETED: message_id={}, actor_id={}",
@@ -636,15 +686,8 @@ impl ActorServiceImpl {
         let result = registry
             .ask(ctx, target_actor_id, message, timeout_duration)
             .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                use plexspaces_actor::ActorRegistryError;
-                match e {
-                    ActorRegistryError::ActorNotFound(_) => "Actor not found".into(),
-                    ActorRegistryError::Timeout => "Request timed out".into(),
-                    ActorRegistryError::VisibilityDenied(m) => m.into(),
-                    _ => format!("Failed to send ask request: {}", e).into(),
-                }
-            });
+            // A `Status`, so the caller can tell a denial from a failure.
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(Status::from(e)) });
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(
                 "🟪 [ACTOR_SERVICE::send_message_and_wait] LOCAL COMPLETED: actor_id={}, result={:?}",
@@ -724,11 +767,11 @@ impl ActorServiceImpl {
     ) -> Result<(String, Option<Message>), Status> {
         let message_id = message.id.clone();
         let node_id = target_id.node_id().to_string();
-        let transport = self
-            .service_locator
-            .get_actor_transport_client()
-            .await
-            .ok_or_else(|| Status::internal("ActorTransportClient not available"))?;
+        let transport = match self.service_locator.get_clients_manager().await {
+            Some(clients) => clients.actor_transport_client().await,
+            None => None,
+        }
+        .ok_or_else(|| Status::internal("ActorTransportClient not available"))?;
 
         let target = RemoteTarget {
             ctx,
@@ -753,7 +796,6 @@ impl ActorServiceImpl {
         wait_for_response: bool,
         timeout: Option<std::time::Duration>,
     ) -> Result<(String, Option<Message>), Status> {
-        use plexspaces_actor::actor_registry::ActorRegistryError;
         let message_id = message.id.clone();
         let registry = self
             .service_locator
@@ -767,35 +809,13 @@ impl ActorServiceImpl {
                 .ask(ctx, target_id, message, timeout)
                 .await
                 .map(|reply| (message_id, Some(reply)))
-                .map_err(|e| match e {
-                    ActorRegistryError::Timeout => {
-                        Status::deadline_exceeded("No reply received within timeout")
-                    }
-                    ActorRegistryError::ActorNotFound(id) => {
-                        Status::not_found(format!("Actor not found: {}", id))
-                    }
-                    ActorRegistryError::MailboxFull { retry_after_ms, .. } => {
-                        mailbox_full_status(retry_after_ms)
-                    }
-                    ActorRegistryError::TooManyAsksInFlight => {
-                        Status::resource_exhausted("Too many asks in flight for the tenant")
-                    }
-                    other => Status::internal(format!("Routing error: {}", other)),
-                })
+                .map_err(Status::from)
         } else {
             registry
                 .tell(ctx, target_id, message)
                 .await
                 .map(|()| (message_id, None))
-                .map_err(|e| match e {
-                    ActorRegistryError::ActorNotFound(id) => {
-                        Status::not_found(format!("Actor not found: {}", id))
-                    }
-                    ActorRegistryError::MailboxFull { retry_after_ms, .. } => {
-                        mailbox_full_status(retry_after_ms)
-                    }
-                    other => Status::internal(format!("Routing error: {}", other)),
-                })
+                .map_err(Status::from)
         }
     }
 

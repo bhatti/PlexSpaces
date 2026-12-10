@@ -23,49 +23,20 @@
 //! and database connection pools. Combines actors with dynamic scaling based on load.
 //!
 //! ## Architecture Context
-//! ElasticPool is built on PlexSpaces core components:
-//! - **Supervisor**: Manages worker actors with restart policies (from plexspaces-supervisor)
-//! - **Channel**: Work queue for distributing requests (from plexspaces-channel)
+//! ElasticPool spawns its workers as real actors through the node's `ActorFactory` (in the
+//! pool's tenant and namespace) and keeps its own checkout queue; it does not use a supervisor
+//! or a channel, and a worker that crashes is not detected (it fails on its next use and the
+//! holder checks it in as unhealthy).
 //! - **Auto-scaler**: Monitors load and adjusts pool size dynamically
 //!
-//! ### Component Diagram
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────┐
-//! │                    ElasticPool                               │
-//! │  ┌──────────────────────────────────────────────────────┐  │
-//! │  │            Auto-Scaler (Background Task)             │  │
-//! │  │  - Monitors load (checkout queue, busy workers)       │  │
-//! │  │  - Scales up when load > threshold (default: 0.8)     │  │
-//! │  │  - Scales down when load < threshold (default: 0.3)   │  │
-//! │  │  - Respects min/max pool size constraints             │  │
-//! │  └─────────────┬────────────────────────────────────────┘  │
-//! │                │  scale_up() / scale_down()                │
-//! │                ▼                                            │
-//! │  ┌──────────────────────────────────────────────────────┐  │
-//! │  │          Supervisor (Worker Management)              │  │
-//! │  │  - Spawns/stops worker actors                         │  │
-//! │  │  - Restarts failed workers (OneForOne strategy)       │  │
-//! │  │  - Monitors worker health                             │  │
-//! │  └─────────────┬────────────────────────────────────────┘  │
-//! │                │  manages workers                          │
-//! │                ▼                                            │
-//! │  ┌──────────────────────────────────────────────────────┐  │
-//! │  │         Worker Pool (Actors)                          │  │
-//! │  │  ┌─────────┐ ┌─────────┐ ┌─────────┐ ┌─────────┐   │  │
-//! │  │  │ Worker1 │ │ Worker2 │ │ Worker3 │ │ Worker4 │   │  │
-//! │  │  │Available│ │  Busy   │ │Available│ │  Idle   │   │  │
-//! │  │  └─────────┘ └─────────┘ └─────────┘ └─────────┘   │  │
-//! │  └─────────────┬────────────────────────────────────────┘  │
-//! │                │  checkout / checkin                       │
-//! │                ▼                                            │
-//! │  ┌──────────────────────────────────────────────────────┐  │
-//! │  │       Checkout Queue (Channel)                        │  │
-//! │  │  - Waiters queue when all workers busy                │  │
-//! │  │  - Fair scheduling (FIFO)                             │  │
-//! │  │  - Timeout support                                    │  │
-//! │  └──────────────────────────────────────────────────────┘  │
-//! └─────────────────────────────────────────────────────────────┘
-//! ```
+//! ### Components
+//! - **Auto-scaler** (background task): scales up above `scaling_threshold` (default 0.8),
+//!   down below `scale_down_threshold` (default 0.3), within `min_size..=max_size` and the
+//!   cooldown.
+//! - **Workers**: actors spawned and stopped through the node's `ActorFactory`; each is
+//!   either available or checked out under a checkout id.
+//! - **Checkout queue**: waiters queue FIFO when every worker is busy, bounded, each with its
+//!   own timeout.
 //!
 //! ## Key Components
 //! - [`ElasticPool`]: Main pool structure managing workers and auto-scaling
@@ -80,8 +51,8 @@
 //!
 //! ## Dependents
 //! `PoolRegistry` implements `ElasticPoolService`, the interface the WASM host's pool functions
-//! use. TODO(node pass): the node does not yet create a `PoolRegistry` and register it on the
-//! service locator, so no running node serves pools today.
+//! and the Rust SDK use. The node builds one from `runtime.pools` and registers it on the
+//! service locator.
 //!
 //! ## Examples
 //!
@@ -89,7 +60,7 @@
 //! ```rust,no_run
 //! # use plexspaces_elastic_pool::*;
 //! # use plexspaces_proto::pool::v1::{PoolConfig, ScalingPolicy};
-//! # async fn example() -> Result<(), ElasticPoolError> {
+//! # async fn example(host: WorkerHost) -> Result<(), PoolServiceError> {
 //! // Configure pool for database connections
 //! let config = PoolConfig {
 //!     name: "db-pool".to_string(),
@@ -102,7 +73,7 @@
 //! };
 //!
 //! // Create pool
-//! let pool = ElasticPool::new(config).await?;
+//! let pool = ElasticPool::new(config, host).await?;
 //!
 //! // Checkout a worker (blocks if all busy, respects timeout)
 //! let handle = pool.checkout(std::time::Duration::from_secs(5)).await?;
@@ -111,7 +82,7 @@
 //! // ... perform database operations ...
 //!
 //! // Checkin when done
-//! pool.checkin(handle).await?;
+//! pool.checkin(handle, true).await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -121,7 +92,7 @@
 //! # use plexspaces_elastic_pool::*;
 //! # use plexspaces_proto::pool::v1::{PoolConfig, ScalingPolicy};
 //! # use plexspaces_proto::pool::v1::scaling_policy::Strategy;
-//! # async fn example() -> Result<(), ElasticPoolError> {
+//! # async fn example(host: WorkerHost) -> Result<(), PoolServiceError> {
 //! // Configure aggressive scaling
 //! let config = PoolConfig {
 //!     name: "auto-scale-pool".to_string(),
@@ -139,7 +110,7 @@
 //!     ..Default::default()
 //! };
 //!
-//! let pool = ElasticPool::new(config).await?;
+//! let pool = ElasticPool::new(config, host).await?;
 //!
 //! // Pool auto-scales based on load:
 //! // - High load (> 80%): Adds 50% more workers (up to max_scale_step=10)
@@ -152,8 +123,8 @@
 //! ### Monitoring Pool Metrics
 //! ```rust,no_run
 //! # use plexspaces_elastic_pool::*;
-//! # async fn example() -> Result<(), ElasticPoolError> {
-//! # let pool = ElasticPool::new(Default::default()).await?;
+//! # async fn example(host: WorkerHost) -> Result<(), PoolServiceError> {
+//! # let pool = ElasticPool::new(Default::default(), host).await?;
 //! // Get current pool statistics
 //! let metrics = pool.get_metrics().await?;
 //!
@@ -170,8 +141,8 @@
 //! ### Manual Scaling (Override Auto-Scaler)
 //! ```rust,no_run
 //! # use plexspaces_elastic_pool::*;
-//! # async fn example() -> Result<(), ElasticPoolError> {
-//! # let pool = ElasticPool::new(Default::default()).await?;
+//! # async fn example(host: WorkerHost) -> Result<(), PoolServiceError> {
+//! # let pool = ElasticPool::new(Default::default(), host).await?;
 //! // Pause auto-scaling
 //! pool.pause_scaling().await?;
 //!
@@ -191,8 +162,8 @@
 //! ### Graceful Shutdown
 //! ```rust,no_run
 //! # use plexspaces_elastic_pool::*;
-//! # async fn example() -> Result<(), ElasticPoolError> {
-//! # let pool = ElasticPool::new(Default::default()).await?;
+//! # async fn example(host: WorkerHost) -> Result<(), PoolServiceError> {
+//! # let pool = ElasticPool::new(Default::default(), host).await?;
 //! // Drain pool (stop accepting new checkouts, wait for in-flight to finish)
 //! pool.drain(std::time::Duration::from_secs(30)).await?;
 //!
@@ -268,6 +239,9 @@
 
 mod elastic_pool;
 mod pool_registry;
+#[cfg(test)]
+mod test_support;
 
 pub use elastic_pool::*;
-pub use pool_registry::PoolRegistry;
+pub use plexspaces_service_traits::PoolServiceError;
+pub use pool_registry::{PoolQuota, PoolRegistry, DEFAULT_MAX_POOLS, DEFAULT_MAX_WORKERS};

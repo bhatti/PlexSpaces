@@ -168,6 +168,29 @@ impl plexspaces_actor::MetricsServiceAccess for MetricsServiceImpl {
     }
 }
 
+/// Largest counter increment one call may carry: 2^53, the largest integer an `f64` holds
+/// exactly. A larger one (or `u64::MAX` from a saturating cast of `1e300`) would push the
+/// series to a value no later increment can move.
+const MAX_COUNTER_INCREMENT: f64 = 9_007_199_254_740_992.0;
+
+/// Refuses values that would corrupt a user series: a counter increment that is NaN, negative
+/// or above [`MAX_COUNTER_INCREMENT`] (the `as u64` cast would silently turn them into 0 or
+/// `u64::MAX`), and a gauge that is not finite (Prometheus would export `NaN`/`Inf` and break
+/// every rate or sum over the series).
+fn check_metric_value(value: &Option<MetricValue>) -> Result<(), Status> {
+    match value {
+        Some(MetricValue::CounterValue(v)) if !(0.0..=MAX_COUNTER_INCREMENT).contains(v) => {
+            Err(Status::invalid_argument(
+                "counter value must be between 0 and 2^53 (not NaN)",
+            ))
+        }
+        Some(MetricValue::GaugeValue(v)) if !v.is_finite() => {
+            Err(Status::invalid_argument("gauge value must be finite"))
+        }
+        _ => Ok(()),
+    }
+}
+
 #[tonic::async_trait]
 impl MetricsService for MetricsServiceImpl {
     async fn export_prometheus(
@@ -241,6 +264,7 @@ impl MetricsService for MetricsServiceImpl {
             return Err(Status::invalid_argument("metric.name required"));
         }
         let (name, labels, series_key) = user_metric(&tenant_id, &m.name, &m.labels)?;
+        check_metric_value(&m.value)?;
         let kind = match m.value {
             Some(MetricValue::CounterValue(_)) => Some("counter"),
             Some(MetricValue::GaugeValue(_)) => Some("gauge"),
@@ -254,6 +278,7 @@ impl MetricsService for MetricsServiceImpl {
         }
         match m.value {
             Some(MetricValue::CounterValue(v)) => {
+                // check_metric_value guarantees 0 <= v <= MAX_COUNTER_INCREMENT, so the cast is exact.
                 metrics::counter!(name.clone(), labels.clone()).increment(v as u64);
             }
             Some(MetricValue::GaugeValue(v)) => {

@@ -31,15 +31,11 @@
 //!   one port and can wrap all gRPC services in a layer. The node uses that to apply its
 //!   authentication and authorization layer (`plexspaces_node::grpc_auth`).
 //! - [`http_status`]: the one gRPC-code to HTTP-status table every HTTP surface uses.
-//! - [`cert_gen`], [`observability`]: certificate generation and the Prometheus endpoint.
+//! - [`cert_gen`]: certificate generation for mTLS and its tests.
 //!
-//! - [`chain`] and the interceptors ([`auth`], [`metrics`], [`tracing_interceptor`],
-//!   [`rate_limit`], [`retry`], [`compression`]): a composable, proto-configured interceptor
-//!   chain. These are library building blocks; the node does NOT wire `InterceptorChain` or
-//!   `AuthInterceptor` into its gRPC servers.
-//!
-//! The node's production gRPC authentication is `plexspaces_node::grpc_auth` (a method policy
-//! table plus JWTs for users and node tokens for peers). Inbound mTLS is not enforced by the
+//! The node's gRPC stack (authentication, metrics, tracing, per-tenant rate limit, failed-auth
+//! limit, compression) is built from tower/axum layers in `plexspaces_node`, configured under
+//! `runtime.grpc`; this crate holds no interceptor chain. Inbound mTLS is not enforced by the
 //! node; outbound inter-node TLS is on only when `security.mtls.enable_mtls` is set (paths from
 //! the config, else the `PLEXSPACES_MTLS_*` variables), or use a TLS-terminating proxy.
 //!
@@ -48,44 +44,72 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
-pub mod auth;
 pub mod cert_gen;
-pub mod chain;
-pub mod compression;
 pub mod http_server;
 pub mod http_status;
 pub mod jwt;
 pub mod jwt_keys;
-pub mod method_labels;
-pub mod metrics;
 pub mod node_token;
-pub mod observability;
-pub mod rate_limit;
-pub mod retry;
 pub mod service_locator_auth;
-pub mod tracing_interceptor;
 
-pub use auth::AuthInterceptor;
 pub use cert_gen::{CertGenError, CertificateGenerator, CertificatePaths};
-pub use chain::{Interceptor, InterceptorChain, InterceptorError};
-pub use compression::CompressionInterceptor;
-pub use http_server::{GrpcHttpServerBuilder, MtlsServerConfig, ServerBuildError};
+pub use http_server::{
+    warn_if_key_is_shared, GrpcHttpServerBuilder, ServerBuildError, TlsServerConfig,
+};
 pub use jwt::{
     cap_requested_namespaces, sign_jwt_with_keypair, validate_bearer_token_with_keypair,
-    validate_jwt_token_with_keypair, JwtClaims, NamespaceGrantDenied, AUTH_REQUIRED_HINT,
+    validate_jwt_token_with_keypair, JwtClaims, JwtClaimsExt, JwtRejection, JwtSignError, NamespaceGrantDenied,
+    RejectionKind, USER_TOKEN_LEEWAY_SECS,
 };
 pub use jwt_keys::{JwtKeyError, JwtKeyPair};
-pub use method_labels::{MethodLabels, MAX_METRIC_LABELS};
-pub use metrics::MetricsInterceptor;
 pub use node_token::{
     peek_issuer, validate_node_token, NodeTokenMinter, NODE_TOKEN_AUDIENCE, NODE_TOKEN_ISSUER,
     NODE_TOKEN_NBF_SKEW_SECS, NODE_TOKEN_TTL_SECS,
 };
-pub use observability::{metrics_handler, ObservabilityError, ObservabilityManager};
-pub use rate_limit::RateLimitInterceptor;
-pub use retry::RetryInterceptor;
-pub use service_locator_auth::{cluster_seed_nodes, resolve_auth_snapshot};
-pub use tracing_interceptor::TracingInterceptor;
+pub use service_locator_auth::{cluster_seed_nodes, resolve_auth_snapshot, ResolvedAuth};
 
-/// Result type for interceptor operations
-pub type Result<T> = std::result::Result<T, InterceptorError>;
+#[cfg(test)]
+mod tests {
+    use plexspaces_test_utils::route_scan::{RegistrationKind, RouteScan};
+    use plexspaces_test_utils::source_scan::{crates_dir, rust_files_under};
+
+    /// The registrations this crate may make, by file: `http_server.rs` merges the routes of
+    /// other crates (`http_routes`) and serves gRPC through the one `fallback_service`.
+    const ALLOWED: [(&str, [RegistrationKind; 2]); 1] =
+        [("http_server.rs", [RegistrationKind::Merge, RegistrationKind::FallbackService])];
+
+    /// This crate registers no route of its own, so it has no route table; any registration of
+    /// any kind outside `ALLOWED` needs a table first (docs/security.md, "Route tables").
+    #[test]
+    fn the_crate_registers_no_http_route() {
+        for file in rust_files_under(&crates_dir().join("grpc-middleware/src")) {
+            let scan = RouteScan::of_path(&file);
+            assert!(
+                scan.unreadable_macros.is_empty(),
+                "{}: a macro registers a route the scan cannot read",
+                file.display()
+            );
+            let allowed: &[RegistrationKind] = ALLOWED
+                .iter()
+                .find(|(name, _)| file.ends_with(name))
+                .map_or(&[], |(_, kinds)| kinds.as_slice());
+            let flagged: Vec<_> = scan.outside(allowed).map(|r| r.kind).collect();
+            assert!(
+                flagged.is_empty(),
+                "{} registers {flagged:?}: declare it in a route table of this crate",
+                file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn the_allowlisted_registrations_exist() {
+        let file = crates_dir().join("grpc-middleware/src/http_server.rs");
+        let scan = RouteScan::of_path(&file);
+        for (_, kinds) in &ALLOWED {
+            for kind in kinds {
+                assert!(scan.registrations.iter().any(|r| r.kind == *kind), "{kind:?} is not used");
+            }
+        }
+    }
+}

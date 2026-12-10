@@ -5,7 +5,7 @@
 // Uses an in-process tonic Server with NodeServiceImpl so no separate process is required.
 
 use plexspaces_actor::{
-    InitializableServiceLocator, NodeRegistryTrait, ObjectRegistry as CoreObjectRegistry,
+    NodeRegistryTrait, ObjectRegistry as CoreObjectRegistry,
 };
 use plexspaces_common::RequestContextExt;
 use plexspaces_actor::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
@@ -23,14 +23,13 @@ fn node_service(
     service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
     node_id: &str,
 ) -> NodeServiceImpl {
+    let (host_metrics, process_sampler) = plexspaces_services::host_metrics::test_samplers();
     NodeServiceImpl::new(
         service_locator,
         node_id.to_string(),
         tokio::time::Instant::now(),
-        Arc::new(plexspaces_services::host_metrics::HostMetricsSampler::new()),
-        Arc::new(std::sync::Mutex::new(
-            plexspaces_actor::ProcessResourceSampler::new().expect("current process"),
-        )),
+        host_metrics,
+        process_sampler, std::sync::Arc::new(plexspaces_actor::FixedMetricsText("")),
     )
 }
 
@@ -57,7 +56,7 @@ fn system_request<T>(message: T) -> Request<T> {
 async fn create_test_node_registry(
     node_id: &str,
 ) -> Arc<plexspaces_services::node_registry::NodeRegistry> {
-    use plexspaces_services::node_registry::{NodeRegistry, NodeRegistryConfig};
+    use plexspaces_services::node_registry::{NodeRegistry, NodeRegistryRuntimeConfig};
     let object_repo = Arc::new(
         SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
             .await
@@ -65,10 +64,10 @@ async fn create_test_node_registry(
     );
     let object_registry: Arc<dyn CoreObjectRegistry> =
         Arc::new(ObjectRegistryImpl::new(object_repo));
-    let config = NodeRegistryConfig {
+    let config = NodeRegistryRuntimeConfig {
         cache_ttl: std::time::Duration::from_secs(60),
         gossip_enabled: false,
-        ..NodeRegistryConfig::default()
+        ..NodeRegistryRuntimeConfig::default()
     };
     Arc::new(NodeRegistry::new(
         object_registry,

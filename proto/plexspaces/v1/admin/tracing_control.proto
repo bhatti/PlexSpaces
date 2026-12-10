@@ -24,7 +24,7 @@ import "buf/validate/validate.proto";
 import "google/api/annotations.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/admin;plexspaces_admin_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/admin;plexspaces_admin_v1";
 option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   info: {
     title: "PlexSpaces Admin Tracing API"

@@ -98,7 +98,7 @@ impl ActorFactory for FakeFactory {
         &self,
         ctx: &RequestContext,
         actor_id: &ActorId,
-    ) -> Result<(), BoxError> {
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
         self.activations
             .lock()
             .unwrap()
@@ -121,11 +121,14 @@ impl ActorFactory for FakeFactory {
         });
         self.registry
             .register_actor(ctx, params(actor_id, sender.clone()))
-            .await;
+            .await.unwrap();
         // Deliver what was queued while the activation ran, as the real factory does.
         let manager = self.registry.virtual_manager().unwrap();
         for (message, pending_ctx) in manager.take_pending_messages(ctx, actor_id) {
-            sender.tell(&pending_ctx, message).await?;
+            sender
+                .tell(&pending_ctx, message)
+                .await
+                .map_err(|e| plexspaces_service_traits::ActorFactoryError::Other(e.to_string()))?;
             self.pending_delivered.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
@@ -136,11 +139,15 @@ impl ActorFactory for FakeFactory {
         _ctx: &RequestContext,
         _spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
         _facets: Vec<Box<dyn plexspaces_facet::Facet>>,
-    ) -> Result<Arc<dyn MessageSender>, BoxError> {
+    ) -> Result<Arc<dyn MessageSender>, plexspaces_service_traits::ActorFactoryError> {
         Err("spawn is not used by these tests".into())
     }
 
-    async fn stop_actor(&self, _ctx: &RequestContext, _actor_id: &ActorId) -> Result<(), BoxError> {
+    async fn stop_actor(
+        &self,
+        _ctx: &RequestContext,
+        _actor_id: &ActorId,
+    ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
         Ok(())
     }
 }
@@ -321,7 +328,7 @@ async fn populate(f: &Fixture, tenant: &str) -> Arc<RecordingSender> {
         max_mailbox_size: 7,
         ..Default::default()
     });
-    f.registry.register_actor(&scope, registration).await;
+    f.registry.register_actor(&scope, registration).await.unwrap();
 
     let parent = ActorId::new("sup", "supervisor", NS, "test-node").unwrap();
     f.registry.register_parent_child(&scope, &parent, &id).await;
@@ -408,7 +415,7 @@ async fn ask_to_an_aliased_local_actor_with_a_foreign_node_id_is_delivered_local
     });
     f.registry
         .register_actor(&ctx("tenant-a"), params(&aliased, sender.clone()))
-        .await;
+        .await.unwrap();
 
     f.registry
         .ask(&ctx("tenant-a"), &aliased, message("q1"), Duration::from_secs(5))
@@ -559,7 +566,7 @@ async fn register_watcher(f: &Fixture, tenant: &str) -> Arc<RecordingSender> {
     });
     f.registry
         .register_actor(&ctx(tenant), params(&watcher_id(), sender.clone()))
-        .await;
+        .await.unwrap();
     sender
 }
 

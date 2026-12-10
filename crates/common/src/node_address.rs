@@ -9,15 +9,43 @@
 //! same understanding of node address identity. In local deployments the same endpoint
 //! often appears as `localhost`, `127.0.0.1`, or `0.0.0.0`, with or without a scheme.
 //! These helpers collapse those aliases for identity comparison and also provide a
-//! dialable form for client connections.
+//! dialable form for client connections. The thin-node id helpers live here too: a thin node
+//! has no dialable address, so the id is the one thing that names it.
+
+/// Prefix of every thin-node id; no full node may register an id that starts with it.
+pub const THIN_NODE_ID_PREFIX: &str = "thin:";
+
+/// The id the node assigns to a thin client of `tenant_id` that asked for `client_id`.
+pub fn thin_node_id(tenant_id: &str, client_id: &str) -> String {
+    format!("{THIN_NODE_ID_PREFIX}{tenant_id}:{client_id}")
+}
+
+/// Prefix of the synthesized address of a thin node; the address is never dialed.
+const THIN_NODE_ADDRESS_PREFIX: &str = "ws://";
+
+/// The address stored for the thin node `node_id` (it has no inbound gRPC endpoint).
+pub fn thin_node_address(node_id: &str) -> String {
+    format!("{THIN_NODE_ADDRESS_PREFIX}{node_id}")
+}
+
+/// Whether `node_id` is a thin-node id; thin nodes are told apart by id, never by address.
+pub fn is_thin_node_id(node_id: &str) -> bool {
+    node_id.starts_with(THIN_NODE_ID_PREFIX)
+}
+
+/// Stands for every loopback alias in a key. The brackets cannot occur in a host name, so a real
+/// host named `loopback` never equals `localhost`.
+const LOOPBACK_KEY: &str = "[loopback]";
 
 fn canonicalize_host(host: &str) -> String {
-    match host {
-        "localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]" | "[::]" => "loopback".to_string(),
+    let lower = host.to_ascii_lowercase();
+    match lower.as_str() {
+        "localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]" | "[::]" => LOOPBACK_KEY.to_string(),
         // A host with an inner colon is an opaque id (`thin:{tenant}:{client}`), not a DNS
         // name, so its case is significant.
-        other if other.contains(':') && !other.starts_with('[') => other.to_string(),
-        other => other.to_ascii_lowercase(),
+        _ if host.contains(':') && !host.starts_with('[') => host.to_string(),
+        // The trailing dot of a fully qualified name names the same host.
+        _ => lower.strip_suffix('.').unwrap_or(&lower).to_string(),
     }
 }
 
@@ -158,8 +186,19 @@ pub fn advertised_grpc_address(config: &plexspaces_proto::node::v1::NodeConfig) 
 mod tests {
     use super::{
         advertised_grpc_address, canonical_node_address_key, dial_endpoint,
-        dialable_node_address, node_addresses_equivalent,
+        dialable_node_address, is_thin_node_id, node_addresses_equivalent, thin_node_address,
+        thin_node_id,
     };
+
+    #[test]
+    fn thin_ids_carry_the_prefix_and_are_told_apart_by_id() {
+        assert_eq!(thin_node_id("acme", "c1"), "thin:acme:c1");
+        assert_eq!(thin_node_id("", "c1"), "thin::c1");
+        assert_eq!(thin_node_address("thin:acme:c1"), "ws://thin:acme:c1");
+        assert!(is_thin_node_id("thin:acme:c1"));
+        assert!(!is_thin_node_id("node-1"));
+        assert!(!is_thin_node_id("ws://thin:acme:c1"));
+    }
 
     #[test]
     fn dial_endpoint_scheme_follows_the_transport_not_the_input() {
@@ -221,6 +260,32 @@ mod tests {
         assert_eq!(
             canonical_node_address_key("http://node.example:1"),
             canonical_node_address_key("node.example:1")
+        );
+    }
+
+    #[test]
+    fn a_host_named_loopback_is_not_a_loopback_alias_and_alias_case_is_folded() {
+        assert_ne!(
+            canonical_node_address_key("loopback:8091"),
+            canonical_node_address_key("localhost:8091")
+        );
+        assert_eq!(
+            canonical_node_address_key("LOCALHOST:8091"),
+            canonical_node_address_key("127.0.0.1:8091")
+        );
+        assert_eq!(canonical_node_address_key("LocalHost:8091"), "[loopback]:8091");
+    }
+
+    #[test]
+    fn a_trailing_dot_is_the_same_host_and_userinfo_is_not_normalised() {
+        assert_eq!(
+            canonical_node_address_key("node.example.:8091"),
+            canonical_node_address_key("NODE.example:8091")
+        );
+        assert_ne!(
+            canonical_node_address_key("user@node.example:8091"),
+            canonical_node_address_key("node.example:8091"),
+            "an address with userinfo is a different key, so it never merges with a bare host"
         );
     }
 

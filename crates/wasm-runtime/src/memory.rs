@@ -205,7 +205,6 @@ mod tests {
 
         // Try to read beyond memory size (1 page = 64KB)
         let result = read_bytes(&memory, &mut store, 70000, 100);
-        assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("out of bounds"));
     }
 
@@ -215,7 +214,6 @@ mod tests {
 
         // Try to write beyond memory size
         let result = write_bytes(&memory, &mut store, 70000, b"test");
-        assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("out of bounds"));
     }
 
@@ -232,7 +230,6 @@ mod tests {
 
         // Try to read as string
         let result = read_string(&memory, &mut store, 0, 2);
-        assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Invalid UTF-8"));
     }
 }

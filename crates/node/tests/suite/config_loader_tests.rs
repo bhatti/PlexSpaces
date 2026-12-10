@@ -3,7 +3,7 @@
 //
 //! Tests for config loader with environment variable precedence and security validation
 
-use plexspaces_node::config_loader::ConfigLoader;
+use plexspaces_node::config_loader::{ConfigLoader, ConfigLoaderError};
 use plexspaces_test_utils::env::EnvGuard;
 use serial_test::serial;
 use std::io::Write;
@@ -253,7 +253,7 @@ shutdown:
     let loader = ConfigLoader::new();
     let result = loader.load_release_spec(&path).await;
 
-    assert!(result.is_err());
+    assert!(matches!(result, Err(ConfigLoaderError::SecurityError(_))));
     let error_msg = result.unwrap_err().to_string();
     assert!(error_msg.contains("secret") || error_msg.contains("Security"));
 }
@@ -719,7 +719,7 @@ async fn test_missing_file_returns_error() {
         .load_release_spec("/nonexistent/path/release.yaml")
         .await;
 
-    assert!(result.is_err());
+    assert!(matches!(result, Err(ConfigLoaderError::IoError { .. })));
 }
 
 #[tokio::test]
@@ -738,7 +738,7 @@ invalid: [unclosed
     let loader = ConfigLoader::new();
     let result = loader.load_release_spec(&path).await;
 
-    assert!(result.is_err());
+    assert!(matches!(result, Err(ConfigLoaderError::YamlError { .. })));
 }
 
 /// A release whose shared database is a server database while locks stay on a SQLite file.

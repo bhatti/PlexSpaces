@@ -40,8 +40,7 @@ impl Node {
             crate::blob_startup::blob_config_from_release_spec(release_spec.as_ref())
         };
         let db_url = self.get_shared_database_url().await;
-        let locator: Arc<dyn plexspaces_actor::InitializableServiceLocator + Send + Sync> =
-            self.service_locator.clone();
+        let locator = self.service_locator.clone();
 
         // The embedded rustfs subprocess serves on blob_http_port (same port as blob REST).
         let embedded_port = resolve_blob_http_port(&self.config);
@@ -85,12 +84,15 @@ impl Node {
 
     /// Serve the blob REST endpoints on `blob_http_port`, behind the node's HTTP authentication.
     ///
-    /// Not started for the `embedded` backend: the embedded object store itself owns that port.
+    /// Not started for the `embedded` backend: the embedded object store itself owns that port,
+    /// so it is outside the failed-auth limiter (docs/security.md, "Failed-auth limiter").
     /// A bind failure is logged and the node continues without blob REST endpoints.
     pub(super) async fn start_blob_http_server(
         &self,
         blob_service: Option<&Arc<plexspaces_blob::BlobService>>,
         auth: crate::blob_http_router::BlobHttpAuth,
+        failed_auth: Option<&crate::failed_auth_limiter::FailedAuthGuard>,
+        control: &super::start::ListenerControl,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let blob_service = blob_service?;
         let backend = {
@@ -108,8 +110,19 @@ impl Node {
             .map(|addr| addr.ip())
             .unwrap_or_else(|_| std::net::Ipv4Addr::LOCALHOST.into());
         let http_addr = std::net::SocketAddr::new(host, resolve_blob_http_port(&self.config));
-        match crate::blob_http_router::start_blob_http_server(blob_service.clone(), auth, http_addr)
-            .await
+        // Counted like every other request, so the shutdown drain waits for a blob transfer.
+        let router = super::in_flight_layer::count_in_flight_requests(
+            crate::blob_http_router::limited_blob_router(blob_service.clone(), auth, failed_auth),
+            control.in_flight.clone(),
+        );
+        match crate::blob_http_router::serve_blob_router(
+            router,
+            http_addr,
+            control.limits,
+            control.tls.clone(),
+            control.stop.clone(),
+        )
+        .await
         {
             Ok(handle) => Some(handle),
             Err(e) => {

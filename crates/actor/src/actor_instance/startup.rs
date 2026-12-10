@@ -192,6 +192,8 @@ impl ActorInstance {
         let cancel = Arc::new(Notify::new());
         let message_types = self.message_type_labels().await;
         let access = self.virtual_access_handle().await;
+        let pending_asks =
+            self.context.service_locator.actor_registry().await.map(|r| r.pending_asks_handle());
 
         let message_loop = MessageLoop {
             actor_id: self.id.clone(),
@@ -207,6 +209,7 @@ impl ActorInstance {
             metrics: ActorHotMetrics::new(labels, message_types),
             access,
             teardown: Arc::clone(&self.teardown),
+            pending_asks,
         };
         let handle = tokio::spawn(message_loop.run(active_tx, LoopExitGuard::new(done_tx), Arc::clone(&cancel)));
         self.loop_handle = Some(LoopHandle::new(handle.abort_handle(), shutdown_tx, cancel, done_rx));

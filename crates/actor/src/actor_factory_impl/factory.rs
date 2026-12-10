@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// Error type of factory operations.
-pub(super) type FactoryError = Box<dyn std::error::Error + Send + Sync>;
+pub(super) type FactoryError = plexspaces_service_traits::ActorFactoryError;
 
 /// ActorFactory implementation
 ///
@@ -38,17 +38,32 @@ pub(super) type FactoryError = Box<dyn std::error::Error + Send + Sync>;
 /// needed for spawning actors. This decouples ActorFactory from Node directly.
 pub struct ActorFactoryImpl {
     pub(super) service_locator: Arc<dyn ServiceLocatorTrait>,
+    /// Opens the durable channel of an actor that sets `enable_persistence`; `None` when the
+    /// node has no channel repository, which makes such a spawn fail.
+    pub(super) channel_repository: Option<Arc<dyn plexspaces_channel::ChannelRepository>>,
+    /// Deduplicates the messages that carry an `idempotency_key` in every actor mailbox;
+    /// `None` disables deduplication.
+    pub(super) idempotency_store: Option<Arc<dyn plexspaces_service_traits::IdempotencyStore>>,
 }
 
 impl ActorFactoryImpl {
-    /// Create a new `ActorFactoryImpl` backed by the given service locator.
-    pub fn new(service_locator: Arc<dyn ServiceLocatorTrait>) -> Self {
-        Self { service_locator }
+    /// Create a new `ActorFactoryImpl` backed by the given service locator, with the durable
+    /// mailbox repository and the idempotency store its mailboxes use (each optional).
+    pub fn new(
+        service_locator: Arc<dyn ServiceLocatorTrait>,
+        channel_repository: Option<Arc<dyn plexspaces_channel::ChannelRepository>>,
+        idempotency_store: Option<Arc<dyn plexspaces_service_traits::IdempotencyStore>>,
+    ) -> Self {
+        Self { service_locator, channel_repository, idempotency_store }
     }
 
     /// Create a new `ActorFactoryImpl` wrapped in an `Arc`.
-    pub async fn new_arc(service_locator: Arc<dyn ServiceLocatorTrait>) -> Arc<Self> {
-        Arc::new(Self::new(service_locator))
+    pub async fn new_arc(
+        service_locator: Arc<dyn ServiceLocatorTrait>,
+        channel_repository: Option<Arc<dyn plexspaces_channel::ChannelRepository>>,
+        idempotency_store: Option<Arc<dyn plexspaces_service_traits::IdempotencyStore>>,
+    ) -> Arc<Self> {
+        Arc::new(Self::new(service_locator, channel_repository, idempotency_store))
     }
 
     /// The node's actor registry.
@@ -121,5 +136,40 @@ impl Service for ActorFactoryImpl {
         crate::ServiceName::ServiceNameActorFactoryImpl
             .as_str()
             .to_string()
+    }
+}
+
+/// Registry refusals keep their kind; anything else is an unclassified failure whose text is
+/// only logged by the caller.
+impl From<crate::ActorRegistryError> for FactoryError {
+    fn from(error: crate::ActorRegistryError) -> Self {
+        use crate::ActorRegistryError as E;
+        match error {
+            E::LimitReached(text) => Self::LimitReached(text),
+            E::ActorNotFound(id) => Self::NotFound(id),
+            E::NamespaceNotAllowed => Self::ScopeViolation(error.to_string()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ActorRegistryError as R;
+
+    #[test]
+    fn registry_refusals_keep_their_kind() {
+        let cap = FactoryError::from(R::LimitReached("the actor limit of the tenant is reached"));
+        assert_eq!(cap, FactoryError::LimitReached("the actor limit of the tenant is reached"));
+        assert_eq!(
+            FactoryError::from(R::ActorNotFound("a@n".into())),
+            FactoryError::NotFound("a@n".into())
+        );
+        assert!(matches!(
+            FactoryError::from(R::NamespaceNotAllowed),
+            FactoryError::ScopeViolation(_)
+        ));
+        assert!(matches!(FactoryError::from(R::Timeout), FactoryError::Other(_)));
     }
 }

@@ -36,7 +36,9 @@ class SupervisionStrategy(betterproto.Enum):
     """Restart failed child and all children started after it"""
 
     SIMPLE_ONE_FOR_ONE = 4
-    """Simple one-for-one: all children are identical (worker pools)"""
+    """
+    Simple one-for-one: all children are identical (worker pools); restarts like ONE_FOR_ONE
+    """
 
     ADAPTIVE = 5
     """
@@ -136,6 +138,12 @@ class SupervisorEventType(betterproto.Enum):
     SUPERVISOR_EVENT_CHILD_FAILED = 4
     SUPERVISOR_EVENT_MAX_RESTARTS_EXCEEDED = 5
     SUPERVISOR_EVENT_STRATEGY_ADAPTED = 6
+    SUPERVISOR_EVENT_CHILD_RESTART_FAILED = 7
+    """
+    The replacement of a crashed child could not be started or registered (start/init error, or
+     the tenant is at its actor cap). `reason` carries the error. The child is left without an
+     instance, which CHILD_FAILED alone does not tell a subscriber.
+    """
 
 
 class SupervisionErrorCode(betterproto.Enum):

@@ -24,8 +24,18 @@ use async_trait::async_trait;
 use plexspaces_keyvalue::locks::MemoryLockManager;
 use crate::object_registry::{ObjectRegistryImpl, SqliteObjectRegistryRepository};
 
-use crate::facet_factories::{LockFacetFactory, ProcessGroupFacetFactory, RegistryFacetFactory};
+use crate::facet_factories::{
+    HttpClientFacetFactory, LocatorOutboundHttpClient, LockFacetFactory, ProcessGroupFacetFactory,
+    RegistryFacetFactory,
+};
 use crate::{ObjectRegistry, ProcessGroupService, RequestContext};
+
+/// An HTTP client factory over a locator that has no client.
+pub(super) fn http_client_factory() -> HttpClientFacetFactory {
+    HttpClientFacetFactory::new(Arc::new(LocatorOutboundHttpClient::new(Arc::new(
+        crate::TestServiceLocatorStub::new(),
+    ))))
+}
 
 pub(super) async fn object_registry() -> Arc<dyn ObjectRegistry> {
     let repo = SqliteObjectRegistryRepository::new(":memory:", Arc::new(plexspaces_common::SystemClock))
@@ -103,8 +113,8 @@ impl ProcessGroupService for TestProcessGroupService {
         _group_name: &str,
         _topic: Option<&str>,
         _message: crate::Message,
-    ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(0)
+    ) -> Result<plexspaces_service_traits::PublishOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Default::default())
     }
 }
 

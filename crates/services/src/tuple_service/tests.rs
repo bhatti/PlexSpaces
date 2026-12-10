@@ -15,7 +15,6 @@
 
 use super::*;
 use plexspaces_proto::tuplespace::v1::{tuple_field::Value as ProtoValue, TupleField as ProtoTupleField};
-use plexspaces_actor::InitializableServiceLocator;
 use tonic::Code;
 
 use crate::service_locator::ServiceLocatorImpl;
@@ -142,7 +141,7 @@ async fn make_test_service() -> TupleSpaceServiceImpl {
     .await;
     sl.register_tuplespace_factory(Arc::new(plexspaces_tuplespace::TupleSpaceFactory::in_memory()))
         .await;
-    TupleSpaceServiceImpl::new(sl)
+    TupleSpaceServiceImpl::new(sl, std::sync::Arc::new(plexspaces_actor::NoMetricScopes))
 }
 
 /// Tags a request with the caller's tenant and namespace, as the auth interceptor would.
@@ -232,7 +231,7 @@ async fn test_tenants_are_isolated_through_grpc() {
     assert!(as_b.tuples.is_empty(), "tenant-b must not see tenant-a tuples");
 
     let taken_by_b = service
-        .read(as_tenant(
+        .take(as_tenant(
             read_req(vec![proto_wildcard()], 10, true),
             "tenant-b",
             "ns",
@@ -599,19 +598,19 @@ async fn counting_a_request_never_takes_a_slot() {
 #[tokio::test]
 async fn a_flood_of_requests_that_open_no_space_takes_no_slots_here_or_in_the_metrics_service() {
     let metrics = Arc::new(crate::metrics_service::RecordingMetricsAccess::default());
-    // No security config and no tuple space factory: every request is refused (unauthenticated,
-    // or without a factory when a test elsewhere in the process disabled authentication
-    // through the environment) before a space is opened.
+    // Authentication is frozen on (as the node does at start), so no environment variable set by
+    // a test elsewhere in the process can change the outcome: every request is unauthenticated.
     let sl = Arc::new(ServiceLocatorImpl::new());
-    sl.register_metrics_service_access(metrics.clone()).await;
-    let service = TupleSpaceServiceImpl::new(sl);
+    sl.freeze_auth_disabled(false).unwrap();
+    let service = TupleSpaceServiceImpl::new(sl, metrics.clone());
 
     for n in 0..200 {
         let mut request = write_req(vec![vec![proto_int(1)]]);
         request
             .metadata_mut()
             .insert("x-namespace", format!("forged-{n}").parse().unwrap());
-        assert!(service.write(request).await.is_err());
+        let refused = service.write(request).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{refused}");
     }
 
     assert_eq!(service.metric_scopes.admitted(), 0);
@@ -629,8 +628,7 @@ async fn opening_a_space_for_a_verified_tenant_admits_its_scope_to_the_metrics_s
     .await;
     sl.register_tuplespace_factory(Arc::new(plexspaces_tuplespace::TupleSpaceFactory::in_memory()))
         .await;
-    sl.register_metrics_service_access(metrics.clone()).await;
-    let service = TupleSpaceServiceImpl::new(sl);
+    let service = TupleSpaceServiceImpl::new(sl, metrics.clone());
 
     service
         .write(as_tenant(write_req(vec![vec![proto_int(1)]]), "tenant-a", "prod"))
@@ -666,8 +664,7 @@ mod namespace_auth {
         .await;
         sl.register_tuplespace_factory(Arc::new(plexspaces_tuplespace::TupleSpaceFactory::in_memory()))
             .await;
-        sl.register_metrics_service_access(metrics.clone()).await;
-        (TupleSpaceServiceImpl::new(sl), metrics)
+        (TupleSpaceServiceImpl::new(sl, metrics.clone()), metrics)
     }
 
     #[tokio::test]
@@ -703,4 +700,68 @@ mod namespace_auth {
         assert_outcome("write", refused, true, &[]);
         assert!(metrics.admitted().is_empty());
     }
+}
+
+#[test]
+fn read_options_outside_the_proto_bounds_or_not_implemented_are_refused() {
+    use super::check_read_options;
+    let check = |timeout: Option<i64>, blocking, txn: &str, spatial, max| {
+        let timeout = timeout.map(|seconds| prost_types::Duration { seconds, nanos: 0 });
+        check_read_options("r", timeout.as_ref(), blocking, txn, spatial, max)
+    };
+    assert_eq!(check(None, false, "", false, 0).unwrap(), 10_000);
+    assert_eq!(check(Some(3600), false, "", false, 5).unwrap(), 5);
+    for bad in [
+        check(Some(3601), false, "", false, 1),
+        check(Some(-1), false, "", false, 1),
+        check(None, true, "", false, 1),
+        check(None, false, "tx", false, 1),
+        check(None, false, "", true, 1),
+        check(None, false, "", false, -1),
+        check(None, false, "", false, 10_001),
+    ] {
+        assert_eq!(bad.unwrap_err().code(), tonic::Code::InvalidArgument);
+    }
+    let long = "r".repeat(41);
+    let refused = check_read_options(&long, None, false, "", false, 0).unwrap_err();
+    assert!(refused.message().contains("request_id"), "{refused}");
+}
+
+#[tokio::test]
+async fn read_honours_max_results_and_says_when_more_remain() {
+    let service = make_test_service().await;
+    let tuple = |n: i64| vec![proto_string("k"), proto_int(n)];
+    service.write(as_tenant(write_req(vec![tuple(1), tuple(2), tuple(3)]), "t", "ns")).await.unwrap();
+    let template = vec![proto_string("k"), proto_wildcard()];
+
+    let page = service
+        .read(as_tenant(read_req(template.clone(), 2, false), "t", "ns"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((page.tuples.len(), page.has_more), (2, true));
+    let all = service
+        .read(as_tenant(read_req(template.clone(), 0, false), "t", "ns"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((all.tuples.len(), all.has_more), (3, false));
+    let status = service
+        .read(as_tenant(read_req(template, 1, true), "t", "ns"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "take belongs to Take");
+}
+
+#[tokio::test]
+async fn a_write_with_a_transaction_or_too_many_tuples_is_refused() {
+    let service = make_test_service().await;
+    let mut request = write_req(vec![vec![proto_string("k")]]);
+    request.get_mut().transaction_id = "tx".to_string();
+    let status = service.write(as_tenant(request, "t", "ns")).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+    let many = write_req(vec![vec![proto_string("k")]; 10_001]);
+    let status = service.write(as_tenant(many, "t", "ns")).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
 }

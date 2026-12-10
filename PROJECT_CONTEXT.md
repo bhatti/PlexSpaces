@@ -5,6 +5,13 @@ USE RUST STYLES FROM https://google.github.io/styleguide/rustguide.html
 
 ---
 
+## Working rules that override convenience (owner, 2026-11-28)
+
+- **This is a framework, not an application.** The public API, traits, behaviors, facets, WIT host calls, SDK functions and config keys exist for downstream applications and guests that are not in this repository. "Nothing here calls it" says nothing about whether it is needed. Judge a feature by its intended use (examples, tests, SDKs, WIT/proto, docs, archived_docs), not by a caller grep.
+- **Fix and simplify, do not delete.** An incomplete or clumsy core feature (for example `WorkflowActor`, the elastic pool, the interceptor library's ideas, the placeholder facets) is finished, wired, tested, given typed errors and a smaller surface. Deletion needs demonstrable supersession or a design error, the owner's explicit OK and the evidence shown.
+- **Recommendations are production-grade industry practice** aligned with the existing architecture; never a hack, quick fix or silent default.
+- Full list of standing rules and the open work items (NW-1..NW-23): PROJECT_TRACKER.md "STANDING RULES AND NEW WORK ITEMS" and SESSION_HANDOFF.md "READ THIS FIRST (2026-11-28)".
+
 ## 1. Project Identity
 
 | Attribute | Value |
@@ -227,7 +234,7 @@ Fields: `node_id`, `tenant_id`, `namespace`, `metadata`, `config`, `service_loca
 
 `actor/src/actor_ref.rs` — location-transparent actor handle.
 
-Two internal variants: `Local { mailbox, service_locator, visibility }` and `Remote { node_id, service_locator, visibility }`. Remote refs use `service_locator.get_actor_transport_client()` → gRPC or WebSocket. Same `tell()`/`ask()` API regardless of locality.
+Two internal variants: `Local { mailbox, service_locator, visibility }` and `Remote { node_id, service_locator, visibility }`. Remote refs use `service_locator.get_clients_manager()` → `ClientsManager::actor_transport_client()` → gRPC or WebSocket. Same `tell()`/`ask()` API regardless of locality.
 
 ### Facets (AOP / Cross-Cutting Concerns)
 
@@ -368,14 +375,13 @@ WIT files: `wit/plexspaces-actor/` (25 files).
 | `wasm-runtime/src/component_host.rs` | WIT bindgen! typed host trait implementations |
 | `wasm-runtime/src/simple_component_host.rs` | JSON-string polyglot host implementations |
 | `wasm-runtime/src/instance.rs` | Instance lifecycle; manages both module and component instances |
-| `wasm-runtime/src/instance_pool.rs` | Pool for traditional WASM module instances (components not poolable — not `Send`) |
+| `wasm-runtime/src/instance.rs` (`HostLinkers`) | Host linkers built once per engine and reused by every instantiation and per-message re-instantiation; instances are never recycled between actors |
 | `wasm-runtime/src/host_functions.rs` | HostFunctions struct bridging WIT traits → Rust service implementations |
 
 ### Known WASM Bottlenecks
 
 - **Store reinstantiation per message** (3.5ms overhead): wasmtime issue #8943. Fix: check if wasmtime patched #8943; if so, remove `create_fresh_plexspaces_actor_state()` call after `handle_event()` in `instance.rs:~1966`.
 - **~137MB RSS per Python WASM actor**: CPython heap per Store; no sharing between instances. Near-term mitigation: `--max-wasm-instances N` cap.
-- **InstancePool excludes component instances**: `wasmtime::component::Instance` is not `Send` (`instance_pool.rs:292`). Fix needs wasmtime adding `Send` or per-thread pooling.
 
 ### WASM Component Model — Canonical ABI Alignment Rules
 
@@ -633,7 +639,7 @@ Backends by environment:
 
 ## 12. Observability
 
-**Metrics**: `metrics::counter!`/`histogram!`/`gauge!` calls use the `metrics` crate facade (no-op without recorder). Phase 1 installed `metrics-exporter-prometheus` recorder. `MetricsService` gRPC exposes `export_prometheus()`. `ServiceLocator::get_metrics_prometheus_renderer()` for in-process Prometheus exposition.
+**Metrics**: `metrics::counter!`/`histogram!`/`gauge!` calls use the `metrics` crate facade (no-op without recorder). Phase 1 installed `metrics-exporter-prometheus` recorder. `MetricsService` gRPC exposes `export_prometheus()`. `MetricsServiceAccess::export_prometheus_text()` is the in-process Prometheus exposition; the node injects the one `MetricsServiceImpl` into the readers (node routes, dashboard, node service) and the services that admit metric scopes.
 
 **Logging**: All debug logs must be gated. Use structured logging via `tracing` crate. No `eprintln!` in committed code. No temporary debug logs.
 
@@ -665,7 +671,7 @@ Built-in reductions only: `CollectiveReduction` enum (SUM, PRODUCT, MAX, MIN, BO
 
 ### Elastic Pool
 
-`crates/elastic-pool/` — auto-scaling pool of stateless worker actors. Checkout/checkin semantics. Backed by `channel` + `actor`. Exposed via `ElasticPool` gRPC service and `host-pool.wit` to WASM actors. Use for CPU-bound work fans-out across a bounded set of workers.
+`crates/elastic-pool/` — pool and scaling logic with checkout/checkin semantics, available on a node when `runtime.pools` defines templates: tenant/namespace-scoped `ElasticPoolService` (every call takes a `RequestContext`), pools created on a scope's first checkout, real actor workers through the node's `ActorFactory`, per-scope quota (`runtime.pool_quota`), checkin ownership. The `PoolService` gRPC server and a `pool-create` host call are not built (stage 2). See the tracker entry 2026-12-01 "NW-10".
 
 ### Application Spec / ChildSpec
 
@@ -738,7 +744,6 @@ From `PROJECT_TRACKER.md` (last updated 2026-09-03):
 |---|---|---|
 | WASM Store reinstantiation per message (3.5ms) | `wasm-runtime/src/instance.rs:~1966` | Check if wasmtime #8943 is patched; remove `create_fresh_plexspaces_actor_state()` call |
 | ~137MB RSS per Python WASM actor | wasmtime Store per actor | `--max-wasm-instances N` cap; long-term: shared CPython instance |
-| InstancePool excludes component instances | `wasm-runtime/src/instance_pool.rs:292` | Needs wasmtime `Send` on `component::Instance` |
 | Actor overhead ~19KB/actor (target 1-2KB) | Multiple: Tokio stack, mailbox pre-alloc, DashMap | Flamegraph at 100K/200K; reduce mailbox channel capacity; 64KB Tokio task stacks |
 | `ActorFactory::spawn_actor()` takes 7 params | actor crate | Migrate to `&ActorSpawnSpec` parameter (~50 mock impls to update) |
 

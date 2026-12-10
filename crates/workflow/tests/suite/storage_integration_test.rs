@@ -494,6 +494,79 @@ async fn test_update_execution_output() {
     assert_eq!(output["result"], "success");
 }
 
+async fn running_execution(storage: &SqlWorkflowStorage, ctx: &RequestContext) -> String {
+    let definition = make_workflow_definition("test-workflow", "Test Workflow", "1.0", vec![]);
+    storage.save_definition(ctx, &definition).await.unwrap();
+    let id = storage
+        .create_execution(ctx, "test-workflow", "1.0", json!({}), HashMap::new())
+        .await
+        .unwrap();
+    storage
+        .update_execution_status(ctx, &id, ExecutionStatus::ExecutionStatusRunning)
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn test_complete_execution_writes_output_and_status_together() {
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
+    let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
+    let id = running_execution(&storage, &ctx).await;
+    let before = storage.get_execution(&ctx, &id).await.unwrap();
+
+    storage.complete_execution(&ctx, &id, json!({"result": "ok"})).await.unwrap();
+
+    let after = storage.get_execution(&ctx, &id).await.unwrap();
+    assert_eq!(after.status, ExecutionStatus::ExecutionStatusCompleted as i32);
+    assert_eq!(after.output_value().unwrap()["result"], "ok");
+    assert!(before.output.is_none());
+}
+
+#[tokio::test]
+async fn test_complete_execution_never_overwrites_a_final_execution() {
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
+    let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
+    let id = running_execution(&storage, &ctx).await;
+    storage
+        .update_execution_status(&ctx, &id, ExecutionStatus::ExecutionStatusCancelled)
+        .await
+        .unwrap();
+
+    // A zombie executor that finishes late
+    let late = storage.complete_execution(&ctx, &id, json!({"late": true})).await;
+
+    assert!(matches!(late, Err(WorkflowError::ConcurrentUpdate(_))), "{late:?}");
+    let after = storage.get_execution(&ctx, &id).await.unwrap();
+    assert_eq!(after.status, ExecutionStatus::ExecutionStatusCancelled as i32);
+    assert!(after.output.is_none());
+}
+
+#[tokio::test]
+async fn test_complete_execution_of_an_unknown_execution_is_not_found() {
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
+    let ctx = RequestContext::new_without_auth("test-tenant".into(), "test-ns".into());
+
+    let result = storage.complete_execution(&ctx, "missing", json!({})).await;
+
+    assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn test_complete_execution_refuses_another_tenant() {
+    let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();
+    let owner = RequestContext::new_without_auth("tenant-a".into(), "ns1".into());
+    let foreign = RequestContext::new_without_auth("tenant-b".into(), "ns1".into());
+    let id = running_execution(&storage, &owner).await;
+
+    let result = storage.complete_execution(&foreign, &id, json!({"leak": true})).await;
+
+    assert!(matches!(result, Err(WorkflowError::NotFound(_))), "{result:?}");
+    let after = storage.get_execution(&owner, &id).await.unwrap();
+    assert_eq!(after.status, ExecutionStatus::ExecutionStatusRunning as i32);
+    assert!(after.output.is_none());
+}
+
 #[tokio::test]
 async fn test_concurrent_update_detection() {
     let storage = SqlWorkflowStorage::new_in_memory().await.unwrap();

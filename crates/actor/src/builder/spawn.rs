@@ -89,7 +89,12 @@ impl ActorBuilder {
                 actor.facets().clone(),
             )
             .await;
-        actor.register_started(&registry, visibility).await;
+        if let Err(refusal) = actor.register_started(&registry, visibility).await {
+            facet_manager
+                .remove_facets(ctx.tenant_id(), actor.id().namespace(), actor.id().to_string())
+                .await;
+            return Err(refusal.into());
+        }
         // An actor that ends on its own is torn down by its watcher; without one its registry
         // entry, active-actor gauge and facets would leak.
         registry

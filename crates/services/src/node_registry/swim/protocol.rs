@@ -24,14 +24,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 use tracing::{debug, info, instrument, trace};
 
-use super::config::SwimConfig;
+use super::config::SwimRuntimeConfig;
 use super::member::{NodeState, SwimMember};
 use super::metric_keys::*;
 use super::stats::SwimStats;
-use super::update::MembershipUpdate;
+use super::update::QueuedMembershipUpdate;
 
 /// SWIM Protocol state machine
 ///
@@ -53,20 +53,25 @@ pub struct SwimProtocol {
     /// Known members (RwLock for concurrent access)
     pub(super) members: Arc<RwLock<HashMap<String, SwimMember>>>,
     /// Pending membership updates to broadcast
-    pub(super) updates_queue: Arc<RwLock<Vec<MembershipUpdate>>>,
+    pub(super) updates_queue: Arc<RwLock<Vec<QueuedMembershipUpdate>>>,
     /// Configuration
-    pub(super) config: SwimConfig,
+    pub(super) config: SwimRuntimeConfig,
     /// Probe sequence number (for round-robin probing)
     pub(super) probe_sequence: AtomicU64,
     /// Protocol running flag
     pub(super) running: AtomicBool,
     /// Statistics (lock-free atomics)
     pub(super) stats: Arc<SwimStats>,
+    /// Bumped when a peer is reconciled into view, declared dead or removed. Design decision: a
+    /// `watch` counter (not an event stream) because a waiter only needs "something changed,
+    /// look again", and it never queues or lags. Rejected: polling on a timer, which makes
+    /// tests and callers either slow or flaky.
+    pub(super) changes: watch::Sender<u64>,
 }
 
 impl SwimProtocol {
     /// Create new SWIM protocol instance
-    pub fn new(local_node_id: String, local_address: String, config: SwimConfig) -> Self {
+    pub fn new(local_node_id: String, local_address: String, config: SwimRuntimeConfig) -> Self {
         info!(
             node_id = %local_node_id,
             address = %local_address,
@@ -85,7 +90,20 @@ impl SwimProtocol {
             probe_sequence: AtomicU64::new(0),
             running: AtomicBool::new(false),
             stats: Arc::new(SwimStats::new()),
+            changes: watch::channel(0).0,
         }
+    }
+
+    /// A receiver that wakes after a peer is reconciled by a probe, declared dead or removed;
+    /// re-read the state after waking. Gossip-only changes (a new member from `process_alive`,
+    /// a suspicion) do not wake it.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    /// Wakes the subscribers; call after the change is visible to readers.
+    pub(crate) fn notify_changed(&self) {
+        self.changes.send_modify(|version| *version += 1);
     }
 
     /// Get local node ID
@@ -116,7 +134,7 @@ impl SwimProtocol {
 
     /// Get configuration
     #[inline]
-    pub fn config(&self) -> &SwimConfig {
+    pub fn config(&self) -> &SwimRuntimeConfig {
         &self.config
     }
 
@@ -186,7 +204,7 @@ impl SwimProtocol {
         if should_queue_update {
             if let Some((node_id, state, incarnation, address)) = update_data {
                 self.queue_update(
-                    MembershipUpdate::new(node_id, state, incarnation).with_address(address),
+                    QueuedMembershipUpdate::new(node_id, state, incarnation).with_address(address),
                 )
                 .await;
             }
@@ -256,7 +274,7 @@ impl SwimProtocol {
                 // Queue update for broadcast
                 let incarnation = member.incarnation;
                 drop(members);
-                self.queue_update(MembershipUpdate::new(
+                self.queue_update(QueuedMembershipUpdate::new(
                     node_id.to_string(),
                     NodeState::Suspect,
                     incarnation,
@@ -282,12 +300,13 @@ impl SwimProtocol {
                 // Queue update for broadcast
                 let incarnation = member.incarnation;
                 drop(members);
-                self.queue_update(MembershipUpdate::new(
+                self.queue_update(QueuedMembershipUpdate::new(
                     node_id.to_string(),
                     NodeState::Dead,
                     incarnation,
                 ))
                 .await;
+                self.notify_changed();
             }
         }
     }
@@ -301,11 +320,29 @@ impl SwimProtocol {
     pub async fn remove_member_silently(&self, node_id: &str) {
         let mut members = self.members.write().await;
         members.remove(node_id);
+        drop(members);
+        self.notify_changed();
+    }
+
+    /// Whether gossip about `node_id` must be ignored: a thin id is written only by the node that
+    /// holds its socket, so a peer must never create, rewrite or remove one. Checked before any
+    /// member lookup.
+    pub(super) fn refuse_gossiped_thin(node_id: &str) -> bool {
+        let thin = plexspaces_common::is_thin_node_id(node_id);
+        if thin {
+            // A counter and a debug line: a peer repeating the claim must not flood the log.
+            metrics::counter!(METRIC_GOSSIPED_THIN_REFUSED).increment(1);
+            debug!(node_id, "refused gossip about a thin node id");
+        }
+        thin
     }
 
     /// Process an incoming alive message (node proving it's alive)
     #[instrument(skip(self))]
     pub async fn process_alive(&self, node_id: &str, incarnation: u64, address: &str) {
+        if Self::refuse_gossiped_thin(node_id) {
+            return;
+        }
         let mut members = self.members.write().await;
 
         if let Some(member) = members.get_mut(node_id) {
@@ -338,7 +375,7 @@ impl SwimProtocol {
             info!(new_incarnation, "Refuting suspicion about self");
 
             self.queue_update(
-                MembershipUpdate::new(
+                QueuedMembershipUpdate::new(
                     self.local_node_id.clone(),
                     NodeState::Alive,
                     new_incarnation,
@@ -347,6 +384,9 @@ impl SwimProtocol {
             )
             .await;
 
+            return;
+        }
+        if Self::refuse_gossiped_thin(node_id) {
             return;
         }
 

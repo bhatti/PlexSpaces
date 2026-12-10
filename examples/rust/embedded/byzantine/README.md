@@ -90,10 +90,9 @@ impl Application for ByzantineApplication {
         // Get ServiceLocator from node
         let service_locator = node.service_locator()?;
         
-        // Register behaviors
-        let mut behavior_registry = BehaviorRegistry::new();
-        register_byzantine_behaviors(&mut behavior_registry, journal, tuplespace).await;
-        service_locator.register_service(Arc::new(behavior_registry)).await;
+        // Register behaviors into the node's one BehaviorRegistry
+        let behavior_registry = service_locator.get_behavior_registry().await.unwrap();
+        register_byzantine_behaviors(&behavior_registry, journal, tuplespace).await;
         
         // Spawn actors via SDK helper using registered behavior type
         spawn_with_behavior_type(&ctx, service_locator.clone(), actor_name, "byzantine_general", vec![]).await?;

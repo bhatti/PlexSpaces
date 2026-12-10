@@ -24,7 +24,7 @@ plexspaces status --node https://node1.example.com:8000
 
 `plexspaces jwt-create --namespaces a,b` (or `"*"`) puts the namespaces the token may reach in its `namespaces` claim; without it the token reaches no namespace. See [CLI reference](../../docs/cli.md#create-a-jwt).
 
-Without a token such a node answers `UNAUTHENTICATED` ("missing bearer token"). Node-administration commands that change cluster membership or shut a node down (`ConnectNodes`, `Shutdown`, ...) are system-only on the gRPC API and are refused for user tokens; see [Security](../../docs/security.md).
+Without a token such a node answers `UNAUTHENTICATED` ("missing bearer token"). Node-administration commands that change cluster membership or shut a node down (`ConnectNodes`, `Shutdown`, ...) are system-only on the gRPC API and are refused for user tokens, so `plexspaces node connect|disconnect|list` work only against a node with authentication off; see [Security](../../docs/security.md).
 
 ## Commands
 
@@ -55,12 +55,12 @@ plexspaces invoke --node localhost:8000 --actor counter --payload '{"msg_type": 
 
 ```bash
 # Deploy a WASM application
-plexspaces deploy --node localhost:8000 --app-id my-app --name my-app --wasm app.wasm
+plexspaces deploy --node localhost:8000 --app-id my-app --wasm app.wasm
 
 # A large module with an application config, to a TLS node
 PLEXSPACES_TOKEN=... PLEXSPACES_TLS_CA=./certs/ca.pem \
   plexspaces deploy --node https://node1.example.com:8000 \
-  --app-id big-app --name big-app --wasm big-app.wasm --config app-config.toml
+  --app-id big-app --wasm big-app.wasm --config app-config.toml
 
 # List applications (gRPC ListApplications; JSON for scripts)
 plexspaces list --node localhost:8000 --json
@@ -88,7 +88,7 @@ plexspaces vm stop --id vm-001
 This crate depends on:
 - `plexspaces-proto`: Protocol buffer definitions
 - `plexspaces-firecracker`: Firecracker VM management (optional, `firecracker` feature)
-- `tonic`, `reqwest`: gRPC client and HTTP client (large uploads)
+- `tonic`, `reqwest`: gRPC client and HTTP client on the workspace rustls backend (large uploads)
 - `prost`: exact encoded size of the deploy request (route choice)
 - `zip`: builds the app zip for HTTP uploads
 - `clap`: Command-line argument parsing

@@ -20,7 +20,7 @@
 //! its tokens.
 //!
 //! ## Purpose
-//! Every list of [`WorkflowStorage`](super::WorkflowStorage) takes a [`PageRequest`] and
+//! Every list of [`WorkflowStorage`](super::WorkflowStorage) takes a [`CursorPageRequest`] and
 //! returns a [`Page`](plexspaces_common::paging::Page); an unbounded read is a defect, not a
 //! feature. This module is the part of that contract both backends share: how a caller asks for
 //! a page, how the storage validates the ask, and how a key is written into a token and read
@@ -64,13 +64,13 @@
 //!
 //! ## Examples
 //! ```rust
-//! use plexspaces_workflow::storage::paging::PageRequest;
+//! use plexspaces_workflow::storage::paging::CursorPageRequest;
 //!
-//! let first = PageRequest::first(100);
+//! let first = CursorPageRequest::first(100);
 //! assert_eq!(first.limit, 100);
 //! assert!(first.after.is_none());
 //! // An empty token from a client is the first page
-//! assert_eq!(PageRequest::continuing(100, ""), first);
+//! assert_eq!(CursorPageRequest::continuing(100, ""), first);
 //! ```
 
 use plexspaces_actor::RequestContext;
@@ -130,14 +130,14 @@ pub(crate) const MAX_STALE_TOKEN_LEN: usize = max_token_len(
 /// internal reader such as the resume log from a named constant). The storage validates it
 /// ([`Self::resolve`]) and does not correct it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PageRequest {
+pub struct CursorPageRequest {
     /// Items to return, `1..=MAX_PAGE_SIZE`. A storage rejects 0 and anything above the maximum.
     pub limit: usize,
     /// Token of the page to continue after; `None` is the first page.
     pub after: Option<String>,
 }
 
-impl PageRequest {
+impl CursorPageRequest {
     /// The first page of at most `limit` items.
     pub fn first(limit: usize) -> Self {
         Self { limit, after: None }
@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(key.len(), MAX_KEY_BYTES);
         let token = encode_token(&key);
         assert_eq!(token.len(), MAX_PAGE_TOKEN_LEN);
-        let request = PageRequest::continuing(1, &token);
+        let request = CursorPageRequest::continuing(1, &token);
         let (_, decoded) = request.resolve().unwrap();
         assert_eq!(decode_key(&decoded.unwrap(), MAX_KEY_FIELDS).unwrap(), fields);
     }
@@ -398,8 +398,8 @@ mod tests {
         let fields: Vec<&str> = (0..MAX_STALE_CURSORS).flat_map(|_| cursor).collect();
         let token = encode_token(&encode_key(&fields));
         assert!(token.len() <= MAX_STALE_TOKEN_LEN, "{} > {}", token.len(), MAX_STALE_TOKEN_LEN);
-        assert!(PageRequest::continuing(1, &token).resolve_up_to(MAX_STALE_TOKEN_LEN).is_ok());
-        assert!(invalid(PageRequest::continuing(1, &token).resolve().unwrap_err()).contains("too long"));
+        assert!(CursorPageRequest::continuing(1, &token).resolve_up_to(MAX_STALE_TOKEN_LEN).is_ok());
+        assert!(invalid(CursorPageRequest::continuing(1, &token).resolve().unwrap_err()).contains("too long"));
     }
 
     #[test]
@@ -415,11 +415,11 @@ mod tests {
     #[test]
     fn the_limit_must_be_between_one_and_the_maximum() {
         for limit in [0, MAX_PAGE_SIZE + 1, usize::MAX] {
-            let message = invalid(PageRequest::first(limit).resolve().unwrap_err());
+            let message = invalid(CursorPageRequest::first(limit).resolve().unwrap_err());
             assert!(message.contains("limit"), "{limit}: {message}");
         }
         for limit in [1, 500, MAX_PAGE_SIZE] {
-            assert_eq!(PageRequest::first(limit).resolve().unwrap(), (limit, None));
+            assert_eq!(CursorPageRequest::first(limit).resolve().unwrap(), (limit, None));
         }
     }
 
@@ -431,7 +431,7 @@ mod tests {
             ("garbage", "unknown version"),
             ("v1.zz", "malformed"),
         ] {
-            let message = invalid(PageRequest::continuing(1, token).resolve().unwrap_err());
+            let message = invalid(CursorPageRequest::continuing(1, token).resolve().unwrap_err());
             assert!(message.contains(expected), "{token}: {message}");
         }
     }
@@ -447,28 +447,28 @@ mod tests {
             (i32::MAX, MAX_PAGE_SIZE),
         ];
         for (requested, limit) in cases {
-            let page = PageRequest::from_client(requested, "").unwrap();
-            assert_eq!(page, PageRequest::first(limit), "{requested}");
+            let page = CursorPageRequest::from_client(requested, "").unwrap();
+            assert_eq!(page, CursorPageRequest::first(limit), "{requested}");
             // What a service builds is always acceptable to a storage
             assert!(page.resolve().is_ok(), "{requested}");
         }
         assert_eq!(
-            PageRequest::from_client(-1, "").unwrap_err(),
+            CursorPageRequest::from_client(-1, "").unwrap_err(),
             PageSizeError::Negative(-1)
         );
         assert_eq!(
-            PageRequest::from_client(5, "v1.00").unwrap(),
-            PageRequest { limit: 5, after: Some("v1.00".into()) }
+            CursorPageRequest::from_client(5, "v1.00").unwrap(),
+            CursorPageRequest { limit: 5, after: Some("v1.00".into()) }
         );
     }
 
     #[test]
     fn the_empty_token_is_the_first_page_and_following_ends_with_the_last_page() {
-        assert_eq!(PageRequest::continuing(5, ""), PageRequest::first(5));
-        assert_eq!(PageRequest::following(5, None), None);
+        assert_eq!(CursorPageRequest::continuing(5, ""), CursorPageRequest::first(5));
+        assert_eq!(CursorPageRequest::following(5, None), None);
         assert_eq!(
-            PageRequest::following(5, Some("v1.00".into())),
-            Some(PageRequest { limit: 5, after: Some("v1.00".into()) })
+            CursorPageRequest::following(5, Some("v1.00".into())),
+            Some(CursorPageRequest { limit: 5, after: Some("v1.00".into()) })
         );
     }
 

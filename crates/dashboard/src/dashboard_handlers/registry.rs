@@ -34,6 +34,7 @@ use plexspaces_proto::dashboard::v1::{
 
 use super::request::{
     dashboard_request, http_status_of, insert_page, page_request, param, timestamp_to_json,
+    ApiError,
 };
 use super::HttpGatewayState;
 
@@ -72,7 +73,7 @@ pub(super) async fn api_objects(
     >,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let dashboard_service = dashboard_service_opt.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
     let request = dashboard_request(
@@ -113,7 +114,7 @@ pub(super) async fn api_keyvalues(
     >,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let dashboard_service = dashboard_service_opt.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
     let request = dashboard_request(

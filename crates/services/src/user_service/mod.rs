@@ -28,6 +28,7 @@ pub mod revocation_cache;
 mod service;
 mod tenant_repository;
 mod tenant_scope;
+pub mod token_request;
 
 #[cfg(test)]
 mod tests;

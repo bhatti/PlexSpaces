@@ -248,6 +248,15 @@ impl ActorRef {
         matches!(self.inner, ActorRefInner::Remote { .. })
     }
 
+    /// Data messages queued in the actor's mailbox; `None` for a reference without a live local
+    /// mailbox (remote, or a passivated virtual actor).
+    pub fn queue_depth(&self) -> Option<usize> {
+        match &self.inner {
+            ActorRefInner::Local { mailbox, .. } => Some(mailbox.size()),
+            ActorRefInner::Routed { .. } | ActorRefInner::Remote { .. } => None,
+        }
+    }
+
     /// Namespace of the actor (the application's, or the one given at creation).
     pub fn namespace(&self) -> &str {
         &self.namespace

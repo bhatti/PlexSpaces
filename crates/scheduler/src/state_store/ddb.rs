@@ -35,8 +35,10 @@
 //! Sort Key (sk): "REQUEST" (for future extensibility)
 //! Attributes:
 //!   - request_id: String
-//!   - status: String (PENDING, SCHEDULED, FAILED)
-//!   - requirements_json: String (base64-encoded proto)
+//!   - status: String (PENDING, CLAIMED, SCHEDULED, FAILED)
+//!   - claimed_by: String (scheduler holding the claim; only while CLAIMED)
+//!   - claim_expires_at_ms: Number (epoch milliseconds; the claim lapses after it)
+//!   - requirements_proto_b64: String (base64-encoded proto)
 //!   - namespace: String
 //!   - tenant_id: String
 //!   - selected_node_id: String
@@ -53,7 +55,11 @@
 //! - **GSI-1**: `status_created_index`
 //!   - Partition Key (status): `status`
 //!   - Sort Key (created_at): `created_at`
-//!   - Purpose: Efficient queries by status (especially PENDING for recovery)
+//!   - Purpose: Efficient queries by status (PENDING, and CLAIMED with a lapsed claim)
+//!
+//! ## Claim
+//! `claim_request` is one conditional `UpdateItem` (PENDING, or CLAIMED with a lapsed claim, to
+//! CLAIMED); a failed condition is `Ok(false)`. The expiry comes from the injected clock.
 //!
 //! ## Performance Optimizations
 //! - Batch operations where possible
@@ -66,7 +72,7 @@
 //! - Tracing: Distributed tracing with tenant context
 //! - Logging: Structured logging with request context
 
-use crate::state_store::SchedulingStateStore;
+use crate::state_store::{backend_error as backend, SchedulingStateStore, SchedulingStoreError};
 use async_trait::async_trait;
 use aws_sdk_dynamodb::{
     types::{
@@ -78,12 +84,62 @@ use aws_sdk_dynamodb::{
 use base64::{engine::general_purpose, Engine as _};
 use chrono::Utc;
 use plexspaces_actor::{RequestContext, RequestContextExt};
+use plexspaces_common::Clock;
 use plexspaces_proto::scheduling::v1::{SchedulingRequest, SchedulingStatus};
 use prost::Message;
 use std::collections::HashMap;
 use std::error::Error;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, instrument, warn};
+
+/// Claim write: PENDING, or CLAIMED with a lapsed claim, becomes CLAIMED (`status` is a
+/// DynamoDB reserved word, hence the name placeholder).
+const CLAIM_UPDATE_EXPRESSION: &str =
+    "SET #status = :claimed, claimed_by = :claimant, claim_expires_at_ms = :expires_ms, \
+     updated_at = :now_secs ADD attempts :one";
+
+/// The claim only succeeds on an existing, claimable item; a failed check means it is taken,
+/// finished or missing, and the caller tells those apart with a read.
+const CLAIM_CONDITION_EXPRESSION: &str = "attribute_exists(pk) AND (#status = :pending OR \
+     (#status = :claimed AND claim_expires_at_ms < :now_ms))";
+
+/// The expression values of one claim at `now_ms`.
+fn claim_values(claimant: &str, now_ms: i64, lease: Duration) -> HashMap<String, AttributeValue> {
+    let lease_ms = i64::try_from(lease.as_millis()).unwrap_or(i64::MAX);
+    HashMap::from([
+        (":pending".to_string(), AttributeValue::S("PENDING".to_string())),
+        (":claimed".to_string(), AttributeValue::S("CLAIMED".to_string())),
+        (":claimant".to_string(), AttributeValue::S(claimant.to_string())),
+        (
+            ":expires_ms".to_string(),
+            AttributeValue::N(now_ms.saturating_add(lease_ms).to_string()),
+        ),
+        (":now_ms".to_string(), AttributeValue::N(now_ms.to_string())),
+        (":now_secs".to_string(), AttributeValue::N((now_ms / 1000).to_string())),
+        (":one".to_string(), AttributeValue::N("1".to_string())),
+    ])
+}
+
+/// The filter of a status query on the status index: the caller's scope (none for the system
+/// scope, which reads every tenant), and for CLAIMED the lapsed-claim condition.
+fn status_filter(
+    all_tenants: bool,
+    skip_namespace: bool,
+    lapsed_claims_only: bool,
+) -> Option<String> {
+    let mut conditions = Vec::new();
+    if !all_tenants {
+        conditions.push("tenant_id = :tenant_id");
+        if !skip_namespace {
+            conditions.push("namespace = :namespace");
+        }
+    }
+    if lapsed_claims_only {
+        conditions.push("claim_expires_at_ms < :now_ms");
+    }
+    (!conditions.is_empty()).then(|| conditions.join(" AND "))
+}
 
 /// DynamoDB scheduling state store with scalable observability.
 ///
@@ -98,6 +154,7 @@ use tracing::{debug, error, instrument, warn};
 ///     "us-east-1".to_string(),
 ///     "plexspaces-scheduler".to_string(),
 ///     Some("http://localhost:8000".to_string()), // For local testing
+///     std::sync::Arc::new(plexspaces_common::SystemClock),
 /// ).await?;
 ///
 /// let ctx = RequestContext::new_without_auth("tenant1".to_string(), "ns1".to_string());
@@ -110,9 +167,7 @@ use tracing::{debug, error, instrument, warn};
 ///     actor_id: String::new(),
 ///     error_message: String::new(),
 ///     requirements: None,
-///     created_at: None,
-///     scheduled_at: None,
-///     completed_at: None,
+///     ..Default::default()
 /// };
 /// use plexspaces_scheduler::state_store::SchedulingStateStore;
 /// SchedulingStateStore::store_request(&store, &ctx, request).await?;
@@ -127,6 +182,8 @@ pub struct DynamoDBSchedulingStateStore {
     table_name: String,
     /// Schema version (for extensibility)
     schema_version: u32,
+    /// Times claim expiry (never DynamoDB's own clock, so tests can move it).
+    clock: Arc<dyn Clock>,
 }
 
 impl DynamoDBSchedulingStateStore {
@@ -136,6 +193,7 @@ impl DynamoDBSchedulingStateStore {
     /// * `region` - AWS region (e.g., "us-east-1")
     /// * `table_name` - DynamoDB table name
     /// * `endpoint_url` - Optional endpoint URL (for DynamoDB Local testing)
+    /// * `clock` - time source of claim expiry
     ///
     /// ## Behavior
     /// - Creates table if it doesn't exist (idempotent)
@@ -143,11 +201,12 @@ impl DynamoDBSchedulingStateStore {
     ///
     /// ## Returns
     /// DynamoDBSchedulingStateStore or error if table creation fails
-    #[instrument(skip(region, table_name, endpoint_url), fields(region = %region, table_name = %table_name))]
+    #[instrument(skip(region, table_name, endpoint_url, clock), fields(region = %region, table_name = %table_name))]
     pub async fn new(
         region: String,
         table_name: String,
         endpoint_url: Option<String>,
+        clock: Arc<dyn Clock>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let start_time = std::time::Instant::now();
 
@@ -186,6 +245,7 @@ impl DynamoDBSchedulingStateStore {
             client,
             table_name,
             schema_version: 1,
+            clock,
         })
     }
 
@@ -210,7 +270,10 @@ impl DynamoDBSchedulingStateStore {
             }
             Err(e) => {
                 // Table doesn't exist, create it
-                if !e.to_string().contains("ResourceNotFoundException") {
+                if !e
+                    .as_service_error()
+                    .is_some_and(|service| service.is_resource_not_found_exception())
+                {
                     return Err(format!("Failed to check table existence: {}", e).into());
                 }
             }
@@ -306,7 +369,9 @@ impl DynamoDBSchedulingStateStore {
             }
             Err(e) => {
                 // Check if table was created concurrently
-                if e.to_string().contains("ResourceInUseException") {
+                if e.as_service_error()
+                    .is_some_and(|service| service.is_resource_in_use_exception())
+                {
                     if tracing::enabled!(tracing::Level::DEBUG) {
                         debug!(table_name = %table_name, "Table created concurrently, waiting for active");
                     }
@@ -377,49 +442,67 @@ impl DynamoDBSchedulingStateStore {
     /// Convert DynamoDB item to SchedulingRequest.
     fn item_to_request(
         item: &HashMap<String, AttributeValue>,
-    ) -> Result<SchedulingRequest, Box<dyn Error + Send + Sync>> {
+    ) -> Result<SchedulingRequest, SchedulingStoreError> {
         let request_id = item
             .get("request_id")
             .and_then(|v| v.as_s().ok())
-            .ok_or_else(|| "Missing request_id attribute".to_string())?
+            .ok_or_else(|| backend("Missing request_id attribute"))?
             .to_string();
 
         let status_str = item
             .get("status")
             .and_then(|v| v.as_s().ok())
-            .ok_or_else(|| "Missing status attribute".to_string())?
+            .ok_or_else(|| backend("Missing status attribute"))?
             .to_string();
 
         let status = match status_str.as_str() {
             "PENDING" => SchedulingStatus::SchedulingStatusPending as i32,
             "SCHEDULED" => SchedulingStatus::SchedulingStatusScheduled as i32,
             "FAILED" => SchedulingStatus::SchedulingStatusFailed as i32,
+            "CLAIMED" => SchedulingStatus::SchedulingStatusClaimed as i32,
             _ => SchedulingStatus::SchedulingStatusUnspecified as i32,
         };
 
-        let requirements_json = item
-            .get("requirements_json")
+        let requirements_proto_b64 = item
+            .get("requirements_proto_b64")
             .and_then(|v| v.as_s().ok())
-            .ok_or_else(|| "Missing requirements_json attribute".to_string())?
+            .ok_or_else(|| backend("Missing requirements_proto_b64 attribute"))?
             .to_string();
 
         // Decode requirements from base64
-        let requirements_bytes = general_purpose::STANDARD.decode(&requirements_json)?;
+        let requirements_bytes =
+            general_purpose::STANDARD.decode(&requirements_proto_b64).map_err(backend)?;
         let requirements = plexspaces_proto::v1::actor::ActorResourceRequirements::decode(
             requirements_bytes.as_slice(),
-        )?;
+        )
+        .map_err(backend)?;
 
         let namespace = item
             .get("namespace")
             .and_then(|v| v.as_s().ok())
-            .ok_or_else(|| "Missing namespace attribute".to_string())?
+            .ok_or_else(|| backend("Missing namespace attribute"))?
             .to_string();
 
         let tenant_id = item
             .get("tenant_id")
             .and_then(|v| v.as_s().ok())
-            .ok_or_else(|| "Missing tenant_id attribute".to_string())?
+            .ok_or_else(|| backend("Missing tenant_id attribute"))?
             .to_string();
+
+        let claimed_by = item
+            .get("claimed_by")
+            .and_then(|v| v.as_s().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+
+        let claim_expires_at = item
+            .get("claim_expires_at_ms")
+            .and_then(|v| v.as_n().ok())
+            .and_then(|s| s.parse::<i64>().ok())
+            .map(|ms| plexspaces_proto::prost_types::Timestamp {
+                seconds: ms.div_euclid(1000),
+                nanos: (ms.rem_euclid(1000) * 1_000_000) as i32,
+            });
 
         let selected_node_id = item
             .get("selected_node_id")
@@ -476,6 +559,13 @@ impl DynamoDBSchedulingStateStore {
                 seconds: secs,
                 nanos: 0,
             }),
+            claimed_by,
+            claim_expires_at,
+            attempts: item
+                .get("attempts")
+                .and_then(|v| v.as_n().ok())
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0),
         })
     }
 
@@ -484,22 +574,25 @@ impl DynamoDBSchedulingStateStore {
     fn request_to_item(
         &self,
         request: &SchedulingRequest,
-    ) -> Result<HashMap<String, AttributeValue>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<HashMap<String, AttributeValue>, SchedulingStoreError> {
         let pk = Self::composite_key(&request.tenant_id, &request.namespace, &request.request_id);
 
         // Encode requirements to base64
-        let requirements_json = if let Some(ref req) = request.requirements {
+        let requirements_proto_b64 = if let Some(ref req) = request.requirements {
             let mut buf = Vec::new();
-            req.encode(&mut buf)?;
+            req.encode(&mut buf).map_err(backend)?;
             general_purpose::STANDARD.encode(&buf)
         } else {
-            return Err("requirements field is required".into());
+            return Err(SchedulingStoreError::InvalidRequest(
+                "requirements field is required".to_string(),
+            ));
         };
 
         let status_str = match SchedulingStatus::try_from(request.status) {
             Ok(SchedulingStatus::SchedulingStatusPending) => "PENDING",
             Ok(SchedulingStatus::SchedulingStatusScheduled) => "SCHEDULED",
             Ok(SchedulingStatus::SchedulingStatusFailed) => "FAILED",
+            Ok(SchedulingStatus::SchedulingStatusClaimed) => "CLAIMED",
             _ => "UNSPECIFIED",
         };
 
@@ -525,8 +618,8 @@ impl DynamoDBSchedulingStateStore {
             AttributeValue::S(status_str.to_string()),
         );
         item.insert(
-            "requirements_json".to_string(),
-            AttributeValue::S(requirements_json),
+            "requirements_proto_b64".to_string(),
+            AttributeValue::S(requirements_proto_b64),
         );
         item.insert(
             "namespace".to_string(),
@@ -572,6 +665,20 @@ impl DynamoDBSchedulingStateStore {
             "schema_version".to_string(),
             AttributeValue::N(self.schema_version.to_string()),
         );
+        if !request.claimed_by.is_empty() {
+            item.insert(
+                "claimed_by".to_string(),
+                AttributeValue::S(request.claimed_by.clone()),
+            );
+        }
+        if let Some(ts) = request.claim_expires_at.as_ref() {
+            let expires_ms = ts.seconds * 1000 + i64::from(ts.nanos) / 1_000_000;
+            item.insert(
+                "claim_expires_at_ms".to_string(),
+                AttributeValue::N(expires_ms.to_string()),
+            );
+        }
+        item.insert("attempts".to_string(), AttributeValue::N(request.attempts.to_string()));
 
         Ok(item)
     }
@@ -591,17 +698,10 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
         &self,
         ctx: &RequestContext,
         request: SchedulingRequest,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<(), SchedulingStoreError> {
         // Validate tenant/namespace match
         if request.tenant_id != ctx.tenant_id() || request.namespace != ctx.namespace() {
-            return Err(format!(
-                "Request tenant_id/namespace ({}/{}) does not match context ({}/{})",
-                request.tenant_id,
-                request.namespace,
-                ctx.tenant_id(),
-                ctx.namespace()
-            )
-            .into());
+            return Err(SchedulingStoreError::scope_mismatch(&request, ctx));
         }
         let start_time = std::time::Instant::now();
 
@@ -641,8 +741,9 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
                 Ok(())
             }
             Err(e) => {
-                let error_str = e.to_string();
-                if error_str.contains("ConditionalCheckFailedException") {
+                if e.as_service_error()
+                    .is_some_and(|service| service.is_conditional_check_failed_exception())
+                {
                     // Request was created concurrently
                     metrics::counter!(
                         "plexspaces_scheduler_ddb_store_errors_total",
@@ -650,7 +751,7 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
                         "error_type" => "concurrent_creation"
                     )
                     .increment(1);
-                    Err(super::RequestAlreadyExists(request.request_id.clone()).into())
+                    Err(SchedulingStoreError::already_exists(&request.request_id))
                 } else {
                     error!(
                         error = %e,
@@ -663,7 +764,7 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
                         "error_type" => "put_item_failed"
                     )
                     .increment(1);
-                    Err(format!("DynamoDB put_item failed: {}", e).into())
+                    Err(backend(format!("DynamoDB put_item failed: {}", e)))
                 }
             }
         }
@@ -681,7 +782,7 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
         &self,
         ctx: &RequestContext,
         request_id: &str,
-    ) -> Result<Option<SchedulingRequest>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Option<SchedulingRequest>, SchedulingStoreError> {
         let start_time = std::time::Instant::now();
         let pk = Self::composite_key(ctx.tenant_id(), ctx.namespace(), request_id);
 
@@ -751,7 +852,7 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
                     "error_type" => "get_item_failed"
                 )
                 .increment(1);
-                Err(format!("DynamoDB get_item failed: {}", e).into())
+                Err(backend(format!("DynamoDB get_item failed: {}", e)))
             }
         }
     }
@@ -768,28 +869,22 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
         &self,
         ctx: &RequestContext,
         request: SchedulingRequest,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    ) -> Result<(), SchedulingStoreError> {
         // Validate tenant/namespace match
         if request.tenant_id != ctx.tenant_id() || request.namespace != ctx.namespace() {
-            return Err(format!(
-                "Request tenant_id/namespace ({}/{}) does not match context ({}/{})",
-                request.tenant_id,
-                request.namespace,
-                ctx.tenant_id(),
-                ctx.namespace()
-            )
-            .into());
+            return Err(SchedulingStoreError::scope_mismatch(&request, ctx));
         }
         let start_time = std::time::Instant::now();
 
         let item = self.request_to_item(&request)?;
 
-        // Update item (will create if doesn't exist)
+        // Only an existing request is updated: a missing one is `NotFound`, never created.
         match self
             .client
             .put_item()
             .table_name(&self.table_name)
             .set_item(Some(item))
+            .condition_expression("attribute_exists(pk)")
             .send()
             .await
         {
@@ -817,6 +912,14 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
                 Ok(())
             }
             Err(e) => {
+                if e.as_service_error()
+                    .is_some_and(|service| service.is_conditional_check_failed_exception())
+                {
+                    return Err(SchedulingStoreError::NotFound(format!(
+                        "Request {} not found",
+                        request.request_id
+                    )));
+                }
                 error!(
                     error = %e,
                     request_id = %request.request_id,
@@ -828,7 +931,7 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
                     "error_type" => "put_item_failed"
                 )
                 .increment(1);
-                Err(format!("DynamoDB put_item failed: {}", e).into())
+                Err(backend(format!("DynamoDB put_item failed: {}", e)))
             }
         }
     }
@@ -843,101 +946,419 @@ impl SchedulingStateStore for DynamoDBSchedulingStateStore {
     async fn query_pending_requests(
         &self,
         ctx: &RequestContext,
-    ) -> Result<Vec<SchedulingRequest>, Box<dyn Error + Send + Sync>> {
+        limit: u32,
+    ) -> Result<Vec<SchedulingRequest>, SchedulingStoreError> {
         let start_time = std::time::Instant::now();
+        let limit = limit as usize;
 
-        // Query GSI for PENDING status, filtered by tenant/namespace
-        // Note: GSI has status as PK and created_at as SK, so we need to filter by tenant/namespace
-        // For admin/internal contexts with empty namespace, skip namespace filter
+        // The status index holds one partition per status: PENDING requests, and CLAIMED ones
+        // whose claim has lapsed, are two bounded queries merged oldest first.
+        let mut requests = self.query_status(ctx, "PENDING", false, limit).await?;
+        requests.extend(self.query_status(ctx, "CLAIMED", true, limit).await?);
+        requests.sort_by(|a, b| {
+            let age = |r: &SchedulingRequest| r.created_at.as_ref().map(|t| t.seconds);
+            age(a).cmp(&age(b)).then_with(|| a.request_id.cmp(&b.request_id))
+        });
+        requests.truncate(limit);
+
+        metrics::histogram!(
+            "plexspaces_scheduler_ddb_query_pending_duration_seconds",
+            "backend" => "dynamodb"
+        )
+        .record(start_time.elapsed().as_secs_f64());
+        metrics::counter!(
+            "plexspaces_scheduler_ddb_query_pending_total",
+            "backend" => "dynamodb",
+            "result" => "success"
+        )
+        .increment(1);
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            debug!(
+                count = requests.len(),
+                duration_ms = start_time.elapsed().as_millis(),
+                "Queried pending scheduling requests"
+            );
+        }
+
+        Ok(requests)
+    }
+
+    #[instrument(
+        skip(self, ctx),
+        fields(
+            request_id = %request_id,
+            tenant_id = %ctx.tenant_id(),
+            namespace = %ctx.namespace()
+        )
+    )]
+    async fn claim_request(
+        &self,
+        ctx: &RequestContext,
+        request_id: &str,
+        claimant: &str,
+        lease: Duration,
+    ) -> Result<bool, SchedulingStoreError> {
+        let pk = Self::composite_key(ctx.tenant_id(), ctx.namespace(), request_id);
+        let mut update = self
+            .client
+            .update_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(pk))
+            .key("sk", AttributeValue::S("REQUEST".to_string()))
+            .update_expression(CLAIM_UPDATE_EXPRESSION)
+            .condition_expression(CLAIM_CONDITION_EXPRESSION)
+            .expression_attribute_names("#status", "status");
+        for (name, value) in claim_values(claimant, self.clock.now_ms(), lease) {
+            update = update.expression_attribute_values(name, value);
+        }
+
+        match update.send().await {
+            Ok(_) => Ok(true),
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(|service| service.is_conditional_check_failed_exception()) =>
+            {
+                // Not claimed: it is not claimable any more, or it is not in this scope.
+                match self.get_request(ctx, request_id).await? {
+                    Some(_) => Ok(false),
+                    None => Err(SchedulingStoreError::NotFound(format!(
+                        "Request {} not found",
+                        request_id
+                    ))),
+                }
+            }
+            Err(e) => {
+                error!(error = %e, request_id = %request_id, "Failed to claim scheduling request");
+                Err(backend(format!("DynamoDB update_item failed: {}", e)))
+            }
+        }
+    }
+
+    #[instrument(
+        skip(self, ctx, request),
+        fields(
+            request_id = %request.request_id,
+            tenant_id = %ctx.tenant_id(),
+            namespace = %ctx.namespace()
+        )
+    )]
+    async fn finish_request(
+        &self,
+        ctx: &RequestContext,
+        request: &SchedulingRequest,
+        claimant: &str,
+    ) -> Result<bool, SchedulingStoreError> {
+        if request.tenant_id != ctx.tenant_id() || request.namespace != ctx.namespace() {
+            return Err(SchedulingStoreError::scope_mismatch(request, ctx));
+        }
+        super::check_outcome_status(request.status)?;
+        // The outcome replaces the claim: the stored item carries no claim fields.
+        let mut item = self.request_to_item(request)?;
+        item.remove("claimed_by");
+        item.remove("claim_expires_at_ms");
+
+        match self
+            .client
+            .put_item()
+            .table_name(&self.table_name)
+            .set_item(Some(item))
+            .condition_expression("#status = :claimed AND claimed_by = :claimant")
+            .expression_attribute_names("#status", "status")
+            .expression_attribute_values(":claimed", AttributeValue::S("CLAIMED".to_string()))
+            .expression_attribute_values(":claimant", AttributeValue::S(claimant.to_string()))
+            .send()
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(|service| service.is_conditional_check_failed_exception()) =>
+            {
+                // Nothing written: the claim was lost, or the request is not in this scope.
+                match self.get_request(ctx, &request.request_id).await? {
+                    Some(_) => Ok(false),
+                    None => Err(SchedulingStoreError::NotFound(format!(
+                        "Request {} not found",
+                        request.request_id
+                    ))),
+                }
+            }
+            Err(e) => {
+                error!(error = %e, request_id = %request.request_id, "Failed to finish request");
+                Err(backend(format!("DynamoDB put_item failed: {}", e)))
+            }
+        }
+    }
+}
+
+impl DynamoDBSchedulingStateStore {
+    /// The requests of one status in the caller's scope; for CLAIMED only those whose claim
+    /// has lapsed.
+    async fn query_status(
+        &self,
+        ctx: &RequestContext,
+        status: &str,
+        lapsed_claims_only: bool,
+        limit: usize,
+    ) -> Result<Vec<SchedulingRequest>, SchedulingStoreError> {
+        // Only the system scope reads across tenants; every other context sees its own scope.
+        let all_tenants = ctx.is_system_admin();
+        let skip_namespace = ctx.should_skip_namespace_filter();
         let mut query = self
             .client
             .query()
             .table_name(&self.table_name)
             .index_name("status_created_index")
             .key_condition_expression("status = :status")
-            .expression_attribute_values(":status", AttributeValue::S("PENDING".to_string()))
-            .expression_attribute_values(
+            .expression_attribute_values(":status", AttributeValue::S(status.to_string()))
+            .scan_index_forward(true); // Sort by created_at ascending
+        if !all_tenants {
+            query = query.expression_attribute_values(
                 ":tenant_id",
                 AttributeValue::S(ctx.tenant_id().to_string()),
-            )
-            .scan_index_forward(true); // Sort by created_at ascending
-
-        // Add namespace filter only if not admin/internal with empty namespace
-        if !ctx.should_skip_namespace_filter() {
-            query = query
-                .filter_expression("tenant_id = :tenant_id AND namespace = :namespace")
-                .expression_attribute_values(
+            );
+            if !skip_namespace {
+                query = query.expression_attribute_values(
                     ":namespace",
                     AttributeValue::S(ctx.namespace().to_string()),
                 );
-        } else {
-            query = query.filter_expression("tenant_id = :tenant_id");
+            }
+        }
+        if lapsed_claims_only {
+            query = query.expression_attribute_values(
+                ":now_ms",
+                AttributeValue::N(self.clock.now_ms().to_string()),
+            );
+        }
+        if let Some(filter) = status_filter(all_tenants, skip_namespace, lapsed_claims_only) {
+            query = query.filter_expression(filter);
         }
 
-        match query.send().await {
-            Ok(result) => {
-                let duration = start_time.elapsed();
-                metrics::histogram!(
-                    "plexspaces_scheduler_ddb_query_pending_duration_seconds",
-                    "backend" => "dynamodb"
-                )
-                .record(duration.as_secs_f64());
-
+        // A query returns at most 1 MB before the filter applies, so one page can hold no
+        // in-scope row at all: read pages until `limit` rows or the end of the partition.
+        collect_pages(limit, |start| {
+            let query = query.clone().set_exclusive_start_key(start);
+            async move {
+                let result = query.send().await.map_err(|e| {
+                    error!(error = %e, "Failed to query pending scheduling requests from DynamoDB");
+                    metrics::counter!(
+                        "plexspaces_scheduler_ddb_query_pending_errors_total",
+                        "backend" => "dynamodb",
+                        "error_type" => "query_failed"
+                    )
+                    .increment(1);
+                    backend(format!("DynamoDB query failed: {}", e))
+                })?;
                 let mut requests = Vec::new();
                 for item in result.items() {
                     match Self::item_to_request(item) {
                         Ok(request) => {
-                            if request.tenant_id == ctx.tenant_id() {
-                                if ctx.should_skip_namespace_filter()
-                                    || request.namespace == ctx.namespace()
-                                {
-                                    requests.push(request);
-                                } else {
-                                    warn!("Request namespace mismatch - skipping (security check)");
-                                }
+                            let in_scope = all_tenants
+                                || (request.tenant_id == ctx.tenant_id()
+                                    && (skip_namespace || request.namespace == ctx.namespace()));
+                            if in_scope {
+                                requests.push(request);
                             } else {
-                                warn!("Request tenant mismatch - skipping (security check)");
+                                warn!("Request outside the caller's scope - skipping");
                             }
                         }
                         Err(e) => {
-                            warn!(
-                                error = %e,
-                                "Failed to parse scheduling request from DynamoDB item, skipping"
-                            );
+                            warn!(error = %e, "Unparseable scheduling item, skipping");
                         }
                     }
                 }
-
-                metrics::counter!(
-                    "plexspaces_scheduler_ddb_query_pending_total",
-                    "backend" => "dynamodb",
-                    "result" => "success"
-                )
-                .increment(1);
-
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    debug!(
-                        count = requests.len(),
-                        duration_ms = duration.as_millis(),
-                        "Queried pending scheduling requests"
-                    );
-                }
-
-                Ok(requests)
+                Ok(Page { requests, next: result.last_evaluated_key().cloned() })
             }
-            Err(e) => {
-                error!(
-                    error = %e,
-                    "Failed to query pending scheduling requests from DynamoDB"
-                );
-                metrics::counter!(
-                    "plexspaces_scheduler_ddb_query_pending_errors_total",
-                    "backend" => "dynamodb",
-                    "error_type" => "query_failed"
-                )
-                .increment(1);
-                Err(format!("DynamoDB query failed: {}", e).into())
+        })
+        .await
+    }
+}
+
+/// A DynamoDB key as returned in `last_evaluated_key`.
+type PageKey = HashMap<String, AttributeValue>;
+
+/// One page of a status query and the key to continue from, `None` at the end.
+struct Page {
+    requests: Vec<SchedulingRequest>,
+    next: Option<PageKey>,
+}
+
+/// Collects up to `limit` requests by fetching pages until enough or the partition ends.
+async fn collect_pages<F, Fut>(
+    limit: usize,
+    mut fetch: F,
+) -> Result<Vec<SchedulingRequest>, SchedulingStoreError>
+where
+    F: FnMut(Option<PageKey>) -> Fut,
+    Fut: std::future::Future<Output = Result<Page, SchedulingStoreError>>,
+{
+    let mut collected = Vec::new();
+    let mut start = None;
+    loop {
+        let page = fetch(start.take()).await?;
+        collected.extend(page.requests);
+        if collected.len() >= limit {
+            collected.truncate(limit);
+            return Ok(collected);
+        }
+        match page.next {
+            Some(key) => start = Some(key),
+            None => return Ok(collected),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_values_expire_one_lease_after_now() {
+        let values = claim_values("node-a", 10_000, Duration::from_secs(30));
+
+        assert_eq!(values[":expires_ms"], AttributeValue::N("40000".to_string()));
+        assert_eq!(values[":now_ms"], AttributeValue::N("10000".to_string()));
+        assert_eq!(values[":now_secs"], AttributeValue::N("10".to_string()));
+        assert_eq!(values[":claimant"], AttributeValue::S("node-a".to_string()));
+    }
+
+    #[test]
+    fn every_claim_placeholder_has_a_value_or_a_name() {
+        let values = claim_values("node-a", 0, Duration::ZERO);
+        for expression in [CLAIM_UPDATE_EXPRESSION, CLAIM_CONDITION_EXPRESSION] {
+            let word = |c: char| c == ':' || c == '_' || c.is_alphanumeric();
+            for placeholder in expression.split(|c: char| !word(c)) {
+                if placeholder.starts_with(':') {
+                    assert!(values.contains_key(placeholder), "{placeholder}");
+                }
             }
         }
+    }
+
+    fn request_named(id: &str) -> SchedulingRequest {
+        SchedulingRequest { request_id: id.to_string(), ..Default::default() }
+    }
+
+    fn page(ids: &[&str], next: Option<&str>) -> Page {
+        Page {
+            requests: ids.iter().map(|id| request_named(id)).collect(),
+            next: next.map(|key| {
+                HashMap::from([("pk".to_string(), AttributeValue::S(key.to_string()))])
+            }),
+        }
+    }
+
+    /// Serves `pages` in order and records the key each fetch continued from.
+    async fn collect(limit: usize, pages: Vec<Page>) -> (Vec<String>, Vec<Option<String>>) {
+        let pages = std::sync::Mutex::new(pages.into_iter());
+        let starts = std::sync::Mutex::new(Vec::new());
+        let found = collect_pages(limit, |start| {
+            starts.lock().unwrap().push(
+                start.map(|key| key["pk"].as_s().unwrap().to_string()),
+            );
+            let next = pages.lock().unwrap().next().expect("fetched past the last page");
+            async move { Ok(next) }
+        })
+        .await
+        .unwrap();
+        let ids = found.into_iter().map(|r| r.request_id).collect();
+        (ids, starts.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_claim_on_the_second_page_is_found() {
+        let (ids, starts) =
+            collect(10, vec![page(&[], Some("k1")), page(&["lapsed"], None)]).await;
+        assert_eq!(ids, ["lapsed"]);
+        assert_eq!(starts, [None, Some("k1".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn paging_stops_at_the_limit_without_fetching_more() {
+        let (ids, starts) =
+            collect(2, vec![page(&["a", "b", "c"], Some("k1"))]).await;
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(starts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn paging_ends_with_the_partition() {
+        let (ids, _) = collect(10, vec![page(&["a"], Some("k1")), page(&["b"], None)]).await;
+        assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn the_status_filter_follows_the_scope() {
+        assert_eq!(status_filter(true, true, false), None);
+        assert_eq!(
+            status_filter(true, true, true).as_deref(),
+            Some("claim_expires_at_ms < :now_ms")
+        );
+        assert_eq!(
+            status_filter(false, false, false).as_deref(),
+            Some("tenant_id = :tenant_id AND namespace = :namespace")
+        );
+        assert_eq!(
+            status_filter(false, true, true).as_deref(),
+            Some("tenant_id = :tenant_id AND claim_expires_at_ms < :now_ms")
+        );
+    }
+
+    fn item_with_requirements(requirements: Option<AttributeValue>) -> HashMap<String, AttributeValue> {
+        let mut item = HashMap::from([
+            ("request_id".to_string(), AttributeValue::S("r1".to_string())),
+            ("status".to_string(), AttributeValue::S("PENDING".to_string())),
+            ("namespace".to_string(), AttributeValue::S("ns".to_string())),
+            ("tenant_id".to_string(), AttributeValue::S("t1".to_string())),
+        ]);
+        if let Some(value) = requirements {
+            item.insert("requirements_proto_b64".to_string(), value);
+        }
+        item
+    }
+
+    #[test]
+    fn an_item_without_requirements_names_the_missing_attribute() {
+        let item = item_with_requirements(None);
+
+        let error = DynamoDBSchedulingStateStore::item_to_request(&item).unwrap_err();
+
+        assert!(
+            matches!(&error, SchedulingStoreError::Backend(m) if m.contains("requirements_proto_b64")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn requirements_that_are_not_base64_are_a_backend_error() {
+        let item = item_with_requirements(Some(AttributeValue::S("***".to_string())));
+
+        let error = DynamoDBSchedulingStateStore::item_to_request(&item).unwrap_err();
+
+        assert!(matches!(error, SchedulingStoreError::Backend(_)), "{error}");
+    }
+
+    #[test]
+    fn a_claimed_item_reads_back_with_its_claim() {
+        let requirements = plexspaces_proto::v1::actor::ActorResourceRequirements::default();
+        let item = HashMap::from([
+            ("request_id".to_string(), AttributeValue::S("r1".to_string())),
+            ("status".to_string(), AttributeValue::S("CLAIMED".to_string())),
+            (
+                "requirements_proto_b64".to_string(),
+                AttributeValue::S(general_purpose::STANDARD.encode(requirements.encode_to_vec())),
+            ),
+            ("namespace".to_string(), AttributeValue::S("ns".to_string())),
+            ("tenant_id".to_string(), AttributeValue::S("t1".to_string())),
+            ("claimed_by".to_string(), AttributeValue::S("node-a".to_string())),
+            ("claim_expires_at_ms".to_string(), AttributeValue::N("40250".to_string())),
+        ]);
+
+        let request = DynamoDBSchedulingStateStore::item_to_request(&item).unwrap();
+
+        assert_eq!(request.status, SchedulingStatus::SchedulingStatusClaimed as i32);
+        assert_eq!(request.claimed_by, "node-a");
+        let expires = request.claim_expires_at.unwrap();
+        assert_eq!((expires.seconds, expires.nanos), (40, 250_000_000));
     }
 }

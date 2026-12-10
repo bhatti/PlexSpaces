@@ -272,4 +272,36 @@ mod tests {
         assert!(resp.success);
         assert_eq!(resp.module_hash.len(), 64);
     }
+
+    /// The cache is keyed by content and shared by every caller, so what a deploy answers must not
+    /// tell a caller whether another one deployed the same bytes first.
+    #[tokio::test]
+    async fn a_deploy_answers_the_same_for_a_new_and_an_already_deployed_module() {
+        let runtime: Arc<dyn plexspaces_actor::WasmRuntimeTrait> = Arc::new(WasmRuntime::new().await.unwrap());
+        let service = WasmRuntimeServiceImpl::new(runtime);
+        let deploy = |name: &'static str, version: &'static str| {
+            let service = &service;
+            async move {
+                let request = DeployWasmModuleRequest {
+                    request_id: "r".to_string(),
+                    module: Some(ProtoWasmModule {
+                        name: name.to_string(),
+                        version: version.to_string(),
+                        module_bytes: SIMPLE_WASM.to_vec(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                service.deploy_module(Request::new(request)).await.unwrap().into_inner()
+            }
+        };
+
+        let first = deploy("acme-app", "1.0.0").await;
+        let repeated = deploy("acme-app", "1.0.0").await;
+        let other_caller = deploy("rival-app", "2.0.0").await;
+
+        assert!(first.success);
+        assert_eq!(first, repeated);
+        assert_eq!(first, other_caller);
+    }
 }

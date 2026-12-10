@@ -120,7 +120,6 @@ mod tests {
         tx.send(true).unwrap();
 
         let result = checker.check(&ctx).await;
-        assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("shutting down"));
     }
 

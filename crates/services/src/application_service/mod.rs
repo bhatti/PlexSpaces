@@ -35,7 +35,8 @@
 //! This enables clean separation and avoids circular dependencies.
 //!
 //! ## Layout
-//! `service` holds the [`ApplicationServiceImpl`] state and the gRPC trait routing; the other
+//! `service` holds the [`ApplicationServiceImpl`] state, the gRPC trait routing and the thin
+//! [`ApplicationDeployServiceImpl`] that serves the deploy method; the other
 //! files are one concern each, adding an `impl ApplicationServiceImpl` block:
 //! - `default_spec`: [`create_default_application_spec`].
 //! - `context`: tenant resolution of a deployment (API call versus file-copy or startup deploy).
@@ -55,4 +56,4 @@ mod status;
 mod undeploy;
 
 pub use default_spec::create_default_application_spec;
-pub use service::ApplicationServiceImpl;
+pub use service::{ApplicationDeployServiceImpl, ApplicationServiceImpl};

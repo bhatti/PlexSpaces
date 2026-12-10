@@ -27,7 +27,7 @@
 //! 6. The entire tree is spawned when an application is deployed
 
 use plexspaces_actor::{
-    ActorId, ApplicationManager, InitializableServiceLocator, RequestContext, RequestContextExt,
+    ActorId, ApplicationManager, RequestContext, RequestContextExt,
 };
 use plexspaces_node::{Node, NodeBuilder};
 use plexspaces_proto::application::v1::{ApplicationSpec, ApplicationType};
@@ -38,7 +38,6 @@ use plexspaces_proto::v1::application::ApplicationState;
 use prost_types::Duration as ProstDuration;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::task::yield_now;
 use tokio::time::{timeout, Duration};
 
 use super::test_helpers::{wait_until_registered, HANG_GUARD};
@@ -101,8 +100,7 @@ async fn wait_for_application_state(
     expected_state: plexspaces_proto::v1::application::ApplicationState,
     timeout_duration: Duration,
 ) -> bool {
-    let start = std::time::Instant::now();
-    while start.elapsed() < timeout_duration {
+    plexspaces_test_utils::wait::wait_until(timeout_duration, || async {
         let app_manager = node.application_manager();
         let current_state = plexspaces_actor::service_locator_trait::ApplicationManager::get_state(
             app_manager.as_ref(),
@@ -110,14 +108,9 @@ async fn wait_for_application_state(
             app_name,
         )
         .await;
-        // Compare by matching the enum variant directly
-        match (current_state, &expected_state) {
-            (Some(current), expected) if current == *expected => return true,
-            _ => {}
-        }
-        yield_now().await;
-    }
-    false
+        current_state == Some(expected_state.clone())
+    })
+    .await
 }
 
 /// Waits until at least `min_count` actors are registered, woken by the registry's lifecycle
@@ -272,23 +265,27 @@ async fn get_actor_type(node: &Node, actor_id: &plexspaces_actor::ActorId) -> Op
 /// - ActorFactory will use it to create behaviors for spawned actors
 /// - If BehaviorRegistry is not found or actor_type is unknown, spawn_actor returns an error
 /// - Tests must register behaviors before spawning actors with actor_type strings
-async fn register_mock_behavior_factory(node: &Node) -> Result<(), String> {
-    use plexspaces_actor::behavior_factory::BehaviorRegistry;
-    use std::sync::Arc;
+async fn register_mock_behavior_factory(
+    node: &Node,
+    scope: &RequestContext,
+) -> Result<(), String> {
+    use plexspaces_actor::ServiceLocator;
 
-    let registry = Arc::new(BehaviorRegistry::new());
+    let registry = node
+        .service_locator()
+        .get_behavior_registry()
+        .await
+        .ok_or("the service locator has no behavior registry")?;
 
     // All ChildSpecs in supervisor tree tests use actor_type = "test_wasm_actor".
-    // Register it once so ActorFactory can create mock actors for any name.
+    // Register it once in the scope of the application so ActorFactory can create mock actors
+    // for any name.
     registry
-        .register_simple("test_wasm_actor", || async {
+        .register_simple(scope, "test", "test_wasm_actor", || async {
             Ok(Box::new(MockActor) as Box<dyn plexspaces_actor::Actor>)
         })
-        .await;
-
-    node.service_locator()
-        .register_behavior_registry(registry)
-        .await;
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(())
 }
@@ -338,7 +335,7 @@ async fn deploy_application_mock(
     use plexspaces_application::{Application, ApplicationNode, SpecApplication};
     use std::sync::Arc;
 
-    register_mock_behavior_factory(node)
+    register_mock_behavior_factory(node, &app_ctx(app_name))
         .await
         .map_err(|e| format!("Failed to register behavior factory: {}", e))?;
 
@@ -395,9 +392,11 @@ async fn test_simple_supervisor_tree_all_workers_spawned() {
             }),
             seed_nodes: vec![],
             required_service_links: vec![],
+            allowed_namespaces: vec![],
             metadata: None,
             static_mount: String::new(),
             start_timeout: None,
+            restart_policy: None,
         };
 
         // Deploy using mock/simulated setup (no WASM runtime needed)
@@ -471,8 +470,8 @@ async fn test_simple_supervisor_tree_all_workers_spawned() {
 /// Test 2: Nested supervisor tree - all workers and supervisors should be spawned
 ///
 /// ## Expected Behavior
-/// - Root worker, child supervisor (as actor), and nested workers should all be spawned
-/// - Supervisor should be spawned as an actor (Erlang-style)
+/// - Root worker and nested workers are spawned; the child supervisor owns its workers and is
+///   not an actor itself
 /// - All actors should be registered in ActorRegistry
 #[tokio::test]
 async fn test_nested_supervisor_tree_all_actors_spawned() {
@@ -498,9 +497,11 @@ async fn test_nested_supervisor_tree_all_actors_spawned() {
             }),
             seed_nodes: vec![],
             required_service_links: vec![],
+            allowed_namespaces: vec![],
             metadata: None,
             static_mount: String::new(),
             start_timeout: None,
+            restart_policy: None,
         };
 
         deploy_application_mock(&node, "nested-app", app_spec)
@@ -522,10 +523,10 @@ async fn test_nested_supervisor_tree_all_actors_spawned() {
 
         // Wait for actors to be activated using lifecycle events
         let actors_activated =
-            wait_for_min_actors_activated(&node, 4).await;
+            wait_for_min_actors_activated(&node, 3).await;
         assert!(
             actors_activated,
-            "At least 4 actors should be activated before the hang guard expires"
+            "At least 3 actors should be activated before the hang guard expires"
         );
 
         // Verify application is running
@@ -549,12 +550,11 @@ async fn test_nested_supervisor_tree_all_actors_spawned() {
 
         // Expected actors:
         // - root-worker-1 (worker)
-        // - child-supervisor (supervisor actor - Erlang-style)
+        // - child-supervisor is a child Supervisor, not an actor
         // - nested-worker-1 (worker under child supervisor)
         // - nested-worker-2 (worker under child supervisor)
         let expected_actors = vec![
             expected_actor_id("root-worker-1", "nested-app", node_id),
-            expected_actor_id("child-supervisor", "nested-app", node_id),
             expected_actor_id("nested-worker-1", "nested-app", node_id),
             expected_actor_id("nested-worker-2", "nested-app", node_id),
         ];
@@ -580,7 +580,7 @@ async fn test_nested_supervisor_tree_all_actors_spawned() {
             );
         }
 
-        // Verify total count matches expected (4 actors total)
+        // Verify total count matches expected (3 actors total)
         assert_eq!(
             actor_ids.len(),
             expected_actors.len(),
@@ -793,9 +793,11 @@ async fn test_deeply_nested_supervisor_tree() {
             }),
             seed_nodes: vec![],
             required_service_links: vec![],
+            allowed_namespaces: vec![],
             metadata: None,
             static_mount: String::new(),
             start_timeout: None,
+            restart_policy: None,
         };
 
         // Deploy using mock/simulated setup (no WASM runtime needed)
@@ -814,17 +816,12 @@ async fn test_deeply_nested_supervisor_tree() {
 
         let node_id = node.id().as_str();
 
-        // Expected actors (all supervisors and workers):
-        // - root-worker (worker)
-        // - level1-supervisor (supervisor actor)
-        //   - level2-worker (worker)
-        //   - level2-supervisor (supervisor actor)
-        //     - deep-worker-1 (worker)
+        // Expected actors (workers only; nested supervisors are child Supervisors):
+        // - root-worker, level2-worker (under level1-supervisor)
+        // - deep-worker-1 (under level2-supervisor)
         let expected_actors = vec![
             expected_actor_id("root-worker", "test-app", node_id),
-            expected_actor_id("level1-supervisor", "test-app", node_id),
             expected_actor_id("level2-worker", "test-app", node_id),
-            expected_actor_id("level2-supervisor", "test-app", node_id),
             expected_actor_id("deep-worker-1", "test-app", node_id),
         ];
 
@@ -837,26 +834,11 @@ async fn test_deeply_nested_supervisor_tree() {
             );
         }
 
-        // Verify all supervisors are spawned as actors (Erlang-style)
-        let supervisor_actors = vec![
-            expected_actor_id("level1-supervisor", "test-app", node_id),
-            expected_actor_id("level2-supervisor", "test-app", node_id),
-        ];
-
-        for supervisor_actor in &supervisor_actors {
+        // A nested supervisor owns its children and is not itself an actor.
+        for supervisor in ["level1-supervisor", "level2-supervisor"] {
             assert!(
-                actor_ids.contains(supervisor_actor),
-                "Supervisor {} should be spawned as an actor (Erlang-style)",
-                supervisor_actor
-            );
-
-            let actor_type = get_actor_type(&node, supervisor_actor).await;
-            assert_eq!(
-                actor_type,
-                Some(supervisor_actor.actor_type().to_string()),
-                "Supervisor actor {} should have type {}",
-                supervisor_actor,
-                supervisor_actor.actor_type()
+                !actor_ids.contains(&expected_actor_id(supervisor, "test-app", node_id)),
+                "Supervisor {supervisor} must not be registered as an actor"
             );
         }
     })
@@ -888,9 +870,11 @@ async fn test_actors_tracked_in_application() {
             }),
             seed_nodes: vec![],
             required_service_links: vec![],
+            allowed_namespaces: vec![],
             metadata: None,
             static_mount: String::new(),
             start_timeout: None,
+            restart_policy: None,
         };
 
         deploy_application_mock(&node, "actors_tracked_in_-app", app_spec)
@@ -968,9 +952,11 @@ async fn test_complex_supervisor_hierarchy() {
             }),
             seed_nodes: vec![],
             required_service_links: vec![],
+            allowed_namespaces: vec![],
             metadata: None,
             static_mount: String::new(),
             start_timeout: None,
+            restart_policy: None,
         };
 
         deploy_application_mock(&node, "complex-app", app_spec)
@@ -989,8 +975,7 @@ async fn test_complex_supervisor_hierarchy() {
         );
 
         // Wait for all actors to be activated using lifecycle events
-        // Complex hierarchy: 1 root-worker + 1 level1-supervisor + 1 level2-worker + 1 level2-supervisor + 1 level3-supervisor + 1 level3-worker = 6 actors
-        // Get actual count first to debug
+        // Complex hierarchy: 3 workers; the three nested supervisors are child Supervisors.
         let actor_ids = get_all_actor_ids(&node).await;
         tracing::debug!(
             "Complex hierarchy test: Found {} actors: {:?}",
@@ -998,14 +983,13 @@ async fn test_complex_supervisor_hierarchy() {
             actor_ids
         );
 
-        // Wait for at least 6 actors (may take a moment for recursive spawning)
         let actors_activated =
-            wait_for_min_actors_activated(&node, 6).await;
+            wait_for_min_actors_activated(&node, 3).await;
         if !actors_activated {
             // Get final count for better error message
             let final_actor_ids = get_all_actor_ids(&node).await;
             panic!(
-                "At least 6 actors should be activated before the hang guard expires. Found {} actors: {:?}",
+                "At least 3 actors should be activated before the hang guard expires. Found {} actors: {:?}",
                 final_actor_ids.len(),
                 final_actor_ids
             );
@@ -1030,25 +1014,10 @@ async fn test_complex_supervisor_hierarchy() {
 
         let node_id = node.id().as_str();
 
-        // Expected actors (all supervisors and workers):
-        // Level 1 (root):
-        //   - root-worker (worker)
-        //   - level1-supervisor (supervisor actor)
-        // Level 2:
-        //   - level2-worker (worker)
-        //   - level2-supervisor (supervisor actor)
-        // Level 3:
-        //   - level3-supervisor (supervisor actor)
-        //   - level3-worker (worker)
+        // Expected actors: the three workers (nested supervisors are not actors).
         let expected_actors = vec![
-            // Level 1
             expected_actor_id("root-worker", "complex-app", node_id),
-            expected_actor_id("level1-supervisor", "complex-app", node_id),
-            // Level 2
             expected_actor_id("level2-worker", "complex-app", node_id),
-            expected_actor_id("level2-supervisor", "complex-app", node_id),
-            // Level 3
-            expected_actor_id("level3-supervisor", "complex-app", node_id),
             expected_actor_id("level3-worker", "complex-app", node_id),
         ];
 
@@ -1062,31 +1031,15 @@ async fn test_complex_supervisor_hierarchy() {
             );
         }
 
-        // Verify all supervisors are spawned as actors (Erlang-style)
-        let supervisor_actors = vec![
-            expected_actor_id("level1-supervisor", "complex-app", node_id),
-            expected_actor_id("level2-supervisor", "complex-app", node_id),
-            expected_actor_id("level3-supervisor", "complex-app", node_id),
-        ];
-
-        for supervisor_actor in &supervisor_actors {
+        // A nested supervisor owns its children and is not itself an actor.
+        for supervisor in ["level1-supervisor", "level2-supervisor", "level3-supervisor"] {
             assert!(
-                actor_ids.contains(supervisor_actor),
-                "Supervisor {} should be spawned as an actor (Erlang-style)",
-                supervisor_actor
-            );
-
-            let actor_type = get_actor_type(&node, supervisor_actor).await;
-            assert_eq!(
-                actor_type,
-                Some(supervisor_actor.actor_type().to_string()),
-                "Supervisor actor {} should have type {}",
-                supervisor_actor,
-                supervisor_actor.actor_type()
+                !actor_ids.contains(&expected_actor_id(supervisor, "complex-app", node_id)),
+                "Supervisor {supervisor} must not be registered as an actor"
             );
         }
 
-        // Verify total count matches expected (6 actors: 3 supervisors + 3 workers)
+        // Verify total count matches expected (3 workers)
         assert_eq!(
             actor_ids.len(),
             expected_actors.len(),
@@ -1142,9 +1095,11 @@ async fn test_multiple_sibling_supervisors() {
             }),
             seed_nodes: vec![],
             required_service_links: vec![],
+            allowed_namespaces: vec![],
             metadata: None,
             static_mount: String::new(),
             start_timeout: None,
+            restart_policy: None,
         };
 
         deploy_application_mock(&node, "actors_tracked_in_-app", app_spec)
@@ -1162,18 +1117,10 @@ async fn test_multiple_sibling_supervisors() {
 
         let node_id = node.id().as_str();
 
-        // Expected actors:
-        // - supervisor-a (supervisor actor)
-        //   - supervisor-a-worker-1 (worker)
-        //   - supervisor-a-worker-2 (worker)
-        // - supervisor-b (supervisor actor)
-        //   - supervisor-b-worker-1 (worker)
-        // - root-worker (worker)
+        // Expected actors: the workers (sibling supervisors a and b are child Supervisors).
         let expected_actors = vec![
-            expected_actor_id("supervisor-a", "actors_tracked_in_-app", node_id),
             expected_actor_id("supervisor-a-worker-1", "actors_tracked_in_-app", node_id),
             expected_actor_id("supervisor-a-worker-2", "actors_tracked_in_-app", node_id),
-            expected_actor_id("supervisor-b", "actors_tracked_in_-app", node_id),
             expected_actor_id("supervisor-b-worker-1", "actors_tracked_in_-app", node_id),
             expected_actor_id("root-worker", "actors_tracked_in_-app", node_id),
         ];
@@ -1188,17 +1135,12 @@ async fn test_multiple_sibling_supervisors() {
             );
         }
 
-        // Verify both sibling supervisors are spawned as actors
-        let supervisor_actors = vec![
-            expected_actor_id("supervisor-a", "actors_tracked_in_-app", node_id),
-            expected_actor_id("supervisor-b", "actors_tracked_in_-app", node_id),
-        ];
-
-        for supervisor_actor in &supervisor_actors {
+        // A sibling supervisor owns its children and is not itself an actor.
+        for supervisor in ["supervisor-a", "supervisor-b"] {
             assert!(
-                actor_ids.contains(supervisor_actor),
-                "Sibling supervisor {} should be spawned as an actor",
-                supervisor_actor
+                !actor_ids
+                    .contains(&expected_actor_id(supervisor, "actors_tracked_in_-app", node_id)),
+                "Supervisor {supervisor} must not be registered as an actor"
             );
         }
 
@@ -1244,9 +1186,11 @@ async fn test_auto_generated_supervisor_tree() {
             }),
             seed_nodes: vec![],
             required_service_links: vec![],
+            allowed_namespaces: vec![],
             metadata: None,
             static_mount: String::new(),
             start_timeout: None,
+            restart_policy: None,
         };
 
         deploy_application_mock(&node, "auto-app", app_spec)
@@ -1335,26 +1279,28 @@ async fn test_graceful_shutdown_of_supervisor_tree() {
             }),
             seed_nodes: vec![],
             required_service_links: vec![],
+            allowed_namespaces: vec![],
             metadata: None,
             static_mount: String::new(),
             start_timeout: None,
+            restart_policy: None,
         };
 
         deploy_application_mock(&node, "shutdown-app", app_spec)
             .await
             .expect("Deployment should succeed");
         let actors_activated =
-            wait_for_min_actors_activated(&node, 4).await;
+            wait_for_min_actors_activated(&node, 3).await;
         assert!(
             actors_activated,
-            "At least 4 actors should be activated before the hang guard expires"
+            "At least 3 actors should be activated before the hang guard expires"
         );
 
         // Verify all actors are spawned
         let actor_ids_before = get_all_actor_ids(&node).await;
         assert!(
-            actor_ids_before.len() >= 4,
-            "Should have at least 4 actors spawned (found {})",
+            actor_ids_before.len() >= 3,
+            "Should have at least 3 actors spawned (found {})",
             actor_ids_before.len()
         );
 
@@ -1393,9 +1339,9 @@ async fn test_graceful_shutdown_of_supervisor_tree() {
         let actor_ids_after = get_all_actor_ids(&node).await;
         assert!(
             actor_ids_after.len() < actor_ids_before.len(),
-            "Actor count should decrease after undeployment (before: {}, after: {})",
-            actor_ids_before.len(),
-            actor_ids_after.len()
+            "Actor count should decrease after undeployment (before: {:?}, after: {:?})",
+            actor_ids_before,
+            actor_ids_after
         );
     })
     .await
@@ -1426,9 +1372,11 @@ async fn test_actor_type_tracking_complex_tree() {
             }),
             seed_nodes: vec![],
             required_service_links: vec![],
+            allowed_namespaces: vec![],
             metadata: None,
             static_mount: String::new(),
             start_timeout: None,
+            restart_policy: None,
         };
 
         deploy_application_mock(&node, "actors_tracked_in_-app", app_spec)
@@ -1571,9 +1519,11 @@ async fn test_erlang_style_supervision_structure() {
             }),
             seed_nodes: vec![],
             required_service_links: vec![],
+            allowed_namespaces: vec![],
             metadata: None,
             static_mount: String::new(),
             start_timeout: None,
+            restart_policy: None,
         };
 
         deploy_application_mock(&node, "my_app", app_spec)
@@ -1593,10 +1543,10 @@ async fn test_erlang_style_supervision_structure() {
 
         // Wait for actors to be activated using lifecycle events (bottom-up: workers first, then supervisors)
         let actors_activated =
-            wait_for_min_actors_activated(&node, 4).await;
+            wait_for_min_actors_activated(&node, 3).await;
         assert!(
             actors_activated,
-            "At least 4 actors should be activated before the hang guard expires"
+            "At least 3 actors should be activated before the hang guard expires"
         );
 
         // Verify application is running
@@ -1617,14 +1567,11 @@ async fn test_erlang_style_supervision_structure() {
         let actor_ids = get_all_actor_ids(&node).await;
         let node_id = node.id().as_str();
 
-        // Expected actors (all must be spawned):
+        // Expected actors (workers; sub_sup is a child Supervisor owning worker_b and worker_c):
         // - worker_a (worker under my_app_sup)
-        // - sub_sup (supervisor actor under my_app_sup)
-        // - worker_b (worker under sub_sup)
-        // - worker_c (worker under sub_sup)
+        // - worker_b, worker_c (workers under sub_sup)
         let expected_actors = vec![
             expected_actor_id("worker_a", "my_app", node_id),
-            expected_actor_id("sub_sup", "my_app", node_id), // Supervisor must be spawned as actor
             expected_actor_id("worker_b", "my_app", node_id),
             expected_actor_id("worker_c", "my_app", node_id),
         ];
@@ -1639,11 +1586,10 @@ async fn test_erlang_style_supervision_structure() {
             );
         }
 
-        // Verify supervisors are spawned as actors (Erlang-style)
-        let supervisor_actor = expected_actor_id("sub_sup", "my_app", node_id);
+        // A nested supervisor owns its children and is not itself an actor.
         assert!(
-            actor_ids.contains(&supervisor_actor),
-            "Supervisor 'sub_sup' should be spawned as an actor (Erlang-style)"
+            !actor_ids.contains(&expected_actor_id("sub_sup", "my_app", node_id)),
+            "Supervisor 'sub_sup' must not be registered as an actor"
         );
 
         // Verify actor types match ChildSpec.actor_identity.actor_type
@@ -1658,11 +1604,11 @@ async fn test_erlang_style_supervision_structure() {
             );
         }
 
-        // Verify total count matches expected (4 actors: 1 supervisor + 3 workers)
+        // Verify total count matches expected (3 workers)
         assert_eq!(
             actor_ids.len(),
             expected_actors.len(),
-            "Should have exactly {} actors spawned (1 supervisor + 3 workers)",
+            "Should have exactly {} actors spawned (3 workers)",
             expected_actors.len()
         );
 

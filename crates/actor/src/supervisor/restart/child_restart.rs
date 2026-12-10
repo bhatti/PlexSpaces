@@ -25,7 +25,7 @@ use plexspaces_proto::actor::v1::ActorVisibility;
 use plexspaces_proto::supervision::v1::{SupervisorEvent, SupervisorEventType};
 use tracing::{debug, error, warn};
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, RwLock};
 
 use super::super::{Supervisor, SupervisorError};
 use crate::actor_registry::{ActorExit, WatchedActor};
@@ -36,10 +36,37 @@ use crate::{ActorId, ActorInstance, ExitReason, RequestContext, RequestContextEx
 /// of its termination watcher.
 type Replacement = (ActorInstance, tokio::task::AbortHandle, oneshot::Receiver<ActorExit>);
 
+/// Reason of `CHILD_RESTART_FAILED` for every failure except the tenant's actor cap (whose own
+/// fixed text is used): the cause stays in the error log, never in an event a parent receives.
+pub(super) const REPLACEMENT_NOT_STARTED: &str = "the replacement could not be started";
+
+/// Reason of `CHILD_RESTART_FAILED` when a facet the child declares could not be attached.
+pub(super) const REPLACEMENT_FACET_FAILED: &str = "a facet of the child could not be attached";
+
+/// Fixed reason when the child's behavior class is no longer registered.
+pub(in crate::supervisor) const REPLACEMENT_CLASS_NOT_REGISTERED: &str =
+    "the behavior class of the child is not registered";
+
+/// A failed replacement: the error for the caller and the fixed reason for the event.
+struct ReplacementFailure {
+    error: SupervisorError,
+    reason: &'static str,
+}
+
+impl From<SupervisorError> for ReplacementFailure {
+    fn from(error: SupervisorError) -> Self {
+        Self { error, reason: REPLACEMENT_NOT_STARTED }
+    }
+}
+
 /// Longest a supervisor waits for the registry to finish tearing down a stopped instance
 /// (monitor DOWN delivery may reach a remote node). A stuck teardown must not hold the restart
 /// turn, and with it every other failure of the supervisor, indefinitely.
 const RETIRE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest one group restart spends stopping the old generation, however many members it has:
+/// a group of stuck teardowns must not hold the restart turn for members x `RETIRE_TIMEOUT`.
+pub(in crate::supervisor) const RETIRE_PHASE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What `restart_one` decided for a failed child, under the children lock.
 enum RestartPlan {
@@ -55,6 +82,12 @@ enum RestartPlan {
     },
 }
 
+/// What a graceful stop of a healthy sibling needs: its instance and its own stop budget.
+struct SiblingStop {
+    actor: Arc<RwLock<ActorInstance>>,
+    shutdown_timeout_ms: Option<u64>,
+}
+
 /// What a group restart decided for a sibling of the failed child, under the children lock.
 enum SiblingPlan {
     /// The sibling is gone.
@@ -63,12 +96,16 @@ enum SiblingPlan {
     Terminate {
         scope: RequestContext,
         old_handle: Option<tokio::task::AbortHandle>,
+        /// `None` for the failed child itself: its instance already crashed.
+        stop: Option<SiblingStop>,
     },
     /// Stop and start again, without charging any restart budget.
     Restart {
         spec: crate::ChildSpec,
         scope: RequestContext,
         old_handle: Option<tokio::task::AbortHandle>,
+        /// `None` for the failed child itself: its instance already crashed.
+        stop: Option<SiblingStop>,
     },
 }
 
@@ -154,6 +191,7 @@ impl Supervisor {
             spec,
             scope,
             old_handle,
+            stop: None,
         });
         let mut members = Vec::with_capacity(group.len());
         for id in group {
@@ -164,14 +202,22 @@ impl Supervisor {
             members.push((id, plan));
         }
 
-        // Stop everything first, in reverse start order.
+        // Stop everything first, in reverse start order, all within one shared deadline.
+        let phase_deadline = tokio::time::Instant::now() + RETIRE_PHASE_TIMEOUT;
         for (id, plan) in members.iter_mut().rev() {
             match plan {
                 SiblingPlan::Gone => {}
-                // The child stays listed without an instance until the caller reaps it.
-                SiblingPlan::Terminate { scope, old_handle }
-                | SiblingPlan::Restart { scope, old_handle, .. } => {
-                    self.retire_old_instance(id, scope, old_handle.take()).await;
+                // A restarted child stays listed without an instance until its replacement starts.
+                SiblingPlan::Restart { scope, old_handle, stop, .. } => {
+                    self.stop_member(id, scope, old_handle, stop, phase_deadline).await;
+                }
+                // Stopped for good: not listed afterwards, so it is not mistaken for a restart
+                // that failed (the reap marks the supervisor failed for those).
+                SiblingPlan::Terminate { scope, old_handle, stop } => {
+                    self.stop_member(id, scope, old_handle, stop, phase_deadline).await;
+                    self.children.write().await.shift_remove(id);
+                    self.unregister_child_relationship(scope, id).await;
+                    self.emit(SupervisorEventType::SupervisorEventChildStopped, id.to_string());
                 }
             }
         }
@@ -188,8 +234,92 @@ impl Supervisor {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Stops the old instance of a group member: through its actor when the plan has one, else by
+    /// retiring the task alone.
+    async fn stop_member(
+        &self,
+        id: &ActorId,
+        scope: &RequestContext,
+        old_handle: &mut Option<tokio::task::AbortHandle>,
+        stop: &Option<SiblingStop>,
+        phase_deadline: tokio::time::Instant,
+    ) {
+        match stop {
+            Some(stop) => {
+                self.stop_sibling(id, scope, old_handle.take(), stop, phase_deadline).await
+            }
+            None => self.retire_old_instance(id, scope, old_handle.take(), phase_deadline).await,
+        }
+    }
+
+    /// Starts again every child left without an instance by a failed replacement, in start
+    /// order. Each attempt is charged to the child's restart budget, like the first one; a
+    /// spent budget ends the retries with `MaxRestartsExceeded`. The caller holds the turn.
+    pub(super) async fn retry_unstarted_children(&self) -> Result<(), SupervisorError> {
+        let (max_restarts, within_seconds) = self.strategy.read().await.restart_budget();
+        let unstarted: Vec<ActorId> = self
+            .children
+            .read()
+            .await
+            .iter()
+            .filter(|(_, child)| child.handle.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut outcome = Ok(());
+        for id in unstarted {
+            let attempt = match self.plan_retry(&id, max_restarts, within_seconds).await {
+                RestartPlan::Skip => Ok(()),
+                RestartPlan::BudgetExceeded => {
+                    self.report_budget_exceeded(&id, max_restarts, within_seconds);
+                    Err(SupervisorError::MaxRestartsExceeded)
+                }
+                RestartPlan::Restart { spec, scope, .. } => {
+                    self.start_replacement(&id, spec, scope).await
+                }
+            };
+            // The budget running out outranks a start that merely failed again.
+            outcome = match (outcome, attempt) {
+                (Err(SupervisorError::MaxRestartsExceeded), _) => {
+                    Err(SupervisorError::MaxRestartsExceeded)
+                }
+                (_, Err(e @ SupervisorError::MaxRestartsExceeded)) => Err(e),
+                (first @ Err(_), _) => first,
+                (Ok(()), attempt) => attempt,
+            };
+        }
+        outcome
+    }
+
+    /// Charges a retry of the instance-less child `id` against its rolling budget.
+    async fn plan_retry(
+        &self,
+        id: &ActorId,
+        max_restarts: u32,
+        within_seconds: u64,
+    ) -> RestartPlan {
+        let mut children = self.children.write().await;
+        let Some(child) = children.get_mut(id).filter(|child| child.handle.is_none()) else {
+            return RestartPlan::Skip;
+        };
+        let now = tokio::time::Instant::now();
+        let window = Duration::from_secs(within_seconds);
+        child.restart_timestamps.retain(|&at| now.duration_since(at) < window);
+        if child.restart_timestamps.len() >= max_restarts as usize {
+            return RestartPlan::BudgetExceeded;
+        }
+        child.restart_timestamps.push(now);
+        let plan = RestartPlan::Restart {
+            spec: child.spec.clone(),
+            scope: child.scope.clone(),
+            old_handle: None,
+        };
+        drop(children);
+        self.stats.write().await.total_restarts += 1;
+        plan
+    }
+
     /// Reports an exhausted restart budget of `id`.
-    fn report_budget_exceeded(&self, id: &ActorId, max_restarts: u32, within_seconds: u64) {
+    pub(super) fn report_budget_exceeded(&self, id: &ActorId, max_restarts: u32, within_seconds: u64) {
         error!(
             supervisor_id = %self.id,
             child_id = %id,
@@ -197,6 +327,7 @@ impl Supervisor {
             within_seconds = within_seconds,
             "Max restarts exceeded for child"
         );
+        self.mark_failed();
         self.emit(
             SupervisorEventType::SupervisorEventMaxRestartsExceeded,
             id.to_string(),
@@ -212,8 +343,12 @@ impl Supervisor {
         };
         let scope = child.scope.clone();
         let old_handle = child.handle.take();
+        let stop = Some(SiblingStop {
+            actor: child.actor.clone(),
+            shutdown_timeout_ms: child.spec.shutdown_timeout_ms(),
+        });
         if child.spec.restart_policy() == ProtoRestartPolicy::RestartPolicyTemporary {
-            return SiblingPlan::Terminate { scope, old_handle };
+            return SiblingPlan::Terminate { scope, old_handle, stop };
         }
         let spec = child.spec.clone();
         drop(children);
@@ -222,7 +357,23 @@ impl Supervisor {
             spec,
             scope,
             old_handle,
+            stop,
         }
+    }
+
+    /// Restarts `id` on request through the path of a crash restart (fresh instance, spec
+    /// facets, registration, exit watch). The request is not a failure, so no budget is charged.
+    pub async fn restart_child(&self, id: &ActorId) -> Result<(), SupervisorError> {
+        let _turn = self.restart_turn.lock().await;
+        let (spec, scope, old_handle) = {
+            let mut children = self.children.write().await;
+            let child = children
+                .get_mut(id)
+                .ok_or_else(|| SupervisorError::ChildNotFound(id.clone()))?;
+            (child.spec.clone(), child.scope.clone(), child.handle.take())
+        };
+        self.stats.write().await.total_restarts += 1;
+        self.replace_child(id, spec, scope, old_handle).await
     }
 
     /// Stops the old instance, starts the replacement and reports the restart.
@@ -233,7 +384,8 @@ impl Supervisor {
         scope: RequestContext,
         old_handle: Option<tokio::task::AbortHandle>,
     ) -> Result<(), SupervisorError> {
-        self.retire_old_instance(id, &scope, old_handle).await;
+        let phase_deadline = tokio::time::Instant::now() + RETIRE_TIMEOUT;
+        self.retire_old_instance(id, &scope, old_handle, phase_deadline).await;
         self.start_replacement(id, spec, scope).await
     }
 
@@ -270,6 +422,45 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Records how long a failure held the restart turn: while it is held no other failure of
+    /// this supervisor is handled, so a long hold is the signal to size groups or timeouts.
+    pub(super) fn record_turn_hold(&self, held: Duration) {
+        let scope = self.scope();
+        metrics::histogram!("plexspaces_supervisor_restart_turn_seconds",
+            "tenant_id" => scope.tenant_id().to_string(),
+            "namespace" => scope.namespace().to_string()
+        )
+        .record(held.as_secs_f64());
+    }
+
+    /// Stops a healthy sibling through its own shutdown path (behavior and facet hooks, mailbox
+    /// drain) within its stop budget, as a supervisor shutdown does; it did not fail, so it is
+    /// not cut off. Bounded in total like [`Self::retire_old_instance`].
+    async fn stop_sibling(
+        &self,
+        id: &ActorId,
+        scope: &RequestContext,
+        old_handle: Option<tokio::task::AbortHandle>,
+        stop: &SiblingStop,
+        phase_deadline: tokio::time::Instant,
+    ) {
+        let now = tokio::time::Instant::now();
+        let deadline = (now + self.default_shutdown_timeout()).min(phase_deadline);
+        let graceful = self.stop_child(
+            id,
+            scope,
+            &stop.actor,
+            old_handle,
+            stop.shutdown_timeout_ms,
+            deadline,
+        );
+        let bound =
+            (now + self.default_shutdown_timeout() + RETIRE_TIMEOUT).min(phase_deadline);
+        if tokio::time::timeout_at(bound, graceful).await.is_err() {
+            warn!(supervisor_id = %self.id, child_id = %id, "Sibling stop timed out; restarting anyway");
+        }
+    }
+
     /// Stops the old instance if it is still running and waits for its teardown, so the
     /// replacement can register under the same id without the old watcher's cleanup (monitors,
     /// links, registry entries) touching it. A crashed instance was already torn down.
@@ -278,6 +469,7 @@ impl Supervisor {
         id: &ActorId,
         scope: &RequestContext,
         old_handle: Option<tokio::task::AbortHandle>,
+        phase_deadline: tokio::time::Instant,
     ) {
         let ticket = self
             .actor_registry
@@ -288,7 +480,8 @@ impl Supervisor {
         let teardown = self
             .actor_registry
             .complete_stop(scope, id, ticket, ExitReason::Shutdown);
-        if tokio::time::timeout(RETIRE_TIMEOUT, teardown).await.is_err() {
+        let bound = (tokio::time::Instant::now() + RETIRE_TIMEOUT).min(phase_deadline);
+        if tokio::time::timeout_at(bound, teardown).await.is_err() {
             warn!(
                 supervisor_id = %self.id,
                 child_id = %id,
@@ -374,23 +567,42 @@ impl Supervisor {
         spec: &crate::ChildSpec,
         scope: &RequestContext,
     ) -> Result<Replacement, SupervisorError> {
-        let result = self.try_build_replacement(spec, scope).await;
-        if result.is_err() {
-            self.stats.write().await.failed_restarts += 1;
+        match self.try_build_replacement(spec, scope).await {
+            Ok(replacement) => Ok(replacement),
+            Err(failure) => {
+                self.stats.write().await.failed_restarts += 1;
+                // One choke point, so no failure cause (start, init, cap) can leave a subscriber
+                // seeing a crash and then silence.
+                self.report_restart_failed(&spec.actor_id.to_string(), failure.reason);
+                Err(failure.error)
+            }
         }
-        result
+    }
+
+    /// Publishes that the replacement of `child_id` could not be started. The reason is a fixed
+    /// text: the error itself (runtime and storage messages) stays in the error log.
+    pub(super) fn report_restart_failed(&self, child_id: &str, reason: &'static str) {
+        self.publish(SupervisorEvent {
+            event_type: SupervisorEventType::SupervisorEventChildRestartFailed as i32,
+            actor_id: child_id.to_string(),
+            reason: reason.to_string(),
+            ..Default::default()
+        });
     }
 
     async fn try_build_replacement(
         &self,
         spec: &crate::ChildSpec,
         scope: &RequestContext,
-    ) -> Result<Replacement, SupervisorError> {
+    ) -> Result<Replacement, ReplacementFailure> {
         let mut new_actor = self.instantiate_for_restart(spec).await?;
-        self.restore_facets(&mut new_actor, spec).await;
+        self.attach_spec_facets(&mut new_actor, spec).await.map_err(|error| ReplacementFailure {
+            error,
+            reason: REPLACEMENT_FACET_FAILED,
+        })?;
 
         // Facets are attached, so their lifecycle hooks run during start().
-        let handle = new_actor.start().await.map_err(|e| {
+        let started = new_actor.start().await.map_err(|e| {
             error!(
                 supervisor_id = %self.id,
                 child_id = %spec.actor_id,
@@ -398,10 +610,30 @@ impl Supervisor {
                 "Failed to start actor during restart"
             );
             SupervisorError::RestartFailed(e.to_string())
-        })?;
-        new_actor
+        });
+        let handle = match started {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.detach_all_facets(&new_actor).await;
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = new_actor
             .register_started(&self.actor_registry, ActorVisibility::ActorVisibilityPublic)
-            .await;
+            .await
+        {
+            // A started actor with no registry entry: stop it and undo its facets.
+            handle.abort();
+            self.detach_all_facets(&new_actor).await;
+            return Err(ReplacementFailure {
+                // The cap's refusal text is fixed and says why; any other registry error may not.
+                reason: match &e {
+                    crate::ActorRegistryError::LimitReached(text) => text,
+                    _ => REPLACEMENT_NOT_STARTED,
+                },
+                error: SupervisorError::RestartFailed(e.to_string()),
+            });
+        }
         let abort_handle = handle.abort_handle();
         let exit = self
             .actor_registry
@@ -450,7 +682,9 @@ impl Supervisor {
                 let ticket = self
                     .actor_registry
                     .request_stop(scope, id, ExitReason::Shutdown);
-                let _ = orphan.stop().await;
+                // Bounded: a hung `terminate` must not hold the restart turn, and the abort
+                // below ends the task whatever the graceful stop did.
+                let _ = tokio::time::timeout(RETIRE_TIMEOUT, orphan.stop()).await;
                 orphan_handle.abort();
                 self.actor_registry
                     .complete_stop(scope, id, ticket, ExitReason::Shutdown)
@@ -465,7 +699,7 @@ impl Supervisor {
     async fn instantiate_for_restart(
         &self,
         spec: &crate::ChildSpec,
-    ) -> Result<ActorInstance, SupervisorError> {
+    ) -> Result<ActorInstance, ReplacementFailure> {
         let started = (spec.start_fn)().await.map_err(|e| {
             error!(
                 supervisor_id = %self.id,
@@ -473,62 +707,28 @@ impl Supervisor {
                 error = %e,
                 "Failed to create actor during restart"
             );
-            SupervisorError::RestartFailed(e.to_string())
+            match e {
+                // The cap's refusal text is fixed and says why; any other error may not.
+                crate::ActorError::LimitReached(text) => ReplacementFailure {
+                    reason: text,
+                    error: SupervisorError::ActorLimitReached(text),
+                },
+                crate::ActorError::ClassNotRegistered(class) => ReplacementFailure {
+                    reason: REPLACEMENT_CLASS_NOT_REGISTERED,
+                    error: SupervisorError::ActorClassNotRegistered(class),
+                },
+                other => SupervisorError::RestartFailed(other.to_string()).into(),
+            }
         })?;
         match started {
             StartedChild::Worker { actor, .. } => Ok(*actor),
             StartedChild::Supervisor { .. } => Err(SupervisorError::RestartFailed(
                 "Cannot restart actor as supervisor".to_string(),
-            )),
+            )
+            .into()),
         }
     }
 
-    /// Re-attaches the facets declared on the child spec to the replacement actor, before it
-    /// starts. A facet that fails to attach is logged and counted; the restart continues.
-    async fn restore_facets(&self, new_actor: &mut ActorInstance, spec: &crate::ChildSpec) {
-        if spec.proto.facets.is_empty() {
-            return;
-        }
-        let child_id = spec.actor_id.to_string();
-        let facets =
-            crate::create_facets_from_proto(&spec.proto.facets, &self.facet_registry).await;
-
-        let restore_start = std::time::Instant::now();
-        let mut restored_count = 0;
-        for facet in facets {
-            match new_actor.attach_facet(facet).await {
-                Ok(_) => restored_count += 1,
-                Err(e) => {
-                    warn!(
-                        supervisor_id = %self.id,
-                        child_id = %child_id,
-                        error = %e,
-                        "Failed to attach facet during restart (continuing with other facets)"
-                    );
-                    metrics::counter!("plexspaces_supervisor_facet_restore_errors_total",
-                        "tenant_id" => self.scope.tenant_id().to_string(),
-                        "namespace" => self.scope.namespace().to_string()
-                    )
-                    .increment(1);
-                }
-            }
-        }
-
-        let restore_duration = restore_start.elapsed();
-        metrics::counter!("plexspaces_supervisor_facets_restored_total",
-            "tenant_id" => self.scope.tenant_id().to_string(),
-            "namespace" => self.scope.namespace().to_string()
-        )
-        .increment(restored_count);
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            debug!(
-                child_id = %child_id,
-                restored_count = restored_count,
-                duration_ms = restore_duration.as_millis(),
-                "Restored facets from ChildSpec during restart"
-            );
-        }
-    }
 }
 
 /// Whether a transient child is restarted after exiting with `exit_reason`.

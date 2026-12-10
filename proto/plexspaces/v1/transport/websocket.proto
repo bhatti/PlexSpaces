@@ -56,7 +56,7 @@ import "buf/validate/validate.proto";
 import "plexspaces/v1/actors/actor_runtime.proto";
 import "plexspaces/v1/node/node.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/transport/websocket;plexspaces_ws_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/transport/websocket;plexspaces_ws_v1";
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.transport.ws.v1";
 

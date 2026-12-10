@@ -171,7 +171,8 @@ impl Application for EntityRecognitionApplication {
         Ok(())
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    /// Only forgets the actor ids and waits for nothing, so `_limit` has nothing to bound.
+    async fn stop(&mut self, _limit: std::time::Duration) -> Result<(), ApplicationError> {
         let ids = self.actor_ids.read().await.clone();
         for actor_id in &ids {
             info!(actor_id = %actor_id, "stopping actor");

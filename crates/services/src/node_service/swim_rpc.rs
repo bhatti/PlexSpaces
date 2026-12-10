@@ -16,14 +16,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with PlexSpaces. If not, see <https://www.gnu.org/licenses/>.
 
-//! SWIM protocol RPCs (`Ping`, `PingReq`, `SyncMembership`) as served by the node service.
+//! SWIM protocol RPCs (`Ping`, `PingReq`) as served by the node service.
 
 use tonic::{Request, Response, Status};
 use tracing::debug;
 
 use plexspaces_proto::node::v1::{
     NodeResourceHints, PingReqRequest, PingReqResponse, PingRequest, PingResponse,
-    SyncMembershipRequest, SyncMembershipResponse,
 };
 
 use super::service::NodeServiceImpl;
@@ -94,7 +93,7 @@ impl NodeServiceImpl {
         // `sysinfo` makes OS calls that take milliseconds: keep them off the async workers.
         let resources = tokio::task::spawn_blocking(local_resource_hints)
             .await
-            .map_err(|e| Status::internal(format!("resource sampling failed: {e}")))?;
+            .map_err(|e| crate::internal_failure::internal_failure("resource sampling", &e))?;
 
         // Design decision: `incarnation` and `updates` are reported as 0 / empty because this
         // node does not serve its SWIM state over RPC yet (the in-process SWIM engine is not
@@ -151,27 +150,6 @@ impl NodeServiceImpl {
             "SWIM indirect probes (PingReq) are not implemented",
         ))
     }
-
-    /// Membership exchange: not implemented yet, so it never reports updates as applied.
-    ///
-    /// Design decision: the earlier stub acknowledged `updates_applied = members.len()` while
-    /// merging nothing, so a peer believed its state had been absorbed. Real merging is
-    /// tracked in PROJECT_TRACKER.md.
-    pub(super) async fn sync_membership_rpc(
-        &self,
-        request: Request<SyncMembershipRequest>,
-    ) -> Result<Response<SyncMembershipResponse>, Status> {
-        let req = request.into_inner();
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            debug!(
-                source_node_id = %req.source_node_id,
-                "Rejected sync_membership: SWIM membership sync is not implemented"
-            );
-        }
-        Err(Status::unimplemented(
-            "SWIM membership sync (SyncMembership) is not implemented",
-        ))
-    }
 }
 
 #[cfg(test)]
@@ -206,17 +184,6 @@ mod tests {
             ..Default::default()
         });
         let status = service().ping_req_rpc(request).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::Unimplemented);
-    }
-
-    #[tokio::test]
-    async fn sync_membership_answers_unimplemented_instead_of_acknowledging_updates() {
-        let request = Request::new(SyncMembershipRequest {
-            source_node_id: "a".to_string(),
-            members: vec![Default::default(), Default::default()],
-            ..Default::default()
-        });
-        let status = service().sync_membership_rpc(request).await.unwrap_err();
         assert_eq!(status.code(), tonic::Code::Unimplemented);
     }
 

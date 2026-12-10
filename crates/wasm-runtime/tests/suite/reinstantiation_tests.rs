@@ -24,7 +24,7 @@ mod tests {
     async fn test_two_sequential_handle_calls_via_public_api() {
         let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
         let module = load_calculator(&runtime).await;
-        let instance = instantiate(&runtime, module, "test-sequential-1", false).await;
+        let instance = instantiate(&runtime, module, "test-sequential-1").await;
 
         assert_sum(&add(&instance, 10, 20).await, 10, 20);
         assert_sum(&add(&instance, 3, 4).await, 3, 4);
@@ -37,7 +37,7 @@ mod tests {
     async fn test_state_preserved_across_handle_calls() {
         let runtime = WasmRuntime::new().await.expect("Failed to create runtime");
         let module = load_calculator(&runtime).await;
-        let instance = instantiate(&runtime, module, "test-state-1", false).await;
+        let instance = instantiate(&runtime, module, "test-state-1").await;
 
         assert_sum(&add(&instance, 10, 20).await, 10, 20);
         assert_sum(&add(&instance, 3, 4).await, 3, 4);

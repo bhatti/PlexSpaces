@@ -22,7 +22,10 @@ async fn actor_registry_tell_local_actor_not_found_returns_error() {
 
     let registry = service_locator.actor_registry().await.unwrap();
     let result = registry.tell(&ctx, &target, message).await;
-    assert!(result.is_err(), "expected error for unknown local actor");
+    assert!(
+        matches!(&result, Err(plexspaces_actor::ActorRegistryError::ActorNotFound(id)) if *id == target.to_string()),
+        "expected ActorNotFound naming the target, got {result:?}"
+    );
 }
 
 #[tokio::test]

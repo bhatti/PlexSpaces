@@ -68,6 +68,8 @@ plexspaces-service-traits = { path = "../service-traits", optional = true }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"] }
 tempfile = { workspace = true }
 tokio-test = { workspace = true }
+# LocalStack reachability guards and AWS local env setup for the SQS backend tests
+plexspaces-test-utils = { workspace = true }
 metrics-util = { version = "0.17", default-features = false, features = ["debugging"] }
 
 [features]
@@ -80,11 +82,9 @@ sql-backend = ["sqlx", "dep:plexspaces-db"]
 sqlite-backend = ["sql-backend"]
 postgres-backend = ["sql-backend"]
 udp-backend = ["socket2"]
-# `plexspaces-common/test-helpers` provides TCP runtime checks for LocalStack (same pattern as DDB tests).
 sqs-backend = [
     "aws-sdk-sqs",
     "aws-config",
-    "plexspaces-common/test-helpers",
     "base64",
 ]
 process-group-backend = ["plexspaces-service-traits"]

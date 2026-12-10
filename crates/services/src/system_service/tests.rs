@@ -318,14 +318,14 @@ pub(crate) fn shutdown_recorder() -> Arc<RecordingShutdown> {
                         ..Default::default()
                     }))
                     .await
-                    .unwrap();
+                    .unwrap_err();
                 service
                     .create_backup(Request::new(CreateBackupRequest {
                         r#type: 12345,
                         ..Default::default()
                     }))
                     .await
-                    .unwrap();
+                    .unwrap_err();
                 let _ = service
                     .restore_backup(Request::new(RestoreBackupRequest {
                         backup_id: "caller-chosen-id".to_string(),

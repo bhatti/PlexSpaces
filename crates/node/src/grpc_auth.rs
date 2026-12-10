@@ -59,6 +59,7 @@
 //! With authentication disabled the layer does nothing.
 
 use std::collections::HashMap;
+use plexspaces_grpc_middleware::JwtClaimsExt as _;
 use std::sync::{Arc, OnceLock};
 
 use axum::{
@@ -74,10 +75,11 @@ use plexspaces_actor::{
     NODE_CALLER_HEADER, NODE_CALL_KIND_HEADER,
 };
 use plexspaces_common::{
-    validate_namespace_name, validate_tenant_name, RequestContextError, ADMIN_HEADER,
-    NAMESPACE_HEADER, NAMESPACE_WILDCARD, USER_ID_HEADER,
+    validate_namespace_name, validate_tenant_name, AuthDecision, CountedAuthFailure, GrpcKind,
+    RequestContextError,
+    ADMIN_HEADER, NAMESPACE_HEADER, NAMESPACE_WILDCARD, TENANT_HEADER, USER_ID_HEADER,
 };
-use plexspaces_grpc_middleware::jwt::{JwtClaims, IDENTITY_HEADERS};
+use plexspaces_grpc_middleware::jwt::{JwtClaims, RejectionKind, IDENTITY_HEADERS};
 use plexspaces_grpc_middleware::{peek_issuer, validate_node_token, JwtKeyPair, NODE_TOKEN_ISSUER};
 use plexspaces_services::user_service::ApiTokenRepository;
 use tonic::{Code, Status};
@@ -129,6 +131,38 @@ pub struct Policy {
     pub user: UserAccess,
     /// Access for peer nodes.
     pub node: NodeAccess,
+    /// Largest request body the layer lets through; more is refused before the service decodes it.
+    pub max_request_bytes: usize,
+}
+
+/// Request size of every method that carries no module.
+pub(crate) const DEFAULT_MAX_REQUEST_BYTES: usize = 5 * 1024 * 1024;
+
+/// Request size of the methods in [`MODULE_METHODS`]: the runtime's module limit plus 1 MiB for
+/// the rest of the request. Also the decode limit of the [`MODULE_SERVICES`].
+pub(crate) const MODULE_MAX_REQUEST_BYTES: usize =
+    plexspaces_wasm_runtime::runtime::MAX_MODULE_BYTES + 1024 * 1024;
+
+/// The services with a module-sized decode limit. tonic applies that limit to every method of a
+/// service, so each hosts module methods only.
+pub(crate) const MODULE_SERVICES: [&str; 2] = [
+    "plexspaces.application.v1.ApplicationDeployService",
+    "plexspaces.wasm.v1.WasmRuntimeService",
+];
+
+/// The methods that take a WASM module, all tenant-admin only.
+const MODULE_METHODS: [&str; 2] = [
+    "/plexspaces.application.v1.ApplicationDeployService/DeployApplication",
+    "/plexspaces.wasm.v1.WasmRuntimeService/DeployModule",
+];
+
+/// The decode limit to register the gRPC service `service` with.
+pub(crate) fn service_decode_limit(service: &str) -> usize {
+    if MODULE_SERVICES.contains(&service) {
+        MODULE_MAX_REQUEST_BYTES
+    } else {
+        DEFAULT_MAX_REQUEST_BYTES
+    }
 }
 
 use NodeAccess as N;
@@ -140,7 +174,7 @@ fn add(table: &mut HashMap<String, Policy>, service: &str, rows: &[Row]) {
     for (method, user, node) in rows {
         let previous = table.insert(
             format!("/{service}/{method}"),
-            Policy { user: *user, node: *node },
+            Policy { user: *user, node: *node, max_request_bytes: DEFAULT_MAX_REQUEST_BYTES },
         );
         debug_assert!(previous.is_none(), "duplicate policy for {service}/{method}");
     }
@@ -158,6 +192,11 @@ fn build_policy() -> HashMap<String, Policy> {
         let expected = table.len() + group.len();
         table.extend(group);
         debug_assert_eq!(table.len(), expected, "a service appears in two policy groups");
+    }
+    for path in MODULE_METHODS {
+        let policy = table.get_mut(path).unwrap_or_else(|| panic!("{path} is not classified"));
+        debug_assert_eq!(policy.user, U::TenantAdmin, "{path} takes a module: admin only");
+        policy.max_request_bytes = MODULE_MAX_REQUEST_BYTES;
     }
     table
 }
@@ -177,11 +216,16 @@ fn actor_policy() -> HashMap<String, Policy> {
         ("ListActors", U::Member, N::None),
         ("SendMessage", U::Member, N::Delegated),
         ("StreamMessages", U::Member, N::None),
-        ("DeleteActor", U::Member, N::None),
+        // Delegated: a failed shard-group create stops the shards it placed on other nodes.
+        ("DeleteActor", U::Member, N::Delegated),
         ("MonitorActor", U::Member, N::Delegated),
         ("DemonitorActor", U::Member, N::Delegated),
         ("LinkActor", U::Member, N::Delegated),
         ("UnlinkActor", U::Member, N::Delegated),
+        // The peer halves act in the caller's tenant (the handler refuses an empty one), so only
+        // a delegated node call reaches them, never a user token.
+        ("PeerLinkActor", U::SystemOnly, N::Delegated),
+        ("PeerUnlinkActor", U::SystemOnly, N::Delegated),
         ("NotifyActorDown", U::SystemOnly, N::None),
         ("CheckActorExists", U::Member, N::None),
         ("GetActorStates", U::Member, N::Delegated),
@@ -212,7 +256,8 @@ fn workload_policy() -> HashMap<String, Policy> {
         ("Take", U::Member, N::None),
         ("Count", U::Member, N::Delegated),
         ("Exists", U::Member, N::None),
-        ("Clear", U::Member, N::None),
+        // Bulk destructive (deletes every tuple of the scoped space): a tenant admin only.
+        ("Clear", U::TenantAdmin, N::None),
         ("GetStats", U::Member, N::None),
         ("RenewLease", U::Member, N::None),
         ("Subscribe", U::Member, N::None),
@@ -235,6 +280,20 @@ fn workload_policy() -> HashMap<String, Policy> {
         ("Increment", U::Member, N::None),
         ("Decrement", U::Member, N::None),
     ]);
+    // Using a pool is member work; creating, resizing or deleting one spends the tenant's
+    // worker quota, so it needs an admin.
+    add(&mut t, "plexspaces.pool.v1.PoolService", &[
+        ("CreatePool", U::TenantAdmin, N::None),
+        ("Checkout", U::Member, N::None),
+        ("Checkin", U::Member, N::None),
+        ("GetStats", U::Member, N::None),
+        ("Scale", U::TenantAdmin, N::None),
+        ("PauseScaling", U::TenantAdmin, N::None),
+        ("ResumeScaling", U::TenantAdmin, N::None),
+        ("Drain", U::TenantAdmin, N::None),
+        ("DeletePool", U::TenantAdmin, N::None),
+        ("StreamMetrics", U::Member, N::None),
+    ]);
     add(&mut t, "plexspaces.scheduling.v1.SchedulingService", &[
         ("ScheduleActor", U::Member, N::None),
         // Cluster capacity is node topology, not tenant data: the handlers read it in the
@@ -245,11 +304,13 @@ fn workload_policy() -> HashMap<String, Policy> {
         ("GetSchedulingStatus", U::TenantAdmin, N::None),
     ]);
     add(&mut t, "plexspaces.wasm.v1.WasmRuntimeService", &[
-        // Deploying code runs it on the node.
+        // Deploying code runs it on the node; the module is inert without an application grant.
         ("DeployModule", U::TenantAdmin, N::None),
     ]);
-    add(&mut t, "plexspaces.application.v1.ApplicationService", &[
+    add(&mut t, "plexspaces.application.v1.ApplicationDeployService", &[
         ("DeployApplication", U::TenantAdmin, N::None),
+    ]);
+    add(&mut t, "plexspaces.application.v1.ApplicationService", &[
         ("UndeployApplication", U::TenantAdmin, N::None),
         ("ListApplications", U::Member, N::None),
         ("GetApplicationStatus", U::Member, N::InternalOrDelegated),
@@ -318,7 +379,6 @@ fn cluster_policy() -> HashMap<String, Policy> {
         // Membership between nodes.
         ("Ping", U::SystemOnly, N::Internal),
         ("PingReq", U::SystemOnly, N::Internal),
-        ("SyncMembership", U::SystemOnly, N::Internal),
         ("SendHeartbeat", U::SystemOnly, N::Internal),
         ("GetMetrics", U::SystemOnly, N::Internal),
         // Control plane: changing which nodes this node talks to is an operator action.
@@ -430,6 +490,12 @@ pub fn policy_for(path: &str) -> Option<Policy> {
     table().get(path).copied()
 }
 
+/// Whether `path` needs no credential (the liveness check): the layers that act on a verified
+/// caller, such as the per-tenant rate limit, have no caller to act on.
+pub(crate) fn is_public(path: &str) -> bool {
+    policy_for(path).is_some_and(|policy| policy.user == UserAccess::Public)
+}
+
 /// Every classified method path.
 pub fn classified_paths() -> impl Iterator<Item = &'static str> {
     table().keys().map(String::as_str)
@@ -469,18 +535,52 @@ pub struct GrpcAuthState {
     pub clock: Arc<dyn plexspaces_common::Clock>,
 }
 
-/// The classified methods whose response is a stream (`returns (stream ...)` in the protos);
-/// only these outlive the request that authorized them, so only these are cut off at the
-/// credential's expiry.
-const STREAMING_RESPONSE_METHODS: [&str; 4] = [
-    "/grpc.health.v1.Health/Watch",
-    "/plexspaces.actor.v1.ActorService/StreamMessages",
-    "/plexspaces.node.v1.NodeService/StreamConnectedNodes",
-    "/plexspaces.storage.v1.BlobService/DownloadBlob",
+/// A classified method that streams, and in which directions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamingMethod {
+    /// The method path, `/package.Service/Method`.
+    pub(crate) path: &'static str,
+    /// The request is a stream (`rpc M(stream ...)` in the protos).
+    pub(crate) client: bool,
+    /// The response is a stream (`returns (stream ...)`).
+    pub(crate) server: bool,
+}
+
+/// The classified methods that stream (`stream` in the protos). One list serves both uses:
+/// a response stream outlives the request that authorized it, so only these are cut off at the
+/// credential's expiry, and only these have their messages counted by the metrics layer.
+/// A test checks it against the proto descriptors so it cannot drift.
+const STREAMING_METHODS: [StreamingMethod; 5] = [
+    StreamingMethod { path: "/grpc.health.v1.Health/Watch", client: false, server: true },
+    StreamingMethod {
+        path: "/plexspaces.actor.v1.ActorService/StreamMessages",
+        client: true,
+        server: true,
+    },
+    StreamingMethod {
+        path: "/plexspaces.node.v1.NodeService/StreamConnectedNodes",
+        client: false,
+        server: true,
+    },
+    StreamingMethod {
+        path: "/plexspaces.pool.v1.PoolService/StreamMetrics",
+        client: false,
+        server: true,
+    },
+    StreamingMethod {
+        path: "/plexspaces.storage.v1.BlobService/DownloadBlob",
+        client: false,
+        server: true,
+    },
 ];
 
+/// The classified methods that stream, in either direction.
+pub(crate) fn streaming_methods() -> impl Iterator<Item = StreamingMethod> {
+    STREAMING_METHODS.into_iter()
+}
+
 fn is_streaming_response(path: &str) -> bool {
-    STREAMING_RESPONSE_METHODS.contains(&path)
+    STREAMING_METHODS.iter().any(|method| method.server && method.path == path)
 }
 
 /// Wraps every route of `grpc_routes` in the authentication layer.
@@ -496,6 +596,9 @@ pub fn guard_grpc_routes(grpc_routes: Router, state: GrpcAuthState) -> Router {
 pub(crate) enum Rejection {
     Unavailable,
     Unauthenticated,
+    /// A bad-signature, bad-format or revoked token: refused like `Unauthenticated` and counted
+    /// by the failed-auth limiter.
+    BadCredential,
     HeaderTooLarge,
     MethodUnlisted,
     UserClassDenied,
@@ -510,7 +613,7 @@ impl Rejection {
     fn reason(self) -> &'static str {
         match self {
             Rejection::Unavailable => "auth_unavailable",
-            Rejection::Unauthenticated => "unauthenticated",
+            Rejection::Unauthenticated | Rejection::BadCredential => "unauthenticated",
             Rejection::HeaderTooLarge => "header_too_large",
             Rejection::MethodUnlisted => "method_unlisted",
             Rejection::UserClassDenied => "user_class_denied",
@@ -522,12 +625,18 @@ impl Rejection {
         }
     }
 
+    /// Whether the refusal counts toward the failed-auth limiter (docs/security.md,
+    /// "Failed-auth limiter").
+    fn counts_against_limiter(self) -> bool {
+        matches!(self, Rejection::BadCredential)
+    }
+
     fn status(self, detail: &str) -> Status {
         match self {
             Rejection::Unavailable => Status::unavailable(detail),
-            Rejection::Unauthenticated | Rejection::HeaderTooLarge => {
-                Status::unauthenticated(detail)
-            }
+            Rejection::Unauthenticated
+            | Rejection::BadCredential
+            | Rejection::HeaderTooLarge => Status::unauthenticated(detail),
             Rejection::NodeCallKindInvalid
             | Rejection::NodeTenantInvalid
             | Rejection::ScopeNameInvalid => Status::invalid_argument(detail),
@@ -561,17 +670,21 @@ async fn grpc_auth_middleware(
     // authenticated path (user, delegated, internal and public methods) alike; services read the
     // marker, and a request without it skipped the layer.
     req.extensions_mut().insert(AuthLayerApplied::new(!state.auth_disabled));
+    let path = req.uri().path().to_string();
+    let mut req = limit_request_body(req, &path);
     if state.auth_disabled {
+        AuthDecision::report(req.extensions(), false);
         return next.run(req).await;
     }
-    let path = req.uri().path().to_string();
-    let grpc_web = req
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.starts_with("application/grpc-web"));
+    let grpc_web = is_grpc_web(req.headers());
 
-    match admit(&state, &path, req.headers_mut()).await {
+    let decision = admit(&state, &path, req.headers_mut()).await;
+    // The limiter's open-request slot is released here, not when the response ends.
+    AuthDecision::report(
+        req.extensions(),
+        decision.as_ref().err().is_some_and(|(rejection, _)| rejection.counts_against_limiter()),
+    );
+    match decision {
         Ok(authenticated) => {
             let mut stream_expires_at = None;
             if let Some(Authenticated { claims, node_call }) = authenticated {
@@ -595,9 +708,34 @@ async fn grpc_auth_middleware(
         Err((rejection, detail)) => {
             metrics::counter!("plexspaces_grpc_auth_rejections_total", "reason" => rejection.reason())
                 .increment(1);
-            rejection_response(rejection.status(&detail), grpc_web)
+            let mut response = rejection_response(rejection.status(&detail), grpc_web);
+            if rejection.counts_against_limiter() {
+                response.extensions_mut().insert(CountedAuthFailure);
+            }
+            response
         }
     }
+}
+
+/// Caps each request message at the method's `max_request_bytes`: a message over it ends the
+/// read with RESOURCE_EXHAUSTED, which tonic hands back as the call's status. Applied before the
+/// caller is admitted, so an unauthenticated caller makes the node buffer at most one message of
+/// the method's size at a time. gRPC-Web, a single message, is capped as a whole body.
+fn limit_request_body(req: Request, path: &str) -> Request {
+    use crate::grpc_request_limit::{limit_each_message, limit_whole_body, web_text_limit};
+    let limit = policy_for(path).map_or(DEFAULT_MAX_REQUEST_BYTES, |policy| policy.max_request_bytes);
+    let (parts, body) = req.into_parts();
+    let body = match GrpcKind::of_headers(&parts.headers) {
+        Some(GrpcKind::Grpc) => limit_each_message(body, limit),
+        Some(GrpcKind::WebText) => limit_whole_body(body, web_text_limit(limit)),
+        Some(GrpcKind::Web) | None => limit_whole_body(body, limit),
+    };
+    Request::from_parts(parts, body)
+}
+
+/// Whether the request is a gRPC-Web call (browsers), which has no trailers frame to read.
+pub(crate) fn is_grpc_web(headers: &HeaderMap) -> bool {
+    plexspaces_common::GrpcKind::of_headers(headers).is_some_and(|kind| kind.is_web())
 }
 
 /// Decides whether the request for `path` is admitted: `Ok(None)` for a public method (identity
@@ -673,7 +811,12 @@ fn authenticate_node_token(
     ))?;
     let claims = validate_node_token(key, token).map_err(|e| {
         tracing::debug!(path = %path, error = %e, "node token rejected");
-        (Rejection::Unauthenticated, "invalid node token".to_string())
+        let rejection = if e.kind() == RejectionKind::BadToken {
+            Rejection::BadCredential
+        } else {
+            Rejection::Unauthenticated
+        };
+        (rejection, "invalid node token".to_string())
     })?;
     let kind = accept_node_call(path, policy, &claims, headers)?;
     metrics::counter!("plexspaces_grpc_auth_accepted_total", "caller" => "node").increment(1);
@@ -700,6 +843,8 @@ async fn authenticate_user(
     .map_err(|failure| {
         let rejection = if failure.status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
             Rejection::Unavailable
+        } else if failure.counts_against_limiter {
+            Rejection::BadCredential
         } else {
             Rejection::Unauthenticated
         };
@@ -745,15 +890,8 @@ fn validate_namespace_header(headers: &HeaderMap) -> Result<(), Denied> {
     Ok(())
 }
 
-/// Refuses a request whose `x-namespace` the token does not reach.
-///
-/// Decision: tier 1 of the namespace check. The layer decides from the token and the name alone
-/// (`JwtClaims::allows_namespace`), before any handler runs, so a refusal is identical for an
-/// existing and a missing resource and the message never lists the allowed set. An absent or
-/// empty header names no namespace and passes: methods that name none are checked by the
-/// services (`authorize_namespace`), and namespaces that arrive through a label, body field or
-/// actor id are checked when the request context is built. Rejected alternative: per-handler
-/// checks only, where one forgotten handler is an open door.
+/// Refuses a request whose `x-namespace` the token does not reach (tier 1, docs/security.md,
+/// "Namespace authorization"); an absent or empty header names none and passes to the services.
 /// Call after [`validate_namespace_header`], so the header is single-valued text.
 fn authorize_namespace_header(headers: &HeaderMap, claims: &JwtClaims) -> Result<(), Denied> {
     let namespace = headers.get(NAMESPACE_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -829,13 +967,9 @@ fn accept_node_call(
             headers.remove(plexspaces_common::ROLES_HEADER);
             headers.remove(plexspaces_common::GROUPS_HEADER);
             headers.remove(NODE_CALLER_HEADER);
-            // Trust model: the origin node authorized the client, and the end user's claims are
-            // not forwarded, so the grant is the wildcard. The tenant is the one the calling node
-            // states in `x-tenant-id` (validated above), not one bound by the node token: any
-            // node holding the cluster key may act in any tenant and namespace through this
-            // stamp. Stamped here, after the forged value is replaced, because services that read
-            // metadata only cannot see the `AuthenticatedNodeCall` proof. Rejected alternative:
-            // every such service reading the extension.
+            // The origin node authorized the client and forwards no claims, so the grant is the
+            // wildcard, stamped here for services that cannot see the node-call proof
+            // (docs/security.md, "Trust model").
             headers.insert(ALLOWED_NAMESPACES_HEADER, HeaderValue::from_static(NAMESPACE_WILDCARD));
         }
     }
@@ -851,26 +985,36 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderVal
     values.next().is_none().then_some(first)
 }
 
-fn strip_identity_headers(headers: &mut HeaderMap) {
+/// Removes every identity header and the call-kind header: the one list of headers a client can
+/// never be allowed to set (docs/security.md, "HTTP gateway").
+pub(crate) fn strip_identity_headers(headers: &mut HeaderMap) {
     for name in IDENTITY_HEADERS {
         headers.remove(name);
     }
     headers.remove(NODE_CALL_KIND_HEADER);
 }
 
-/// A gRPC "trailers-only" error response. gRPC-Web callers also get the matching HTTP status
-/// for an authentication or authorization refusal, because browsers surface it before the gRPC
-/// trailers; the status comes from the one shared table
-/// ([`plexspaces_grpc_middleware::http_status::http_status_of_code`]).
-///
-/// Decision: only the two refusal codes change the HTTP status; every other rejection keeps
-/// HTTP 200 with the `grpc-status` header, which is what existing gRPC-Web clients read.
-/// Rejected alternative: the full table for every code (a gRPC-Web client would then see a
-/// transport error instead of the gRPC status for a malformed request).
-fn rejection_response(status: Status, grpc_web: bool) -> Response {
+/// The identity headers authentication-off keeps: the tenant and user a caller declares for
+/// itself, which scope its own requests.
+const SELF_DECLARED_HEADERS: [&str; 2] = [TENANT_HEADER, USER_ID_HEADER];
+
+/// With authentication off, removes every privilege header (derived from [`IDENTITY_HEADERS`], so
+/// a new one is stripped by default) and keeps [`SELF_DECLARED_HEADERS`]
+/// (docs/security.md, "HTTP gateway").
+pub(crate) fn strip_privileged_headers(headers: &mut HeaderMap) {
+    for name in IDENTITY_HEADERS.iter().filter(|name| !SELF_DECLARED_HEADERS.contains(name)) {
+        headers.remove(*name);
+    }
+    headers.remove(NODE_CALL_KIND_HEADER);
+}
+
+/// A gRPC "trailers-only" error response. Only an authentication or authorization refusal also
+/// changes the HTTP status of a gRPC-Web call (browsers surface it before the trailers); every
+/// other rejection keeps HTTP 200 with `grpc-status`, which gRPC-Web clients read.
+pub(crate) fn rejection_response(status: Status, grpc_web: bool) -> Response {
     let http_status = matches!(status.code(), Code::Unauthenticated | Code::PermissionDenied)
         .then(|| plexspaces_grpc_middleware::http_status::http_status_of_code(status.code()));
-    let mut response = status.into_http().map(Body::new);
+    let mut response = status.into_http::<Body>();
     if let (true, Some(code)) = (grpc_web, http_status) {
         *response.status_mut() = code;
     }
@@ -880,6 +1024,176 @@ fn rejection_response(status: Status, grpc_web: bool) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_admin_only_module_methods_take_a_module_sized_request() {
+        for path in classified_paths() {
+            let policy = policy_for(path).expect("a classified path has a policy");
+            let carries_module = MODULE_METHODS.contains(&path);
+            assert_eq!(policy.max_request_bytes == MODULE_MAX_REQUEST_BYTES, carries_module, "{path}");
+            if carries_module {
+                assert_eq!(policy.user, UserAccess::TenantAdmin, "{path}");
+            } else {
+                assert_eq!(policy.max_request_bytes, DEFAULT_MAX_REQUEST_BYTES, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_service_with_a_module_sized_decode_limit_hosts_only_module_methods() {
+        for path in classified_paths() {
+            let service = path.strip_prefix('/').unwrap().split('/').next().unwrap();
+            assert_eq!(
+                MODULE_SERVICES.contains(&service),
+                MODULE_METHODS.contains(&path),
+                "{path}"
+            );
+        }
+        for path in MODULE_METHODS {
+            let service = path.strip_prefix('/').unwrap().split('/').next().unwrap();
+            assert!(MODULE_SERVICES.contains(&service), "{path}");
+        }
+        for service in MODULE_SERVICES {
+            assert!(ensure_services_classified(&[service]).is_ok(), "{service}");
+        }
+    }
+
+    #[test]
+    fn registration_limits_follow_the_module_services() {
+        for service in MODULE_SERVICES {
+            assert_eq!(service_decode_limit(service), MODULE_MAX_REQUEST_BYTES, "{service}");
+        }
+        assert_eq!(
+            service_decode_limit("plexspaces.application.v1.ApplicationService"),
+            DEFAULT_MAX_REQUEST_BYTES
+        );
+        assert_eq!(DEFAULT_MAX_REQUEST_BYTES, 5 * 1024 * 1024);
+    }
+
+    /// The methods whose cap the size tests exercise, with the method's limit.
+    const CAPPED: [(&str, usize); 2] = [
+        (MODULE_METHODS[0], MODULE_MAX_REQUEST_BYTES),
+        ("/plexspaces.actor.v1.ActorService/SendMessage", DEFAULT_MAX_REQUEST_BYTES),
+    ];
+
+    /// A gRPC message: uncompressed flag, big-endian length, `payload` bytes of body.
+    fn grpc_message(declared: usize, payload: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8];
+        bytes.extend_from_slice(&u32::try_from(declared).unwrap().to_be_bytes());
+        bytes.resize(5 + payload, 0);
+        bytes
+    }
+
+    /// The request body after the layer's cap, for a call of `content_type` to `path` whose
+    /// body arrives as `chunks`.
+    fn capped_body(content_type: &str, path: &str, chunks: Vec<Vec<u8>>) -> Body {
+        let body = Body::from_stream(futures::stream::iter(
+            chunks.into_iter().map(Ok::<_, std::io::Error>),
+        ));
+        let request = HttpRequest::post(path)
+            .header("content-type", content_type)
+            .body(body)
+            .unwrap();
+        limit_request_body(request, path).into_body()
+    }
+
+    use crate::grpc_request_limit::test_support::read_body;
+
+    /// The cap is applied to the body before any service decodes it (tonic only bounds a
+    /// message after the layers ran), per message for native gRPC: a stream of messages that
+    /// each fit passes however long it is.
+    #[tokio::test]
+    async fn a_native_grpc_stream_of_messages_within_the_limit_passes_whatever_its_length() {
+        for (path, limit) in CAPPED {
+            let message = 64 * 1024;
+            let chunks = (0..limit / message + 2).map(|_| grpc_message(message, message)).collect();
+            let read = read_body(capped_body("application/grpc", path, chunks)).await;
+            assert!(read.unwrap() > limit, "{path}: more than the limit in total");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_native_grpc_message_over_the_limit_is_refused_and_one_at_it_passes() {
+        for (path, limit) in CAPPED {
+            for content_type in ["application/grpc", "application/grpc+proto"] {
+                let at = vec![grpc_message(limit, limit)];
+                let read = read_body(capped_body(content_type, path, at)).await;
+                assert_eq!(read.unwrap(), 5 + limit, "{path} at the limit");
+                let over = vec![grpc_message(limit + 1, 0)];
+                let refused = read_body(capped_body(content_type, path, over)).await;
+                assert_eq!(refused.unwrap_err().code(), Code::ResourceExhausted, "{path} over");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_error_that_is_not_the_limit_is_not_reported_as_too_large() {
+        for content_type in ["application/grpc", "application/grpc-web", "application/grpc-web-text"] {
+            let path = CAPPED[1].0;
+            let broken = Body::from_stream(futures::stream::iter(vec![Err::<Vec<u8>, _>(
+                Status::cancelled("client reset"),
+            )]));
+            let request = HttpRequest::post(path)
+                .header("content-type", content_type)
+                .body(broken)
+                .unwrap();
+            let read = read_body(limit_request_body(request, path).into_body()).await;
+            assert_eq!(read.unwrap_err().code(), Code::Cancelled, "{content_type}");
+        }
+    }
+
+    /// gRPC-Web has no client streaming: the whole body is capped, the base64 text flavour at
+    /// the encoded size of the limit.
+    #[tokio::test]
+    async fn a_grpc_web_body_is_capped_whole_and_the_text_flavour_at_its_encoded_size() {
+        use crate::grpc_request_limit::web_text_limit;
+        for (path, limit) in CAPPED {
+            for (content_type, cap) in [
+                ("application/grpc-web", limit),
+                ("application/grpc-web+proto", limit),
+                ("application/grpc-web-text", web_text_limit(limit)),
+            ] {
+                let at = read_body(capped_body(content_type, path, vec![vec![0; cap]])).await;
+                assert_eq!(at.unwrap(), cap, "{path} {content_type} at the cap");
+                let over = read_body(capped_body(content_type, path, vec![vec![0; cap + 1]])).await;
+                assert_eq!(over.unwrap_err().code(), Code::ResourceExhausted, "{path} {content_type}");
+            }
+        }
+    }
+
+    /// A native stream over a real tonic service behind the layer: the oversized message ends
+    /// the call with RESOURCE_EXHAUSTED (not INTERNAL or UNKNOWN), with authentication on, for
+    /// a public method without a token and for a member method with one.
+    #[tokio::test]
+    async fn a_message_over_the_limit_ends_a_real_call_resource_exhausted() {
+        let key = key();
+        let (_reporter, health) = tonic_health::server::health_reporter();
+        let app = guard_grpc_routes(
+            tonic::service::Routes::new(health).into_axum_router(),
+            GrpcAuthState {
+                auth_disabled: false,
+                jwt_key_pair: Some(key.clone()),
+                token_repo: None,
+                clock: Arc::new(plexspaces_common::SystemClock),
+            },
+        );
+        let token = bearer(&user_token_for(&key, "tenant-a", false));
+        for (path, authorization) in [
+            ("/grpc.health.v1.Health/Check", None),
+            ("/grpc.health.v1.Health/Watch", Some(token.as_str())),
+        ] {
+            let mut request = HttpRequest::post(path).header("content-type", "application/grpc");
+            if let Some(authorization) = authorization {
+                request = request.header("authorization", authorization);
+            }
+            let body = Body::from(grpc_message(DEFAULT_MAX_REQUEST_BYTES + 1, 0));
+            let response = app.clone().oneshot(request.body(body).unwrap()).await.unwrap();
+            let status = Status::from_header_map(response.headers())
+                .unwrap_or_else(|| panic!("{path}: no grpc-status in the response headers"));
+            assert_eq!(status.code(), Code::ResourceExhausted, "{path}");
+        }
+    }
+
     use axum::http::{Request as HttpRequest, StatusCode};
     use plexspaces_actor::NodeTokenSource;
     use plexspaces_actor::RequestContextExt;
@@ -887,6 +1201,34 @@ mod tests {
     use plexspaces_grpc_middleware::jwt::sign_jwt_with_keypair;
     use plexspaces_grpc_middleware::NodeTokenMinter;
     use tower::ServiceExt;
+
+    fn headers_of_every_identity_name() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for name in IDENTITY_HEADERS {
+            headers.insert(name, HeaderValue::from_static("forged"));
+        }
+        headers.insert(NODE_CALL_KIND_HEADER, HeaderValue::from_static("internal"));
+        headers.insert("x-request-id", HeaderValue::from_static("keep"));
+        headers
+    }
+
+    #[test]
+    fn stripping_removes_every_identity_header_and_the_call_kind() {
+        let mut headers = headers_of_every_identity_name();
+        strip_identity_headers(&mut headers);
+        assert_eq!(headers.len(), 1, "only the unrelated header stays");
+        assert!(headers.contains_key("x-request-id"));
+    }
+
+    #[test]
+    fn stripping_privileged_headers_keeps_only_what_a_caller_declares_for_itself() {
+        let mut headers = headers_of_every_identity_name();
+        strip_privileged_headers(&mut headers);
+        assert!(headers.contains_key(TENANT_HEADER) && headers.contains_key(USER_ID_HEADER));
+        assert!(headers.contains_key("x-request-id"));
+        assert!(!headers.contains_key(NODE_CALL_KIND_HEADER));
+        assert_eq!(headers.len(), 3, "tenant, user and the unrelated header: {headers:?}");
+    }
 
     const PING: &str = "/plexspaces.node.v1.NodeService/Ping";
     const SEND: &str = "/plexspaces.actor.v1.ActorService/SendMessage";
@@ -1080,6 +1422,131 @@ mod tests {
             .unwrap();
         let reply = call(&app, PING, &[("authorization", &bearer(&expired)), ("x-plexspaces-call-kind", "internal")]).await;
         assert_eq!(reply.grpc_status, code(Code::Unauthenticated));
+    }
+
+    /// Whether the refusal of `path` with `headers` is marked to count toward the failed-auth
+    /// limiter, and its gRPC status.
+    async fn counted(app: &Router, path: &str, headers: &[(&str, &str)]) -> (bool, Option<String>) {
+        let mut req = HttpRequest::post(path).header("content-type", "application/grpc");
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let response = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.headers().get("grpc-status").map(|v| v.to_str().unwrap().to_string());
+        (response.extensions().get::<CountedAuthFailure>().is_some(), status)
+    }
+
+    #[tokio::test]
+    async fn only_bad_signature_and_bad_format_tokens_are_marked_to_count() {
+        let key = key();
+        let app = app(&key, false);
+        let foreign = user_token_for(&JwtKeyPair::generate_es256().unwrap(), "t1", false);
+        for token in ["garbage".to_string(), foreign] {
+            let (marked, status) = counted(&app, SEND, &[("authorization", &bearer(&token))]).await;
+            assert!(marked, "{token}");
+            assert_eq!(status, code(Code::Unauthenticated));
+        }
+        let long_ago = plexspaces_common::ManualClock::at(
+            plexspaces_common::SystemClock.now_ms() - 7_200_000,
+        );
+        let expired_node = NodeTokenMinter::with_clock(key.clone(), "n1", 120, Arc::new(long_ago))
+            .bearer_token()
+            .unwrap();
+        let forged_node = NodeTokenMinter::new(JwtKeyPair::generate_es256().unwrap().into(), "n1")
+            .bearer_token()
+            .unwrap();
+        let expired_user = expired_user_token(&key);
+        for (token, marked) in [(expired_node, false), (forged_node, true), (expired_user, false)] {
+            let headers = [("authorization", &*bearer(&token)), ("x-plexspaces-call-kind", "internal")];
+            let (actual, status) = counted(&app, PING, &headers).await;
+            assert_eq!(actual, marked);
+            assert_eq!(status, code(Code::Unauthenticated));
+        }
+        // No credential, an oversized header and a refused role are not guesses.
+        assert!(!counted(&app, SEND, &[]).await.0);
+        assert!(!counted(&app, SEND, &[("authorization", &"a".repeat(MAX_AUTHORIZATION_BYTES + 1))]).await.0);
+        let member = bearer(&user_token_for(&key, "t1", false));
+        let (denied, status) = counted(&app, LIST_USERS, &[("authorization", &member)]).await;
+        assert!(!denied);
+        assert_eq!(status, code(Code::PermissionDenied));
+    }
+
+    /// The status of a call from `203.0.113.9` through the layer behind the real limiter, and its
+    /// `retry-after`.
+    async fn limited_call(
+        app: &Router,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (Option<String>, Option<String>) {
+        let mut req = HttpRequest::post(path).header("content-type", "application/grpc");
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let mut req = req.body(Body::empty()).unwrap();
+        let peer: std::net::SocketAddr = "203.0.113.9:4000".parse().unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+        let response = app.clone().oneshot(req).await.unwrap();
+        let header = |name: &str| {
+            response.headers().get(name).map(|value| value.to_str().unwrap().to_string())
+        };
+        (header("grpc-status"), header("retry-after"))
+    }
+
+    fn behind_the_limiter(key: &Arc<JwtKeyPair>) -> Router {
+        let guard = crate::failed_auth_limiter::FailedAuthGuard::new(
+            Arc::new(plexspaces_common::ManualClock::new()),
+            plexspaces_common::TrustedProxies::default(),
+        );
+        crate::failed_auth_limiter::limit_failed_auth(app(key, false), &guard)
+    }
+
+    #[tokio::test]
+    async fn bad_user_tokens_reach_the_limiter_through_the_marker_and_block_the_peer() {
+        let key = key();
+        let app = behind_the_limiter(&key);
+        for _ in 0..crate::failed_auth_limiter::FAILED_AUTH_MAX {
+            let (status, _) =
+                limited_call(&app, SEND, &[("authorization", &bearer("garbage"))]).await;
+            assert_eq!(status, code(Code::Unauthenticated));
+        }
+        // A valid token is refused too: the answer comes before it is read.
+        let valid = bearer(&user_token_for(&key, "t1", false));
+        let (status, retry_after) = limited_call(&app, SEND, &[("authorization", &valid)]).await;
+        assert_eq!(status, code(Code::ResourceExhausted));
+        assert_eq!(retry_after.as_deref(), Some("60"));
+    }
+
+    /// A peer node whose key differs (a rotation in progress) is counted like any bad token.
+    #[tokio::test]
+    async fn a_node_token_signed_with_another_key_counts_and_blocks_that_address() {
+        let key = key();
+        let app = behind_the_limiter(&key);
+        let forged = NodeTokenMinter::new(JwtKeyPair::generate_es256().unwrap().into(), "n1")
+            .bearer_token()
+            .unwrap();
+        let headers = [("authorization", &*bearer(&forged)), ("x-plexspaces-call-kind", "internal")];
+        for _ in 0..crate::failed_auth_limiter::FAILED_AUTH_MAX {
+            assert_eq!(limited_call(&app, PING, &headers).await.0, code(Code::Unauthenticated));
+        }
+        let genuine = bearer(&node_token(&key));
+        let headers = [("authorization", &*genuine), ("x-plexspaces-call-kind", "internal")];
+        assert_eq!(limited_call(&app, PING, &headers).await.0, code(Code::ResourceExhausted));
+    }
+
+    fn expired_user_token(key: &JwtKeyPair) -> String {
+        let now = chrono::Utc::now().timestamp();
+        sign_jwt_with_keypair(
+            key,
+            &JwtClaims {
+                sub: "user-1".into(),
+                exp: now - 3600,
+                iat: now - 7200,
+                iss: "plexspaces".into(),
+                tenant_id: "t1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1282,6 +1749,7 @@ mod tests {
     const NOBODY: Access = (false, false, false, false);
     const SYSTEM_INTERNAL: Access = (false, false, true, false);
     const SYSTEM_ANY_NODE: Access = (false, false, true, true);
+    const DELEGATED_NODE_ONLY: Access = (false, false, false, true);
 
     /// The access class of EVERY gRPC method, written out by hand from the intent documented
     /// in the module docs and kept apart from `build_policy`, so a wrong table row fails here
@@ -1295,11 +1763,13 @@ mod tests {
             ("ListActors", MEMBER),
             ("SendMessage", MEMBER_DELEGATED),
             ("StreamMessages", MEMBER),
-            ("DeleteActor", MEMBER),
+            ("DeleteActor", MEMBER_DELEGATED),
             ("MonitorActor", MEMBER_DELEGATED),
             ("DemonitorActor", MEMBER_DELEGATED),
             ("LinkActor", MEMBER_DELEGATED),
             ("UnlinkActor", MEMBER_DELEGATED),
+            ("PeerLinkActor", DELEGATED_NODE_ONLY),
+            ("PeerUnlinkActor", DELEGATED_NODE_ONLY),
             ("NotifyActorDown", NOBODY),
             ("CheckActorExists", MEMBER),
             ("GetActorStates", MEMBER_DELEGATED),
@@ -1324,7 +1794,7 @@ mod tests {
             ("Take", MEMBER),
             ("Count", MEMBER_DELEGATED),
             ("Exists", MEMBER),
-            ("Clear", MEMBER),
+            ("Clear", ADMIN),
             ("GetStats", MEMBER),
             ("RenewLease", MEMBER),
             ("Subscribe", MEMBER),
@@ -1347,6 +1817,18 @@ mod tests {
             ("Increment", MEMBER),
             ("Decrement", MEMBER),
         ]),
+        ("plexspaces.pool.v1.PoolService", &[
+            ("CreatePool", ADMIN),
+            ("Checkout", MEMBER),
+            ("Checkin", MEMBER),
+            ("GetStats", MEMBER),
+            ("Scale", ADMIN),
+            ("PauseScaling", ADMIN),
+            ("ResumeScaling", ADMIN),
+            ("Drain", ADMIN),
+            ("DeletePool", ADMIN),
+            ("StreamMetrics", MEMBER),
+        ]),
         ("plexspaces.scheduling.v1.SchedulingService", &[
             ("ScheduleActor", MEMBER),
             ("GetNodeCapacity", SYSTEM_INTERNAL),
@@ -1354,8 +1836,8 @@ mod tests {
             ("GetSchedulingStatus", ADMIN),
         ]),
         ("plexspaces.wasm.v1.WasmRuntimeService", &[("DeployModule", ADMIN)]),
+        ("plexspaces.application.v1.ApplicationDeployService", &[("DeployApplication", ADMIN)]),
         ("plexspaces.application.v1.ApplicationService", &[
-            ("DeployApplication", ADMIN),
             ("UndeployApplication", ADMIN),
             ("ListApplications", MEMBER),
             ("GetApplicationStatus", MEMBER_ANY_NODE),
@@ -1402,7 +1884,6 @@ mod tests {
         ("plexspaces.node.v1.NodeService", &[
             ("Ping", SYSTEM_INTERNAL),
             ("PingReq", SYSTEM_INTERNAL),
-            ("SyncMembership", SYSTEM_INTERNAL),
             ("SendHeartbeat", SYSTEM_INTERNAL),
             ("GetMetrics", SYSTEM_INTERNAL),
             ("RegisterNodes", NOBODY),
@@ -1512,11 +1993,42 @@ mod tests {
 
     #[test]
     fn only_streaming_methods_are_cut_off_at_expiry_and_each_is_classified() {
-        for path in STREAMING_RESPONSE_METHODS {
-            assert!(policy_for(path).is_some(), "{path} is not a classified method");
-            assert!(is_streaming_response(path));
+        for method in STREAMING_METHODS {
+            assert!(policy_for(method.path).is_some(), "{} is not classified", method.path);
+            assert_eq!(is_streaming_response(method.path), method.server);
         }
         assert!(!is_streaming_response("/plexspaces.actor.v1.ActorService/SendMessage"));
+    }
+
+    // The list is the classified streaming methods of the protos, so a new streaming method
+    // cannot ship uncounted. Health is the standard gRPC service, which the protos do not define.
+    #[test]
+    fn the_streaming_list_equals_the_classified_streaming_methods_of_the_protos() {
+        use prost::Message as _;
+        let set = prost_types::FileDescriptorSet::decode(plexspaces_proto::FILE_DESCRIPTOR_SET)
+            .unwrap();
+        let mut from_protos = std::collections::BTreeSet::new();
+        for file in &set.file {
+            for service in &file.service {
+                for method in &service.method {
+                    let path = format!(
+                        "/{}.{}/{}",
+                        file.package(),
+                        service.name(),
+                        method.name()
+                    );
+                    let (client, server) = (method.client_streaming(), method.server_streaming());
+                    if (client || server) && policy_for(&path).is_some() {
+                        from_protos.insert((path, client, server));
+                    }
+                }
+            }
+        }
+        from_protos.insert(("/grpc.health.v1.Health/Watch".to_string(), false, true));
+        let listed: std::collections::BTreeSet<_> = streaming_methods()
+            .map(|method| (method.path.to_string(), method.client, method.server))
+            .collect();
+        assert_eq!(listed, from_protos);
     }
 
     /// The `rpc` names of `FirecrackerVmService`, read from its proto.
@@ -1533,7 +2045,7 @@ mod tests {
             .collect()
     }
 
-    // The service is built but not registered, so no started node proves these rows; the proto
+    // The service is neither built nor registered, so no started node proves these rows; the proto
     // does: every method is denied to everyone and no row is left over from a removed method.
     #[test]
     fn every_firecracker_vm_service_method_is_denied_to_every_caller() {
@@ -1545,7 +2057,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("{rpc} has no policy row"));
             assert_eq!(
                 policy,
-                Policy { user: UserAccess::SystemOnly, node: NodeAccess::None },
+                Policy {
+                    user: UserAccess::SystemOnly,
+                    node: NodeAccess::None,
+                    max_request_bytes: DEFAULT_MAX_REQUEST_BYTES
+                },
                 "{rpc}"
             );
         }
@@ -1616,6 +2132,23 @@ mod tests {
                 headers.extend(extra);
                 let reply = call(&app, path, &headers).await;
                 assert_eq!(reached_handler(&reply), node_ok(kind), "{kind} node call on {path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tenant_caller_cannot_reach_the_peer_halves_of_link_and_unlink() {
+        let key = key();
+        let app = app(&key, false);
+        let member = bearer(&user_token_for(&key, "t1", false));
+        let admin = bearer(&user_token_for(&key, "t1", true));
+        for path in [
+            "/plexspaces.actor.v1.ActorService/PeerLinkActor",
+            "/plexspaces.actor.v1.ActorService/PeerUnlinkActor",
+        ] {
+            for token in [&member, &admin] {
+                let reply = call(&app, path, &[("authorization", token)]).await;
+                assert_eq!(reply.grpc_status, code(Code::PermissionDenied), "{path}");
             }
         }
     }
@@ -1707,7 +2240,8 @@ mod tests {
         let response = app.clone().oneshot(request).await.unwrap();
         let mut body = response.into_body();
         let pending = tokio::time::timeout(std::time::Duration::from_secs(3600), body.frame()).await;
-        assert!(pending.is_err(), "the public stream is still open an hour later");
+        let _elapsed: tokio::time::error::Elapsed =
+            pending.expect_err("the public stream is still open an hour later");
 
         // A unary response is left as the handler produced it: the wrapper is for streams.
         let request = HttpRequest::post(PING)
@@ -1719,7 +2253,8 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
         let mut body = response.into_body();
         let pending = tokio::time::timeout(std::time::Duration::from_secs(3600), body.frame()).await;
-        assert!(pending.is_err(), "a unary response is not cut off at the credential's expiry");
+        let _elapsed: tokio::time::error::Elapsed =
+            pending.expect_err("a unary response is not cut off at the credential's expiry");
     }
 
     #[tokio::test]

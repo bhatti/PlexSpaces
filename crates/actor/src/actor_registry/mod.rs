@@ -30,12 +30,15 @@ mod links_monitors;
 mod lookup;
 mod messaging;
 mod metrics;
+mod quota;
 mod registration;
 mod registry;
 mod resolve;
 mod termination;
 mod termination_watch;
 
+#[cfg(test)]
+mod namespace_grant_tests;
 #[cfg(test)]
 mod successor_tests;
 #[cfg(test)]
@@ -47,6 +50,7 @@ mod tests;
 
 pub use crate::actor_monitor::MonitorLink;
 pub use error::ActorRegistryError;
+pub use quota::{ActorQuotaLimits, DEFAULT_MAX_ACTORS_PER_TENANT};
 pub(crate) use lifecycle_events::lifecycle_event;
 pub use lifecycle_events::{
     LifecycleSubscription, LifecycleSubscriptionId, TooManyLifecycleSubscribers,

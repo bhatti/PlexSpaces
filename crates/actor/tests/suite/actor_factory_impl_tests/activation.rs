@@ -29,7 +29,7 @@ async fn test_activate_virtual_actor_success() {
     let actor_id = test_actor_id(&format!("test-actor-{test_id}"));
 
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone()).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
 
     // Get services
     let manager: Arc<VirtualActorManager> = service_locator.virtual_actor_manager().await.unwrap();
@@ -83,7 +83,7 @@ async fn test_activate_virtual_actor_success() {
 #[tokio::test]
 async fn test_activate_virtual_actor_already_active() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone()).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
 
     // Get services
     let manager: Arc<VirtualActorManager> = service_locator.virtual_actor_manager().await.unwrap();
@@ -158,7 +158,7 @@ async fn test_activate_virtual_actor_already_active() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
     manager.mark_activated(&ctx, &actor_id).await.unwrap();
 
     // Try to activate - should return Ok immediately (actor is already active)
@@ -169,15 +169,14 @@ async fn test_activate_virtual_actor_already_active() {
 #[tokio::test]
 async fn test_activate_virtual_actor_not_virtual() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
 
     // Try to activate non-virtual actor
     let result = factory
         .activate_virtual_actor(&default_ctx(), &test_actor_id("regular-actor"))
         .await;
-    assert!(result.is_err(), "Should fail for non-virtual actor");
     assert!(result
-        .unwrap_err()
+        .expect_err("Should fail for non-virtual actor")
         .to_string()
         .contains("not a virtual actor"));
 }
@@ -185,14 +184,15 @@ async fn test_activate_virtual_actor_not_virtual() {
 #[tokio::test]
 async fn test_activate_virtual_actor_not_found() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone()).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
 
     // Try to activate actor that was never registered - should fail because no metadata
     let result = factory
         .activate_virtual_actor(&default_ctx(), &test_actor_id("test-actor"))
         .await;
-    assert!(
-        result.is_err(),
+    assert_eq!(
+        result.as_ref().unwrap_err().to_string(),
+        format!("Actor {} is not a virtual actor", test_actor_id("test-actor")),
         "Should fail when virtual actor not found in VirtualActorManager"
     );
     let err_msg = format!("{}", result.as_ref().unwrap_err());
@@ -206,13 +206,14 @@ async fn test_activate_virtual_actor_not_found() {
 #[tokio::test]
 async fn test_activate_virtual_actor_service_not_found() {
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator, None, None).await;
 
     // Try to activate without services registered
     let result = factory
         .activate_virtual_actor(&default_ctx(), &test_actor_id("test-actor"))
         .await;
-    assert!(result.is_err(), "Should fail when ActorRegistry not found");
+    let error = result.expect_err("Should fail when ActorRegistry not found");
+    assert!(error.to_string().contains("not a virtual actor"), "{error}");
 }
 
 /// WS5c: Verify that virtual actor rebuild (activate_virtual_actor) uses the configured
@@ -225,7 +226,7 @@ async fn test_rebuild_virtual_actor_preserves_idle_timeout() {
     use plexspaces_actor::VirtualActorManager;
 
     let service_locator = create_test_service_locator().await;
-    let factory = ActorFactoryImpl::new_arc(service_locator.clone()).await;
+    let factory = ActorFactoryImpl::new_arc(service_locator.clone(), None, None).await;
     let manager: Arc<VirtualActorManager> = service_locator.virtual_actor_manager().await.unwrap();
 
     let actor_id = test_actor_id("idle-timeout-test");

@@ -40,6 +40,7 @@ sysinfo = { workspace = true }
 # Observability (CRITICAL - production-ready observability)
 metrics = "0.23"
 tracing = { workspace = true }
+opentelemetry = { workspace = true }
 
 # Object registry storage backends (features `sql-backend`, `ddb-backend`)
 sqlx = { workspace = true, optional = true }
@@ -50,6 +51,7 @@ aws-config = { version = "1", optional = true }
 metrics-util = { version = "0.17", default-features = false, features = ["debugging"], optional = true }
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true }
 # Integration tests use the stub; enabling the feature on this crate itself keeps it out of normal builds.
 # `ddb-backend` is enabled the same way so the DynamoDB repository is compiled and unit-tested
 # (item layout, query plans; no connection needed) by every `cargo test -p plexspaces-actor`.
@@ -64,8 +66,10 @@ tempfile = { workspace = true }
 
 [features]
 default = ["sql-backend"]
-# Exposes `TestServiceLocatorStub` and the metric label recorder to dependents' tests.
-test-support = ["dep:metrics-util", "sql-backend"]
+# Exposes `TestServiceLocatorStub` and the metric label recorder to dependents' tests. The
+# recorder runs on a paused-clock runtime, so the feature itself needs tokio's `test-util`
+# (otherwise a build of only a dependent, such as the SDK, fails to compile this crate).
+test-support = ["dep:metrics-util", "sql-backend", "tokio/test-util"]
 # Object registry on SQLite and PostgreSQL.
 sql-backend = ["dep:sqlx", "dep:plexspaces-db"]
 # Object registry on DynamoDB.

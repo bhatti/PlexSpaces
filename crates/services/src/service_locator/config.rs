@@ -40,12 +40,6 @@ impl ServiceLocatorImpl {
         node_config.as_ref().map(|config| config.id.clone())
     }
 
-    /// Get SecurityConfig (for accessing disable_auth, service_identity, etc.)
-    pub async fn get_security_config(&self) -> Option<plexspaces_proto::node::v1::SecurityConfig> {
-        let security_config = self.security_config.lock().await;
-        security_config.clone()
-    }
-
     /// Returns true if auth is disabled.
     ///
     /// Once the node has frozen its startup snapshot ([`Self::freeze_auth_disabled`]) this is
@@ -78,8 +72,7 @@ impl ServiceLocatorImpl {
     /// The live, unfrozen reading behind [`Self::is_auth_disabled`].
     async fn read_auth_disabled(&self) -> bool {
         // Check env variable first (for testing)
-        if std::env::var("PLEXSPACES_DISABLE_AUTH").is_ok() {
-            let env_value = std::env::var("PLEXSPACES_DISABLE_AUTH").unwrap();
+        if let Ok(env_value) = std::env::var("PLEXSPACES_DISABLE_AUTH") {
             if env_value == "1"
                 || env_value.eq_ignore_ascii_case("true")
                 || env_value.eq_ignore_ascii_case("yes")
@@ -88,9 +81,9 @@ impl ServiceLocatorImpl {
             }
         }
 
-        let security_config = self.security_config.lock().await;
-        match security_config.as_ref() {
-            Some(config) => config.disable_auth,
+        let runtime_config = self.runtime_config.lock().await;
+        match runtime_config.as_ref().and_then(|runtime| runtime.security.as_ref()) {
+            Some(security) => security.disable_auth,
             None => false, // Auth enabled by default if no config
         }
     }
@@ -105,6 +98,7 @@ impl ServiceLocatorImpl {
     ///
     /// ## Purpose
     /// Registers runtime configuration for accessing wasm_apps_directory, save_wasm_apps, etc.
+    /// It replaces the whole config, including its `security` section.
     ///
     /// ## Arguments
     /// * `config` - RuntimeConfig to register
@@ -116,7 +110,8 @@ impl ServiceLocatorImpl {
     /// Register SecurityConfig
     ///
     /// ## Purpose
-    /// Registers security configuration and validates it.
+    /// Validates the security configuration and stores it as `RuntimeConfig.security` (the one
+    /// place security settings live), creating a default runtime config when none is registered.
     /// Exits with non-zero code if auth is enabled but required keys/secrets are missing.
     ///
     /// ## Arguments
@@ -136,7 +131,7 @@ impl ServiceLocatorImpl {
             fatal_exit(&error_msg);
         }
 
-        let mut config_guard = self.security_config.lock().await;
-        *config_guard = Some(config);
+        let mut runtime_config = self.runtime_config.lock().await;
+        runtime_config.get_or_insert_with(Default::default).security = Some(config);
     }
 }

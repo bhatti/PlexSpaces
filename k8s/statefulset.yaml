@@ -10,7 +10,7 @@
 #
 # ISOLATED CLUSTER ONLY: USE A SERVICE MESH OR SIDECAR FOR TRANSPORT SECURITY.
 # The nodes list each other as seed nodes and send a signed node token on those calls. A node
-# only accepts plaintext inbound connections (it has no inbound TLS yet), and a node with
+# only accepts plaintext inbound connections (this manifest leaves inbound_tls off), and a node with
 # authentication enabled and seed nodes refuses to start unless it either dials its peers over
 # TLS or sets allow_insecure_node_transport. Outbound-only TLS would make every peer call fail,
 # so the ConfigMap below sets allow_insecure_node_transport: true: the node token travels in
@@ -263,7 +263,7 @@ data:
       grpc:
         enabled: true
         address: 0.0.0.0:9001
-        max_connections: 100
+        max_connections: 10000
       health:
         heartbeat_interval_seconds: 5
         heartbeat_timeout_seconds: 10

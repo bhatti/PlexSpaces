@@ -34,7 +34,10 @@ use super::local_metrics::snapshot_local_node_metrics;
 use crate::host_metrics::HostMetricsSampler;
 use crate::request_context_from_grpc_call;
 
-/// NodeService implementation
+/// NodeService implementation.
+///
+/// Decision: the node injects its one start instant and samplers (docs/services.md "Node-wide
+/// inputs"). Rejected: each constructor taking its own `Instant::now()` and samplers.
 ///
 /// ## Thread Safety
 /// NodeServiceImpl is `Send + Sync` and can be safely shared across gRPC handlers.
@@ -60,6 +63,8 @@ pub struct NodeServiceImpl {
     process_sampler: Arc<std::sync::Mutex<ProcessResourceSampler>>,
     /// Host sampler behind the available-memory figure of the node metrics.
     host_metrics: Arc<HostMetricsSampler>,
+    /// The node's metrics service: the source of the operational counters of the node metrics.
+    metrics: Arc<dyn plexspaces_actor::MetricsServiceAccess>,
 }
 
 impl NodeServiceImpl {
@@ -74,12 +79,14 @@ impl NodeServiceImpl {
     /// * `started_at` - the node's start instant, the base of the uptime
     /// * `host_metrics` - the node-wide host sampler behind the available-memory figure
     /// * `process_sampler` - the node-wide process sampler behind CPU and memory
+    /// * `metrics` - the node's metrics service, read for the operational counters
     pub fn new(
         service_locator: Arc<dyn ServiceLocator>,
         local_node_id: String,
         started_at: Instant,
         host_metrics: Arc<HostMetricsSampler>,
         process_sampler: Arc<std::sync::Mutex<ProcessResourceSampler>>,
+        metrics: Arc<dyn plexspaces_actor::MetricsServiceAccess>,
     ) -> Self {
         Self {
             service_locator,
@@ -90,6 +97,7 @@ impl NodeServiceImpl {
             started_at,
             process_sampler,
             host_metrics,
+            metrics,
         }
     }
 
@@ -99,7 +107,7 @@ impl NodeServiceImpl {
     /// * `service_locator` - ServiceLocator for accessing required services
     /// * `local_node_id` - ID of the local node
     /// * `release_spec` - ReleaseSpec for this node (local_cluster taken from spec.node.cluster_name)
-    /// * `started_at`, `host_metrics`, `process_sampler` - as for [`Self::new`]
+    /// * `started_at`, `host_metrics`, `process_sampler`, `metrics` - as for [`Self::new`]
     pub fn with_release_spec(
         service_locator: Arc<dyn ServiceLocator>,
         local_node_id: String,
@@ -107,6 +115,7 @@ impl NodeServiceImpl {
         started_at: Instant,
         host_metrics: Arc<HostMetricsSampler>,
         process_sampler: Arc<std::sync::Mutex<ProcessResourceSampler>>,
+        metrics: Arc<dyn plexspaces_actor::MetricsServiceAccess>,
     ) -> Self {
         let local_cluster = release_spec
             .node
@@ -122,6 +131,7 @@ impl NodeServiceImpl {
             started_at,
             process_sampler,
             host_metrics,
+            metrics,
         }
     }
 
@@ -156,12 +166,8 @@ impl NodeServiceImpl {
 
     /// Extract RequestContext from gRPC request
     ///
-    /// Namespace exemption (decision): no RPC of this service reads or writes data of a tenant's
-    /// namespace. Everything but `GetHealth` is `SystemOnly` (the system scope, or an internal
-    /// node call, is unrestricted), and `GetHealth` is open to every member precisely because it
-    /// reports only node health, so authorizing the context's namespace here would refuse health
-    /// probes of restricted tokens for nothing. Rejected: authorizing the final namespace as the
-    /// tenant-data services do.
+    /// No namespace check (decision): no RPC here touches tenant data and `GetHealth` must stay
+    /// open to restricted tokens. Rejected: authorizing the namespace as tenant-data services do.
     pub(super) async fn extract_context<T>(
         &self,
         request: &Request<T>,
@@ -220,6 +226,7 @@ impl NodeServiceImpl {
             self.uptime_seconds(),
             super::host_memory_available_bytes(&self.host_metrics).await,
             self.process_sampler.clone(),
+            self.metrics.as_ref(),
         )
         .await
     }

@@ -71,10 +71,44 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::tenant_scope::TenantScope;
-use crate::trace_exporter::{ExecutionTrace, KvTraceExporter, TraceExporter, TraceStep};
+use crate::trace_exporter::{KvTraceExporter, TraceExporter};
+use plexspaces_proto::v1::{ExecutionTrace, TraceStep};
 
 /// Default facet priority — after DurabilityFacet (90), before MetricsFacet (80).
 pub const EXECUTION_TRACE_FACET_DEFAULT_PRIORITY: i32 = 85;
+
+/// Most `x-trace-*` entries one step keeps.
+///
+/// Decision: the headers come from the caller, so a step's metadata is bounded like its payloads
+/// (`max_payload_bytes`); an unbounded map let one message grow the retained trace without
+/// limit. Rejected: config keys, since a fixed bound leaves no setting to get wrong.
+pub(crate) const MAX_METADATA_ENTRIES: usize = 16;
+/// Longest label, metadata key or metadata value in bytes; longer text is cut on a char boundary.
+pub(crate) const MAX_METADATA_BYTES: usize = 256;
+
+/// `text` cut to at most `MAX_METADATA_BYTES`, never inside a character.
+fn bounded_text(text: &str) -> String {
+    let end = (0..=MAX_METADATA_BYTES.min(text.len()))
+        .rev()
+        .find(|&end| text.is_char_boundary(end))
+        .unwrap_or(0);
+    text[..end].to_string()
+}
+
+/// The `x-trace-*` headers of a call as step metadata: the first `MAX_METADATA_ENTRIES` by key
+/// (sorted, so the kept set does not depend on hash order), each key and value bounded.
+fn step_metadata(headers: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut entries: Vec<_> = headers
+        .iter()
+        .filter(|(key, _)| key.starts_with("x-trace-"))
+        .collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    entries
+        .into_iter()
+        .take(MAX_METADATA_ENTRIES)
+        .map(|(key, value)| (bounded_text(key), bounded_text(value)))
+        .collect()
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -297,7 +331,7 @@ impl Facet for ExecutionTraceFacet {
     }
 
     async fn on_attach(&mut self, actor_id: &str, config: Value) -> Result<(), FacetError> {
-        let scope = TenantScope::from_attach_config(&config);
+        let scope = TenantScope::required("execution_trace", &config)?;
         self.ctx = scope.request_context();
         self.counters = ExportCounters::new(&scope);
         let mut inner = self.inner();
@@ -332,7 +366,7 @@ impl Facet for ExecutionTraceFacet {
 
         let label = headers
             .get("x-trace-label")
-            .map_or_else(|| method.to_string(), Clone::clone);
+            .map_or_else(|| bounded_text(method), |label| bounded_text(label));
 
         inner.pending = Some(PendingStep {
             method: method.to_string(),
@@ -359,17 +393,13 @@ impl Facet for ExecutionTraceFacet {
         if inner.steps.len() < self.cfg.max_steps {
             let (started_at_ms, label, input) = match pending {
                 Some(p) => (p.started_at_ms, p.label, p.input),
-                None => (completed_at_ms, method.to_string(), Vec::new()),
+                None => (completed_at_ms, bounded_text(method), Vec::new()),
             };
-            let metadata: HashMap<String, String> = headers
-                .iter()
-                .filter(|(k, _)| k.starts_with("x-trace-"))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            let metadata = step_metadata(headers);
 
             inner.steps.push(TraceStep {
                 step_id: ulid::Ulid::new().to_string(),
-                method: method.to_string(),
+                method: bounded_text(method),
                 label,
                 input,
                 output: self.cfg.captured(result),
@@ -393,18 +423,18 @@ impl Facet for ExecutionTraceFacet {
         if inner.steps.len() < self.cfg.max_steps {
             let (started_at_ms, label, input) = match pending {
                 Some(p) => (p.started_at_ms, p.label, p.input),
-                None => (completed_at_ms, method.to_string(), Vec::new()),
+                None => (completed_at_ms, bounded_text(method), Vec::new()),
             };
             inner.steps.push(TraceStep {
                 step_id: ulid::Ulid::new().to_string(),
-                method: method.to_string(),
+                method: bounded_text(method),
                 label,
                 input,
                 output: Vec::new(),
                 started_at_ms,
                 completed_at_ms,
                 success: false,
-                error: error.to_string(),
+                error: bounded_text(error),
                 metadata: HashMap::new(),
             });
         }

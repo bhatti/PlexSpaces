@@ -17,6 +17,8 @@ use sqlx::sqlite::SqlitePoolOptions;
 use tonic::metadata::MetadataValue;
 use tonic::Request;
 
+use super::grpc::user_error_status;
+use super::repository::UserRepositoryError;
 use super::{
     resolve_tenant_filter, SqlApiTokenRepository, SqlTenantRepository, SqlUserRepository,
     TenantRepository, TenantScopeViolation, UserRepository, UserServiceImpl,
@@ -146,6 +148,46 @@ use super::{
     }
 
     #[tokio::test]
+    async fn update_user_rejects_oversized_text_fields() {
+        let f = fixture().await;
+        for (name, update) in [
+            ("user_id", UpdateUserRequest { user_id: "u".repeat(129), ..Default::default() }),
+            (
+                "request_id",
+                UpdateUserRequest {
+                    user_id: f.user_a.user_id.clone(),
+                    request_id: "r".repeat(41),
+                    ..Default::default()
+                },
+            ),
+            (
+                "display_name",
+                UpdateUserRequest {
+                    user_id: f.user_a.user_id.clone(),
+                    display_name: "d".repeat(257),
+                    ..Default::default()
+                },
+            ),
+            (
+                "avatar_url",
+                UpdateUserRequest {
+                    user_id: f.user_a.user_id.clone(),
+                    avatar_url: "a".repeat(2049),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let status = f
+                .service
+                .update_user(request(update, &f.tenant_a, "admin", true))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{name}");
+            assert!(status.message().contains(name), "{name}: {}", status.message());
+        }
+    }
+
+    #[tokio::test]
     async fn a_tenant_admin_cannot_update_or_provision_users_of_another_tenant() {
         let f = fixture().await;
         let update = f
@@ -179,6 +221,39 @@ use super::{
             .await
             .unwrap_err();
         assert_eq!(provision.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn an_update_with_an_oversized_profile_field_is_refused() {
+        let f = fixture().await;
+        for update in [
+            UpdateUserRequest {
+                user_id: f.user_b.user_id.clone(),
+                display_name: "n".repeat(257),
+                ..Default::default()
+            },
+            UpdateUserRequest {
+                user_id: f.user_b.user_id.clone(),
+                avatar_url: "u".repeat(2049),
+                ..Default::default()
+            },
+        ] {
+            let error = f
+                .service
+                .update_user(request(update, &f.tenant_b, "admin", true))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_store_failure_reaches_the_caller_as_a_fixed_text() {
+        let status = user_error_status(UserRepositoryError::Database(
+            "UNIQUE constraint failed: users.email".to_string(),
+        ));
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "user service request failed");
     }
 
     #[tokio::test]
@@ -501,6 +576,35 @@ use super::{
     }
 
     #[tokio::test]
+    async fn a_token_request_outside_the_shared_limits_is_refused_over_grpc() {
+        let f = fixture().await;
+        let mint = |req: CreateApiTokenRequest| {
+            f.service.create_api_token(request(req, &f.tenant_a, &f.user_a.user_id, true))
+        };
+        let ttl = |seconds| Some(prost_types::Duration { seconds, nanos: 0 });
+        for bad in [
+            CreateApiTokenRequest { name: String::new(), ..Default::default() },
+            CreateApiTokenRequest { name: "n".repeat(256), ..Default::default() },
+            CreateApiTokenRequest { name: "ci".into(), ttl: ttl(i64::MAX), ..Default::default() },
+            CreateApiTokenRequest { name: "ci".into(), ttl: ttl(-5), ..Default::default() },
+            CreateApiTokenRequest { name: "ci".into(), scopes: strings(&["a b"]), ..Default::default() },
+        ] {
+            assert_eq!(mint(bad).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+        }
+        let ok = mint(CreateApiTokenRequest {
+            name: "ci".into(),
+            ttl: ttl(3600),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .token
+        .unwrap();
+        assert_eq!(ok.scopes, strings(&["read", "write"]));
+    }
+
+    #[tokio::test]
     async fn api_token_namespaces_are_stored_for_an_admin_and_refused_over_grant() {
         let f = fixture().await;
         let mint = |namespaces: &[&str], admin: bool| {
@@ -576,9 +680,23 @@ use super::{
         use plexspaces_proto::common::v1::PageRequest;
         let bounds = |offset, limit| {
             super::service::page_bounds(Some(PageRequest { offset, limit, ..Default::default() }))
+                .map_err(|status| status.code())
         };
-        assert_eq!(super::service::page_bounds(None), (0, DEFAULT_PAGE_SIZE as i32));
-        assert_eq!(bounds(-5, 0), (0, DEFAULT_PAGE_SIZE as i32));
-        assert_eq!(bounds(3, 7), (3, 7));
-        assert_eq!(bounds(0, MAX_PAGE_SIZE as i32 + 1), (0, MAX_PAGE_SIZE as i32));
+        assert_eq!(
+            super::service::page_bounds(None).map_err(|status| status.code()),
+            Ok((0, DEFAULT_PAGE_SIZE as i32))
+        );
+        assert_eq!(bounds(0, 0), Ok((0, DEFAULT_PAGE_SIZE as i32)));
+        assert_eq!(bounds(3, 7), Ok((3, 7)));
+        assert_eq!(bounds(0, MAX_PAGE_SIZE as i32 + 1), Ok((0, MAX_PAGE_SIZE as i32)));
+    }
+
+    #[test]
+    fn a_negative_page_offset_or_limit_is_invalid_argument() {
+        use plexspaces_proto::common::v1::PageRequest;
+        for (offset, limit) in [(-5, 0), (0, -1)] {
+            let page = PageRequest { offset, limit, ..Default::default() };
+            let status = super::service::page_bounds(Some(page)).unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        }
     }

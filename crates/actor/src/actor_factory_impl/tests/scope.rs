@@ -54,7 +54,8 @@ fn a_spec_naming_the_callers_own_tenant_is_accepted() {
 fn a_caller_without_a_tenant_cannot_spawn_even_when_the_spec_names_one() {
     let error = scope_of("", "acme").unwrap_err();
     assert!(error.contains("requires a caller tenant"), "{error}");
-    assert!(scope_of("", "").is_err());
+    let error = scope_of("", "").unwrap_err();
+    assert!(error.contains("requires a caller tenant"), "{error}");
 }
 
 #[test]
@@ -67,14 +68,17 @@ fn a_caller_without_a_tenant_has_no_access_to_any_actor() {
     // The system scope names no tenant either: `stop_actor` first resolves the actor's tenant
     // and then validates in that tenant's scope.
     let admin_without_tenant = no_tenant.clone().with_admin(true);
-    assert!(
+    let error =
         ActorFactoryImpl::validate_actor_scope(&admin_without_tenant, &actor_id, "acme", "ns")
-            .is_err()
-    );
+            .unwrap_err();
+    assert!(error.to_string().contains("without a tenant"), "{error}");
     let foreign_admin =
         RequestContext::new_without_auth("globex".to_string(), String::new()).with_admin(true);
+    let error = ActorFactoryImpl::validate_actor_scope(&foreign_admin, &actor_id, "acme", "ns")
+        .unwrap_err();
     assert!(
-        ActorFactoryImpl::validate_actor_scope(&foreign_admin, &actor_id, "acme", "ns").is_err()
+        error.to_string().contains("caller tenant 'globex' cannot access actor"),
+        "{error}"
     );
 
     let error = ActorFactoryImpl::validate_actor_scope(&foreign_admin, &actor_id, "acme", "ns")

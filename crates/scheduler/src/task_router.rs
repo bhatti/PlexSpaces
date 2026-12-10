@@ -25,8 +25,22 @@
 //! ## Design
 //! - **Shard Group Management**: Tracks which actors belong to which shard groups
 //! - **Channel-Based Routing**: Uses channels for task distribution
-//! - **Routing Strategies**: Round-robin, least-loaded, random, hash, broadcast
-//! - **Load Tracking**: Monitors actor queue depth for least-loaded routing
+//! - **Routing Strategies**: Round-robin, least-loaded, random, broadcast
+//! - **Load Tracking**: Least-loaded picks the member with the smallest queue depth; the caller
+//!   reports the real mailbox depth of the members it can read (see
+//!   [`TaskRouter::select_shard_actor`]).
+//!
+//! ## Selection and key routing
+//! `SendToShard` uses [`TaskRouter::select_shard_actor`] when the request names a load-balancing
+//! strategy instead of a partition key; a key goes through the partitioners of the actor
+//! service (hash, consistent hash, range), so the router has no hash strategy. Rejected: a
+//! router-side hash (it would be a second, diverging partitioner).
+//!
+//! ## Remote members
+//! A member on another node has no mailbox this node can read. When the caller reports no
+//! depth for it, the last depth set with [`TaskRouter::update_actor_load`] is used, else 0. A
+//! remote member is therefore preferred over a busy local one until its load is reported.
+//! Rejected: a remote depth probe per request (a network round trip on the routing hot path).
 
 use plexspaces_channel::{Channel, ChannelScope};
 use plexspaces_common::{RequestContext, RequestContextExt};
@@ -55,10 +69,20 @@ pub enum RoutingStrategy {
     LeastLoaded,
     /// Random: random actor selection
     Random,
-    /// Hash: consistent hashing (for sharding)
-    Hash,
-    /// Broadcast: send to all actors in group
+}
+
+/// How [`TaskRouter::route_task`] delivers a task through the group's channel.
+///
+/// Decision: delivery is a typed mode, not a strategy: a channel delivers to one competing
+/// consumer or to all subscribers, so a per-member strategy has nothing to choose there. Member
+/// selection by strategy is [`TaskRouter::select_shard_actor`]. Rejected: keeping a strategy
+/// argument that the channel ignores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskDelivery {
+    /// Publish to every subscriber of the group channel.
     Broadcast,
+    /// Put the task on the group channel for ONE competing consumer (work-queue semantics).
+    Queue,
 }
 
 /// Error types for task routing
@@ -66,7 +90,6 @@ pub enum RoutingStrategy {
 pub enum TaskRouterError {
     /// The request context carries no tenant; routing state is always tenant-scoped.
     ///
-    /// Rust-only: the proto `TaskRouterErrorCode` has no value for it, so `code()` returns `None`.
     #[error("Task routing requires a tenant id")]
     MissingTenant,
 
@@ -81,10 +104,6 @@ pub enum TaskRouterError {
     /// Channel error
     #[error("Channel error: {0}")]
     ChannelError(String),
-
-    /// Invalid routing strategy
-    #[error("Invalid routing strategy")]
-    InvalidStrategy,
 }
 
 impl TaskRouterError {
@@ -98,7 +117,6 @@ impl TaskRouterError {
                 TaskRouterErrorCode::TaskRouterErrorNoActorsInGroup
             }
             TaskRouterError::ChannelError(_) => TaskRouterErrorCode::TaskRouterErrorChannelError,
-            TaskRouterError::InvalidStrategy => TaskRouterErrorCode::TaskRouterErrorInvalidStrategy,
         }
     }
 }
@@ -288,7 +306,8 @@ impl TaskRouter {
         }
     }
 
-    /// Update actor load (queue depth)
+    /// Set the last known queue depth of an actor, used for a member whose depth the caller
+    /// cannot read (see [`Self::select_shard_actor`])
     ///
     /// ## Arguments
     /// * `ctx`: Request context; load is tracked per tenant and namespace
@@ -312,29 +331,21 @@ impl TaskRouter {
     /// * `ctx`: Request context
     /// * `group_id`: Group to route to
     /// * `task_payload`: Task payload
-    /// * `strategy`: Routing strategy
+    /// * `delivery`: Broadcast to every subscriber, or queue for one competing consumer
     ///
     /// ## Returns
-    /// Number of actors that received the task
+    /// `Broadcast`: the number of subscribers that received the task. `Queue`: 1, the task is
+    /// queued for one consumer (a worker claims it later; nothing says one is waiting).
     pub async fn route_task(
         &self,
         ctx: &RequestContext,
         group_id: &str,
         task_payload: Vec<u8>,
-        strategy: RoutingStrategy,
+        delivery: TaskDelivery,
     ) -> TaskRouterResult<u32> {
-        // Get group and actor IDs
+        // The group must exist and have members.
         let key = GroupKey::new(ctx, group_id)?;
-        let actor_ids = {
-            let groups = self.groups.read().await;
-            let group = groups
-                .get(&key)
-                .ok_or_else(|| TaskRouterError::GroupNotFound(group_id.to_string()))?;
-            if group.shard_actor_ids.is_empty() {
-                return Err(TaskRouterError::NoActorsInGroup(group_id.to_string()));
-            }
-            group.shard_actor_ids.clone()
-        };
+        self.group_members(&key).await?;
 
         // Get or create channel for group
         let channel = (self.channel_factory)(key.scope(), group_id.to_string())
@@ -366,9 +377,8 @@ impl TaskRouter {
             uri_method: String::new(),
         };
 
-        // Route based on strategy
-        match strategy {
-            RoutingStrategy::Broadcast => {
+        match delivery {
+            TaskDelivery::Broadcast => {
                 // Publish to all subscribers
                 let count = channel
                     .publish(channel_msg)
@@ -376,54 +386,71 @@ impl TaskRouter {
                     .map_err(|e| TaskRouterError::ChannelError(e.to_string()))?;
                 Ok(count)
             }
-            RoutingStrategy::RoundRobin => {
-                // Select actor using round-robin, then send to channel
-                // Channel will deliver to that actor's subscription
-                let actor_id = self.select_round_robin(&key, &actor_ids).await?;
+            TaskDelivery::Queue => {
+                // Queued on the channel; one worker claims it with `receive`.
                 channel
                     .send(channel_msg)
                     .await
                     .map_err(|e| TaskRouterError::ChannelError(e.to_string()))?;
-                // Update load (message sent, queue depth increases)
-                self.update_actor_load(ctx, actor_id, 0).await?; // TODO: Get actual queue depth
                 Ok(1)
             }
+        }
+    }
+
+    /// Select the one member of a group that serves the next task; nothing is sent.
+    ///
+    /// ## Arguments
+    /// * `ctx`: Request context; the group is looked up in its tenant and namespace
+    /// * `group_id`: Group to select from
+    /// * `strategy`: `RoundRobin` (cycles per group), `LeastLoaded` (smallest queue depth, the
+    ///   first member of the group on a tie) or `Random`
+    /// * `queue_depths`: Mailbox depth per member the caller could read; a member without an
+    ///   entry (remote) uses its last [`Self::update_actor_load`] value, else 0
+    ///
+    /// ## Errors
+    /// `GroupNotFound`, `NoActorsInGroup` and `MissingTenant`.
+    pub async fn select_shard_actor(
+        &self,
+        ctx: &RequestContext,
+        group_id: &str,
+        strategy: RoutingStrategy,
+        queue_depths: &HashMap<String, u32>,
+    ) -> TaskRouterResult<String> {
+        let key = GroupKey::new(ctx, group_id)?;
+        let actor_ids = self.group_members(&key).await?;
+        self.pick(ctx, &key, &actor_ids, strategy, queue_depths).await
+    }
+
+    /// Members of a group; an empty group is an error because nothing can be selected from it.
+    async fn group_members(&self, key: &GroupKey) -> TaskRouterResult<Vec<String>> {
+        let groups = self.groups.read().await;
+        let group = groups
+            .get(key)
+            .ok_or_else(|| TaskRouterError::GroupNotFound(key.group_id.clone()))?;
+        if group.shard_actor_ids.is_empty() {
+            return Err(TaskRouterError::NoActorsInGroup(key.group_id.clone()));
+        }
+        Ok(group.shard_actor_ids.clone())
+    }
+
+    /// One member by `strategy`.
+    async fn pick(
+        &self,
+        ctx: &RequestContext,
+        key: &GroupKey,
+        actor_ids: &[String],
+        strategy: RoutingStrategy,
+        queue_depths: &HashMap<String, u32>,
+    ) -> TaskRouterResult<String> {
+        match strategy {
+            RoutingStrategy::RoundRobin => self.select_round_robin(key, actor_ids).await,
             RoutingStrategy::LeastLoaded => {
-                // Select least-loaded actor
-                let actor_id = self.select_least_loaded(ctx, &actor_ids).await?;
-                channel
-                    .send(channel_msg)
-                    .await
-                    .map_err(|e| TaskRouterError::ChannelError(e.to_string()))?;
-                // Update load
-                self.update_actor_load(ctx, actor_id, 0).await?; // TODO: Get actual queue depth
-                Ok(1)
+                self.select_least_loaded(ctx, actor_ids, queue_depths).await
             }
             RoutingStrategy::Random => {
-                // Select random actor
                 use rand::Rng;
-                let mut rng = rand::thread_rng();
-                let idx = rng.gen_range(0..actor_ids.len());
-                let actor_id = actor_ids[idx].clone();
-                channel
-                    .send(channel_msg)
-                    .await
-                    .map_err(|e| TaskRouterError::ChannelError(e.to_string()))?;
-                self.update_actor_load(ctx, actor_id, 0).await?;
-                Ok(1)
-            }
-            RoutingStrategy::Hash => {
-                // Use consistent hashing (simple hash for now)
-                // TODO: Implement proper consistent hashing
-                let hash = self.hash_key(&message_id);
-                let idx = hash % actor_ids.len() as u64;
-                let actor_id = actor_ids[idx as usize].clone();
-                channel
-                    .send(channel_msg)
-                    .await
-                    .map_err(|e| TaskRouterError::ChannelError(e.to_string()))?;
-                self.update_actor_load(ctx, actor_id, 0).await?;
-                Ok(1)
+                let idx = rand::thread_rng().gen_range(0..actor_ids.len());
+                Ok(actor_ids[idx].clone())
             }
         }
     }
@@ -446,18 +473,20 @@ impl TaskRouter {
         &self,
         ctx: &RequestContext,
         actor_ids: &[String],
+        queue_depths: &HashMap<String, u32>,
     ) -> TaskRouterResult<String> {
         let (tenant, namespace) = scope_of(ctx)?;
         let loads = self.actor_loads.read().await;
         let depth_of = |actor_id: &String| {
-            loads
-                .get(&ActorKey {
-                    tenant: tenant.clone(),
-                    namespace: namespace.clone(),
-                    actor_id: actor_id.clone(),
-                })
-                .map(|l| l.queue_depth)
-                .unwrap_or(0)
+            queue_depths.get(actor_id).copied().unwrap_or_else(|| {
+                loads
+                    .get(&ActorKey {
+                        tenant: tenant.clone(),
+                        namespace: namespace.clone(),
+                        actor_id: actor_id.clone(),
+                    })
+                    .map_or(0, |l| l.queue_depth)
+            })
         };
 
         if actor_ids.is_empty() {
@@ -477,15 +506,6 @@ impl TaskRouter {
         }
 
         Ok(best_actor.clone())
-    }
-
-    /// Hash key for consistent hashing
-    fn hash_key(&self, key: &str) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        hasher.finish()
     }
 
     /// Get shard group information
@@ -631,6 +651,57 @@ mod tests {
         assert_eq!(retrieved.shard_actor_ids[0], "actor-2");
     }
 
+    /// A router whose group channel is one shared instance, so tests can attach consumers to it.
+    async fn router_with_shared_channel() -> (TaskRouter, Arc<dyn Channel>) {
+        let channel = create_test_channel("test-group").await.unwrap();
+        let shared = channel.clone();
+        let router = TaskRouter::new(move |_scope, _name| {
+            let channel = shared.clone();
+            async move { Ok(channel) }
+        });
+        router
+            .register_group(
+                &ctx(),
+                create_test_group("test-group", vec!["a-1".to_string(), "a-2".to_string()]),
+            )
+            .await
+            .unwrap();
+        (router, channel)
+    }
+
+    #[tokio::test]
+    async fn a_queued_task_is_claimed_by_exactly_one_of_two_workers() {
+        let (router, channel) = router_with_shared_channel().await;
+
+        let delivered = router
+            .route_task(&ctx(), "test-group", b"job".to_vec(), TaskDelivery::Queue)
+            .await
+            .unwrap();
+
+        assert_eq!(delivered, 1);
+        let first = channel.try_receive(1).await.unwrap();
+        let second = channel.try_receive(1).await.unwrap();
+        assert_eq!((first.len(), second.len()), (1, 0), "one worker gets it, the other nothing");
+        assert_eq!(first[0].payload, b"job");
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_task_reaches_every_subscriber() {
+        use futures::StreamExt;
+        let (router, channel) = router_with_shared_channel().await;
+        let mut one = channel.subscribe(None).await.unwrap();
+        let mut two = channel.subscribe(None).await.unwrap();
+
+        let delivered = router
+            .route_task(&ctx(), "test-group", b"job".to_vec(), TaskDelivery::Broadcast)
+            .await
+            .unwrap();
+
+        assert_eq!(delivered, 2);
+        assert_eq!(one.next().await.unwrap().payload, b"job");
+        assert_eq!(two.next().await.unwrap().payload, b"job");
+    }
+
     #[tokio::test]
     async fn test_route_task_broadcast() {
         let router = create_test_router();
@@ -644,7 +715,7 @@ mod tests {
         let result = router
             .route_task(&ctx(), "test-group",
                 b"task-data".to_vec(),
-                RoutingStrategy::Broadcast,
+                TaskDelivery::Broadcast,
             )
             .await;
         // Broadcast should succeed (even if no subscribers yet)
@@ -665,21 +736,21 @@ mod tests {
         let result1 = router
             .route_task(&ctx(), "test-group",
                 b"task-1".to_vec(),
-                RoutingStrategy::RoundRobin,
+                TaskDelivery::Queue,
             )
             .await
             .unwrap();
         let result2 = router
             .route_task(&ctx(), "test-group",
                 b"task-2".to_vec(),
-                RoutingStrategy::RoundRobin,
+                TaskDelivery::Queue,
             )
             .await
             .unwrap();
         let result3 = router
             .route_task(&ctx(), "test-group",
                 b"task-3".to_vec(),
-                RoutingStrategy::RoundRobin,
+                TaskDelivery::Queue,
             )
             .await
             .unwrap();
@@ -705,7 +776,7 @@ mod tests {
 
         // Route task - should select actor-2 (least loaded)
         let result = router
-            .route_task(&ctx(), "test-group", b"task".to_vec(), RoutingStrategy::LeastLoaded)
+            .route_task(&ctx(), "test-group", b"task".to_vec(), TaskDelivery::Queue)
             .await
             .unwrap();
         assert_eq!(result, 1);
@@ -722,24 +793,7 @@ mod tests {
         router.register_group(&ctx(), group).await.unwrap();
 
         let result = router
-            .route_task(&ctx(), "test-group", b"task".to_vec(), RoutingStrategy::Random)
-            .await
-            .unwrap();
-        assert_eq!(result, 1);
-    }
-
-    #[tokio::test]
-    async fn test_route_task_hash() {
-        let router = create_test_router();
-        let group = create_test_group(
-            "test-group",
-            vec!["actor-1".to_string(), "actor-2".to_string()],
-        );
-
-        router.register_group(&ctx(), group).await.unwrap();
-
-        let result = router
-            .route_task(&ctx(), "test-group", b"task".to_vec(), RoutingStrategy::Hash)
+            .route_task(&ctx(), "test-group", b"task".to_vec(), TaskDelivery::Queue)
             .await
             .unwrap();
         assert_eq!(result, 1);
@@ -752,7 +806,7 @@ mod tests {
         let result = router
             .route_task(&ctx(), "non-existent",
                 b"task".to_vec(),
-                RoutingStrategy::RoundRobin,
+                TaskDelivery::Queue,
             )
             .await;
         assert!(matches!(result, Err(TaskRouterError::GroupNotFound(_))));
@@ -766,7 +820,7 @@ mod tests {
         router.register_group(&ctx(), group).await.unwrap();
 
         let result = router
-            .route_task(&ctx(), "test-group", b"task".to_vec(), RoutingStrategy::RoundRobin)
+            .route_task(&ctx(), "test-group", b"task".to_vec(), TaskDelivery::Queue)
             .await;
         assert!(matches!(result, Err(TaskRouterError::NoActorsInGroup(_))));
     }
@@ -805,7 +859,11 @@ mod tests {
 
         // Select least-loaded should return actor-1
         let selected = router
-            .select_least_loaded(&ctx(), &["actor-1".to_string(), "actor-2".to_string()])
+            .select_least_loaded(
+                &ctx(),
+                &["actor-1".to_string(), "actor-2".to_string()],
+                &HashMap::new(),
+            )
             .await
             .unwrap();
         assert_eq!(selected, "actor-1");
@@ -874,10 +932,13 @@ mod tests {
             Err(TaskRouterError::GroupNotFound(_))
         ));
         assert!(matches!(
-            router.route_task(&a, "g", b"t".to_vec(), RoutingStrategy::Hash).await,
+            router.route_task(&a, "g", b"t".to_vec(), TaskDelivery::Queue).await,
             Err(TaskRouterError::GroupNotFound(_))
         ));
-        assert_eq!(router.route_task(&b, "g", b"t".to_vec(), RoutingStrategy::Hash).await.unwrap(), 1);
+        assert_eq!(
+            router.route_task(&b, "g", b"t".to_vec(), TaskDelivery::Queue).await.unwrap(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -893,10 +954,10 @@ mod tests {
         }
         let key = |c: &RequestContext| GroupKey::new(c, "g").unwrap();
 
-        router.route_task(&a, "g", b"1".to_vec(), RoutingStrategy::RoundRobin).await.unwrap();
-        router.route_task(&a, "g", b"2".to_vec(), RoutingStrategy::RoundRobin).await.unwrap();
-        router.route_task(&a, "g", b"3".to_vec(), RoutingStrategy::RoundRobin).await.unwrap();
-        router.route_task(&b, "g", b"1".to_vec(), RoutingStrategy::RoundRobin).await.unwrap();
+        let none = HashMap::new();
+        for c in [&a, &a, &a, &b] {
+            select(&router, c, RoutingStrategy::RoundRobin, &none).await.unwrap();
+        }
 
         let counters = router.round_robin_counters.read().await;
         assert_eq!(counters.get(&key(&a)), Some(&3));
@@ -912,8 +973,165 @@ mod tests {
         router.update_actor_load(&a, "x".to_string(), 10).await.unwrap();
         router.update_actor_load(&b, "y".to_string(), 10).await.unwrap();
 
-        assert_eq!(router.select_least_loaded(&a, &actors).await.unwrap(), "y");
-        assert_eq!(router.select_least_loaded(&b, &actors).await.unwrap(), "x");
+        let none = HashMap::new();
+        assert_eq!(router.select_least_loaded(&a, &actors, &none).await.unwrap(), "y");
+        assert_eq!(router.select_least_loaded(&b, &actors, &none).await.unwrap(), "x");
+    }
+
+    fn members(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    fn depths(entries: &[(&str, u32)]) -> HashMap<String, u32> {
+        entries.iter().map(|(id, d)| (id.to_string(), *d)).collect()
+    }
+
+    async fn select(
+        router: &TaskRouter,
+        ctx: &RequestContext,
+        strategy: RoutingStrategy,
+        queue_depths: &HashMap<String, u32>,
+    ) -> TaskRouterResult<String> {
+        router.select_shard_actor(ctx, "g", strategy, queue_depths).await
+    }
+
+    #[tokio::test]
+    async fn select_round_robin_cycles_per_group_and_tenant() {
+        let router = create_test_router();
+        let a = ctx_for("tenant-a", "ns");
+        let b = ctx_for("tenant-b", "ns");
+        for c in [&a, &b] {
+            router.register_group(c, create_test_group("g", members(&["x", "y", "z"]))).await.unwrap();
+        }
+        let none = HashMap::new();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(select(&router, &a, RoutingStrategy::RoundRobin, &none).await.unwrap());
+        }
+        assert_eq!(seen, ["x", "y", "z", "x"]);
+        // Tenant b has its own counter: it starts at the first member.
+        assert_eq!(select(&router, &b, RoutingStrategy::RoundRobin, &none).await.unwrap(), "x");
+    }
+
+    #[tokio::test]
+    async fn select_least_loaded_picks_the_lowest_reported_depth() {
+        let router = create_test_router();
+        router.register_group(&ctx(), create_test_group("g", members(&["x", "y", "z"]))).await.unwrap();
+
+        let picked = select(
+            &router,
+            &ctx(),
+            RoutingStrategy::LeastLoaded,
+            &depths(&[("x", 5), ("y", 2), ("z", 9)]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(picked, "y");
+    }
+
+    #[tokio::test]
+    async fn select_least_loaded_breaks_ties_by_group_order() {
+        let router = create_test_router();
+        router.register_group(&ctx(), create_test_group("g", members(&["x", "y", "z"]))).await.unwrap();
+
+        for _ in 0..3 {
+            let picked = select(
+                &router,
+                &ctx(),
+                RoutingStrategy::LeastLoaded,
+                &depths(&[("x", 4), ("y", 1), ("z", 1)]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(picked, "y");
+        }
+    }
+
+    #[tokio::test]
+    async fn select_least_loaded_uses_the_last_known_depth_for_an_unreported_member() {
+        let router = create_test_router();
+        router.register_group(&ctx(), create_test_group("g", members(&["x", "y"]))).await.unwrap();
+        router.update_actor_load(&ctx(), "y".to_string(), 1).await.unwrap();
+
+        // x is reported busy, y is remote with a last known depth of 1.
+        let picked =
+            select(&router, &ctx(), RoutingStrategy::LeastLoaded, &depths(&[("x", 3)])).await.unwrap();
+        assert_eq!(picked, "y");
+        // A reported depth wins over the stored one.
+        let picked = select(
+            &router,
+            &ctx(),
+            RoutingStrategy::LeastLoaded,
+            &depths(&[("x", 0), ("y", 7)]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(picked, "x");
+    }
+
+    #[tokio::test]
+    async fn select_random_stays_within_the_group() {
+        let router = create_test_router();
+        router.register_group(&ctx(), create_test_group("g", members(&["x", "y"]))).await.unwrap();
+        let none = HashMap::new();
+        for _ in 0..50 {
+            let picked = select(&router, &ctx(), RoutingStrategy::Random, &none).await.unwrap();
+            assert!(picked == "x" || picked == "y", "{picked}");
+        }
+    }
+
+    #[tokio::test]
+    async fn select_errors_are_typed() {
+        let router = create_test_router();
+        let none = HashMap::new();
+        router.register_group(&ctx(), create_test_group("g", vec![])).await.unwrap();
+        router.register_group(&ctx(), create_test_group("h", members(&["x"]))).await.unwrap();
+
+        for strategy in [RoutingStrategy::RoundRobin, RoutingStrategy::LeastLoaded, RoutingStrategy::Random] {
+            assert!(matches!(
+                select(&router, &ctx(), strategy, &none).await,
+                Err(TaskRouterError::NoActorsInGroup(id)) if id == "g"
+            ));
+        }
+        assert!(matches!(
+            router.select_shard_actor(&ctx(), "missing", RoutingStrategy::Random, &none).await,
+            Err(TaskRouterError::GroupNotFound(id)) if id == "missing"
+        ));
+        assert!(matches!(
+            router.select_shard_actor(&ctx_for("", "ns"), "h", RoutingStrategy::Random, &none).await,
+            Err(TaskRouterError::MissingTenant)
+        ));
+    }
+
+    #[tokio::test]
+    async fn select_does_not_see_the_group_of_another_tenant_or_namespace() {
+        let router = create_test_router();
+        router
+            .register_group(&ctx_for("tenant-a", "ns"), create_test_group("g", members(&["x"])))
+            .await
+            .unwrap();
+        let none = HashMap::new();
+
+        for other in [ctx_for("tenant-b", "ns"), ctx_for("tenant-a", "other-ns")] {
+            assert!(matches!(
+                select(&router, &other, RoutingStrategy::RoundRobin, &none).await,
+                Err(TaskRouterError::GroupNotFound(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn route_task_does_not_store_a_load_for_the_selected_actor() {
+        let router = create_test_router();
+        router.register_group(&ctx(), group_of_two()).await.unwrap();
+        for delivery in [TaskDelivery::Queue, TaskDelivery::Broadcast] {
+            router.route_task(&ctx(), "test-group", b"t".to_vec(), delivery).await.unwrap();
+        }
+        assert!(router.actor_loads.read().await.is_empty());
+    }
+
+    fn group_of_two() -> ShardGroup {
+        create_test_group("test-group", members(&["actor-1", "actor-2"]))
     }
 
     #[tokio::test]
@@ -929,7 +1147,7 @@ mod tests {
             .register_group(&a, create_test_group("g", vec!["x".to_string()]))
             .await
             .unwrap();
-        router.route_task(&a, "g", b"t".to_vec(), RoutingStrategy::Broadcast).await.unwrap();
+        router.route_task(&a, "g", b"t".to_vec(), TaskDelivery::Broadcast).await.unwrap();
 
         assert_eq!(
             *seen.lock().unwrap(),
@@ -962,7 +1180,7 @@ mod tests {
             Err(TaskRouterError::MissingTenant)
         ));
         assert!(matches!(
-            router.route_task(&none, "g", vec![], RoutingStrategy::Broadcast).await,
+            router.route_task(&none, "g", vec![], TaskDelivery::Broadcast).await,
             Err(TaskRouterError::MissingTenant)
         ));
         assert_eq!(

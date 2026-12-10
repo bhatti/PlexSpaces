@@ -535,13 +535,23 @@ async fn malformed_requests_cannot_wedge_a_half_open_breaker() {
         let mut oversized = get_request("/ok", vec![]);
         oversized.method = "POST".to_string();
         oversized.body = vec![0u8; 16 * 1024 * 1024 + 1];
-        for bad in [bad_method, oversized, get_request("/a/../b", vec![])] {
+        for (bad, refusal) in [
+            (bad_method, "HTTP request failed: invalid HTTP method NOT A METHOD"),
+            (
+                oversized,
+                "HTTP request failed: request body is 16777217 bytes, the maximum is 16777216 bytes",
+            ),
+            (
+                get_request("/a/../b", vec![]),
+                "invalid URL: path_and_query contains a '..' segment",
+            ),
+        ] {
             let result = client.execute("shared", bad).await;
             assert!(
                 !matches!(result, Err(plexspaces_actor::OutboundHttpClientError::CircuitOpen { .. })),
                 "a malformed request must not be judged by (or use up) the breaker: {result:?}"
             );
-            assert!(result.is_err());
+            assert_eq!(result.unwrap_err().to_string(), refusal);
         }
     }
 
@@ -626,10 +636,10 @@ async fn links_restrict_their_users_by_allowed_tenants() {
     });
     let client = ResilientOutboundHttpClient::from_runtime_config(&rt).expect("build client");
 
-    assert!(client.link_allows_tenant("restricted", "acme"));
-    assert!(!client.link_allows_tenant("restricted", "globex"));
-    assert!(client.link_allows_tenant("open", "globex"));
-    assert!(!client.link_allows_tenant("unknown", "acme"), "an unknown link allows no one");
+    assert!(client.link_allows_tenant("restricted", "acme").await);
+    assert!(!client.link_allows_tenant("restricted", "globex").await);
+    assert!(client.link_allows_tenant("open", "globex").await);
+    assert!(!client.link_allows_tenant("unknown", "acme").await, "an unknown link allows no one");
 }
 
 #[tokio::test]
@@ -662,8 +672,16 @@ async fn malformed_requests_do_not_trip_the_shared_circuit_breaker() {
     for _ in 0..5 {
         let mut bad = get_request("/ok", vec![]);
         bad.method = "NOT A METHOD".to_string();
-        assert!(client.execute("shared", bad).await.is_err());
-        assert!(client.execute("shared", get_request("/../x", vec![])).await.is_err());
+        assert!(matches!(
+            client.execute("shared", bad).await,
+            Err(plexspaces_actor::OutboundHttpClientError::RequestFailed(m))
+                if m == "invalid HTTP method NOT A METHOD"
+        ));
+        assert!(matches!(
+            client.execute("shared", get_request("/../x", vec![])).await,
+            Err(plexspaces_actor::OutboundHttpClientError::InvalidUrl(m))
+                if m == "path_and_query contains a '..' segment"
+        ));
     }
 
     let ok = client

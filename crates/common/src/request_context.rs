@@ -44,6 +44,11 @@ pub use crate::request_context_ext::RequestContextExt;
 pub const AUTH_REQUIRED_HINT: &str =
     " Authentication required: provide a valid JWT in Authorization header (HTTP) or use mTLS (gRPC). For local testing, set PLEXSPACES_DISABLE_AUTH=1.";
 
+/// The one text of every namespace denial (here and in the actor registry and `ActorRef`
+/// errors): it must not differ between an existing and a missing resource, so it is defined
+/// once.
+pub const NAMESPACE_NOT_ALLOWED_MESSAGE: &str = "namespace is not allowed for this caller";
+
 /// Errors that can occur when constructing or validating a `RequestContext`.
 #[derive(Debug, thiserror::Error)]
 pub enum RequestContextError {
@@ -53,7 +58,7 @@ pub enum RequestContextError {
     /// The caller's token does not reach the requested namespace. Decided from the grant and the
     /// name alone, so the message is the same for an existing and a missing resource and never
     /// lists what the caller may reach. Maps to gRPC `PermissionDenied` / HTTP 403.
-    #[error("namespace is not allowed for this caller")]
+    #[error("{}", NAMESPACE_NOT_ALLOWED_MESSAGE)]
     NamespaceNotAllowed,
 }
 

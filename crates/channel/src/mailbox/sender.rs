@@ -362,7 +362,8 @@ impl Mailbox {
     }
 
     async fn nack_durable(&self, durable: &DurableState, message: &ProtoMessage) -> Result<(), MailboxError> {
-        if let Err(e) = durable.channel.nack(&message.id, true, None).await {
+        let delay = durable::redelivery_backoff(message.delivery_count);
+        if let Err(e) = durable.channel.nack(&message.id, true, Some(delay)).await {
             self.metrics.delivery(Delivery::NackFailed);
             return Err(MailboxError::StorageError(format!("Failed to nack message: {e}")));
         }
@@ -473,6 +474,11 @@ impl Mailbox {
             }
             idle.await;
         }
+    }
+
+    /// Messages whose processing has begun and not ended (what a graceful shutdown waits for).
+    pub fn in_flight(&self) -> usize {
+        self.in_progress.load(Ordering::Acquire)
     }
 
     /// Mark the start of message processing (for graceful-shutdown draining).

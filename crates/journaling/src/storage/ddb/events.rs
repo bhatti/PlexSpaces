@@ -73,6 +73,23 @@ impl DynamoDBJournalStorage {
         self.sequence_range(&self.tables.events, key, EVENT_PREFIX, from_sequence, u64::MAX)
     }
 
+    /// Sequence of the newest event row, 0 when there is none.
+    pub(super) async fn last_event_sequence_of(&self, key: &ActorKey<'_>) -> JournalResult<u64> {
+        self.last_sequence::<ActorEvent>(&self.tables.events, key).await
+    }
+
+    /// Delete events with sequence <= `sequence`; returns the number deleted.
+    pub(super) async fn delete_events_through(
+        &self,
+        key: &ActorKey<'_>,
+        sequence: u64,
+    ) -> JournalResult<u64> {
+        let query = self
+            .sequence_range(&self.tables.events, key, EVENT_PREFIX, 0, sequence)
+            .projection_expression("sk");
+        self.delete_matching(&self.tables.events, &key.pk, query).await
+    }
+
     /// Store one event and return its sequence.
     pub(super) async fn put_event(&self, scope: Scope<'_>, event: &ActorEvent) -> JournalResult<u64> {
         let sequences = self
@@ -115,7 +132,7 @@ impl DynamoDBJournalStorage {
         from_sequence: u64,
         page_request: &PageRequest,
     ) -> JournalResult<(Vec<ActorEvent>, PageResponse)> {
-        let window = PageWindow::from_request(page_request);
+        let window = PageWindow::from_request(page_request)?;
         let query = self.events_from(key, from_sequence);
         let events = match self.key_after_skipping(&query, key, window.skip as usize).await? {
             Skipped::Exhausted => Vec::new(),

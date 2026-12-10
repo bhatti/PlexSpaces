@@ -451,12 +451,10 @@ async fn test_node_startup_is_not_blocked_by_auto_deploy() {
         let _ = node_clone.start().await;
     });
 
-    let http_addr = format!("127.0.0.1:{}", grpc_port);
-    let connected = plexspaces_test_utils::net::wait_until_listening(
-        &http_addr,
-        super::test_helpers::HANG_GUARD,
-    )
-    .await;
+    let connected = matches!(
+        tokio::time::timeout(super::test_helpers::HANG_GUARD, node.wait_ready()).await,
+        Ok(Ok(()))
+    );
 
     handle.abort();
 

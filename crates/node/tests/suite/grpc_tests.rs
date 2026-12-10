@@ -10,7 +10,10 @@
 
 use plexspaces_actor::{Actor, ActorContext, ActorId, BehaviorError, BehaviorType, Message};
 use plexspaces_actor::{ActorBuilder, ActorRef};
-use plexspaces_node::{grpc_client::RemoteActorClient, Node, NodeBuilder};
+use plexspaces_node::{
+    grpc_client::{RemoteActorClient, RemoteClientError},
+    Node, NodeBuilder,
+};
 use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_proto::{
     actor::v1::SendMessageRequest, common::v1::Message as ProtoMessageCommon,
@@ -192,9 +195,9 @@ async fn test_client_connection_failure() {
         .expect("a lazy channel is created without reaching the node");
     let msg = create_proto_message_common("msg-1", "sender-1", "nobody@127.0.0.1", b"{}".to_vec());
 
-    let result = client.send_message(msg).await;
+    let error = client.send_message(msg).await.unwrap_err();
 
-    assert!(result.is_err(), "Expected connection failure");
+    assert_eq!(error.code(), Some(tonic::Code::Unavailable), "{error}");
 }
 
 #[tokio::test]
@@ -252,14 +255,8 @@ async fn test_send_message_to_nonexistent_actor_via_client() {
 
     let result = client.send_message(proto_msg).await;
 
-    // Expect any error — either actor-not-found or invalid-actor-id (the canonical ID
-    // format is unambiguous in the registry but may fail validation at the gRPC boundary
-    // depending on how the service parses the actor_type field).
-    assert!(
-        result.is_err(),
-        "Expected error for nonexistent actor, got: {:?}",
-        result
-    );
+    let err = result.expect_err("Expected error for nonexistent actor");
+    assert_eq!(err.code(), Some(tonic::Code::NotFound), "{err:?}");
 }
 
 #[tokio::test]
@@ -341,19 +338,15 @@ async fn test_client_with_invalid_message() {
 
     let result = client.send_message(proto_msg).await;
 
-    assert!(
-        result.is_err(),
-        "Expected validation error for empty receiver_id"
-    );
     // RemoteActorClient maps receiver_id to actor_type; empty receiver → Missing actor_type.
-    let err = result.unwrap_err();
+    let err = result.expect_err("Expected validation error for empty receiver_id");
     assert!(
-        err.contains("receiver")
-            || err.contains("actor_type")
-            || err.contains("empty")
-            || err.contains("Missing"),
-        "Unexpected error: {}",
-        err
+        matches!(
+            &err,
+            RemoteClientError::Rpc { operation: "send_message", code, message }
+                if *code == tonic::Code::InvalidArgument && message == "Missing actor_type"
+        ),
+        "Unexpected error: {err:?}"
     );
 }
 
@@ -393,8 +386,7 @@ async fn test_send_message_missing_message() {
 
     let response = ActorServiceTrait::send_message(&service, request).await;
 
-    assert!(response.is_err(), "Should fail for missing actor_type");
-    let err = response.unwrap_err();
+    let err = response.expect_err("Should fail for missing actor_type");
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("actor_type"));
 }
@@ -417,8 +409,7 @@ async fn test_send_message_missing_receiver() {
 
     let response = ActorServiceTrait::send_message(&service, request).await;
 
-    assert!(response.is_err(), "Should fail for empty receiver");
-    let err = response.unwrap_err();
+    let err = response.expect_err("Should fail for empty receiver");
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(err.message().contains("actor_type"));
 }
@@ -477,7 +468,6 @@ async fn test_unimplemented_methods_return_unimplemented_status() {
         }),
     )
     .await;
-    assert!(result.is_err());
     let err = result.unwrap_err();
     assert_eq!(
         err.code(),
@@ -497,13 +487,7 @@ async fn test_unimplemented_methods_return_unimplemented_status() {
         }),
     )
     .await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.code() == tonic::Code::Unimplemented
-            || err.code() == tonic::Code::InvalidArgument
-            || err.code() == tonic::Code::Internal
-    );
+    assert_eq!(result.unwrap_err().code(), tonic::Code::Unimplemented);
 
     let result = ActorServiceTrait::delete_actor(
         &service,
@@ -515,13 +499,7 @@ async fn test_unimplemented_methods_return_unimplemented_status() {
         }),
     )
     .await;
-    assert!(result.is_err());
-    let err_code = result.unwrap_err().code();
-    assert!(
-        err_code == tonic::Code::Unimplemented || err_code == tonic::Code::InvalidArgument,
-        "expected Unimplemented or InvalidArgument, got {:?}",
-        err_code
-    );
+    assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
 }
 
 #[tokio::test]

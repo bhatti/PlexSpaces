@@ -45,8 +45,8 @@ mod ddb_tests {
 
     /// Helper to create DynamoDB storage for testing
     async fn create_ddb_storage() -> DynamoDBWorkflowStorage {
-        plexspaces_common::test_helpers::setup_aws_local_env();
-        let endpoint = plexspaces_common::test_helpers::get_dynamodb_endpoint();
+        plexspaces_test_utils::env::setup_aws_local_env();
+        let endpoint = plexspaces_test_utils::service_guards::get_dynamodb_endpoint();
 
         DynamoDBWorkflowStorage::new(
             "us-east-1".to_string(),
@@ -59,10 +59,10 @@ mod ddb_tests {
 
     /// A raw client for writing items the storage API would not produce.
     async fn raw_client() -> aws_sdk_dynamodb::Client {
-        plexspaces_common::test_helpers::setup_aws_local_env();
+        plexspaces_test_utils::env::setup_aws_local_env();
         let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .region(aws_config::Region::new("us-east-1"))
-            .endpoint_url(plexspaces_common::test_helpers::get_dynamodb_endpoint())
+            .endpoint_url(plexspaces_test_utils::service_guards::get_dynamodb_endpoint())
             .load()
             .await;
         aws_sdk_dynamodb::Client::new(&config)
@@ -1237,11 +1237,11 @@ mod ddb_tests {
             .await
             .expect("creating the table of an earlier build");
 
-        plexspaces_common::test_helpers::setup_aws_local_env();
+        plexspaces_test_utils::env::setup_aws_local_env();
         let result = DynamoDBWorkflowStorage::new(
             "us-east-1".to_string(),
             prefix,
-            Some(plexspaces_common::test_helpers::get_dynamodb_endpoint()),
+            Some(plexspaces_test_utils::service_guards::get_dynamodb_endpoint()),
         )
         .await;
         client.delete_table().table_name(&table).send().await.expect("deleting the table");
@@ -1319,7 +1319,7 @@ mod ddb_tests {
 
         // Tenant1 should not be able to access tenant2's execution
         let result = storage.get_execution(&ctx1, &exec2).await;
-        assert!(result.is_err());
+        assert!(matches!(result, Err(WorkflowError::NotFound(_))));
     }
 
     #[tokio::test]
@@ -1425,7 +1425,10 @@ mod ddb_tests {
         assert!(matches!(result, Err(WorkflowError::NotFound(_))));
 
         // The rejected calls left no trace under either tenant
-        assert!(storage.get_execution(&foreign, &exec_id).await.is_err());
+        assert!(matches!(
+            storage.get_execution(&foreign, &exec_id).await,
+            Err(WorkflowError::NotFound(m)) if m == format!("Execution {exec_id} not found")
+        ));
         let execution = storage.get_execution(&owner, &exec_id).await.unwrap();
         assert_eq!(execution.status, ExecutionStatus::ExecutionStatusPending as i32);
 

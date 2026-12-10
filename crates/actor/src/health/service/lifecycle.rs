@@ -171,11 +171,7 @@ impl PlexSpacesHealthReporter {
         if completed {
             tracing::info!(waited = ?waited, "In-flight requests drained");
         } else {
-            tracing::warn!(
-                "Drain timeout, {} requests still in flight after {:?}",
-                remaining,
-                waited
-            );
+            tracing::warn!(remaining, waited = ?waited, "Drain timeout, requests still in flight");
         }
         (remaining, waited, completed)
     }
@@ -223,7 +219,7 @@ impl PlexSpacesHealthReporter {
                 ServingStatus::ServingStatusServing => tonic_health::ServingStatus::Serving,
                 _ => tonic_health::ServingStatus::NotServing,
             };
-            let mut reporter = self.reporter.lock().await;
+            let reporter = self.reporter.lock().await;
             for service in CORE_SERVICES {
                 reporter.set_service_status(service, grpc_status).await;
             }

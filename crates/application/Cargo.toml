@@ -28,6 +28,7 @@ tracing = { workspace = true }
 serde_json = { workspace = true }
 prost-types = { workspace = true }  # For proto Duration/Timestamp types
 prost = { workspace = true }  # For protobuf decoding
+tonic = { workspace = true }  # For the status code and message a guest sees
 metrics = "0.23"  # For observability
 chrono = { workspace = true }  # For timestamps
 futures = { workspace = true }  # For stream handling

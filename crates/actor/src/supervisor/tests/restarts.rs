@@ -117,8 +117,9 @@ async fn test_temporary_restart_policy() {
     );
 
     // No restart event should follow for Temporary (try_recv should fail immediately)
-    assert!(
-        event_rx.try_recv().is_err(),
+    assert_eq!(
+        event_rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
         "Should not restart temporary actor"
     );
 }
@@ -153,7 +154,6 @@ async fn test_max_restarts_exceeded() {
             let _ = event_rx.recv().await; // ChildRestarted
         } else {
             // Third failure should exceed limit
-            assert!(result.is_err());
             match result.unwrap_err() {
                 SupervisorError::MaxRestartsExceeded => (),
                 e => panic!("Expected MaxRestartsExceeded, got {:?}", e),
@@ -202,8 +202,9 @@ async fn test_transient_child_is_restarted_only_after_abnormal_exit() {
         failed.event_type,
         plexspaces_proto::supervision::v1::SupervisorEventType::SupervisorEventChildFailed as i32
     );
-    assert!(
-        event_rx.try_recv().is_err(),
+    assert_eq!(
+        event_rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
         "a normal exit must not restart a transient child"
     );
 

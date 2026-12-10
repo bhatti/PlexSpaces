@@ -231,10 +231,22 @@ mod tests {
             json_to_prost_value(&json!(-beyond)),
             Err(JsonValueError::IntegerNotExact(-i128::from(beyond)))
         );
-        assert!(json_to_prost_value(&json!({"n": i64::MAX})).is_err());
-        assert!(json_to_prost_value(&json!({"n": i64::MIN})).is_err());
-        assert!(json_to_prost_value(&json!([u64::MAX])).is_err());
-        assert!(json_to_prost_value(&json!({"a": {"b": [i64::MAX]}})).is_err());
+        assert_eq!(
+            json_to_prost_value(&json!({"n": i64::MAX})),
+            Err(JsonValueError::IntegerNotExact(i128::from(i64::MAX)))
+        );
+        assert_eq!(
+            json_to_prost_value(&json!({"n": i64::MIN})),
+            Err(JsonValueError::IntegerNotExact(i128::from(i64::MIN)))
+        );
+        assert_eq!(
+            json_to_prost_value(&json!([u64::MAX])),
+            Err(JsonValueError::IntegerNotExact(i128::from(u64::MAX)))
+        );
+        assert_eq!(
+            json_to_prost_value(&json!({"a": {"b": [i64::MAX]}})),
+            Err(JsonValueError::IntegerNotExact(i128::from(i64::MAX)))
+        );
     }
 
     #[test]
@@ -245,7 +257,10 @@ mod tests {
             check_json(&json!(i64::MAX)),
             Err(JsonValueError::IntegerNotExact(i128::from(i64::MAX)))
         );
-        assert!(check_json(&json!({"a": {"b": [u64::MAX]}})).is_err());
+        assert_eq!(
+            check_json(&json!({"a": {"b": [u64::MAX]}})),
+            Err(JsonValueError::IntegerNotExact(i128::from(u64::MAX)))
+        );
     }
 
     #[test]

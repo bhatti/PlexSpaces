@@ -378,7 +378,10 @@ mod tests {
     async fn test_noop_devices_validate_names_and_succeed_everywhere() {
         NoopTapDevices.create("tap-ok").await.unwrap();
         NoopTapDevices.delete("tap-ok").await.unwrap();
-        assert!(NoopTapDevices.create("").await.is_err());
+        assert!(matches!(
+            NoopTapDevices.create("").await,
+            Err(FirecrackerError::ConfigurationError(_))
+        ));
     }
 
     #[tokio::test]
@@ -389,7 +392,10 @@ mod tests {
                 IpTapDevices.create(name).await,
                 Err(FirecrackerError::ConfigurationError(_))
             ));
-            assert!(IpTapDevices.delete(name).await.is_err());
+            assert!(matches!(
+                IpTapDevices.delete(name).await,
+                Err(FirecrackerError::ConfigurationError(_))
+            ));
         }
     }
 }

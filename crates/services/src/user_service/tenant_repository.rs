@@ -287,6 +287,16 @@ mod tests {
             .unwrap();
     }
 
+    /// Asserts that the startup check refused the stored row `slug`, naming it.
+    fn assert_row_refused(result: Result<(), TenantRepositoryError>, slug: &str) {
+        match result {
+            Err(TenantRepositoryError::InvalidName(message)) => {
+                assert!(message.contains(&format!("slug '{slug}'")), "{message}");
+            }
+            other => panic!("{slug}: {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn startup_accepts_stored_tenants_with_usable_names() {
         let pool = setup().await;
@@ -301,14 +311,14 @@ mod tests {
         let pool = setup().await;
         insert_raw(&pool, "default").await;
         refuse_reserved_tenant_rows(pool.clone(), false).await.unwrap();
-        assert!(refuse_reserved_tenant_rows(pool, true).await.is_err());
+        assert_row_refused(refuse_reserved_tenant_rows(pool, true).await, "default");
     }
 
     #[tokio::test]
     async fn startup_matches_reserved_names_ignoring_case() {
         let pool = setup().await;
         insert_raw(&pool, "SYSTEM").await;
-        assert!(refuse_reserved_tenant_rows(pool, false).await.is_err());
+        assert_row_refused(refuse_reserved_tenant_rows(pool, false).await, "SYSTEM");
     }
 
     #[tokio::test]
@@ -336,7 +346,7 @@ mod tests {
         refuse_reserved_tenant_rows(pool.clone(), true).await.unwrap();
         // The bad row sorts anywhere (order is by creation time); it is found on the last page too.
         insert_raw(&pool, "system").await;
-        assert!(refuse_reserved_tenant_rows(pool, true).await.is_err());
+        assert_row_refused(refuse_reserved_tenant_rows(pool, true).await, "system");
     }
 
     #[tokio::test]
@@ -367,7 +377,10 @@ mod tests {
         assert!(created);
         assert_eq!(tenant.slug, "default");
         // Names that are never usable stay refused with authentication off.
-        assert!(auth_off.get_or_create_by_slug("system", "system").await.is_err());
+        assert!(matches!(
+            auth_off.get_or_create_by_slug("system", "system").await,
+            Err(TenantRepositoryError::InvalidName(m)) if m == "tenant name is reserved"
+        ));
     }
 
     #[tokio::test]

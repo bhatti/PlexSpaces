@@ -24,7 +24,6 @@ use plexspaces_actor::HealthReporter;
 use plexspaces_proto::system::v1::system_service_server::SystemService;
 use plexspaces_proto::system::v1::*;
 use plexspaces_service_traits::NodeShutdown;
-use regex::Regex;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
 
@@ -56,36 +55,6 @@ impl SystemServiceImpl {
             host_metrics,
             node_shutdown,
         }
-    }
-}
-
-/// Describes a backup request; backup creation is not implemented, so nothing is written and
-/// the size is only an estimate.
-fn requested_backup(req: &CreateBackupRequest) -> BackupInfo {
-    // For now, backup creation is not implemented
-    // In the future, we could backup actor state, journal entries, etc.
-    let backup_id = format!("backup-{}", ulid::Ulid::new());
-
-    BackupInfo {
-        id: backup_id,
-        r#type: req.r#type,
-        status: 0, // BackupStatus::BackupStatusUnspecified
-        created_at: Some(plexspaces_proto::prost_types::Timestamp {
-            seconds: chrono::Utc::now().timestamp(),
-            nanos: 0,
-        }),
-        completed_at: None,
-        size_bytes: if req.components.is_empty() {
-            // Full backup - no size estimate until backup walks real components
-            0
-        } else {
-            // Partial backup - estimate based on component count
-            req.components.len() as u64 * 1024 * 1024 // 1MB per component estimate
-        },
-        location: req.destination.clone(),
-        checksum: String::new(),
-        components: req.components.clone(),
-        error: String::new(),
     }
 }
 
@@ -284,33 +253,10 @@ impl SystemService for SystemServiceImpl {
         &self,
         request: Request<GetConfigRequest>,
     ) -> Result<Response<GetConfigResponse>, Status> {
-        let req = request.into_inner();
-        let key_pattern = req.key_pattern;
-        let _include_secrets = req.include_secrets;
-
-        // Record metrics
+        let _ = request;
         metrics::counter!("plexspaces_node_config_requests_total").increment(1);
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!("Config retrieval requested (pattern: {})", key_pattern);
-        }
-
-        // Get node config if available via ServiceLocator::get_node_config()
-        let mut settings: Vec<plexspaces_proto::system::v1::ConfigSetting> = vec![];
-
-        // Filter by pattern if provided
-        if !key_pattern.is_empty() {
-            // Simple glob matching (supports * wildcard)
-            let pattern = key_pattern.replace("*", ".*");
-            let regex = Regex::new(&format!("^{}$", pattern))
-                .map_err(|e| Status::invalid_argument(format!("Invalid key pattern: {}", e)))?;
-
-            settings.retain(|s: &_| regex.is_match(&s.key));
-        }
-
-        Ok(Response::new(GetConfigResponse {
-            request_id: req.request_id.clone(),
-            settings,
-        }))
+        // An empty answer would read as "no settings"; the node does not expose them yet.
+        Err(Status::unimplemented("Reading the node configuration is not implemented"))
     }
 
     async fn set_config(
@@ -335,22 +281,10 @@ impl SystemService for SystemServiceImpl {
         &self,
         request: Request<GetLogsRequest>,
     ) -> Result<Response<GetLogsResponse>, Status> {
-        let _req = request.into_inner();
-
-        // Record metrics
+        let _ = request;
         metrics::counter!("plexspaces_node_logs_requests_total").increment(1);
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!("Log retrieval requested");
-        }
-
-        // For now, log retrieval is not implemented
-        // In the future, we could integrate with a log aggregation system
-        // or return recent logs from memory buffer
-        Ok(Response::new(GetLogsResponse {
-            request_id: ulid::Ulid::new().to_string(),
-            entries: vec![], // Empty for now
-            page_response: None,
-        }))
+        // An empty list would read as "no log lines"; the node keeps no log buffer yet.
+        Err(Status::unimplemented("Log retrieval is not implemented"))
     }
 
     async fn create_backup(
@@ -358,19 +292,13 @@ impl SystemService for SystemServiceImpl {
         request: Request<CreateBackupRequest>,
     ) -> Result<Response<CreateBackupResponse>, Status> {
         let req = request.into_inner();
-
-        // Record metrics
         // The enum value is caller input: unknown values share one label.
         let backup_type = BackupType::try_from(req.r#type)
             .map_or("unknown", |backup_type| backup_type.as_str_name());
         metrics::counter!("plexspaces_node_backup_requests_total", "backup_type" => backup_type)
             .increment(1);
-        tracing::info!("Backup creation requested (type: {})", req.r#type);
-
-        Ok(Response::new(CreateBackupResponse {
-            request_id: req.request_id.clone(),
-            backup: Some(requested_backup(&req)),
-        }))
+        // A made-up backup id would tell an operator a backup exists when nothing was written.
+        Err(Status::unimplemented("Backup creation is not implemented"))
     }
 
     async fn list_backups(

@@ -26,7 +26,12 @@ use super::paged::full_history;
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_workflow::*;
 use serde_json::json;
+use plexspaces_workflow::simulated::SimulatedStepDispatcher;
 use std::sync::Arc;
+
+fn executor(storage: &Arc<dyn WorkflowStorage>) -> WorkflowExecutor {
+    WorkflowExecutor::new(storage.clone(), Arc::new(SimulatedStepDispatcher))
+}
 
 /// Test workflow combining Choice and Parallel steps
 #[tokio::test]
@@ -89,7 +94,7 @@ async fn test_choice_to_parallel_workflow() -> Result<(), Box<dyn std::error::Er
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "choice-parallel", "1.0", json!({}))
+        executor(&storage).start_execution(&ctx, "choice-parallel", "1.0", json!({}))
             .await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
@@ -176,7 +181,7 @@ async fn test_map_to_choice_workflow() -> Result<(), Box<dyn std::error::Error>>
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "map-choice", "1.0", json!({})).await?;
+        executor(&storage).start_execution(&ctx, "map-choice", "1.0", json!({})).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(
@@ -248,7 +253,7 @@ async fn test_complex_multi_step_workflow() -> Result<(), Box<dyn std::error::Er
     storage.save_definition(&ctx, &definition).await?;
 
     let execution_id =
-        WorkflowExecutor::start_execution(&storage, &ctx, "complex", "1.0", json!({})).await?;
+        executor(&storage).start_execution(&ctx, "complex", "1.0", json!({})).await?;
 
     let execution = storage.get_execution(&ctx, &execution_id).await?;
     assert_eq!(

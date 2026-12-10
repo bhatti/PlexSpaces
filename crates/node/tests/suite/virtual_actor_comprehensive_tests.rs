@@ -10,7 +10,7 @@ use plexspaces_actor::{
     Actor as ActorTrait, ActorContext, ActorId, ActorRegistry, BehaviorError, BehaviorType,
     RequestContext, RequestContextExt,
 };
-use plexspaces_actor::{InitializableServiceLocator, ServiceLocator};
+use plexspaces_actor::ServiceLocator;
 use plexspaces_common::ManualClock;
 use plexspaces_journaling::VirtualActorFacet;
 use plexspaces_node::NodeBuilder;
@@ -68,22 +68,41 @@ async fn register_counter_behavior(node: &plexspaces_node::Node) {
     register_counter_factory(node, Arc::new(CounterActor::new)).await;
 }
 
+/// Adds the `gen_server` counter class of [`register_counter_behavior`] to `namespace` of the
+/// default tenant, for tests whose actors live outside the default namespace.
+async fn register_counter_behavior_in(node: &plexspaces_node::Node, namespace: &str) {
+    use plexspaces_actor::ServiceLocator;
+    let scope = plexspaces_actor::RequestContext::new_without_auth(
+        "default".to_string(),
+        namespace.to_string(),
+    );
+    node.service_locator()
+        .get_behavior_registry()
+        .await
+        .expect("the service locator owns the behavior registry")
+        .register_simple(&scope, "test", "gen_server", || {
+            Box::pin(async move {
+                Ok(Box::new(CounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
+            })
+        })
+        .await
+        .unwrap();
+}
+
 /// [`register_counter_behavior`] for a given way of building each incarnation of the actor.
 async fn register_counter_factory(
     node: &plexspaces_node::Node,
     make: Arc<dyn Fn() -> CounterActor + Send + Sync>,
 ) {
-    use plexspaces_actor::behavior_factory::BehaviorRegistry;
-    let behavior_registry = BehaviorRegistry::new();
+    use plexspaces_actor::ServiceLocator;
+    let behavior_registry = node.service_locator().get_behavior_registry().await.unwrap();
     behavior_registry
-        .register_simple("gen_server", move || {
+        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", move || {
             let make = Arc::clone(&make);
             Box::pin(async move { Ok(Box::new(make()) as Box<dyn plexspaces_actor::Actor>) })
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(behavior_registry))
-        .await;
+        .await
+        .unwrap();
 }
 
 /// Helper to create a test message with message type
@@ -1060,7 +1079,11 @@ async fn test_virtual_actor_not_found_error() {
 
     // Try to activate non-existent actor
     let result = activate_virtual_actor(&node, &actor_id).await;
-    assert!(result.is_err(), "Activating non-existent actor should fail");
+    assert!(
+        matches!(&result, Err(plexspaces_node::NodeError::ActorRegistrationFailed(_, reason))
+            if reason.contains("not a virtual actor")),
+        "Activating non-existent actor should fail: {result:?}"
+    );
 
     // Try to get metadata for non-existent actor
     let metadata = virtual_actor_metadata_optional(&node, &actor_id).await;
@@ -1172,8 +1195,9 @@ async fn test_stopping_a_passivated_virtual_actor_announces_nothing() {
 
     factory.stop_actor(&stop_ctx, &actor_id).await.unwrap();
 
-    assert!(
-        events.events.try_recv().is_err(),
+    assert_eq!(
+        events.events.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty,
         "nothing was running, so nothing is announced"
     );
 }
@@ -1490,18 +1514,16 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
     );
 
     // Register behavior for actor recreation
-    use plexspaces_actor::behavior_factory::BehaviorRegistry;
-    let registry = BehaviorRegistry::new();
+    use plexspaces_actor::ServiceLocator;
+    let registry = node.service_locator().get_behavior_registry().await.unwrap();
     registry
-        .register_simple("gen_server", || {
+        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", || {
             Box::pin(async move {
                 Ok(Box::new(DurableCounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(registry))
-        .await;
+        .await
+        .unwrap();
 
     let actor_id = runtime_actor_id("durable-counter-eager");
 
@@ -1591,7 +1613,7 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
     );
 
     // Create checkpoint manually (since auto-checkpoint may not have triggered)
-    use plexspaces_journaling::JournalStorage;
+    use plexspaces_journaling::CheckpointStore;
     use plexspaces_proto::prost_types::Timestamp;
     use plexspaces_proto::v1::journaling::{Checkpoint, CompressionType};
     use std::time::SystemTime;
@@ -1608,7 +1630,7 @@ async fn test_eager_virtual_actor_with_durability_state_preservation() {
         metadata: std::collections::HashMap::new(),
         state_schema_version: 1,
     };
-    JournalStorage::save_checkpoint(&*storage, &messaging_ctx(), &checkpoint)
+    CheckpointStore::save_checkpoint(&*storage, &messaging_ctx(), &checkpoint)
         .await
         .unwrap();
 
@@ -1686,18 +1708,16 @@ async fn test_lazy_virtual_actor_with_durability_state_preservation() {
     );
 
     // Register behavior for actor recreation
-    use plexspaces_actor::behavior_factory::BehaviorRegistry;
-    let registry = BehaviorRegistry::new();
+    use plexspaces_actor::ServiceLocator;
+    let registry = node.service_locator().get_behavior_registry().await.unwrap();
     registry
-        .register_simple("gen_server", || {
+        .register_simple(&super::test_helpers::default_behavior_scope(), "test", "gen_server", || {
             Box::pin(async move {
                 Ok(Box::new(DurableCounterActor::new()) as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(registry))
-        .await;
+        .await
+        .unwrap();
 
     let actor_id = runtime_actor_id("durable-counter-lazy");
 
@@ -1791,7 +1811,7 @@ async fn test_lazy_virtual_actor_with_durability_state_preservation() {
     );
 
     // Create checkpoint manually
-    use plexspaces_journaling::JournalStorage;
+    use plexspaces_journaling::CheckpointStore;
     use plexspaces_proto::prost_types::Timestamp;
     use plexspaces_proto::v1::journaling::{Checkpoint, CompressionType};
     use std::time::SystemTime;
@@ -1808,7 +1828,7 @@ async fn test_lazy_virtual_actor_with_durability_state_preservation() {
         metadata: std::collections::HashMap::new(),
         state_schema_version: 1,
     };
-    JournalStorage::save_checkpoint(&*storage, &messaging_ctx(), &checkpoint)
+    CheckpointStore::save_checkpoint(&*storage, &messaging_ctx(), &checkpoint)
         .await
         .unwrap();
 
@@ -2794,6 +2814,7 @@ async fn test_single_ask_type_registered_virtual_actor() {
 
     let namespace = "single-ns";
     let actor_type = "gen_server";
+    register_counter_behavior_in(&node, namespace).await;
     register_counter_type(&node, namespace, actor_type).await;
 
     let actor_id = ActorId::new("single-target", actor_type, namespace, "test-node-single")
@@ -2840,6 +2861,7 @@ async fn test_thundering_herd_type_registered_virtual_actor() {
 
     let namespace = "herd-ns";
     let actor_type = "gen_server";
+    register_counter_behavior_in(&node, namespace).await;
     register_counter_type(&node, namespace, actor_type).await;
 
     // This instance has never been spawned — it only exists as a type registration.

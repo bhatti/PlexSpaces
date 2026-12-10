@@ -169,7 +169,6 @@ mod tests {
         let deployment = ApplicationDeployment::new("test-app");
         let result = deployment.deploy().await;
 
-        assert!(result.is_err());
         assert!(matches!(
             result.unwrap_err(),
             FirecrackerError::ConfigurationError(_)

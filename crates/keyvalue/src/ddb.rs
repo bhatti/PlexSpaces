@@ -587,8 +587,14 @@ mod tests {
         assert_eq!(value_of(&stored).unwrap(), vec![0, 255, 7]);
         assert_eq!(key_of(&stored).unwrap(), "k");
         assert_eq!(string_attribute(&stored, "sk").unwrap(), "kk");
-        assert!(value_of(&Item::new()).is_err());
-        assert!(string_attribute(&Item::new(), "sk").is_err());
+        assert!(matches!(
+            value_of(&Item::new()),
+            Err(KeyValueStoreError::SerializationError(m)) if m == "item has no binary value"
+        ));
+        assert!(matches!(
+            string_attribute(&Item::new(), "sk"),
+            Err(KeyValueStoreError::SerializationError(m)) if m == "item has no 'sk'"
+        ));
     }
 
     /// Needs DynamoDB Local, e.g. `PLEXSPACES_TEST_DYNAMODB_ENDPOINT=http://localhost:8000`.

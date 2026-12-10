@@ -153,7 +153,9 @@ impl ConfigLoader {
     /// - `${VAR_NAME:-default}` - Optional env var with default
     fn substitute_env_vars(&self, content: &str) -> Result<String, ConfigLoaderError> {
         // Regex to match ${VAR_NAME} or ${VAR_NAME:-default}
-        let re = Regex::new(r"\$\{([^}:]+)(?::-([^}]+))?\}").unwrap();
+        static ENV_REFERENCE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let re = ENV_REFERENCE
+            .get_or_init(|| Regex::new(r"\$\{([^}:]+)(?::-([^}]+))?\}").expect("constant pattern"));
 
         let mut result = content.to_string();
         let mut replacements = Vec::new();
@@ -192,7 +194,11 @@ impl ConfigLoader {
     fn validate_security_in_yaml(&self, content: &str) -> Result<(), ConfigLoaderError> {
         // Parse YAML to check for hardcoded secrets
         // We'll do a simple string check for common secret patterns
-        let re = Regex::new(r#"(?i)(secret|password|key|token)\s*:\s*["']([^"']+)["']"#).unwrap();
+        static HARDCODED_SECRET: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let re = HARDCODED_SECRET.get_or_init(|| {
+            Regex::new(r#"(?i)(secret|password|key|token)\s*:\s*["']([^"']+)["']"#)
+                .expect("constant pattern")
+        });
 
         for cap in re.captures_iter(content) {
             let field_name = cap.get(1).unwrap().as_str().to_lowercase();
@@ -263,6 +269,10 @@ mod tests {
         let loader = ConfigLoader::new();
         let content = "value: ${REQUIRED_VAR}";
         let result = loader.substitute_env_vars(content);
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(ConfigLoaderError::EnvSubstitutionError(msg))
+                if msg == "Environment variable 'REQUIRED_VAR' is not set and no default provided"
+        ));
     }
 }

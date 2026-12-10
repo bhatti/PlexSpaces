@@ -60,6 +60,13 @@ fn actor_scope_ctx() -> RequestContext {
     RequestContext::new_without_auth(TENANT.to_string(), NAMESPACE.to_string())
 }
 
+fn simulated(message: &str) -> plexspaces_common::channel_service::ChannelServiceError {
+    plexspaces_common::channel_service::ChannelServiceError::new(
+        plexspaces_proto::channel::v1::ChannelErrorCode::ChannelErrorInternal,
+        message,
+    )
+}
+
 #[async_trait]
 impl ChannelService for ErrorProneChannelService {
     async fn send_to_queue(
@@ -67,9 +74,9 @@ impl ChannelService for ErrorProneChannelService {
         ctx: &RequestContext,
         queue_name: &str,
         message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<String, plexspaces_common::channel_service::ChannelServiceError> {
         if self.should_fail_send {
-            return Err("Simulated send error".into());
+            return Err(simulated("Simulated send error"));
         }
         self.inner.send_to_queue(ctx, queue_name, message).await
     }
@@ -79,7 +86,7 @@ impl ChannelService for ErrorProneChannelService {
         ctx: &RequestContext,
         topic_name: &str,
         message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<String, plexspaces_common::channel_service::ChannelServiceError> {
         self.inner.publish_to_topic(ctx, topic_name, message).await
     }
 
@@ -87,7 +94,7 @@ impl ChannelService for ErrorProneChannelService {
         &self,
         ctx: &RequestContext,
         topic_name: &str,
-    ) -> Result<BoxStream<'static, Message>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<BoxStream<'static, Message>, plexspaces_common::channel_service::ChannelServiceError> {
         self.inner.subscribe_to_topic(ctx, topic_name).await
     }
 
@@ -96,9 +103,9 @@ impl ChannelService for ErrorProneChannelService {
         ctx: &RequestContext,
         queue_name: &str,
         timeout: Option<Duration>,
-    ) -> Result<Option<Message>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<Message>, plexspaces_common::channel_service::ChannelServiceError> {
         if self.should_fail_receive {
-            return Err("Simulated receive error".into());
+            return Err(simulated("Simulated receive error"));
         }
         self.inner.receive_from_queue(ctx, queue_name, timeout).await
     }
@@ -150,8 +157,7 @@ async fn test_host_functions_send_to_queue_no_service() {
     let result = host_functions
         .send_to_queue("test-queue", "test", b"payload".to_vec())
         .await;
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("not configured"));
+    assert_eq!(result.unwrap_err().message, "Channel service not configured");
 }
 
 /// Test HostFunctions::publish_to_topic() without channel service
@@ -163,8 +169,7 @@ async fn test_host_functions_publish_to_topic_no_service() {
     let result = host_functions
         .publish_to_topic("test-topic", "test", b"payload".to_vec())
         .await;
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("not configured"));
+    assert_eq!(result.unwrap_err().message, "Channel service not configured");
 }
 
 /// Test HostFunctions::receive_from_queue() without channel service
@@ -174,8 +179,7 @@ async fn test_host_functions_receive_from_queue_no_service() {
     let host_functions = HostFunctions::new();
 
     let result = host_functions.receive_from_queue("test-queue", 1000).await;
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("not configured"));
+    assert_eq!(result.unwrap_err().message, "Channel service not configured");
 }
 
 /// Test HostFunctions::receive_from_queue() with timeout
@@ -231,7 +235,7 @@ async fn test_host_functions_receive_from_queue_error() {
         .with_tenant(TENANT.to_string(), NAMESPACE.to_string());
 
     let result = host_functions.receive_from_queue("test-queue", 0).await;
-    assert!(result.is_err());
+    assert_eq!(result.unwrap_err().message, "Simulated receive error");
 }
 
 /// `WasmRuntimeTrait::instantiate` (the ServiceLocator path) honors
@@ -279,6 +283,7 @@ async fn test_trait_instantiate_honors_durability_config() {
             None, // journal_storage
             None, // blob_service
             None, // outbound_http_client
+            None, // elastic_pool_service
         )
         .await
         .expect("Failed to instantiate through the trait");
@@ -321,11 +326,11 @@ async fn test_handle_request_error() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("error-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -393,11 +398,11 @@ async fn test_handle_event_error() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("error-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         None,           // channel_service
@@ -488,11 +493,11 @@ async fn test_channel_host_function_error_handling() {
         .build();
 
     let instance = WasmInstance::new(
-        runtime.engine(),
+        runtime.linkers(),
         module,
         ActorId::new("error-actor", "wasm-actor", "test", "local").unwrap(),
         &[],
-        Default::default(), // allowed_service_links
+        plexspaces_common::AppGrant::default(),
         limits,
         10_000_000_000, // max_fuel
         Some(channel_service),

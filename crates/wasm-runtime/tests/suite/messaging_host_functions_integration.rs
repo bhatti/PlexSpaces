@@ -16,10 +16,10 @@ mod tests {
     
     use plexspaces_wasm_runtime::component_host::MessagingImpl;
     use plexspaces_wasm_runtime::HostFunctions;
-    use plexspaces_wasm_runtime::MessageSender;
+    use plexspaces_wasm_runtime::GuestMessageSender;
     use std::sync::Arc;
 
-    /// Mock MessageSender for testing
+    /// Mock GuestMessageSender for testing
     struct MockMessageSender {
         link_calls: Arc<tokio::sync::Mutex<Vec<(String, String, String)>>>,
         unlink_calls: Arc<tokio::sync::Mutex<Vec<(String, String, String)>>>,
@@ -39,7 +39,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl MessageSender for MockMessageSender {
+    impl GuestMessageSender for MockMessageSender {
         async fn send_message(
             &self,
             _from: &str,
@@ -122,17 +122,9 @@ mod tests {
             Ok(monitor_ref)
         }
 
-        async fn demonitor_actor(
-            &self,
-            _from: &str,
-            _actor_id: &str,
-            _monitor_ref: u64,
-        ) -> Result<(), String> {
-            // Mock implementation - returns error as documented
-            Err(
-                "demonitor_actor requires monitor_ref string mapping - not yet fully implemented"
-                    .to_string(),
-            )
+        async fn demonitor_actor(&self, _from: &str, monitor_ref: u64) -> Result<(), String> {
+            // The mock holds no reference table, so every reference is unknown.
+            Err(format!("Monitor reference {monitor_ref} not found"))
         }
     }
 
@@ -227,9 +219,12 @@ mod tests {
         let result = messaging.demonitor(12345).await;
 
         // ASSERT
-        assert!(
-            result.is_err(),
-            "demonitor should return error for non-existent monitor_ref"
+        assert_eq!(
+            result.as_ref().unwrap_err(),
+            concat!(
+                r#"{"code":"internal","message":"Failed to demonitor actor: "#,
+                r#"Monitor reference 12345 not found"}"#
+            )
         );
         let error = result.unwrap_err();
         // actor-error is now a string (JSON), not a record
@@ -252,9 +247,12 @@ mod tests {
         let result = messaging.link("target-actor".to_string()).await;
 
         // ASSERT
-        assert!(
-            result.is_err(),
-            "link should fail when message sender not configured"
+        assert_eq!(
+            result.as_ref().unwrap_err(),
+            concat!(
+                r#"{"code":"internal","message":"Failed to link actor: "#,
+                r#"Message sender not configured for link_actor"}"#
+            )
         );
         let error = result.unwrap_err();
         // actor-error is now a string (JSON), not a record
@@ -277,7 +275,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl MessageSender for SenderLog {
+    impl GuestMessageSender for SenderLog {
         async fn send_message(&self, from: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
             self.from.lock().unwrap().push(from.to_string());
             Ok(())
@@ -300,7 +298,7 @@ mod tests {
         async fn monitor_actor(&self, _: &str, _: &str) -> Result<u64, String> {
             Err("unused".to_string())
         }
-        async fn demonitor_actor(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
+        async fn demonitor_actor(&self, _: &str, _: u64) -> Result<(), String> {
             Err("unused".to_string())
         }
     }
@@ -309,7 +307,7 @@ mod tests {
     async fn forward_is_always_sent_as_this_actor_not_the_named_original_sender() {
         let log = Arc::new(SenderLog::default());
         let host_functions = Arc::new(HostFunctions::with_message_sender(
-            log.clone() as Arc<dyn MessageSender>
+            log.clone() as Arc<dyn GuestMessageSender>
         ));
         let actor_id = ActorId::new("fwd", "test-type", "test-ns", "test-node").unwrap();
         let mut messaging = MessagingImpl::new(actor_id.clone(), host_functions);

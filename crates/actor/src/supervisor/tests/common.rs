@@ -50,17 +50,69 @@ pub(super) async fn create_test_supervisor(
     create_test_supervisor_with(id, strategy, crate::in_memory_object_registry().await)
 }
 
-fn create_test_supervisor_with(
+pub(super) fn create_test_supervisor_with(
     id: String,
     strategy: SupervisionStrategy,
     objects: std::sync::Arc<dyn crate::actor_context::ObjectRegistry>,
 ) -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     Supervisor::new(
-        test_actor_id_string(&id),
+        test_actor_id(&id),
         strategy,
         std::sync::Arc::new(crate::ActorRegistry::new("test-node".to_string(), objects, std::sync::Arc::new(crate::NoMetricScopes))),
         std::sync::Arc::new(plexspaces_facet::FacetRegistry::new()),
     )
+}
+
+/// A supervisor over a registry that caps every tenant at `max_actors`; returns the registry so a
+/// test can take a slot behind the supervisor's back.
+pub(super) async fn create_capped_supervisor(
+    strategy: SupervisionStrategy,
+    max_actors: u32,
+) -> (
+    Supervisor,
+    tokio::sync::mpsc::Receiver<SupervisorEvent>,
+    std::sync::Arc<crate::ActorRegistry>,
+) {
+    let limits = crate::ActorQuotaLimits::from_config(Some(&plexspaces_proto::node::v1::ActorQuota {
+        default_max_actors: max_actors,
+        tenant_overrides: Default::default(),
+    }))
+    .expect("a positive cap");
+    let registry = std::sync::Arc::new(
+        crate::ActorRegistry::new(
+            "test-node".to_string(),
+            crate::in_memory_object_registry().await,
+            std::sync::Arc::new(crate::NoMetricScopes),
+        )
+        .with_actor_quota(limits),
+    );
+    let (supervisor, events) = Supervisor::new(
+        test_actor_id("sup"),
+        strategy,
+        std::sync::Arc::clone(&registry),
+        std::sync::Arc::new(plexspaces_facet::FacetRegistry::new()),
+    );
+    (supervisor, events, registry)
+}
+
+/// A child spec whose stop never finishes (see [`crate::HangsOnTerminate`]).
+pub(super) fn hung_child_spec(id: &str) -> crate::ChildSpec {
+    create_child_spec_with(id.to_string(), RestartPolicy::Permanent, || {
+        Box::new(crate::HangsOnTerminate::silent())
+    })
+}
+
+/// Waits until child `id` has finished starting, so a stop that follows runs its cleanup (a stop
+/// of an actor that is still starting skips it). The bound only guards a hang.
+pub(super) async fn wait_until_active(supervisor: &crate::supervisor::Supervisor, id: &crate::ActorId) {
+    let actor = std::sync::Arc::clone(&supervisor.children.read().await[id].actor);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while actor.read().await.state().await != crate::actor_instance::ActorState::ActorStateActive {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the child never became active");
 }
 
 /// Helper function to create a ChildSpec with an async factory (wraps the sync actor creation).

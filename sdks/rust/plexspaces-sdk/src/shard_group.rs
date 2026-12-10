@@ -290,39 +290,46 @@ pub trait ShardGroupClientTrait: Send + Sync {
     ) -> Result<SpawnActorsResponse>;
 }
 
-/// ShardGroup client for WASM/internal apps (uses ServiceLocator directly)
+/// ShardGroup client for WASM/internal apps (uses ServiceLocator directly).
+///
+/// Every operation runs under the tenant and namespace given at construction. There is no
+/// default scope: an empty tenant is refused, so an omitted tenant can never silently gain
+/// system-wide reach (tenant isolation is a security requirement, see CLAUDE.md Rule #6).
 pub struct ShardGroupClientLocal {
     actor_service: Arc<dyn plexspaces_actor::ActorService>,
-    operation_ctx: Option<plexspaces_actor::RequestContext>,
+    operation_ctx: plexspaces_actor::RequestContext,
 }
 
 impl ShardGroupClientLocal {
-    /// Create a new ShardGroupClientLocal from ServiceLocator
-    pub async fn new(service_locator: Arc<dyn plexspaces_actor::ServiceLocator>) -> Result<Self> {
+    /// Create a client scoped to `tenant` and `namespace`; both must match those the shard
+    /// actors were created with. Fails when `tenant` is empty or the ActorService is missing.
+    pub async fn new(
+        service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
+        tenant: impl Into<String>,
+        namespace: impl Into<String>,
+    ) -> Result<Self> {
+        let tenant = tenant.into();
+        if tenant.is_empty() {
+            anyhow::bail!("ShardGroupClientLocal requires a non-empty tenant");
+        }
         let actor_service = service_locator
             .get_actor_service()
             .await
             .context("ActorService not available in ServiceLocator")?;
         Ok(Self {
             actor_service,
-            operation_ctx: None,
+            // Admin stays set: shard operations fan out to every shard actor of the group,
+            // which the actor service gates on admin even inside one tenant.
+            operation_ctx: plexspaces_actor::RequestContext::new_without_auth(
+                tenant,
+                namespace.into(),
+            )
+            .with_admin(true),
         })
     }
 
-    /// Override the request context used for all shard operations (broadcast, scatter_gather, etc.).
-    /// Required when actors were created with a non-empty tenant/namespace.
-    pub fn with_namespace(mut self, tenant: impl Into<String>, namespace: impl Into<String>) -> Self {
-        self.operation_ctx = Some(
-            plexspaces_actor::RequestContext::new_without_auth(tenant.into(), namespace.into())
-                .with_admin(true),
-        );
-        self
-    }
-
     fn get_operation_ctx(&self) -> plexspaces_actor::RequestContext {
-        self.operation_ctx
-            .clone()
-            .unwrap_or_else(|| plexspaces_actor::RequestContext::new_without_auth(String::new(), String::new()).with_admin(true))
+        self.operation_ctx.clone()
     }
 }
 
@@ -621,22 +628,23 @@ impl ShardGroupClientTrait for ShardGroupClientLocal {
 #[cfg(feature = "grpc")]
 pub struct ShardGroupClientGrpc {
     client: plexspaces_proto::actor::v1::actor_service_client::ActorServiceClient<
-        tonic::transport::Channel,
+        crate::grpc_client::AuthedChannel,
     >,
 }
 
 #[cfg(feature = "grpc")]
 impl ShardGroupClientGrpc {
-    /// Create a new ShardGroupClientGrpc connected to the specified node
-    pub async fn connect(node_addr: impl Into<String>) -> Result<Self> {
-        let addr = node_addr.into();
-        let client =
-            plexspaces_proto::actor::v1::actor_service_client::ActorServiceClient::connect(
-                addr.clone(),
-            )
-            .await
-            .with_context(|| format!("Failed to connect to node: {}", addr))?;
-        Ok(Self { client })
+    /// Connect to `node_addr`; `config` carries the bearer token and TLS settings.
+    pub async fn connect(
+        node_addr: impl Into<String>,
+        config: &crate::grpc_client::GrpcClientConfig,
+    ) -> Result<Self> {
+        let channel = config.connect(&node_addr.into()).await?;
+        Ok(Self {
+            client: plexspaces_proto::actor::v1::actor_service_client::ActorServiceClient::new(
+                channel,
+            ),
+        })
     }
 }
 
@@ -892,19 +900,24 @@ pub type ShardGroupClient = ShardGroupClientLocal;
 
 // Convenience constructors
 impl ShardGroupClientLocal {
-    /// Connect using ServiceLocator (for WASM/internal apps)
+    /// Connect using ServiceLocator (for WASM/internal apps), scoped to `tenant`/`namespace`.
     pub async fn connect(
         service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
+        tenant: impl Into<String>,
+        namespace: impl Into<String>,
     ) -> Result<Self> {
-        Self::new(service_locator).await
+        Self::new(service_locator, tenant, namespace).await
     }
 }
 
 #[cfg(feature = "grpc")]
 impl ShardGroupClientGrpc {
     /// Connect to remote node via gRPC
-    pub async fn connect_grpc(node_addr: impl Into<String>) -> Result<Self> {
-        Self::connect(node_addr).await
+    pub async fn connect_grpc(
+        node_addr: impl Into<String>,
+        config: &crate::grpc_client::GrpcClientConfig,
+    ) -> Result<Self> {
+        Self::connect(node_addr, config).await
     }
 }
 
@@ -916,19 +929,24 @@ pub enum UnifiedShardGroupClient {
 }
 
 impl UnifiedShardGroupClient {
-    /// Create client from ServiceLocator (WASM/internal)
+    /// Create client from ServiceLocator (WASM/internal), scoped to `tenant`/`namespace`
     pub async fn from_service_locator(
         service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
+        tenant: impl Into<String>,
+        namespace: impl Into<String>,
     ) -> Result<Self> {
         Ok(Self::Local(
-            ShardGroupClientLocal::new(service_locator).await?,
+            ShardGroupClientLocal::new(service_locator, tenant, namespace).await?,
         ))
     }
 
     /// Create client from node address (gRPC)
     #[cfg(feature = "grpc")]
-    pub async fn from_node_addr(node_addr: impl Into<String>) -> Result<Self> {
-        Ok(Self::Grpc(ShardGroupClientGrpc::connect(node_addr).await?))
+    pub async fn from_node_addr(
+        node_addr: impl Into<String>,
+        config: &crate::grpc_client::GrpcClientConfig,
+    ) -> Result<Self> {
+        Ok(Self::Grpc(ShardGroupClientGrpc::connect(node_addr, config).await?))
     }
 }
 

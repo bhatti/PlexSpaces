@@ -2,7 +2,7 @@
 
 ## Overview
 
-The `plexspaces-workflow` crate provides durable workflow orchestration with Temporal/Step Functions-like patterns. The executor records every status change, step attempt and signal in the workflow storage as it runs, so an execution can be queried and taken over by another node. A `WorkflowActor` can host executions behind actor messages.
+The `plexspaces-workflow` crate provides durable workflow orchestration with Temporal/Step Functions-like patterns. The executor records every status change, step attempt and signal in the workflow storage as it runs, so an execution can be queried and taken over by another node. A `WorkflowControlActor` lets actors and WASM guests start, query, cancel, signal and resume executions of their own tenant by JSON messages (see [Workflow control actor](#workflow-control-actor)).
 
 **Recovery resumes the workflow**: the executor replays the walk from the first step and skips
 every step whose COMPLETED row is in the step history (its recorded output feeds the next
@@ -10,8 +10,43 @@ step). The step that was in flight at the crash runs again as the next attempt, 
 at-least-once and its side effects must be idempotent. See
 [Resuming an interrupted execution](#resuming-an-interrupted-execution).
 
-Task steps are run by a built-in simulator driven by the step's `action` config; invoking actors
-from a task step and compensation (`on_error`) are not implemented.
+A task step calls an actor: its config names the `actor` (canonical id) and the `method`, and
+the reply is the step output (see [Task steps](#task-steps)). Compensation (`on_error`) is not
+implemented.
+
+### Task steps
+
+`WorkflowExecutor::new(storage, dispatcher)` takes an `Arc<dyn StepDispatcher>` that runs one
+attempt of a task step. The node uses `ActorStepDispatcher`, built over its `ActorService`:
+
+- Config: `{"actor": "<canonical actor id>", "method": "<handler>", "timeout_ms": 30000}`
+  (`timeout_ms` is optional, 0 or absent means 30000). A missing, empty or mistyped `actor`
+  or `method` is `InvalidStep`.
+- The call: a `call` message with the JSON payload
+  `{"action": <method>, "input": <step input>, "idempotency_key": "<execution id>:<step id>"}`,
+  sent in the tenant and namespace of the execution. The key is the same for every attempt, so a
+  handler can drop a redelivery.
+- The reply: its JSON payload is the step output. A GenServer `error_reply` is `StepFailed`
+  with the actor's error text; a reply that is not JSON is `StepFailed`.
+- Failure classes: `TargetUnavailable` (not found, unavailable, timeout) and `StepFailed` are
+  retried per the step's `RetryPolicy`; `InvalidStep` is never retried (one attempt recorded).
+  A failed local ask is classified by its gRPC status code; an error that arrives as plain
+  text (a remote hop) is `StepFailed`.
+
+Tests use `simulated::SimulatedStepDispatcher` (feature `test-support`), which runs the `action`
+steps (`fail`, `flaky`, `generate`, `transform`, `multiply`).
+
+## Module map
+
+- `executor.rs` holds the lifecycle (start, resume, the step loop); `executor/` has one file per
+  step kind (`steps`, `parallel_map`, `choice`, `wait_signal`, `task`) and the tests.
+- `storage/sql.rs` holds the pool, dialect and connection code; `storage/sql/` has `rows` (row
+  and token decoding), `storage_impl` (the `WorkflowStorage` trait), `queries` (dialect SQL and
+  multi-statement operations) and the tests.
+- `storage/ddb.rs` (feature `ddb-backend`) holds the table layout documentation and the struct;
+  `storage/ddb/` has `support` (keys, index specs, query builders), `schema`, `items`, `writes`,
+  `recovery`, `storage_impl` and the tests. Each file is a topic block of one type's methods, so
+  a file's private helpers are `pub(super)` to its siblings only.
 
 ## Features
 
@@ -27,7 +62,7 @@ from a task step and compensation (`on_error`) are not implemented.
 ## The storage contract
 
 `WorkflowStorage` (`src/storage/workflow_storage.rs`) is the single storage contract. The
-executor, `WorkflowActor`, the gRPC `WorkflowService`, the dashboard and crash recovery hold an
+executor, `WorkflowControlActor`, the gRPC `WorkflowService`, the dashboard and crash recovery hold an
 `Arc<dyn WorkflowStorage>` and never name a backend; the executor takes `&Arc<dyn
 WorkflowStorage>` because it clones the storage into the tasks of parallel and map steps.
 
@@ -38,9 +73,10 @@ use std::sync::Arc;
 let storage: Arc<dyn WorkflowStorage> = Arc::new(SqlWorkflowStorage::new_in_memory().await?);
 ```
 
-- 20 required methods are the primitives a backend implements atomically (definitions,
+- 21 required methods are the primitives a backend implements atomically (definitions,
   `create_execution_with_node`, `update_execution_status_with_version`,
-  `update_execution_output_with_version`, `update_heartbeat`, `release_ownership`,
+  `update_execution_output_with_version`, `complete_execution`, `update_heartbeat`,
+  `release_ownership`,
   `create_step_execution_with_attempt`, signals, `list_executions_by_status`,
   `list_stale_executions`, `claim_stale_execution`, ...).
 - 4 convenience wrappers (`create_execution`, `update_execution_status`,
@@ -125,9 +161,9 @@ Both backends do the same thing, and the shared conformance suite
   order (unproven).
 - **Paging**: the five lists (`list_definition_versions`, `list_definitions`,
   `get_step_execution_history`, `list_executions_by_status`, `list_stale_executions`) take a
-  `PageRequest { limit, after }` and return a `Page { items, next }`; there is no unbounded
+  `CursorPageRequest { limit, after }` and return a `Page { items, next }`; there is no unbounded
   read. `limit` is 1 to 1000: the storage REJECTS 0 and anything above with `InvalidDefinition`
-  (the services clamp what a client sends with `PageRequest::from_client`). `next` is `None`
+  (the services clamp what a client sends with `CursorPageRequest::from_client`). `next` is `None`
   only when no further row exists; **a short page is not the end** (DynamoDB filters after it
   reads), so follow `next`. A token names the tenant and namespace it was issued for and a token
   of another scope, or a malformed one, or one whose key parts do not fit the query, is
@@ -147,13 +183,13 @@ Both backends do the same thing, and the shared conformance suite
   fails.
 
 ```rust
-let mut request = PageRequest::first(200);
+let mut request = CursorPageRequest::first(200);
 loop {
     let page = storage
         .list_executions_by_status(&ctx, vec![ExecutionStatus::ExecutionStatusRunning], None, None, request)
         .await?;
     for execution in &page.items { /* ... */ }
-    match PageRequest::following(200, page.next) {
+    match CursorPageRequest::following(200, page.next) {
         Some(next) => request = next,
         None => break,
     }
@@ -266,7 +302,7 @@ Global secondary indexes:
 | executions | `definition_index` | `definition_ref` / `pk` (keys only) | `delete_definition` (is a version referenced?) |
 
 **Tables created by an earlier build must be recreated** (pre-release; no migration): the
-status and node indexes changed their keys (the sort key of both is now the immutable
+status and node indexes are keyed (the sort key of both is the immutable
 `created_key`; `status_created` and `node_heartbeat` are gone because a heartbeat rewrote
 `node_heartbeat` and a sweep over it could loop) and `scope_index` is sorted by `definition_order`.
 At startup the storage checks every index and fails naming the one that differs. The SQL
@@ -347,7 +383,7 @@ builds:
 - The proto fields `Step.config`, `WorkflowExecution.input/output`, `StepExecution.input/output`
   and `StartExecutionRequest.input` changed from `Struct` to `Value`; data written before is not
   readable.
-- DynamoDB tables written by earlier versions use other key layouts (definitions are now keyed
+- DynamoDB tables written by earlier versions use other key layouts (definitions are keyed
   `{tenant}#{namespace}#{id}` / `DEF#{version}`), lack the indexes above, or have the old
   `recovery_index` (partition `status`, all attributes, no sparse shard attribute, or keys only
   without `not_before`), or lack the `definition_index` and the `definition_ref` attribute of
@@ -525,7 +561,7 @@ let stale = storage.list_stale_executions(
     None,
     300, // threshold in seconds
     vec![ExecutionStatus::ExecutionStatusRunning],
-    PageRequest::first(100),
+    CursorPageRequest::first(100),
 ).await?;
 
 for (execution_ctx, execution) in stale.items {
@@ -546,8 +582,9 @@ for (execution_ctx, execution) in stale.items {
             // this node owns it now: resume it (completed steps are skipped) while the
             // executor keeps the heartbeat fresh
             let heartbeat = ExecutionHeartbeat::new("node-2", Arc::new(SystemClock));
-            WorkflowExecutor::execute_from_state_with_heartbeat(
-                &storage, &execution_ctx, &execution.execution_id, &heartbeat,
+            let executor = WorkflowExecutor::new(storage.clone(), dispatcher.clone());
+            executor.execute_from_state_with_heartbeat(
+                &execution_ctx, &execution.execution_id, &heartbeat,
             ).await?;
         }
         Err(WorkflowError::ConcurrentUpdate(_)) => { /* lost the race, or the owner is back */ }
@@ -565,15 +602,16 @@ guard their own writes with `update_execution_status_with_version` and
 
 A node does not call the loop above itself: it holds one `WorkflowRunner`
 (`src/runner.rs`), which owns the executions the node runs. It is node-agnostic: storage
-(`Arc<dyn WorkflowStorage>`), node id, `Arc<dyn Clock>` and a `RunnerConfig`.
+(`Arc<dyn WorkflowStorage>`), the `Arc<dyn StepDispatcher>` that runs task steps, node id,
+`Arc<dyn Clock>` and a `RunnerConfig`.
 
 ```rust
-let runner = WorkflowRunner::new(storage, "node-1", Arc::new(SystemClock), RunnerConfig::default())?;
+let runner = WorkflowRunner::new(storage, dispatcher, "node-1", Arc::new(SystemClock), RunnerConfig::default())?;
 runner.spawn_supervisor();                       // the stale scan, every scan_interval
 let id = runner.start(&ctx, "wf", "1.0", input, labels).await?;   // owned by this node, detached
 let status = runner.status(&ctx, &id).await?;    // execution + whether this node runs it
 runner.cancel(&ctx, &id).await?;                 // abort + wait for the task to end, THEN write CANCELLED
-runner.resume(&ctx, &id).await?;                 // claim a stale execution, resume it detached (WorkflowActor `Resume`)
+runner.resume(&ctx, &id).await?;                 // claim a stale execution, resume it detached (WorkflowControlActor `resume`)
 runner.scan_once(&proof).await?;                 // one stale scan; needs the cross-tenant RecoveryScope proof
 runner.close().await;                            // refuse starts, stop the supervisor
 let report = runner.stop_and_release(deadline).await; // abort, JOIN, then release per scope
@@ -598,7 +636,7 @@ let report = runner.stop_and_release(deadline).await; // abort, JOIN, then relea
   [Detailed design](../../docs/detailed-design.md#workflow-storage-tenancy-and-recovery).
 - `stop_and_release`: abort the live runs, JOIN every task, only then `release_ownership` once per
   scope of the runs that were live; a deadline that passes mid-release leaves the remaining
-  scopes owned (`StopReport::unreleased_scopes`) and peers take them after the stale threshold.
+  scopes owned (`RunnerStopReport::unreleased_scopes`) and peers take them after the stale threshold.
 - `RunnerMetrics` is the sink for `runs_active`, `runs_total{outcome}`, `recovery_scans_total`
   and `claims_total` (labels already bounded); the crate has no metrics dependency, the node
   implements it. `RunnerConfig::from_proto` fills defaults and validates (a heartbeat interval at
@@ -610,8 +648,8 @@ let report = runner.stop_and_release(deadline).await; // abort, JOIN, then relea
   no per-tenant quota:
   `max_concurrent_runs` is node-wide, which is a hard prerequisite to fix before `WorkflowService`
   is mounted on the public API.
-- `WorkflowActor` and the gRPC `WorkflowServiceImpl` start and cancel through the runner (the
-  actor's `Resume` too: `Resumed` means the resume started). See
+- `WorkflowControlActor` and the gRPC `WorkflowServiceImpl` start and cancel through the runner
+  (the actor's `resume` too: `resumed` means the resume started). See
   [Detailed design](../../docs/detailed-design.md#the-node-level-workflow-runner),
   [Installation](../../docs/installation.md#workflow-runner) and
   [Metrics](../../docs/metrics.md#workflow-runner).
@@ -633,7 +671,7 @@ the node's executions are claimed by another node at once.
 
 ### Resuming an interrupted execution
 
-`WorkflowExecutor::execute_from_state` (and the actor's `Resume` message) resume; they no longer
+`WorkflowExecutor::execute_from_state` (and the actor's `Resume` message) resume; they do not
 start over:
 
 - **Replay and skip.** The step history is read ONCE, with the execution's own
@@ -667,6 +705,54 @@ start over:
   storage keeps no consumed signals); a RUNNING wait restarts its full duration; a graceful
   shutdown that aborts executions leaves RUNNING rows, the same state as a crash.
 
+## Workflow control actor
+
+`WorkflowControlActor` is the control plane for actors and WASM guests: ask it to start, query,
+cancel, signal or resume an execution, without gRPC. Use cases: an actor orchestrates a pipeline
+by starting and awaiting executions; a Go, Python or TypeScript guest drives workflows with
+`ask`; a supervisor restarts the control actor like any actor (the executions it started belong
+to the node's runner, so none is lost).
+
+```rust,ignore
+let runner = node.workflow_runner().expect("the node is started");
+let control = spawn_workflow_control(&ctx, node.service_locator(), "workflow-control", runner)
+    .await?;
+let reply = control.ask(&ctx, call_message(json!({"query": {"executionId": id}})), timeout).await?;
+```
+
+**JSON contract.** The `call` payload is the proto3 JSON of `WorkflowControlRequest` and the
+reply payload (`message_type` `call`) the proto3 JSON of `WorkflowControlReply`:
+
+```text
+{"start": {"definitionId": "order", "definitionVersion": "1.0", "input": {"n": 7}}}
+  -> {"started": {"executionId": "01J..."}}
+{"query": {"executionId": "01J..."}}
+  -> {"status": {"status": "EXECUTION_STATUS_COMPLETED", "output": {"ok": true}}}
+{"cancel": {"executionId": "01J..."}}   -> {"cancelled": {}}
+{"signal": {"executionId": "01J...", "signalName": "approval", "payload": {"approved": true}}}
+  -> {"signalSent": {}}
+{"resume": {"executionId": "01J..."}}   -> {"resumed": {}}
+{"query": {"executionId": "missing"}}
+  -> {"failure": {"code": "WORKFLOW_ERROR_NOT_FOUND", "message": "Not found: ..."}}
+```
+
+- `start` and `resume` return while the run proceeds (PENDING or RUNNING): query for the result.
+- Every error is a `failure` with the typed `WorkflowError` code; malformed JSON, an unknown
+  field or a missing id is `WORKFLOW_ERROR_SERIALIZATION`. A bad request never crashes the actor.
+  The codes: `WORKFLOW_ERROR_STORAGE`, `_SERIALIZATION`, `_NOT_FOUND`, `_INVALID_DEFINITION`,
+  `_EXECUTION`, `_CONCURRENT_UPDATE`, `_PERMISSION_DENIED`, `_SHUTTING_DOWN` (the node stops; gRPC
+  `UNAVAILABLE`) and `_AT_CAPACITY` (a concurrency limit is reached; gRPC `RESOURCE_EXHAUSTED`) and
+  `_STORAGE_UNAVAILABLE` (a transient storage condition; gRPC `UNAVAILABLE`, see below).
+- **Tenant scoping.** The actor works in the tenant and namespace of the `RequestContext` it was
+  spawned with; a request has no scope field (an unknown field is refused), so it cannot name
+  another tenant. The control actor of another tenant answers NOT_FOUND for this tenant's
+  executions.
+- The codec is `control_json` (`request_from_json`, `request_to_json`, `reply_to_json`,
+  `reply_from_json`). Rejected: a controller the node spawns per tenant (needs a system-scope
+  behavior registry and a new `ServiceLocator` accessor), Rust-only serde enums, serde derives
+  or `pbjson` for the proto messages (not proto3 JSON / new build pipeline). See
+  [Detailed design](../../docs/detailed-design.md#workflow-control-actor).
+
 ## Step Execution
 
 - **Wait**: `duration_ms`, `duration_secs` (fractions allowed) or `until` (RFC 3339; a past
@@ -674,7 +760,8 @@ start over:
   unparsable timestamp, fails the step (`InvalidDefinition`) with the reason recorded on the
   step; it never panics.
 - **Signal**: polls `check_signal` with `plexspaces_common::compute_backoff` (10 ms, doubling,
-  capped at 1 s, with up to 50% jitter so waiting executions do not poll in lockstep), and never
+  capped at 1 s, or 30 s when the storage rings a bell for each stored signal, which also
+  wakes the wait at once; up to 50% jitter so waiting executions do not poll in lockstep), and never
   sleeps past the optional `timeout_ms` deadline; the signal is checked once more at the
   deadline. Without `timeout_ms` the step waits until the execution future is dropped. A
   missing `signal_name`, an invalid `timeout_ms` or a storage error while waiting fails the

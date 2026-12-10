@@ -94,6 +94,8 @@ impl Application for RecordingApp {
         ApplicationSettings {
             dependencies: &self.dependencies,
             start_timeout: self.start_timeout.as_ref(),
+            shutdown_timeout: None,
+            restart_policy: None,
         }
     }
 
@@ -104,7 +106,7 @@ impl Application for RecordingApp {
             .await
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    async fn stop(&mut self, _limit: Duration) -> Result<(), ApplicationError> {
         self.events.lock().unwrap().push(format!("stop:{}", self.name));
         self.stop
             .run(ApplicationError::ShutdownFailed(format!("{} refused to stop", self.name)))
@@ -807,6 +809,34 @@ async fn stopping_a_dependency_stops_its_running_dependents_first_and_lists_them
 }
 
 #[tokio::test]
+async fn the_stop_plan_names_what_a_stop_would_stop_and_stops_nothing() {
+    let f = fixture().await;
+    f.add_chain().await;
+    f.add("unrelated", &[]).await;
+    f.manager.start(&ctx(), "a").await.unwrap();
+
+    let plan = f.manager.stop_plan(&ctx(), "c").await.unwrap();
+    let missing = f.manager.stop_plan(&ctx(), "absent").await.unwrap_err();
+
+    assert_eq!(plan, ["a", "b", "c"]);
+    assert!(matches!(missing, ApplicationError::NotFound(_)), "{missing:?}");
+    for name in ["a", "b", "c"] {
+        assert_eq!(f.state(name).await, RUNNING, "{name} is untouched");
+    }
+}
+
+#[tokio::test]
+async fn the_application_count_covers_every_registered_application() {
+    let f = fixture().await;
+    assert_eq!(f.manager.application_count().await, 0);
+
+    f.add("one", &[]).await;
+    f.add("two", &[]).await;
+
+    assert_eq!(f.manager.application_count().await, 2);
+}
+
+#[tokio::test]
 async fn stopping_a_dependent_leaves_its_dependencies_running() {
     let f = fixture().await;
     f.add_chain().await;
@@ -1204,7 +1234,11 @@ async fn a_caller_that_is_dropped_mid_batch_does_not_leave_a_half_started_batch(
     f.add("a", &["b"]).await;
 
     let abandoned = timeout(Duration::from_secs(1), f.manager.start(&ctx(), "a")).await;
-    assert!(abandoned.is_err(), "the caller was dropped at its own timeout");
+    assert_eq!(
+        abandoned.unwrap_err().to_string(),
+        "deadline has elapsed",
+        "the caller was dropped at its own timeout"
+    );
     gate.release.notify_one();
 
     wait_for_state(&f, "a", RUNNING).await;
@@ -1224,7 +1258,7 @@ async fn a_caller_that_is_dropped_mid_batch_does_not_skip_the_rollback() {
     f.add_app(a).await;
 
     let abandoned = timeout(Duration::from_secs(1), f.manager.start(&ctx(), "a")).await;
-    assert!(abandoned.is_err());
+    assert_eq!(abandoned.unwrap_err().to_string(), "deadline has elapsed");
     gate.release.notify_one();
 
     wait_for_state(&f, "b", STOPPED).await;
@@ -1242,7 +1276,7 @@ async fn a_cascade_whose_caller_is_dropped_still_stops_every_application() {
     f.manager.start(&ctx(), "a").await.unwrap();
 
     let abandoned = timeout(Duration::from_secs(1), f.manager.stop(&ctx(), "b", STOP_LIMIT)).await;
-    assert!(abandoned.is_err());
+    assert_eq!(abandoned.unwrap_err().to_string(), "deadline has elapsed");
     gate.release.notify_one();
 
     wait_for_state(&f, "b", STOPPED).await;
@@ -1258,7 +1292,7 @@ async fn a_panic_in_the_application_is_an_error_for_the_caller_and_leaves_it_fai
 
     let error = f.manager.start(&ctx(), "boom").await.unwrap_err();
 
-    assert!(matches!(error, ApplicationError::Other(_)), "{error:?}");
+    assert!(matches!(error, ApplicationError::LifecycleTaskFailed(_)), "{error:?}");
     wait_for_state(&f, "boom", FAILED).await;
     // An abandoned transition may have left anything behind: it is not started again by itself.
     let again = f.manager.start(&ctx(), "boom").await.unwrap_err();
@@ -1279,7 +1313,7 @@ async fn a_panic_during_a_batch_still_rolls_back_what_the_group_started() {
 
     let error = f.manager.start(&ctx(), "z").await.unwrap_err();
 
-    assert!(matches!(&error, ApplicationError::Other(message) if message.contains("rolled back 1")), "{error:?}");
+    assert!(matches!(&error, ApplicationError::LifecycleTaskFailed(message) if message.contains("rolled back 1")), "{error:?}");
     assert_eq!(f.state("x").await, STOPPED);
     wait_for_state(&f, "z", FAILED).await;
 }
@@ -1609,7 +1643,8 @@ async fn a_panic_in_a_later_group_keeps_the_report_of_the_earlier_ones() {
     assert!(f.manager.wait_for_batches(Duration::from_secs(1)).await, "no batch is left counted");
 }
 
-/// The application's lock is part of the stop bound: a long health check cannot stall a stop.
+/// The application's lock is part of the stop bound: a health check that holds it longer than the
+/// stop's limit cannot stall the stop (a probe is itself bounded, so only a short limit meets it).
 #[tokio::test(start_paused = true)]
 async fn a_stop_does_not_wait_for_the_applications_lock_beyond_its_limit() {
     let f = fixture().await;
@@ -1624,7 +1659,7 @@ async fn a_stop_does_not_wait_for_the_applications_lock_beyond_its_limit() {
     });
     timeout(HANG_GUARD, gate.entered.notified()).await.unwrap();
 
-    let error = f.stop("only").await.unwrap_err();
+    let error = f.manager.stop(&ctx(), "only", Duration::from_secs(1)).await.unwrap_err();
 
     assert!(matches!(error, ApplicationError::ShutdownTimeout(_)), "{error:?}");
     assert_eq!(f.state("only").await, FAILED);

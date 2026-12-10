@@ -371,6 +371,9 @@ async fn main() -> Result<()> {
         // Get facets from node
         let facets_arc = node
             .service_locator()
+            .facet_manager()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("Facet manager not registered"))?
             .facet_container_for_actor(&ctx, actor_id.as_str())
             .await
             .ok_or_else(|| anyhow::anyhow!("Facets not found for actor {}", actor_id))?;

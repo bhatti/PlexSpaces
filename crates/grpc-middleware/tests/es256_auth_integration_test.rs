@@ -14,7 +14,7 @@
 
 use plexspaces_grpc_middleware::jwt::{
     sign_jwt_with_keypair, validate_bearer_token_with_keypair, validate_jwt_token_with_keypair,
-    JwtClaims,
+    JwtClaims, RejectionKind,
 };
 use plexspaces_grpc_middleware::jwt_keys::{JwtKeyError, JwtKeyPair};
 use std::path::Path;
@@ -75,8 +75,9 @@ fn test_es256_rejects_expired_token() {
     let token = sign_jwt_with_keypair(&kp, &claims).unwrap();
 
     let result = validate_jwt_token_with_keypair(&kp, &token);
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("JWT validation failed"));
+    let rejection = result.unwrap_err();
+    assert_eq!(rejection.kind(), RejectionKind::Expired);
+    assert_eq!(rejection.message(), "expired credential");
 }
 
 #[test]
@@ -89,8 +90,9 @@ fn test_es256_rejects_wrong_key() {
 
     // Verify with a different key should fail
     let result = validate_jwt_token_with_keypair(&kp2, &token);
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("JWT validation failed"));
+    let rejection = result.unwrap_err();
+    assert_eq!(rejection.kind(), RejectionKind::BadToken);
+    assert_eq!(rejection.message(), "invalid credential");
 }
 
 #[test]
@@ -114,7 +116,7 @@ fn test_es256_rejects_tampered_token() {
     );
 
     let result = validate_jwt_token_with_keypair(&kp, &tampered);
-    assert!(result.is_err());
+    assert_eq!(result.unwrap_err().kind(), RejectionKind::BadToken);
 }
 
 #[test]
@@ -124,8 +126,9 @@ fn test_es256_rejects_missing_tenant_id() {
 
     let token = sign_jwt_with_keypair(&kp, &claims).unwrap();
     let result = validate_jwt_token_with_keypair(&kp, &token);
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("tenant_id"));
+    let rejection = result.unwrap_err();
+    assert_eq!(rejection.kind(), RejectionKind::Refused);
+    assert_eq!(rejection.message(), "invalid credential");
 }
 
 #[test]
@@ -218,10 +221,7 @@ fn test_es256_from_config_auto_generate_when_nothing_configured() {
 #[test]
 fn test_es256_from_config_fails_when_nothing_configured_and_no_auto_generate() {
     let err = JwtKeyPair::from_config("", "", false).unwrap_err();
-    assert!(
-        matches!(&err, JwtKeyError::InvalidKey(m) if m.contains("No JWT key configured")),
-        "{err}"
-    );
+    assert!(matches!(&err, JwtKeyError::NotConfigured), "{err}");
 }
 
 #[test]
@@ -313,17 +313,16 @@ fn test_es256_rejects_token_signed_with_different_algorithm() {
 
     // ES256 key should reject HS256 token
     let result = validate_jwt_token_with_keypair(&es256_kp, &hs256_token);
-    assert!(result.is_err());
+    assert_eq!(result.unwrap_err().kind(), RejectionKind::BadToken);
 }
 
 #[test]
 fn test_es256_bearer_missing_header_returns_error() {
     let kp = JwtKeyPair::generate_es256().unwrap();
     let result = validate_bearer_token_with_keypair(&kp, None);
-    assert!(result.is_err());
-    assert!(result
-        .unwrap_err()
-        .contains("Missing or invalid Authorization"));
+    let rejection = result.unwrap_err();
+    assert_eq!(rejection.kind(), RejectionKind::Missing);
+    assert_eq!(rejection.message(), "missing credential");
 }
 
 #[test]
@@ -334,7 +333,7 @@ fn test_es256_bearer_no_bearer_prefix_returns_error() {
 
     // Pass token without "Bearer " prefix
     let result = validate_bearer_token_with_keypair(&kp, Some(&token));
-    assert!(result.is_err());
+    assert_eq!(result.unwrap_err().kind(), RejectionKind::Missing);
 }
 
 #[test]

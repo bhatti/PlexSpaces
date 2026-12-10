@@ -27,6 +27,7 @@
 //! - `dynamic`: starting, deleting and restarting children of a running supervisor.
 //! - `lifecycle`: start and stop of a supervisor as a child (bottom-up start with rollback).
 //! - `shutdown`: cascading shutdown.
+//! - `rebuild`: starting a subtree again from its declared specs.
 //! - `queries`: statistics and child listings.
 
 mod child_trait;
@@ -35,8 +36,9 @@ mod construction;
 mod dynamic;
 mod lifecycle;
 mod queries;
+mod rebuild;
 mod relations;
-mod shutdown;
+pub(in crate::supervisor) mod shutdown;
 mod supervisor_children;
 
 #[cfg(test)]

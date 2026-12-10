@@ -21,31 +21,11 @@
 //! registration".
 
 use plexspaces_actor::{RequestContext, RequestContextExt};
+use plexspaces_common::{is_thin_node_id, thin_node_id};
 use plexspaces_proto::node::v1::{NodeRegistration, NodeRole};
-
-/// Prefix of every thin-node id; no full node may register an id that starts with it.
-pub const THIN_NODE_ID_PREFIX: &str = "thin:";
 
 /// The capability that names the cluster whose namespace a node row is stored under.
 pub(super) const CLUSTER_CAPABILITY: &str = "cluster";
-
-/// The id the node assigns to a thin client of `tenant_id` that asked for `client_id`.
-pub fn thin_node_id(tenant_id: &str, client_id: &str) -> String {
-    format!("{THIN_NODE_ID_PREFIX}{tenant_id}:{client_id}")
-}
-
-/// Prefix of the synthesized address of a thin node; the address is never dialed.
-const THIN_NODE_ADDRESS_PREFIX: &str = "ws://";
-
-/// The address stored for the thin node `node_id` (it has no inbound gRPC endpoint).
-pub fn thin_node_address(node_id: &str) -> String {
-    format!("{THIN_NODE_ADDRESS_PREFIX}{node_id}")
-}
-
-/// Whether `node_id` is a thin-node id; thin nodes are told apart by id, never by address.
-pub fn is_thin_node_id(node_id: &str) -> bool {
-    node_id.starts_with(THIN_NODE_ID_PREFIX)
-}
 
 /// Whether `ctx` may register, heartbeat or unregister the node `node_id`.
 pub(crate) fn context_owns_node(ctx: &RequestContext, node_id: &str) -> bool {
@@ -74,7 +54,7 @@ pub(super) fn require_may_register(
     if !thin && !ctx.is_system_admin() {
         return Err("only the system scope registers a full node".into());
     }
-    if !thin && registration.node_id.starts_with(THIN_NODE_ID_PREFIX) {
+    if !thin && is_thin_node_id(&registration.node_id) {
         return Err(format!(
             "node id '{}' is in the thin-node namespace",
             registration.node_id

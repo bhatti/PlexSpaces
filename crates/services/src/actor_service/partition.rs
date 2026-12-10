@@ -37,12 +37,13 @@
 //! - `collective`: broadcast, reduce, all-reduce and barrier
 
 mod bulk_update;
-mod collective;
-mod create;
+pub(super) mod collective;
+pub(super) mod create;
 mod key;
 mod parallel;
 mod scatter;
 mod strategies;
 
 pub use key::ShardGroupKey;
+pub(super) use key::is_stopping;
 pub use strategies::calculate_shard_id;

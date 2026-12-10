@@ -92,6 +92,7 @@ func ResetStubs() {
 	stubState.selfID = "test-actor:test@test-node"
 	stubState.nowMs = 0
 	stubState.useRealTime = false
+	resetStubJournal()
 }
 
 // GetStubStoppedActors returns actor IDs passed to hostStop.

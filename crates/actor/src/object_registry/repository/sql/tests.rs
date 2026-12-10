@@ -621,11 +621,15 @@ async fn sqlite_health_updates_report_not_found_for_missing_objects() {
         repo.record_heartbeat(&ctx, ObjectType::ObjectTypeActor, "missing", 1).await,
         Err(crate::object_registry::repository::RepositoryError::NotFound(_))
     ));
-    assert!(repo
-        .update_health_status(&ctx, ObjectType::ObjectTypeActor, "missing", HealthStatus::HealthStatusDead)
-        .await
-        .is_err());
-    assert!(repo.record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "missing").await.is_err());
+    assert!(matches!(
+        repo.update_health_status(&ctx, ObjectType::ObjectTypeActor, "missing", HealthStatus::HealthStatusDead)
+            .await,
+        Err(crate::object_registry::repository::RepositoryError::NotFound(id)) if id == "missing"
+    ));
+    assert!(matches!(
+        repo.record_heartbeat_failure(&ctx, ObjectType::ObjectTypeActor, "missing").await,
+        Err(crate::object_registry::repository::RepositoryError::NotFound(id)) if id == "missing"
+    ));
 }
 
 #[tokio::test]
@@ -787,6 +791,11 @@ async fn sqlite_discover_reports_live_health() {
 }
 
 #[tokio::test]
+async fn sqlite_owner_node_id_round_trips() {
+    conformance::owner_node_id_round_trips(&sqlite_repo().await, "t-owner").await;
+}
+
+#[tokio::test]
 async fn sqlite_only_live_objects_take_heartbeat_failures() {
     conformance::only_live_objects_take_heartbeat_failures(&sqlite_repo().await, "t-failures").await;
 }
@@ -846,6 +855,7 @@ async fn postgres_cursor_conformance() {
     conformance::health_set_reads_each_entry_once(&repo, &format!("set-{run}")).await;
     conformance::sparse_matches_still_fill_a_page(&repo, &format!("sparse-{run}")).await;
     conformance::discover_reports_live_health(&repo, &format!("live-{run}")).await;
+    conformance::owner_node_id_round_trips(&repo, &format!("owner-{run}")).await;
     conformance::only_live_objects_take_heartbeat_failures(&repo, &format!("failures-{run}")).await;
     conformance::stale_failures_are_recorded_once_per_heartbeat_and_slot(&repo, &format!("stale-{run}"))
         .await;

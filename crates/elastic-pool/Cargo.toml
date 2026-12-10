@@ -13,6 +13,7 @@ description = "Elastic worker pool with auto-scaling for PlexSpaces"
 # PlexSpaces crates
 plexspaces-proto = { workspace = true }
 plexspaces-service-traits = { workspace = true }
+plexspaces-common = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true }
@@ -27,4 +28,5 @@ tracing = { workspace = true }
 
 
 [dev-dependencies]
+plexspaces-facet = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

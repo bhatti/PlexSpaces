@@ -42,18 +42,22 @@ impl Supervisor {
         exit_reason: Option<ExitReason>,
     ) -> Result<(), SupervisorError> {
         let _turn = self.restart_turn.lock().await;
-        self.apply_failure(id, None, reason, exit_reason).await
+        self.apply_failure(id, None, reason, exit_reason, false).await
     }
 
     /// Records the failure of `id` and applies the strategy, then removes the children that
     /// are not coming back (see `reap_dead_children`); `ended_instance` is the instance of
     /// `id` whose end is being handled, if known. The caller holds the restart turn.
+    ///
+    /// With `retry_failed_start` a failed replacement leaves its child listed without an
+    /// instance (not reaped), so the caller can retry it within the restart budget.
     pub(super) async fn apply_failure(
         &self,
         id: &ActorId,
         ended_instance: Option<tokio::task::Id>,
         reason: String,
         exit_reason: Option<ExitReason>,
+        retry_failed_start: bool,
     ) -> Result<(), SupervisorError> {
         let exit_reason = exit_reason.or_else(|| reason.parse::<ExitReason>().ok());
         warn!(
@@ -78,7 +82,11 @@ impl Supervisor {
             }
             fixed => self.restart_with(&fixed, id, exit_reason).await,
         };
-        self.reap_dead_children(id, ended_instance).await;
+        let awaiting_retry =
+            retry_failed_start && outcome.as_ref().is_err_and(SupervisorError::is_retryable_start);
+        if !awaiting_retry {
+            self.reap_dead_children(id, ended_instance).await;
+        }
         outcome
     }
 

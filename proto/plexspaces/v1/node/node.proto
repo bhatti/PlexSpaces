@@ -28,12 +28,12 @@ import "google/protobuf/duration.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 import "plexspaces/v1/actors/actor_runtime.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/node/release.proto";
 import "plexspaces/v1/security/security.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/node;plexspaces_node_v1";
 option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   info: {
     title: "PlexSpace Node API"
@@ -248,6 +248,7 @@ message ListNodesResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   repeated Node nodes = 2;
   string next_page_token = 3;
+  // Number of entries in THIS page (not a count across pages; use next_page_token to continue).
   int32 total_count = 4;
 }
 
@@ -561,19 +562,6 @@ service NodeService {
     };
   }
 
-  // Sync membership state - Anti-entropy protocol
-  // Periodic full state sync to ensure consistency across nodes.
-  rpc SyncMembership(SyncMembershipRequest) returns (SyncMembershipResponse) {
-    option (google.api.http) = {
-      post: "/api/v1/nodes:sync"
-      body: "*"
-    };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      summary: "Sync membership state"
-      description: "Full membership state sync for anti-entropy"
-    };
-  }
-
   // ============================================================================
   // Node Connectivity RPCs - Erlang-style Connect/Disconnect
   // ============================================================================
@@ -736,7 +724,7 @@ message ListConnectedNodesResponse {
   repeated NodeRegistration nodes = 2;
   // Token for next page
   string next_page_token = 3;
-  // Total count (if available)
+  // Number of entries in THIS page (not a count across pages; use next_page_token to continue).
   int32 total_count = 4;
 }
 
@@ -780,6 +768,7 @@ message ListNodeApplicationsResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   repeated NodeApplicationInfo applications = 2;
   string next_page_token = 3;
+  // Number of entries in THIS page (not a count across pages; use next_page_token to continue).
   int32 total_count = 4;
 }
 
@@ -904,26 +893,6 @@ enum MemberState {
   MEMBER_STATE_SUSPECT = 2;
   MEMBER_STATE_DEAD = 3;
   MEMBER_STATE_LEFT = 4;
-}
-
-// Sync membership request - Full state exchange
-message SyncMembershipRequest {
-  // Requesting node's ID
-  string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  string source_node_id = 2;
-  // Requesting node's full membership state
-  repeated MembershipUpdate members = 3;
-  // Whether this is a push (true) or pull (false) sync
-  bool is_push = 4;
-}
-
-// Sync membership response
-message SyncMembershipResponse {
-  // Responding node's full membership state
-  string request_id = 1 [(buf.validate.field).string.max_len = 40];
-  repeated MembershipUpdate members = 2;
-  // Number of updates received that were new/updated
-  int32 updates_applied = 3;
 }
 
 // ============================================================================

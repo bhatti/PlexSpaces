@@ -68,7 +68,7 @@ impl DashboardServiceImpl {
             .await
             .map_err(|e| Self::local_failure("Key/value list", &e))?;
 
-        let (offset, limit) = Self::page_window(req.page.as_ref());
+        let (offset, limit) = Self::page_window(req.page.as_ref())?;
         let total_size = all_keys.len();
         let has_next = (offset + limit) < total_size;
         let page_keys: Vec<String> = all_keys.into_iter().skip(offset).take(limit).collect();
@@ -130,7 +130,7 @@ impl DashboardServiceImpl {
             client.list(remote_req),
         )
         .await?;
-        let (offset, limit) = Self::page_window(req.page.as_ref());
+        let (offset, limit) = Self::page_window(req.page.as_ref())?;
         let keys = resp.into_inner().keys;
         let total_size = keys.len();
         let has_next = (offset + limit) < total_size;

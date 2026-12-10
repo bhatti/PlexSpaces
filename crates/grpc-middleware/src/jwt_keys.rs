@@ -10,8 +10,15 @@
 //! - JWKS (JSON Web Key Set) endpoint data generation
 //!
 //! HS256 shared secrets are not supported.
+//!
+//! Key parsing and encoding (SEC1, PKCS#8, SPKI, PEM) is done by the RustCrypto `p256` crate;
+//! signing and verification stay in `jsonwebtoken`. The key ID is the RFC 7638 JWK thumbprint.
 
+use base64::Engine;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
+use p256::{PublicKey, SecretKey};
 use plexspaces_proto::security::v1::ApiToken;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -31,6 +38,8 @@ struct JwtKeyPairInner {
     public_key_pem: Option<String>,
     /// Key ID for JWKS
     kid: String,
+    /// Public JWK built at construction, so `jwks_json` cannot fail.
+    jwk: serde_json::Value,
 }
 
 impl std::fmt::Debug for JwtKeyPair {
@@ -45,28 +54,38 @@ impl std::fmt::Debug for JwtKeyPair {
 impl JwtKeyPair {
     /// Create from an ES256 PEM-encoded private key.
     /// Supports both PKCS#8 (`BEGIN PRIVATE KEY`) and SEC1 (`BEGIN EC PRIVATE KEY`) formats.
+    ///
+    /// The first private-key block of the text is used; other blocks (a certificate chain, a
+    /// second key) are ignored. Text with no such block is `JwtKeyError::NoPrivateKey`.
     pub fn from_ec_pem(private_key_pem: &str) -> Result<Self, JwtKeyError> {
-        // jsonwebtoken's EncodingKey::from_ec_pem only accepts PKCS#8.
-        // If SEC1, convert to PKCS#8 first.
-        let effective_pem = if private_key_pem.contains("BEGIN EC PRIVATE KEY") {
-            let der = pem_decode(private_key_pem)?;
-            let pkcs8_der = wrap_sec1_in_pkcs8(&der);
-            pem_encode("PRIVATE KEY", &pkcs8_der)
-        } else {
-            private_key_pem.to_string()
-        };
+        let secret = parse_private_key(private_key_pem)?;
+        let public = secret.public_key();
 
-        let encoding_key = EncodingKey::from_ec_pem(effective_pem.as_bytes()).map_err(|e| {
-            JwtKeyError::InvalidKey(format!("Failed to parse EC private key: {}", e))
-        })?;
+        // jsonwebtoken's EncodingKey::from_ec_pem only accepts PKCS#8, so SEC1 input is
+        // re-encoded from the parsed key.
+        let pkcs8_pem = secret
+            .to_pkcs8_pem(LineEnding::LF)
+            .map_err(|e| JwtKeyError::InvalidKey(format!("Failed to encode EC private key: {e}")))?;
+        let encoding_key = EncodingKey::from_ec_pem(pkcs8_pem.as_bytes())
+            .map_err(|e| JwtKeyError::InvalidKey(format!("Failed to parse EC private key: {e}")))?;
 
-        let public_key_pem = extract_public_key_pem(private_key_pem)?;
+        let public_key_pem = public
+            .to_public_key_pem(LineEnding::LF)
+            .map_err(|e| JwtKeyError::InvalidKey(format!("Failed to encode EC public key: {e}")))?;
+        let decoding_key = DecodingKey::from_ec_pem(public_key_pem.as_bytes())
+            .map_err(|e| JwtKeyError::InvalidKey(format!("Failed to parse EC public key: {e}")))?;
 
-        let decoding_key = DecodingKey::from_ec_pem(public_key_pem.as_bytes()).map_err(|e| {
-            JwtKeyError::InvalidKey(format!("Failed to parse EC public key: {}", e))
-        })?;
-
-        let kid = compute_kid(&public_key_pem);
+        let (x, y) = public_coordinates(&public)?;
+        let kid = jwk_thumbprint(&x, &y);
+        let jwk = serde_json::json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "use": "sig",
+            "alg": "ES256",
+            "kid": kid,
+            "x": x,
+            "y": y,
+        });
 
         Ok(Self {
             inner: Arc::new(JwtKeyPairInner {
@@ -75,6 +94,7 @@ impl JwtKeyPair {
                 decoding_key,
                 public_key_pem: Some(public_key_pem),
                 kid,
+                jwk,
             }),
         })
     }
@@ -160,9 +180,7 @@ impl JwtKeyPair {
             return Self::generate_es256();
         }
 
-        Err(JwtKeyError::InvalidKey(
-            "No JWT key configured and auto_generate_key is disabled. Set PLEXSPACES_JWT_PRIVATE_KEY_FILE.".into(),
-        ))
+        Err(JwtKeyError::NotConfigured)
     }
 
     /// Resolve from environment variables only (ES256), falling back to an ephemeral key; for
@@ -207,7 +225,11 @@ impl JwtKeyPair {
     ///
     /// The claims are a [`JwtClaims`] signed by `sign_jwt_with_keypair`, so API and session
     /// tokens cannot drift apart.
-    pub fn sign_api_token(&self, token: &ApiToken, ttl_secs: u64) -> Result<String, String> {
+    pub fn sign_api_token(
+        &self,
+        token: &ApiToken,
+        ttl_secs: u64,
+    ) -> Result<String, crate::jwt::JwtSignError> {
         let now = chrono::Utc::now().timestamp();
         let claims = crate::jwt::JwtClaims {
             sub: token.user_id.clone(),
@@ -225,14 +247,11 @@ impl JwtKeyPair {
     }
 
     /// Generate JWKS JSON for the `/.well-known/jwks.json` endpoint.
+    ///
+    /// Infallible: the JWK is built from the parsed public key when the pair is constructed,
+    /// and no constructor returns a pair without one.
     pub fn jwks_json(&self) -> serde_json::Value {
-        match &self.inner.public_key_pem {
-            Some(pem) => match parse_ec_public_key_to_jwk(pem, &self.inner.kid) {
-                Ok(jwk) => serde_json::json!({ "keys": [jwk] }),
-                Err(_) => serde_json::json!({ "keys": [] }),
-            },
-            None => serde_json::json!({ "keys": [] }),
-        }
+        serde_json::json!({ "keys": [self.inner.jwk] })
     }
 }
 
@@ -242,18 +261,13 @@ fn key_file_mode_too_open(mode: u32) -> bool {
     mode & 0o027 != 0
 }
 
-/// Generate an EC P-256 private key in PEM format using the `ring` crate.
+/// Generate an EC P-256 private key as a PKCS#8 PEM, using the operating system's RNG.
 fn generate_ec_private_key_pem() -> Result<String, JwtKeyError> {
-    use ring::rand::SystemRandom;
-    use ring::signature::EcdsaKeyPair;
-
-    let rng = SystemRandom::new();
-    let pkcs8_bytes =
-        EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
-            .map_err(|e| JwtKeyError::KeyGeneration(format!("EC key generation failed: {}", e)))?;
-
-    let pem = pem_encode("PRIVATE KEY", pkcs8_bytes.as_ref());
-    Ok(pem)
+    let secret = SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let pem = secret
+        .to_pkcs8_pem(LineEnding::LF)
+        .map_err(|e| JwtKeyError::KeyGeneration(format!("EC key encoding failed: {e}")))?;
+    Ok(pem.to_string())
 }
 
 /// Publishes a freshly generated key at `path` unless a file is already there.
@@ -326,186 +340,89 @@ fn write_private_file(path: &Path, contents: &str) -> Result<(), JwtKeyError> {
         .map_err(|e| JwtKeyError::Io(format!("Failed to write temp key file: {}", e)))
 }
 
-/// Extract public key PEM from a private key PEM.
-/// Supports both PKCS#8 (`BEGIN PRIVATE KEY`) and SEC1 (`BEGIN EC PRIVATE KEY`) formats.
-fn extract_public_key_pem(private_key_pem: &str) -> Result<String, JwtKeyError> {
-    use ring::rand::SystemRandom;
-    use ring::signature::{EcdsaKeyPair, KeyPair};
-
-    let rng = SystemRandom::new();
-    let is_sec1 = private_key_pem.contains("BEGIN EC PRIVATE KEY");
-
-    let der = pem_decode(private_key_pem)?;
-
-    let pkcs8_der = if is_sec1 {
-        // Convert SEC1 to PKCS#8 by wrapping in the PKCS#8 envelope
-        wrap_sec1_in_pkcs8(&der)
-    } else {
-        der
-    };
-
-    let key_pair = EcdsaKeyPair::from_pkcs8(
-        &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
-        &pkcs8_der,
-        &rng,
-    )
-    .map_err(|e| JwtKeyError::InvalidKey(format!("Failed to parse EC key: {}", e)))?;
-
-    let public_key_bytes = key_pair.public_key().as_ref();
-
-    // Wrap the raw public key bytes in a SubjectPublicKeyInfo (SPKI) DER structure
-    let spki_der = wrap_ec_public_key_in_spki(public_key_bytes);
-    let pem = pem_encode("PUBLIC KEY", &spki_der);
-    Ok(pem)
+/// The PEM label of the private-key block that was selected.
+#[derive(Debug, PartialEq, Eq)]
+enum PrivateKeyLabel {
+    /// `BEGIN PRIVATE KEY`
+    Pkcs8,
+    /// `BEGIN EC PRIVATE KEY`
+    Sec1,
 }
 
-/// Wrap a SEC1 EC private key DER in a PKCS#8 envelope for P-256.
-/// PKCS#8 structure: SEQUENCE { version, AlgorithmIdentifier, OCTET STRING(sec1_key) }
-fn wrap_sec1_in_pkcs8(sec1_der: &[u8]) -> Vec<u8> {
-    // AlgorithmIdentifier for id-ecPublicKey + prime256v1
-    let alg_id: &[u8] = &[
-        0x30, 0x13, // SEQUENCE (19 bytes)
-        0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, // OID: ecPublicKey
-        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, // OID: prime256v1
-    ];
+/// Returns the first `PRIVATE KEY` or `EC PRIVATE KEY` block of `text`, whole, with its label.
+///
+/// Why a scan and not "decode the text": the parsers take one block, so a file that also holds
+/// a certificate chain or a second key must be cut down to the block we mean first. Other
+/// blocks (certificates, public keys, encrypted or RSA keys) are skipped, never merged.
+fn first_private_key_block(text: &str) -> Result<(PrivateKeyLabel, &str), JwtKeyError> {
+    const BEGIN: &str = "-----BEGIN ";
+    const DASHES: &str = "-----";
 
-    // Version INTEGER 0
-    let version: &[u8] = &[0x02, 0x01, 0x00];
-
-    // Wrap sec1_der in OCTET STRING
-    let mut octet_string = vec![0x04]; // OCTET STRING tag
-    encode_der_length(&mut octet_string, sec1_der.len());
-    octet_string.extend_from_slice(sec1_der);
-
-    // Outer SEQUENCE
-    let inner_len = version.len() + alg_id.len() + octet_string.len();
-    let mut result = vec![0x30]; // SEQUENCE tag
-    encode_der_length(&mut result, inner_len);
-    result.extend_from_slice(version);
-    result.extend_from_slice(alg_id);
-    result.extend_from_slice(&octet_string);
-    result
-}
-
-/// Wrap raw EC public key bytes (uncompressed point) in SPKI DER for P-256.
-fn wrap_ec_public_key_in_spki(public_key_bytes: &[u8]) -> Vec<u8> {
-    // OID for id-ecPublicKey: 1.2.840.10045.2.1
-    // OID for P-256 (prime256v1): 1.2.840.10045.3.1.7
-    let algorithm_oid: &[u8] = &[
-        0x30, 0x13, // SEQUENCE (19 bytes)
-        0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, // OID: ecPublicKey
-        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, // OID: prime256v1
-    ];
-
-    let bitstring_len = public_key_bytes.len() + 1; // +1 for the unused-bits byte
-    let mut bitstring_header = vec![0x03]; // BIT STRING tag
-    encode_der_length(&mut bitstring_header, bitstring_len);
-    bitstring_header.push(0x00); // 0 unused bits
-
-    let inner_len = algorithm_oid.len() + bitstring_header.len() + public_key_bytes.len();
-    let mut result = vec![0x30]; // SEQUENCE tag
-    encode_der_length(&mut result, inner_len);
-    result.extend_from_slice(algorithm_oid);
-    result.extend_from_slice(&bitstring_header);
-    result.extend_from_slice(public_key_bytes);
-    result
-}
-
-fn encode_der_length(buf: &mut Vec<u8>, len: usize) {
-    if len < 0x80 {
-        buf.push(len as u8);
-    } else if len < 0x100 {
-        buf.push(0x81);
-        buf.push(len as u8);
-    } else {
-        buf.push(0x82);
-        buf.push((len >> 8) as u8);
-        buf.push((len & 0xff) as u8);
-    }
-}
-
-/// PEM-encode binary data with the given label.
-fn pem_encode(label: &str, data: &[u8]) -> String {
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-    let mut pem = format!("-----BEGIN {}-----\n", label);
-    for chunk in b64.as_bytes().chunks(64) {
-        pem.push_str(std::str::from_utf8(chunk).unwrap());
-        pem.push('\n');
-    }
-    pem.push_str(&format!("-----END {}-----\n", label));
-    pem
-}
-
-/// Decode PEM to DER bytes.
-fn pem_decode(pem: &str) -> Result<Vec<u8>, JwtKeyError> {
-    use base64::Engine;
-    let b64: String = pem
-        .lines()
-        .filter(|l| !l.starts_with("-----"))
-        .collect::<Vec<_>>()
-        .join("");
-    base64::engine::general_purpose::STANDARD
-        .decode(&b64)
-        .map_err(|e| JwtKeyError::InvalidKey(format!("PEM base64 decode failed: {}", e)))
-}
-
-/// Compute a stable key ID from the public key PEM (SHA-256 of DER, first 8 hex chars).
-fn compute_kid(public_key_pem: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let der = match pem_decode(public_key_pem) {
-        Ok(d) if !d.is_empty() => d,
-        _ => {
-            tracing::error!("Failed to decode public key PEM for kid computation");
-            return format!("es256-{}", &ulid::Ulid::new().to_string()[..8]);
+    let mut rest = text;
+    while let Some(start) = rest.find(BEGIN) {
+        let label_start = start + BEGIN.len();
+        let label_len = rest[label_start..]
+            .find(DASHES)
+            .ok_or_else(|| JwtKeyError::InvalidKey("PEM header is not terminated".into()))?;
+        let label = &rest[label_start..label_start + label_len];
+        let body_start = label_start + label_len + DASHES.len();
+        let end_line = format!("-----END {label}-----");
+        let end = rest[body_start..].find(&end_line).ok_or_else(|| {
+            JwtKeyError::InvalidKey(format!("PEM block `{label}` has no matching END line"))
+        })?;
+        let block_end = body_start + end + end_line.len();
+        match label {
+            "PRIVATE KEY" => return Ok((PrivateKeyLabel::Pkcs8, &rest[start..block_end])),
+            "EC PRIVATE KEY" => return Ok((PrivateKeyLabel::Sec1, &rest[start..block_end])),
+            _ => rest = &rest[block_end..],
         }
-    };
-    let hash = Sha256::digest(&der);
-    format!("es256-{}", hex::encode(&hash[..4]))
+    }
+    Err(JwtKeyError::NoPrivateKey)
 }
 
-/// Parse an EC public key PEM into a JWK (JSON Web Key) structure for JWKS endpoint.
-fn parse_ec_public_key_to_jwk(
-    public_key_pem: &str,
-    kid: &str,
-) -> Result<serde_json::Value, JwtKeyError> {
-    use base64::Engine;
+/// Parses the first private-key block of `text` as an EC P-256 secret key.
+fn parse_private_key(text: &str) -> Result<SecretKey, JwtKeyError> {
+    let (label, block) = first_private_key_block(text)?;
+    let parsed = match label {
+        PrivateKeyLabel::Pkcs8 => SecretKey::from_pkcs8_pem(block).map_err(|e| e.to_string()),
+        PrivateKeyLabel::Sec1 => SecretKey::from_sec1_pem(block).map_err(|e| e.to_string()),
+    };
+    parsed.map_err(|e| JwtKeyError::InvalidKey(format!("Failed to parse EC private key: {e}")))
+}
 
-    let der = pem_decode(public_key_pem)?;
-
-    // Extract the raw public key point from SPKI DER.
-    // For P-256 uncompressed point: the last 65 bytes (0x04 || x[32] || y[32])
-    if der.len() < 65 {
-        return Err(JwtKeyError::InvalidKey("SPKI DER too short".into()));
+/// Returns the base64url (no padding) affine coordinates of a P-256 public key.
+fn public_coordinates(public: &PublicKey) -> Result<(String, String), JwtKeyError> {
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let point = public.to_encoded_point(false);
+    match (point.x(), point.y()) {
+        (Some(x), Some(y)) => Ok((engine.encode(x), engine.encode(y))),
+        _ => Err(JwtKeyError::InvalidKey("EC public key has no affine coordinates".into())),
     }
+}
 
-    let point = &der[der.len() - 65..];
-    if point[0] != 0x04 {
-        return Err(JwtKeyError::InvalidKey(
-            "Expected uncompressed EC point (0x04 prefix)".into(),
-        ));
-    }
-
-    let x = &point[1..33];
-    let y = &point[33..65];
-
-    let x_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x);
-    let y_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(y);
-
-    Ok(serde_json::json!({
-        "kty": "EC",
-        "crv": "P-256",
-        "use": "sig",
-        "alg": "ES256",
-        "kid": kid,
-        "x": x_b64,
-        "y": y_b64,
-    }))
+/// RFC 7638 JWK thumbprint (SHA-256, base64url) of an EC P-256 key: the key ID.
+///
+/// The member names are in lexicographic order and carry no whitespace, as the RFC requires,
+/// so the same key has the same `kid` on every node and in any other implementation.
+fn jwk_thumbprint(x: &str, y: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()))
 }
 
 /// Errors that can occur during JWT key operations.
 #[derive(Debug, thiserror::Error)]
 pub enum JwtKeyError {
+    /// The text holds no `PRIVATE KEY` or `EC PRIVATE KEY` PEM block (it may hold only a
+    /// public key, a certificate, an encrypted key or an RSA key).
+    #[error("No ES256 private key found: expected a `PRIVATE KEY` or `EC PRIVATE KEY` PEM block")]
+    NoPrivateKey,
+    /// No key source is configured and generating an ephemeral key is not allowed.
+    #[error(
+        "No JWT key configured and auto_generate_key is disabled. \
+         Set PLEXSPACES_JWT_PRIVATE_KEY_FILE."
+    )]
+    NotConfigured,
     /// The key material is malformed or unsupported.
     #[error("Invalid key: {0}")]
     InvalidKey(String),
@@ -552,7 +469,7 @@ mod tests {
         let kp = JwtKeyPair::generate_es256().expect("key generation");
         assert_eq!(kp.algorithm(), Algorithm::ES256);
         assert!(kp.public_key_pem().is_some());
-        assert!(kp.kid().starts_with("es256-"));
+        assert_eq!(kp.kid().len(), 43, "base64url SHA-256 thumbprint without padding");
         assert_signs_and_verifies(&kp, &kp);
     }
 
@@ -720,10 +637,8 @@ mod tests {
     fn test_from_config_error_when_nothing_set_and_auto_generate_disabled() {
         clear_key_env();
         let err = JwtKeyPair::from_config("", "", false).unwrap_err();
-        assert!(
-            matches!(&err, JwtKeyError::InvalidKey(m) if m.contains("No JWT key configured")),
-            "{err}"
-        );
+        assert!(matches!(&err, JwtKeyError::NotConfigured), "{err}");
+        assert!(err.to_string().contains("No JWT key configured"), "{err}");
     }
 
     #[test]
@@ -773,7 +688,7 @@ mod tests {
     #[test]
     fn test_from_ec_pem_invalid_input() {
         let result = JwtKeyPair::from_ec_pem("not a valid PEM");
-        assert!(result.is_err());
+        assert!(matches!(result, Err(JwtKeyError::NoPrivateKey)));
     }
 
     #[test]
@@ -781,7 +696,7 @@ mod tests {
         // RSA private key header but not a valid EC key
         let bad_pem = "-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n";
         let result = JwtKeyPair::from_ec_pem(bad_pem);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(JwtKeyError::InvalidKey(_))));
     }
 
     #[test]
@@ -847,5 +762,136 @@ mod tests {
             .expect("encode sec1");
             decode::<serde_json::Value>(&token2, sec1_kp.decoding_key(), &v).expect("decode sec1");
         }
+    }
+
+    const SEC1_FIXTURE: &str = include_str!("../tests/fixtures/ec-sec1-test.pem");
+    /// A syntactically valid PEM block that is not a private key.
+    const CERT_BLOCK: &str =
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+    fn sec1_fixture_as_pkcs8() -> String {
+        let secret = SecretKey::from_sec1_pem(SEC1_FIXTURE).expect("fixture parses");
+        secret.to_pkcs8_pem(LineEnding::LF).expect("encode").to_string()
+    }
+
+    #[test]
+    fn sec1_fixture_loads_signs_and_matches_its_pkcs8_form() {
+        let sec1 = JwtKeyPair::from_ec_pem(SEC1_FIXTURE).expect("sec1 loads");
+        let pkcs8 = JwtKeyPair::from_ec_pem(&sec1_fixture_as_pkcs8()).expect("pkcs8 loads");
+
+        assert_eq!(sec1.kid(), pkcs8.kid());
+        assert_eq!(sec1.public_key_pem(), pkcs8.public_key_pem());
+        assert_signs_and_verifies(&sec1, &pkcs8);
+        assert_signs_and_verifies(&pkcs8, &sec1);
+    }
+
+    #[test]
+    fn kid_is_the_rfc7638_thumbprint_of_the_public_key() {
+        let kp = JwtKeyPair::from_ec_pem(SEC1_FIXTURE).expect("loads");
+        let jwk = &kp.jwks_json()["keys"][0];
+        let canonical = format!(
+            r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
+            jwk["x"].as_str().unwrap(),
+            jwk["y"].as_str().unwrap()
+        );
+        use sha2::{Digest, Sha256};
+        let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(canonical.as_bytes()));
+        assert_eq!(kp.kid(), expected);
+        assert_eq!(jwk["kid"], expected.as_str());
+    }
+
+    #[test]
+    fn jwks_json_always_lists_the_public_key_of_every_constructed_pair() {
+        for kp in [
+            JwtKeyPair::from_ec_pem(SEC1_FIXTURE).expect("sec1"),
+            JwtKeyPair::generate_es256().expect("generated"),
+        ] {
+            let jwks = kp.jwks_json();
+            assert_eq!(jwks["keys"].as_array().expect("keys").len(), 1);
+            assert_eq!(jwks["keys"][0]["kid"], kp.kid());
+            assert_eq!(jwks["keys"][0]["x"].as_str().unwrap().len(), 43);
+            assert_eq!(jwks["keys"][0]["y"].as_str().unwrap().len(), 43);
+        }
+    }
+
+    #[test]
+    fn a_file_with_extra_blocks_uses_the_first_private_key_block() {
+        let first = sec1_fixture_as_pkcs8();
+        let second = generate_ec_private_key_pem().expect("gen");
+        let alone = JwtKeyPair::from_ec_pem(&first).expect("alone");
+        let second_alone = JwtKeyPair::from_ec_pem(&second).expect("second alone");
+        assert_ne!(alone.kid(), second_alone.kid());
+
+        let chain_then_keys = format!("{CERT_BLOCK}{first}{CERT_BLOCK}{second}");
+        let multi = JwtKeyPair::from_ec_pem(&chain_then_keys).expect("multi-block");
+        assert_eq!(multi.kid(), alone.kid());
+        assert_signs_and_verifies(&multi, &alone);
+
+        let sec1_then_pkcs8 = format!("{SEC1_FIXTURE}\n{second}");
+        let mixed = JwtKeyPair::from_ec_pem(&sec1_then_pkcs8).expect("mixed");
+        assert_eq!(mixed.kid(), alone.kid());
+    }
+
+    #[test]
+    fn a_pem_without_a_private_key_block_is_no_private_key() {
+        let public_only = JwtKeyPair::generate_es256().unwrap().public_key_pem().unwrap().to_string();
+        let skipped_labels = "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n\
+                              -----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n\
+                              -----END ENCRYPTED PRIVATE KEY-----\n";
+        for text in ["", "garbage", CERT_BLOCK, public_only.as_str(), skipped_labels] {
+            let err = JwtKeyPair::from_ec_pem(text).unwrap_err();
+            assert!(matches!(err, JwtKeyError::NoPrivateKey), "{text:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn malformed_pem_blocks_are_invalid_not_skipped() {
+        for text in [
+            "-----BEGIN PRIVATE KEY",
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n",
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n",
+        ] {
+            let err = JwtKeyPair::from_ec_pem(text).unwrap_err();
+            assert!(matches!(err, JwtKeyError::InvalidKey(_)), "{text:?}: {err}");
+        }
+    }
+
+    /// PKCS#8 keys of other algorithms or curves must be refused, not mis-read as ES256.
+    #[test]
+    fn pkcs8_keys_of_other_algorithms_and_curves_are_rejected() {
+        for alg in [&rcgen::PKCS_ED25519, &rcgen::PKCS_ECDSA_P384_SHA384] {
+            let pem = rcgen::KeyPair::generate_for(alg).expect("gen").serialize_pem();
+            let err = JwtKeyPair::from_ec_pem(&pem).unwrap_err();
+            assert!(matches!(err, JwtKeyError::InvalidKey(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_sec1_key_is_invalid() {
+        let truncated = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIBuy1TdKfrIw\n\
+                         -----END EC PRIVATE KEY-----\n";
+        let err = JwtKeyPair::from_ec_pem(truncated).unwrap_err();
+        assert!(matches!(err, JwtKeyError::InvalidKey(_)), "{err}");
+    }
+
+    #[test]
+    fn a_key_file_with_extra_blocks_loads_through_load_or_generate() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("chain.pem");
+        std::fs::write(&path, format!("{CERT_BLOCK}{SEC1_FIXTURE}")).expect("write");
+        let kp = JwtKeyPair::load_or_generate(&path).expect("loads");
+        assert_eq!(kp.kid(), JwtKeyPair::from_ec_pem(SEC1_FIXTURE).unwrap().kid());
+    }
+
+    #[test]
+    fn a_key_file_with_no_private_key_is_an_error_and_is_not_overwritten() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("public.pem");
+        let public = JwtKeyPair::generate_es256().unwrap().public_key_pem().unwrap().to_string();
+        std::fs::write(&path, &public).expect("write");
+        let err = JwtKeyPair::load_or_generate(&path).unwrap_err();
+        assert!(matches!(err, JwtKeyError::NoPrivateKey), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), public);
     }
 }

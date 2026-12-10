@@ -4,7 +4,7 @@
 //! Durable (SQLite-backed) mailboxes: delivery, shutdown flushing, and recovery.
 
 use super::common::*;
-use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox, MailboxBuilder, MailboxConfig};
+use plexspaces_channel::mailbox::{mailbox_config_default, Mailbox, MailboxBuilder, MailboxConfig, MailboxError};
 use plexspaces_proto::channel::v1::channel_config::BackendConfig;
 use plexspaces_proto::channel::v1::{ChannelConfig, ChannelProvider, SqliteConfig};
 use std::time::Duration;
@@ -86,7 +86,10 @@ async fn shutdown_rejects_new_messages_and_names_the_reason() {
     assert!(err.to_string().contains("shutting down"), "{err}");
     // Repeated shutdowns are harmless and the mailbox stays closed.
     mailbox.graceful_shutdown(None).await.unwrap();
-    assert!(mailbox.enqueue(msg("later")).await.is_err());
+    assert!(matches!(
+        mailbox.enqueue(msg("later")).await,
+        Err(MailboxError::StorageError(m)) if m.contains("shutting down")
+    ));
 }
 
 #[tokio::test]
@@ -182,6 +185,8 @@ mod at_least_once {
     use std::sync::Arc;
 
     const VISIBILITY: Duration = Duration::from_secs(30);
+    /// The longest a failed message stays hidden before its redelivery.
+    const REDELIVERY_BACKOFF_CAP: Duration = Duration::from_secs(30);
 
     /// A SQLite channel on `db` that treats `clock` as the time, retries `max_attempts` times and
     /// then dead-letters.
@@ -284,6 +289,8 @@ mod at_least_once {
             let delivered = rx.dequeue().await.unwrap();
             assert_eq!(delivered.delivery_count, expected_count);
             mailbox.nack_message(&delivered, Some("transient failure")).await.unwrap();
+            // The failed message is hidden for its redelivery backoff (at most 30 s).
+            clock.advance(REDELIVERY_BACKOFF_CAP);
         }
         let last = rx.dequeue().await.unwrap();
         assert_eq!((last.payload.as_slice(), last.delivery_count), (&b"flaky"[..], 3));
@@ -302,6 +309,7 @@ mod at_least_once {
             let delivered = rx.dequeue().await.unwrap();
             assert_eq!(delivered.payload, b"poison");
             mailbox.nack_message(&delivered, Some("always fails")).await.unwrap();
+            clock.advance(REDELIVERY_BACKOFF_CAP);
         }
         // The retry budget is spent: the third nack dead-letters instead of requeueing.
         let last_try = rx.dequeue().await.unwrap();

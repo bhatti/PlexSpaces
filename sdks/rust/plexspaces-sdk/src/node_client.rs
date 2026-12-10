@@ -13,6 +13,7 @@
 // - Exponential backoff with jitter (industry best practice)
 // - Simple retry logic (Erlang net_adm:ping style)
 
+use crate::grpc_client::{AuthedChannel, GrpcClientConfig};
 use anyhow::{Context, Result};
 use plexspaces_proto::node::v1::{
     node_service_client::NodeServiceClient, ConnectNodesRequest, ConnectNodesResponse,
@@ -33,10 +34,12 @@ use tonic::Request;
 
 /// Node client for connectivity operations
 pub struct NodeClient {
-    client: NodeServiceClient<tonic::transport::Channel>,
+    client: NodeServiceClient<AuthedChannel>,
     #[cfg(feature = "grpc")]
-    system_client: Option<SystemServiceClient<tonic::transport::Channel>>,
+    system_client: Option<SystemServiceClient<AuthedChannel>>,
     node_addr: String,
+    /// Token and TLS settings, reused for the SystemService channel and peer liveness probes.
+    grpc: GrpcClientConfig,
 }
 
 /// Health check configuration for node connection
@@ -77,9 +80,19 @@ impl Default for HealthCheckConfig {
 
 impl NodeClient {
     /// Create a new NodeClient connected to the specified node with health-aware retry logic
-    /// Uses default health check configuration (checks liveness, waits for readiness)
+    /// Uses default health check configuration (checks liveness, waits for readiness).
+    /// Anonymous plaintext: for a node with auth off; see [`connect_with_grpc_config`](Self::connect_with_grpc_config).
     pub async fn connect(node_addr: impl Into<String>) -> Result<Self> {
         Self::connect_with_health_check(node_addr, HealthCheckConfig::default()).await
+    }
+
+    /// Like [`connect`](Self::connect) with the bearer token and TLS settings of `grpc`.
+    pub async fn connect_with_grpc_config(
+        node_addr: impl Into<String>,
+        grpc: GrpcClientConfig,
+    ) -> Result<Self> {
+        Self::connect_with_health_check_and_grpc(node_addr, HealthCheckConfig::default(), grpc)
+            .await
     }
 
     /// Create a new NodeClient connected to the specified node with custom health check config
@@ -98,47 +111,31 @@ impl NodeClient {
         node_addr: impl Into<String>,
         config: HealthCheckConfig,
     ) -> Result<Self> {
+        Self::connect_with_health_check_and_grpc(node_addr, config, GrpcClientConfig::new()).await
+    }
+
+    /// [`connect_with_health_check`](Self::connect_with_health_check) with the bearer token and
+    /// TLS settings of `grpc` applied to every channel this client opens.
+    pub async fn connect_with_health_check_and_grpc(
+        node_addr: impl Into<String>,
+        config: HealthCheckConfig,
+        grpc: GrpcClientConfig,
+    ) -> Result<Self> {
         let addr = node_addr.into();
         let mut last_error = None;
 
         // Step 1: Check liveness (if enabled) - ensures node is alive before connecting
         if config.check_liveness {
-            for attempt in 0..=config.max_retries {
-                match Self::check_liveness_once(&addr, config.health_check_timeout).await {
-                    Ok(true) => break, // Node is alive, proceed to connect
-                    Ok(false) => {
-                        last_error = Some("Node liveness check failed".to_string());
-                        if attempt < config.max_retries {
-                            let delay = Self::exponential_backoff_internal(attempt, &config);
-                            sleep(delay).await;
-                            continue;
-                        }
-                    }
-                    Err(e) => {
-                        last_error = Some(format!("Liveness check error: {}", e));
-                        if attempt < config.max_retries {
-                            let delay = Self::exponential_backoff_internal(attempt, &config);
-                            sleep(delay).await;
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            if last_error.is_some() {
-                return Err(anyhow::anyhow!(
-                    "Node {} failed liveness checks after {} attempts: {}",
-                    addr,
-                    config.max_retries + 1,
-                    last_error.unwrap()
-                ));
-            }
+            Self::await_liveness(&addr, &config, |_| {
+                Self::check_liveness_once(&addr, config.health_check_timeout, &grpc)
+            })
+            .await?;
         }
 
         // Step 2: Connect to NodeService with retry
         let mut node_client = None;
         for attempt in 0..=config.max_retries {
-            match NodeServiceClient::connect(addr.clone()).await {
+            match grpc.connect(&addr).await.map(NodeServiceClient::new) {
                 Ok(client) => {
                     // Step 3: Verify connection with ping
                     let mut temp_client = Self {
@@ -146,6 +143,7 @@ impl NodeClient {
                         #[cfg(feature = "grpc")]
                         system_client: None,
                         node_addr: addr.clone(),
+                        grpc: grpc.clone(),
                     };
 
                     match tokio_timeout(
@@ -229,9 +227,13 @@ impl NodeClient {
     /// Check if node is alive (liveness probe) - SDK wrapper around core SystemService
     /// Uses core SystemServiceClient from proto crate
     #[cfg(feature = "grpc")]
-    async fn check_liveness_once(addr: &str, timeout_duration: StdDuration) -> Result<bool> {
+    async fn check_liveness_once(
+        addr: &str,
+        timeout_duration: StdDuration,
+        grpc: &GrpcClientConfig,
+    ) -> Result<bool> {
         // Use core SystemServiceClient (from proto crate)
-        match SystemServiceClient::connect(addr.to_string()).await {
+        match grpc.connect(addr).await.map(SystemServiceClient::new) {
             Ok(mut client) => {
                 // Call core SystemService.liveness_probe() API
                 let request = Request::new(LivenessProbeRequest {
@@ -251,7 +253,11 @@ impl NodeClient {
     }
 
     #[cfg(not(feature = "grpc"))]
-    async fn check_liveness_once(_addr: &str, _timeout: StdDuration) -> Result<bool> {
+    async fn check_liveness_once(
+        _addr: &str,
+        _timeout: StdDuration,
+        _grpc: &GrpcClientConfig,
+    ) -> Result<bool> {
         // Without grpc feature, assume alive (fallback to ping-based check)
         Ok(true)
     }
@@ -298,7 +304,7 @@ impl NodeClient {
             // Get or create SystemService client (core API from proto crate)
             if self.system_client.is_none() {
                 let system_addr = self.node_addr.clone();
-                match SystemServiceClient::connect(system_addr).await {
+                match self.grpc.connect(&system_addr).await.map(SystemServiceClient::new) {
                     Ok(client) => {
                         self.system_client = Some(client);
                     }
@@ -332,9 +338,41 @@ impl NodeClient {
         }
     }
 
+    /// Probes liveness until one probe says alive, backing off between attempts; the error
+    /// names the last failure when every attempt failed. A failure followed by a success is a
+    /// success: the node was only slow to start.
+    async fn await_liveness<F, Fut>(
+        addr: &str,
+        config: &HealthCheckConfig,
+        mut probe: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u32) -> Fut,
+        Fut: std::future::Future<Output = Result<bool>>,
+    {
+        let mut last_error = String::new();
+        for attempt in 0..=config.max_retries {
+            match probe(attempt).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => last_error = "Node liveness check failed".to_string(),
+                Err(e) => last_error = format!("Liveness check error: {}", e),
+            }
+            if attempt < config.max_retries {
+                sleep(Self::exponential_backoff_internal(attempt, config)).await;
+            }
+        }
+        Err(anyhow::anyhow!(
+            "Node {} failed liveness checks after {} attempts: {}",
+            addr,
+            config.max_retries + 1,
+            last_error
+        ))
+    }
+
     /// Calculate exponential backoff delay with jitter
     /// Formula: min(initial_delay * 2^attempt, max_delay) + jitter
-    /// Jitter: random 0-25% of delay (prevents thundering herd)
+    /// Jitter: 0-25% of the delay, derived from the attempt number (deterministic, so clients
+    /// that start together back off together)
     /// Note: Final result is capped at max_delay to ensure jitter doesn't exceed limit
     fn exponential_backoff_internal(attempt: u32, config: &HealthCheckConfig) -> StdDuration {
         let base_delay = config.initial_delay.as_millis() as u64;
@@ -343,7 +381,8 @@ impl NodeClient {
 
         // Add jitter (0-25% of delay) - simple deterministic jitter based on attempt
         let jitter_range = capped_delay / 4;
-        let jitter = (attempt as u64 * 7) % jitter_range; // Simple deterministic jitter
+        // A delay under 4 ms has no room for jitter (and `% 0` would panic).
+        let jitter = (attempt as u64 * 7).checked_rem(jitter_range).unwrap_or(0);
 
         // Cap final result at max_delay (jitter can push it over)
         let final_delay = (capped_delay + jitter).min(config.max_delay.as_millis() as u64);
@@ -411,67 +450,23 @@ impl NodeClient {
             });
         }
 
-        // Step 1: Pre-check liveness for all nodes in parallel with retries
-        // Note: Liveness check failures are NOT fatal - we still try ConnectNodes API
-        // because nodes may be starting up. The core ConnectNodes API has its own
-        // ping/retry logic that handles temporary unavailability.
-        // For Docker environments, nodes can take 10-30 seconds to fully start.
-        let mut alive_nodes = Vec::new();
-
+        // Step 1: Give nodes that are still starting time to come up (liveness probes with
+        // backoff, in parallel). A node that never answers is not fatal here: the core
+        // ConnectNodes API has its own ping/retry logic and reports it per address in
+        // `failed`, so the probe result only logs. Docker nodes can take 10-30 s to start.
         if health_config.check_liveness {
-            use futures::future::join_all;
-
-            // Retry liveness checks with exponential backoff for each node
-            let mut liveness_tasks = Vec::new();
-            for addr in &addresses {
-                let addr_clone = addr.clone();
-                let config_clone = health_config.clone();
-                liveness_tasks.push(async move {
-                    let mut is_alive = false;
-                    for attempt in 0..=config_clone.max_retries {
-                        match Self::check_liveness_once(
-                            &addr_clone,
-                            config_clone.health_check_timeout,
-                        )
-                        .await
-                        {
-                            Ok(true) => {
-                                is_alive = true;
-                                break; // Node is alive, stop retrying
-                            }
-                            Ok(false) | Err(_) => {
-                                is_alive = false;
-                                if attempt < config_clone.max_retries {
-                                    let delay =
-                                        Self::exponential_backoff_internal(attempt, &config_clone);
-                                    sleep(delay).await;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    (addr_clone, Ok::<bool, anyhow::Error>(is_alive))
-                });
-            }
-
-            let results = join_all(liveness_tasks).await;
-
-            for (addr, result) in results {
-                match result {
-                    Ok(true) => {
-                        // Node is confirmed alive
-                        alive_nodes.push(addr);
-                    }
-                    Ok(false) | Err(_) => {
-                        // Node liveness check failed after retries, but still try ConnectNodes
-                        // The core API might succeed if the node is partially ready
-                        alive_nodes.push(addr);
-                    }
+            let grpc = &self.grpc;
+            let config = &health_config;
+            let probes = addresses.iter().map(|addr| async move {
+                let outcome = Self::await_liveness(addr, config, |_| {
+                    Self::check_liveness_once(addr, config.health_check_timeout, grpc)
+                })
+                .await;
+                if let Err(error) = outcome {
+                    tracing::warn!(%addr, %error, "node not alive yet; ConnectNodes will retry");
                 }
-            }
-        } else {
-            // Skip liveness check, try all nodes
-            alive_nodes = addresses;
+            });
+            futures::future::join_all(probes).await;
         }
 
         // Step 2: Call core ConnectNodes API with retries (for Docker environments)
@@ -485,7 +480,7 @@ impl NodeClient {
         for attempt in 0..=health_config.max_retries {
             let req = ConnectNodesRequest {
                 request_id: ulid::Ulid::new().to_string(),
-                node_addresses: alive_nodes.clone(),
+                node_addresses: addresses.clone(),
                 cluster: cluster.clone().unwrap_or_default(),
                 timeout: Some(Duration {
                     seconds: timeout_secs as i64,
@@ -516,7 +511,7 @@ impl NodeClient {
                 let mut all_failed = HashMap::new();
                 let error_msg = last_error
                     .unwrap_or_else(|| "ConnectNodes API failed after retries".to_string());
-                for addr in alive_nodes {
+                for addr in addresses {
                     all_failed.insert(addr, error_msg.clone());
                 }
                 return Ok(ConnectNodesResponse {
@@ -595,6 +590,49 @@ impl NodeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zero_initial_delay_backs_off_without_panicking() {
+        let config = HealthCheckConfig {
+            initial_delay: StdDuration::ZERO,
+            ..HealthCheckConfig::default()
+        };
+        assert_eq!(NodeClient::exponential_backoff_internal(3, &config), StdDuration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_comes_alive_on_a_later_attempt_is_connected() {
+        let config = HealthCheckConfig::default();
+        let probes = std::cell::Cell::new(0);
+
+        let outcome = NodeClient::await_liveness("node:1", &config, |_| {
+            probes.set(probes.get() + 1);
+            let alive = probes.get() >= 3;
+            async move { if alive { Ok(true) } else { Ok(false) } }
+        })
+        .await;
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(probes.get(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_never_comes_alive_fails_with_its_last_error() {
+        let config = HealthCheckConfig {
+            max_retries: 2,
+            ..HealthCheckConfig::default()
+        };
+
+        let error = NodeClient::await_liveness("node:1", &config, |_| async {
+            Err(anyhow::anyhow!("connection refused"))
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("after 3 attempts"), "{error}");
+        assert!(error.contains("connection refused"), "{error}");
+    }
 
     #[test]
     fn test_exponential_backoff_internal() {

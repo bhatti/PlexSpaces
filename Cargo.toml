@@ -159,8 +159,8 @@ sql-backend = ["plexspaces-tuplespace/sql-backend", "plexspaces-keyvalue/sql-bac
 version = "0.1.11"
 authors = ["Shahzad A. Bhatti <bhatti@plexobject.com>"]
 edition = "2021"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/bhatti/plexspaces"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/bhatti/PlexSpaces"
 keywords = ["actors", "distributed", "microvm", "workflow", "tuplespace"]
 categories = ["concurrency", "distributed-systems", "web-programming"]
 
@@ -173,19 +173,25 @@ async-trait = "0.1"
 async-stream = "0.3"
 
 # gRPC and HTTP
-tonic = { version = "0.12", features = ["gzip", "zstd", "tls"] }
-tonic-reflection = "0.12"
-tonic-health = "0.12"
-tonic-web = "0.12"
-prost = "0.13"
-prost-types = "0.13"
-prost-build = "0.13"
+# 0.14.9 is the first release that bounds decompression (see docs/detailed-design.md)
+tonic = { version = "0.14.9", features = ["gzip", "zstd", "tls-ring"] }
+# Protobuf codec the generated service code calls (split out of tonic in 0.14)
+tonic-prost = "0.14"
+tonic-health = "0.14"
+tonic-web = "0.14"
+prost = "0.14"
+prost-types = "0.14"
 
-# HTTP gateway
-axum = { version = "0.7", features = ["ws", "multipart"] }
-tower = { version = "0.4", features = ["full"] }
-tower-http = { version = "0.5", features = ["cors", "trace", "compression-gzip", "timeout"] }
+# HTTP gateway (axum/tower/tower-http majors are the ones tonic 0.14 is built on)
+axum = { version = "0.8", features = ["ws", "multipart", "http2"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "timeout"] }
 hyper = { version = "1.0", features = ["full"] }
+# Own accept loop of the node (header-read timeout, upgrades, graceful drain); the versions axum 0.8 uses
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "server-graceful", "service", "http1", "http2"] }
+http-body = "1"
+http-body-util = "0.1"
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 
 # Serialization
@@ -206,7 +212,10 @@ thiserror = "1.0"
 color-eyre = "0.6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-tracing-opentelemetry = "0.22"
+# Distributed tracing of node gRPC (OTLP/gRPC over the same tonic as the node)
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "trace"] }
 
 
 # Database
@@ -233,9 +242,12 @@ wasmtime-wasi = "25"
 jsonwebtoken = "9.2"
 argon2 = "0.5"
 ring = "0.17"
+# ES256 key parsing/encoding (SEC1, PKCS#8, SPKI, PEM); signing stays in jsonwebtoken.
+p256 = { version = "0.13", features = ["pem"] }
 rustls = { version = "0.23", features = ["ring"] }
 rustls-pemfile = "2.0"
-tokio-rustls = "0.26"
+# TLS termination of the node's own listeners (same rustls 0.23 + ring as above)
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 # Configuration and CLI
 clap = { version = "4.4", features = ["derive", "env"] }
@@ -284,6 +296,8 @@ testcontainers = "0.15"
 wiremock = "0.5"
 proptest = "1.4"
 criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
+# Source-scan guard tests (plexspaces-test-utils); features are chosen per user
+syn = { version = "2" }
 
 [profile.dev]
 opt-level = 0
@@ -305,8 +319,6 @@ opt-level = 3
 [profile.dev.package.ring]
 opt-level = 3
 [profile.dev.package.rustls]
-opt-level = 1
-[profile.dev.package.prost-build]
 opt-level = 1
 [profile.dev.package.object_store]
 opt-level = 1

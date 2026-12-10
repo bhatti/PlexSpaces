@@ -28,7 +28,7 @@ use plexspaces_actor::{ObjectRegistry, ServiceLocator};
 use plexspaces_common::Clock;
 
 use super::cache::CachedNodeRegistration;
-use super::config::NodeRegistryConfig;
+use super::config::NodeRegistryRuntimeConfig;
 use super::swim::SwimProtocol;
 
 /// NodeRegistry implementation with SWIM protocol and DB fallback
@@ -38,7 +38,7 @@ pub struct NodeRegistry {
     /// TTL-based cache: node_id -> CachedNodeRegistration
     pub(super) cache: Arc<RwLock<HashMap<String, CachedNodeRegistration>>>,
     /// Configuration
-    pub(super) config: NodeRegistryConfig,
+    pub(super) config: NodeRegistryRuntimeConfig,
     /// SWIM protocol instance
     pub(super) swim: Arc<SwimProtocol>,
     /// Protocol running flag (Arc for sharing with spawned tasks)
@@ -72,7 +72,7 @@ impl NodeRegistry {
         object_registry: Arc<dyn ObjectRegistry>,
         local_node_id: String,
         local_address: String,
-        config: NodeRegistryConfig,
+        config: NodeRegistryRuntimeConfig,
         service_locator: Option<Arc<dyn ServiceLocator>>,
         clock: Arc<dyn Clock>,
     ) -> Self {

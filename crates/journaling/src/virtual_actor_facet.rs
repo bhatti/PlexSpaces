@@ -327,7 +327,8 @@ mod tests {
         });
 
         let mut facet = VirtualActorFacet::new(config.clone(), 100).unwrap();
-        facet.on_attach("actor-123", config).await.unwrap();
+        let attach_config = serde_json::json!({"_tenant_id": "t1", "_namespace": "ns1"});
+        facet.on_attach("actor-123", attach_config).await.unwrap();
 
         let state = facet.get_lifecycle_state().await;
         assert_eq!(state.idle_timeout, Duration::from_secs(600));

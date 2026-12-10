@@ -81,8 +81,10 @@ pub fn create_default_application_spec(
         metadata: None,
         seed_nodes: vec![],
         required_service_links: vec![],
+        allowed_namespaces: vec![],
         static_mount: String::new(),
         start_timeout: None,
+        restart_policy: None,
     }
 }
 

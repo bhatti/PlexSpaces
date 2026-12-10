@@ -20,9 +20,7 @@
 
 use super::ServiceLocatorImpl;
 use plexspaces_actor::actor_context::{ActorService, ChannelService, ObjectRegistry};
-use plexspaces_actor::metrics_renderer::MetricsPrometheusRenderer;
-use plexspaces_actor::metrics_service_access::MetricsServiceAccess;
-use plexspaces_service_traits::JournalStorage;
+use plexspaces_service_traits::{JournalStorage, ScopedPurge};
 use std::sync::Arc;
 
 impl ServiceLocatorImpl {
@@ -37,9 +35,7 @@ impl ServiceLocatorImpl {
     ///
     /// ## Example
     /// ```rust,ignore
-    /// // Register as concrete type
-    /// service_locator.register_service(actor_service_wrapper.clone()).await;
-    /// // Also register as trait object
+    /// // Register as trait object
     /// let actor_service: Arc<dyn ActorService> = actor_service_wrapper.clone() as Arc<dyn ActorService>;
     /// service_locator.register_actor_service(actor_service).await;
     /// ```
@@ -73,9 +69,7 @@ impl ServiceLocatorImpl {
     ///
     /// ## Example
     /// ```rust,ignore
-    /// // Register as concrete type
-    /// service_locator.register_service_by_name(ServiceName::ServiceNameObjectRegistry.as_str(), object_registry.clone()).await;
-    /// // Also register as trait object
+    /// // Register as trait object
     /// let object_registry_trait: Arc<dyn ObjectRegistry> = object_registry.clone();
     /// service_locator.register_object_registry(object_registry_trait).await;
     /// ```
@@ -119,8 +113,19 @@ impl ServiceLocatorImpl {
     /// ## Arguments
     /// * `storage` - JournalStorage as a trait object
     pub async fn register_journal_storage(&self, storage: Arc<dyn JournalStorage + Send + Sync>) {
+        self.register_scoped_purge(storage.clone()).await;
         let mut journal_storage = self.journal_storage.write().await;
         *journal_storage = Some(storage);
+    }
+
+    /// Register the scoped-purge part of the journal (set by `register_journal_storage` too).
+    pub async fn register_scoped_purge(&self, purge: Arc<dyn ScopedPurge>) {
+        *self.scoped_purge.write().await = Some(purge);
+    }
+
+    /// Get the scoped-purge part of the journal, if registered.
+    pub async fn get_scoped_purge(&self) -> Option<Arc<dyn ScopedPurge>> {
+        self.scoped_purge.read().await.clone()
     }
 
     /// Get JournalStorage
@@ -134,39 +139,6 @@ impl ServiceLocatorImpl {
     pub async fn get_journal_storage(&self) -> Option<Arc<dyn JournalStorage + Send + Sync>> {
         let journal_storage = self.journal_storage.read().await;
         journal_storage.clone()
-    }
-
-    /// Register Prometheus exposition renderer (in-process metrics snapshot).
-    pub async fn register_metrics_prometheus_renderer(
-        &self,
-        renderer: Arc<dyn MetricsPrometheusRenderer + Send + Sync>,
-    ) {
-        let mut g = self.metrics_prometheus_renderer.write().await;
-        *g = Some(renderer);
-    }
-
-    /// Get registered Prometheus renderer.
-    pub async fn get_metrics_prometheus_renderer(
-        &self,
-    ) -> Option<Arc<dyn MetricsPrometheusRenderer + Send + Sync>> {
-        let g = self.metrics_prometheus_renderer.read().await;
-        g.clone()
-    }
-
-    /// Register in-process metrics service (same backend as gRPC MetricsService).
-    pub async fn register_metrics_service_access(
-        &self,
-        service: Arc<dyn MetricsServiceAccess + Send + Sync>,
-    ) {
-        let mut g = self.metrics_service_access.write().await;
-        *g = Some(service);
-    }
-
-    pub async fn get_metrics_service_access(
-        &self,
-    ) -> Option<Arc<dyn MetricsServiceAccess + Send + Sync>> {
-        let g = self.metrics_service_access.read().await;
-        g.clone()
     }
 
     /// Register ApplicationManager as a trait object
@@ -225,14 +197,7 @@ impl ServiceLocatorImpl {
     /// `Some(Arc<dyn ObjectRegistry>)` if registered, `None` otherwise
     ///
     /// ## Note
-    /// This method requires the service to be registered. Callers that need the concrete
-    /// type (`plexspaces_actor::object_registry::ObjectRegistryImpl`) can use
-    /// `get_service_by_name`, then cast to `Arc<dyn ObjectRegistry>`:
-    /// ```rust,ignore
-    /// let registry: Arc<plexspaces_actor::object_registry::ObjectRegistryImpl> =
-    ///     service_locator.get_service_by_name(ServiceName::ServiceNameObjectRegistry.as_str()).await?;
-    /// let registry_trait: Arc<dyn ObjectRegistry> = registry;
-    /// ```
+    /// This method requires the service to be registered.
     ///
     /// ## Example
     /// ```rust,ignore
@@ -278,29 +243,6 @@ impl ServiceLocatorImpl {
         *task_router = Some(router);
     }
 
-    /// Outbound HTTP client for configured service links.
-    pub async fn get_outbound_http_client(
-        &self,
-    ) -> Option<Arc<dyn plexspaces_actor::OutboundHttpClient>> {
-        let g = self.outbound_http_client.read().await;
-        g.clone()
-    }
-
-    /// Register outbound HTTP client (normally from `RuntimeConfig.service_links`).
-    pub async fn register_outbound_http_client(
-        &self,
-        client: Arc<dyn plexspaces_actor::OutboundHttpClient>,
-    ) {
-        let mut g = self.outbound_http_client.write().await;
-        *g = Some(client);
-    }
-
-    /// Unregister the outbound HTTP client (called when all service links are removed).
-    pub async fn unregister_outbound_http_client(&self) {
-        let mut g = self.outbound_http_client.write().await;
-        *g = None;
-    }
-
     /// Register the TracingControlService (called once at node startup).
     pub async fn register_tracing_gate(
         &self,
@@ -310,12 +252,4 @@ impl ServiceLocatorImpl {
         *g = Some(gate);
     }
 
-    /// Register ChannelRepository for tenant-isolated durable mailbox channels.
-    pub async fn register_channel_repository(
-        &self,
-        repo: Arc<dyn plexspaces_channel::ChannelRepository>,
-    ) {
-        let mut g = self.channel_repository.write().await;
-        *g = Some(repo);
-    }
 }

@@ -109,9 +109,12 @@
             el.querySelector('.logout-link').addEventListener('click', async (event) => {
                 event.preventDefault();
                 try {
-                    await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'include' });
-                } finally {
+                    const result = await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'include' });
+                    if (!result.ok) throw new Error('logout answered ' + result.status);
                     window.location.assign('/dashboard');
+                } catch (error) {
+                    // The session is still open: say so instead of showing the login page.
+                    event.target.textContent = 'Logout failed, try again';
                 }
             });
         } catch (e) { /* ignore */ }

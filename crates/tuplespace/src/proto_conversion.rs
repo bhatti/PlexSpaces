@@ -267,8 +267,14 @@ mod tests {
         let template = proto_tuple(vec![field(Value::Integer(1)), field(Value::Wildcard(true))]);
         let pattern = proto_template_to_pattern(&template).unwrap();
         assert!(pattern.matches(&Tuple::new(vec![TupleField::Integer(1), TupleField::Null])));
-        assert!(proto_template_to_pattern(&proto_tuple(vec![])).is_err());
-        assert!(proto_template_to_pattern(&proto_tuple(vec![ProtoTupleField { value: None }])).is_err());
+        assert_eq!(
+            proto_template_to_pattern(&proto_tuple(vec![])).err(),
+            Some(TupleProtoConversionError::EmptyFields("Template"))
+        );
+        assert_eq!(
+            proto_template_to_pattern(&proto_tuple(vec![ProtoTupleField { value: None }])).err(),
+            Some(TupleProtoConversionError::MissingValue)
+        );
     }
 
     #[test]

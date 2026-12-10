@@ -87,8 +87,6 @@ mod idle {
     use crate::virtual_actor_manager::VirtualActorManager;
     use crate::{ActorFactory, ActorId, MessageSender, RequestContext, RequestContextExt};
 
-    type BoxError = Box<dyn std::error::Error + Send + Sync>;
-
     const TIMEOUT: Duration = Duration::from_secs(60);
 
     /// Factory that records the scope of every stop and can fail or pause them.
@@ -112,7 +110,7 @@ mod idle {
             &self,
             _ctx: &RequestContext,
             _actor_id: &ActorId,
-        ) -> Result<(), BoxError> {
+        ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
             Err("activation is not used by these tests".into())
         }
 
@@ -121,11 +119,15 @@ mod idle {
             _ctx: &RequestContext,
             _spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
             _facets: Vec<Box<dyn Facet>>,
-        ) -> Result<Arc<dyn MessageSender>, BoxError> {
+        ) -> Result<Arc<dyn MessageSender>, plexspaces_service_traits::ActorFactoryError> {
             Err("spawn is not used by these tests".into())
         }
 
-        async fn stop_actor(&self, ctx: &RequestContext, actor_id: &ActorId) -> Result<(), BoxError> {
+        async fn stop_actor(
+            &self,
+            ctx: &RequestContext,
+            actor_id: &ActorId,
+        ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
             self.stops.lock().unwrap().push((
                 ctx.tenant_id().to_string(),
                 ctx.namespace().to_string(),
@@ -424,7 +426,11 @@ mod idle {
 
     #[async_trait]
     impl ActorFactory for HeldStops {
-        async fn activate_virtual_actor(&self, _: &RequestContext, _: &ActorId) -> Result<(), BoxError> {
+        async fn activate_virtual_actor(
+            &self,
+            _: &RequestContext,
+            _: &ActorId,
+        ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
             Err("activation is not used by these tests".into())
         }
 
@@ -433,11 +439,15 @@ mod idle {
             _: &RequestContext,
             _: &plexspaces_proto::actor::v1::ActorSpawnSpec,
             _: Vec<Box<dyn Facet>>,
-        ) -> Result<Arc<dyn MessageSender>, BoxError> {
+        ) -> Result<Arc<dyn MessageSender>, plexspaces_service_traits::ActorFactoryError> {
             Err("spawn is not used by these tests".into())
         }
 
-        async fn stop_actor(&self, _: &RequestContext, _: &ActorId) -> Result<(), BoxError> {
+        async fn stop_actor(
+            &self,
+            _: &RequestContext,
+            _: &ActorId,
+        ) -> Result<(), plexspaces_service_traits::ActorFactoryError> {
             let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
             self.most_running.fetch_max(now, Ordering::SeqCst);
             let mut run = StopRun(self, false);

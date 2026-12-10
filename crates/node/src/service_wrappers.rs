@@ -19,16 +19,8 @@
 //! Node-level service helpers.
 //!
 //! ## Purpose
-//! Holds the scope of the node-internal scheduling channels and, with the `firecracker`
-//! feature, the adapter that registers the Firecracker VM service in the ServiceLocator.
+//! Holds the scope of the node-internal scheduling channels.
 //! The channel service itself is `plexspaces_channel::ChannelServiceImpl`, owned by the node.
-
-#[cfg(feature = "firecracker")]
-use plexspaces_actor::Service;
-#[cfg(feature = "firecracker")]
-use plexspaces_common::ServiceNameExt;
-#[cfg(feature = "firecracker")]
-use std::sync::Arc;
 
 /// Scope of the node-internal scheduling channels.
 ///
@@ -36,41 +28,4 @@ use std::sync::Arc;
 /// its queues belong to the node itself rather than to one tenant.
 pub(crate) fn scheduler_channel_scope() -> plexspaces_channel::ChannelScope {
     plexspaces_channel::ChannelScope::new("system", "scheduler")
-}
-
-/// Wrapper for Firecracker VM Service
-///
-/// ## Purpose
-/// Allows FirecrackerVmServiceImpl to be registered in ServiceLocator
-/// and accessed by actors via ctx.service_locator.actor_registry() or other helper methods
-#[cfg(feature = "firecracker")]
-pub struct FirecrackerVmServiceWrapper {
-    #[cfg(feature = "firecracker")]
-    inner: Arc<plexspaces_services::firecracker_service::FirecrackerVmServiceImpl>,
-}
-
-#[cfg(feature = "firecracker")]
-impl Service for FirecrackerVmServiceWrapper {
-    fn service_name(&self) -> String {
-        plexspaces_actor::ServiceName::ServiceNameFirecrackerVmService
-            .as_str()
-            .to_string()
-    }
-}
-
-#[cfg(feature = "firecracker")]
-impl FirecrackerVmServiceWrapper {
-    /// Create a new wrapper from FirecrackerVmServiceImpl
-    pub fn new(
-        inner: Arc<plexspaces_services::firecracker_service::FirecrackerVmServiceImpl>,
-    ) -> Self {
-        Self { inner }
-    }
-
-    /// Get a reference to the inner FirecrackerVmServiceImpl
-    pub fn inner(
-        &self,
-    ) -> &Arc<plexspaces_services::firecracker_service::FirecrackerVmServiceImpl> {
-        &self.inner
-    }
 }

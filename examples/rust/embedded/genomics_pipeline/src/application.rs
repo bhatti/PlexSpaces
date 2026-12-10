@@ -64,9 +64,8 @@ pub struct GenomicsPipelineApplication {
 /// The canonical actor id of the supervisor of `pool` on `node_id`. The supervisor registers
 /// itself under this id, so it must be a well-formed [`ActorId`] (`name//type::namespace@node`);
 /// its instance name (`<pool>-supervisor`) never matches a worker name (`qc-0`, ...).
-fn supervisor_label(pool: &str, node_id: &str) -> Result<String, ApplicationError> {
+fn supervisor_label(pool: &str, node_id: &str) -> Result<ActorId, ApplicationError> {
     ActorId::new(format!("{pool}-supervisor"), "supervisor", "genomics", node_id)
-        .map(|id| id.to_string())
         .map_err(|e| {
             ApplicationError::ActorSpawnFailed(format!("{pool}-supervisor"), e.to_string())
         })
@@ -474,17 +473,21 @@ impl Application for GenomicsPipelineApplication {
         Ok(())
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    async fn stop(&mut self, limit: std::time::Duration) -> Result<(), ApplicationError> {
         info!("Stopping Genomics Pipeline Application");
 
         let supervisors = self.supervisors.read().await;
         info!("Stopping {} supervisors", supervisors.len());
 
-        // Stop all supervisors (which will stop their managed actors)
-        for supervisor_lock in supervisors.iter() {
+        // Stop all supervisors (which will stop their managed actors); each gets an equal share
+        // of what is left of `limit`, so an early finisher returns its time.
+        let started = std::time::Instant::now();
+        for (index, supervisor_lock) in supervisors.iter().enumerate() {
             let mut supervisor = supervisor_lock.write().await;
             info!("Stopping supervisor: {}", supervisor.id());
-            supervisor.stop(Some(std::time::Duration::from_secs(10))).await
+            let shares = u32::try_from(supervisors.len() - index).unwrap_or(u32::MAX);
+            let share = limit.saturating_sub(started.elapsed()) / shares;
+            supervisor.stop(Some(share)).await
                 .map_err(|e| ApplicationError::ShutdownFailed(format!("{:?}", e)))?;
         }
 
@@ -555,7 +558,7 @@ mod tests {
         }) as Arc<dyn ApplicationNode>;
 
         app.start(node).await.unwrap();
-        let result = app.stop().await;
+        let result = app.stop(std::time::Duration::from_secs(5)).await;
         assert!(result.is_ok());
     }
 

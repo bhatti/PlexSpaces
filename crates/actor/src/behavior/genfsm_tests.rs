@@ -324,7 +324,7 @@ mod tests {
         let (ctx, _) = create_test_context_and_message(event_to_message(TrafficLightEvent::Timer));
         let result = fsm.transition(&*ctx, TrafficLightEvent::Timer).await;
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(BehaviorError::ProcessingError(ref text)) if text == "Handler failed"));
     }
 
     // Test 8: State handler overriding transition
@@ -636,7 +636,6 @@ mod tests {
 
         // Should return UnsupportedMessage (documented limitation)
         let result = fsm.handle_message(&*ctx, msg_actual).await;
-        assert!(result.is_err());
         assert!(matches!(
             result.unwrap_err(),
             BehaviorError::UnsupportedMessage

@@ -123,7 +123,9 @@ mod tests {
         let result = durability
             .persist(test_context("", ""), "e".to_string(), b"x".to_vec())
             .await;
-        assert!(result.is_err(), "empty tenant must not fall back to a default");
+        let error = result.expect_err("empty tenant must not fall back to a default");
+        assert!(error.starts_with(r#"{"code":"internal""#), "{error}");
+        assert!(error.contains("non-empty tenant_id"), "{error}");
     }
 
     #[tokio::test]
@@ -431,8 +433,7 @@ mod tests {
             .await;
 
         // ASSERT: Should return error
-        assert!(result.is_err(), "persist should fail without storage");
-        let error = result.unwrap_err();
+        let error = result.expect_err("persist should fail without storage");
         // actor-error is now a string (JSON), not a record
         assert!(
             error.contains("internal") || error.contains("Internal"),

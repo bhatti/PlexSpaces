@@ -69,10 +69,12 @@ impl Node {
 
     /// Reads the authentication switch and the persistent JWT key from the configuration.
     async fn resolve_auth_snapshot(&self) -> Result<AuthSnapshot, NodeError> {
+        // A key error with authentication off is already logged by the resolver; the node starts.
         plexspaces_grpc_middleware::resolve_auth_snapshot(
             self.service_locator.clone() as Arc<dyn plexspaces_actor::ServiceLocator + Send + Sync>,
         )
         .await
+        .map(|resolved| (resolved.auth_disabled, resolved.key_pair))
         .map_err(|e| {
             NodeError::ConfigError(format!(
                 "authentication is enabled but no persistent JWT key is usable: {e}. \
@@ -94,8 +96,9 @@ impl Node {
         }
         let opted_in = self
             .service_locator
-            .get_security_config()
+            .get_runtime_config()
             .await
+            .and_then(|runtime| runtime.security)
             .is_some_and(|c| c.allow_unauthenticated_public_bind);
         if !opted_in {
             return Err(NodeError::ConfigError(format!(
@@ -131,8 +134,9 @@ impl Node {
             .ok_or_else(|| NodeError::ConfigError("GrpcConnectionManager is not initialized".into()))?;
         let allow_insecure = self
             .service_locator
-            .get_security_config()
+            .get_runtime_config()
             .await
+            .and_then(|runtime| runtime.security)
             .is_some_and(|c| c.allow_insecure_node_transport);
         let seeds = plexspaces_grpc_middleware::cluster_seed_nodes(&*self.service_locator).await;
         if !connections.has_mtls() && !seeds.is_empty() {
@@ -169,7 +173,7 @@ impl Node {
 
 /// Whether a `host:port` listen address is a loopback IP. A name or an address that does not
 /// parse is not treated as loopback: the check refuses what it cannot prove local.
-fn bind_is_loopback(listen_addr: &str) -> bool {
+pub(super) fn bind_is_loopback(listen_addr: &str) -> bool {
     listen_addr
         .parse::<std::net::SocketAddr>()
         .is_ok_and(|addr| addr.ip().is_loopback())

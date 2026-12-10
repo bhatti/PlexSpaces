@@ -74,8 +74,10 @@ impl VirtualActorManager {
             .access_stamps
             .retain(|key, _| !in_scope(&key.tenant_id, key.actor_id.namespace()));
 
+        let actor_ids: Vec<_> = actor_ids.into_iter().map(|key| key.actor_id).collect();
+        self.actor_registry.forget_virtual_entries(tenant_id, &actor_ids).await;
         VirtualActorNamespaceCleanup {
-            actor_ids: actor_ids.into_iter().map(|key| key.actor_id).collect(),
+            actor_ids,
             actor_types: type_keys.into_iter().map(|key| key.actor_type).collect(),
         }
     }

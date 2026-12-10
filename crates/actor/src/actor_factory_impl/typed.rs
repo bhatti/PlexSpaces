@@ -157,7 +157,7 @@ impl ActorFactoryImpl {
         actor_id: impl Into<ActorId>,
         behavior: B,
         facets: Vec<Box<dyn plexspaces_facet::Facet>>,
-    ) -> Result<ActorRef, Box<dyn std::error::Error + Send + Sync>>
+    ) -> Result<ActorRef, plexspaces_service_traits::ActorFactoryError>
     where
         B: crate::Actor + Send + 'static,
     {

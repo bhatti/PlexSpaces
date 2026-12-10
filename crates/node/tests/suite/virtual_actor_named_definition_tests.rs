@@ -10,11 +10,10 @@
 use super::test_helpers::{registry_ask, spawn_actor_helper};
 use async_trait::async_trait;
 use plexspaces_actor::behavior::GenServer;
-use plexspaces_actor::behavior_factory::BehaviorRegistry;
 use plexspaces_actor::ActorBuilder;
 use plexspaces_actor::{
-    Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType,
-    InitializableServiceLocator, Message, RequestContextExt,
+    Actor as ActorTrait, ActorContext, ActorId, BehaviorError, BehaviorType, Message,
+    RequestContextExt,
 };
 use plexspaces_journaling::VirtualActorFacet;
 use plexspaces_node::NodeBuilder;
@@ -148,20 +147,22 @@ impl GenServer for CounterActor {
 
 /// Register CounterActor — constructor parses initial_count from wasm_init_payload args.
 async fn register_counter_behavior(node: &plexspaces_node::Node, actor_type: &str) {
-    let registry = BehaviorRegistry::new();
-    let t = actor_type.to_string();
+    use plexspaces_actor::{RequestContextExt, ServiceLocator};
+    let registry = node.service_locator().get_behavior_registry().await.unwrap();
+    let scope = plexspaces_actor::RequestContext::new_without_auth(
+        TENANT.to_string(),
+        NAMESPACE.to_string(),
+    );
     registry
-        .register(&t, |args: &[u8]| {
+        .register(&scope, "test", actor_type, |_scope, args: &[u8]| {
             let payload = args.to_vec();
             Box::pin(async move {
                 Ok(Box::new(CounterActor::from_init_payload(&payload))
                     as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(registry))
-        .await;
+        .await
+        .unwrap();
 }
 
 fn virtual_facet() -> Box<VirtualActorFacet> {

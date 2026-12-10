@@ -18,7 +18,7 @@
 
 //! Resource-aware scheduling of a node (Phase 4) and task routing to shard groups (Phase 5).
 //!
-//! Startup builds the scheduler state store, the scheduling request channel, the lease-based
+//! Startup builds the scheduler state store, the scheduling request channel, the claim-based
 //! background scheduler and the task router, stores the handles on the node (shutdown stops
 //! them) and returns the gRPC service that accepts scheduling requests.
 
@@ -34,19 +34,21 @@ use plexspaces_scheduler::{
     state_store::SchedulingStateStore, SchedulingServiceImpl, TaskRouter,
 };
 use std::sync::Arc;
+use std::time::Duration;
 
-/// Lease duration of the background scheduler: 60 seconds (longer to reduce renewal pressure).
-const SCHEDULER_LEASE_DURATION_SECS: u32 = 60;
-/// Heartbeat interval of the background scheduler: 15 seconds. It must stay below a third of the
-/// lease duration so renewals happen well before expiration even with delays.
-const SCHEDULER_HEARTBEAT_INTERVAL_SECS: u32 = 15;
+/// How long a scheduler's claim on a request holds: far longer than one request takes (a node
+/// selection and one store write), so a lapse means the scheduler died, not that it is slow.
+const SCHEDULER_CLAIM_LEASE: Duration = Duration::from_secs(60);
+/// How often the background scheduler sweeps for requests that no wake-up announced (requests
+/// of a crashed scheduler, or published on another node).
+const SCHEDULER_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 impl Node {
     /// Creates the scheduling components, starts the background scheduler and installs the task
     /// router, then returns the scheduling gRPC service.
     ///
     /// ## Errors
-    /// [`NodeError::ConfigError`] when the state store, the object registry, the lock manager
+    /// [`NodeError::ConfigError`] when the state store, the object registry
     /// or the scheduling channel cannot be created; a missing state store is fatal for startup.
     pub(super) async fn start_scheduling(&self) -> Result<SchedulingServiceImpl, NodeError> {
         let state_store = self.create_scheduler_state_store().await?;
@@ -86,7 +88,7 @@ impl Node {
         use plexspaces_scheduler::state_store::create_state_store_from_shared_db;
 
         let shared_db = self.get_shared_database_config().await;
-        match create_state_store_from_shared_db(&shared_db).await {
+        match create_state_store_from_shared_db(&shared_db, self.service_locator.clock()).await {
             Ok(store) => Ok(store),
             Err(e) => {
                 // FATAL: Cannot create state store - fail startup
@@ -129,19 +131,16 @@ impl Node {
         capacity_tracker: Arc<CapacityTracker>,
         request_channel: Arc<InMemoryChannel>,
     ) -> Result<(), NodeError> {
-        // The LockManager is created during initialize_services; the scheduler uses
-        // plexspaces_keyvalue::locks::LockManager directly.
-        let lock_manager = self.service_locator.get_lock_manager().await
-            .ok_or_else(|| NodeError::ConfigError("LockManager not found in ServiceLocator. Ensure initialize_services() has been called.".to_string()))?;
-
         let background_scheduler = Arc::new(BackgroundScheduler::new(
             self.id.as_str().to_string(),
-            lock_manager,
             state_store,
             capacity_tracker,
             request_channel,
-            SCHEDULER_LEASE_DURATION_SECS,
-            SCHEDULER_HEARTBEAT_INTERVAL_SECS,
+            SCHEDULER_CLAIM_LEASE,
+            SCHEDULER_POLL_INTERVAL,
+            plexspaces_scheduler::background::SchedulerLimits::from_config(
+                self.config.scheduling_limits.as_ref(),
+            ),
         ));
 
         // Store background scheduler in Node (before starting)

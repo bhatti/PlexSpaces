@@ -472,7 +472,7 @@ mod tests {
         let storage = create_workflow_storage_from_runtime(&runtime).await.unwrap();
         let ctx = RequestContext::new_without_auth("t".to_string(), "ns".to_string());
         assert!(storage
-            .list_definitions(&ctx, None, crate::PageRequest::first(10))
+            .list_definitions(&ctx, None, crate::CursorPageRequest::first(10))
             .await
             .unwrap()
             .items
@@ -588,7 +588,7 @@ mod tests {
         let storage = create_workflow_storage_from_runtime(&runtime).await.unwrap();
         let ctx = RequestContext::new_without_auth("t".to_string(), "ns".to_string());
         assert!(storage
-            .list_definitions(&ctx, None, crate::PageRequest::first(10))
+            .list_definitions(&ctx, None, crate::CursorPageRequest::first(10))
             .await
             .unwrap()
             .items
@@ -614,7 +614,7 @@ mod tests {
         let ctx = RequestContext::new_without_auth("t".to_string(), "ns".to_string());
         // The tables exist: the workflow tables come from the migrations, not the in-memory schema
         assert!(storage
-            .list_definitions(&ctx, None, crate::PageRequest::first(10))
+            .list_definitions(&ctx, None, crate::CursorPageRequest::first(10))
             .await
             .unwrap()
             .items

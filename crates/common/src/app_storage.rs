@@ -104,19 +104,20 @@ mod tests {
     #[test]
     fn hostile_names_never_build_a_path() {
         let base = Path::new("/apps");
-        for (tenant, app) in [
-            ("acme", ".."),
-            ("acme", "../victim/chat"),
-            ("acme", "/etc"),
-            ("..", "chat"),
-            (".", "chat"),
-            ("a/b", "chat"),
-            ("", "chat"),
-            ("acme", ""),
+        for (tenant, app, reason) in [
+            ("acme", "..", ScopeNameError::DotsOnly),
+            ("acme", "../victim/chat", ScopeNameError::InvalidCharacters),
+            ("acme", "/etc", ScopeNameError::InvalidCharacters),
+            ("..", "chat", ScopeNameError::DotsOnly),
+            (".", "chat", ScopeNameError::DotsOnly),
+            ("a/b", "chat", ScopeNameError::InvalidCharacters),
+            ("", "chat", ScopeNameError::Empty),
+            ("acme", "", ScopeNameError::Empty),
         ] {
+            let result = app_storage_dir(base, tenant, app);
             assert!(
-                app_storage_dir(base, tenant, app).is_err(),
-                "{tenant:?}/{app:?} must be rejected"
+                matches!(&result, Err(AppStorageError::InvalidName(e)) if *e == reason),
+                "{tenant:?}/{app:?} must be rejected as {reason:?}: {result:?}"
             );
         }
     }
@@ -141,7 +142,10 @@ mod tests {
         let base = TempDir::new().unwrap();
         let victim = base.path().join("victim");
         std::fs::create_dir_all(&victim).unwrap();
-        assert!(remove_app_storage_dir(base.path(), "acme", "../../victim").is_err());
+        assert!(matches!(
+            remove_app_storage_dir(base.path(), "acme", "../../victim"),
+            Err(AppStorageError::InvalidName(ScopeNameError::InvalidCharacters))
+        ));
         assert!(victim.exists());
     }
 

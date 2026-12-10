@@ -17,6 +17,7 @@ and [Getting Started](../../docs/getting-started.md).
 | `LoggingFacet`, `MetricsFacet` | `src/*_facet.rs` | Built-in facets |
 | `FacetManager` | `src/facet_manager.rs` | Actor-id keyed storage of containers |
 | `capabilities::{keyvalue, locks, registry, process_groups, http_client}` | `src/capabilities/` | Capability facets that short-circuit well-known method names |
+| `capabilities::http_client::HttpClientFacet` | `src/capabilities/http_client.rs` | Tenant-scoped outbound HTTP through the node's service links (`request(link, req)`); see [Detailed Design - HttpClientFacet](../../docs/detailed-design.md#httpclientfacet) |
 | `EventEmitterFacet`, `VirtualActorLifecycleFacet`, `facet_helpers` | `src/` | Event fan-out, lifecycle trait for virtual actors, proto config helpers |
 
 ### Tenant scope
@@ -42,7 +43,7 @@ let facet = KeyValueFacet::with_store(Arc::new(dynamo_store), serde_json::json!(
 
 `create_facets_from_config` reads only the keyed form `{"<facet_type>": {...}}`; each type must
 be registered in the `FacetRegistry`. Entries that cannot be created are logged at error level
-and skipped. The old flat form (`{"idle_timeout": ...}`) is no longer recognised.
+and skipped. The old flat form (`{"idle_timeout": ...}`) is not recognised.
 
 ## Usage
 
@@ -63,6 +64,7 @@ match container.intercept_before("method", b"args", &headers).await? {
     BeforeInterceptOutcome::CallActor => { /* deliver the original args */ }
     BeforeInterceptOutcome::CallActorWithArgs(args) => { /* deliver replaced args */ }
     BeforeInterceptOutcome::ShortCircuit(reply) => { /* a facet answered */ }
+    BeforeInterceptOutcome::Reject { facet, rejection } => { /* a facet refused (code + message) */ }
 }
 ```
 
@@ -80,7 +82,7 @@ names and object ids are never labels, and no per-call duration histograms are r
 | `plexspaces_facet_attach_total` | counter | `facet_type`, `outcome` (`ok`, `already_attached`, `failed`) | facet types x 3 |
 | `plexspaces_facet_detach_total` | counter | `facet_type`, `outcome` (`ok`, `not_found`, `failed`) | (facet types + `unknown`) x 3 |
 | `plexspaces_facet_active_total` | gauge | `facet_type` | facet types |
-| `plexspaces_facet_intercept_total` | counter | `phase` (`before`, `after`), `outcome` (`continue`, `short_circuit`, `error`) | 6 |
+| `plexspaces_facet_intercept_total` | counter | `phase` (`before`, `after`), `outcome` (`continue`, `short_circuit`, `reject`, `error`) | 8 |
 | `plexspaces_facet_locks_operations_total` | counter | `operation` (5 lock ops), `outcome` (`ok`, `error`), `tenant_id`, `namespace` | 10 x tenants x namespaces |
 | `plexspaces_facet_process_groups_operations_total` | counter | `operation` (7 ops), `outcome`, `tenant_id`, `namespace` | 14 x tenants x namespaces |
 | `plexspaces_facet_registry_operations_total` | counter | `operation` (4 ops), `outcome`, `tenant_id`, `namespace` | 8 x tenants x namespaces |

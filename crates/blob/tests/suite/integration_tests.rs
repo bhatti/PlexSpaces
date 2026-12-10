@@ -12,7 +12,7 @@
 
 use plexspaces_blob::{
     embedded_object_store::EmbeddedObjectStore, repository::sql::SqlBlobRepository,
-    repository::ListFilters, BlobService, UploadBlobParams,
+    repository::ListFilters, BlobError, BlobService, UploadBlobParams,
 };
 use plexspaces_common::{RequestContext, RequestContextExt};
 use plexspaces_proto::storage::v1::BlobConfig as ProtoBlobConfig;
@@ -216,7 +216,13 @@ async fn test_list_and_delete() {
 
     let blob_id = &blobs[0].blob_id;
     service.delete_blob(&ctx, blob_id).await.unwrap();
-    assert!(service.get_metadata(&ctx, blob_id).await.is_err());
+    assert!(
+        matches!(
+            service.get_metadata(&ctx, blob_id).await,
+            Err(BlobError::NotFound(id)) if id == *blob_id
+        ),
+        "a deleted blob is not found"
+    );
 }
 
 #[tokio::test]
@@ -325,5 +331,8 @@ async fn test_presigned_url_invalid_operation() {
         .generate_presigned_url(&ctx, &metadata.blob_id, "DELETE", Duration::hours(1))
         .await;
 
-    assert!(result.is_err());
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Invalid input: Invalid operation: DELETE. Must be 'GET' or 'PUT'"
+    );
 }

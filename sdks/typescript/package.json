@@ -30,7 +30,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/plexobject/plexspaces.git",
+    "url": "https://github.com/bhatti/PlexSpaces.git",
     "directory": "sdks/typescript"
   }
 }

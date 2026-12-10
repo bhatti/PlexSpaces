@@ -34,4 +34,4 @@
 //! method on `ActorFactoryImpl` directly. Use `get_actor_factory_impl()` helper
 //! if you need to call `spawn_built_actor`.
 
-pub use plexspaces_service_traits::ActorFactory;
+pub use plexspaces_service_traits::{ActorFactory, ActorFactoryError};

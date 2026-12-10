@@ -20,7 +20,7 @@
 
 #[cfg(test)]
 mod tests {
-    use plexspaces_proto::security::v1::{JwtConfig, MtlsConfig, ServiceIdentity};
+    use plexspaces_proto::security::v1::{InboundTlsMode, JwtConfig, MtlsConfig, ServiceIdentity};
     use prost_types::Timestamp;
 
     #[test]
@@ -56,6 +56,8 @@ mod tests {
                 seconds: 86400 * 30, // 30 days
                 nanos: 0,
             }),
+            inbound_tls_mode: InboundTlsMode::InboundTlsModeOff as i32,
+            crl_paths: vec![],
         };
 
         assert!(config.enable_mtls);

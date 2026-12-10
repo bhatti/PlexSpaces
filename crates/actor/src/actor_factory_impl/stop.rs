@@ -145,7 +145,10 @@ impl ActorFactoryImpl {
         for _ in 0..MAX_GUARD_ROUNDS {
             match manager.try_acquire_activation(ctx, actor_id) {
                 ActivationAttempt::Winner(guard) => return Ok(Some(guard)),
-                ActivationAttempt::InFlight(wait) => wait.wait(ACTIVATION_WAIT_TIMEOUT).await?,
+                ActivationAttempt::InFlight(wait) => wait
+                    .wait(ACTIVATION_WAIT_TIMEOUT)
+                    .await
+                    .map_err(|e| FactoryError::Other(e.to_string()))?,
             }
         }
         Err(format!("Actor '{actor_id}' keeps being activated or stopped by others; stop not done").into())

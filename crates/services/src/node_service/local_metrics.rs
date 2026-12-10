@@ -28,7 +28,7 @@ use plexspaces_proto::node::v1::{NodeCapacity, NodeMetrics};
 
 use super::service::NodeServiceImpl;
 use crate::host_metrics::HostMetricsSampler;
-use crate::node_registry::list_registered_nodes;
+use plexspaces_actor::list_all_nodes;
 
 /// Sysinfo snapshot plus Prometheus operational counters for this process (same pipeline as gRPC `GetMetrics`).
 ///
@@ -39,6 +39,7 @@ pub async fn snapshot_local_node_metrics(
     uptime_seconds: u64,
     memory_available_bytes: u64,
     process_sampler: Arc<std::sync::Mutex<ProcessResourceSampler>>,
+    metrics: &dyn plexspaces_actor::MetricsServiceAccess,
 ) -> NodeMetrics {
     let process_snapshot = process_sampler
         .lock()
@@ -78,10 +79,8 @@ pub async fn snapshot_local_node_metrics(
         node_id: local_node_id.clone(),
         cluster_name,
     };
-    if let Some(renderer) = service_locator.get_metrics_prometheus_renderer().await {
-        let text = renderer.render_prometheus_text();
-        overlay_node_operational_counters_from_exposition(&text, local_node_id.as_str(), &mut m);
-    }
+    let text = metrics.export_prometheus_text().await;
+    overlay_node_operational_counters_from_exposition(&text, local_node_id.as_str(), &mut m);
     m
 }
 
@@ -102,7 +101,7 @@ async fn connected_node_count(service_locator: &dyn ServiceLocator) -> u32 {
         let ctx = service_locator
             .request_context_for_system_operations()
             .await;
-        match list_registered_nodes(node_registry.as_ref(), &ctx).await {
+        match list_all_nodes(node_registry.as_ref(), &ctx, None).await {
             Ok(nodes) => nodes.len() as u32,
             Err(_) => 0,
         }

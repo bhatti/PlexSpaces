@@ -41,7 +41,7 @@ use plexspaces_actor::{
 use plexspaces_channel::mailbox::{Mailbox, MailboxConfig};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
-use tokio::time::{sleep, timeout as tokio_timeout, Duration};
+use tokio::time::{timeout as tokio_timeout, Duration};
 
 fn test_actor_id(name: &str) -> plexspaces_actor::ActorId {
     plexspaces_actor::ActorId::new(name, "gen_server", "namespace", "test-node")
@@ -83,7 +83,6 @@ fn create_child_spec_from_factory(
 /// Test actor for supervisor tests
 struct TestActor {
     id: String,
-    init_delay_ms: Option<u64>,
     init_fail: bool,
     /// Never finishes `terminate`, so only the supervisor's shutdown policy can end the child.
     hang_on_terminate: bool,
@@ -93,7 +92,6 @@ impl TestActor {
     fn new(id: String) -> Self {
         Self {
             id,
-            init_delay_ms: None,
             init_fail: false,
             hang_on_terminate: false,
         }
@@ -113,9 +111,6 @@ impl TestActor {
 #[async_trait]
 impl plexspaces_actor::Actor for TestActor {
     async fn init(&mut self, _ctx: &ActorContext) -> Result<(), ActorError> {
-        if let Some(delay) = self.init_delay_ms {
-            sleep(Duration::from_millis(delay)).await;
-        }
         if self.init_fail {
             Err(ActorError::InvalidState(format!(
                 "Init failed for {}",
@@ -153,7 +148,7 @@ impl plexspaces_actor::Actor for TestActor {
 async fn create_test_supervisor() -> (Supervisor, tokio::sync::mpsc::Receiver<SupervisorEvent>) {
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    Supervisor::new(test_actor_id("test-supervisor").to_string(), SupervisionStrategy::OneForOne {
+    Supervisor::new(test_actor_id("test-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone())
@@ -347,7 +342,12 @@ async fn test_startup_rollback_on_failure() {
 
     // This should fail because init() fails, and the actor should not be registered
     let result = supervisor.add_child(spec2).await;
-    assert!(result.is_err(), "add_child should fail when init() fails");
+    let error = result.expect_err("add_child should fail when init() fails");
+    assert!(
+        matches!(&error, plexspaces_actor::SupervisorError::ActorCreationFailed(m)
+            if m.contains("Init failed for")),
+        "{error:?}"
+    );
 
     // Verify first child is still present (rollback didn't remove it since it was already started)
     let count = supervisor.count_children().await;
@@ -363,13 +363,13 @@ async fn test_top_down_shutdown_nested_supervisors() {
     // Create root supervisor
     use plexspaces_node::create_default_service_locator;
     let service_locator = create_default_service_locator(None, None).await;
-    let (root_supervisor, _root_event_rx) = Supervisor::new(test_actor_id("root").to_string(), SupervisionStrategy::OneForOne {
+    let (root_supervisor, _root_event_rx) = Supervisor::new(test_actor_id("root"), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());
 
     // Create child supervisor
-    let (child_supervisor, _child_event_rx) = Supervisor::new(test_actor_id("child-supervisor").to_string(), SupervisionStrategy::OneForOne {
+    let (child_supervisor, _child_event_rx) = Supervisor::new(test_actor_id("child-supervisor"), SupervisionStrategy::OneForOne {
             max_restarts: 3,
             within_seconds: 60,
         }, service_locator.actor_registry().await.expect("actor registry"), service_locator.get_facet_registry().await.expect("facet registry").inner_clone());

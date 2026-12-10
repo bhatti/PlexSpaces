@@ -51,10 +51,10 @@ import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/workflow/workflow;plexspaces_workflow_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/workflow/workflow;plexspaces_workflow_v1";
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.workflow.v1";
 option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
@@ -64,7 +64,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     description: "Simple, durable workflow orchestration API"
     contact: {
       name: "PlexSpaces"
-      url: "https://github.com/bhatti/plexspaces"
+      url: "https://github.com/bhatti/PlexSpaces"
     }
   }
   schemes: HTTPS
@@ -233,6 +233,38 @@ enum StepType {
   STEP_TYPE_WAIT = 4; // Wait for duration
   STEP_TYPE_CHOICE = 5; // Conditional branching
   STEP_TYPE_SIGNAL = 6; // Wait for external signal
+}
+
+// Why a TASK step's dispatch failed; it decides whether the step's retry policy applies.
+enum StepDispatchErrorCode {
+  STEP_DISPATCH_ERROR_CODE_UNSPECIFIED = 0;
+  // The step ran and failed (the target answered with an error); the retry policy applies.
+  STEP_DISPATCH_ERROR_CODE_STEP_FAILED = 1;
+  // The target could not be reached (missing or unavailable actor, timeout); the retry policy
+  // applies.
+  STEP_DISPATCH_ERROR_CODE_TARGET_UNAVAILABLE = 2;
+  // The step is not runnable as configured (no actor or method); retrying cannot help.
+  STEP_DISPATCH_ERROR_CODE_INVALID_STEP = 3;
+}
+
+// `config` of a TASK step that the actor dispatcher runs: send `method` to `actor` and use the
+// reply as the step output.
+//
+// ## Design
+// - The message is a call (request-reply) whose payload is
+//   `{"action": method, "input": <step input>, "idempotency_key": "<execution>:<step>"}`, so a
+//   handler can drop a redelivery of the same step; the key is the same for every attempt.
+// - The call runs in the workflow's own tenant and namespace scope; a step cannot name another
+//   tenant's actor.
+message TaskStepConfig {
+  // Canonical actor id. Required.
+  string actor = 1;
+
+  // Handler name, sent as the message `action`. Required.
+  string method = 2;
+
+  // How long to wait for the reply (milliseconds). 0 means 30000.
+  uint64 timeout_ms = 3;
 }
 
 // Retry configuration
@@ -423,7 +455,6 @@ enum WorkflowError {
   WORKFLOW_ERROR_INVALID_DEFINITION = 4;
 
   // Execution error (runtime failure)
-  // Execution error (runtime failure)
   WORKFLOW_ERROR_EXECUTION = 5;
 
   // Concurrent update conflict (optimistic locking failure)
@@ -431,6 +462,17 @@ enum WorkflowError {
 
   // Caller's tenant/namespace scope is missing, malformed or not allowed
   WORKFLOW_ERROR_PERMISSION_DENIED = 7;
+
+  // The node is stopping and starts no new execution; a retry on another node can succeed.
+  WORKFLOW_ERROR_SHUTTING_DOWN = 8;
+
+  // The node runs its configured maximum of executions; a retry later can succeed.
+  WORKFLOW_ERROR_AT_CAPACITY = 9;
+
+  // The storage backend refused or lost the operation for a transient cause (pool exhausted,
+  // database busy or locked, serialization conflict, throttling); the same call can succeed on
+  // retry. Other storage failures are WORKFLOW_ERROR_STORAGE.
+  WORKFLOW_ERROR_STORAGE_UNAVAILABLE = 10;
 }
 
 // ==================== gRPC Service with REST API ====================
@@ -787,4 +829,77 @@ message GetStepExecutionsResponse {
   string request_id = 1 [(buf.validate.field).string.max_len = 40];
   repeated StepExecution step_executions = 2 [(buf.validate.field).repeated.max_items = 10000];
   string next_page_token = 3 [(buf.validate.field).string.max_len = 9193];
+}
+
+// Request to the workflow control actor: the actor-model way to drive workflows. Sent as a `call`
+// message whose JSON payload is the proto3 JSON of this message; the reply is a
+// `WorkflowControlReply`. The actor works in the tenant and namespace it was spawned in.
+message WorkflowControlRequest {
+  oneof request {
+    WorkflowControlStart start = 1;
+    WorkflowControlQuery query = 2;
+    WorkflowControlCancel cancel = 3;
+    WorkflowControlSignal signal = 4;
+    WorkflowControlResume resume = 5;
+  }
+}
+
+// Starts a new execution; it runs detached and the reply carries its id while it is RUNNING.
+message WorkflowControlStart {
+  string definition_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  string definition_version = 2 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  google.protobuf.Value input = 3;
+}
+
+// Reads the status (and output, once completed) of an execution.
+message WorkflowControlQuery {
+  string execution_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 40}];
+}
+
+// Stops a running execution and marks it CANCELLED.
+message WorkflowControlCancel {
+  string execution_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 40}];
+}
+
+// Delivers a signal to an execution waiting for it.
+message WorkflowControlSignal {
+  string execution_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 40}];
+  string signal_name = 2 [(buf.validate.field).string = {min_len: 1, max_len: 255}];
+  google.protobuf.Value payload = 3;
+}
+
+// Resumes an interrupted execution: finished steps are skipped, the rest run.
+message WorkflowControlResume {
+  string execution_id = 1 [(buf.validate.field).string = {min_len: 1, max_len: 40}];
+}
+
+// Answer of the workflow control actor.
+message WorkflowControlReply {
+  oneof reply {
+    WorkflowControlStarted started = 1;
+    WorkflowControlStatus status = 2;
+    WorkflowControlDone cancelled = 3;
+    WorkflowControlDone signal_sent = 4;
+    WorkflowControlDone resumed = 5;
+    WorkflowControlFailure failure = 6;
+  }
+}
+
+message WorkflowControlStarted {
+  string execution_id = 1;
+}
+
+message WorkflowControlStatus {
+  ExecutionStatus status = 1;
+  // Output of a COMPLETED execution; absent otherwise.
+  google.protobuf.Value output = 2;
+}
+
+// Acknowledgement without data.
+message WorkflowControlDone {}
+
+// The request failed; `code` is the typed reason.
+message WorkflowControlFailure {
+  WorkflowError code = 1;
+  string message = 2;
 }

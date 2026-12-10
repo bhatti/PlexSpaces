@@ -397,7 +397,7 @@ impl Facet for TimerFacet {
 
     async fn on_attach(&mut self, actor_id: &str, config: Value) -> Result<(), FacetError> {
         self.actor_id = Some(actor_id.to_string());
-        self.scope = TenantScope::from_attach_config(&config);
+        self.scope = TenantScope::required("timer", &config)?;
         self.counters = Counters::new(&self.scope);
         Ok(())
     }

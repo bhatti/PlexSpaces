@@ -193,9 +193,21 @@ func (kv *KeyValueStore) MultiPut(entries map[string]string) error {
 	}
 	return checkError(hostKVMultiPut(wasmEncodeStringStringMapJSON(encoded)))
 }
+// GetJSON reads key and decodes it without encoding/json (WASM build). dest must be a non-nil
+// *string or *[]byte, which receive the stored JSON text unvalidated, or a type implementing
+// UnmarshalJSON; structs and maps are rejected with an error. ok is false when key is missing.
 func (kv *KeyValueStore) GetJSON(key string, dest interface{}) (bool, error) {
-	// In WASM builds encoding/json is forbidden. Use kv.Get() and WasmJSON* helpers manually.
-	return false, errors.New("KVGetJSON: not supported in WASM; use Get() + WasmJSON helpers")
+	raw, err := kv.Get(key)
+	if err != nil {
+		return false, err
+	}
+	if raw == "" {
+		return false, nil
+	}
+	if err := decodeKVJSON(raw, dest); err != nil {
+		return false, errors.New("KVGetJSON(" + key + "): " + err.Error())
+	}
+	return true, nil
 }
 func (kv *KeyValueStore) PutJSON(key string, src interface{}) error {
 	return kv.Put(key, marshalPayload(src))

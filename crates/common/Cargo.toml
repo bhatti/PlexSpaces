@@ -16,7 +16,11 @@ ulid = { workspace = true }
 prost-types = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
-tokio = { workspace = true }
+bytes = { workspace = true }
+# `BoxStream` of the channel service contract
+futures = { workspace = true }
+# `fs` for the directory secrets provider
+tokio = { workspace = true, features = ["fs"] }
 # Certificate generation for mTLS (used by security_validator)
 rcgen = "0.13"
 # Time handling for certificate generation (rcgen uses time crate)
@@ -31,14 +35,15 @@ dirs = "5.0"
 http = "1"
 # The service link base_url rule parses with the same parser as the outbound HTTP client
 url = "2.5"
+# IP and CIDR parsing of `trusted_proxies`
+ipnet = "2"
+# Secret values are wiped from memory when dropped
+zeroize = "1"
 
 [dev-dependencies]
 tokio = { workspace = true }
 tempfile = { workspace = true }
 serial_test = "3.0"
-
-[features]
-test-helpers = []
 
 [lib]
 name = "plexspaces_common"

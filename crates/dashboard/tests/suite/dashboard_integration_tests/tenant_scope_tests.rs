@@ -21,7 +21,7 @@
 
 use super::support::{
     create_dashboard_service, create_test_node, enable_auth, register_application_with_metadata,
-    register_behavior_registry,
+    register_noop_behaviors,
 };
 use plexspaces_actor::{RequestContext, RequestContextExt};
 use plexspaces_proto::dashboard::v1::{
@@ -173,91 +173,14 @@ async fn test_forged_singular_role_header_does_not_grant_admin() {
     assert_eq!(response.applications[0].name, "app-a");
 }
 
-/// Blob service that records the scope each dashboard call arrived with.
-#[derive(Default)]
-struct ScopeRecorder {
-    scopes: std::sync::Mutex<Vec<(String, String)>>,
-}
-
-impl ScopeRecorder {
-    fn record(&self, ctx: &RequestContext) {
-        self.scopes
-            .lock()
-            .unwrap()
-            .push((ctx.tenant_id().to_string(), ctx.namespace().to_string()));
-    }
-}
-
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
-
-#[async_trait::async_trait]
-impl plexspaces_actor::BlobServiceTrait for ScopeRecorder {
-    async fn upload(
-        &self,
-        _: &RequestContext,
-        _: &str,
-        _: Vec<u8>,
-        _: Option<String>,
-        _: std::collections::HashMap<String, String>,
-    ) -> Result<String, BoxError> {
-        unimplemented!()
-    }
-    async fn download(&self, _: &RequestContext, _: &str) -> Result<Vec<u8>, BoxError> {
-        unimplemented!()
-    }
-    async fn download_by_name(
-        &self,
-        _: &RequestContext,
-        _: &str,
-    ) -> Result<Option<Vec<u8>>, BoxError> {
-        unimplemented!()
-    }
-    async fn delete(&self, _: &RequestContext, _: &str) -> Result<(), BoxError> {
-        unimplemented!()
-    }
-    async fn delete_by_name(&self, _: &RequestContext, _: &str) -> Result<bool, BoxError> {
-        unimplemented!()
-    }
-    async fn exists(&self, _: &RequestContext, _: &str) -> Result<bool, BoxError> {
-        unimplemented!()
-    }
-    async fn list(&self, _: &RequestContext, _: &str, _: usize) -> Result<Vec<String>, BoxError> {
-        unimplemented!()
-    }
-    async fn list_metadata(
-        &self,
-        ctx: &RequestContext,
-        _: &str,
-        _: Option<&str>,
-        _: usize,
-        _: usize,
-    ) -> Result<(Vec<plexspaces_proto::storage::v1::BlobMetadata>, bool), BoxError> {
-        self.record(ctx);
-        Ok((vec![], false))
-    }
-    async fn generate_presigned_url(
-        &self,
-        ctx: &RequestContext,
-        _: &str,
-        _: &str,
-        _: std::time::Duration,
-    ) -> Result<Option<String>, BoxError> {
-        self.record(ctx);
-        Ok(None)
-    }
-    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
-        self
-    }
-}
-
 #[tokio::test]
 async fn test_dashboard_blobs_use_the_verified_tenant_and_current_namespace() {
     use plexspaces_proto::dashboard::v1::{GetBlobPresignedUrlRequest, GetBlobsRequest};
 
-    use plexspaces_actor::InitializableServiceLocator;
 
     let (_db, node) = create_test_node("test-node-blob-scope").await;
-    let recorder = Arc::new(ScopeRecorder::default());
+    let recorder =
+        Arc::new(plexspaces_test_utils::blob_stub::ScopeRecordingBlobService::default());
     node.service_locator()
         .register_blob_service(recorder.clone())
         .await;
@@ -291,7 +214,13 @@ async fn test_dashboard_blobs_use_the_verified_tenant_and_current_namespace() {
         .insert("x-namespace", "ns-a".parse().unwrap());
     service.get_blob_presigned_url(presign).await.unwrap();
 
-    let scopes = recorder.scopes.lock().unwrap().clone();
+    let scopes: Vec<(String, String)> = recorder
+        .scopes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(tenant, namespace, _)| (tenant.clone(), namespace.clone()))
+        .collect();
     let expected = ("tenant-a".to_string(), "ns-a".to_string());
     assert_eq!(scopes, vec![expected.clone(), expected]);
 
@@ -315,10 +244,9 @@ async fn test_get_actors_respects_authenticated_tenant_scope() {
     use plexspaces_actor::ActorId;
 
     let (_db, node) = create_test_node("test-node-actors-auth").await;
-    register_behavior_registry(node.as_ref(), &["worker"]).await;
-
     let ctx_a = RequestContext::new_without_auth("tenant-a".to_string(), "ns-a".to_string());
     let ctx_b = RequestContext::new_without_auth("tenant-b".to_string(), "ns-b".to_string());
+    register_noop_behaviors(node.as_ref(), &[ctx_a.clone(), ctx_b.clone()], &["worker"]).await;
     let actor_a = ActorId::new("actor-a", "worker", "ns-a", node.id().as_str()).unwrap();
     let actor_b = ActorId::new("actor-b", "worker", "ns-b", node.id().as_str()).unwrap();
     node.spawn(

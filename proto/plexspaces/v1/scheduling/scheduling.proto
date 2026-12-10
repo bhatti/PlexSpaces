@@ -55,10 +55,10 @@ import "google/api/annotations.proto";
 import "google/api/field_behavior.proto";
 import "google/protobuf/timestamp.proto";
 import "plexspaces/v1/actors/actor_runtime.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/node/node.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/scheduling/scheduling;plexspaces_scheduling_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/scheduling/scheduling;plexspaces_scheduling_v1";
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.scheduling.v1";
 
@@ -119,6 +119,17 @@ message SchedulingRequest {
   // NOTE: This is NOT an API input field - namespace comes from request metadata.
   // Stored here for tracking, isolation, and state store operations.
   string namespace = 14;
+
+  // Scheduler that holds the claim while status is SCHEDULING_STATUS_CLAIMED.
+  string claimed_by = 15;
+
+  // When the claim lapses: a CLAIMED request past this time is claimable again (its scheduler
+  // died before it finished).
+  google.protobuf.Timestamp claim_expires_at = 16;
+
+  // Times a scheduler claimed this request and failed to finish it. At the configured maximum
+  // the request ends FAILED instead of being claimed again (poison request).
+  uint32 attempts = 17;
 }
 
 // Scheduling status enum
@@ -130,6 +141,25 @@ enum SchedulingStatus {
   SCHEDULING_STATUS_SCHEDULED = 2;
   // Scheduling failed (no matching node, invalid request, etc.)
   SCHEDULING_STATUS_FAILED = 3;
+  // A scheduler claimed the request and is processing it. The claim is one conditional write
+  // in the state store, so two schedulers never process the same request; it lapses at
+  // `claim_expires_at`.
+  SCHEDULING_STATUS_CLAIMED = 4;
+}
+
+// Why a scheduling state store operation failed.
+enum SchedulingStoreError {
+  SCHEDULING_STORE_ERROR_UNSPECIFIED = 0;
+  // No request with this id in the caller's tenant and namespace.
+  SCHEDULING_STORE_ERROR_NOT_FOUND = 1;
+  // A request with this id already exists in the caller's tenant and namespace.
+  SCHEDULING_STORE_ERROR_ALREADY_EXISTS = 2;
+  // The request names another tenant or namespace than the caller's context.
+  SCHEDULING_STORE_ERROR_SCOPE_MISMATCH = 3;
+  // The request is malformed (for example without requirements).
+  SCHEDULING_STORE_ERROR_INVALID_REQUEST = 4;
+  // The backend failed (database or DynamoDB error).
+  SCHEDULING_STORE_ERROR_BACKEND = 5;
 }
 
 // Scheduling service for resource-aware actor placement

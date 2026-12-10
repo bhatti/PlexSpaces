@@ -139,7 +139,7 @@ mod watcher {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     async fn register(registry: &ActorRegistry, tenant: &str) -> Arc<RecordingSender> {
@@ -288,7 +288,7 @@ mod watcher {
         registry
             .complete_stop(&scope("t1"), &id(), None, ExitReason::Shutdown)
             .await;
-        assert!(downs.try_recv().is_err());
+        assert!(matches!(downs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
     }
 
     #[tokio::test]
@@ -368,7 +368,11 @@ mod watcher {
             2,
             "the type index keeps the replacement (and the observer)"
         );
-        assert!(downs.try_recv().is_err(), "the new instance's monitors are untouched");
+        assert_eq!(
+            downs.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+            "the new instance's monitors are untouched"
+        );
     }
 
     #[tokio::test]

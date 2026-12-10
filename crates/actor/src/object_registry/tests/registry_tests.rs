@@ -109,7 +109,11 @@ async fn test_register_rejects_duplicate_node_id_for_node_objects() {
     reg2.object_category = "Node".to_string();
 
     let result = registry.register(&ctx, reg2).await;
-    assert!(result.is_err());
+    assert!(matches!(
+        result,
+        Err(ObjectRegistryError::InvalidInput(ref text))
+            if text == "node_id 'node-1' is already registered to a different node object"
+    ));
 }
 
 #[tokio::test]

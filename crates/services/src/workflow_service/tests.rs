@@ -26,8 +26,10 @@ use plexspaces_proto::workflow::v1::{
     StartExecutionRequest, UpdateDefinitionRequest,
     WorkflowDefinition as ProtoWorkflowDefinition,
 };
+use plexspaces_workflow::simulated::SimulatedStepDispatcher;
 use plexspaces_workflow::storage::{SqlWorkflowStorage, WorkflowStorage};
-use plexspaces_workflow::{RunnerConfig, SystemClock, WorkflowRunner};
+use plexspaces_workflow::{RunnerConfig, RunnerError, SystemClock, WorkflowRunner};
+use plexspaces_workflow::types::WorkflowError;
 use plexspaces_workflow::types::{ExecutionStatus, WorkflowExecutionExt};
 use prost_types::value::Kind;
 use serde_json::json;
@@ -41,6 +43,7 @@ async fn create_test_service() -> WorkflowServiceImpl {
         Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap());
     let runner = WorkflowRunner::new(
         storage,
+        Arc::new(SimulatedStepDispatcher),
         "test-node",
         Arc::new(SystemClock),
         RunnerConfig::default(),
@@ -232,7 +235,6 @@ async fn test_get_definition_not_found() {
     });
 
     let result = service.get_definition(get_req).await;
-    assert!(result.is_err());
     assert_eq!(result.unwrap_err().code(), tonic::Code::NotFound);
 }
 
@@ -329,7 +331,6 @@ async fn test_delete_definition() {
     });
 
     let result = service.get_definition(get_req).await;
-    assert!(result.is_err());
     assert_eq!(result.unwrap_err().code(), tonic::Code::NotFound);
 }
 
@@ -378,6 +379,93 @@ async fn a_start_after_the_runner_closed_is_unavailable_and_creates_nothing() {
         .unwrap()
         .into_inner();
     assert!(listed.executions.is_empty());
+}
+
+#[test]
+fn runner_refusals_map_to_retryable_grpc_statuses() {
+    let shutting_down = WorkflowServiceImpl::runner_error_to_status(RunnerError::ShuttingDown);
+    assert_eq!(shutting_down.code(), tonic::Code::Unavailable);
+    let at_capacity =
+        WorkflowServiceImpl::runner_error_to_status(RunnerError::AtCapacity { limit: 2 });
+    assert_eq!(at_capacity.code(), tonic::Code::ResourceExhausted);
+    assert!(at_capacity.message().contains("limit of 2"), "{}", at_capacity.message());
+    // The same codes through the WorkflowError mapping (one mapping, no second copy)
+    let direct = WorkflowServiceImpl::workflow_error_to_status(WorkflowError::AtCapacity("x".into()));
+    assert_eq!(direct.code(), tonic::Code::ResourceExhausted);
+}
+
+#[test]
+fn a_transient_storage_failure_is_unavailable_and_a_permanent_one_is_internal() {
+    let transient =
+        WorkflowServiceImpl::workflow_error_to_status(WorkflowError::StorageUnavailable("busy".into()));
+    assert_eq!(transient.code(), tonic::Code::Unavailable);
+    let permanent = WorkflowServiceImpl::workflow_error_to_status(WorkflowError::Storage("bad".into()));
+    assert_eq!(permanent.code(), tonic::Code::Internal);
+}
+
+/// A dispatcher whose steps wait until the test releases them.
+struct BlockingDispatcher {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl plexspaces_workflow::StepDispatcher for BlockingDispatcher {
+    async fn dispatch(
+        &self,
+        _ctx: &RequestContext,
+        _call: plexspaces_workflow::StepCall<'_>,
+    ) -> Result<serde_json::Value, plexspaces_workflow::StepDispatchError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(json!({}))
+    }
+}
+
+#[tokio::test]
+async fn a_start_at_the_runners_limit_is_resource_exhausted() {
+    let dispatcher = Arc::new(BlockingDispatcher {
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let storage: Arc<dyn WorkflowStorage> =
+        Arc::new(SqlWorkflowStorage::new_in_memory().await.unwrap());
+    let config = RunnerConfig { max_concurrent_runs: 1, ..RunnerConfig::default() };
+    let runner = WorkflowRunner::new(
+        storage,
+        dispatcher.clone(),
+        "test-node",
+        Arc::new(SystemClock),
+        config,
+    )
+    .unwrap();
+    let locator = Arc::new(crate::ServiceLocatorImpl::new());
+    locator.freeze_auth_disabled(false).unwrap();
+    let service = WorkflowServiceImpl::new(runner, locator);
+    let mut definition = proto_definition();
+    definition.steps.push(plexspaces_proto::workflow::v1::Step {
+        id: "work".into(),
+        name: "work".into(),
+        r#type: plexspaces_proto::workflow::v1::StepType::StepTypeTask as i32,
+        ..Default::default()
+    });
+    service
+        .create_definition(test_request(CreateDefinitionRequest {
+            definition: Some(definition),
+            request_id: ulid::Ulid::new().to_string(),
+        }))
+        .await
+        .unwrap();
+
+    service.start_execution(test_request(start_request(None))).await.unwrap();
+    // The first run is inside its step, so the runner is full.
+    dispatcher.started.notified().await;
+    let refused = service.start_execution(test_request(start_request(None))).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused:?}");
+    assert!(refused.message().contains("limit"), "{}", refused.message());
+
+    dispatcher.release.notify_one();
+    wait_for_runs(&service).await;
 }
 
 #[tokio::test]
@@ -675,14 +763,12 @@ async fn test_invalid_requests() {
     let result = service
         .start_execution(test_request(empty_definition))
         .await;
-    assert!(result.is_err());
     assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
 
     // Test empty execution_id
     let result = service
         .get_execution(test_request(get_execution_request("")))
         .await;
-    assert!(result.is_err());
     assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
 }
 
@@ -1510,4 +1596,20 @@ mod namespace_auth {
             assert_outcome(caller.name, service.list_definitions(call).await, denied, &[Code::Ok]);
         }
     }
+}
+
+#[tokio::test]
+async fn list_executions_refuses_filters_the_storage_cannot_apply() {
+    let service = create_test_service().await;
+    let mut request = ListExecutionsRequest::default();
+    request.label_filter.insert("team".to_string(), "a".to_string());
+    let status = service.list_executions(test_request(request)).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+    let request = ListExecutionsRequest {
+        started_after: Some(prost_types::Timestamp { seconds: 1, nanos: 0 }),
+        ..Default::default()
+    };
+    let status = service.list_executions(test_request(request)).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
 }

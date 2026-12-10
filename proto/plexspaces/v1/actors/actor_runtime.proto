@@ -385,11 +385,11 @@ import "google/protobuf/duration.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 import "plexspaces/v1/actors/types.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/supervision/supervision.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/actors/actor_runtime;plexspaces_actor_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/actors/actor_runtime;plexspaces_actor_v1";
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.actor.v1";
 option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
@@ -1004,10 +1004,9 @@ message SendToShardRequest {
   option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_schema) = {
     json_schema: {
       title: "Send To Shard Request"
-      description: "Request to route a message to a shard by partition key"
+      description: "Request to route a message to one shard, by partition key or by load balancing strategy"
       required: [
         "group_id",
-        "partition_key",
         "message"
       ]
     }
@@ -1020,16 +1019,19 @@ message SendToShardRequest {
       max_len: 255
     }
   ];
-  bytes partition_key = 3 [
-    (google.api.field_behavior) = REQUIRED,
-    (buf.validate.field).bytes = {min_len: 1}
-  ];
+  // Routes by key: the same key always reaches the same shard. Exactly one of `partition_key`
+  // and `load_balancing` must be set.
+  bytes partition_key = 3;
   plexspaces.common.v1.Message message = 4 [
     (google.api.field_behavior) = REQUIRED,
     (buf.validate.field).required = true
   ];
   bool wait_for_response = 5;
   google.protobuf.Duration timeout = 6;
+  // Routes to one shard by load instead of by key (round robin, least loaded by mailbox depth,
+  // random), for tasks that do not need a stable shard. Exactly one of `partition_key` and
+  // `load_balancing` must be set.
+  LoadBalancingStrategy load_balancing = 7;
 }
 
 message SendToShardResponse {
@@ -2821,6 +2823,27 @@ service ActorService {
     };
   }
 
+  // Internal: the remote half of a link a peer node set up.
+  //
+  // The receiver records only its local half and never calls back, so the originator can hold
+  // the pair for the whole call. Node-to-node only (system scope), never reachable by tenants.
+  rpc PeerLinkActor(LinkActorRequest) returns (LinkActorResponse) {
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Peer Link Actor"
+      description: "Internal: record the local half of a link set up by a peer node"
+      tags: "Supervision"
+    };
+  }
+
+  // Internal: the remote half of an unlink a peer node performed (see PeerLinkActor).
+  rpc PeerUnlinkActor(UnlinkActorRequest) returns (UnlinkActorResponse) {
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Peer Unlink Actor"
+      description: "Internal: remove the local half of a link removed by a peer node"
+      tags: "Supervision"
+    };
+  }
+
   // Internal: Notify supervisor of actor termination
   //
   // ## Purpose
@@ -2988,7 +3011,7 @@ service ActorService {
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Send To Shard"
-      description: "Route a message to a shard selected by partition key"
+      description: "Route a message to a shard selected by partition key or load balancing strategy"
       tags: "ShardGroups"
     };
   }
@@ -3561,6 +3584,17 @@ enum ActorRefErrorCode {
   ACTOR_REF_ERROR_CODE_ACTOR_TERMINATED = 4;
   ACTOR_REF_ERROR_CODE_TIMEOUT = 5;
   ACTOR_REF_ERROR_CODE_REMOTE_NOT_IMPLEMENTED = 6;
+}
+
+// Why `ActorService::send` failed, so a sender can tell a gone actor from a failing route.
+enum ActorSendErrorCode {
+  ACTOR_SEND_ERROR_CODE_UNSPECIFIED = 0;
+  // The target actor does not exist (in the caller's scope)
+  ACTOR_SEND_ERROR_CODE_NOT_FOUND = 1;
+  // The target or the route to it is temporarily unreachable; a retry can succeed
+  ACTOR_SEND_ERROR_CODE_UNAVAILABLE = 2;
+  // Any other failure
+  ACTOR_SEND_ERROR_CODE_FAILED = 3;
 }
 
 // ActorRef error message

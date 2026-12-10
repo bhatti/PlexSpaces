@@ -237,7 +237,11 @@ mod tests {
             ChannelScope::from_context(&ctx),
             Err(ChannelError::InvalidConfiguration(m)) if m.contains("tenant_id")
         ));
-        assert!(ChannelScope::new("", "n").validate().is_err());
+        assert!(matches!(
+            ChannelScope::new("", "n").validate(),
+            Err(ChannelError::InvalidConfiguration(m))
+                if m == "channel scope requires a non-empty tenant_id"
+        ));
         assert!(ChannelScope::new("t", "").validate().is_ok());
     }
 }

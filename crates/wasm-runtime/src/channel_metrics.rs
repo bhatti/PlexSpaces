@@ -143,7 +143,7 @@ pub(crate) fn record(host: &HostFunctions, operation: ChannelOperation, outcome:
 }
 
 /// Records a finished channel-service call (`Ok` is success, `Err` is an error).
-pub(crate) fn record_result<T>(host: &HostFunctions, operation: ChannelOperation, result: &Result<T, String>) {
+pub(crate) fn record_result<T, E>(host: &HostFunctions, operation: ChannelOperation, result: &Result<T, E>) {
     let outcome = if result.is_ok() {
         ChannelOutcome::Success
     } else {

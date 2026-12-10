@@ -30,7 +30,7 @@ use plexspaces_proto::node::v1::{
     Node as ProtoNode, NodeMetrics as ProtoNodeMetrics, NodeRegistration, NodeStatus, NodeType,
 };
 
-use super::remote::{is_thin, PEER_CALL_CONCURRENCY};
+use super::remote::PEER_CALL_CONCURRENCY;
 use super::scope::{tenant_view_of_node_metrics, RequestScope};
 use super::service::DashboardServiceImpl;
 
@@ -72,7 +72,7 @@ impl DashboardServiceImpl {
 
         let (all_nodes, registrations) =
             self.node_rows_with_registrations(cluster_id, &scope).await?;
-        let (mut paginated_nodes, page_response) = Self::apply_pagination(all_nodes, page_request);
+        let (mut paginated_nodes, page_response) = Self::apply_pagination(all_nodes, page_request)?;
         let local_id = self.local_node_id_string().await;
         self.attach_peer_metrics(&mut paginated_nodes, &registrations, &local_id)
             .await;
@@ -105,6 +105,7 @@ impl DashboardServiceImpl {
             self.started_at.elapsed().as_secs(),
             crate::node_service::host_memory_available_bytes(&self.host_metrics).await,
             self.process_sampler.clone(),
+            self.metrics.as_ref(),
         )
         .await;
 
@@ -159,7 +160,7 @@ impl DashboardServiceImpl {
             .read_node_table(&Self::node_topology_context(), cluster_id.as_deref())
             .await?;
         registrations.retain(|reg| {
-            !is_thin(reg)
+            !plexspaces_common::is_thin_node_id(&reg.node_id)
                 || scope.system_scope
                 || crate::node_registry::context_owns_node(&scope.caller, &reg.node_id)
         });
@@ -200,7 +201,13 @@ impl DashboardServiceImpl {
             .iter()
             .filter(|node| node.metrics.is_none() && !Self::is_local_node_id(local_id, &node.id))
             .filter_map(|node| {
-                table.iter().find(|reg| reg.node_id == node.id && !is_thin(reg)).cloned()
+                table
+                    .iter()
+                    .find(|reg| {
+                        reg.node_id == node.id
+                            && !plexspaces_common::is_thin_node_id(&reg.node_id)
+                    })
+                    .cloned()
             })
             .collect();
         let mut answers: HashMap<String, ProtoNodeMetrics> = futures::stream::iter(registrations)

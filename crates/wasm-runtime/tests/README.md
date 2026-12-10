@@ -35,6 +35,8 @@ All tests use in-memory implementations:
 
 ## Test Files
 
+Every file below is a module of `suite/` inside the single `all_tests` test binary (`tests/all_tests.rs`), so a filter is a module path.
+
 ### `messaging_host_functions_integration.rs`
 Tests for messaging functions (link, unlink, monitor, demonitor)
 - Uses `MockMessageSender` (in-memory)
@@ -79,19 +81,22 @@ Tests for all blob storage operations
 ### Run All Tests (Offline)
 ```bash
 # All tests work offline - no network required
-cargo test --package plexspaces-wasm-runtime --test '*integration*' --no-fail-fast
+cargo test -p plexspaces-wasm-runtime --test all_tests
 
-# Run specific test suite
-cargo test --package plexspaces-wasm-runtime --test messaging_host_functions_integration
-cargo test --package plexspaces-wasm-runtime --test new_host_functions_integration
-cargo test --package plexspaces-wasm-runtime --test durability_host_functions_integration
-cargo test --package plexspaces-wasm-runtime --test blob_host_functions_integration
+# One suite file (a module path filter)
+cargo test -p plexspaces-wasm-runtime --test all_tests suite::messaging_host_functions_integration
+cargo test -p plexspaces-wasm-runtime --test all_tests suite::new_host_functions_integration
+cargo test -p plexspaces-wasm-runtime --test all_tests suite::durability_host_functions_integration
+cargo test -p plexspaces-wasm-runtime --test all_tests suite::blob_host_functions_integration
+
+# Unit tests of the crate
+cargo test -p plexspaces-wasm-runtime --lib
 ```
 
 ### Offline Mode
 ```bash
 # Force offline mode (if dependencies are cached)
-cargo test --package plexspaces-wasm-runtime --offline
+cargo test -p plexspaces-wasm-runtime --offline
 ```
 
 ## Test Requirements
@@ -117,7 +122,7 @@ cargo test --package plexspaces-wasm-runtime --offline
 
 ### Tests Fail with SSL Errors
 - **Cause**: Cargo trying to download dependencies
-- **Solution**: Configure SSL per `docs/SSL_CERTIFICATE_FIX.md`, or use `--offline` if dependencies cached
+- **Solution**: Configure the TLS certificates of your proxy or mirror for cargo, or use `--offline` if dependencies are cached
 
 ### WASM File Not Found
 - **Cause**: Calculator WASM example not built

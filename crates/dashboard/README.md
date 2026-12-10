@@ -58,12 +58,17 @@ plexspaces-node = { path = "../node" }  # "dashboard" is a default feature
 
 ## Routes
 
-The route table is `create_dashboard_router` in `src/dashboard_handlers.rs`.
+The routes are registered by `create_dashboard_router` in `src/dashboard_handlers.rs` and
+declared once more as `DASHBOARD_HTTP_ROUTES` (`plexspaces_common::RouteDecl` rows: the 12 pages
+and assets are `Public`, the 20 `/api/v1/dashboard/*` rows need a token). The node's gateway reads
+the `Public` rows; tests compare the table with the registrations in both directions and with the
+live router, and a secondary lint checks that the body of a public handler names no state, headers or identity (it does not follow helper calls it makes). See
+[Security: Route tables](../../docs/security.md#route-tables).
 
 Pages:
 
 - `GET /` and `GET /dashboard` - Home page with aggregated metrics
-- `GET /node/{node_id}` and `GET /dashboard/node/{node_id}` - Node detail page
+- `GET /dashboard/node/{node_id}` - Node detail page
 - `GET /dashboard/metrics` and `GET /dashboard/metrics/{node_id}` - Metrics page of the local node and of a named node
 - `GET /dashboard/application/{name}` - Application detail page
 - `GET /dashboard/tenant/{tenant_id}` - Tenant detail page
@@ -176,7 +181,7 @@ The live status of an application row on another node is fetched from the addres
 
 Rationale and rejected alternatives: [Services](../../docs/services.md#peer-calls-node-table-and-scan-caps).
 
-Service links are stored in the canonical form of their `base_url` (trimmed, parsed and written back: lower-case scheme and host, no default port, no trailing slash on a bare origin), validated when a link is added and when the configuration is loaded. `ListServiceLinks` returns at most 1000 links a page whatever `page_size` is asked.
+Service links are stored in the canonical form of their `base_url` (trimmed, parsed and written back: lower-case scheme and host, no default port, no trailing slash on a bare origin), validated when a link is added and when the configuration is loaded. `ListServiceLinks` follows the common page rule: an unset or 0 `page_size` is 100, above 1000 is capped to 1000, a negative one is `InvalidArgument`.
 
 ## Dependencies
 
@@ -315,7 +320,7 @@ to `target/examples/go/chat_room/chat_room_actor.wasm` (`build.sh` needs `tinygo
 bash examples/go/apps/chat_room/build.sh
 
 ./target/release/plexspaces deploy --node localhost:8000 \
-  --app-id chat-room --name chat-room --version 1.0.0 \
+  --app-id chat-room --version 1.0.0 \
   --wasm target/examples/go/chat_room/chat_room_actor.wasm \
   --config examples/go/apps/chat_room/app-config.toml
 ```
@@ -374,8 +379,8 @@ curl -s "http://localhost:8000/api/v1/dashboard/applications?name_pattern=calc" 
 # Filter actors by type
 curl -s "http://localhost:8000/api/v1/dashboard/actors?actor_type=calculator" | jq '.'
 
-# Pagination: the HTTP list routes take offset and limit (defaults 0 and 100, limit clamped to
-# 1..=1000); the response carries a "page" object with offset, limit, total_size,
+# Pagination: the HTTP list routes take offset and limit (defaults 0 and 100, limit capped at
+# 1000; a negative or non-integer value is a 400 whose body names the reason); the response carries a "page" object with offset, limit, total_size,
 # total_size_known and has_next. total_size_known is false for a listing that does not count
 # its rows (objects, blobs); total_size is then 0 and the page shows "N+ shown".
 curl -s "http://localhost:8000/api/v1/dashboard/actors?offset=10&limit=10" | jq '.'
@@ -718,7 +723,7 @@ kubectl apply -f tests/k8s/namespace.yaml && kubectl apply -f tests/k8s/
 kubectl port-forward -n plexspaces-test svc/plexspaces-node-1 8000:9001
 
 # Deploy an application
-./target/release/plexspaces deploy --node localhost:8000 --app-id my-app --name my-app --wasm app.wasm
+./target/release/plexspaces deploy --node localhost:8000 --app-id my-app --wasm app.wasm
 
 # Test dashboard APIs (manual)
 curl http://localhost:8000/api/v1/dashboard/summary | jq

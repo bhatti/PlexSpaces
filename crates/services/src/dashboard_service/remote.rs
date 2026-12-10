@@ -98,8 +98,7 @@ impl DashboardServiceImpl {
     /// `operation`, the detail only in the log (a store error can carry paths, SQL or another
     /// tenant's names), the same rule as [`Self::peer_failure`].
     pub(super) fn local_failure(operation: &str, error: &dyn std::fmt::Display) -> Status {
-        tracing::warn!(%error, operation, "dashboard store call failed");
-        Status::internal(format!("{operation} failed"))
+        crate::internal_failure::internal_failure(operation, error)
     }
 
     /// The one status for a node the caller cannot target (unknown, not in its node table, or
@@ -143,16 +142,21 @@ impl DashboardServiceImpl {
     /// (docs/services.md, "Peer calls, node table and scan caps").
     pub(super) async fn registered_nodes(&self) -> Result<Vec<NodeRegistration>, Status> {
         let mut nodes = self.read_node_table(&Self::node_topology_context(), None).await?;
-        nodes.retain(|node| !is_thin(node));
+        nodes.retain(|node| !plexspaces_common::is_thin_node_id(&node.node_id));
         Ok(nodes)
     }
 
-    /// The node table of `ctx` (optionally of one cluster) in one page of at most
-    /// [`MAX_PAGE_SIZE`] rows, the one read behind every node view.
+    /// The node table of `ctx` (optionally of one cluster), the one read behind every node view.
+    /// Every row is read (thin rows included), but only full nodes count against the
+    /// [`MAX_PAGE_SIZE`] limit.
+    ///
+    /// Decision: thin rows are read to the end and left out of the count, so a tenant's sessions
+    /// cannot push the table over the limit and blind the dashboard. Rejected: counting the page
+    /// as listed, where 1001 thin rows alone would fail every node view.
     ///
     /// # Errors
-    /// `ResourceExhausted` when the table has more rows than the page: a truncated table would
-    /// make a registered node unreachable from the dashboard without telling anyone (see
+    /// `ResourceExhausted` when the table has more full nodes than the limit: a truncated table
+    /// would make a registered node unreachable from the dashboard without telling anyone (see
     /// docs/services.md, "Peer calls, node table and scan caps").
     pub(super) async fn read_node_table(
         &self,
@@ -164,11 +168,11 @@ impl DashboardServiceImpl {
             .get_node_registry()
             .await
             .ok_or_else(|| Status::internal("NodeRegistry not available"))?;
-        let (nodes, next_page_token) = node_registry
-            .list_nodes(ctx, cluster, MAX_PAGE_SIZE as u32, "")
+        let nodes = plexspaces_actor::list_all_nodes(node_registry.as_ref(), ctx, cluster)
             .await
             .map_err(|e| Self::local_failure("Node list", &e))?;
-        if !next_page_token.is_empty() {
+        let full_nodes = nodes.iter().filter(|node| !plexspaces_common::is_thin_node_id(&node.node_id));
+        if full_nodes.count() > MAX_PAGE_SIZE {
             return Err(Status::resource_exhausted(NODE_TABLE_TOO_LARGE_MESSAGE));
         }
         Ok(nodes)
@@ -239,13 +243,6 @@ impl DashboardServiceImpl {
 
 /// The text of the status returned when the node table has more rows than one page.
 const NODE_TABLE_TOO_LARGE_MESSAGE: &str = "the node table is too large to list";
-
-/// Whether `node` is a thin (WebSocket) node: listed for its tenant, never dialled. The id names
-/// it: the registry does not read the role back from a stored row, and no full node may register
-/// an id of the thin namespace.
-pub(super) fn is_thin(node: &NodeRegistration) -> bool {
-    node.node_id.starts_with(crate::node_registry::THIN_NODE_ID_PREFIX)
-}
 
 /// The most peer nodes one dashboard read talks to at the same time.
 pub(super) const PEER_CALL_CONCURRENCY: usize = 8;

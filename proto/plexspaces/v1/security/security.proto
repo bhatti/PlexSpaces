@@ -43,10 +43,10 @@ import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/security/security;plexspaces_security_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/security/security;plexspaces_security_v1";
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.security.v1";
 option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
@@ -140,11 +140,80 @@ message MtlsConfig {
   // Default: /app/certs
   string cert_dir = 6;
 
-  // Certificate rotation interval
+  // How often the node's listeners re-read the certificate, key, CA and CRL files and swap in
+  // changed ones (renewals need no restart). A new set that fails to load is refused and the old
+  // one keeps serving. Unset or zero: 60 s. Only used with `inbound_tls_mode` TLS or MTLS.
   google.protobuf.Duration certificate_rotation_interval = 7;
 
   // Trusted service IDs (for service-to-service auth)
   repeated string trusted_services = 8;
+
+  // Whether the node's own listeners (the HTTP/gRPC port and the blob REST port) terminate TLS,
+  // with the certificate and key above. OFF (the default) keeps plain TCP: TLS is then the job of
+  // a proxy in front of the node.
+  InboundTlsMode inbound_tls_mode = 9;
+
+  // PEM certificate revocation lists (one or more files) the mutual-TLS client verifier checks:
+  // a client certificate listed in one is refused, a certificate whose issuer has no CRL here is
+  // refused too (unknown status is denied). Only the client certificate is checked, not the CA
+  // chain above it. A file without a PEM CRL, or a CRL past its nextUpdate, refuses the set (a
+  // startup fails, a reload keeps the previous set). Reloaded with the certificate. Only valid
+  // with `inbound_tls_mode` MTLS; with TLS the node refuses to start.
+  repeated string crl_paths = 10;
+}
+
+// How the node's listeners treat TLS.
+enum InboundTlsMode {
+  // Plain TCP.
+  INBOUND_TLS_MODE_OFF = 0;
+
+  // TLS with the server certificate only: browsers and clients without certificates connect.
+  INBOUND_TLS_MODE_TLS = 1;
+
+  // Mutual TLS: a client must present a certificate signed by `ca_certificate_path`.
+  INBOUND_TLS_MODE_MTLS = 2;
+}
+
+// The claims of a PlexSpaces JWT (RFC 7519 registered claims plus the PlexSpaces ones). The
+// token payload is this message as JSON (the field names are the claim names), so the Rust type
+// is generated here and carries serde (see buf.gen.yaml); `aud` is read from a single string or
+// an array.
+message JwtClaims {
+  // Subject (user ID).
+  string sub = 1;
+
+  // Expiration time (Unix seconds).
+  int64 exp = 2;
+
+  // Issued-at time (Unix seconds).
+  int64 iat = 3;
+
+  // Issuer.
+  string iss = 4;
+
+  // Audience. Not serialized when empty: an empty `aud` array is not a valid audience for
+  // third-party JWKS consumers.
+  repeated string aud = 5;
+
+  // Tenant of the token; empty with `is_admin` is the system scope.
+  string tenant_id = 6;
+
+  // Roles for RBAC.
+  repeated string roles = 7;
+
+  // Groups for group-based access.
+  repeated string groups = 8;
+
+  // Admin of the token's own tenant.
+  bool is_admin = 9;
+
+  // JWT ID, present on API tokens: the `token_id` of the api_tokens table, for revocation.
+  optional string jti = 10;
+
+  // Namespaces of the tenant the token may reach; "*" stands for all of them; absent or empty
+  // means none (fail closed). A JSON array like `roles` and `groups`; rejected: a delimited
+  // string, which needs escaping and a second parser in every consumer.
+  repeated string namespaces = 11;
 }
 
 // JWT configuration for public APIs

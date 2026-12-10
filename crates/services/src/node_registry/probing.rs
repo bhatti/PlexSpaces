@@ -25,16 +25,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use plexspaces_actor::{ObjectRegistry, ServiceLocator};
-use plexspaces_common::Clock;
+use plexspaces_common::{is_thin_node_id, Clock};
 use plexspaces_proto::node::v1::{NodeRegistration, PingResponse};
 
 use super::cache::CachedNodeRegistration;
 use super::config::MAX_PROBE_AGE;
 use super::registry::NodeRegistry;
-use super::swim::{SwimConfig, SwimMember, SwimProtocol};
+use super::swim::{SwimRuntimeConfig, SwimMember, SwimProtocol, METRIC_PEER_IDENTITY_REJECTED};
 
 /// Result of a probe operation
 pub(super) enum ProbeResult {
@@ -84,9 +84,9 @@ impl NodeRegistry {
             .unwrap_or(true)
     }
 
-    /// Applies what a peer answered to a probe: unregisters it on a cluster mismatch, replaces a
-    /// placeholder `_unknown_` id by the id the peer reports, and records the peer in SWIM, the
-    /// cache and the ObjectRegistry.
+    /// Applies a peer's probe answer: drops it on a cluster mismatch, swaps a placeholder
+    /// `_unknown_` id for the reported one, and records it in SWIM, the cache and the registry.
+    // Why: static helper over the registry's shared handles (cache, SWIM, registry, clock, locator), which are separate fields of the owner.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn reconcile_ping_response(
         cache: &Arc<RwLock<HashMap<String, CachedNodeRegistration>>>,
@@ -111,7 +111,13 @@ impl NodeRegistry {
         )
         .await?;
 
-        let (resolved_node_id, resolved_address) = Self::resolved_identity(target, response);
+        let known_claimed = if response.node_id.is_empty() {
+            None
+        } else {
+            swim.get_member(&response.node_id).await
+        };
+        let (resolved_node_id, resolved_address) =
+            Self::resolved_identity(target, response, swim.local_node_id(), known_claimed.as_ref());
         let cluster_label = Self::cluster_label_for(&remote_cluster, local_cluster);
 
         if resolved_node_id != target.node_id && Self::is_unknown_node_id(&target.node_id) {
@@ -180,6 +186,8 @@ impl NodeRegistry {
             node_id,
             CachedNodeRegistration::new(registration.clone(), cache_ttl),
         );
+        // After the cache insert, so a woken waiter sees the peer in every read path.
+        swim.notify_changed();
     }
 
     /// Writes the reconciled peer into the ObjectRegistry under the system context of its cluster.
@@ -190,6 +198,11 @@ impl NodeRegistry {
         registration: &NodeRegistration,
         cluster_label: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // A thin row's owner is the node holding its socket; a probe does not know it, and
+        // writing "" would hand the row to the next startup sweep.
+        if is_thin_node_id(&registration.node_id) {
+            return Ok(());
+        }
         let system_ctx = Self::system_registry_context_for(
             service_locator,
             if cluster_label.is_empty() {
@@ -204,6 +217,7 @@ impl NodeRegistry {
             clock,
             &system_ctx,
             registration,
+            "",
         )
         .await
     }
@@ -241,19 +255,37 @@ impl NodeRegistry {
         Ok(())
     }
 
-    /// The node id and address a peer reports for itself, falling back to what was probed.
-    pub(super) fn resolved_identity(target: &SwimMember, response: &PingResponse) -> (String, String) {
-        let resolved_node_id = if response.node_id.is_empty() {
-            target.node_id.clone()
-        } else {
-            response.node_id.clone()
-        };
-        let resolved_address = if response.node_address.is_empty() {
-            target.address.clone()
-        } else {
-            response.node_address.clone()
-        };
-        (resolved_node_id, resolved_address)
+    /// The node id a peer reports for itself, with the address that was probed.
+    ///
+    /// A peer may only name itself when the probe had no id (an `_unknown_` placeholder), and
+    /// never as a thin client, this node, or an id `known_claimed` already has at another
+    /// address: otherwise a peer could take over another member's row. The address is never
+    /// taken from the response, so a peer cannot redirect its row. A refused report keeps the
+    /// probed identity and is counted.
+    pub(super) fn resolved_identity(
+        target: &SwimMember,
+        response: &PingResponse,
+        local_node_id: &str,
+        known_claimed: Option<&SwimMember>,
+    ) -> (String, String) {
+        let reported = response.node_id.as_str();
+        let acceptable = reported.is_empty()
+            || reported == target.node_id
+            || (Self::is_unknown_node_id(&target.node_id)
+                && !is_thin_node_id(reported)
+                && reported != local_node_id
+                && known_claimed.is_none_or(|known| known.address == target.address));
+        if !acceptable {
+            warn!(
+                probed = %target.node_id,
+                reported = %reported,
+                "ping response names a node id the probe does not allow; keeping the probed identity"
+            );
+            metrics::counter!(METRIC_PEER_IDENTITY_REJECTED).increment(1);
+            return (target.node_id.clone(), target.address.clone());
+        }
+        let resolved_node_id = if reported.is_empty() { &target.node_id } else { reported };
+        (resolved_node_id.to_string(), target.address.clone())
     }
 
     /// The registration of a peer that answered a probe, and its capabilities (the cluster
@@ -297,10 +329,9 @@ impl NodeRegistry {
         clock: Arc<dyn Clock>,
         service_locator: SharedServiceLocator,
         running: Arc<AtomicBool>,
-        config: SwimConfig,
+        config: SwimRuntimeConfig,
     ) {
         let mut protocol_interval = tokio::time::interval(config.protocol_period);
-        let mut anti_entropy_interval = tokio::time::interval(config.anti_entropy_interval);
 
         info!(
             "Starting SWIM protocol loop: period={:?}, indirect_nodes={}",
@@ -308,39 +339,22 @@ impl NodeRegistry {
         );
 
         loop {
-            tokio::select! {
-                _ = protocol_interval.tick() => {
-                    if !running.load(Ordering::Relaxed) {
-                        info!("SWIM protocol loop stopping");
-                        break;
-                    }
-
-                    Self::protocol_round(
-                        &swim,
-                        &cache,
-                        cache_ttl,
-                        &object_registry,
-                        &clock,
-                        &service_locator,
-                        &config,
-                    )
-                    .await;
-                }
-                _ = anti_entropy_interval.tick() => {
-                    if !running.load(Ordering::Relaxed) {
-                        break;
-                    }
-
-                    // Perform anti-entropy sync with a random peer
-                    if let Some(peer) = swim.select_probe_target().await {
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            debug!("Anti-entropy sync with peer: {}", peer.node_id);
-                        }
-                        // Full state sync would happen here via gRPC
-                        // For now, just log
-                    }
-                }
+            protocol_interval.tick().await;
+            if !running.load(Ordering::Relaxed) {
+                info!("SWIM protocol loop stopping");
+                break;
             }
+
+            Self::protocol_round(
+                &swim,
+                &cache,
+                cache_ttl,
+                &object_registry,
+                &clock,
+                &service_locator,
+                &config,
+            )
+            .await;
         }
     }
 
@@ -352,7 +366,7 @@ impl NodeRegistry {
         object_registry: &Arc<dyn ObjectRegistry>,
         clock: &Arc<dyn Clock>,
         service_locator: &SharedServiceLocator,
-        config: &SwimConfig,
+        config: &SwimRuntimeConfig,
     ) {
         // Select and probe a random node
         if let Some(target) = swim.select_probe_target().await {
@@ -391,6 +405,7 @@ impl NodeRegistry {
     }
 
     /// Probe a node (direct ping, then indirect if needed)
+    // Why: static helper over the registry's shared handles (cache, SWIM, registry, clock, locator), which are separate fields of the owner.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn probe_node(
         swim: &Arc<SwimProtocol>,
@@ -401,7 +416,7 @@ impl NodeRegistry {
         target: &SwimMember,
         service_locator: &SharedServiceLocator,
         local_cluster: &str,
-        config: &SwimConfig,
+        config: &SwimRuntimeConfig,
     ) -> ProbeResult {
         // Try direct ping first
         match Self::direct_ping(target, service_locator, config.probe_timeout).await {
@@ -443,7 +458,7 @@ impl NodeRegistry {
         swim: &Arc<SwimProtocol>,
         target: &SwimMember,
         service_locator: &SharedServiceLocator,
-        config: &SwimConfig,
+        config: &SwimRuntimeConfig,
     ) -> ProbeResult {
         // Direct ping failed - try indirect ping through other nodes
         let indirect_targets = swim.select_indirect_targets(&target.node_id).await;
@@ -503,10 +518,11 @@ impl NodeRegistry {
             .as_ref()
             .ok_or_else(|| "ServiceLocator not available".to_string())?;
 
-        let transport = sl
-            .get_node_transport_client()
-            .await
-            .ok_or_else(|| "NodeTransportClient not available".to_string())?;
+        let transport = match sl.get_clients_manager().await {
+            Some(clients) => clients.node_transport_client().await,
+            None => None,
+        }
+        .ok_or_else(|| "NodeTransportClient not available".to_string())?;
 
         let source_node_id = sl
             .get_node_config()

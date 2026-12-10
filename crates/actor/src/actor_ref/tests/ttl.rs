@@ -162,7 +162,7 @@ async fn test_actor_ref_expired_message() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     // A message created long enough ago that its TTL has already elapsed.

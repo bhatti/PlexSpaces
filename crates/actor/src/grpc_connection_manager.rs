@@ -59,7 +59,18 @@ pub use plexspaces_proto::services::prv::ServiceName as ServiceType;
 /// sending the call unauthenticated.
 pub trait NodeTokenSource: Send + Sync {
     /// The current token, minting a fresh one when the cached one is about to expire.
-    fn bearer_token(&self) -> Result<String, String>;
+    fn bearer_token(&self) -> Result<String, NodeTokenError>;
+}
+
+/// Why a [`NodeTokenSource`] could not supply a token.
+#[derive(Debug, thiserror::Error)]
+pub enum NodeTokenError {
+    /// The token cache lock was poisoned by a panic in another thread.
+    #[error("token cache poisoned")]
+    CachePoisoned,
+    /// The token could not be signed.
+    #[error("failed to sign node token: {0}")]
+    Sign(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// Node authentication installed by `Node::start` when authentication is enabled.
@@ -144,11 +155,33 @@ impl NodeTokenInterceptor {
     }
 }
 
+/// Writes the current OpenTelemetry context (`traceparent`) into the outgoing metadata, so a
+/// trace started by a caller continues on the peer. Nothing is written without an active span or
+/// when tracing is off: the process-wide propagator is OTel's no-op default until the node
+/// installs one (`runtime.grpc.tracing`).
+fn inject_trace_context(metadata: &mut tonic::metadata::MetadataMap) {
+    struct Injector<'a>(&'a mut tonic::metadata::MetadataMap);
+    impl opentelemetry::propagation::Injector for Injector<'_> {
+        fn set(&mut self, key: &str, value: String) {
+            if let (Ok(key), Ok(value)) = (
+                tonic::metadata::MetadataKey::from_bytes(key.as_bytes()),
+                tonic::metadata::MetadataValue::try_from(value),
+            ) {
+                self.0.insert(key, value);
+            }
+        }
+    }
+    opentelemetry::global::get_text_map_propagator(|propagator| {
+        propagator.inject_context(&opentelemetry::Context::current(), &mut Injector(metadata))
+    });
+}
+
 impl tonic::service::Interceptor for NodeTokenInterceptor {
     fn call(
         &mut self,
         mut request: tonic::Request<()>,
     ) -> Result<tonic::Request<()>, tonic::Status> {
+        inject_trace_context(request.metadata_mut());
         if request.metadata().contains_key("authorization") {
             return Ok(request);
         }
@@ -185,15 +218,15 @@ impl NodeChannel {
     }
 }
 
-impl Service<tonic::codegen::http::Request<tonic::body::BoxBody>> for NodeChannel {
+impl Service<tonic::codegen::http::Request<tonic::body::Body>> for NodeChannel {
     type Response = <InterceptedService<Channel, NodeTokenInterceptor> as Service<
-        tonic::codegen::http::Request<tonic::body::BoxBody>,
+        tonic::codegen::http::Request<tonic::body::Body>,
     >>::Response;
     type Error = <InterceptedService<Channel, NodeTokenInterceptor> as Service<
-        tonic::codegen::http::Request<tonic::body::BoxBody>,
+        tonic::codegen::http::Request<tonic::body::Body>,
     >>::Error;
     type Future = <InterceptedService<Channel, NodeTokenInterceptor> as Service<
-        tonic::codegen::http::Request<tonic::body::BoxBody>,
+        tonic::codegen::http::Request<tonic::body::Body>,
     >>::Future;
 
     fn poll_ready(
@@ -203,7 +236,7 @@ impl Service<tonic::codegen::http::Request<tonic::body::BoxBody>> for NodeChanne
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: tonic::codegen::http::Request<tonic::body::BoxBody>) -> Self::Future {
+    fn call(&mut self, request: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
         self.inner.call(request)
     }
 }
@@ -565,8 +598,10 @@ mod tests {
     struct FixedToken(Result<&'static str, &'static str>);
 
     impl NodeTokenSource for FixedToken {
-        fn bearer_token(&self) -> Result<String, String> {
-            self.0.map(str::to_string).map_err(str::to_string)
+        fn bearer_token(&self) -> Result<String, NodeTokenError> {
+            self.0
+                .map(str::to_string)
+                .map_err(|reason| NodeTokenError::Sign(reason.into()))
         }
     }
 
@@ -597,6 +632,31 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_call_carries_the_trace_of_the_call_it_serves() {
+        use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId};
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+        let mut i = interceptor(None, true, &[]);
+        let untraced = i.call(tonic::Request::new(())).unwrap();
+        assert!(untraced.metadata().get("traceparent").is_none());
+
+        let remote = SpanContext::new(
+            TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
+            SpanId::from_hex("00f067aa0ba902b7").unwrap(),
+            TraceFlags::SAMPLED,
+            true,
+            Default::default(),
+        );
+        let _attached = opentelemetry::Context::new().with_remote_span_context(remote).attach();
+        let traced = i.call(tonic::Request::new(())).unwrap();
+        assert_eq!(
+            traced.metadata().get("traceparent").unwrap(),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        );
+    }
+
+    #[test]
     fn a_token_that_cannot_be_a_header_value_fails_the_call_instead_of_being_sent() {
         let mut i = interceptor(Some((FixedToken(Ok("a\r\nx-admin: true")), false)), true, &[]);
         let status = i.call(tonic::Request::new(())).unwrap_err();
@@ -610,8 +670,10 @@ mod tests {
         let snapshotter = recorder.snapshotter();
         metrics::with_local_recorder(&recorder, || {
             let mut plaintext = interceptor(Some((FixedToken(Ok("abc")), false)), false, &[]);
-            assert!(plaintext.call(tonic::Request::new(())).is_err());
-            assert!(plaintext.call(tonic::Request::new(())).is_err());
+            for _ in 0..2 {
+                let status = plaintext.call(tonic::Request::new(())).unwrap_err();
+                assert_eq!(status.code(), tonic::Code::Unauthenticated);
+            }
             let mut tls = interceptor(Some((FixedToken(Ok("abc")), false)), true, &[]);
             assert!(tls.call(tonic::Request::new(())).is_ok());
         });
@@ -801,7 +863,7 @@ mod tests {
     fn the_node_token_header_is_built_once_per_token() {
         struct Counting(AtomicUsize);
         impl NodeTokenSource for Counting {
-            fn bearer_token(&self) -> Result<String, String> {
+            fn bearer_token(&self) -> Result<String, NodeTokenError> {
                 let n = self.0.fetch_add(1, Ordering::SeqCst);
                 // The token changes only on the third call.
                 Ok(if n < 2 { "first" } else { "second" }.to_string())

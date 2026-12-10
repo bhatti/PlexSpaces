@@ -1,5 +1,7 @@
 # Parameter sweep (Merlin-style) – worker pool, elastic size
 
+> **Note:** worker pools (`pool_checkout`/`pool_checkin`) are not available on a node yet: the calls fail with "Elastic pool service not configured" and this example runs through its fallback (process-group broadcast and the tuple space). See the project tracker TODO "Elastic pool".
+
 **Single actor type**: coordinator (`run`) and **worker pool** workers (`work_available` handler). Uses **elastic pool API** (`host.pool_checkout` / `host.pool_checkin`) when the pool is configured, with **tuple space** as the work queue. Falls back to **process group** broadcast when the pool is not available.
 
 ## Abstractions

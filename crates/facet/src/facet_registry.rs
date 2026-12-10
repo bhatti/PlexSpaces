@@ -33,6 +33,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::facet::{Facet, FacetError, FacetMetadata};
+use plexspaces_proto::facets::v1::BuiltInFacetType;
+
+/// Roadmap facet types without a factory. Asking for one is `NotImplemented`, not a typo
+/// (`NotFound`); an entry leaves this list when its factory is registered.
+const ROADMAP_FACETS: [BuiltInFacetType; 1] = [BuiltInFacetType::Mobility];
 
 /// Registry for available facet implementations
 pub struct FacetRegistry {
@@ -74,10 +79,14 @@ impl FacetRegistry {
         facet_type: &str,
         config: Value,
     ) -> Result<Box<dyn Facet>, FacetError> {
-        let factory = self
-            .factories
-            .get(facet_type)
-            .ok_or_else(|| FacetError::NotFound(facet_type.to_string()))?;
+        let factory = self.factories.get(facet_type).ok_or_else(|| {
+            match BuiltInFacetType::from_str_name(&facet_type.to_uppercase()) {
+                Some(roadmap) if ROADMAP_FACETS.contains(&roadmap) => {
+                    FacetError::NotImplemented(facet_type.to_string())
+                }
+                _ => FacetError::NotFound(facet_type.to_string()),
+            }
+        })?;
 
         factory.create(config).await
     }
@@ -112,6 +121,17 @@ mod tests {
                 config: Value::Null,
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_roadmap_facet_without_a_factory_is_not_implemented_and_a_typo_is_not_found() {
+        let registry = FacetRegistry::new();
+        for name in ["mobility"] {
+            let error = registry.create_facet(name, Value::Null).await.err().unwrap();
+            assert!(matches!(&error, FacetError::NotImplemented(n) if n == name), "{error:?}");
+        }
+        let error = registry.create_facet("mobilty", Value::Null).await.err().unwrap();
+        assert!(matches!(error, FacetError::NotFound(_)), "{error:?}");
     }
 
     #[tokio::test]

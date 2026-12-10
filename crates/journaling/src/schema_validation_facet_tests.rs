@@ -58,8 +58,14 @@ fn test_construction_invalid_schema_fails_loudly() {
     });
     let result = SchemaValidationFacet::new(config, 95);
     assert!(
-        result.is_err(),
-        "invalid JSON schema must fail at construction"
+        matches!(
+            &result,
+            Err(FacetError::InvalidConfig(m)) if m.starts_with(
+                "schema_validation: method 'transfer' has invalid JSON schema string: "
+            )
+        ),
+        "invalid JSON schema must fail at construction: {:?}",
+        result.as_ref().err()
     );
     let err = result.unwrap_err();
     assert!(
@@ -93,7 +99,7 @@ async fn test_strict_valid_input_passes() {
         json!(r#"{"type":"object","required":["to","amount"],"properties":{"to":{"type":"string"},"amount":{"type":"number","minimum":0}}}"#),
     );
     let mut facet = make_facet("strict", schemas);
-    facet.on_attach("actor-1", json!({})).await.unwrap();
+    facet.on_attach("actor-1", json!({"_tenant_id": "t1", "_namespace": "ns1"})).await.unwrap();
 
     let input = args(json!({"to": "alice", "amount": 100.0}));
     let result = facet
@@ -111,7 +117,7 @@ async fn test_strict_missing_required_field_rejected() {
         json!(r#"{"type":"object","required":["to","amount"]}"#),
     );
     let mut facet = make_facet("strict", schemas);
-    facet.on_attach("actor-1", json!({})).await.unwrap();
+    facet.on_attach("actor-1", json!({"_tenant_id": "t1", "_namespace": "ns1"})).await.unwrap();
 
     // Missing "amount"
     let input = args(json!({"to": "alice"}));
@@ -120,12 +126,15 @@ async fn test_strict_missing_required_field_rejected() {
         .await
         .unwrap();
     match result {
-        InterceptResult::ShortCircuit(bytes) => {
-            let v: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(v["code"], "schema_validation_failed");
-            assert_eq!(v["method"], "transfer");
+        InterceptResult::Reject(rejection) => {
+            assert_eq!(
+                rejection.code(),
+                plexspaces_facet::FacetRejectionCode::FacetRejectionCodeInvalidArgument
+            );
+            assert!(rejection.message.contains("transfer"), "{}", rejection.message);
+            assert!(rejection.message.contains("amount"), "{}", rejection.message);
         }
-        other => panic!("expected ShortCircuit, got {:?}", other),
+        other => panic!("expected Reject, got {:?}", other),
     }
 }
 
@@ -138,7 +147,7 @@ async fn test_strict_integer_type_correct() {
         json!(r#"{"type":"object","properties":{"count":{"type":"integer"}}}"#),
     );
     let mut facet = make_facet("strict", schemas);
-    facet.on_attach("actor-1", json!({})).await.unwrap();
+    facet.on_attach("actor-1", json!({"_tenant_id": "t1", "_namespace": "ns1"})).await.unwrap();
 
     // 3.14 is NOT an integer
     let input = args(json!({"count": 3.14}));
@@ -147,7 +156,7 @@ async fn test_strict_integer_type_correct() {
         .await
         .unwrap();
     assert!(
-        matches!(result, InterceptResult::ShortCircuit(_)),
+        matches!(result, InterceptResult::Reject(_)),
         "float 3.14 must fail type:integer"
     );
 
@@ -168,7 +177,7 @@ async fn test_strict_min_length_enforced() {
         json!(r#"{"type":"object","properties":{"query":{"type":"string","minLength":1}}}"#),
     );
     let mut facet = make_facet("strict", schemas);
-    facet.on_attach("actor-1", json!({})).await.unwrap();
+    facet.on_attach("actor-1", json!({"_tenant_id": "t1", "_namespace": "ns1"})).await.unwrap();
 
     // Empty string → rejected
     let input = args(json!({"query": ""}));
@@ -176,7 +185,7 @@ async fn test_strict_min_length_enforced() {
         .before_method("search", &input, &empty_headers())
         .await
         .unwrap();
-    assert!(matches!(result, InterceptResult::ShortCircuit(_)));
+    assert!(matches!(result, InterceptResult::Reject(_)));
 
     // Non-empty → allowed
     let input_ok = args(json!({"query": "hello"}));
@@ -195,7 +204,7 @@ async fn test_strict_enum_enforced() {
         json!(r#"{"type":"object","properties":{"mode":{"enum":["fast","slow","off"]}}}"#),
     );
     let mut facet = make_facet("strict", schemas);
-    facet.on_attach("actor-1", json!({})).await.unwrap();
+    facet.on_attach("actor-1", json!({"_tenant_id": "t1", "_namespace": "ns1"})).await.unwrap();
 
     let bad = args(json!({"mode": "turbo"}));
     assert!(matches!(
@@ -203,7 +212,7 @@ async fn test_strict_enum_enforced() {
             .before_method("set_mode", &bad, &empty_headers())
             .await
             .unwrap(),
-        InterceptResult::ShortCircuit(_)
+        InterceptResult::Reject(_)
     ));
 
     let good = args(json!({"mode": "fast"}));
@@ -224,7 +233,7 @@ async fn test_strict_pattern_enforced() {
         json!(r#"{"type":"object","properties":{"code":{"type":"string","pattern":"^[A-Z]{3}-\\d{4}$"}}}"#),
     );
     let mut facet = make_facet("strict", schemas);
-    facet.on_attach("actor-1", json!({})).await.unwrap();
+    facet.on_attach("actor-1", json!({"_tenant_id": "t1", "_namespace": "ns1"})).await.unwrap();
 
     let bad = args(json!({"code": "abc-123"}));
     assert!(matches!(
@@ -232,7 +241,7 @@ async fn test_strict_pattern_enforced() {
             .before_method("set_code", &bad, &empty_headers())
             .await
             .unwrap(),
-        InterceptResult::ShortCircuit(_)
+        InterceptResult::Reject(_)
     ));
 
     let good = args(json!({"code": "ABC-1234"}));
@@ -267,7 +276,7 @@ async fn test_warn_invalid_still_continues() {
         json!(r#"{"type":"object","required":["amount"]}"#),
     );
     let mut facet = make_facet("warn", schemas);
-    facet.on_attach("actor-1", json!({})).await.unwrap();
+    facet.on_attach("actor-1", json!({"_tenant_id": "t1", "_namespace": "ns1"})).await.unwrap();
 
     // Missing "amount" — in warn mode this must still Continue
     let input = args(json!({"irrelevant": true}));
@@ -309,7 +318,10 @@ fn test_validation_mode_parses_known_modes() {
 
 #[test]
 fn test_unknown_validation_mode_fails_loudly() {
-    assert!("lenient".parse::<ValidationMode>().is_err());
+    assert!(matches!(
+        "lenient".parse::<ValidationMode>(),
+        Err(FacetError::InvalidConfig(m)) if m.contains("unknown validation_mode 'lenient'")
+    ));
     let result = SchemaValidationFacet::new(json!({ "validation_mode": "lenient" }), 95);
     assert!(matches!(result, Err(FacetError::InvalidConfig(_))));
     let result = SchemaValidationFacet::new(json!({ "validation_mode": 3 }), 95);
@@ -329,7 +341,7 @@ fn test_custom_priority() {
 async fn test_on_attach_sets_actor_id() {
     let mut facet = make_facet("strict", serde_json::Map::new());
     assert!(facet.actor_id.is_none());
-    facet.on_attach("my-actor", json!({})).await.unwrap();
+    facet.on_attach("my-actor", json!({"_tenant_id": "t1", "_namespace": "ns1"})).await.unwrap();
     assert_eq!(facet.actor_id.as_deref(), Some("my-actor"));
     facet.on_detach("my-actor").await.unwrap();
     assert!(facet.actor_id.is_none());
@@ -342,14 +354,14 @@ async fn test_non_json_input_rejected_in_strict() {
     let mut schemas = serde_json::Map::new();
     schemas.insert("m".to_string(), json!(r#"{"type":"object"}"#));
     let mut facet = make_facet("strict", schemas);
-    facet.on_attach("actor-1", json!({})).await.unwrap();
+    facet.on_attach("actor-1", json!({"_tenant_id": "t1", "_namespace": "ns1"})).await.unwrap();
 
     let bad_bytes = b"not json at all {{";
     let result = facet
         .before_method("m", bad_bytes, &empty_headers())
         .await
         .unwrap();
-    assert!(matches!(result, InterceptResult::ShortCircuit(_)));
+    assert!(matches!(result, InterceptResult::Reject(_)));
 }
 
 // ── Multiple schemas on same facet ────────────────────────────────────────
@@ -366,7 +378,7 @@ async fn test_multiple_methods_independent_schemas() {
         json!(r#"{"type":"object","required":["amount"],"properties":{"amount":{"type":"number","maximum":10000}}}"#),
     );
     let mut facet = make_facet("strict", schemas);
-    facet.on_attach("bank", json!({})).await.unwrap();
+    facet.on_attach("bank", json!({"_tenant_id": "t1", "_namespace": "ns1"})).await.unwrap();
 
     // deposit: negative fails
     assert!(matches!(
@@ -374,7 +386,7 @@ async fn test_multiple_methods_independent_schemas() {
             .before_method("deposit", &args(json!({"amount": -1})), &empty_headers())
             .await
             .unwrap(),
-        InterceptResult::ShortCircuit(_)
+        InterceptResult::Reject(_)
     ));
     // deposit: positive passes
     assert!(matches!(
@@ -394,7 +406,7 @@ async fn test_multiple_methods_independent_schemas() {
             )
             .await
             .unwrap(),
-        InterceptResult::ShortCircuit(_)
+        InterceptResult::Reject(_)
     ));
     // withdraw: valid passes
     assert!(matches!(
@@ -438,5 +450,5 @@ async fn factory_rejects_invalid_schema() {
     let result = SchemaValidationFacetFactory
         .create(json!({ "method_schemas": { "m": "not-valid-json{{" } }))
         .await;
-    assert!(result.is_err());
+    assert!(matches!(result, Err(FacetError::InvalidConfig(_))));
 }

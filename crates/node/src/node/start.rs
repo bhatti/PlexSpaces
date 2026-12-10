@@ -34,10 +34,25 @@ use super::error::NodeError;
 use super::grpc_server::UserServiceWiring;
 use super::grpc_services::{GrpcServices, SharedServices};
 use super::http_assembly::HttpGatewayInputs;
+use crate::http_serve::ServeLimits;
+use futures::future::{BoxFuture, FutureExt, Shared};
 use plexspaces_actor::ServiceLocator as _;
 use plexspaces_grpc_middleware::JwtKeyPair;
 use std::future::Future;
 use std::sync::Arc;
+
+/// What both public listeners (the main port and the blob REST port) share: when they stop
+/// accepting, which counter the shutdown drain reads, and their connection limits.
+#[derive(Clone)]
+pub(super) struct ListenerControl {
+    /// Completes when quiesce stops the listeners.
+    pub(super) stop: Shared<BoxFuture<'static, ()>>,
+    pub(super) in_flight: Arc<plexspaces_actor::InFlightRequests>,
+    pub(super) limits: ServeLimits,
+    /// The TLS the listeners terminate (`runtime.security.mtls.inbound_tls_mode`); `None` is
+    /// plain TCP.
+    pub(super) tls: Option<crate::http_serve::ReloadableAcceptor>,
+}
 
 /// What startup resolves before any service exists and later steps keep needing.
 struct StartupContext {
@@ -45,25 +60,29 @@ struct StartupContext {
     jwt_key_pair: Option<Arc<JwtKeyPair>>,
     addr: std::net::SocketAddr,
     blob_service: Option<Arc<plexspaces_blob::BlobService>>,
+    /// The node's one failed-auth limiter, shared by the main and the blob REST listener;
+    /// `None` with authentication off.
+    failed_auth: Option<crate::failed_auth_limiter::FailedAuthGuard>,
 }
 
 /// The bound server, ready to serve.
 struct AssembledServer {
     listener: tokio::net::TcpListener,
     app: axum::Router,
-    mtls_server_config: Option<Arc<rustls::ServerConfig>>,
     /// Algorithm and key id of the JWT key, for the startup log.
     jwt_summary: String,
     oidc_enabled: bool,
+    /// Flushed after the node stopped serving.
+    tracer: Option<Arc<super::grpc_tracing::GrpcTracer>>,
 }
 
 /// What the serve step needs, ready when the listener is bound.
 struct ServingParts {
     listener: tokio::net::TcpListener,
     app: axum::Router,
-    mtls_server_config: Option<Arc<rustls::ServerConfig>>,
-    /// Completes when quiesce stops the listener.
-    listener_stop: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    control: ListenerControl,
+    /// Flushed after the node stopped serving.
+    tracer: Option<Arc<super::grpc_tracing::GrpcTracer>>,
 }
 
 impl Node {
@@ -134,11 +153,14 @@ impl Node {
         Self::serve(
             serving.listener,
             serving.app,
-            serving.mtls_server_config,
-            serving.listener_stop,
+            serving.control,
             self.clone().until_shut_down(),
         )
-        .await
+        .await;
+        if let Some(tracer) = serving.tracer {
+            tracer.shutdown().await;
+        }
+        Ok(())
     }
 
     /// Everything before the serve step: services, the bound listener, the router.
@@ -152,6 +174,13 @@ impl Node {
         let listener_stop = self.install_listener_stop().await;
 
         let health_reporter = self.create_health_reporter().await;
+        let reloader = self.inbound_tls().await?;
+        let control = ListenerControl {
+            stop: listener_stop,
+            in_flight: health_reporter.in_flight_requests(),
+            limits: self.serve_limits().await,
+            tls: reloader.as_ref().map(|(_, acceptor)| acceptor.clone()),
+        };
         let (services, shared) = self
             .create_grpc_services(&health_reporter, scheduling_service)
             .await?;
@@ -159,7 +188,11 @@ impl Node {
         // covers them all and registration never has to wake the evaluator.
         // `mark_startup_complete` (inside) already awaited a refresh of its own.
         self.start_health_evaluator(health_reporter.clone());
-        let server = self.assemble_server(&startup, services, &shared).await?;
+        let server = self.assemble_server(&startup, services, &shared, &control).await?;
+        // After assembly: a startup that failed above must not leave a reload task behind.
+        if let Some((reloader, _)) = reloader {
+            tokio::spawn(reloader.run(control.stop.clone()));
+        }
 
         // What the connection manager really uses, not what the environment asks for: missing
         // certificate files or a load failure leave it on plaintext.
@@ -175,21 +208,59 @@ impl Node {
                 wasm_apps_dir_str,
                 shared.node.clone() as Arc<dyn plexspaces_actor::NodeConnectivity>,
             )
-            .await;
+            .await?;
         }
 
-        // Outermost: every request of the single-port server, gRPC and HTTP, is counted for the
-        // shutdown drain and the queue depth readiness input.
+        // Every request of the single-port server, gRPC and HTTP, is counted for the shutdown
+        // drain and the queue depth readiness input.
         let app = super::in_flight_layer::count_in_flight_requests(
             server.app,
             health_reporter.in_flight_requests(),
         );
+        // gRPC server metrics: outside the in-flight layer so a call is measured from the moment
+        // the node accepts it, and inside the limiter so a refused call is not a handled call.
+        let app = super::grpc_metrics_layer::record_grpc_metrics(
+            app,
+            crate::grpc_auth::classified_paths().map(String::from),
+            crate::grpc_auth::streaming_methods(),
+            server.tracer.is_some(),
+        );
+        // Outside the in-flight count: a request the limiter refuses never reaches a handler
+        // that a shutdown would wait for, and it carries no CORS headers (docs/security.md,
+        // "Failed-auth limiter").
+        let app = match &startup.failed_auth {
+            Some(guard) => crate::failed_auth_limiter::limit_failed_auth(app, guard),
+            None => app,
+        };
         Ok(ServingParts {
             listener: server.listener,
             app,
-            mtls_server_config: server.mtls_server_config,
-            listener_stop: Box::pin(listener_stop),
+            control,
+            tracer: server.tracer,
         })
+    }
+
+    /// The failed-auth limiter, keyed by the proxies of `SecurityConfig.trusted_proxies`.
+    /// Warns once when none are configured: behind a load balancer every client then shares the
+    /// balancer's address.
+    async fn failed_auth_guard(
+        &self,
+    ) -> Result<crate::failed_auth_limiter::FailedAuthGuard, NodeError> {
+        let entries = self
+            .service_locator
+            .get_runtime_config()
+            .await
+            .and_then(|runtime| runtime.security)
+            .map(|security| security.trusted_proxies)
+            .unwrap_or_default();
+        let proxies = plexspaces_common::TrustedProxies::parse(&entries)
+            .map_err(|e| NodeError::ConfigError(format!("trusted_proxies: {e}")))?;
+        let guard =
+            crate::failed_auth_limiter::FailedAuthGuard::new(self.service_locator.clock(), proxies);
+        if let Some(warning) = guard.startup_warning() {
+            tracing::warn!("{warning}");
+        }
+        Ok(guard)
     }
 
     /// Everything that must be in place before any service is created: authentication, release
@@ -204,6 +275,8 @@ impl Node {
         // Register the node in NodeRegistry before starting heartbeats so it is
         // immediately visible to placement and discovery.
         self.register_in_node_registry().await?;
+        // After registering, so this node is itself a live owner; before any thin client connects.
+        self.sweep_orphaned_thin_nodes().await;
         let heartbeat_interval = self.spawn_heartbeat_task();
         self.spawn_actor_liveness_task(heartbeat_interval);
         self.start_stale_node_scan(heartbeat_interval);
@@ -212,16 +285,16 @@ impl Node {
 
         let addr = self.parse_listen_addr()?;
 
-        // Register Node in ServiceLocator so ActorServiceImpl can access it
-        self.service_locator.register_service(self.clone()).await;
-
         // Optional; the node starts without blob storage if init fails
         let blob_service = self.init_optional_blob_service().await;
+        let failed_auth =
+            if auth_disabled { None } else { Some(self.failed_auth_guard().await?) };
         Ok(StartupContext {
             auth_disabled,
             jwt_key_pair,
             addr,
             blob_service,
+            failed_auth,
         })
     }
 
@@ -232,12 +305,14 @@ impl Node {
         startup: &StartupContext,
         services: GrpcServices,
         shared: &SharedServices,
+        control: &ListenerControl,
     ) -> Result<AssembledServer, NodeError> {
         let StartupContext {
             auth_disabled,
             jwt_key_pair,
             addr,
             blob_service,
+            ..
         } = startup;
         let compression = services.compression.clone();
         let builder = self
@@ -255,14 +330,15 @@ impl Node {
         let grpc_auth = self.grpc_auth_state(startup, token_repo.clone());
 
         let node_connectivity = shared.node.clone() as Arc<dyn plexspaces_actor::NodeConnectivity>;
-        self.start_peer_and_blob_access(startup, &node_connectivity, token_repo.clone())
+        self.start_peer_and_blob_access(startup, &node_connectivity, token_repo.clone(), control)
             .await;
 
         let http_routes = self
             .assemble_http_routes(HttpGatewayInputs {
                 actor_service: shared.actor.clone(),
-                node_connectivity,
+                application: shared.application.clone(),
                 node_service: shared.node.clone(),
+                metrics: shared.metrics.clone(),
                 auth_disabled: *auth_disabled,
                 jwt_key_pair: jwt_key_pair.clone(),
                 auth_route_state: user_wiring.auth_route_state,
@@ -272,17 +348,24 @@ impl Node {
             })
             .await?;
 
-        let mtls_server_config = Self::inbound_mtls_config();
         let cors_allowed_origins = self.cors_allowed_origins().await;
-        let (listener, app) =
-            Self::seal_grpc_http_server(builder, http_routes, grpc_auth, cors_allowed_origins)
-                .await?;
+        let rate_limit = self.tenant_rate_limiter().await;
+        let tracer = self.grpc_tracer().await?;
+        let (listener, app) = Self::seal_grpc_http_server(
+            builder,
+            http_routes,
+            grpc_auth,
+            cors_allowed_origins,
+            rate_limit,
+            tracer.clone(),
+        )
+        .await?;
         Ok(AssembledServer {
             listener,
             app,
-            mtls_server_config,
             jwt_summary: user_wiring.jwt_summary,
             oidc_enabled: user_wiring.oidc_enabled,
+            tracer,
         })
     }
 
@@ -307,6 +390,7 @@ impl Node {
         startup: &StartupContext,
         node_connectivity: &Arc<dyn plexspaces_actor::NodeConnectivity>,
         token_repo: Option<Arc<dyn plexspaces_services::user_service::ApiTokenRepository>>,
+        control: &ListenerControl,
     ) {
         self.spawn_seed_node_connection(node_connectivity.clone());
 
@@ -318,6 +402,8 @@ impl Node {
                     jwt_key_pair: startup.jwt_key_pair.clone(),
                     token_repo,
                 },
+                startup.failed_auth.as_ref(),
+                control,
             )
             .await;
     }
@@ -325,6 +411,7 @@ impl Node {
     /// Prepares the node for startup: database drivers, start time, services, the application
     /// manager's node context, the release config, and the authentication setup.
     async fn prepare_startup(self: &Arc<Self>) -> Result<super::auth::AuthSnapshot, NodeError> {
+        super::config::validate_full_node_id(self.id.as_str())?;
         // Install sqlx::any default drivers before any database operations
         sqlx::any::install_default_drivers();
 
@@ -371,15 +458,6 @@ impl Node {
         }
     }
 
-    /// Server-side mTLS: In single-port mode (shared HTTP+gRPC), we do NOT wrap
-    /// the listener in TLS because browsers need plain HTTP access to the dashboard
-    /// and OIDC endpoints. mTLS is used for OUTBOUND connections to peer nodes
-    /// (see GrpcConnectionManager::with_mtls). If you need inbound mTLS, run a
-    /// dedicated gRPC-only port behind a TLS terminator or reverse proxy.
-    fn inbound_mtls_config() -> Option<Arc<rustls::ServerConfig>> {
-        None
-    }
-
     fn log_initialization_complete(
         &self,
         server: &AssembledServer,
@@ -388,7 +466,6 @@ impl Node {
         mtls_outbound: bool,
     ) {
         let effective_addr = server.listener.local_addr().unwrap_or(configured_addr);
-        let mtls_inbound = server.mtls_server_config.is_some();
         let jwt_summary = &server.jwt_summary;
         let oidc_enabled = server.oidc_enabled;
         let blob_port = super::config::resolve_blob_http_port(&self.config);
@@ -396,7 +473,6 @@ impl Node {
             node = %self.id.as_str(),
             addr = %effective_addr,
             blob_http_port = blob_port,
-            mtls_inbound = mtls_inbound,
             mtls_outbound = mtls_outbound,
             jwt = %jwt_summary,
             oidc = oidc_enabled,
@@ -408,12 +484,14 @@ impl Node {
     /// Installs the channel `signal_server_shutdown` uses at quiesce, and returns the future that
     /// completes then: the server stops accepting connections when it does. The sender being
     /// dropped completes it too, so a node that is gone does not keep a listener.
-    async fn install_listener_stop(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
+    async fn install_listener_stop(self: &Arc<Self>) -> Shared<BoxFuture<'static, ()>> {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         *self.shutdown_tx.write().await = Some(stop_tx);
         async move {
             let _ = stop_rx.await;
         }
+        .boxed()
+        .shared()
     }
 
     /// Completes when the node has been shut down, whoever started it: a SIGTERM/SIGINT starts
@@ -463,58 +541,39 @@ impl Node {
 
     /// Serves HTTP and gRPC on the listener until `shut_down` completes.
     ///
-    /// `listener_stop` completing (at quiesce) only stops the accepting: connections already
+    /// `control.stop` completing (at quiesce) only stops the accepting: connections already
     /// open, with the requests in them, run on and are waited for by the drain stage. The serve
     /// future ends when `shut_down` completes, the end of the whole sequence, which bounds the
-    /// wait for connections that never close (streams). Design decision: axum's graceful
-    /// shutdown, not dropping the serve future at quiesce, so the in-flight requests are not
+    /// wait for connections that never close (streams). Design decision: graceful shutdown of the
+    /// accept loop, not dropping the serve future at quiesce, so the in-flight requests are not
     /// cut off while the drain stage waits for them. Rejected alternative: ending `serve` at
     /// the signal, which closed every connection before the drain and left it nothing to wait
     /// for.
     ///
-    /// When cert files are present the TCP listener is wrapped with tokio-rustls so every
-    /// inbound connection is TLS-authenticated; clients (other nodes) must then present a cert
-    /// signed by the configured CA.
+    /// The listener is plain TCP unless `runtime.security.mtls.inbound_tls_mode` is TLS or mutual
+    /// TLS (`control.tls`): then the accept loop terminates it (docs/security.md). Outbound mTLS to
+    /// peer nodes is separate (`GrpcConnectionManager::with_mtls`).
     async fn serve(
         listener: tokio::net::TcpListener,
         app: axum::Router,
-        mtls_server_config: Option<Arc<rustls::ServerConfig>>,
-        listener_stop: impl Future<Output = ()> + Send + 'static,
+        control: ListenerControl,
         shut_down: impl Future<Output = ()>,
-    ) -> Result<(), NodeError> {
-        let serving = Self::serve_connections(listener, app, mtls_server_config, listener_stop);
+    ) {
+        let serving = crate::http_serve::serve_connections(
+            listener,
+            app,
+            control.limits,
+            control.tls,
+            control.stop,
+        );
         tokio::pin!(serving, shut_down);
         tokio::select! {
-            result = &mut serving => {
-                result?;
+            () = &mut serving => {
                 // The listener is closed and every connection finished: only the rest of the
                 // sequence (applications, teardown) is left, and the node is not done before it.
                 shut_down.await;
             }
             _ = &mut shut_down => {}
-        }
-        Ok(())
-    }
-
-    /// Accepts and serves connections until `listener_stop` completes and the connections that
-    /// were open have closed.
-    async fn serve_connections(
-        listener: tokio::net::TcpListener,
-        app: axum::Router,
-        mtls_server_config: Option<Arc<rustls::ServerConfig>>,
-        listener_stop: impl Future<Output = ()> + Send + 'static,
-    ) -> Result<(), NodeError> {
-        if let Some(tls_cfg) = mtls_server_config {
-            let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
-            let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-            crate::tls_server::serve_tls(listener, acceptor, service, listener_stop)
-                .await
-                .map_err(|e| NodeError::GrpcError(e.to_string()))
-        } else {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(listener_stop)
-                .await
-                .map_err(|e| NodeError::GrpcError(e.to_string()))
         }
     }
 }
@@ -535,7 +594,21 @@ mod tests {
         release: Arc<Notify>,
         stop_listener: oneshot::Sender<()>,
         end_sequence: oneshot::Sender<()>,
-        server: tokio::task::JoinHandle<Result<(), NodeError>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    /// The listener control of a test server: it stops when `stop_rx` completes.
+    fn control(stop_rx: oneshot::Receiver<()>) -> ListenerControl {
+        ListenerControl {
+            stop: async move {
+                let _ = stop_rx.await;
+            }
+            .boxed()
+            .shared(),
+            in_flight: Arc::default(),
+            limits: ServeLimits::default(),
+            tls: None,
+        }
     }
 
     async fn harness() -> Harness {
@@ -559,10 +632,7 @@ mod tests {
         let server = tokio::spawn(Node::serve(
             listener,
             app,
-            None,
-            async move {
-                let _ = stop_rx.await;
-            },
+            control(stop_rx),
             async move {
                 let _ = end_rx.await;
             },
@@ -614,8 +684,7 @@ mod tests {
 
         // Connections are closed; only the end of the sequence is awaited.
         harness.end_sequence.send(()).unwrap();
-        let result = tokio::time::timeout(HANG_GUARD, harness.server).await.unwrap().unwrap();
-        assert!(result.is_ok(), "{result:?}");
+        tokio::time::timeout(HANG_GUARD, harness.server).await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -626,13 +695,63 @@ mod tests {
         wait_until_refused(harness.addr).await;
         harness.end_sequence.send(()).unwrap();
 
-        let result = tokio::time::timeout(HANG_GUARD, harness.server).await.unwrap().unwrap();
-        assert!(result.is_ok(), "{result:?}");
+        tokio::time::timeout(HANG_GUARD, harness.server).await.unwrap().unwrap();
     }
 
     async fn request_in_flight_harness() -> (Harness, TcpStream) {
         let harness = harness().await;
         let client = request_in_flight(&harness).await;
         (harness, client)
+    }
+
+    /// The plain-TCP serve branch hands the limiter the peer address: a loopback peer that is a
+    /// trusted proxy is keyed by its forwarded client, which the layer can only know with the
+    /// connection's peer address.
+    /// A route that answers 401 with the counted marker, behind the limiter that trusts the
+    /// loopback proxy.
+    fn limited_bad_token_app() -> axum::Router {
+        let bad_token = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                let mut response = axum::response::Response::new(axum::body::Body::empty());
+                *response.status_mut() = axum::http::StatusCode::UNAUTHORIZED;
+                response.extensions_mut().insert(plexspaces_common::CountedAuthFailure);
+                response
+            }),
+        );
+        let proxies = plexspaces_common::TrustedProxies::parse(&["127.0.0.1".to_string()]).unwrap();
+        let guard = crate::failed_auth_limiter::FailedAuthGuard::new(
+            Arc::new(plexspaces_common::ManualClock::new()),
+            proxies,
+        );
+        crate::failed_auth_limiter::limit_failed_auth(bad_token, &guard)
+    }
+
+    #[tokio::test]
+    async fn the_serve_step_gives_the_failed_auth_limiter_the_peer_address() {
+        let app = limited_bad_token_app();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stop_rx) = oneshot::channel::<()>();
+        let (end, end_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(Node::serve(
+            listener,
+            app,
+            control(stop_rx),
+            async move {
+                let _ = end_rx.await;
+            },
+        ));
+
+        let client = reqwest::Client::new();
+        let get = ||client.get(format!("http://{addr}/")).header("x-forwarded-for", "203.0.113.9");
+        for _ in 0..crate::failed_auth_limiter::FAILED_AUTH_MAX {
+            assert_eq!(get().send().await.unwrap().status(), 401);
+        }
+        assert_eq!(get().send().await.unwrap().status(), 429);
+
+        stop.send(()).unwrap();
+        end.send(()).unwrap();
+        tokio::time::timeout(HANG_GUARD, server).await.unwrap().unwrap();
     }
 }

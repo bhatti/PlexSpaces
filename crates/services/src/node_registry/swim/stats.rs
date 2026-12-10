@@ -53,8 +53,6 @@ pub struct SwimStats {
     pub updates_broadcast: AtomicU64,
     /// Updates received
     pub updates_received: AtomicU64,
-    /// Anti-entropy syncs
-    pub anti_entropy_syncs: AtomicU64,
     /// Protocol rounds completed
     pub rounds_completed: AtomicU64,
 }
@@ -88,8 +86,6 @@ impl SwimStats {
             .set(self.updates_broadcast.load(Ordering::Relaxed) as f64);
         metrics::gauge!(METRIC_UPDATES_RECEIVED)
             .set(self.updates_received.load(Ordering::Relaxed) as f64);
-        metrics::gauge!(METRIC_ANTI_ENTROPY_SYNCS)
-            .set(self.anti_entropy_syncs.load(Ordering::Relaxed) as f64);
     }
 
     /// Get snapshot of current stats
@@ -109,7 +105,6 @@ impl SwimStats {
             refutations: self.refutations.load(Ordering::Relaxed),
             updates_broadcast: self.updates_broadcast.load(Ordering::Relaxed),
             updates_received: self.updates_received.load(Ordering::Relaxed),
-            anti_entropy_syncs: self.anti_entropy_syncs.load(Ordering::Relaxed),
             rounds_completed: self.rounds_completed.load(Ordering::Relaxed),
         }
     }
@@ -132,6 +127,5 @@ pub struct SwimStatsSnapshot {
     pub refutations: u64,
     pub updates_broadcast: u64,
     pub updates_received: u64,
-    pub anti_entropy_syncs: u64,
     pub rounds_completed: u64,
 }

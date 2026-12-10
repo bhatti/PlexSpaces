@@ -39,6 +39,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+opentelemetry-otlp = { workspace = true }
 metrics = "0.23"
 toml = "0.8"
 serde_yaml = "0.9"
@@ -46,6 +49,7 @@ config = "0.14"
 ulid = { workspace = true }
 chrono = { workspace = true }
 sysinfo = "0.30"  # For system resource metrics (CPU, memory, disk)
+lru = "0.12"  # Bounded per-client-IP state of the failed-auth limiter
 dashmap = "5"  # Sharded concurrent map for WsRegistry (replaces single RwLock<HashMap>)
 rand = "0.8"
 regex = "1.10"  # For config key pattern matching
@@ -54,21 +58,21 @@ regex = "1.10"  # For config key pattern matching
 tonic = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
-tokio-stream = { version = "0.1", features = ["net"] }
-tokio-rustls = { workspace = true }
-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
+tokio-stream = { workspace = true }
 sqlx = { workspace = true }
 tonic-health = { workspace = true }
 tonic-web = { workspace = true }  # For gRPC-Web and gRPC-Gateway HTTP access
-futures = { workspace = true }  # For BoxStream in ChannelService
-futures-util = "0.3"  # For StreamExt in multipart handling
-tower = { version = "0.4", features = ["util", "timeout", "load"] }
-tower-http = { version = "0.5", features = ["cors", "trace", "compression-gzip", "fs"] }
-hyper = { version = "1.0", features = ["full"] }
-hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server"] }
-http-body-util = "0.1"
-axum = { version = "0.7", features = ["multipart"] }
+futures = { workspace = true }  # BoxStream in ChannelService, stream combinators of the WebSocket bridge
+tower = { workspace = true }
+bytes = { workspace = true }
+http-body = { workspace = true }
+hyper = { workspace = true }
+tower-http = { workspace = true }
+hyper-util = { workspace = true }
+# Terminates TLS on the node's own listeners (runtime.security.mtls.inbound_tls_mode).
+tokio-rustls = { workspace = true }
+http-body-util = { workspace = true }
+axum = { workspace = true }
 url = "2.5"
 base64 = "0.22"
 reqwest = { version = "0.12", features = ["json", "multipart"] }
@@ -79,7 +83,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [features]
 default = ["dashboard"]
-# Opt-in: builds the (unregistered) FirecrackerVmService and links the VM crate.
+# Opt-in: links the VM crate and builds the Firecracker service for the node's VM tests.
 firecracker = ["plexspaces-firecracker", "plexspaces-services/firecracker"]
 dashboard = ["plexspaces-dashboard"]
 # Builds the DynamoDB backends of the services (workflow storage today), so that a release
@@ -87,23 +91,28 @@ dashboard = ["plexspaces-dashboard"]
 ddb-backend = ["plexspaces-services/ddb-backend"]
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # Tests build actor contexts over TestServiceLocatorStub.
 plexspaces-actor = { path = "../actor", features = ["test-support"] }
+# The shared test samplers of the node service (`host_metrics::test_samplers`).
+plexspaces-services = { path = "../services", features = ["test-support"] }
 tokio-test = { version = "0.4" }
 pretty_assertions = { version = "1.4" }
-tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
-prost = { workspace = true }
-plexspaces-common = { path = "../common", features = ["test-helpers"] }
+tokio-tungstenite = { workspace = true }
 plexspaces-test-utils = { path = "../test-utils" }
-futures = { workspace = true }
 tempfile = "3.10"
 # Serializes the config loader tests that set environment variables.
 serial_test = "3.0"
 wat = "1.0"
+# The mTLS two-node tests build client and server TLS configs.
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+# Asserts the values of the failed-auth limiter's metrics (same crate and features as services).
+metrics-util = { version = "0.17", default-features = false, features = ["debugging"] }
 # The namespace guard test (src/namespace_gate.rs) parses the service sources to find a handler
 # and the call that authorizes its namespace; substring matching would accept a comment or an
 # ignored result.
-syn = { version = "2", features = ["full", "visit"] }
+syn = { workspace = true, features = ["full", "visit"] }
 
 [lib]
 name = "plexspaces_node"

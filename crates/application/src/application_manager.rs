@@ -64,6 +64,6 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use lifecycle::{StopReport, DEFAULT_START_TIMEOUT, MAX_START_TIMEOUT};
+pub use lifecycle::{ApplicationStopReport, DEFAULT_START_TIMEOUT, MAX_START_TIMEOUT};
 pub use start_report::{AppStart, GroupReport, NotAttempted, StartOutcome, StartReport};
 pub use state::ApplicationManagerImpl;

@@ -7,8 +7,8 @@ name = "plexspaces-sdk"
 version = "0.1.0"
 edition = "2021"
 description = "Rust SDK for PlexSpaces (re-exports, helpers, and attribute macros)"
-repository = "https://github.com/plexobject/plexspaces"
-homepage = "https://github.com/plexobject/plexspaces"
+repository = "https://github.com/bhatti/PlexSpaces"
+homepage = "https://github.com/bhatti/PlexSpaces"
 keywords = ["actors", "distributed", "wasm", "tuplespace", "workflow"]
 categories = ["concurrency", "distributed-systems", "web-programming", "wasm"]
 license = "AGPL-3.0-or-later"
@@ -36,6 +36,8 @@ prost-types = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+# Thin-node WebSocket client (ws_thin_client.rs); the version is the workspace's.
+tokio-tungstenite = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
 wit-bindgen = "0.36"
 
@@ -56,6 +58,7 @@ native = [
     "dep:plexspaces-workflow",
     "dep:prost-types",
     "dep:tokio",
+    "dep:tokio-tungstenite",
     "dep:tracing",
     "dep:ulid",
 ]

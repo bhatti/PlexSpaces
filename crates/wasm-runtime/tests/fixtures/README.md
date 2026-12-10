@@ -15,8 +15,9 @@ These files are checked into git to avoid:
   wasm-runtime, node and dashboard crates load it through
   `plexspaces_test_utils::fixtures::calculator_wasm_bytes()`; a missing file fails those tests.
 - `dispatch_test/dispatch_test_actor.wasm` - Minimal two-class Python actor used by the dispatch
-  tests in `crates/node/tests/suite/wasm_application_integration.rs`. Rebuild with
-  `dispatch_test/build.sh`.
+  tests in the node and application crates. Tests load it through
+  `plexspaces_test_utils::fixtures::dispatch_test_wasm_bytes()`; a missing file fails those tests.
+  Rebuild with `dispatch_test/build.sh`.
 
 ## Updating Fixtures
 

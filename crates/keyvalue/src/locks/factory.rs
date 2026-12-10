@@ -327,6 +327,10 @@ mod tests {
             SqlTarget::Sqlite { path } if path == "/x.db"
         ));
         assert!(sql_target(Some(&provider), None).is_ok(), "no shared db needed");
-        assert!(sql_target(None, None).is_err());
+        assert!(matches!(
+            sql_target(None, None),
+            Err(LockError::ConfigError(m)) if m
+                == "lock manager requires runtime.db when the locks provider names no database"
+        ));
     }
 }

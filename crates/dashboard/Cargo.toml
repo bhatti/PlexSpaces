@@ -26,10 +26,8 @@ tokio = { workspace = true, features = ["net"] }
 async-trait = { workspace = true }
 
 # HTTP server
-axum = { version = "0.7", features = ["multipart"] }
-hyper = { version = "1.0", features = ["full"] }
-http-body-util = "0.1"
-tower = { version = "0.4", features = ["util"] }
+axum = { workspace = true }
+tower = { workspace = true }
 
 # gRPC
 tonic = { workspace = true }
@@ -53,6 +51,8 @@ plexspaces-node = { workspace = true }
 plexspaces-actor = { workspace = true }
 plexspaces-workflow = { workspace = true }
 plexspaces-test-utils = { workspace = true }
+# The shared test samplers of the node service (`host_metrics::test_samplers`).
+plexspaces-services = { path = "../services", features = ["test-support"] }
 reqwest = { version = "0.12", features = ["multipart", "json"] }
 # Builds the app zip that the node's deploy route reads (same crate and features as the node).
 zip = { version = "2", default-features = false, features = ["deflate"] }

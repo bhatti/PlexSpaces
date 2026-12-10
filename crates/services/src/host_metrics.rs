@@ -601,6 +601,19 @@ pub fn build_system_metrics(
     }
 }
 
+/// The node-wide samplers a node service is given in tests. One helper, so the tests of this
+/// crate, of the node and of the dashboard build the pair the same way.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_samplers() -> (
+    Arc<HostMetricsSampler>,
+    Arc<Mutex<plexspaces_actor::ProcessResourceSampler>>,
+) {
+    (
+        Arc::new(HostMetricsSampler::new()),
+        Arc::new(Mutex::new(plexspaces_actor::ProcessResourceSampler::new())),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

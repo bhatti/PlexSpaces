@@ -11,6 +11,9 @@ Long-running business processes with automatic recovery:
 - **Data Pipelines**: Extract → Transform → Load
 - **Approval Workflows**: Multi-step approval processes
 - **Saga Patterns**: Distributed transactions with compensation
+- **Orchestration from actors and WASM guests**: an actor or guest `ask`s the workflow control
+  actor (JSON `call` messages) to start, query, cancel, signal or resume executions in its own
+  tenant, without gRPC; see [Workflow control actor](detailed-design.md#workflow-control-actor)
 
 **Key Features**:
 - Exactly-once execution
@@ -189,7 +192,7 @@ Production flow control without shared infrastructure (no Kafka, no load balance
 
 **Documentation**:
 - [Architecture: Outbox & Flow Control](architecture.md#outbox--flow-control) — system design
-- [Detailed Design: Flow Control](detailed-design.md#outbox--flow-control) — implementation details
+- [Detailed Design: Flow Control](detailed-design.md#flow-control-tuning-guide) — implementation details
 
 ## FaaS Platforms
 
@@ -294,7 +297,7 @@ Low-latency real-time applications:
 |----------|---------------------|---------------------|
 | AI Agents / MCP | LangChain, AutoGen, standalone MCP servers | Stateful agents, durable workflows, multi-tenancy, MPI collectives, polyglot — all in one framework |
 | LLM Orchestration | LangGraph, Temporal | Four behavior types (GenServer/GenEvent/GenFSM/Workflow) composable via config; per-stage checkpointing |
-| Parallel Inference | Ray, Triton | Native MPI collectives, shard-group scatter-gather (strong + weak scaling), elastic pool — ~50μs WASM cold start vs ~100ms Ray |
+| Parallel Inference | Ray, Triton | Native MPI collectives, shard-group scatter-gather (strong + weak scaling), elastic pool |
 | Distributed Training | Horovod, PyTorch DDP | Ring AllReduce native, parameter server built-in, no separate training cluster |
 | Workflows | Temporal, AWS Step Functions | Unified with actors, better integration |
 | Stateful Services | Redis, Memcached | Automatic persistence, fault tolerance |

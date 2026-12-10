@@ -157,6 +157,23 @@ pub fn validate_namespace_entries(entries: &[String]) -> Result<(), NamespaceLis
     Ok(())
 }
 
+/// Validates the extra namespaces an application's code may message and spawn in
+/// (`ApplicationSpec.allowed_namespaces`): explicit, non-empty namespace names only. Unlike
+/// [`validate_namespace_entries`] the wildcard is refused (it fails the namespace charset like any
+/// other stray character), so code never holds the whole tenant.
+pub fn validate_explicit_namespaces(entries: &[String]) -> Result<(), NamespaceListError> {
+    if entries.len() > MAX_NAMESPACE_ENTRIES {
+        return Err(NamespaceListError::TooMany);
+    }
+    for entry in entries {
+        if entry.is_empty() {
+            return Err(NamespaceListError::Entry(ScopeNameError::Empty));
+        }
+        validate_namespace_name(entry).map_err(NamespaceListError::Entry)?;
+    }
+    Ok(())
+}
+
 /// The canonical form of a validated namespace list: sorted, without duplicates, and just
 /// [`NAMESPACE_WILDCARD`] when it is present (the wildcard covers every name, so the names
 /// carry no information). Applied when a list is stored (user row, OIDC group mapping) so equal
@@ -281,6 +298,27 @@ mod tests {
         let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(validate_namespace_entries(&[]).is_ok());
         assert!(validate_namespace_entries(&list(&["a", "b.1", "*"])).is_ok());
+    }
+
+    #[test]
+    fn explicit_namespaces_refuse_the_wildcard_empty_and_bad_names() {
+        let one = |s: &str| vec![s.to_string()];
+        assert!(validate_explicit_namespaces(&[]).is_ok());
+        assert!(validate_explicit_namespaces(&["a".to_string(), "b.1".to_string()]).is_ok());
+        assert_eq!(
+            validate_explicit_namespaces(&one("*")),
+            Err(NamespaceListError::Entry(ScopeNameError::InvalidCharacters))
+        );
+        assert_eq!(
+            validate_explicit_namespaces(&one("")),
+            Err(NamespaceListError::Entry(ScopeNameError::Empty))
+        );
+        assert_eq!(
+            validate_explicit_namespaces(&one("a/b")),
+            Err(NamespaceListError::Entry(ScopeNameError::InvalidCharacters))
+        );
+        let many = vec!["a".to_string(); MAX_NAMESPACE_ENTRIES + 1];
+        assert_eq!(validate_explicit_namespaces(&many), Err(NamespaceListError::TooMany));
     }
 
     #[test]

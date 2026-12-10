@@ -58,6 +58,16 @@ fn spawn_actor_grpc_request(
     }
 }
 
+/// The tenant and namespace [`grpc_request_with_ctx`] spawns in: the scope behavior classes are
+/// registered in (the behavior registry is keyed by scope).
+fn behavior_scope() -> plexspaces_actor::RequestContext {
+    use plexspaces_actor::RequestContextExt;
+    plexspaces_actor::RequestContext::new_without_auth(
+        "test-tenant".to_string(),
+        "default".to_string(),
+    )
+}
+
 fn grpc_request_with_ctx<T>(body: T, namespace: &str) -> Request<T> {
     let mut req = Request::new(body);
     req.metadata_mut()
@@ -88,18 +98,16 @@ async fn test_spawn_actor_basic() {
 
     // Register a behavior so ActorFactory can create "test_actor" type actors
     use plexspaces_actor::behavior::MockBehavior;
-    use plexspaces_actor::{behavior_factory::BehaviorRegistry, InitializableServiceLocator};
-    let behavior_registry = BehaviorRegistry::new();
+    use plexspaces_actor::ServiceLocator;
+    let behavior_registry = node.service_locator().get_behavior_registry().await.unwrap();
     behavior_registry
-        .register_simple("test_actor", || {
+        .register_simple(&behavior_scope(), "test", "test_actor", || {
             Box::pin(async move {
                 Ok(Box::new(MockBehavior::new()) as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(behavior_registry))
-        .await;
+        .await
+        .unwrap();
 
     // Create gRPC service
     let service = plexspaces_services::actor_service::ActorServiceImpl::new(
@@ -153,7 +161,6 @@ async fn test_spawn_remote_actor_missing_target_node() {
     let response = ActorServiceTrait::spawn_actor(&service, request).await;
 
     // Should fail with invalid_argument
-    assert!(response.is_err());
     let err = response.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(
@@ -177,7 +184,6 @@ async fn test_spawn_remote_actor_missing_actor_type() {
     let response = ActorServiceTrait::spawn_actor(&service, request).await;
 
     // Should fail with invalid_argument
-    assert!(response.is_err());
     let err = response.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert!(
@@ -194,18 +200,16 @@ async fn test_spawn_remote_actor_wrong_node() {
 
     // Register behavior so ActorFactory can create "test_actor" type actors
     use plexspaces_actor::behavior::MockBehavior;
-    use plexspaces_actor::{behavior_factory::BehaviorRegistry, InitializableServiceLocator};
-    let behavior_registry = BehaviorRegistry::new();
+    use plexspaces_actor::ServiceLocator;
+    let behavior_registry = node.service_locator().get_behavior_registry().await.unwrap();
     behavior_registry
-        .register_simple("test_actor", || {
+        .register_simple(&behavior_scope(), "test", "test_actor", || {
             Box::pin(async move {
                 Ok(Box::new(MockBehavior::new()) as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(behavior_registry))
-        .await;
+        .await
+        .unwrap();
 
     let service = plexspaces_services::actor_service::ActorServiceImpl::new(
         node.service_locator(),
@@ -237,21 +241,19 @@ async fn test_spawn_multiple_remote_actors() {
 
     // Register behavior so ActorFactory can create each actor type
     use plexspaces_actor::behavior::MockBehavior;
-    use plexspaces_actor::{behavior_factory::BehaviorRegistry, InitializableServiceLocator};
-    let behavior_registry = BehaviorRegistry::new();
+    use plexspaces_actor::ServiceLocator;
+    let behavior_registry = node.service_locator().get_behavior_registry().await.unwrap();
     for i in 0..3 {
         let type_name = format!("test_actor_{}", i);
         behavior_registry
-            .register_simple(&type_name, || {
+            .register_simple(&behavior_scope(), "test", type_name, || {
                 Box::pin(async move {
                     Ok(Box::new(MockBehavior::new()) as Box<dyn plexspaces_actor::Actor>)
                 })
             })
-            .await;
+            .await
+            .unwrap();
     }
-    node.service_locator()
-        .register_behavior_registry(Arc::new(behavior_registry))
-        .await;
 
     let service = plexspaces_services::actor_service::ActorServiceImpl::new(
         node.service_locator(),
@@ -286,7 +288,7 @@ async fn test_spawn_multiple_remote_actors() {
 #[tokio::test]
 async fn test_spawn_remote_actor_via_grpc() {
     use plexspaces_actor::behavior::MockBehavior;
-    use plexspaces_actor::{behavior_factory::BehaviorRegistry, InitializableServiceLocator};
+    use plexspaces_actor::ServiceLocator;
     use plexspaces_node::NodeBuilder;
     use plexspaces_services::actor_service::ActorServiceImpl;
     use tonic::transport::Server;
@@ -302,17 +304,15 @@ async fn test_spawn_remote_actor_via_grpc() {
     );
 
     // Register a behavior so spawn can succeed
-    let behavior_registry = BehaviorRegistry::new();
+    let behavior_registry = node.service_locator().get_behavior_registry().await.unwrap();
     behavior_registry
-        .register_simple("remote_test_actor", || {
+        .register_simple(&behavior_scope(), "test", "remote_test_actor", || {
             Box::pin(async move {
                 Ok(Box::new(MockBehavior::new()) as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
-    node.service_locator()
-        .register_behavior_registry(Arc::new(behavior_registry))
-        .await;
+        .await
+        .unwrap();
 
     // Start gRPC server on a random port
     let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -495,7 +495,7 @@ async fn test_node_route_local_message() {
                 behavior_kind: None,
             },
         )
-        .await;
+        .await.unwrap();
 
     let message = create_routing_test_message(vec![1, 2, 3]);
     let result = actor_ref.tell(&ctx, message).await;
@@ -627,7 +627,11 @@ async fn test_node_route_to_unregistered_remote() {
         Err(e) => Err(e),
     };
 
-    assert!(result.is_err(), "Should fail for unregistered node");
+    assert!(
+        matches!(&result, Err(plexspaces_node::NodeError::ActorNotFound(id))
+            if id == &missing_actor_id.to_string()),
+        "Should fail for unregistered node: {result:?}"
+    );
 }
 
 #[tokio::test]

@@ -27,16 +27,16 @@
 //! | 0 | `prepare` | refuse new applications, stop the idle monitor and the stale scan, close the workflow runner (no new executions, no recovery scan) |
 //! | 1 | `quiesce` | NOT_SERVING, stop the health evaluator, stop the listener, reminders, scheduler |
 //! | 2 | `drain` | wait for the requests counted in flight, at most `grpc_drain_timeout_seconds` |
-//! | 3 | `applications` | FIRST abort, join and release the node's workflow runs, then stop the applications, all within `grace_period_seconds` |
+//! | 3 | `applications` | FIRST abort, join and release the node's workflow runs, then stop the applications, then stop the worker pools (holders get what is left), all within `grace_period_seconds` |
 //! | 4 | `teardown` | unregister the node, close channels, log the final state |
 //!
 //! Design decision: quiesce stops the listener (`signal_server_shutdown` ends the server's
-//! accept loop through axum's graceful shutdown) only after NOT_SERVING is published, so a load
+//! accept loop through hyper-util's graceful shutdown) only after NOT_SERVING is published, so a load
 //! balancer has seen the node leave before the port closes. Requests already accepted keep
 //! running and are waited for by the drain stage through the in-flight counter. The serve future
-//! itself is dropped when the whole sequence is over, so axum's wait for every connection to
-//! close (a long-lived stream never does) is bounded by the global timeout; the process then
-//! exits and takes those connections with it. A signal does not stop the listener by itself: it starts this sequence, and
+//! itself is dropped when the whole sequence is over, so the wait for every connection to
+//! close (a long-lived stream never does) is bounded by the global timeout; dropping it aborts
+//! the connection tasks the accept loop still owns. A signal does not stop the listener by itself: it starts this sequence, and
 //! quiesce does the rest. Rejected alternatives: closing the listener on the signal (the port
 //! closes before health says NOT_SERVING), and keeping it open until the end (a node that is
 //! draining keeps accepting new connections it will then abort).
@@ -82,11 +82,11 @@
 //! queue behind it and a panic poisons it).
 
 use super::definition::Node;
-use super::shutdown_budget::{own_stop_limit, ShutdownBudget};
+use super::shutdown_budget::ShutdownBudget;
 use plexspaces_actor::{ApplicationManager as ApplicationManagerTrait, ServiceLocator as _};
 use plexspaces_application::ApplicationError;
 use plexspaces_actor::{RequestContext, RequestContextExt};
-use plexspaces_services::node_registry::list_registered_nodes;
+use plexspaces_actor::list_all_nodes;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -227,6 +227,16 @@ impl StopProgress {
     }
 }
 
+/// Time the stage reserves for the forced stop of the pools: the holders' wait ends this long
+/// before the grace deadline, because the stage is cut off at the deadline and a force-stop that
+/// starts after it would never finish (workers would outlive the node).
+const POOL_FORCE_STOP_RESERVE: Duration = Duration::from_secs(2);
+
+/// How long the pool holders may keep their checkouts, given the grace time left.
+fn pool_holder_wait(left: Duration) -> Duration {
+    left.saturating_sub(POOL_FORCE_STOP_RESERVE)
+}
+
 impl Node {
     /// Gracefully shutdown the node and all applications
     ///
@@ -342,6 +352,20 @@ impl Node {
         )
     }
 
+    /// The grace period applications get to stop (`grace_period_seconds` after normalization, the
+    /// default for no config). The application service takes it at build as its undeploy fallback.
+    pub async fn configured_shutdown_grace(&self) -> Duration {
+        let config = self
+            .release_spec
+            .read()
+            .await
+            .as_ref()
+            .and_then(|spec| spec.shutdown.clone());
+        Duration::from_secs(
+            super::shutdown_budget::effective_limits(config.as_ref()).grace_period_seconds,
+        )
+    }
+
     /// The result of the node's shutdown once it has finished: `None` while it has not run or is
     /// still running, `Some(Err(text))` when it failed or hit the global bound.
     pub fn shutdown_result(&self) -> Option<Result<(), String>> {
@@ -422,7 +446,10 @@ impl Node {
         let cut_off = run_stage(
             Stage::Applications,
             grace_deadline,
-            self.stop_applications(grace_deadline, &mut progress),
+            async {
+                self.stop_applications(grace_deadline, &mut progress).await;
+                self.stop_pools(grace_deadline).await;
+            },
         )
         .await
         .is_err();
@@ -560,6 +587,9 @@ impl Node {
         let scheduler = self.background_scheduler.read().await;
         if let Some(scheduler) = scheduler.as_ref() {
             scheduler.stop();
+            // The quiesce stage runs under the global shutdown deadline, which bounds this wait;
+            // the request in flight is written before the stores close.
+            scheduler.wait_stopped().await;
             tracing::debug!("Background scheduler stopped");
         }
     }
@@ -636,6 +666,15 @@ impl Node {
         }
     }
 
+    /// Stops the worker pools after the applications, which may hold checkouts and return them
+    /// while they stop; holders still out when the grace period ends are cut off.
+    async fn stop_pools(&self, grace_deadline: Instant) {
+        if let Some(pools) = self.service_locator.get_elastic_pool_service().await {
+            let left = grace_deadline.saturating_duration_since(Instant::now());
+            pools.shutdown(pool_holder_wait(left)).await;
+        }
+    }
+
     /// The enabled, running applications of the release in reverse order, each in the tenant its
     /// spec names.
     async fn release_stop_plan(&self) -> Vec<PlannedStop> {
@@ -663,30 +702,33 @@ impl Node {
             {
                 continue;
             }
-            plan.push(PlannedStop {
-                ctx,
-                name: app_config.name.clone(),
-                own_limit: own_stop_limit(app_config),
-            });
+            let own_limit = self.declared_stop_limit(&ctx, &app_config.name).await;
+            plan.push(PlannedStop { ctx, name: app_config.name.clone(), own_limit });
         }
         plan
     }
 
-    /// Appends the running applications the plan does not contain, newest first, each with no
-    /// limit of its own, in the tenant that registered it.
+    /// The stop limit the application declared at registration, the same one an undeploy uses:
+    /// release-listed and API-deployed applications alike. Decision: the manager owns the value,
+    /// so node shutdown and undeploy cannot disagree. Rejected: reading the release spec, which
+    /// does not list applications deployed through the API.
+    async fn declared_stop_limit(&self, ctx: &RequestContext, name: &str) -> Option<Duration> {
+        self.application_manager.declared_shutdown_timeout(ctx, name).await
+    }
+
+    /// Appends the running applications the plan does not contain, newest first, each with the
+    /// limit it declared (if any), in the tenant that registered it.
     async fn add_unlisted_applications(&self, plan: &mut Vec<PlannedStop>) {
         for (tenant_id, name) in self.application_manager.running_application_keys().await {
             if plan.iter().any(|planned| planned.ctx.tenant_id == tenant_id && planned.name == name) {
                 continue;
             }
-            plan.push(PlannedStop {
-                // tenant-source: the tenant the application registered under; an application id
-                // is a namespace (`application_service/context.rs`), so the name is the
-                // namespace. Shutdown serves no request.
-                ctx: RequestContext::new_without_auth(tenant_id, name.clone()),
-                name,
-                own_limit: None,
-            });
+            // tenant-source: the tenant the application registered under; an application id
+            // is a namespace (`application_service/context.rs`), so the name is the
+            // namespace. Shutdown serves no request.
+            let ctx = RequestContext::new_without_auth(tenant_id, name.clone());
+            let own_limit = self.declared_stop_limit(&ctx, &name).await;
+            plan.push(PlannedStop { ctx, name, own_limit });
         }
     }
 
@@ -777,7 +819,7 @@ impl Node {
                 let ctx = service_locator_trait
                     .request_context_for_system_operations()
                     .await;
-                match list_registered_nodes(node_registry.as_ref(), &ctx).await {
+                match list_all_nodes(node_registry.as_ref(), &ctx, None).await {
                     Ok(nodes) => nodes.len(),
                     Err(_) => 0,
                 }
@@ -799,6 +841,14 @@ impl Node {
 mod tests {
     use super::*;
     use plexspaces_actor::test_metrics::{counter_sum, counter_totals_async};
+
+    #[test]
+    fn pool_holders_wait_leaves_the_force_stop_reserve_and_never_underflows() {
+        let reserve = POOL_FORCE_STOP_RESERVE;
+        assert_eq!(pool_holder_wait(Duration::from_secs(30)), Duration::from_secs(30) - reserve);
+        assert_eq!(pool_holder_wait(reserve), Duration::ZERO);
+        assert_eq!(pool_holder_wait(Duration::ZERO), Duration::ZERO);
+    }
 
     fn stage_timeouts(stage: Stage, deadline_after: Duration, work_takes: Option<Duration>) -> u64 {
         let totals = counter_totals_async(async move {
@@ -868,6 +918,8 @@ mod tests {
             plexspaces_application::ApplicationSettings {
                 dependencies: &self.dependencies,
                 start_timeout: None,
+                shutdown_timeout: None,
+                restart_policy: None,
             }
         }
         async fn start(
@@ -876,7 +928,7 @@ mod tests {
         ) -> Result<(), ApplicationError> {
             Ok(())
         }
-        async fn stop(&mut self) -> Result<(), ApplicationError> {
+        async fn stop(&mut self, _limit: Duration) -> Result<(), ApplicationError> {
             Ok(())
         }
         fn as_any(&self) -> &dyn std::any::Any {

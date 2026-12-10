@@ -28,7 +28,60 @@ use plexspaces_common::RequestContext;
 use plexspaces_proto::common::v1::Message;
 use std::sync::Arc;
 
-use crate::{ActorId, ActorRef, MessageSender};
+use crate::{ActorId, SpawnedActorRef, MessageSender};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Send errors
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Why [`ActorService::send`] failed.
+///
+/// A sender that acts on the answer (the reminder dispatcher retires a reminder whose actor is
+/// gone, and retries an unreachable one) needs the kind, not a rendered text.
+#[derive(Debug, thiserror::Error)]
+pub enum ActorSendError {
+    /// The target actor does not exist in the caller's scope.
+    #[error("{0}")]
+    NotFound(String),
+
+    /// The target or the route to it is temporarily unreachable; a retry can succeed.
+    #[error("{0}")]
+    Unavailable(String),
+
+    /// Any other failure.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl ActorSendError {
+    /// The proto code of the failure.
+    pub fn code(&self) -> plexspaces_proto::actor::v1::ActorSendErrorCode {
+        use plexspaces_proto::actor::v1::ActorSendErrorCode;
+        match self {
+            Self::NotFound(_) => ActorSendErrorCode::ActorSendErrorCodeNotFound,
+            Self::Unavailable(_) => ActorSendErrorCode::ActorSendErrorCodeUnavailable,
+            Self::Failed(_) => ActorSendErrorCode::ActorSendErrorCodeFailed,
+        }
+    }
+}
+
+impl From<String> for ActorSendError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for ActorSendError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_string())
+    }
+}
+
+impl From<Box<dyn std::error::Error + Send + Sync>> for ActorSendError {
+    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ActorService trait
@@ -53,7 +106,7 @@ pub trait ActorService: Send + Sync {
         ctx: &RequestContext,
         actor_id: &str,
         message: Message,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Result<String, ActorSendError>;
 
     /// Send a message to an actor and wait for a reply.
     async fn send_and_wait(
@@ -68,12 +121,12 @@ pub trait ActorService: Send + Sync {
 
     /// Spawn a new actor (local or remote).
     ///
-    /// Returns a lightweight [`ActorRef`] for the spawned actor.
+    /// Returns a lightweight [`SpawnedActorRef`] for the spawned actor.
     async fn spawn_actor(
         &self,
         ctx: &RequestContext,
         spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
-    ) -> Result<ActorRef, Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Result<SpawnedActorRef, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Create a ShardGroup (data-parallel worker pool).
     async fn create_shard_group(
@@ -205,24 +258,26 @@ pub trait ActorService: Send + Sync {
         Err("demonitor_actor is not implemented".into())
     }
 
-    /// Register a link toward `linked_actor_id`.
-    async fn link_actor(
+    /// Ask the node that hosts `actor_id` to record its half of a link to `linked_actor_id`
+    /// (the internal `PeerLinkActor` call).
+    async fn peer_link_actor(
         &self,
         _ctx: &RequestContext,
         _actor_id: &str,
         _linked_actor_id: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Err("link_actor is not implemented".into())
+        Err("peer_link_actor is not implemented".into())
     }
 
-    /// Remove a link toward `linked_actor_id`.
-    async fn unlink_actor(
+    /// Ask the node that hosts `actor_id` to remove its half of a link to `linked_actor_id`
+    /// (the internal `PeerUnlinkActor` call).
+    async fn peer_unlink_actor(
         &self,
         _ctx: &RequestContext,
         _actor_id: &str,
         _linked_actor_id: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Err("unlink_actor is not implemented".into())
+        Err("peer_unlink_actor is not implemented".into())
     }
 
     /// Remove all shard groups of the caller's tenant (from `ctx`) in the given namespace.
@@ -242,6 +297,47 @@ pub trait ActorService: Send + Sync {
 // ─────────────────────────────────────────────────────────────────────────────
 // ActorFactory trait
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Why an [`ActorFactory`] call failed.
+///
+/// A caller that acts on the answer (a deploy answers RESOURCE_EXHAUSTED for a cap, a supervisor
+/// start fails a child with a fixed reason) needs the kind, not a rendered text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ActorFactoryError {
+    /// No behavior class of this name is registered in the caller's scope; fix the spec or
+    /// register the class, a retry cannot succeed.
+    #[error("Behavior class '{0}' is not registered. Register it in the BehaviorRegistry first")]
+    ClassNotRegistered(String),
+
+    /// The tenant's actor cap refused a new actor; the text is a fixed constant.
+    #[error("{0}")]
+    LimitReached(&'static str),
+
+    /// The caller's tenant or namespace may not touch the actor or spec; the text names no
+    /// other tenant's data.
+    #[error("{0}")]
+    ScopeViolation(String),
+
+    /// The actor is not registered: a stop finds it already gone.
+    #[error("Actor not found: {0}")]
+    NotFound(String),
+
+    /// Any other failure (storage, mailbox, start); the text is for logs, not for callers.
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for ActorFactoryError {
+    fn from(text: String) -> Self {
+        Self::Other(text)
+    }
+}
+
+impl From<&str> for ActorFactoryError {
+    fn from(text: &str) -> Self {
+        Self::Other(text.to_string())
+    }
+}
 
 /// Trait for spawning and activating actors.
 ///
@@ -263,7 +359,7 @@ pub trait ActorFactory: Send + Sync {
         &self,
         ctx: &RequestContext,
         actor_id: &ActorId,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Result<(), ActorFactoryError>;
 
     /// Spawn a new actor locally.
     ///
@@ -273,12 +369,12 @@ pub trait ActorFactory: Send + Sync {
         ctx: &RequestContext,
         spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
         facets: Vec<Box<dyn plexspaces_facet::Facet>>,
-    ) -> Result<Arc<dyn MessageSender>, Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Result<Arc<dyn MessageSender>, ActorFactoryError>;
 
     /// Stop an actor.
     async fn stop_actor(
         &self,
         ctx: &RequestContext,
         actor_id: &ActorId,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Result<(), ActorFactoryError>;
 }

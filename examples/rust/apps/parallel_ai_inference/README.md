@@ -1,5 +1,7 @@
 # Parallel AI Inference (Rust WASM)
 
+> **Note:** worker pools (`pool_checkout`/`pool_checkin`) are not available on a node yet: the calls fail with "Elastic pool service not configured" and this example runs through its fallback (process-group broadcast and the tuple space). See the project tracker TODO "Elastic pool".
+
 Rust WASM port of the Python `parallel_ai_inference` example. It demonstrates the same four PlexSpaces parallelization primitives with the standard Rust deployable-app pattern and the same scaling-benchmark surface as the Python version:
 
 - `#[gen_server_actor(wasm)]`

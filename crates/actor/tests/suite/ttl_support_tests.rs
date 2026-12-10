@@ -159,7 +159,7 @@ async fn test_actor_ref_tell_with_ttl_message() {
                     behavior_kind: None,
                 },
             )
-            .await;
+            .await.unwrap();
     }
 
     // Create message with TTL

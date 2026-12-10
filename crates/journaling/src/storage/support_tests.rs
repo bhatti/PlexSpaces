@@ -50,25 +50,39 @@ fn request(offset: i32, limit: i32) -> PageRequest {
 }
 
 #[test]
-fn page_window_defaults_and_clamps_limit_and_offset() {
-    let w = PageWindow::from_request(&request(-5, 0));
-    assert_eq!((w.skip, w.size), (0, 50));
-    let w = PageWindow::from_request(&request(0, 7));
+fn page_window_defaults_and_clamps_the_limit() {
+    let w = PageWindow::from_request(&request(0, 0)).unwrap();
+    assert_eq!((w.skip, w.size), (0, plexspaces_common::DEFAULT_PAGE_SIZE as i64));
+    let w = PageWindow::from_request(&request(0, 7)).unwrap();
     assert_eq!(w.size, 7);
-    let w = PageWindow::from_request(&request(3, 5000));
-    assert_eq!((w.skip, w.size), (3, 1000));
+    let w = PageWindow::from_request(&request(3, 5000)).unwrap();
+    assert_eq!((w.skip, w.size), (3, plexspaces_common::MAX_PAGE_SIZE as i64));
+}
+
+#[test]
+fn page_window_rejects_a_negative_offset_or_limit() {
+    assert!(matches!(
+        PageWindow::from_request(&request(-5, 0)),
+        Err(JournalError::Configuration(m)) if m == "page offset must not be negative (got -5)"
+    ));
+    assert!(matches!(
+        PageWindow::from_request(&request(0, -1)),
+        Err(JournalError::Configuration(m)) if m == "page size must not be negative (got -1)"
+    ));
 }
 
 #[test]
 fn page_window_finish_reports_next_offset_and_has_next() {
     let events: Vec<ActorEvent> = (1..=5).map(|s| event(s, s as i64)).collect();
     // Backends fetch size + 1 rows after skipping `offset`.
-    let (page, resp) = PageWindow::from_request(&request(1, 2)).finish(events[1..4].to_vec());
+    let (page, resp) =
+        PageWindow::from_request(&request(1, 2)).unwrap().finish(events[1..4].to_vec());
     assert_eq!(page.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![2, 3]);
     assert!(resp.has_next);
     assert_eq!((resp.offset, resp.limit), (3, 2));
 
-    let (page, resp) = PageWindow::from_request(&request(3, 10)).finish(events[3..].to_vec());
+    let (page, resp) =
+        PageWindow::from_request(&request(3, 10)).unwrap().finish(events[3..].to_vec());
     assert_eq!(page.len(), 2);
     assert!(!resp.has_next);
     assert_eq!(resp.offset, 5);

@@ -127,6 +127,8 @@ runtime:
 
 `take` is atomic on every backend: concurrent takers never receive the same tuple.
 
+`write_batch` stores the whole batch or none on in-memory, SQL and Redis; DynamoDB applies 25-item chunks and is not atomic. `TupleSpaceProvider::write_batch` is a required method (no looping default).
+
 ## Usage Examples
 
 ### Basic Coordination
@@ -249,7 +251,7 @@ This crate depends on:
 ## Dependents
 
 This crate is used by:
-- `plexspaces_services`: the gRPC `TupleService` and the service locator's tuplespace factory
+- `plexspaces_services`: the gRPC `TupleSpaceServiceImpl` and the service locator's tuplespace factory
 - `plexspaces_actor`: `ActorContext::get_tuplespace()` resolves the actor's `(tenant, namespace)` space
 - `plexspaces_node`: builds the factory from `RuntimeConfig`
 

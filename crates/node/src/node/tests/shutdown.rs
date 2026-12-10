@@ -47,7 +47,7 @@ fn ctx(name: &str) -> RequestContext {
 enum Stop {
     /// Returns at once.
     Quick,
-    /// Never returns: only the limit given by the node ends it.
+    /// Ignores its limit and never finishes: the manager force-stops it at its limit.
     Hangs,
     /// Fails at once.
     Fails,
@@ -61,6 +61,8 @@ struct TestApp {
     stop: Stop,
     log: StopLog,
     dependencies: Vec<String>,
+    /// The stop limit the application declares at registration.
+    shutdown_timeout: Option<prost_types::Duration>,
 }
 
 #[async_trait]
@@ -73,6 +75,8 @@ impl Application for TestApp {
         plexspaces_application::ApplicationSettings {
             dependencies: &self.dependencies,
             start_timeout: None,
+            shutdown_timeout: self.shutdown_timeout.as_ref(),
+            restart_policy: None,
         }
     }
 
@@ -84,7 +88,7 @@ impl Application for TestApp {
         Ok(())
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    async fn stop(&mut self, _limit: Duration) -> Result<(), ApplicationError> {
         self.log.lock().unwrap().push(self.name.clone());
         match self.stop {
             Stop::Quick => Ok(()),
@@ -138,10 +142,13 @@ async fn node_running(apps: &[Listed], shutdown: Option<ShutdownConfig>) -> (Arc
             stop: app.stop,
             log: log.clone(),
             dependencies: Vec::new(),
+            shutdown_timeout: app.own_limit.map(|seconds| prost_types::Duration { seconds, nanos: 0 }),
         });
         node.application_manager().register(&ctx(app.name), instance).await.unwrap();
         node.application_manager().start(&ctx(app.name), app.name).await.unwrap();
     }
+    // The release lists the applications but states no limits: they come from what each
+    // application declared at registration.
     node.set_release_spec(ReleaseSpec {
         applications: apps
             .iter()
@@ -149,9 +156,6 @@ async fn node_running(apps: &[Listed], shutdown: Option<ShutdownConfig>) -> (Arc
                 name: app.name.to_string(),
                 tenant_id: TENANT.to_string(),
                 enabled: true,
-                shutdown_timeout: app
-                    .own_limit
-                    .map(|seconds| prost_types::Duration { seconds, nanos: 0 }),
                 ..Default::default()
             })
             .collect(),
@@ -194,6 +198,26 @@ async fn a_hung_application_is_abandoned_at_its_own_limit_and_the_next_one_still
     assert_eq!(state(&node, "head").await, Some(ApplicationState::ApplicationStateStopped));
     assert_eq!(state(&node, "tail").await, Some(ApplicationState::ApplicationStateStopped));
     assert_eq!(*log.lock().unwrap(), ["tail", "hung", "head"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_application_the_release_does_not_list_is_stopped_at_the_limit_it_declared() {
+    let (node, log) = node_running(&[], Some(limits(30, 25, 10))).await;
+    let deployed = Box::new(TestApp {
+        name: "deployed".to_string(),
+        stop: Stop::Hangs,
+        log: log.clone(),
+        dependencies: Vec::new(),
+        shutdown_timeout: Some(prost_types::Duration { seconds: 5, nanos: 0 }),
+    });
+    node.application_manager().register(&ctx("deployed"), deployed).await.unwrap();
+    node.application_manager().start(&ctx("deployed"), "deployed").await.unwrap();
+
+    let (elapsed, error) = timed_shutdown(&node).await;
+
+    assert_eq!(elapsed, secs(5), "its own 5 s, not the 25 s grace period");
+    assert!(error.contains("deployed"), "{error}");
+    assert_eq!(*log.lock().unwrap(), ["deployed"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -351,6 +375,7 @@ async fn start_unlisted(node: &Node, log: &StopLog, apps: &[(&str, Stop)]) {
             stop: *stop,
             log: log.clone(),
             dependencies: Vec::new(),
+            shutdown_timeout: None,
         });
         node.application_manager().register(&ctx(name), app).await.unwrap();
         node.application_manager().start(&ctx(name), name).await.unwrap();
@@ -402,6 +427,7 @@ async fn register_dependent(node: &Node, log: &StopLog, name: &str, dependencies
         stop: Stop::Quick,
         log: log.clone(),
         dependencies: dependencies.iter().map(|d| d.to_string()).collect(),
+        shutdown_timeout: None,
     });
     node.application_manager().register(&ctx(name), app).await.unwrap();
 }
@@ -464,7 +490,7 @@ impl Application for ProbeApp {
         Ok(())
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    async fn stop(&mut self, _limit: Duration) -> Result<(), ApplicationError> {
         let reporter = self.node.health_reporter.read().await.clone().expect("health reporter");
         let requested = format!("shutdown requested: {}", self.node.is_shutdown_requested().await);
         let health = format!("health: {:?}", reporter.overall_serving_status().await);
@@ -576,7 +602,8 @@ async fn cancelling_the_first_caller_neither_repeats_nor_cancels_the_sequence() 
     let started = Instant::now();
 
     let cancelled = tokio::time::timeout(secs(1), node.shutdown(secs(30))).await;
-    assert!(cancelled.is_err(), "the first caller was cancelled mid-sequence");
+    let _elapsed: tokio::time::error::Elapsed =
+        cancelled.expect_err("the first caller was cancelled mid-sequence");
     let second = node.shutdown(secs(30)).await.unwrap_err().to_string();
 
     assert_eq!(started.elapsed(), secs(5), "the sequence went on from where it was; it did not restart");
@@ -610,6 +637,19 @@ async fn the_configured_shutdown_timeout_is_the_normalized_global_bound() {
     ] {
         let (node, _) = node_running(&[], config).await;
         assert_eq!(node.configured_shutdown_timeout().await, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_configured_shutdown_grace_is_the_normalized_grace_period() {
+    for (config, expected) in [
+        (Some(limits(60, 40, 5)), secs(40)),
+        (Some(ShutdownConfig::default()), secs(25)),
+        (None, secs(25)),
+        (Some(limits(10, 20, 5)), secs(25)),
+    ] {
+        let (node, _) = node_running(&[], config).await;
+        assert_eq!(node.configured_shutdown_grace().await, expected);
     }
 }
 
@@ -865,6 +905,8 @@ impl Application for OwnerProbe {
         plexspaces_application::ApplicationSettings {
             dependencies: &[],
             start_timeout: None,
+            shutdown_timeout: None,
+            restart_policy: None,
         }
     }
 
@@ -876,7 +918,7 @@ impl Application for OwnerProbe {
         Ok(())
     }
 
-    async fn stop(&mut self) -> Result<(), ApplicationError> {
+    async fn stop(&mut self, _limit: Duration) -> Result<(), ApplicationError> {
         let id = self.execution_id.lock().unwrap().clone();
         let owner = self.storage.get_execution(&self.scope, &id).await.map(|e| e.node_id);
         *self.owner_when_stopped.lock().unwrap() = owner.ok();

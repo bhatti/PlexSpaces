@@ -43,10 +43,12 @@ the struct and every other module adds one concern to it as an `impl Node` block
 | `src/node/shutdown.rs` | Graceful shutdown stages, run once per node; unregisters only the local node, never the peers sharing the registry |
 | `src/node/shutdown_budget.rs` | `ShutdownBudget`: the deadlines of one shutdown (global, grace, drain), and the startup warnings for risky limits |
 | `src/node/in_flight_layer.rs` | One layer around the final gRPC + HTTP router that counts the requests being handled (a request is counted while its handler runs, so streams are not); the shutdown drain waits for the count and readiness reads it as the queue depth |
+| `src/http_serve.rs` | The node's accept loop (hyper-util): connection cap, TLS handshake and head deadlines, graceful drain; connection tasks are owned by the loop and aborted when it is dropped |
+| `src/node/tls_reload.rs` | Reloads the inbound TLS certificate, key and CRLs when their files change (`plexspaces_inbound_tls_reload_total`) |
 | `src/node/traits.rs` | `ApplicationNode` and `Service` implementations for `Node` |
 | `src/node/tests/` | Unit tests, grouped by concern (`support.rs` holds shared helpers) |
 | `src/namespace_gate.rs` | Guard tests (test builds only): where every gRPC method authorizes its namespace, checked against the parsed sources (`syn`) and the proto descriptor set; see [Security](../../docs/security.md) "Namespace authorization guard" |
-| `src/test_sources.rs` | Source-tree helpers shared by the guard tests (test builds only): one definition of how the guards walk and read the `crates/` source tree |
+| `src/route_tables.rs` | Guard tests (test builds only): the dashboard route table against its live router, the gateway's default deny and the source tree (the blob table is checked against its live router in `src/blob_http_router.rs`); the source-tree helpers are `plexspaces_test_utils::source_scan` |
 | `src/http_routes/policy_gate.rs` | The HTTP route table: each route's gRPC counterpart and where its namespace is authorized (`HttpNs`) |
 
 Other modules in `src/` (`node_builder`, `grpc_auth`, `http_gateway`, `http_routes/`, `health/`,
@@ -115,14 +117,15 @@ let report = tracker.finalize();
 All gRPC services are implemented in the `plexspaces-services` crate:
 
 - **ActorService**: Remote actor communication (`plexspaces-services::actor_service`)
-- **ApplicationService**: Application deployment and management (`plexspaces-services::application_service`)
+- **ApplicationDeployService**: Admin-only `DeployApplication`, the one method with a module-sized decode limit besides `WasmRuntimeService` (`plexspaces-services::application_service`)
+- **ApplicationService**: Application undeploy, status and listing, standard 5 MiB limit (`plexspaces-services::application_service`)
 - **HealthService**: Health checks for Kubernetes probes (`plexspaces-actor::health_service`); the node adds `StandardHealthServiceImpl` (`grpc.health.v1`), whose whole-node status comes from `PlexSpacesHealthReporter::overall_serving_status()`. `Check` and `Watch` understand the service names `liveness`, `readiness` and `startup` besides the empty whole-node name (`HealthSnapshot::status_of`; the shipped probes use them). `Check` counts as a probe in `plexspaces_node_{liveness,readiness}_checks_total` (`source="probe"`; `liveness` and `readiness` count one of their kind, the empty name both, `startup` none). `Watch` is push-based: it follows `PlexSpacesHealthReporter::subscribe()`, sends the current status first and then only changes, ends after a final `NOT_SERVING` when the node shuts down, drops a watcher that does not read within 30 s, and counts nothing. `Node::start` registers every readiness checker first and then runs the reporter's evaluator (`run_evaluator()`, `source="background"`) as the `health_evaluator` task (registration does not wake it), and `shutdown` stops it after the final `NOT_SERVING` is published (see [metrics](../../docs/metrics.md), [security](../../docs/security.md))
 - **SystemService**: System information and statistics (`plexspaces-services::system_service`). `Shutdown` starts the node's single-flight shutdown in the background through `Node`'s implementation of `plexspaces_service_traits::NodeShutdown` and answers `accepted` at once ([Detailed design](../../docs/detailed-design.md#in-flight-requests-and-the-drain))
 - **TupleSpaceService**: Distributed TupleSpace operations (`plexspaces-services::tuple_service`)
 - **BlobService**: Blob storage operations (`plexspaces-services::blob_service`)
 - **WorkflowService**: Workflow orchestration (`plexspaces-services::workflow_service`)
 - **MetricsService**: Metrics collection and export (`plexspaces-services::metrics_service`)
-- **FirecrackerService**: Firecracker VM management (`plexspaces-services::firecracker_service`) - Optional
+- **FirecrackerService**: Firecracker VM management (`plexspaces-services::firecracker_service`); not built or registered by the node
 
 **Note**: Services are accessed via `ServiceLocator` and don't depend directly on `Node`. This design eliminates circular dependencies and enables better testability. See [Services Crate README](../services/README.md) for details.
 
@@ -137,13 +140,14 @@ With auth enabled, `grpc_auth` guards every gRPC and gRPC-Web service:
 - **Revocation fails closed**: an API token (`jti`) whose revocation status cannot be determined (lookup error, or no revocation list because the user database was down at startup) is refused with `503`/`UNAVAILABLE`. Lookups go through `RevocationCachingTokenRepository` (5 s TTL, bounded, injected clock).
 - **Policy classes** are tested with both denials and intended ALLOWs for member, tenant admin, internal and delegated node callers; the table is checked against a started node (`every_classified_method_exists_on_the_real_server`), not against generated source. `UpdateUser` and `RecordMetric` are `Member` (the handlers enforce owner-or-admin and per-tenant caps); `SetUserGrants` (roles, groups, allowed namespaces) is `TenantAdmin`; `GetOrCreateByEmail` is closed to all remote callers.
 - **Startup**: with auth on, `Node::start` requires a persistent JWT key and, when `cluster_seed_nodes` is non-empty, either outbound TLS (`PLEXSPACES_MTLS_*`; with TLS configured the connection manager dials `https://` whatever scheme the stored peer address has, and the startup log's `mtls_outbound` reports what the manager really uses) or `allow_insecure_node_transport: true` (development only; the node token then goes to `cluster_seed_nodes` only), and installs the node token source before any outbound call. A node without seed nodes is exempt from the TLS/opt-in rule (it never sends a node token; the interceptor stays fail-closed). With auth **off**, a node that listens on a non-loopback address refuses to start unless `allow_unauthenticated_public_bind` (or `PLEXSPACES_ALLOW_UNAUTHENTICATED_PUBLIC_BIND=1`) is set, in which case it logs a warning; a loopback bind is always allowed (`src/node/auth.rs`).
+- **Failed-auth limiter** (`failed_auth_limiter.rs`): one outermost layer counts bad-signature, bad-format and revoked tokens per client address (10 per 60 s, plus 100 per IPv6 /48; 10,000 networks, node-local; session-cookie failures are not counted, failed OIDC callbacks are) and answers an address at its limit with 429 / `ResourceExhausted` before the token is read; undecided requests are bounded to 64 in flight per IPv4 address or IPv6 /64, and a slot is released when the auth layer reports its decision (`AuthDecision` / `AuthDecisionSink`), not when the response ends; a request cancelled before its decision is not counted as a failure; loopback is exempt, `X-Forwarded-For` is read only from `runtime.security.trusted_proxies` (see [Security](../../docs/security.md#failed-auth-limiter)).
 - `grpc.health.v1.Health/Check` is open; `Watch` needs a token and is capped (64 per node, 8 per tenant).
-- **Stream lifetime**: every authenticated streaming response (`STREAMING_RESPONSE_METHODS`) is wrapped by `grpc_stream_expiry` so a stream ends with `UNAUTHENTICATED` at the `exp` of the token that opened it (timer per stream, time from the injected `Clock` held in `GrpcAuthState`; a huge `exp` is capped at 30 years instead of overflowing). Unary responses are not wrapped, but any call with an already-expired credential is refused.
+- **Stream lifetime**: every authenticated streaming response (`STREAMING_METHODS`) is wrapped by `grpc_stream_expiry` so a stream ends with `UNAUTHENTICATED` at the `exp` of the token that opened it (timer per stream, time from the injected `Clock` held in `GrpcAuthState`; a huge `exp` is capped at 30 years instead of overflowing). Unary responses are not wrapped, but any call with an already-expired credential is refused.
 - **Namespace grant**: after the `x-namespace` syntax check, a user whose token does not reach the header namespace is refused with `PermissionDenied` (metric reason `namespace_denied`; the message never lists the grant), and the layer stamps `x-allowed-namespaces` from the claims; a `delegated` node call is stamped `*` after any forged value is removed, an `internal` call carries none. The HTTP middleware (`check_request_namespaces`, also run by the blob router) does the same for the `x-namespace` header and the `/api/v1/actors/{namespace}/{type}` path with 403; the actor ask/tell/stop routes refuse a decoded path segment containing `/` (400) and derive the stop context with `derive_in_namespace`; the HTTP-to-gRPC bridges forward the verified identity and namespace with `forward_identity` (see [Security](../../docs/security.md#namespace-authorization)).
 - **Identity headers**: an `internal` node call's `x-namespace` is validated like every other caller's, and a delegated call's `x-user-id` must be a single printable-ASCII value of at most 256 bytes.
 - **HTTP**: `GET /metrics` needs a bearer token with auth on and returns only the caller's tenant series; `GET /api/v1/nodes` and the `/api/v1/admin/tracing/*` routes are closed to user tokens (same as their `SystemOnly` gRPC methods), and `GET /api/v1/auth/users` and `/tenants` need a tenant admin (same as `ListUsers` and `ListTenants`); one gate, `http_routes::policy_gate`, applies each gRPC policy row to its HTTP route. The `Authorization` header is capped at 8 KB on both surfaces.
-- **CORS**: `runtime.grpc.cors_allowed_origins` in the release config lists the browser origins allowed to call the HTTP routes and gRPC-Web; empty (default) means same-origin only. Each entry must be `http(s)://host[:port]` with no path or trailing slash (`null` is refused); `*` may not be mixed with other entries; `x-namespace` and `x-accept-content-transfer-encoding` are allowed request headers.
-- **Public HTTP routes** are default deny: only the `(method, pattern)` entries of `PUBLIC_ROUTES` (`http_gateway.rs`: the landing page, JWKS, `POST /api/v1/auth/logout`, the OIDC login and callback, the dashboard pages and assets, `/apps/*`) skip authentication, matched by the registered pattern exactly, never by prefix; the gateway has no `/health` or `/ready` route. `/apps/*` responses are sandboxed (`Content-Security-Policy: sandbox allow-scripts`).
+- **CORS**: `runtime.grpc.cors_allowed_origins` in the release config lists the browser origins allowed to call the HTTP routes and gRPC-Web; empty (default) means same-origin only. The same list is checked against `Origin` on the WebSocket upgrade (`/ws`): no `Origin` is allowed, an `Origin` equal to the request `Host` is allowed, anything else is a 403. Each entry must be `http(s)://host[:port]` with no path or trailing slash (`null` is refused); `*` may not be mixed with other entries; `x-namespace` and `x-accept-content-transfer-encoding` are allowed request headers.
+- **Public HTTP routes** are default deny: only the `Public` rows of the route tables (`NODE_PUBLIC_ROUTES` in `http_gateway.rs`: JWKS, `POST /api/v1/auth/logout`, the OIDC login and callback, `/apps/*`; and the dashboard's `DASHBOARD_HTTP_ROUTES`: the landing page, pages and assets) skip authentication, matched by the registered pattern exactly, never by prefix; the gateway has no `/health` or `/ready` route. `/apps/*` responses are sandboxed (`Content-Security-Policy: sandbox allow-scripts`).
 - **Policy**: `GetNodeCapacity`/`ListNodeCapacities` are `SystemOnly` + `Internal` and `MetricsService.GetMetrics` is `SystemOnly` + `InternalOrDelegated`, matching the proofs their handlers require.
 
 Details and the trust-model tables: [Security](../../docs/security.md#grpc-authentication-nodegrpc_auth).
@@ -154,14 +158,14 @@ Details and the trust-model tables: [Security](../../docs/security.md#grpc-authe
 
 ### Persisted WASM applications
 
-`wasm_apps_loader` reads `<wasm_apps_directory>/<tenant>/<application_id>/{app.wasm, application-spec.toml}` on startup and registers each application under its tenant directory (a spec naming a different `tenant_id` is rejected; invalid names and symlinks are skipped) and then starts all of them in one dependency-ordered batch (`dependencies = [...]` and `start_timeout_seconds` in `app-config.toml`; directory order does not matter). Each dependency group starts or rolls back on its own: an application that fails to register, a cycle or a missing dependency takes out only its group. The run returns a per-application `LoaderReport`, counts outcomes in `plexspaces_node_wasm_apps_loader_apps_total`, and makes the node report degraded health (non-critical readiness checker `wasm-apps-loader`) while applications are not running; a second run starts what is registered and not running. See [Application dependencies](../../docs/detailed-design.md#application-dependencies). Only the tenant layout is read: an application directly under `<wasm_apps_directory>/<application_id>/` is not loaded and not migrated, so keep it in its tenant directory or redeploy it. The HTTP deploy route (`http_routes/deploy_routes.rs`) authenticates before reading the upload, validates the id with `plexspaces_common::validate_application_id`, answers `400` for an `app-config.toml` that does not parse, and keeps static files under the tenant's application directory. See [Security: Persisted Applications](../../docs/security.md#persisted-applications).
+`wasm_apps_loader` reads `<wasm_apps_directory>/<tenant>/<application_id>/{app.wasm, application-spec.toml}` on startup and registers each application under its tenant directory (a spec naming a different `tenant_id` is rejected; invalid names and symlinks are skipped) and then starts all of them in one dependency-ordered batch (`dependencies = [...]` and `start_timeout_seconds` in `app-config.toml`; directory order does not matter). Each dependency group starts or rolls back on its own: an application that fails to register, a cycle or a missing dependency takes out only its group. The run returns a per-application `LoaderReport`, counts outcomes in `plexspaces_node_wasm_apps_loader_apps_total`, and makes the node report degraded health (non-critical readiness checker `wasm-apps-loader`) while applications are not running; a second run starts what is registered and not running. See [Application dependencies](../../docs/detailed-design.md#application-dependencies). Only the tenant layout is read: an application directly under `<wasm_apps_directory>/<application_id>/` is not loaded and not migrated, so keep it in its tenant directory or redeploy it. The HTTP deploy route (`http_routes/deploy_routes.rs`) authenticates before reading the upload, validates the id with `plexspaces_common::validate_application_id`, answers `400` for an `app-config.toml` that does not parse, and keeps static files under the tenant's application directory. See [Security: Persisted Applications](../../docs/security.md#persisted-applications). The `allowed_namespaces` key (extra namespaces of the application's own tenant its code may message and spawn in; explicit names, no `*`) is read by the same parser from `app-config.toml` and from a release-YAML `applications:` entry; an operator-owned spec may name any namespace of its tenant, an API deploy only those the deployer's grant covers ([Security](../../docs/security.md#namespaces-confine-api-callers-and-deployed-code)). The apps-directory loader registers through `ApplicationServiceImpl::register_wasm_deployment(tenant, request)`, the typed operator path; the `DeployApplication` RPC (service `ApplicationDeployService`) requires the auth-layer marker.
 
 ### Application Management
 
 Erlang/OTP-style application lifecycle. The node holds an `ApplicationManager`
 (`plexspaces_application`; `register`, `start`, `stop`, `start_many`, all taking the caller's
 `RequestContext`); it is reached through `node.service_locator().application_manager()` for
-state and listing, and driven by the `ApplicationService` gRPC API, the CLI and the release's
+state and listing, and driven by the `ApplicationDeployService` and `ApplicationService` gRPC APIs, the CLI and the release's
 `auto_start` list.
 
 ### WASM Application Deployment
@@ -184,6 +188,13 @@ follows the stale one in the sorted ring of live node ids.
   (namespace) sharing the registry, so N clusters still produce one miss per stale node per
   interval. The entries are paged with a keyset cursor (1000 per page): no truncation and no
   full registry in memory. The ring is only built when a stale peer exists.
+- **Startup sweep.** At every start (no setting), after the node registered itself and before
+  it serves, the thin rows whose owner is this node, empty or gone (no live row with a heartbeat
+  within max(3 heartbeat intervals, 30 s), on two looks one interval apart) are removed and
+  their objects marked dead (see
+  [Security](../../docs/security.md#thin-node-registration)).
+- **Session caps.** `max_thin_sessions_per_tenant` (default 256) and `max_thin_sessions`
+  (default 4096) bound the concurrent `/ws` sessions; an upgrade over a cap gets 429 or 503.
 - **Electable** means HEALTHY (DEAD and DEGRADED nodes are not), a last heartbeat younger than
   1.5 intervals (so a node that just died leaves the ring after about 1.5 intervals, not 3),
   not a thin node, not an `_unknown_` placeholder, not stale. The scanning node is always
@@ -195,8 +206,9 @@ follows the stale one in the sorted ring of live node ids.
   election with one `ManualClock`. A heartbeat is stale when strictly older than 3 intervals
   and electable while strictly younger than 1.5 intervals, at the whole-second resolution of
   the stored heartbeat.
-- **Thin nodes** register a `ws://` address and run no scan; that prefix is the only marker
-  (a typed node kind in the registration is a later proto field).
+- **Thin nodes** have a `thin:` id and run no scan; the id is the only marker (the stored
+  `ws://` address is never read to decide it). Their rows carry `owner_node_id`, and a node
+  removes the rows it or a dead node owned once at start.
 - **Recording scope.** The miss is counted on the stale row itself (its own tenant and
   namespace); a node of a named cluster lives in the cluster's namespace.
 - **Idempotent recording.** The miss is recorded with the heartbeat the scanner observed and
@@ -441,7 +453,7 @@ The WS transport layer includes several performance and reliability improvements
 | **Frame size limits** | 256 KiB per frame, 1 MiB total message — prevents OOM from malicious clients |
 | **Stale session reaper** | Background task (every 60 s) removes sessions with no heartbeat for `3 × heartbeat_interval`; updates active-session gauge |
 | **Sysinfo caching** | `CachedSysinfo` with 2 s TTL shared across all WS connections — replaces per-ping `System::new_all()` (~50–200 ms each) |
-| **Enqueue-time encoding** | Proto encoding moved from the writer task to caller threads — parallelizes encoding across worker threads |
+| **Enqueue-time encoding** | Proto encoding runs on the caller threads, not the writer task — parallelizes encoding across worker threads |
 | **Token cutoff** | With authentication on, a session ends with close code 1008 at its token's `exp` (`token expired`) and, for a token with a `jti`, when a recheck every 60 s finds it revoked (`token revoked`); see [Security](../../docs/security.md) |
 
 ## Admin HTTP Endpoints

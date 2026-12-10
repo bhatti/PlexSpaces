@@ -231,18 +231,25 @@ mod tests {
     #[test]
     fn a_negative_page_size_is_rejected() {
         let error = DiscoverQuery::from_request(&request(-1)).unwrap_err();
-        assert!(error.0.contains("page_size"), "{error}");
-        assert!(DiscoverQuery::from_request(&request(i32::MIN)).is_err());
+        assert!(error.0.contains("page size must not be negative"), "{error}");
+        assert_eq!(
+            DiscoverQuery::from_request(&request(i32::MIN)).unwrap_err().0,
+            "page size must not be negative (got -2147483648)"
+        );
     }
 
     #[test]
     fn sort_options_and_malformed_tokens_are_rejected() {
         let sorted = DiscoverRequest { sort_by: "name".into(), ..Default::default() };
-        assert!(DiscoverQuery::from_request(&sorted).is_err());
+        let unsorted = "sort_by and descending are not supported: results are ordered by registry key";
+        assert_eq!(DiscoverQuery::from_request(&sorted).unwrap_err().0, unsorted);
         let descending = DiscoverRequest { descending: true, ..Default::default() };
-        assert!(DiscoverQuery::from_request(&descending).is_err());
+        assert_eq!(DiscoverQuery::from_request(&descending).unwrap_err().0, unsorted);
         let bad_token = DiscoverRequest { page_token: "garbage".into(), ..Default::default() };
-        assert!(DiscoverQuery::from_request(&bad_token).is_err());
+        assert_eq!(
+            DiscoverQuery::from_request(&bad_token).unwrap_err().0,
+            "invalid page token: unknown version"
+        );
     }
 
     #[test]

@@ -42,10 +42,10 @@ package plexspaces.outbox.v1;
 import "buf/validate/validate.proto";
 import "google/api/field_behavior.proto";
 import "plexspaces/v1/channel/channel.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/outbox;plexspaces_outbox_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/outbox;plexspaces_outbox_v1";
 
 // Concurrency limiting strategy for the outbox relay.
 enum ConcurrencyStrategy {

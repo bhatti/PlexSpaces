@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Durable event log and replay-safe side effects for deployable WASM actors.
+// A guest sees only its own actor's log; it never touches the facet's journal or checkpoints.
+// Errors start with a stable prefix: not-configured, invalid-argument, limit-exceeded, conflict,
+// storage (side effects also: side-effect-failed, side-effect-diverged).
+
+interface host-durability {
+    use types.{payload, actor-error};
+
+    // One event of an append batch.
+    record journal-event {
+        event-type: string,
+        data: payload,
+    }
+
+    // Append an event; returns its sequence. While the actor is replaying this is a no-op that
+    // returns the last sequence.
+    journal-append: func(event-type: string, data: payload) -> result<u64, actor-error>;
+    // Append up to 100 events atomically; returns the last sequence (no-op while replaying).
+    journal-append-batch: func(events: list<journal-event>) -> result<u64, actor-error>;
+    // Events with sequence >= from-sequence, at most limit (capped by the host), as an encoded
+    // plexspaces.journaling.v1.JournalReadResponse.
+    journal-read: func(from-sequence: u64, limit: u32) -> result<payload, actor-error>;
+    // Sequence of the newest event, 0 when the log is empty.
+    journal-last-sequence: func() -> result<u64, actor-error>;
+    // Delete events up to and including through-sequence (always keeps the newest event);
+    // returns how many were deleted.
+    journal-compact: func(through-sequence: u64) -> result<u64, actor-error>;
+    // True while the actor's journal is being replayed after a crash, and while the instance is
+    // re-created after a message (appends are suppressed then).
+    is-replaying: func() -> bool;
+
+    // Two-phase side effect, steps identified by their order within the message. Returns the
+    // journaled result when replaying (an error "side-effect-failed: ..." if the journaled
+    // attempt failed) or none when the guest must run the effect and then record it.
+    side-effect-lookup: func(name: string) -> result<option<payload>, actor-error>;
+    // Journals the outcome of the effect the last lookup asked to run.
+    side-effect-record: func(name: string, outcome: payload) -> result<_, actor-error>;
+    // Journals that the effect failed; a replay reports the same failure.
+    side-effect-record-failure: func(name: string, message: string) -> result<_, actor-error>;
+}

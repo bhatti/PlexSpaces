@@ -6,7 +6,6 @@
 use super::test_helpers::{spawn_actor_helper, test_actor_id};
 use plexspaces_test_utils::test_db::TestDb;
 
-use plexspaces_actor::ServiceLocator;
 use plexspaces_node::NodeBuilder;
 use std::sync::Arc;
 
@@ -73,6 +72,9 @@ async fn test_05_facet_storage_access() {
     let actor_id = test_actor_id("test-actor", "local");
     let facets: Option<Arc<tokio::sync::RwLock<plexspaces_facet::FacetContainer>>> = node
         .service_locator()
+        .facet_manager()
+        .await
+        .expect("facet manager registered")
         .facet_container_for_actor(&super::test_helpers::helper_ctx(&actor_id), actor_id.as_str())
         .await;
     assert!(facets.is_none()); // No facets stored yet

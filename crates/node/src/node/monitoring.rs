@@ -40,9 +40,26 @@ impl Node {
             ActorRegistryError::Timeout => {
                 NodeError::InvalidArgument("ActorRegistry timeout".into())
             }
+            ActorRegistryError::ActorStopped => NodeError::NetworkError(e.to_string()),
             ActorRegistryError::DependencyUnavailable(m) => NodeError::InvalidArgument(m),
             ActorRegistryError::VisibilityDenied(m) => NodeError::InvalidArgument(m),
             ActorRegistryError::LinkMonitorDenied(m) => NodeError::InvalidArgument(m),
+            // No gRPC handler calls these node methods (they use the registry and map the denial
+            // to PERMISSION_DENIED), so a restricted caller never gets here: like its siblings.
+            denied @ ActorRegistryError::NamespaceNotAllowed => {
+                NodeError::InvalidArgument(denied.to_string())
+            }
+            unavailable @ ActorRegistryError::RemoteNodeUnavailable => {
+                NodeError::NetworkError(unavailable.to_string())
+            }
+            // Only link/monitor limits arrive here: registration (and so the actor quota) has no
+            // node-level method, and its refusal keeps RESOURCE_EXHAUSTED through the registry.
+            ActorRegistryError::InvalidOperation(text) | ActorRegistryError::LimitReached(text) => {
+                NodeError::InvalidArgument(text.to_string())
+            }
+            busy @ ActorRegistryError::OperationInProgress => {
+                NodeError::InvalidArgument(busy.to_string())
+            }
             ActorRegistryError::TooManyAsksInFlight => {
                 NodeError::DeliveryFailed("Too many asks in flight for the tenant".into())
             }
@@ -191,7 +208,7 @@ impl Node {
     ) -> Result<(), NodeError> {
         if actor_id == linked_actor_id {
             return Err(NodeError::InvalidArgument(
-                "Cannot link actor to itself".to_string(),
+                plexspaces_actor::actor_monitor::LinkError::SelfLink.to_string(),
             ));
         }
         let registry = self.actor_registry().await?;

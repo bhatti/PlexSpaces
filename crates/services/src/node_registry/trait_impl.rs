@@ -25,19 +25,30 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use plexspaces_actor::{NodeRegistryTrait, RequestContext, RequestContextExt};
+use plexspaces_common::is_thin_node_id;
 use plexspaces_proto::node::v1::{NodeCapacity, NodeRegistration};
 
-use super::ownership::{require_may_register, require_owner, CLUSTER_CAPABILITY};
+use super::ownership::{
+    context_owns_node, require_may_register, require_owner, CLUSTER_CAPABILITY,
+};
 use super::registry::NodeRegistry;
 
 #[async_trait]
 impl NodeRegistryTrait for NodeRegistry {
     async fn lookup_node(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         target: &str,
     ) -> Result<Option<NodeRegistration>, Box<dyn std::error::Error + Send + Sync>> {
-        self.lookup_node_impl(target).await
+        // Another tenant's thin node is not found, whether named by id or by its address (an
+        // address-form target resolves to the row, so the row's id is checked too).
+        if is_thin_node_id(target) && !context_owns_node(ctx, target) {
+            return Ok(None);
+        }
+        let found = self.lookup_node_impl(target).await?;
+        Ok(found.filter(|row| {
+            !is_thin_node_id(&row.node_id) || context_owns_node(ctx, &row.node_id)
+        }))
     }
 
     async fn register_node(

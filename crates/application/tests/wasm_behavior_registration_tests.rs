@@ -6,7 +6,8 @@
 use async_trait::async_trait;
 use plexspaces_test_utils::test_db::TestDb;
 use plexspaces_actor::{
-    Actor, BehaviorFactory, BehaviorRegistry, InitializableServiceLocator, Message, ServiceLocator,
+    Actor, BehaviorFactory, BehaviorRegistry, Message, RequestContext, RequestContextExt,
+    ServiceLocator,
 };
 use plexspaces_node::NodeBuilder;
 use std::sync::Arc;
@@ -44,20 +45,17 @@ async fn test_embedded_application_explicit_behavior_registration() {
     }
 
     // Register behavior explicitly (embedded app pattern - async-only)
-    let behavior_registry = BehaviorRegistry::new();
+    let scope = RequestContext::new_without_auth("tenant".to_string(), "ns".to_string());
+    let service_locator = node.service_locator();
+    let behavior_registry = service_locator.get_behavior_registry().await.unwrap();
     behavior_registry
-        .register_simple("worker", || {
+        .register_simple(&scope, "app", "worker", || {
             Box::pin(async move {
                 Ok(Box::new(TestWorker) as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
-
-    // Register with ServiceLocator
-    let service_locator = node.service_locator();
-    service_locator
-        .register_behavior_registry(Arc::new(behavior_registry))
-        .await;
+        .await
+        .unwrap();
 
     // Verify behavior is registered
     let registry_opt = service_locator.get_behavior_registry().await;
@@ -68,16 +66,16 @@ async fn test_embedded_application_explicit_behavior_registration() {
 
     let registry = registry_opt.unwrap();
     assert!(
-        registry.is_registered("worker").await,
+        registry.is_registered(&scope, "worker").await,
         "worker behavior should be registered"
     );
     assert!(
-        !registry.is_registered("unknown").await,
+        !registry.is_registered(&scope, "unknown").await,
         "unknown behavior should not be registered"
     );
 
     // Verify behavior can be created
-    let behavior_result = registry.create("worker", &[]).await;
+    let behavior_result = registry.create(&scope, "worker", &[]).await;
     assert!(
         behavior_result.is_ok(),
         "Should be able to create worker behavior"
@@ -110,37 +108,40 @@ async fn test_behavior_registry_arc_interior_mutability() {
 
     // Create registry and wrap in Arc
     let registry = Arc::new(BehaviorRegistry::new());
+    let scope = RequestContext::new_without_auth("tenant".to_string(), "ns".to_string());
 
     // Register behaviors using Arc (no mutable access needed, async-only)
     registry
-        .register_simple("actor1", || {
+        .register_simple(&scope, "app", "actor1", || {
             Box::pin(async move {
                 Ok(Box::new(TestActor) as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
+        .await
+        .unwrap();
 
     registry
-        .register_simple("actor2", || {
+        .register_simple(&scope, "app", "actor2", || {
             Box::pin(async move {
                 Ok(Box::new(TestActor) as Box<dyn plexspaces_actor::Actor>)
             })
         })
-        .await;
+        .await
+        .unwrap();
 
     // Verify behaviors are registered
-    assert!(registry.is_registered("actor1").await);
-    assert!(registry.is_registered("actor2").await);
+    assert!(registry.is_registered(&scope, "actor1").await);
+    assert!(registry.is_registered(&scope, "actor2").await);
 
     // Verify behaviors can be created
-    let behavior1_result = registry.create("actor1", &[]).await;
+    let behavior1_result = registry.create(&scope, "actor1", &[]).await;
     assert!(behavior1_result.is_ok());
 
-    let behavior2_result = registry.create("actor2", &[]).await;
+    let behavior2_result = registry.create(&scope, "actor2", &[]).await;
     assert!(behavior2_result.is_ok());
 
     // Verify registered_modules() works
-    let modules = registry.registered_modules().await;
+    let modules = registry.registered_modules(&scope).await;
     assert_eq!(modules.len(), 2);
     assert!(modules.contains(&"actor1".to_string()));
     assert!(modules.contains(&"actor2".to_string()));

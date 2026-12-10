@@ -23,9 +23,8 @@
 //! PlexSpaces crates (http-client, workflow, grpc-middleware, outbox, etc.).
 //!
 //! ## Architecture Context
-//! `RetryPolicy` is defined in `common.proto` and replaces 6 prior duplicate
-//! retry types. This module provides the Rust-side computation that all
-//! consumers share.
+//! `RetryPolicy` is defined in `common.proto`, the one retry type of every crate. This
+//! module provides the Rust-side computation that all consumers share.
 
 use plexspaces_proto::common::v1::RetryPolicy;
 use rand::Rng;

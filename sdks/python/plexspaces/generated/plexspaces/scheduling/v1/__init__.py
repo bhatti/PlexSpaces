@@ -39,6 +39,37 @@ class SchedulingStatus(betterproto.Enum):
     FAILED = 3
     """Scheduling failed (no matching node, invalid request, etc.)"""
 
+    CLAIMED = 4
+    """
+    A scheduler claimed the request and is processing it. The claim is one conditional write
+     in the state store, so two schedulers never process the same request; it lapses at
+     `claim_expires_at`.
+    """
+
+
+class SchedulingStoreError(betterproto.Enum):
+    """Why a scheduling state store operation failed."""
+
+    UNSPECIFIED = 0
+    NOT_FOUND = 1
+    """No request with this id in the caller's tenant and namespace."""
+
+    ALREADY_EXISTS = 2
+    """
+    A request with this id already exists in the caller's tenant and namespace.
+    """
+
+    SCOPE_MISMATCH = 3
+    """
+    The request names another tenant or namespace than the caller's context.
+    """
+
+    INVALID_REQUEST = 4
+    """The request is malformed (for example without requirements)."""
+
+    BACKEND = 5
+    """The backend failed (database or DynamoDB error)."""
+
 
 @dataclass(eq=False, repr=False)
 class SchedulingDecision(betterproto.Message):
@@ -102,6 +133,23 @@ class SchedulingRequest(betterproto.Message):
     Namespace for storage isolation (set from gRPC metadata when request is created)
      NOTE: This is NOT an API input field - namespace comes from request metadata.
      Stored here for tracking, isolation, and state store operations.
+    """
+
+    claimed_by: str = betterproto.string_field(15)
+    """
+    Scheduler that holds the claim while status is SCHEDULING_STATUS_CLAIMED.
+    """
+
+    claim_expires_at: datetime = betterproto.message_field(16)
+    """
+    When the claim lapses: a CLAIMED request past this time is claimable again (its scheduler
+     died before it finished).
+    """
+
+    attempts: int = betterproto.uint32_field(17)
+    """
+    Times a scheduler claimed this request and failed to finish it. At the configured maximum
+     the request ends FAILED instead of being claimed again (poison request).
     """
 
 

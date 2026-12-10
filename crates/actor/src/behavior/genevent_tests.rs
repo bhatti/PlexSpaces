@@ -178,7 +178,7 @@ mod tests {
 
         // Should fail because one handler fails
         let result = behavior.handle_message(&*ctx, msg_actual).await;
-        assert!(result.is_err());
+        assert!(matches!(result, Err(BehaviorError::ProcessingError(ref text)) if text == "Handler failed"));
 
         // First handler should have processed
         let events = log.lock().unwrap();

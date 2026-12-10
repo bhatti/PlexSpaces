@@ -56,6 +56,14 @@ pub enum NodeSelectionError {
 }
 
 impl NodeSelectionError {
+    /// Fixed text safe to show a tenant; the variant's own text may name nodes or capacities.
+    pub fn client_message(&self) -> &'static str {
+        match self {
+            NodeSelectionError::NoMatchingNode(_) => "no node matches the placement requirements",
+            NodeSelectionError::InvalidRequirements(_) => "the resource requirements are invalid",
+        }
+    }
+
     /// Return the proto error code for this error.
     pub fn code(&self) -> plexspaces_proto::node::v1::NodeSelectionErrorCode {
         use plexspaces_proto::node::v1::NodeSelectionErrorCode;
@@ -354,6 +362,23 @@ mod tests {
 
         let result = NodeSelector::select_node(&requirements, &capacities);
         assert!(matches!(result, Err(NodeSelectionError::NoMatchingNode(_))));
+    }
+
+    #[test]
+    fn a_selection_failure_names_no_node_and_no_capacity() {
+        // The text is stored on the tenant's request: it must not reveal the cluster.
+        let mut capacities = HashMap::new();
+        capacities.insert(
+            "secret-node-7".to_string(),
+            create_test_node_capacity("secret-node-7", 1.0, 512, 0.5, 256, HashMap::new()),
+        );
+        let requirements = create_test_requirements(2.0, 1024, HashMap::new());
+
+        let error = NodeSelector::select_node(&requirements, &capacities).unwrap_err();
+
+        let text = error.to_string();
+        assert!(!text.contains("secret-node-7"), "{text}");
+        assert!(!text.contains("512") && !text.contains("1024"), "{text}");
     }
 
     #[test]

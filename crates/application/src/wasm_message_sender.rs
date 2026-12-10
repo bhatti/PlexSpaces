@@ -3,10 +3,10 @@
 //
 // This file is part of PlexSpaces.
 
-//! WASM MessageSender implementation
+//! WASM GuestMessageSender implementation
 //!
 //! Bridges WASM host function calls to the actor framework.
-//! Implements [`plexspaces_wasm_runtime::MessageSender`] using:
+//! Implements [`plexspaces_wasm_runtime::GuestMessageSender`] using:
 //! - `ActorRegistry` for `tell` and `ask` so passivated virtual actors are reactivated (`tell`
 //!   uses the sender actor’s registered tenant/namespace as `RequestContext`)
 //! - ActorFactory for stop_actor with tenant isolation
@@ -19,7 +19,7 @@
 use async_trait::async_trait;
 use plexspaces_actor::ActorRegistryError;
 use plexspaces_actor::ActorService;
-use plexspaces_common::{canonical_node_address_key, dialable_node_address};
+use plexspaces_common::{canonical_node_address_key, dialable_node_address, AppGrant};
 use plexspaces_proto::actor::v1::{
     AllReduceShardGroupRequest, AllReduceShardGroupResponse, BarrierShardGroupRequest,
     BarrierShardGroupResponse, BroadcastShardGroupRequest, BroadcastShardGroupResponse,
@@ -34,7 +34,7 @@ use plexspaces_proto::application::v1::{
 };
 use plexspaces_proto::common::v1::Message;
 use plexspaces_proto::node::v1::NodeRegistration;
-use plexspaces_wasm_runtime::MessageSender;
+use plexspaces_wasm_runtime::GuestMessageSender;
 use std::sync::Arc;
 use tracing::{debug, instrument, trace, warn};
 
@@ -48,9 +48,69 @@ pub struct ActorServiceMessageSender {
     /// Tenant of the application this sender serves. Every host call of its actors runs in
     /// this tenant; the caller actor only contributes its namespace.
     tenant_id: String,
-    /// Monitor reference mapping: monitor_ref_u64 -> (target_id, monitor_ref_string).
-    /// Used to convert between WIT u64 refs and framework string refs.
-    monitor_refs: Arc<tokio::sync::RwLock<std::collections::HashMap<u64, (String, String)>>>,
+    /// What the application declared; its `allowed_namespaces` extend the calling actor's own
+    /// namespace in the context every host call runs under.
+    grant: AppGrant,
+    /// Monitor reference mapping: (watcher, monitor_ref_u64) -> (target_id, monitor_ref_string).
+    /// Used to convert between WIT u64 refs and framework string refs; keyed by the watcher
+    /// because the sender is shared by every actor of the application.
+    monitor_refs: Arc<tokio::sync::RwLock<std::collections::HashMap<(String, u64), (String, String)>>>,
+    /// Source of the u64 refs: a counter never repeats, unlike a hash of the string ref.
+    next_monitor_ref: std::sync::atomic::AtomicU64,
+}
+
+/// Turns the registry's ask outcome into the guest-facing payload or error text, logging
+/// either way. Owns the reply side of `ActorServiceMessageSender::ask`.
+fn ask_reply_payload<E: std::fmt::Display>(
+    outcome: Result<Message, E>,
+    request_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<Vec<u8>, String> {
+    match outcome {
+        Ok(reply) => {
+            debug!(
+                request_id = %request_id,
+                reply_id = %reply.id,
+                sender_id = %from,
+                recipient_id = %to,
+                reply_sender = %reply.sender_id,
+                reply_receiver = %reply.receiver_id,
+                reply_len = reply.payload.len(),
+                "WASM ask: reply received"
+            );
+            Ok(reply.payload)
+        }
+        Err(e) => {
+            warn!(
+                request_id = %request_id,
+                sender_id = %from,
+                recipient_id = %to,
+                error = %e,
+                "WASM ask: failed"
+            );
+            Err(format!("Ask failed: {}", e))
+        }
+    }
+}
+
+/// The error text a WASM guest sees for a failed tell: a full mailbox keeps its retry hint
+/// behind the `RESOURCE_EXHAUSTED` prefix guests match on.
+fn tell_failure_text(error: ActorRegistryError) -> String {
+    if let ActorRegistryError::MailboxFull { retry_after_ms, .. } = error {
+        return format!("RESOURCE_EXHAUSTED: mailbox full (retry_after_ms={retry_after_ms})");
+    }
+    error.to_string()
+}
+
+/// The error text a WASM guest sees for a failed `operation`: `"<operation> failed:
+/// <CodeName>: <message>"` for a `tonic::Status`, whose own Display would also print its
+/// details and metadata (internal wire data); any other error keeps its Display.
+fn operation_failure_text(operation: &str, error: &(dyn std::error::Error + 'static)) -> String {
+    match error.downcast_ref::<tonic::Status>() {
+        Some(status) => format!("{operation} failed: {:?}: {}", status.code(), status.message()),
+        None => format!("{operation} failed: {error}"),
+    }
 }
 
 impl ActorServiceMessageSender {
@@ -60,6 +120,7 @@ impl ActorServiceMessageSender {
     /// * `actor_service` - ActorService for routing messages
     /// * `service_locator` - ServiceLocator for accessing registry and other services
     /// * `tenant_id` - Tenant of the application whose actors use this sender
+    /// * `grant` - The application's declared grant (extra namespaces its actors may address)
     ///
     /// ## Returns
     /// New ActorServiceMessageSender instance
@@ -67,12 +128,15 @@ impl ActorServiceMessageSender {
         actor_service: Arc<dyn ActorService + Send + Sync>,
         service_locator: Arc<dyn plexspaces_actor::ServiceLocator>,
         tenant_id: String,
+        grant: AppGrant,
     ) -> Self {
         Self {
             actor_service,
             service_locator,
             tenant_id,
+            grant,
             monitor_refs: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            next_monitor_ref: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -100,44 +164,63 @@ impl ActorServiceMessageSender {
 
         let sender_id = ActorId::from_canonical(from)
             .map_err(|e| format!("Invalid canonical sender actor ID '{from}': {e}"))?;
-        // tenant-source: the deployed application's tenant and the calling actor's own namespace.
-        // Deployed code is not confined to a namespace grant (docs/security.md, "Namespaces
-        // confine API callers, not deployed code").
-        Ok(RequestContext::new_without_auth(
+        // The deployed-code context: the application's tenant, the calling actor's own namespace
+        // and the declared extras (docs/security.md, "Namespaces confine API callers and deployed
+        // code").
+        Ok(RequestContext::deployed_code(
             self.tenant_id.clone(),
             sender_id.namespace().to_string(),
+            &self.grant.allowed_namespaces,
         ))
     }
 
-    fn looks_like_node_address(target: &str) -> bool {
-        let trimmed = target.trim();
-        trimmed.starts_with("http://")
-            || trimmed.starts_with("https://")
-            || trimmed.contains(':')
-            || trimmed == "localhost"
+    /// Every registered node, mapped to the error text of a failed listing.
+    async fn all_registered_nodes(
+        registry: &dyn plexspaces_actor::NodeRegistryTrait,
+        ctx: &plexspaces_actor::RequestContext,
+    ) -> Result<Vec<NodeRegistration>, String> {
+        plexspaces_actor::list_all_nodes(registry, ctx, None)
+            .await
+            .map_err(|e| format!("NodeRegistry list failed: {}", e))
     }
 
-    fn matching_node_registration<'a>(
+    /// Resolves `target` for a call of `caller`.
+    ///
+    /// Decision: a tenant caller reaches only a registered full node, found by `lookup_node`
+    /// (cache and SWIM) by id or address; anything else is refused and never dialed, and no
+    /// cluster listing runs for it. Rejected: dialing any address-like string (a tenant could
+    /// probe the network). docs/security.md, "Thin node registration".
+    async fn resolve_node_endpoint(
+        &self,
+        caller: &plexspaces_actor::RequestContext,
         target: &str,
-        registrations: &'a [NodeRegistration],
-    ) -> Option<&'a NodeRegistration> {
-        let target_key = canonical_node_address_key(target);
-        registrations.iter().find(|registration| {
-            registration.node_id == target
-                || canonical_node_address_key(&registration.node_address) == target_key
-        })
-    }
+    ) -> Result<(String, String), String> {
+        use plexspaces_actor::RequestContextExt;
 
-    async fn resolve_node_endpoint(&self, target: &str) -> Result<(String, String), String> {
-        let ctx = self
-            .service_locator
-            .request_context_for_system_operations()
-            .await;
         let registry = self
             .service_locator
             .get_node_registry()
             .await
             .ok_or_else(|| "NodeRegistry not found in ServiceLocator".to_string())?;
+        if !caller.is_system_admin() {
+            return match registry
+                .lookup_node(caller, target)
+                .await
+                .map_err(|e| format!("NodeRegistry lookup failed: {}", e))?
+            {
+                Some(registration) if !plexspaces_common::is_thin_node_id(&registration.node_id) => {
+                    Ok((
+                        registration.node_id,
+                        Self::normalize_node_address(&registration.node_address),
+                    ))
+                }
+                _ => Err(format!("Node not found: {}", target)),
+            };
+        }
+        let ctx = self
+            .service_locator
+            .request_context_for_system_operations()
+            .await;
         if let Some(registration) = registry
             .lookup_node(&ctx, target)
             .await
@@ -149,18 +232,18 @@ impl ActorServiceMessageSender {
             ));
         }
 
-        let (registrations, _) = registry
-            .list_nodes(&ctx, None, 0, "")
-            .await
-            .map_err(|e| format!("NodeRegistry list failed: {}", e))?;
-        if let Some(registration) = Self::matching_node_registration(target, &registrations) {
-            return Ok((
-                registration.node_id.clone(),
-                Self::normalize_node_address(&registration.node_address),
-            ));
-        }
-
-        if Self::looks_like_node_address(target) {
+        // Decision: the full listing runs only for an address, the one thing the id lookup above
+        // cannot match; a miss on a plain name must not cost a cluster-wide read (docs/security.md).
+        if plexspaces_actor::looks_like_node_address(target) {
+            let registrations = Self::all_registered_nodes(registry.as_ref(), &ctx).await?;
+            if let Some(registration) =
+                plexspaces_actor::matching_node_registration(target, &registrations)
+            {
+                return Ok((
+                    registration.node_id.clone(),
+                    Self::normalize_node_address(&registration.node_address),
+                ));
+            }
             let normalized = Self::normalize_node_address(target);
             return Ok((normalized.clone(), normalized));
         }
@@ -168,7 +251,32 @@ impl ActorServiceMessageSender {
         Err(format!("Node not found: {}", target))
     }
 
-    async fn known_node_endpoints(&self) -> Result<Vec<(String, String)>, String> {
+    /// The endpoint of `target`; a tenant caller whose target does not resolve is refused, a
+    /// system caller falls back to the target as an address.
+    async fn resolve_or_refuse(
+        &self,
+        caller: &plexspaces_actor::RequestContext,
+        target: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        use plexspaces_actor::RequestContextExt;
+
+        match self.resolve_node_endpoint(caller, target).await {
+            Ok(found) => Ok(Some(found)),
+            Err(error) if !caller.is_system_admin() => Err(error),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The registered nodes a system caller may probe; a tenant caller gets none (no listing).
+    async fn known_node_endpoints(
+        &self,
+        caller: &plexspaces_actor::RequestContext,
+    ) -> Result<Vec<(String, String)>, String> {
+        use plexspaces_actor::RequestContextExt;
+
+        if !caller.is_system_admin() {
+            return Ok(Vec::new());
+        }
         let ctx = self
             .service_locator
             .request_context_for_system_operations()
@@ -178,10 +286,7 @@ impl ActorServiceMessageSender {
             .get_node_registry()
             .await
             .ok_or_else(|| "NodeRegistry not found in ServiceLocator".to_string())?;
-        let (registrations, _) = registry
-            .list_nodes(&ctx, None, 0, "")
-            .await
-            .map_err(|e| format!("NodeRegistry list failed: {}", e))?;
+        let registrations = Self::all_registered_nodes(registry.as_ref(), &ctx).await?;
         Ok(registrations
             .into_iter()
             .map(|registration| {
@@ -202,9 +307,13 @@ impl ActorServiceMessageSender {
         application_id: &str,
         connection_target: &str,
     ) -> Result<(ApplicationInfo, String, String), String> {
-        let channel = self
+        let clients = self
             .service_locator
-            .get_application_service_client(connection_target)
+            .get_clients_manager()
+            .await
+            .ok_or_else(|| "ClientsManager not initialized".to_string())?;
+        let channel = clients
+            .application_service_client(ctx, connection_target)
             .await
             .map_err(|e| e.to_string())?;
         let mut client = plexspaces_actor::grpc_client!(ApplicationServiceClient, channel);
@@ -239,7 +348,7 @@ impl ActorServiceMessageSender {
 }
 
 #[async_trait]
-impl MessageSender for ActorServiceMessageSender {
+impl GuestMessageSender for ActorServiceMessageSender {
     async fn send_message(
         &self,
         from: &str,
@@ -259,8 +368,7 @@ impl MessageSender for ActorServiceMessageSender {
             .actor_registry()
             .await
             .ok_or_else(|| "ActorRegistry not found in ServiceLocator".to_string())?;
-        let ctx = self
-            .request_context_from_sender_actor(from)?;
+        let ctx = self.request_context_from_sender_actor(from)?;
         // resolve_actor_id handles canonical, "type:name", and bare-type addressing.
         let to_id = registry.resolve_actor_id(&ctx, to).await?;
         let msg = Message {
@@ -271,15 +379,7 @@ impl MessageSender for ActorServiceMessageSender {
             message_type: message_type.to_string(),
             ..Default::default()
         };
-        registry
-            .tell(&ctx, &to_id, msg)
-            .await
-            .map_err(|e| match e {
-                ActorRegistryError::MailboxFull { retry_after_ms, .. } => {
-                    format!("RESOURCE_EXHAUSTED: mailbox full (retry_after_ms={retry_after_ms})")
-                }
-                other => other.to_string(),
-            })
+        registry.tell(&ctx, &to_id, msg).await.map_err(tell_failure_text)
     }
 
     async fn send_message_ex(
@@ -300,8 +400,7 @@ impl MessageSender for ActorServiceMessageSender {
             .actor_registry()
             .await
             .ok_or_else(|| "ActorRegistry not found in ServiceLocator".to_string())?;
-        let ctx = self
-            .request_context_from_sender_actor(from)?;
+        let ctx = self.request_context_from_sender_actor(from)?;
         let to_id = registry.resolve_actor_id(&ctx, to).await?;
         let msg = Message {
             id: ulid::Ulid::new().to_string(),
@@ -313,15 +412,7 @@ impl MessageSender for ActorServiceMessageSender {
             conflict_resolution,
             ..Default::default()
         };
-        registry
-            .tell(&ctx, &to_id, msg)
-            .await
-            .map_err(|e| match e {
-                ActorRegistryError::MailboxFull { retry_after_ms, .. } => {
-                    format!("RESOURCE_EXHAUSTED: mailbox full (retry_after_ms={retry_after_ms})")
-                }
-                other => other.to_string(),
-            })
+        registry.tell(&ctx, &to_id, msg).await.map_err(tell_failure_text)
     }
 
     #[instrument(skip(self, payload), fields(from = %from, to = %to, msg_type = %message_type))]
@@ -353,8 +444,7 @@ impl MessageSender for ActorServiceMessageSender {
 
         // Route through ActorRegistry::ask so virtual actors are reactivated if passivated.
         // The registry owns virtual actor activation — do NOT bypass it via actor_service.
-        let ctx = self
-            .request_context_from_sender_actor(from)?;
+        let ctx = self.request_context_from_sender_actor(from)?;
 
         use plexspaces_actor::ActorRegistry;
 
@@ -375,31 +465,7 @@ impl MessageSender for ActorServiceMessageSender {
             ..Default::default()
         };
 
-        match registry.ask(&ctx, &to_id, msg, timeout).await {
-            Ok(reply) => {
-                debug!(
-                    request_id = %request_id,
-                    reply_id = %reply.id,
-                    sender_id = %from,
-                    recipient_id = %to,
-                    reply_sender = %reply.sender_id,
-                    reply_receiver = %reply.receiver_id,
-                    reply_len = reply.payload.len(),
-                    "WASM ask: reply received"
-                );
-                Ok(reply.payload)
-            }
-            Err(e) => {
-                warn!(
-                    request_id = %request_id,
-                    sender_id = %from,
-                    recipient_id = %to,
-                    error = %e,
-                    "WASM ask: failed"
-                );
-                Err(format!("Ask failed: {}", e))
-            }
-        }
+        ask_reply_payload(registry.ask(&ctx, &to_id, msg, timeout).await, &request_id, from, to)
     }
 
     async fn spawn_actor(
@@ -411,8 +477,7 @@ impl MessageSender for ActorServiceMessageSender {
         actor_name: Option<String>,
     ) -> Result<String, String> {
         let actor_type = module_ref.to_string();
-        let ctx = self
-            .request_context_from_sender_actor(from)?;
+        let ctx = self.request_context_from_sender_actor(from)?;
         let args_map: std::collections::HashMap<String, String> = args.into_iter().collect();
         use plexspaces_proto::actor::v1::{ActorSpawnSpec, ActorVisibility};
         use plexspaces_proto::common::v1::ActorIdentity;
@@ -443,19 +508,23 @@ impl MessageSender for ActorServiceMessageSender {
 
     #[instrument(skip(self), fields(from = %from, actor_id = %actor_id))]
     async fn stop_actor(&self, from: &str, actor_id: &str, _timeout_ms: u64) -> Result<(), String> {
-        use plexspaces_actor::{ActorFactory, ActorId};
+        use plexspaces_actor::{ActorFactory, ActorId, RequestContextExt};
 
+        let ctx = self.request_context_from_sender_actor(from)?;
+
+        let actor_id_typed = ActorId::from_canonical(actor_id)
+            .map_err(|e| format!("Invalid canonical actor ID '{actor_id}': {e}"))?;
+        // Stopping stays in the own namespace (the grant covers sends only), decided before the
+        // factory looks the actor up, so any other namespace, a declared extra included, gets the
+        // one fixed message whether or not the actor exists.
+        if actor_id_typed.namespace() != ctx.namespace() {
+            return Err(plexspaces_common::NAMESPACE_NOT_ALLOWED_MESSAGE.to_string());
+        }
         let actor_factory: Arc<dyn ActorFactory> =
             self.service_locator
                 .get_actor_factory()
                 .await
                 .ok_or_else(|| "ActorFactory not found in ServiceLocator".to_string())?;
-
-        let ctx = self
-            .request_context_from_sender_actor(from)?;
-
-        let actor_id_typed = ActorId::from_canonical(actor_id)
-            .map_err(|e| format!("Invalid canonical actor ID '{actor_id}': {e}"))?;
         actor_factory
             .stop_actor(&ctx, &actor_id_typed)
             .await
@@ -484,8 +553,7 @@ impl MessageSender for ActorServiceMessageSender {
         let actor2_id = ActorId::from_canonical(linked_actor_id)
             .map_err(|e| format!("Invalid canonical linked actor ID '{linked_actor_id}': {e}"))?;
 
-        let ctx = self
-            .request_context_from_sender_actor(from)?;
+        let ctx = self.request_context_from_sender_actor(from)?;
 
         actor_registry
             .link(&ctx, &actor1_id, &actor2_id)
@@ -516,8 +584,7 @@ impl MessageSender for ActorServiceMessageSender {
         let actor2_id = ActorId::from_canonical(linked_actor_id)
             .map_err(|e| format!("Invalid canonical linked actor ID '{linked_actor_id}': {e}"))?;
 
-        let ctx = self
-            .request_context_from_sender_actor(from)?;
+        let ctx = self.request_context_from_sender_actor(from)?;
 
         actor_registry
             .unlink(&ctx, &actor1_id, &actor2_id)
@@ -537,8 +604,7 @@ impl MessageSender for ActorServiceMessageSender {
             .await
             .ok_or_else(|| "ActorRegistry not found in ServiceLocator".to_string())?;
 
-        let ctx = self
-            .request_context_from_sender_actor(from)?;
+        let ctx = self.request_context_from_sender_actor(from)?;
 
         let target_id = ActorId::from_canonical(actor_id)
             .map_err(|e| format!("Invalid canonical actor ID '{actor_id}': {e}"))?;
@@ -550,53 +616,30 @@ impl MessageSender for ActorServiceMessageSender {
             .await
             .map_err(|e| format!("Failed to monitor actor: {}", e))?;
 
-        // Convert monitor_ref (String) to u64 for WIT interface
-        // Use hash of string as u64 (not perfect but works for now)
-        let monitor_ref_u64 = monitor_ref
-            .as_bytes()
-            .iter()
-            .fold(0u64, |acc, &b| acc.wrapping_mul(31).wrapping_add(b as u64));
-
-        // Store mapping: monitor_ref_u64 -> (target_id, monitor_ref_string)
+        let monitor_ref_u64 = self
+            .next_monitor_ref
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             let mut monitor_refs = self.monitor_refs.write().await;
-            monitor_refs.insert(monitor_ref_u64, (actor_id.to_string(), monitor_ref));
+            monitor_refs.insert((from.to_string(), monitor_ref_u64), (actor_id.to_string(), monitor_ref));
         }
 
         Ok(monitor_ref_u64)
     }
 
-    async fn demonitor_actor(
-        &self,
-        from: &str,
-        actor_id: &str,
-        monitor_ref: u64,
-    ) -> Result<(), String> {
+    async fn demonitor_actor(&self, from: &str, monitor_ref: u64) -> Result<(), String> {
         use plexspaces_actor::ActorRegistry;
 
         use plexspaces_actor::ActorId;
 
-        // Look up the monitor_ref_string from our mapping
+        // Look up the monitored actor and the monitor_ref_string from our mapping
         let monitor_info = {
             let monitor_refs = self.monitor_refs.read().await;
-            monitor_refs.get(&monitor_ref).cloned()
+            monitor_refs.get(&(from.to_string(), monitor_ref)).cloned()
         };
 
-        if let Some((stored_target_id, monitor_ref_string)) = monitor_info {
-            // Verify the target_id matches
-            if stored_target_id != actor_id {
-                return Err(format!(
-                    "Monitor reference {} does not match target actor {}",
-                    monitor_ref, actor_id
-                ));
-            }
-
-            // Remove from mapping
-            {
-                let mut monitor_refs = self.monitor_refs.write().await;
-                monitor_refs.remove(&monitor_ref);
-            }
-
+        if let Some((actor_id, monitor_ref_string)) = monitor_info {
+            let actor_id = actor_id.as_str();
             let actor_registry: Arc<ActorRegistry> = self
                 .service_locator
                 .actor_registry()
@@ -615,10 +658,16 @@ impl MessageSender for ActorServiceMessageSender {
                 .await
                 .map_err(|e| format!("Failed to demonitor actor: {}", e))?;
 
+            // Dropped only once the peer cancelled it, so a failed call can be retried.
+            self.monitor_refs.write().await.remove(&(from.to_string(), monitor_ref));
             Ok(())
         } else {
             Err(format!("Monitor reference {} not found", monitor_ref))
         }
+    }
+
+    async fn forget_actor_monitors(&self, from: &str) {
+        self.monitor_refs.write().await.retain(|(watcher, _), _| watcher != from);
     }
 
     async fn create_shard_group(
@@ -629,7 +678,7 @@ impl MessageSender for ActorServiceMessageSender {
         self.actor_service
             .create_shard_group(ctx, req)
             .await
-            .map_err(|e| format!("CreateShardGroup failed: {}", e))
+            .map_err(|e| operation_failure_text("CreateShardGroup", e.as_ref()))
     }
 
     async fn bulk_update_shard_group(
@@ -640,7 +689,7 @@ impl MessageSender for ActorServiceMessageSender {
         self.actor_service
             .bulk_update_shard_group(ctx, req)
             .await
-            .map_err(|e| format!("BulkUpdateShardGroup failed: {}", e))
+            .map_err(|e| operation_failure_text("BulkUpdateShardGroup", e.as_ref()))
     }
 
     async fn map_shard_group(
@@ -651,7 +700,7 @@ impl MessageSender for ActorServiceMessageSender {
         self.actor_service
             .map_shard_group(ctx, req)
             .await
-            .map_err(|e| format!("MapShardGroup failed: {}", e))
+            .map_err(|e| operation_failure_text("MapShardGroup", e.as_ref()))
     }
 
     async fn scatter_gather(
@@ -662,7 +711,7 @@ impl MessageSender for ActorServiceMessageSender {
         self.actor_service
             .scatter_gather(ctx, req)
             .await
-            .map_err(|e| format!("ScatterGather failed: {}", e))
+            .map_err(|e| operation_failure_text("ScatterGather", e.as_ref()))
     }
 
     async fn broadcast_shard_group(
@@ -673,7 +722,7 @@ impl MessageSender for ActorServiceMessageSender {
         self.actor_service
             .broadcast_shard_group(ctx, req)
             .await
-            .map_err(|e| format!("BroadcastShardGroup failed: {}", e))
+            .map_err(|e| operation_failure_text("BroadcastShardGroup", e.as_ref()))
     }
 
     async fn reduce_shard_group(
@@ -684,7 +733,7 @@ impl MessageSender for ActorServiceMessageSender {
         self.actor_service
             .reduce_shard_group(ctx, req)
             .await
-            .map_err(|e| format!("ReduceShardGroup failed: {}", e))
+            .map_err(|e| operation_failure_text("ReduceShardGroup", e.as_ref()))
     }
 
     async fn all_reduce_shard_group(
@@ -695,7 +744,7 @@ impl MessageSender for ActorServiceMessageSender {
         self.actor_service
             .all_reduce_shard_group(ctx, req)
             .await
-            .map_err(|e| format!("AllReduceShardGroup failed: {}", e))
+            .map_err(|e| operation_failure_text("AllReduceShardGroup", e.as_ref()))
     }
 
     async fn barrier_shard_group(
@@ -706,7 +755,7 @@ impl MessageSender for ActorServiceMessageSender {
         self.actor_service
             .barrier_shard_group(ctx, req)
             .await
-            .map_err(|e| format!("BarrierShardGroup failed: {}", e))
+            .map_err(|e| operation_failure_text("BarrierShardGroup", e.as_ref()))
     }
 
     async fn spawn_actors(
@@ -717,7 +766,7 @@ impl MessageSender for ActorServiceMessageSender {
         self.actor_service
             .spawn_actors(ctx, req)
             .await
-            .map_err(|e| format!("SpawnActors failed: {}", e))
+            .map_err(|e| operation_failure_text("SpawnActors", e.as_ref()))
     }
 
     async fn merge_application_metrics(
@@ -746,59 +795,10 @@ impl MessageSender for ActorServiceMessageSender {
         application_id: &str,
         target_node: &str,
     ) -> Result<ApplicationMetrics, String> {
-        let local_node_id = self.local_node_id().await?;
-        let resolved = self.resolve_node_endpoint(target_node).await.ok();
-        let target_is_address = Self::looks_like_node_address(target_node);
-        let (resolved_node_id, resolved_node_address) = resolved.clone().unwrap_or_else(|| {
-            (
-                target_node.to_string(),
-                Self::normalize_node_address(target_node),
-            )
-        });
-
-        let extract_metrics = |info: ApplicationInfo| {
-            info.metrics
-                .ok_or_else(|| format!("Application '{}' metrics not found", application_id))
-        };
-
-        if resolved_node_id == local_node_id {
-            let manager = self
-                .service_locator
-                .application_manager()
-                .await
-                .ok_or_else(|| "ApplicationManager not found in ServiceLocator".to_string())?;
-            return manager
-                .get_application_metrics(ctx, application_id)
-                .await
-                .ok_or_else(|| format!("Application '{}' metrics not found", application_id));
-        }
-
-        if let Ok((info, response_node_id, _response_node_address)) = self
-            .fetch_remote_application_status(ctx, application_id, &resolved_node_address)
-            .await
-        {
-            if target_is_address || response_node_id == target_node {
-                return extract_metrics(info);
-            }
-        }
-
-        for (candidate_id, candidate_address) in self.known_node_endpoints().await? {
-            let result = self
-                .fetch_remote_application_status(ctx, application_id, &candidate_address)
-                .await;
-            if let Ok((info, response_node_id, response_node_address)) = result {
-                if target_is_address
-                    || response_node_id == target_node
-                    || candidate_id == target_node
-                    || canonical_node_address_key(&response_node_address)
-                        == canonical_node_address_key(target_node)
-                {
-                    return extract_metrics(info);
-                }
-            }
-        }
-
-        Err(format!("Node not found: {}", target_node))
+        // Locating (local, direct or by node scan) is the status lookup; metrics ride on the info.
+        let (info, _address) =
+            self.get_application_status(ctx, application_id, target_node).await?;
+        info.metrics.ok_or_else(|| format!("Application '{}' metrics not found", application_id))
     }
 
     async fn get_application_status(
@@ -808,8 +808,8 @@ impl MessageSender for ActorServiceMessageSender {
         target_node: &str,
     ) -> Result<(ApplicationInfo, String), String> {
         let local_node_id = self.local_node_id().await?;
-        let resolved = self.resolve_node_endpoint(target_node).await.ok();
-        let target_is_address = Self::looks_like_node_address(target_node);
+        let resolved = self.resolve_or_refuse(ctx, target_node).await?;
+        let target_is_address = plexspaces_actor::looks_like_node_address(target_node);
         let (resolved_node_id, resolved_node_address) = resolved.clone().unwrap_or_else(|| {
             (
                 target_node.to_string(),
@@ -839,7 +839,7 @@ impl MessageSender for ActorServiceMessageSender {
             }
         }
 
-        for (candidate_id, candidate_address) in self.known_node_endpoints().await? {
+        for (candidate_id, candidate_address) in self.known_node_endpoints(ctx).await? {
             let result = self
                 .fetch_remote_application_status(ctx, application_id, &candidate_address)
                 .await;
@@ -864,9 +864,10 @@ mod tests {
     use super::ActorServiceMessageSender;
     use async_trait::async_trait;
     use plexspaces_actor::{ActorId, ActorRegistry, ActorRegistryError, ActorService as ActorServiceTrait};
-    use plexspaces_common::RequestContextExt;
+    use plexspaces_common::{AppGrant, RequestContextExt};
     use plexspaces_proto::common::v1::Message;
     use plexspaces_proto::node::v1::NodeRegistration;
+    use plexspaces_wasm_runtime::GuestMessageSender;
     use std::sync::Arc;
 
     struct RecordingActorService {
@@ -880,7 +881,7 @@ mod tests {
             &self,
             _ctx: &plexspaces_actor::RequestContext,
             _spec: &plexspaces_proto::actor::v1::ActorSpawnSpec,
-        ) -> Result<plexspaces_actor::ServiceTraitsActorRef, Box<dyn std::error::Error + Send + Sync>>
+        ) -> Result<plexspaces_actor::SpawnedActorRef, Box<dyn std::error::Error + Send + Sync>>
         {
             Err("not needed for this test".into())
         }
@@ -890,7 +891,7 @@ mod tests {
             _ctx: &plexspaces_actor::RequestContext,
             actor_id: &str,
             message: Message,
-        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        ) -> Result<String, plexspaces_actor::actor_context::ActorSendError> {
             let mut sent = self.sent_messages.lock().await;
             sent.push((actor_id.to_string(), message.message_type.clone()));
             Ok("ok".to_string())
@@ -927,12 +928,11 @@ mod tests {
             },
         ];
 
-        let by_id =
-            ActorServiceMessageSender::matching_node_registration("test-node-8093", &registrations)
-                .expect("node id should resolve");
+        let by_id = plexspaces_actor::matching_node_registration("test-node-8093", &registrations)
+            .expect("node id should resolve");
         assert_eq!(by_id.node_address, "http://0.0.0.0:8093");
 
-        let by_address = ActorServiceMessageSender::matching_node_registration(
+        let by_address = plexspaces_actor::matching_node_registration(
             "http://localhost:8093",
             &registrations,
         )
@@ -998,10 +998,11 @@ mod tests {
             actor_service,
             service_locator,
             sender_ctx.tenant_id().to_string(),
+            AppGrant::default(),
         );
 
         // The sender has only passivated virtual-actor metadata, not a live sender.
-        let result = plexspaces_wasm_runtime::MessageSender::send_message(
+        let result = plexspaces_wasm_runtime::GuestMessageSender::send_message(
             &wasm_sender,
             &sender_id.to_string(),
             "worker//miniclaw_wasm::go-miniclaw@test-node-8093",
@@ -1016,16 +1017,403 @@ mod tests {
         assert_eq!(msgs[0].1, "tick");
     }
 
+    type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+    /// A registry that knows `known` (by id or address) and counts the cluster listings.
+    struct KnownNodes {
+        known: Vec<NodeRegistration>,
+        listings: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl plexspaces_actor::NodeRegistryTrait for KnownNodes {
+        async fn lookup_node(
+            &self,
+            _: &plexspaces_actor::RequestContext,
+            target: &str,
+        ) -> Result<Option<NodeRegistration>, Failure> {
+            Ok(self.known.iter().find(|n| n.node_id == target || n.node_address == target).cloned())
+        }
+        async fn register_node(&self, _: &plexspaces_actor::RequestContext, _: NodeRegistration) -> Result<(), Failure> {
+            Ok(())
+        }
+        async fn unregister_node(&self, _: &plexspaces_actor::RequestContext, _: &str) -> Result<(), Failure> {
+            Ok(())
+        }
+        async fn list_nodes(
+            &self,
+            _: &plexspaces_actor::RequestContext,
+            _: Option<&str>,
+            _: u32,
+            _: &str,
+        ) -> Result<(Vec<NodeRegistration>, String), Failure> {
+            self.listings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((self.known.clone(), String::new()))
+        }
+        async fn send_heartbeat(
+            &self,
+            _: &plexspaces_actor::RequestContext,
+            _: &str,
+            _: Option<plexspaces_proto::node::v1::NodeCapacity>,
+        ) -> Result<(), Failure> {
+            Ok(())
+        }
+        async fn kickoff_seed_reconcile_ping(&self, _: String, _: String) -> Result<(), Failure> {
+            Ok(())
+        }
+        fn start_gossip_protocol(&self) {}
+        fn stop_gossip_protocol(&self) {}
+        fn is_gossip_running(&self) -> bool {
+            false
+        }
+        async fn cache_stats(&self) -> (usize, usize, std::time::Duration) {
+            (0, 0, std::time::Duration::ZERO)
+        }
+    }
+
+    async fn sender_over(known: Vec<NodeRegistration>) -> (ActorServiceMessageSender, Arc<KnownNodes>) {
+        let registry = Arc::new(KnownNodes { known, listings: Default::default() });
+        let locator = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
+        locator.register_node_registry(registry.clone()).await;
+        let actor_service = Arc::new(RecordingActorService {
+            reply_payload: vec![],
+            sent_messages: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        });
+        (
+            ActorServiceMessageSender::new(
+                actor_service,
+                locator,
+                "tenant-a".to_string(),
+                AppGrant::default(),
+            ),
+            registry,
+        )
+    }
+
+    fn registered(id: &str, address: &str, role: plexspaces_proto::node::v1::NodeRole) -> NodeRegistration {
+        NodeRegistration {
+            node_id: id.to_string(),
+            node_address: address.to_string(),
+            node_role: role as i32,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tenant_target_must_be_a_registered_full_node_and_is_never_listed_or_dialed() {
+        use plexspaces_proto::node::v1::NodeRole;
+        let (sender, registry) = sender_over(vec![
+            registered("full-1", "http://10.0.0.5:8091", NodeRole::NodeRoleFull),
+            registered("thin:tenant-b:c1", "ws://thin:tenant-b:c1", NodeRole::NodeRoleThin),
+        ])
+        .await;
+        let tenant = plexspaces_actor::RequestContext::new_without_auth("tenant-a".into(), "ns".into());
+
+        let by_id = sender.resolve_node_endpoint(&tenant, "full-1").await.unwrap();
+        let by_address = sender.resolve_node_endpoint(&tenant, "http://10.0.0.5:8091").await.unwrap();
+        assert_eq!(by_id.0, "full-1");
+        assert_eq!(by_address.0, "full-1");
+
+        for refused in ["http://169.254.169.254:80", "10.9.9.9:8091", "missing", "thin:tenant-b:c1"] {
+            let error = sender.resolve_node_endpoint(&tenant, refused).await.unwrap_err();
+            assert!(error.contains("Node not found"), "{refused}: {error}");
+            assert_eq!(
+                sender.resolve_or_refuse(&tenant, refused).await.unwrap_err(),
+                error,
+                "{refused} is refused"
+            );
+        }
+        assert!(sender.known_node_endpoints(&tenant).await.unwrap().is_empty());
+        assert_eq!(registry.listings.load(std::sync::atomic::Ordering::SeqCst), 0, "no listing");
+    }
+
+    const CALLER: &str = "caller//worker::own@n1";
+    const DENIED: &str = plexspaces_common::NAMESPACE_NOT_ALLOWED_MESSAGE;
+
+    /// A sender of tenant `t1` whose application declared the extra namespace `extra`, a
+    /// registry on node `n1` and the recording transport (targets on `n2` are remote).
+    async fn granted_sender() -> (ActorServiceMessageSender, Arc<tokio::sync::Mutex<Vec<(String, String)>>>)
+    {
+        let sent = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let actor_service = Arc::new(RecordingActorService {
+            reply_payload: b"pong".to_vec(),
+            sent_messages: sent.clone(),
+        });
+        let locator = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
+        let registry = Arc::new(ActorRegistry::new(
+            "n1".to_string(),
+            plexspaces_actor::in_memory_object_registry().await,
+            Arc::new(plexspaces_actor::NoMetricScopes),
+        ));
+        registry.set_actor_service(actor_service.clone()).await;
+        locator.register_actor_registry(registry).await;
+        let grant = AppGrant { allowed_namespaces: vec!["extra".to_string()], ..Default::default() };
+        (ActorServiceMessageSender::new(actor_service, locator, "t1".to_string(), grant), sent)
+    }
+
+    #[tokio::test]
+    async fn the_host_context_is_the_deployed_code_context_of_the_calling_actor() {
+        use plexspaces_actor::RequestContextExt;
+        let (sender, _sent) = granted_sender().await;
+        let ctx = sender.request_context_from_sender_actor(CALLER).unwrap();
+        assert!(ctx.is_restricted());
+        assert_eq!((ctx.tenant_id(), ctx.namespace()), ("t1", "own"));
+        assert!(ctx.authorize_namespace("own").is_ok());
+        assert!(ctx.authorize_namespace("extra").is_ok());
+        assert!(matches!(
+            ctx.authorize_namespace("other"),
+            Err(plexspaces_common::RequestContextError::NamespaceNotAllowed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_and_ask_reach_the_own_namespace_and_the_extras_only() {
+        let (sender, sent) = granted_sender().await;
+        for namespace in ["own", "extra"] {
+            let target = format!("peer//worker::{namespace}@n2");
+            sender.send_message(CALLER, &target, "tick", b"{}").await.unwrap();
+            let reply = sender.ask(CALLER, &target, "ping", vec![], 1000).await.unwrap();
+            assert_eq!(reply, b"pong");
+        }
+        assert_eq!(sent.lock().await.len(), 2, "both tells were transported");
+
+        let foreign = "peer//worker::other@n2";
+        assert_eq!(sender.send_message(CALLER, foreign, "tick", b"{}").await.unwrap_err(), DENIED);
+        let ask_error = sender.ask(CALLER, foreign, "ping", vec![], 1000).await.unwrap_err();
+        assert!(ask_error.ends_with(DENIED), "{ask_error}");
+        assert_eq!(sent.lock().await.len(), 2, "nothing was forwarded for the foreign namespace");
+    }
+
+    #[tokio::test]
+    async fn link_monitor_and_stop_refuse_a_foreign_namespace_with_the_one_fixed_message() {
+        let (sender, _sent) = granted_sender().await;
+        let foreign = "peer//worker::other@n2";
+
+        let link = sender.link_actor(CALLER, CALLER, foreign).await.unwrap_err();
+        assert!(link.ends_with(DENIED), "{link}");
+        let unlink = sender.unlink_actor(CALLER, CALLER, foreign).await.unwrap_err();
+        assert!(unlink.ends_with(DENIED), "{unlink}");
+        let monitor = sender.monitor_actor(CALLER, foreign).await.unwrap_err();
+        assert!(monitor.ends_with(DENIED), "{monitor}");
+        // A declared extra namespace covers sends only: links and monitors stay in the own one.
+        let extra = "peer//worker::extra@n2";
+        let link = sender.link_actor(CALLER, CALLER, extra).await.unwrap_err();
+        assert!(link.contains("own namespace"), "{link}");
+        let monitor = sender.monitor_actor(CALLER, extra).await.unwrap_err();
+        assert!(monitor.contains("own namespace"), "{monitor}");
+        // No factory is registered: only the grant check can produce this message, and it
+        // runs for an existing and a missing actor alike.
+        assert_eq!(sender.stop_actor(CALLER, foreign, 0).await.unwrap_err(), DENIED);
+        assert_eq!(
+            sender.stop_actor(CALLER, "gone//worker::other@n1", 0).await.unwrap_err(),
+            DENIED
+        );
+        // A declared extra namespace covers sends, not stops.
+        assert_eq!(
+            sender.stop_actor(CALLER, "peer//worker::extra@n1", 0).await.unwrap_err(),
+            DENIED
+        );
+        let own = sender.stop_actor(CALLER, "peer//worker::own@n1", 0).await.unwrap_err();
+        assert!(own.contains("ActorFactory not found"), "{own}");
+    }
+
+    /// Transport whose peers hand out the fixed monitor references `alpha`, `beta`, ... and whose
+    /// demonitor fails while `fail_demonitor` is set.
+    #[derive(Default)]
+    struct MonitorTransport {
+        issued: std::sync::atomic::AtomicUsize,
+        fail_demonitor: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl ActorServiceTrait for MonitorTransport {
+        async fn spawn_actor(
+            &self,
+            _: &plexspaces_actor::RequestContext,
+            _: &plexspaces_proto::actor::v1::ActorSpawnSpec,
+        ) -> Result<plexspaces_actor::SpawnedActorRef, Failure> {
+            Err("not needed".into())
+        }
+
+        async fn send(&self, _: &plexspaces_actor::RequestContext, _: &str, _: Message) -> Result<String, plexspaces_actor::actor_context::ActorSendError> {
+            Ok(String::new())
+        }
+
+        async fn send_and_wait(
+            &self,
+            _: &plexspaces_actor::RequestContext,
+            _: &str,
+            message: Message,
+            _: Option<std::time::Duration>,
+        ) -> Result<Message, Failure> {
+            Ok(message)
+        }
+
+        async fn monitor_actor(
+            &self,
+            _: &plexspaces_actor::RequestContext,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<String, Failure> {
+            let index = self.issued.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(["alpha", "beta", "gamma"][index].to_string())
+        }
+
+        async fn demonitor_actor(
+            &self,
+            _: &plexspaces_actor::RequestContext,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), Failure> {
+            if self.fail_demonitor.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the peer is unreachable".into());
+            }
+            Ok(())
+        }
+    }
+
+    const OTHER_CALLER: &str = "second//worker::own@n1";
+
+    /// Sender of a registered local watcher: a remote monitor is only accepted for one.
+    struct WatcherSender;
+
+    #[async_trait]
+    impl plexspaces_actor::MessageSender for WatcherSender {
+        async fn tell(
+            &self,
+            _: &plexspaces_actor::RequestContext,
+            _: Message,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    async fn monitor_fixture() -> (Arc<MonitorTransport>, ActorServiceMessageSender) {
+        let transport = Arc::new(MonitorTransport::default());
+        let locator = Arc::new(plexspaces_services::ServiceLocatorImpl::new());
+        let registry = Arc::new(ActorRegistry::new(
+            "n1".to_string(),
+            plexspaces_actor::in_memory_object_registry().await,
+            Arc::new(plexspaces_actor::NoMetricScopes),
+        ));
+        registry.set_actor_service(transport.clone()).await;
+        registry.set_local_listen_addr("127.0.0.1:1".to_string()).await;
+        for watcher in [CALLER, OTHER_CALLER] {
+            let id = ActorId::from_canonical(watcher).unwrap();
+            let ctx = plexspaces_actor::RequestContext::new_without_auth("t1".to_string(), id.namespace().to_string());
+            registry
+                .register_actor(
+                    &ctx,
+                    plexspaces_actor::ActorRegistrationParams {
+                        actor_id: id,
+                        sender: Arc::new(WatcherSender),
+                        actor_type: "worker".to_string(),
+                        config: None,
+                        instance: None,
+                        behavior_kind: None,
+                    },
+                )
+                .await.unwrap();
+        }
+        locator.register_actor_registry(registry).await;
+        let sender = ActorServiceMessageSender::new(transport.clone(), locator, "t1".to_string(), AppGrant::default());
+        (transport, sender)
+    }
+
+    #[tokio::test]
+    async fn monitor_references_count_up_and_survive_a_failed_demonitor() {
+        use std::sync::atomic::Ordering;
+        let (transport, sender) = monitor_fixture().await;
+        let (first, second) = ("peer//worker::own@n2", "other//worker::own@n2");
+
+        assert_eq!(sender.monitor_actor(CALLER, first).await.unwrap(), 1);
+        assert_eq!(sender.monitor_actor(CALLER, second).await.unwrap(), 2);
+
+        transport.fail_demonitor.store(true, Ordering::SeqCst);
+        let failed = sender.demonitor_actor(CALLER, 1).await.unwrap_err();
+        assert!(failed.starts_with("Failed to demonitor actor: "), "{failed}");
+        transport.fail_demonitor.store(false, Ordering::SeqCst);
+        sender.demonitor_actor(CALLER, 1).await.expect("the reference outlived the failed call");
+        assert_eq!(
+            sender.demonitor_actor(CALLER, 1).await.unwrap_err(),
+            "Monitor reference 1 not found",
+            "cancelled once"
+        );
+    }
+
+    #[tokio::test]
+    async fn monitor_references_are_unique_across_actors_and_owned_by_their_watcher() {
+        let (_transport, sender) = monitor_fixture().await;
+        let target = "peer//worker::own@n2";
+
+        let mine = sender.monitor_actor(CALLER, target).await.unwrap();
+        let theirs = sender.monitor_actor(OTHER_CALLER, target).await.unwrap();
+
+        assert_ne!(mine, theirs);
+        assert_eq!(
+            sender.demonitor_actor(OTHER_CALLER, mine).await.unwrap_err(),
+            format!("Monitor reference {mine} not found"),
+            "a reference belongs to the actor that set the monitor"
+        );
+        sender.demonitor_actor(CALLER, mine).await.unwrap();
+        sender.demonitor_actor(OTHER_CALLER, theirs).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stopped_actor_loses_its_monitor_references_and_others_keep_theirs() {
+        let (_transport, sender) = monitor_fixture().await;
+        let target = "peer//worker::own@n2";
+        let stopped = sender.monitor_actor(CALLER, target).await.unwrap();
+        let kept = sender.monitor_actor(OTHER_CALLER, target).await.unwrap();
+
+        sender.forget_actor_monitors(CALLER).await;
+
+        assert_eq!(
+            sender.demonitor_actor(CALLER, stopped).await.unwrap_err(),
+            format!("Monitor reference {stopped} not found")
+        );
+        sender.demonitor_actor(OTHER_CALLER, kept).await.expect("another actor is unaffected");
+    }
+
+    #[test]
+    fn a_status_failure_shows_the_guest_only_code_name_and_message() {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert("x-internal-trace", "abc".parse().unwrap());
+        let status = tonic::Status::with_details_and_metadata(
+            tonic::Code::InvalidArgument,
+            "group size must be positive",
+            b"secret-detail".to_vec().into(),
+            metadata,
+        );
+        let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(status);
+
+        let text = super::operation_failure_text("CreateShardGroup", boxed.as_ref());
+
+        assert_eq!(text, "CreateShardGroup failed: InvalidArgument: group size must be positive");
+    }
+
+    #[test]
+    fn a_failure_that_is_not_a_status_keeps_its_text() {
+        let boxed: Box<dyn std::error::Error + Send + Sync> = "not implemented".into();
+
+        let text = super::operation_failure_text("SpawnActors", boxed.as_ref());
+
+        assert_eq!(text, "SpawnActors failed: not implemented");
+    }
+
     #[test]
     fn test_mailbox_full_maps_to_resource_exhausted() {
         let err = ActorRegistryError::MailboxFull { depth: 10, capacity: 10, retry_after_ms: 100 };
-        let mapped = match err {
-            ActorRegistryError::MailboxFull { retry_after_ms, .. } => {
-                format!("RESOURCE_EXHAUSTED: mailbox full (retry_after_ms={retry_after_ms})")
-            }
-            other => other.to_string(),
-        };
+        let mapped = super::tell_failure_text(err);
         assert!(mapped.contains("RESOURCE_EXHAUSTED"), "mapped: {}", mapped);
         assert!(mapped.contains("100"), "should include retry_after_ms");
+        let other = super::tell_failure_text(ActorRegistryError::Timeout);
+        assert!(!other.contains("RESOURCE_EXHAUSTED"), "mapped: {other}");
     }
 }

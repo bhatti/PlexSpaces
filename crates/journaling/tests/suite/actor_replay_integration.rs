@@ -75,7 +75,7 @@ mod actor_integration_tests {
                 .await;
         let node_id = id.node_id().to_string();
         let service_locator: Arc<dyn plexspaces_actor::ServiceLocator> = locator_impl;
-        let self_ref = plexspaces_service_traits::ActorRef::new(id.clone())
+        let self_ref = plexspaces_service_traits::SpawnedActorRef::new(id.clone())
             .expect("test actor self_ref should be constructable");
         let context = Arc::new(
             ActorContext::new(

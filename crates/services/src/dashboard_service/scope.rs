@@ -91,7 +91,8 @@ impl DashboardServiceImpl {
     /// (docs/services.md, "Peer calls, node table and scan caps").
     pub(super) fn node_topology_context() -> RequestContext {
         // system-scope: nodes carry no tenant or namespace to authorize; used only to read nodes.
-        RequestContext::new_without_auth(String::new(), String::new())
+        // Admin so the table lists every thin node; each view then filters them by caller.
+        RequestContext::new_without_auth(String::new(), String::new()).with_admin(true)
     }
 
     /// The caller of a dashboard RPC, from its metadata and the request extensions that carry

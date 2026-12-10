@@ -115,6 +115,7 @@ use crate::{Pattern, PatternField, Tuple, TupleSpaceError, TupleSpaceStats};
 ///     // ... implement read/write/take methods
 /// #   async fn read(&self, _pattern: &Pattern) -> Result<Vec<Tuple>, TupleSpaceError> { Ok(vec![]) }
 /// #   async fn write(&self, _tuple: Tuple) -> Result<(), TupleSpaceError> { Ok(()) }
+/// #   async fn write_batch(&self, _tuples: Vec<Tuple>) -> Result<(), TupleSpaceError> { Ok(()) }
 /// #   async fn take(&self, _pattern: &Pattern) -> Result<Option<Tuple>, TupleSpaceError> { Ok(None) }
 /// #   fn tenant(&self) -> &str { "default" }
 /// #   fn namespace(&self) -> &str { "default" }
@@ -156,6 +157,12 @@ pub trait TupleSpaceProvider: Send + Sync {
     /// Inserts a new tuple. If provider supports replication, tuple will be
     /// replicated according to the replication capability.
     async fn write(&self, tuple: Tuple) -> Result<(), TupleSpaceError>;
+
+    /// Writes every tuple or none.
+    ///
+    /// Required, with no looping default: a provider must state how it commits a batch, so a
+    /// new provider cannot silently lose the all-or-nothing promise `TupleService.Write` makes.
+    async fn write_batch(&self, tuples: Vec<Tuple>) -> Result<(), TupleSpaceError>;
 
     /// Take a tuple matching pattern (blocking with timeout)
     ///

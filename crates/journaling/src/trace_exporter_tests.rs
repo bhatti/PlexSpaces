@@ -21,6 +21,7 @@
 use super::*;
 use crate::test_kv::MemKv;
 use plexspaces_common::RequestContextExt;
+use std::collections::HashMap;
 
 fn ctx() -> RequestContext {
     RequestContext::new_without_auth("tenant".to_string(), "ns".to_string())
@@ -70,7 +71,7 @@ fn test_trace_step_duration() {
         error: String::new(),
         metadata: HashMap::new(),
     };
-    assert_eq!(step.duration_ms(), 50);
+    assert_eq!(step_duration_ms(&step), 50);
 }
 
 #[test]
@@ -79,9 +80,87 @@ fn test_execution_trace_counts() {
     trace.steps[1].success = false;
     trace.steps[1].error = "oops".into();
 
-    assert_eq!(trace.success_count(), 2);
-    assert_eq!(trace.error_count(), 1);
-    assert_eq!(trace.duration_ms(), 1000);
+    assert_eq!(success_count(&trace), 2);
+    assert_eq!(error_count(&trace), 1);
+    assert_eq!(trace_duration_ms(&trace), 1000);
+}
+
+// ── Stored JSON shape ─────────────────────────────────────────────────────
+
+/// Readers of the stored blob (the minipi examples) depend on exactly these keys.
+fn golden_trace() -> ExecutionTrace {
+    let step = |id: &str, success: bool| TraceStep {
+        step_id: id.to_string(),
+        method: "think".to_string(),
+        label: "orient".to_string(),
+        input: vec![1, 2],
+        output: vec![3],
+        started_at_ms: 10,
+        completed_at_ms: 25,
+        success,
+        error: if success { String::new() } else { "boom".to_string() },
+        metadata: HashMap::from([("model".to_string(), "m1".to_string())]),
+    };
+    ExecutionTrace {
+        trace_id: "t-1".to_string(),
+        actor_id: "a-1".to_string(),
+        steps: vec![step("s-1", true), step("s-2", false)],
+        outcome: "error".to_string(),
+        outcome_detail: "step failed".to_string(),
+        started_at_ms: 5,
+        completed_at_ms: 30,
+        metadata: HashMap::from([("eval_run_id".to_string(), "r-9".to_string())]),
+    }
+}
+
+fn golden_step_json(id: &str, success: bool, error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "step_id": id, "method": "think", "label": "orient", "input": [1, 2], "output": [3],
+        "started_at_ms": 10, "completed_at_ms": 25, "success": success, "error": error,
+        "metadata": {"model": "m1"}
+    })
+}
+
+#[test]
+fn the_stored_json_of_a_trace_has_the_published_keys() {
+    let expected = serde_json::json!({
+        "trace_id": "t-1", "actor_id": "a-1",
+        "steps": [golden_step_json("s-1", true, ""), golden_step_json("s-2", false, "boom")],
+        "outcome": "error", "outcome_detail": "step failed",
+        "started_at_ms": 5, "completed_at_ms": 30,
+        "metadata": {"eval_run_id": "r-9"}
+    });
+    assert_eq!(serde_json::to_value(golden_trace()).unwrap(), expected);
+    assert_eq!(serde_json::from_value::<ExecutionTrace>(expected).unwrap(), golden_trace());
+}
+
+#[test]
+fn a_blob_that_omits_the_defaulted_fields_reads_as_their_defaults() {
+    let old = serde_json::json!({
+        "trace_id": "t-2", "actor_id": "a-2",
+        "steps": [{
+            "step_id": "s-1", "method": "m", "label": "m",
+            "started_at_ms": 1, "completed_at_ms": 2, "success": true
+        }],
+        "outcome": "completed", "started_at_ms": 1, "completed_at_ms": 2
+    });
+    let read: ExecutionTrace = serde_json::from_value(old).unwrap();
+    let mut expected = make_trace("t-2", "a-2", 1);
+    expected.steps[0] = TraceStep {
+        step_id: "s-1".to_string(),
+        method: "m".to_string(),
+        label: "m".to_string(),
+        input: vec![],
+        output: vec![],
+        started_at_ms: 1,
+        completed_at_ms: 2,
+        success: true,
+        error: String::new(),
+        metadata: HashMap::new(),
+    };
+    expected.started_at_ms = 1;
+    expected.completed_at_ms = 2;
+    assert_eq!(read, expected);
 }
 
 // ── KvTraceExporter ───────────────────────────────────────────────────────
@@ -246,7 +325,10 @@ async fn test_kv_exporter_index_read_error_keeps_existing_index() {
         .await;
     kv.fail_gets(false);
 
-    assert!(result.is_err());
+    assert!(matches!(
+        result,
+        Err(FacetError::InterceptionFailed(m)) if m.contains("reading index for 'actor-x' failed")
+    ));
     let index: Vec<String> = kv.get_json("trace_index:actor-x").unwrap();
     assert_eq!(index, vec!["t1"], "a failed read must not overwrite the index");
 }
@@ -276,7 +358,10 @@ async fn test_kv_exporter_gives_up_under_persistent_cas_conflict() {
         .export(&ctx(), &make_trace("t1", "actor-x", 1))
         .await;
 
-    assert!(result.is_err());
+    assert!(matches!(
+        result,
+        Err(FacetError::InterceptionFailed(m)) if m.contains("updating index (contention)")
+    ));
 }
 
 #[tokio::test]

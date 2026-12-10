@@ -3,6 +3,62 @@ import { log as hostLog } from "plexspaces:actor/host-logging@0.1.0";
 
 // ../../../../sdks/typescript/dist/decorators.js
 var ACTOR_METADATA = Symbol.for("plexspaces.actor.metadata");
+var explicitBehavior = /* @__PURE__ */ new WeakSet();
+var appliedStatics = /* @__PURE__ */ new WeakSet();
+function cloneMetadata(source) {
+  const copy = {
+    ...source,
+    facets: [...source.facets],
+    handlers: Object.fromEntries(Object.entries(source.handlers).map(([k, h]) => [k, { ...h, msgTypes: [...h.msgTypes] }])),
+    signalHandlers: { ...source.signalHandlers },
+    queryHandlers: { ...source.queryHandlers }
+  };
+  if (source.fsmStates !== void 0)
+    copy.fsmStates = [...source.fsmStates];
+  if (explicitBehavior.has(source))
+    explicitBehavior.add(copy);
+  return copy;
+}
+function ensureMetadata(target) {
+  const ctor = typeof target === "function" ? target : target.constructor;
+  if (Object.prototype.hasOwnProperty.call(ctor, ACTOR_METADATA)) {
+    return Reflect.get(ctor, ACTOR_METADATA);
+  }
+  const inherited = Reflect.get(ctor, ACTOR_METADATA);
+  const created = inherited ? cloneMetadata(inherited) : {
+    behaviorType: "GenServer",
+    facets: [],
+    handlers: {},
+    signalHandlers: {},
+    queryHandlers: {}
+  };
+  Reflect.set(ctor, ACTOR_METADATA, created);
+  return created;
+}
+function recordFsm(target, states, initial) {
+  const metadata = ensureMetadata(target);
+  if (states !== void 0)
+    metadata.fsmStates = [...states];
+  if (initial !== void 0)
+    metadata.fsmInitial = initial;
+}
+function applyStaticFsm(ctor) {
+  if (appliedStatics.has(ctor))
+    return;
+  const statics = ctor;
+  if (statics.FSM_STATES === void 0 && statics.FSM_INITIAL === void 0)
+    return;
+  const metadata = ensureMetadata(ctor);
+  if (metadata.behaviorType !== "GenStateMachine") {
+    if (explicitBehavior.has(metadata)) {
+      const name = ctor.name ?? "<anonymous>";
+      throw new Error(`${name} declares FSM_STATES/FSM_INITIAL but is decorated as ${metadata.behaviorType}; use @fsm_actor or drop the decorator`);
+    }
+    metadata.behaviorType = "GenStateMachine";
+  }
+  appliedStatics.add(ctor);
+  recordFsm(ctor, metadata.fsmStates === void 0 ? statics.FSM_STATES : void 0, metadata.fsmInitial === void 0 ? statics.FSM_INITIAL : void 0);
+}
 function getActorDefinition(target) {
   const ctor = typeof target === "function" ? target : target.constructor;
   return Reflect.get(ctor, ACTOR_METADATA);
@@ -22,8 +78,8 @@ function decodeWitPayloadUtf8(input) {
   }
   return "";
 }
-function encodeWitPayloadUtf8(text) {
-  return new TextEncoder().encode(text);
+function encodeWitPayloadUtf8(text2) {
+  return new TextEncoder().encode(text2);
 }
 
 // ../../../../sdks/typescript/dist/actor.js
@@ -39,6 +95,7 @@ function actorLog(level, location, message, extra) {
 var PlexSpacesActor = class {
   constructor() {
     this.cachedStateJson = null;
+    applyStaticFsm(this.constructor);
     this.state = this.getDefaultState();
     this.cachedStateJson = null;
   }
@@ -51,8 +108,8 @@ var PlexSpacesActor = class {
    */
   init(configJson) {
     try {
-      const text = decodeWitPayloadUtf8(configJson);
-      const config = text.trim() ? JSON.parse(text) : {};
+      const text2 = decodeWitPayloadUtf8(configJson);
+      const config = text2.trim() ? JSON.parse(text2) : {};
       this.onInit(config);
       this.cachedStateJson = null;
     } catch {
@@ -72,8 +129,8 @@ var PlexSpacesActor = class {
    */
   handle(_fromActor, msgType, payloadJson) {
     try {
-      const text = decodeWitPayloadUtf8(payloadJson);
-      const payload = text.trim() ? JSON.parse(text) : {};
+      const text2 = decodeWitPayloadUtf8(payloadJson);
+      const payload = text2.trim() ? JSON.parse(text2) : {};
       const definition = getActorDefinition(this);
       if (msgType === "workflow_run") {
         const runMethod = definition?.runHandler;
@@ -158,9 +215,9 @@ var PlexSpacesActor = class {
   /** WIT `set-state(state: payload) -> result<_, actor-error>`. */
   setState(stateJson) {
     try {
-      const text = decodeWitPayloadUtf8(stateJson);
-      if (text.trim()) {
-        this.state = JSON.parse(text);
+      const text2 = decodeWitPayloadUtf8(stateJson);
+      if (text2.trim()) {
+        this.state = JSON.parse(text2);
         this.cachedStateJson = null;
       }
     } catch {
@@ -378,13 +435,15 @@ function concatBytes(a, b) {
   out.set(b, a.length);
   return out;
 }
+var WireFormatError = class extends Error {
+};
 function readVarint(data, pos) {
   let x = 0n;
   let s = 0n;
   const orig = pos;
   for (let i = 0; i < 10; i++) {
     if (pos >= data.length)
-      throw new Error("varint buffer underflow");
+      throw new WireFormatError("varint buffer underflow");
     const b = data[pos];
     pos++;
     if (b < 128) {
@@ -393,7 +452,7 @@ function readVarint(data, pos) {
     x |= BigInt(b & 127) << s;
     s += 7n;
   }
-  throw new Error("varint too long");
+  throw new WireFormatError("varint too long");
 }
 function skipField(data, pos, wireType) {
   switch (wireType) {
@@ -403,24 +462,24 @@ function skipField(data, pos, wireType) {
     }
     case 1:
       if (pos + 8 > data.length)
-        throw new Error("fixed64 underflow");
+        throw new WireFormatError("fixed64 underflow");
       return pos + 8;
     case 2: {
       return readLengthDelimited(data, pos).nextPos;
     }
     case 5:
       if (pos + 4 > data.length)
-        throw new Error("fixed32 underflow");
+        throw new WireFormatError("fixed32 underflow");
       return pos + 4;
     default:
-      throw new Error(`unknown wire type ${wireType}`);
+      throw new WireFormatError(`unknown wire type ${wireType}`);
   }
 }
 function readLengthDelimited(data, pos) {
   const { value: ln, n } = readVarint(data, pos);
   const start = pos + n;
   if (ln > BigInt(data.length - start))
-    throw new Error("length-delimited field truncated");
+    throw new WireFormatError("length-delimited field truncated");
   const end = start + Number(ln);
   const copy = new Uint8Array(end - start);
   copy.set(data.subarray(start, end));
@@ -999,11 +1058,11 @@ function decodeMessagePayload(data) {
   }
   if (!payloadBytes || payloadBytes.length === 0)
     return {};
-  const text = enc.decode(payloadBytes);
+  const text2 = enc.decode(payloadBytes);
   try {
-    return JSON.parse(text);
+    return JSON.parse(text2);
   } catch {
-    return text;
+    return text2;
   }
 }
 function decodeScatterGatherStats(data) {
@@ -1155,6 +1214,14 @@ function decodeUint64Map(entries) {
   }
   return result;
 }
+function keepPrefixOnTruncation(loop) {
+  try {
+    loop();
+  } catch (error) {
+    if (!(error instanceof WireFormatError))
+      throw error;
+  }
+}
 function decodeApplicationMetrics(data) {
   const actorCountEntries = [];
   const counterMetricEntries = [];
@@ -1162,52 +1229,60 @@ function decodeApplicationMetrics(data) {
   const latencyMaxEntries = [];
   const latencySamplesEntries = [];
   let pos = 0;
+  let supervisorCount = 0;
   let messageCount = 0;
   let errorCount = 0;
   let uptimeSeconds = 0;
-  while (pos < data.length) {
-    const { value: tag, n: tn } = readVarint(data, pos);
-    pos += tn;
-    const fn = Number(tag >> 3n);
-    const wt = Number(tag & 7n);
-    if (fn === 1 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      actorCountEntries.push(slice);
-    } else if (fn === 3 && wt === 0) {
-      const { value, nextPos } = readUint32(data, pos);
-      pos = nextPos;
-      uptimeSeconds = value;
-    } else if (fn === 4 && wt === 0) {
-      const { value: v, n: m } = readVarint(data, pos);
-      pos += m;
-      messageCount = Number(v);
-    } else if (fn === 5 && wt === 0) {
-      const { value: v, n: m } = readVarint(data, pos);
-      pos += m;
-      errorCount = Number(v);
-    } else if (fn === 6 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      counterMetricEntries.push(slice);
-    } else if (fn === 7 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      latencyTotalsEntries.push(slice);
-    } else if (fn === 8 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      latencyMaxEntries.push(slice);
-    } else if (fn === 9 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      latencySamplesEntries.push(slice);
-    } else {
-      pos = skipField(data, pos, wt);
+  keepPrefixOnTruncation(() => {
+    while (pos < data.length) {
+      const { value: tag, n: tn } = readVarint(data, pos);
+      pos += tn;
+      const fn = Number(tag >> 3n);
+      const wt = Number(tag & 7n);
+      if (fn === 1 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        actorCountEntries.push(slice);
+      } else if (fn === 2 && wt === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        pos = nextPos;
+        supervisorCount = value;
+      } else if (fn === 3 && wt === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        pos = nextPos;
+        uptimeSeconds = value;
+      } else if (fn === 4 && wt === 0) {
+        const { value: v, n: m } = readVarint(data, pos);
+        pos += m;
+        messageCount = Number(v);
+      } else if (fn === 5 && wt === 0) {
+        const { value: v, n: m } = readVarint(data, pos);
+        pos += m;
+        errorCount = Number(v);
+      } else if (fn === 6 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        counterMetricEntries.push(slice);
+      } else if (fn === 7 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        latencyTotalsEntries.push(slice);
+      } else if (fn === 8 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        latencyMaxEntries.push(slice);
+      } else if (fn === 9 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        latencySamplesEntries.push(slice);
+      } else {
+        pos = skipField(data, pos, wt);
+      }
     }
-  }
+  });
   return {
     actor_counts: decodeUint64Map(actorCountEntries),
+    supervisor_count: supervisorCount,
     uptime_seconds: uptimeSeconds,
     message_count: messageCount,
     error_count: errorCount,
@@ -1217,34 +1292,68 @@ function decodeApplicationMetrics(data) {
     latency_samples: decodeUint64Map(latencySamplesEntries)
   };
 }
+var APPLICATION_STATUS_NAMES = [
+  "APPLICATION_STATUS_UNSPECIFIED",
+  "APPLICATION_STATUS_LOADING",
+  "APPLICATION_STATUS_STARTING",
+  "APPLICATION_STATUS_RUNNING",
+  "APPLICATION_STATUS_STOPPING",
+  "APPLICATION_STATUS_STOPPED",
+  "APPLICATION_STATUS_FAILED"
+];
+function applicationStatusName(value) {
+  return APPLICATION_STATUS_NAMES[value] ?? `APPLICATION_STATUS_${value}`;
+}
 function decodeApplicationInfo(data) {
   const result = {
     application_id: "",
     name: "",
+    tenant_id: "",
+    version: "",
+    status: applicationStatusName(0),
+    namespace: "",
     metrics: null
   };
   let pos = 0;
-  while (pos < data.length) {
-    const { value: tag, n: tn } = readVarint(data, pos);
-    pos += tn;
-    const fn = Number(tag >> 3n);
-    const wt = Number(tag & 7n);
-    if (fn === 1 && wt === 2) {
-      const { value, nextPos } = readString(data, pos);
-      pos = nextPos;
-      result.application_id = value;
-    } else if (fn === 2 && wt === 2) {
-      const { value, nextPos } = readString(data, pos);
-      pos = nextPos;
-      result.name = value;
-    } else if (fn === 8 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      result.metrics = decodeApplicationMetrics(slice);
-    } else {
-      pos = skipField(data, pos, wt);
+  keepPrefixOnTruncation(() => {
+    while (pos < data.length) {
+      const { value: tag, n: tn } = readVarint(data, pos);
+      pos += tn;
+      const fn = Number(tag >> 3n);
+      const wt = Number(tag & 7n);
+      if (fn === 1 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.application_id = value;
+      } else if (fn === 2 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.name = value;
+      } else if (fn === 3 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.tenant_id = value;
+      } else if (fn === 4 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.version = value;
+      } else if (fn === 5 && wt === 0) {
+        const { value, nextPos } = readUint32(data, pos);
+        pos = nextPos;
+        result.status = applicationStatusName(value);
+      } else if (fn === 8 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.namespace = value;
+      } else if (fn === 7 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        result.metrics = decodeApplicationMetrics(slice);
+      } else {
+        pos = skipField(data, pos, wt);
+      }
     }
-  }
+  });
   return result;
 }
 function decodeGetApplicationStatusResponse(data) {
@@ -1255,31 +1364,33 @@ function decodeGetApplicationStatusResponse(data) {
     error: null
   };
   let pos = 0;
-  while (pos < data.length) {
-    const { value: tag, n: tn } = readVarint(data, pos);
-    pos += tn;
-    const fn = Number(tag >> 3n);
-    const wt = Number(tag & 7n);
-    if (fn === 1 && wt === 2) {
-      const { slice, nextPos } = readLengthDelimited(data, pos);
-      pos = nextPos;
-      result.application = decodeApplicationInfo(slice);
-    } else if (fn === 3 && wt === 2) {
-      const { value, nextPos } = readString(data, pos);
-      pos = nextPos;
-      result.error = value;
-    } else if (fn === 4 && wt === 2) {
-      const { value, nextPos } = readString(data, pos);
-      pos = nextPos;
-      result.node_id = value;
-    } else if (fn === 5 && wt === 2) {
-      const { value, nextPos } = readString(data, pos);
-      pos = nextPos;
-      result.node_address = value;
-    } else {
-      pos = skipField(data, pos, wt);
+  keepPrefixOnTruncation(() => {
+    while (pos < data.length) {
+      const { value: tag, n: tn } = readVarint(data, pos);
+      pos += tn;
+      const fn = Number(tag >> 3n);
+      const wt = Number(tag & 7n);
+      if (fn === 2 && wt === 2) {
+        const { slice, nextPos } = readLengthDelimited(data, pos);
+        pos = nextPos;
+        result.application = decodeApplicationInfo(slice);
+      } else if (fn === 4 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.error = value;
+      } else if (fn === 5 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.node_id = value;
+      } else if (fn === 6 && wt === 2) {
+        const { value, nextPos } = readString(data, pos);
+        pos = nextPos;
+        result.node_address = value;
+      } else {
+        pos = skipField(data, pos, wt);
+      }
     }
-  }
+  });
   return result;
 }
 function appendUint64(buf, fieldNum, v) {
@@ -2034,6 +2145,202 @@ import { blobUpload as hostBlobUpload, blobDownload as hostBlobDownload, blobDel
 import { poolCheckout as hostPoolCheckout, poolCheckin as hostPoolCheckin, poolGetMetrics as hostPoolGetMetrics } from "plexspaces:actor/host-pool@0.1.0";
 import { createShardGroup as hostCreateShardGroup, bulkUpdateShardGroup as hostBulkUpdateShardGroup, mapShardGroup as hostMapShardGroup, broadcastShardGroup as hostBroadcastShardGroup, reduceShardGroup as hostReduceShardGroup, allReduceShardGroup as hostAllReduceShardGroup, barrierShardGroup as hostBarrierShardGroup, scatterGather as hostScatterGather, spawnActors as hostSpawnActors, applicationMetricsAdd as hostApplicationMetricsAdd, applicationGetMetrics as hostApplicationGetMetrics, applicationGetStatus as hostApplicationGetStatus } from "plexspaces:actor/host-shard@0.1.0";
 import { httpFetch as hostHttpFetch } from "plexspaces:actor/host-http@0.1.0";
+import * as hostDurability from "plexspaces:actor/host-durability@0.1.0";
+
+// ../../../../sdks/typescript/dist/wire/journal-proto-wire.js
+var text = new TextDecoder("utf-8", { fatal: false });
+function safeSequence(v) {
+  if (v > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new WireFormatError("sequence exceeds the safe integer range");
+  }
+  return Number(v);
+}
+function readTag(data, pos) {
+  const { value, n } = readVarint(data, pos);
+  return { field: Number(value >> 3n), wireType: Number(value & 7n), next: pos + n };
+}
+function decodeTimestamp(data) {
+  let seconds = 0n;
+  let nanos = 0n;
+  let pos = 0;
+  while (pos < data.length) {
+    const { field, wireType, next } = readTag(data, pos);
+    pos = next;
+    if (wireType === 0 && (field === 1 || field === 2)) {
+      const { value, n } = readVarint(data, pos);
+      pos += n;
+      if (field === 1)
+        seconds = BigInt.asIntN(64, value);
+      else
+        nanos = BigInt.asIntN(32, value);
+    } else {
+      pos = skipField(data, pos, wireType);
+    }
+  }
+  return new Date(Number(seconds) * 1e3 + Number(nanos) / 1e6);
+}
+function decodeMetadataEntry(data) {
+  let key = "";
+  let val = "";
+  let pos = 0;
+  while (pos < data.length) {
+    const { field, wireType, next } = readTag(data, pos);
+    pos = next;
+    if (wireType === 2 && (field === 1 || field === 2)) {
+      const { slice, nextPos } = readLengthDelimited(data, pos);
+      pos = nextPos;
+      if (field === 1)
+        key = text.decode(slice);
+      else
+        val = text.decode(slice);
+    } else {
+      pos = skipField(data, pos, wireType);
+    }
+  }
+  return [key, val];
+}
+function decodeActorEvent(data) {
+  const ev = {
+    id: "",
+    actorId: "",
+    sequence: 0,
+    eventType: "",
+    eventData: new Uint8Array(0),
+    timestamp: void 0,
+    causedBy: "",
+    metadata: {}
+  };
+  let pos = 0;
+  while (pos < data.length) {
+    const { field, wireType, next } = readTag(data, pos);
+    pos = next;
+    if (field === 3 && wireType === 0) {
+      const { value, n } = readVarint(data, pos);
+      pos += n;
+      ev.sequence = safeSequence(value);
+    } else if (wireType === 2 && field >= 1 && field <= 8) {
+      const { slice, nextPos } = readLengthDelimited(data, pos);
+      pos = nextPos;
+      if (field === 1)
+        ev.id = text.decode(slice);
+      else if (field === 2)
+        ev.actorId = text.decode(slice);
+      else if (field === 4)
+        ev.eventType = text.decode(slice);
+      else if (field === 5)
+        ev.eventData = slice;
+      else if (field === 6)
+        ev.timestamp = decodeTimestamp(slice);
+      else if (field === 7)
+        ev.causedBy = text.decode(slice);
+      else if (field === 8) {
+        const [k, v] = decodeMetadataEntry(slice);
+        ev.metadata[k] = v;
+      }
+    } else {
+      pos = skipField(data, pos, wireType);
+    }
+  }
+  return ev;
+}
+function decodeJournalReadResponse(data) {
+  const out = { events: [], nextSequence: 0 };
+  let pos = 0;
+  while (pos < data.length) {
+    const { field, wireType, next } = readTag(data, pos);
+    pos = next;
+    if (field === 1 && wireType === 2) {
+      const { slice, nextPos } = readLengthDelimited(data, pos);
+      pos = nextPos;
+      out.events.push(decodeActorEvent(slice));
+    } else if (field === 2 && wireType === 0) {
+      const { value, n } = readVarint(data, pos);
+      pos += n;
+      out.nextSequence = safeSequence(value);
+    } else {
+      pos = skipField(data, pos, wireType);
+    }
+  }
+  return out;
+}
+
+// ../../../../sdks/typescript/dist/durability.js
+function hostError(e) {
+  if (typeof e === "string")
+    return new Error(e);
+  const payload = e?.payload;
+  if (typeof payload === "string")
+    return new Error(payload);
+  return e instanceof Error ? e : new Error(String(e));
+}
+function call(fn) {
+  try {
+    return fn();
+  } catch (e) {
+    throw hostError(e);
+  }
+}
+var Durability = class {
+  constructor(imports) {
+    this.imports = imports;
+  }
+  /** Journal an event; returns its sequence (a no-op while replaying). */
+  append(eventType, data) {
+    return safeSequence(call(() => this.imports.journalAppend(eventType, data)));
+  }
+  /** Journal up to 100 events atomically; returns the last sequence. */
+  appendBatch(events) {
+    return safeSequence(call(() => this.imports.journalAppendBatch(events)));
+  }
+  /** Events with sequence >= fromSequence, at most `limit` (capped by the host). */
+  read(fromSequence, limit) {
+    return decodeJournalReadResponse(call(() => this.imports.journalRead(BigInt(fromSequence), limit)));
+  }
+  /** Sequence of the newest event, 0 when the log is empty. */
+  lastSequence() {
+    return safeSequence(call(() => this.imports.journalLastSequence()));
+  }
+  /** Delete events through `throughSequence` (the newest stays); returns how many went. */
+  compact(throughSequence) {
+    return safeSequence(call(() => this.imports.journalCompact(BigInt(throughSequence))));
+  }
+  /** True after a crash replay or while the instance is re-created (appends are suppressed). */
+  isReplaying() {
+    return this.imports.isReplaying();
+  }
+  /** The journaled outcome of effect `name`, or undefined when it must run and be recorded. */
+  sideEffectLookup(name) {
+    return call(() => this.imports.sideEffectLookup(name)) ?? void 0;
+  }
+  /** Journal the outcome of the effect the last lookup asked to run. */
+  sideEffectRecord(name, outcome) {
+    call(() => this.imports.sideEffectRecord(name, outcome));
+  }
+  /** Journal that the effect failed; a replay reports the same failure. */
+  sideEffectRecordFailure(name, message) {
+    call(() => this.imports.sideEffectRecordFailure(name, message));
+  }
+  /**
+   * Run `fn` at most once across replays: a journaled outcome or failure is returned or thrown
+   * instead. A lookup error (including a replayed "side-effect-failed: ...") is thrown unrun.
+   */
+  runSideEffect(name, fn) {
+    const journaled = this.sideEffectLookup(name);
+    if (journaled !== void 0)
+      return journaled;
+    let outcome;
+    try {
+      outcome = fn();
+    } catch (e) {
+      this.sideEffectRecordFailure(name, e instanceof Error ? e.message : String(e));
+      throw e;
+    }
+    this.sideEffectRecord(name, outcome);
+    return outcome;
+  }
+};
+
+// ../../../../sdks/typescript/dist/host.js
 import { channelSend as hostChannelSend, channelSendWithOptions as hostChannelSendWithOptions, channelReceive as hostChannelReceive, channelPublish as hostChannelPublish, channelSubscribe as hostChannelSubscribe, channelUnsubscribe as hostChannelUnsubscribe, channelAck as hostChannelAck, channelNack as hostChannelNack, channelCreate as hostChannelCreate, channelDelete as hostChannelDelete, channelDepth as hostChannelDepth } from "plexspaces:actor/channels@0.1.0";
 import { outboxDispatch as hostOutboxDispatch, outboxStatus as hostOutboxStatus } from "plexspaces:actor/outbox@0.1.0";
 import { register as hostRegistryRegister, unregister as hostRegistryUnregister, lookup as hostRegistryLookup, lookupByAlias as hostRegistryLookupByAlias, discover as hostRegistryDiscover, heartbeat as hostRegistryHeartbeat } from "plexspaces:actor/registry@0.1.0";
@@ -2632,6 +2939,7 @@ var Host = class {
     this.blob = new BlobClient();
     this.channel = new Channel();
     this.outbox = new Outbox();
+    this.durability = new Durability(hostDurability);
   }
   /**
    * Create an ergonomic HTTP client for a named service link.
@@ -2760,8 +3068,8 @@ var Host = class {
    * WIT `payload` is opaque bytes; pass UTF-8 JSON bytes so the host matches Go/Rust guest JSON.
    */
   sendAfter(delayMs, msgType, payload) {
-    const text = payload !== void 0 ? JSON.stringify(payload) : "{}";
-    const payloadBytes = new TextEncoder().encode(text);
+    const text2 = payload !== void 0 ? JSON.stringify(payload) : "{}";
+    const payloadBytes = new TextEncoder().encode(text2);
     const raw = safeCall(hostSendAfter, BigInt(delayMs), msgType, payloadBytes);
     if (typeof raw === "string") {
       return raw;
@@ -3150,8 +3458,8 @@ var ActorRouter = class {
   }
   /** WIT `init(config: payload) -> result<_, actor-error>` */
   init(configJson) {
-    const text = decodeWitPayloadUtf8(configJson);
-    const config = text.trim() ? JSON.parse(text) : {};
+    const text2 = decodeWitPayloadUtf8(configJson);
+    const config = text2.trim() ? JSON.parse(text2) : {};
     const actorType = config.actor_type || "";
     const role = config.role || "";
     let factory = actorType ? this.factories[actorType] : void 0;
@@ -3162,7 +3470,7 @@ var ActorRouter = class {
       throw new Error(`ERROR: no actor registered for actor_type='${actorType}' role='${role}'`);
     }
     this.active = factory();
-    this.active.init(text);
+    this.active.init(text2);
   }
   /** WIT `handle(...) -> result<payload, actor-error>` */
   handle(fromActor, msgType, payloadJson) {
@@ -3351,14 +3659,14 @@ var SessionActor = class extends PlexSpacesActor {
       return { error: "session_not_connected" };
     }
     const channelId = String(payload.channel_id ?? "");
-    const text = String(payload.text ?? "");
+    const text2 = String(payload.text ?? "");
     return host.ask(
       channelActorId(this.state.guild_id, channelId),
       "post_message",
       {
         user_id: this.state.user_id,
         session_id: this.state.session_id,
-        text
+        text: text2
       },
       5e3
     );
@@ -3381,7 +3689,7 @@ var SessionActor = class extends PlexSpacesActor {
     const channelId = String(payload.channel_id ?? "");
     const messageId = String(payload.message_id ?? "");
     const fromUser = String(payload.from_user ?? "");
-    const text = String(payload.text ?? "");
+    const text2 = String(payload.text ?? "");
     const deliveredAtMs = Number(payload.delivered_at_ms ?? 0);
     const eventType = String(payload.event_type ?? "message");
     const event = {
@@ -3390,7 +3698,7 @@ var SessionActor = class extends PlexSpacesActor {
       channel_id: channelId,
       message_id: messageId,
       from_user: fromUser,
-      text,
+      text: text2,
       delivered_at_ms: deliveredAtMs
     };
     const recent = [...this.state.delivered_events, event];
@@ -3670,7 +3978,7 @@ var ChannelActor = class extends PlexSpacesActor {
   }
   onPost_message(payload) {
     const userId = String(payload.user_id ?? "");
-    const text = String(payload.text ?? "");
+    const text2 = String(payload.text ?? "");
     const sessionId = String(payload.session_id ?? "");
     if (!(userId in this.state.member_index)) {
       return { error: "user_not_in_channel", user_id: userId };
@@ -3682,7 +3990,7 @@ var ChannelActor = class extends PlexSpacesActor {
       guild_id: this.state.guild_id,
       channel_id: this.state.channel_id,
       user_id: userId,
-      text,
+      text: text2,
       session_id: sessionId,
       message_id: messageId,
       stored_at_ms: storedAtMs
@@ -3692,7 +4000,7 @@ var ChannelActor = class extends PlexSpacesActor {
       channel_id: this.state.channel_id,
       message_id: messageId,
       from_user: userId,
-      text,
+      text: text2,
       delivered_at_ms: storedAtMs,
       event_type: "message"
     };
@@ -3763,7 +4071,7 @@ var MessageStoreActor = class extends PlexSpacesActor {
     const guildId = String(payload.guild_id ?? "");
     const channelId = String(payload.channel_id ?? "");
     const userId = String(payload.user_id ?? "");
-    const text = String(payload.text ?? "");
+    const text2 = String(payload.text ?? "");
     const sessionId = String(payload.session_id ?? "");
     const messageIdArg = String(payload.message_id ?? "");
     const storedAtMsArg = Number(payload.stored_at_ms ?? 0);
@@ -3776,7 +4084,7 @@ var MessageStoreActor = class extends PlexSpacesActor {
       guild_id: this.state.guild_id,
       channel_id: this.state.channel_id,
       user_id: userId,
-      text,
+      text: text2,
       session_id: sessionId,
       stored_at_ms: resolvedStoredAtMs
     };
@@ -3832,7 +4140,7 @@ var FanoutActor = class extends PlexSpacesActor {
     const channelId = String(payload.channel_id ?? "");
     const messageId = String(payload.message_id ?? "");
     const fromUser = String(payload.from_user ?? "");
-    const text = String(payload.text ?? "");
+    const text2 = String(payload.text ?? "");
     const deliveredAtMs = Number(payload.delivered_at_ms ?? 0);
     const eventType = String(payload.event_type ?? "message");
     const group = channelGroup(guildId, channelId);
@@ -3848,7 +4156,7 @@ var FanoutActor = class extends PlexSpacesActor {
         channel_id: channelId,
         message_id: messageId,
         from_user: fromUser,
-        text,
+        text: text2,
         delivered_at_ms: deliveredAtMs,
         event_type: eventType
       });

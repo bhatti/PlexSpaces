@@ -56,7 +56,7 @@ use std::collections::HashMap;
 use plexspaces_actor::RequestContext;
 use serde_json::Value;
 
-use crate::storage::{PageRequest, WorkflowStorage};
+use crate::storage::{CursorPageRequest, WorkflowStorage};
 use crate::types::{StepExecution, StepExecutionExt, StepStatus, WorkflowError};
 
 /// Rows of the step history read per storage call when a resume loads its log. Decision: 500,
@@ -159,10 +159,13 @@ impl ResumeLog {
             WorkflowError::Storage(message) => WorkflowError::Storage(format!(
                 "Cannot read the step history of execution '{execution_id}' to resume it: {message}"
             )),
+            WorkflowError::StorageUnavailable(message) => WorkflowError::StorageUnavailable(format!(
+                "Cannot read the step history of execution '{execution_id}' to resume it: {message}"
+            )),
             other => other,
         };
         let mut history = Vec::new();
-        let mut request = PageRequest::first(page_size);
+        let mut request = CursorPageRequest::first(page_size);
         loop {
             let page = storage
                 .get_step_execution_history(ctx, execution_id, request)
@@ -175,7 +178,7 @@ impl ResumeLog {
                      {max_rows} rows, which is more than a resume loads into memory"
                 )));
             }
-            match PageRequest::following(page_size, page.next) {
+            match CursorPageRequest::following(page_size, page.next) {
                 Some(next) => request = next,
                 None => return Ok(Self::from_history(execution_id, history)),
             }

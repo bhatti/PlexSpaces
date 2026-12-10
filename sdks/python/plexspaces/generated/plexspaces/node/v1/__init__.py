@@ -26,6 +26,7 @@ from ...application import v1 as __application_v1__
 from ...channel import v1 as __channel_v1__
 from ...circuitbreaker import prv as __circuitbreaker_prv__
 from ...common import v1 as __common_v1__
+from ...pool import v1 as __pool_v1__
 from ...security import v1 as __security_v1__
 from ...storage import v1 as __storage_v1__
 
@@ -211,10 +212,7 @@ class TaskRouterErrorCode(betterproto.Enum):
     TASK_ROUTER_ERROR_CHANNEL_ERROR = 3
     """Internal channel error"""
 
-    TASK_ROUTER_ERROR_INVALID_STRATEGY = 4
-    """Routing strategy is not valid for this request"""
-
-    TASK_ROUTER_ERROR_MISSING_TENANT = 5
+    TASK_ROUTER_ERROR_MISSING_TENANT = 4
     """The request context carries no tenant id"""
 
 
@@ -340,7 +338,7 @@ class ReleaseSpec(betterproto.Message):
     """Node configuration"""
 
     runtime: "RuntimeConfig" = betterproto.message_field(5)
-    """Runtime configuration (gRPC, middleware, health)"""
+    """Runtime configuration (gRPC, health)"""
 
     system_applications: List[str] = betterproto.string_field(6)
     """System applications (always included)"""
@@ -440,6 +438,85 @@ class NodeConfig(betterproto.Message):
      Example: if listen_addr is "0.0.0.0:8000", blob_http_port defaults to 8100.
     """
 
+    max_thin_sessions_per_tenant: int = betterproto.uint32_field(23)
+    """
+    Maximum concurrent /ws (thin node) sessions one tenant may hold on this node.
+     0 = default (256). A further upgrade is refused so one tenant cannot fill the node table.
+    """
+
+    max_thin_sessions: int = betterproto.uint32_field(24)
+    """
+    Maximum concurrent /ws (thin node) sessions on this node across all tenants.
+     0 = default (4096).
+    """
+
+    actor_quota: "ActorQuota" = betterproto.message_field(25)
+    """
+    Per-tenant limit on registered actors on this node. Absent = built-in finite default.
+    """
+
+    supervision_limits: "SupervisionLimits" = betterproto.message_field(26)
+    """
+    Bounds on the shape of a supervision tree a deploy may declare. Absent = built-in defaults.
+    """
+
+    scheduling_limits: "SchedulingLimits" = betterproto.message_field(27)
+    """
+    Bounds of the scheduler's work per sweep. Absent = built-in defaults.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class SchedulingLimits(betterproto.Message):
+    """
+    Bounds of the background scheduler. A zero value means the built-in default.
+    """
+
+    max_attempts: int = betterproto.uint32_field(1)
+    """
+    Claims of one request that may fail before it ends FAILED. Default 5.
+    """
+
+    sweep_limit: int = betterproto.uint32_field(2)
+    """
+    Requests loaded per sweep (keyset-paged), so a backlog is never held in memory at once.
+     Default 100.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class SupervisionLimits(betterproto.Message):
+    """
+    Bounds on a supervision tree, checked before any child of it starts. A tenant-authored spec
+     could otherwise declare a tree deep or wide enough to exhaust memory or the stack during
+     validation, before the actor cap applies. A zero value means the built-in default.
+    """
+
+    max_tree_depth: int = betterproto.uint32_field(1)
+    """Deepest nesting of supervisors below the root supervisor. Default 8."""
+
+    max_tree_children: int = betterproto.uint32_field(2)
+    """
+    Most children (workers and nested supervisors together) in one tree. Default 10000.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class ActorQuota(betterproto.Message):
+    """
+    Per-tenant cap on the actors registered on one node (running and passivated virtual actors).
+     A spawn or shard-group creation over the cap is refused with RESOURCE_EXHAUSTED; there is no
+     "unlimited": every value must be positive.
+    """
+
+    default_max_actors: int = betterproto.uint32_field(1)
+    """Cap of every tenant without an override."""
+
+    tenant_overrides: Dict[str, int] = betterproto.map_field(
+        2, betterproto.TYPE_STRING, betterproto.TYPE_UINT32
+    )
+    """Cap per tenant id; replaces the default for that tenant."""
+
 
 @dataclass(eq=False, repr=False)
 class NodeRegistryConfig(betterproto.Message):
@@ -495,7 +572,7 @@ class NodeRegistryConfig(betterproto.Message):
 
     db_sync_interval_seconds: int = betterproto.uint32_field(22)
     """
-    Anti-entropy sync interval in seconds
+    Database sync interval in seconds
     
      How often to sync local state with database (if use_shared_db=true).
      Default: 30 seconds
@@ -608,15 +685,6 @@ class SwimConfig(betterproto.Message):
      Default: 5
     """
 
-    anti_entropy_interval_seconds: int = betterproto.uint32_field(10)
-    """
-    Anti-entropy sync interval in seconds
-    
-     How often to perform full state sync with a random peer.
-     Ensures consistency even if some updates are lost.
-     Default: 30 seconds
-    """
-
 
 @dataclass(eq=False, repr=False)
 class DefaultVirtualActorConfig(betterproto.Message):
@@ -657,7 +725,7 @@ class RuntimeConfig(betterproto.Message):
     Runtime configuration
 
      ## Purpose
-     Defines runtime services (gRPC, middleware, health monitoring, security, blob storage,
+     Defines runtime services (gRPC, health monitoring, security, blob storage,
      and unified storage backends).
     """
 
@@ -843,6 +911,105 @@ class RuntimeConfig(betterproto.Message):
      node start; unset means every default of WorkflowRunnerConfig.
     """
 
+    pools: List["PoolTemplate"] = betterproto.message_field(23)
+    """
+    Worker pools every (tenant, namespace) can check out of. A template is only a definition:
+     the pool of a scope is created, with real actors as workers, on that scope's first checkout
+     of the template's name, so scopes never share workers. Empty means the node offers no pools
+     and a guest's pool call fails with POOL_NOT_FOUND.
+    """
+
+    pool_quota: "PoolQuotaConfig" = betterproto.message_field(24)
+    """
+    Per-scope limits on pools; unset means every default of PoolQuotaConfig.
+    """
+
+    secrets: "SecretsConfig" = betterproto.message_field(25)
+    """
+    Where guests and actors read secrets from (the SECRETS facet). Unset means the node has no
+     secrets and the facet fails to attach.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class SecretsConfig(betterproto.Message):
+    """
+    Read-only, tenant-scoped secrets.
+
+     ## Purpose
+     One provider and the names each tenant may read. A name that is not granted is NOT_FOUND,
+     the same as a missing one, so a caller cannot probe which secrets exist.
+    """
+
+    env: "EnvSecrets" = betterproto.message_field(1, group="provider")
+    """
+    Environment variables named `<prefix><TENANT>__<NAME>` (tenant and name upper-cased, any
+     other character than A-Z, 0-9 mapped to `_`).
+    """
+
+    directory: "DirectorySecrets" = betterproto.message_field(2, group="provider")
+    """
+    A mounted directory `<path>/<tenant>/<name>` (the Kubernetes secret-volume layout).
+     A path is resolved and must stay inside `<path>/<tenant>`: a Kubernetes volume's
+     `name -> ..data/name` links work, a link that leaves the tenant's directory is NOT_FOUND.
+    """
+
+    grants: List["SecretGrant"] = betterproto.message_field(3)
+    """Names each tenant may read. A tenant without a grant reads nothing."""
+
+
+@dataclass(eq=False, repr=False)
+class EnvSecrets(betterproto.Message):
+    """Environment-variable secrets."""
+
+    prefix: str = betterproto.string_field(1)
+    """Variable-name prefix. Default "PLEXSPACES_SECRET_"."""
+
+
+@dataclass(eq=False, repr=False)
+class DirectorySecrets(betterproto.Message):
+    """Directory-mounted secrets."""
+
+    path: str = betterproto.string_field(1)
+    """Absolute path of the mounted directory."""
+
+
+@dataclass(eq=False, repr=False)
+class SecretGrant(betterproto.Message):
+    """The secret names one tenant may read."""
+
+    tenant_id: str = betterproto.string_field(1)
+    names: List[str] = betterproto.string_field(2)
+    """
+    Allowed names; each is 1..128 characters of `[A-Za-z0-9._-]`, not starting with `.`.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class PoolTemplate(betterproto.Message):
+    """
+    A pool definition, named by `pool.name`; `pool.actor_config.actor_type` is the behavior class
+     every worker is spawned from (it must be a class the node can spawn).
+    """
+
+    pool: "__pool_v1__.PoolConfig" = betterproto.message_field(1)
+
+
+@dataclass(eq=False, repr=False)
+class PoolQuotaConfig(betterproto.Message):
+    """
+    What one (tenant, namespace) may hold, so one scope cannot exhaust the node.
+    """
+
+    max_pools: int = betterproto.uint32_field(1)
+    """Most pools alive at once in one scope. 0 means the default (16)."""
+
+    max_workers: int = betterproto.uint32_field(2)
+    """
+    Most workers over all pools of one scope (each pool counts its `max_size`). 0 means the
+     default (256).
+    """
+
 
 @dataclass(eq=False, repr=False)
 class WorkflowRunnerConfig(betterproto.Message):
@@ -937,6 +1104,18 @@ class WorkflowRunnerConfig(betterproto.Message):
      that is longer; an explicit value below the initial wait is refused.
     """
 
+    max_map_concurrency: int = betterproto.uint32_field(10)
+    """
+    Most items of one map step that run at the same time; a definition asking for more is
+     refused as invalid. Default 64.
+    """
+
+    max_map_items: int = betterproto.uint32_field(11)
+    """Most items one map step may fan out over. Default 1000."""
+
+    max_parallel_branches: int = betterproto.uint32_field(12)
+    """Most branches of one parallel step. Default 256."""
+
 
 @dataclass(eq=False, repr=False)
 class MetricsConfig(betterproto.Message):
@@ -983,13 +1162,22 @@ class GrpcConfig(betterproto.Message):
     """gRPC listen address (e.g., "0.0.0.0:8000")"""
 
     max_connections: int = betterproto.uint32_field(3)
-    """Maximum concurrent connections"""
+    """
+    Maximum concurrent connections on the node's HTTP/gRPC port and its blob REST port (each
+     listener counts its own). At the limit the node stops accepting until one closes, so
+     further clients wait in the kernel backlog instead of exhausting descriptors. 0 means the
+     default (10000).
+    """
 
     keepalive_interval_seconds: int = betterproto.uint64_field(4)
-    """Keepalive interval (seconds)"""
+    """
+    HTTP/2 keepalive: the server pings a connection that is silent this long and closes it
+     when the ping is not answered within 20 s, so a client that goes silent cannot hold a
+     connection forever. 0 means the default (30).
+    """
 
-    middleware: List["MiddlewareConfig"] = betterproto.message_field(5)
-    """Middleware stack (order matters!)"""
+    rate_limit: "GrpcRateLimitConfig" = betterproto.message_field(5)
+    """Per-tenant limit on user gRPC calls. Unset means no limit."""
 
     compression: "GrpcCompressionConfig" = betterproto.message_field(6)
     """
@@ -1005,6 +1193,24 @@ class GrpcConfig(betterproto.Message):
      meant for local development only. Native gRPC clients are not subject to CORS.
     """
 
+    tracing: "GrpcTracingConfig" = betterproto.message_field(8)
+    """
+    Distributed tracing of node gRPC (OTLP export). Unset means no tracing.
+    """
+
+    served_hosts: List[str] = betterproto.string_field(9)
+    """
+    Host names (the `Host` header, with a port when it is not the default) this node is
+     reached under, for example "node1.example.com:8000". A browser WebSocket whose Origin has
+     the same authority as its Host is accepted only when that Host is listed here (or is a
+     loopback address on a loopback bind); any other Origin must be in `cors_allowed_origins`.
+     Empty means loopback only. This closes DNS rebinding: an attacker page sends its own
+     name as both Origin and Host.
+    """
+
+    tcp_backlog: int = betterproto.uint32_field(10)
+    """Listen backlog of the TCP socket. 0 means the default (1024)."""
+
 
 @dataclass(eq=False, repr=False)
 class GrpcCompressionConfig(betterproto.Message):
@@ -1015,32 +1221,58 @@ class GrpcCompressionConfig(betterproto.Message):
 
 
 @dataclass(eq=False, repr=False)
-class MiddlewareConfig(betterproto.Message):
+class GrpcRateLimitConfig(betterproto.Message):
     """
-    Middleware configuration
+    Per-tenant rate limit of user gRPC calls (token bucket).
 
-     ## Purpose
-     Declarative middleware configuration for gRPC server.
-     Middleware executes in the order specified.
-
-     ## Supported Middleware Types
-     - "metrics": Prometheus metrics collection
-     - "tracing": OpenTelemetry distributed tracing
-     - "mtls": Mutual TLS authentication
-     - "compression": gzip/brotli compression
-     - "rate_limiting": Request rate limiting
+     ## Design
+     - Keyed by the VERIFIED tenant of the call: the layer runs after authentication, so a caller
+       cannot choose its bucket. Calls of peer nodes are never limited (they carry cluster work).
+       With authentication off there is no tenant and every caller shares one bucket.
+     - A refused call fails with RESOURCE_EXHAUSTED and `grpc-retry-pushback-ms`.
+     - Node-local: a cluster of N nodes admits up to N times the rate. A distributed limit needs a
+       shared store and is not provided.
     """
 
-    type: str = betterproto.string_field(1)
-    """Middleware type (e.g., "metrics", "tracing", "mtls")"""
+    requests_per_second: float = betterproto.double_field(1)
+    """Sustained calls per second per tenant. Must be greater than 0."""
 
-    enabled: bool = betterproto.bool_field(2)
-    """Enable this middleware"""
+    burst: int = betterproto.uint32_field(2)
+    """
+    Bucket size: calls a tenant may make at once after an idle period. Must be at least 1.
+    """
 
-    config: Dict[str, str] = betterproto.map_field(
-        3, betterproto.TYPE_STRING, betterproto.TYPE_STRING
-    )
-    """Middleware-specific configuration (JSON or map)"""
+    max_tenants: int = betterproto.uint32_field(3)
+    """
+    Tenants tracked at once; the least recently used bucket is dropped beyond that (the tenant
+     then restarts with a full bucket). 0 means 10000.
+    """
+
+
+@dataclass(eq=False, repr=False)
+class GrpcTracingConfig(betterproto.Message):
+    """
+    Distributed tracing of node gRPC through OpenTelemetry.
+
+     ## Design
+     - One server span per call, a child of the caller's W3C `traceparent` when present, and the
+       node injects `traceparent` into its own node-to-node calls, so one trace spans the cluster.
+     - Spans are exported over OTLP/gRPC.
+    """
+
+    otlp_endpoint: str = betterproto.string_field(1)
+    """
+    OTLP/gRPC collector endpoint (for example "http://otel-collector:4317"). Required.
+    """
+
+    service_name: str = betterproto.string_field(2)
+    """`service.name` of the exported spans. Empty means "plexspaces-node"."""
+
+    sampling_rate: float = betterproto.double_field(3)
+    """
+    Fraction (0.0 to 1.0) of calls without a sampled caller trace that start a new trace; a
+     call whose caller already sampled the trace always continues it.
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -1093,7 +1325,7 @@ class SecurityConfig(betterproto.Message):
     mTLS configuration
     
      Configures mutual TLS for service-to-service communication.
-     Required if mTLS is enabled in middleware.
+     Required if mTLS is enabled.
     """
 
     jwt: "__security_v1__.JwtConfig" = betterproto.message_field(3)
@@ -1101,7 +1333,7 @@ class SecurityConfig(betterproto.Message):
     JWT configuration for public APIs
     
      Configures JWT authentication for external/public APIs.
-     Required if JWT authentication is enabled in middleware.
+     Required if JWT authentication is enabled.
     """
 
     disable_auth: bool = betterproto.bool_field(4)
@@ -1142,6 +1374,16 @@ class SecurityConfig(betterproto.Message):
      loopback address is reachable only from its own host, so that is allowed; a node bound to
      any other address (0.0.0.0, a LAN or public address) refuses to start unless this is set.
      Setting it logs a prominent warning at startup. Only for isolated development networks.
+    """
+
+    trusted_proxies: List[str] = betterproto.string_field(8)
+    """
+    Reverse proxies and load balancers whose X-Forwarded-For header the node trusts, as IP
+     addresses or CIDR ranges (e.g. "10.0.0.0/8"). Empty = no proxy: the failed-authentication
+     limiter keys on the socket peer. Behind a load balancer set this, otherwise every client
+     shares the balancer's address and one attacker can block them all (the node logs a warning
+     at startup when authentication is on and this is empty). The release loader rejects an
+     entry that is neither an IP nor a CIDR.
     """
 
 
@@ -1402,6 +1644,9 @@ class ListNodesResponse(betterproto.Message):
     nodes: List["Node"] = betterproto.message_field(2)
     next_page_token: str = betterproto.string_field(3)
     total_count: int = betterproto.int32_field(4)
+    """
+    Number of entries in THIS page (not a count across pages; use next_page_token to continue).
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -1687,7 +1932,9 @@ class ListConnectedNodesResponse(betterproto.Message):
     """Token for next page"""
 
     total_count: int = betterproto.int32_field(4)
-    """Total count (if available)"""
+    """
+    Number of entries in THIS page (not a count across pages; use next_page_token to continue).
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -1744,6 +1991,9 @@ class ListNodeApplicationsResponse(betterproto.Message):
     applications: List["NodeApplicationInfo"] = betterproto.message_field(2)
     next_page_token: str = betterproto.string_field(3)
     total_count: int = betterproto.int32_field(4)
+    """
+    Number of entries in THIS page (not a count across pages; use next_page_token to continue).
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -1902,33 +2152,6 @@ class MembershipUpdate(betterproto.Message):
         5, betterproto.TYPE_STRING, betterproto.TYPE_STRING
     )
     """Metadata/capabilities"""
-
-
-@dataclass(eq=False, repr=False)
-class SyncMembershipRequest(betterproto.Message):
-    """Sync membership request - Full state exchange"""
-
-    request_id: str = betterproto.string_field(1)
-    """Requesting node's ID"""
-
-    source_node_id: str = betterproto.string_field(2)
-    members: List["MembershipUpdate"] = betterproto.message_field(3)
-    """Requesting node's full membership state"""
-
-    is_push: bool = betterproto.bool_field(4)
-    """Whether this is a push (true) or pull (false) sync"""
-
-
-@dataclass(eq=False, repr=False)
-class SyncMembershipResponse(betterproto.Message):
-    """Sync membership response"""
-
-    request_id: str = betterproto.string_field(1)
-    """Responding node's full membership state"""
-
-    members: List["MembershipUpdate"] = betterproto.message_field(2)
-    updates_applied: int = betterproto.int32_field(3)
-    """Number of updates received that were new/updated"""
 
 
 @dataclass(eq=False, repr=False)
@@ -2331,23 +2554,6 @@ class NodeServiceStub(betterproto.ServiceStub):
             metadata=metadata,
         )
 
-    async def sync_membership(
-        self,
-        sync_membership_request: "SyncMembershipRequest",
-        *,
-        timeout: Optional[float] = None,
-        deadline: Optional["Deadline"] = None,
-        metadata: Optional["MetadataLike"] = None
-    ) -> "SyncMembershipResponse":
-        return await self._unary_unary(
-            "/plexspaces.node.v1.NodeService/SyncMembership",
-            sync_membership_request,
-            SyncMembershipResponse,
-            timeout=timeout,
-            deadline=deadline,
-            metadata=metadata,
-        )
-
     async def connect_nodes(
         self,
         connect_nodes_request: "ConnectNodesRequest",
@@ -2525,11 +2731,6 @@ class NodeServiceBase(ServiceBase):
     async def ping_req(self, ping_req_request: "PingReqRequest") -> "PingReqResponse":
         raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
 
-    async def sync_membership(
-        self, sync_membership_request: "SyncMembershipRequest"
-    ) -> "SyncMembershipResponse":
-        raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
-
     async def connect_nodes(
         self, connect_nodes_request: "ConnectNodesRequest"
     ) -> "ConnectNodesResponse":
@@ -2634,14 +2835,6 @@ class NodeServiceBase(ServiceBase):
         response = await self.ping_req(request)
         await stream.send_message(response)
 
-    async def __rpc_sync_membership(
-        self,
-        stream: "grpclib.server.Stream[SyncMembershipRequest, SyncMembershipResponse]",
-    ) -> None:
-        request = await stream.recv_message()
-        response = await self.sync_membership(request)
-        await stream.send_message(response)
-
     async def __rpc_connect_nodes(
         self, stream: "grpclib.server.Stream[ConnectNodesRequest, ConnectNodesResponse]"
     ) -> None:
@@ -2730,12 +2923,6 @@ class NodeServiceBase(ServiceBase):
                 grpclib.const.Cardinality.UNARY_UNARY,
                 PingReqRequest,
                 PingReqResponse,
-            ),
-            "/plexspaces.node.v1.NodeService/SyncMembership": grpclib.const.Handler(
-                self.__rpc_sync_membership,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                SyncMembershipRequest,
-                SyncMembershipResponse,
             ),
             "/plexspaces.node.v1.NodeService/ConnectNodes": grpclib.const.Handler(
                 self.__rpc_connect_nodes,

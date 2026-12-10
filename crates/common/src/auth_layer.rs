@@ -58,6 +58,51 @@ impl AuthLayerApplied {
     }
 }
 
+/// Marker on a response whose authentication failure counts toward the failed-auth limiter: the
+/// credential was a bad-signature, bad-format or revoked token.
+///
+/// Decision: a typed response extension set by the auth layers, so the limiter never reads a
+/// status code or message. Expired tokens, missing credentials, 403, 429 and 503 carry no marker.
+/// docs/security.md, "Failed-auth limiter".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CountedAuthFailure;
+
+/// Request extension through which an authentication layer tells the failed-auth limiter that it
+/// reached its decision about the caller (accepted, or refused for good).
+///
+/// Decision: the in-flight slot is freed at this signal, not at the end of the response, so slow
+/// authenticated calls from one address are not refused. The receiver is a named
+/// [`AuthDecisionSink`], not a closure. docs/security.md, "Failed-auth limiter".
+#[derive(Clone)]
+pub struct AuthDecision {
+    sink: std::sync::Arc<dyn AuthDecisionSink>,
+}
+
+/// The receiver of an authentication layer's decision; the node's failed-auth limiter implements
+/// it with its `DecisionSink`.
+pub trait AuthDecisionSink: Send + Sync {
+    /// The layer decided; `failed` is true for a refusal that counts toward the limiter. May be
+    /// called more than once for one request.
+    fn decided(&self, failed: bool);
+}
+
+impl AuthDecision {
+    /// A signal that calls `sink.decided(counted_failure)` when the layer decides.
+    pub fn new(sink: std::sync::Arc<dyn AuthDecisionSink>) -> Self {
+        Self { sink }
+    }
+
+    /// Reports the decision of the layer for the request with `extensions`: `counted_failure` is
+    /// true for a refusal that counts toward the limiter (see [`CountedAuthFailure`]). A request
+    /// that carries no signal (no limiter in front of the layer) is left alone; what a repeated
+    /// decision does is up to the sink.
+    pub fn report(extensions: &http::Extensions, counted_failure: bool) {
+        if let Some(signal) = extensions.get::<Self>() {
+            signal.sink.decided(counted_failure);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,5 +115,38 @@ mod tests {
         assert_eq!(AuthLayerApplied::of(&extensions).map(|m| m.auth_enabled()), Some(false));
         extensions.insert(AuthLayerApplied::new(true));
         assert_eq!(AuthLayerApplied::of(&extensions), Some(AuthLayerApplied::new(true)));
+    }
+
+    /// Records every decision it is told about.
+    #[derive(Default)]
+    struct Recorded(std::sync::Mutex<Vec<bool>>);
+
+    impl AuthDecisionSink for Recorded {
+        fn decided(&self, failed: bool) {
+            self.0.lock().unwrap().push(failed);
+        }
+    }
+
+    #[test]
+    fn a_reported_decision_reaches_the_sink_of_the_request() {
+        let sink = std::sync::Arc::new(Recorded::default());
+        let mut extensions = http::Extensions::new();
+        extensions.insert(AuthDecision::new(sink.clone()));
+
+        AuthDecision::report(&extensions, true);
+        AuthDecision::report(&extensions, false);
+
+        assert_eq!(*sink.0.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn a_request_without_a_signal_reports_to_no_sink() {
+        let sink = std::sync::Arc::new(Recorded::default());
+        let mut other_request = http::Extensions::new();
+        other_request.insert(AuthDecision::new(sink.clone()));
+
+        AuthDecision::report(&http::Extensions::new(), true);
+
+        assert!(sink.0.lock().unwrap().is_empty());
     }
 }

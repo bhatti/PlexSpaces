@@ -107,6 +107,8 @@
 //  └─ ... (can have thousands of identical workers)
 //
 // Use when: Many identical workers (e.g., connection pool, request handlers)
+// Runtime: restarts like ONE_FOR_ONE; the identical-worker template lives in the ChildSpec,
+// there is no separate dynamic-start behavior.
 // ```
 //
 // ## Restart Intensity Example
@@ -133,11 +135,11 @@ import "google/api/annotations.proto";
 import "google/api/field_behavior.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
-import "plexspaces/v1/common.proto";
+import "plexspaces/v1/common/common.proto";
 import "plexspaces/v1/mailbox/mailbox.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
-option go_package = "github.com/bhatti/plexspaces/gen/go/plexspaces/v1/supervision/supervision;plexspaces_supervision_v1";
+option go_package = "github.com/bhatti/PlexSpaces/gen/go/plexspaces/v1/supervision/supervision;plexspaces_supervision_v1";
 option java_multiple_files = true;
 option java_package = "com.bhatti.plexspaces.supervision.v1";
 option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
@@ -147,7 +149,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     description: "Erlang/OTP-style supervision trees for fault-tolerant actor systems"
     contact: {
       name: "PlexSpaces"
-      url: "https://github.com/bhatti/plexspaces"
+      url: "https://github.com/bhatti/PlexSpaces"
     }
   }
   schemes: HTTPS
@@ -196,7 +198,7 @@ enum SupervisionStrategy {
   // Restart failed child and all children started after it
   SUPERVISION_STRATEGY_REST_FOR_ONE = 3;
 
-  // Simple one-for-one: all children are identical (worker pools)
+  // Simple one-for-one: all children are identical (worker pools); restarts like ONE_FOR_ONE
   SUPERVISION_STRATEGY_SIMPLE_ONE_FOR_ONE = 4;
 
   // Adaptive: learns from failure patterns and adapts strategy automatically
@@ -552,6 +554,10 @@ enum SupervisorEventType {
   SUPERVISOR_EVENT_CHILD_FAILED = 4;
   SUPERVISOR_EVENT_MAX_RESTARTS_EXCEEDED = 5;
   SUPERVISOR_EVENT_STRATEGY_ADAPTED = 6;
+  // The replacement of a crashed child could not be started or registered (start/init error, or
+  // the tenant is at its actor cap). `reason` carries the error. The child is left without an
+  // instance, which CHILD_FAILED alone does not tell a subscriber.
+  SUPERVISOR_EVENT_CHILD_RESTART_FAILED = 7;
 }
 
 // Supervisor event with associated data (emitted to the event channel)

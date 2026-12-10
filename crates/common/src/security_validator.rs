@@ -53,6 +53,10 @@ pub enum SecurityValidationError {
     #[error("JWT authentication is enabled but the ES256 private key is missing. Required: Set PLEXSPACES_JWT_PRIVATE_KEY_FILE (or PLEXSPACES_JWT_PRIVATE_KEY), or configure SecurityConfig.jwt.private_key_file / private_key_pem in release config")]
     MissingJwtPrivateKey,
 
+    /// A `trusted_proxies` entry is neither an IP address nor a CIDR range.
+    #[error("SecurityConfig.trusted_proxies: {0}")]
+    InvalidTrustedProxy(#[from] crate::trusted_proxies::InvalidTrustedProxy),
+
     /// An HS256 shared secret was supplied, which is not supported.
     #[error("HS256 is not supported: PLEXSPACES_JWT_SECRET must be unset. Use an ES256 key via PLEXSPACES_JWT_PRIVATE_KEY_FILE")]
     UnsupportedJwtSecret,
@@ -96,6 +100,7 @@ pub enum SecurityValidationError {
 /// * `Err(SecurityValidationError)` - Configuration is invalid (fatal)
 ///
 /// ## Behavior
+/// - A `trusted_proxies` entry that is neither an IP address nor a CIDR range is rejected
 /// - If auth is disabled (via PLEXSPACES_DISABLE_AUTH or disable_auth=true), validation is skipped
 /// - With auth enabled, a leftover `PLEXSPACES_JWT_SECRET` is rejected whether or not JWT is
 ///   enabled in the config
@@ -106,6 +111,9 @@ pub enum SecurityValidationError {
 pub async fn validate_security_config(
     config: &SecurityConfig,
 ) -> Result<(), SecurityValidationError> {
+    // A malformed proxy list is a configuration error whether or not auth is on.
+    crate::trusted_proxies::TrustedProxies::parse(&config.trusted_proxies)?;
+
     // Check if auth is disabled via env variable (for testing)
     // `debug!` is level-filtered by the subscriber; messages carry no interpolation.
     if get_env_bool(ENV_DISABLE_AUTH) {
@@ -759,6 +767,22 @@ mod tests {
         };
 
         assert!(validate_security_config(&config).await.is_ok());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_trusted_proxy_that_is_neither_an_address_nor_a_range_is_rejected_even_with_auth_off() {
+        for disable_auth in [false, true] {
+            let config = SecurityConfig {
+                disable_auth,
+                trusted_proxies: vec!["10.0.0.0/8".to_string(), "lb.example.com".to_string()],
+                ..Default::default()
+            };
+            assert!(matches!(
+                validate_security_config(&config).await.unwrap_err(),
+                SecurityValidationError::InvalidTrustedProxy(_)
+            ));
+        }
     }
 
     #[tokio::test]

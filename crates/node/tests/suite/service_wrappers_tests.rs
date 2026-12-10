@@ -60,15 +60,11 @@ async fn test_actor_service_wrapper_send_message_remote_not_implemented() {
         )
         .await;
 
-    // Should fail - either "Actor not found", "Node not found", or "not yet implemented"
-    assert!(result.is_err());
+    // A failed remote hop is the one fixed text for every caller, whatever the transport said.
     let error_msg = result.unwrap_err().to_string();
     assert!(
-        error_msg.contains("not yet implemented")
-            || error_msg.contains("Actor not found")
-            || error_msg.contains("Node not found")
-            || error_msg.contains("ActorTransportClient not available"),
-        "Expected error about remote messaging, actor not found, or node not found, got: {}",
+        error_msg.contains("Send failed: remote node is unavailable"),
+        "Expected the fixed remote-hop text, got: {}",
         error_msg
     );
 }

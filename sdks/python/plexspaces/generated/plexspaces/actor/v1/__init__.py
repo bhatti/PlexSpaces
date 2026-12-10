@@ -135,6 +135,8 @@ class ActorErrorCode(betterproto.Enum):
     ACTOR_ERROR_BEHAVIOR_ERROR = 8
     ACTOR_ERROR_JOURNAL_ERROR = 9
     ACTOR_ERROR_PLACEMENT_CONFLICT = 10
+    ACTOR_ERROR_LIMIT_REACHED = 11
+    ACTOR_ERROR_CLASS_NOT_REGISTERED = 12
 
 
 class BehaviorErrorCode(betterproto.Enum):
@@ -161,6 +163,23 @@ class SupervisorErrorCode(betterproto.Enum):
     SUPERVISOR_ERROR_CHILD_NOT_FOUND = 3
     SUPERVISOR_ERROR_SHUTDOWN_TIMEOUT = 4
     SUPERVISOR_ERROR_CONFIG_ERROR = 5
+    SUPERVISOR_ERROR_SHUTDOWN_TASK_FAILED = 6
+    """
+    A task that stops part of the supervision tree panicked, was cancelled or could not be
+     locked by its deadline; the other children were still stopped.
+    """
+
+    SUPERVISOR_ERROR_FACET_FAILED = 7
+    """
+    A facet declared on a child could not be created or attached; the child was not started
+     (or its replacement was not), so it never runs without a facet it declared.
+    """
+
+    SUPERVISOR_ERROR_CLASS_NOT_REGISTERED = 8
+    """
+    The child names a behavior class that is not registered in the application scope; fix the
+     spec or register the class, a retry cannot succeed.
+    """
 
 
 class GenServerErrorCode(betterproto.Enum):
@@ -208,6 +227,19 @@ class PoolServiceErrorCode(betterproto.Enum):
     POOL_SERVICE_ERROR_POOL_DRAINING = 5
     POOL_SERVICE_ERROR_INVALID_CONFIG = 6
     POOL_SERVICE_ERROR_ACTOR_ERROR = 7
+    POOL_SERVICE_ERROR_INVALID_CHECKOUT = 8
+    """
+    A checkin that does not match the checkout it claims (unknown checkout, other actor).
+    """
+
+    POOL_SERVICE_ERROR_QUOTA_EXCEEDED = 9
+    """The scope already holds its configured maximum of pools or workers."""
+
+    POOL_SERVICE_ERROR_POOL_ALREADY_EXISTS = 10
+    """A pool of that name already exists in the scope."""
+
+    POOL_SERVICE_ERROR_POOL_BUSY = 11
+    """The pool has workers checked out and the delete did not force."""
 
 
 class PlacementStrategy(betterproto.Enum):
@@ -494,6 +526,24 @@ class ActorRefErrorCode(betterproto.Enum):
     ACTOR_TERMINATED = 4
     TIMEOUT = 5
     REMOTE_NOT_IMPLEMENTED = 6
+
+
+class ActorSendErrorCode(betterproto.Enum):
+    """
+    Why `ActorService::send` failed, so a sender can tell a gone actor from a failing route.
+    """
+
+    UNSPECIFIED = 0
+    NOT_FOUND = 1
+    """The target actor does not exist (in the caller's scope)"""
+
+    UNAVAILABLE = 2
+    """
+    The target or the route to it is temporarily unreachable; a retry can succeed
+    """
+
+    FAILED = 3
+    """Any other failure"""
 
 
 class ResourceProfile(betterproto.Enum):
@@ -1014,9 +1064,20 @@ class SendToShardRequest(betterproto.Message):
     request_id: str = betterproto.string_field(1)
     group_id: str = betterproto.string_field(2)
     partition_key: bytes = betterproto.bytes_field(3)
+    """
+    Routes by key: the same key always reaches the same shard. Exactly one of `partition_key`
+     and `load_balancing` must be set.
+    """
+
     message: "__common_v1__.Message" = betterproto.message_field(4)
     wait_for_response: bool = betterproto.bool_field(5)
     timeout: timedelta = betterproto.message_field(6)
+    load_balancing: "LoadBalancingStrategy" = betterproto.enum_field(7)
+    """
+    Routes to one shard by load instead of by key (round robin, least loaded by mailbox depth,
+     random), for tasks that do not need a stable shard. Exactly one of `partition_key` and
+     `load_balancing` must be set.
+    """
 
 
 @dataclass(eq=False, repr=False)
@@ -2738,6 +2799,40 @@ class ActorServiceStub(betterproto.ServiceStub):
             metadata=metadata,
         )
 
+    async def peer_link_actor(
+        self,
+        link_actor_request: "LinkActorRequest",
+        *,
+        timeout: Optional[float] = None,
+        deadline: Optional["Deadline"] = None,
+        metadata: Optional["MetadataLike"] = None
+    ) -> "LinkActorResponse":
+        return await self._unary_unary(
+            "/plexspaces.actor.v1.ActorService/PeerLinkActor",
+            link_actor_request,
+            LinkActorResponse,
+            timeout=timeout,
+            deadline=deadline,
+            metadata=metadata,
+        )
+
+    async def peer_unlink_actor(
+        self,
+        unlink_actor_request: "UnlinkActorRequest",
+        *,
+        timeout: Optional[float] = None,
+        deadline: Optional["Deadline"] = None,
+        metadata: Optional["MetadataLike"] = None
+    ) -> "UnlinkActorResponse":
+        return await self._unary_unary(
+            "/plexspaces.actor.v1.ActorService/PeerUnlinkActor",
+            unlink_actor_request,
+            UnlinkActorResponse,
+            timeout=timeout,
+            deadline=deadline,
+            metadata=metadata,
+        )
+
     async def notify_actor_down(
         self,
         actor_down_notification: "ActorDownNotification",
@@ -3123,6 +3218,16 @@ class ActorServiceBase(ServiceBase):
     ) -> "UnlinkActorResponse":
         raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
 
+    async def peer_link_actor(
+        self, link_actor_request: "LinkActorRequest"
+    ) -> "LinkActorResponse":
+        raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
+
+    async def peer_unlink_actor(
+        self, unlink_actor_request: "UnlinkActorRequest"
+    ) -> "UnlinkActorResponse":
+        raise grpclib.GRPCError(grpclib.const.Status.UNIMPLEMENTED)
+
     async def notify_actor_down(
         self, actor_down_notification: "ActorDownNotification"
     ) -> "__common_v1__.Empty":
@@ -3288,6 +3393,20 @@ class ActorServiceBase(ServiceBase):
     ) -> None:
         request = await stream.recv_message()
         response = await self.unlink_actor(request)
+        await stream.send_message(response)
+
+    async def __rpc_peer_link_actor(
+        self, stream: "grpclib.server.Stream[LinkActorRequest, LinkActorResponse]"
+    ) -> None:
+        request = await stream.recv_message()
+        response = await self.peer_link_actor(request)
+        await stream.send_message(response)
+
+    async def __rpc_peer_unlink_actor(
+        self, stream: "grpclib.server.Stream[UnlinkActorRequest, UnlinkActorResponse]"
+    ) -> None:
+        request = await stream.recv_message()
+        response = await self.peer_unlink_actor(request)
         await stream.send_message(response)
 
     async def __rpc_notify_actor_down(
@@ -3488,6 +3607,18 @@ class ActorServiceBase(ServiceBase):
             ),
             "/plexspaces.actor.v1.ActorService/UnlinkActor": grpclib.const.Handler(
                 self.__rpc_unlink_actor,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                UnlinkActorRequest,
+                UnlinkActorResponse,
+            ),
+            "/plexspaces.actor.v1.ActorService/PeerLinkActor": grpclib.const.Handler(
+                self.__rpc_peer_link_actor,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                LinkActorRequest,
+                LinkActorResponse,
+            ),
+            "/plexspaces.actor.v1.ActorService/PeerUnlinkActor": grpclib.const.Handler(
+                self.__rpc_peer_unlink_actor,
                 grpclib.const.Cardinality.UNARY_UNARY,
                 UnlinkActorRequest,
                 UnlinkActorResponse,

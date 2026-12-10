@@ -126,7 +126,7 @@
                 document.getElementById('user-count').textContent = data.page ? data.page.total_size : data.users.length;
                 renderUsers(data.users || [], data.page);
             } catch (e) {
-                tbody.innerHTML = '<tr><td colspan="6">Error: ' + e.message + '</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="6">Error: ' + escapeHtml(e.message) + '</td></tr>';
             }
         };
 
@@ -216,7 +216,7 @@
             if (next) next.onclick = function() { onNavigate(page.offset + page.limit); };
         }
 
-        function escapeHtml(s) { return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+        function escapeHtml(s) { return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
         fetchTenants().then(function() { fetchUsers(); });
     })();

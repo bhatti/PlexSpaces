@@ -82,13 +82,13 @@ impl FacetFactory for RegistryFacetFactory {
     }
 }
 
-/// Adapter that converts core::ObjectRegistry to facet::ObjectRegistry trait
+/// Adapter that converts core::ObjectRegistry to facet::RegistryBackend trait
 struct ObjectRegistryAdapter {
     inner: Arc<dyn ObjectRegistry>,
 }
 
 #[async_trait]
-impl plexspaces_facet::capabilities::registry::ObjectRegistry for ObjectRegistryAdapter {
+impl plexspaces_facet::capabilities::registry::RegistryBackend for ObjectRegistryAdapter {
     async fn register(
         &self,
         ctx: &RequestContext,

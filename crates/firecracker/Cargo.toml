@@ -38,7 +38,8 @@ ulid = { workspace = true }
 [dev-dependencies]
 tokio-test = { version = "0.4" }
 pretty_assertions = { version = "1.4" }
-plexspaces-common = { path = "../common", features = ["test-helpers"] }
+plexspaces-common = { path = "../common" }
+plexspaces-test-utils = { workspace = true }
 tempfile = "3.8"
 
 [lib]

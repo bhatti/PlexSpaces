@@ -41,8 +41,10 @@ mod metrics_facet;
 
 pub use exit_reason::ExitReason;
 pub use facet::{
-    BeforeInterceptOutcome, ErrorHandling, Facet, FacetError, FacetMetadata, InterceptResult,
+    BeforeInterceptOutcome, ErrorHandling, Facet, FacetError, FacetMetadata, FacetRejection,
+    InterceptResult,
 };
+pub use plexspaces_proto::facets::v1::FacetRejectionCode;
 pub use facet_container::FacetContainer;
 pub use facet_registry::{FacetFactory, FacetRegistry};
 pub use logging_facet::{LoggingFacet, LOGGING_FACET_DEFAULT_PRIORITY};

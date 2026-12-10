@@ -67,7 +67,8 @@ fn every_persistent_provider_has_the_required_capabilities_and_no_other_does() {
         assert!(require_durable(&provider).is_ok(), "{provider:?}");
     }
     for provider in [ChannelProvider::ChannelProviderInMemory, ChannelProviderUdp, ChannelProviderNats, ChannelProviderProcessGroup, ChannelProviderCustom] {
-        assert!(require_durable(&provider).is_err(), "{provider:?}");
+        let err = require_durable(&provider).unwrap_err();
+        assert!(matches!(err, MailboxError::PersistenceUnavailable(_)), "{provider:?}: {err}");
     }
 }
 

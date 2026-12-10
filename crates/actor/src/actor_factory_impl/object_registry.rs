@@ -18,7 +18,7 @@
 
 //! Best-effort object registry registration of actors.
 
-use super::factory::ActorFactoryImpl;
+use super::factory::{ActorFactoryImpl, FactoryError};
 use crate::{ActorId, RequestContext, RequestContextExt};
 
 impl ActorFactoryImpl {
@@ -33,7 +33,7 @@ impl ActorFactoryImpl {
         actor_type: &str,
         namespace: &str,
         enforce_unique: bool,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), FactoryError> {
         let Some(obj_registry) = self.service_locator.get_object_registry().await else {
             return Ok(());
         };
@@ -63,7 +63,8 @@ impl ActorFactoryImpl {
                 enforce_unique,
             },
         )
-        .await?
+        .await
+        .map_err(|e| FactoryError::Other(e.to_string()))?
         {
             RegisterResult::AlreadyExists {
                 object_id,

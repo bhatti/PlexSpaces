@@ -8,7 +8,7 @@ This crate is the host-side VM lifecycle layer only. **Phase 0 (host safety) is 
 
 - The unit of isolation decided for PlexSpaces is one VM per **application** (not per actor). See the Firecracker integration design (archived, not published).
 - There is **no in-VM PlexSpaces runtime** yet: nothing in this repository starts a node, loads WASM modules, or runs actors inside a booted VM. `ApplicationDeployment::deploy()` only creates a VM, starts the Firecracker process, and boots it; its `application_id` is not used.
-- The gRPC `FirecrackerVmService` (`proto/plexspaces/v1/firecracker/firecracker.proto`, implemented in `crates/services/src/firecracker_service/`) is built by the node only with the opt-in `firecracker` feature and is **not registered** on the gRPC server. The node's policy table lists every one of its methods as `SystemOnly` with no node access, so it denies every caller even if it is registered later by mistake. Its `DeployApplication` / `UndeployApplication` RPCs answer `UNIMPLEMENTED`.
+- The gRPC `FirecrackerVmService` (`proto/plexspaces/v1/firecracker/firecracker.proto`, implemented in `crates/services/src/firecracker_service/`) is neither built nor registered by the node. The node's policy table lists every one of its methods as `SystemOnly` with no node access, so it denies every caller even if it is registered later by mistake. Its `DeployApplication` / `UndeployApplication` RPCs answer `UNIMPLEMENTED`.
 - The `plexspaces vm start|stop|list|status` CLI (feature `firecracker` of `plexspaces-cli`) drives this crate directly and is the only operator entry point. See the [CLI reference](../../docs/cli.md#firecracker-vm-management).
 - Boot time and memory figures are Firecracker design targets (for example 125 ms boot), not measurements taken from this crate.
 - `FIRECRACKER_NO_SECCOMP=1` turns seccomp off (a warning is logged). There is no jailer or cgroup integration yet.
@@ -71,7 +71,7 @@ The node has no data/run directory setting of its own yet, so this crate resolve
 
 ### Health monitoring (`src/health.rs`)
 
-`VmHealthMonitor::new(vm, interval)` polls the VM state and the API (`get_instance_info()`) and calls `set_health_event_callback` on the first check and on every change. It holds no restart logic and nothing consumes its events yet: when the VM product is built it is to emit VM-exit events into the **application supervisor**, which owns restart policy (the VM-only `VmSupervisor` was removed as a duplicate).
+`VmHealthMonitor::new(vm, interval)` polls the VM state and the API (`get_instance_info()`) and calls `set_health_event_callback` on the first check and on every change. It holds no restart logic and nothing consumes its events yet: when the VM product is built it is to emit VM-exit events into the **application supervisor**, which owns restart policy.
 
 ### VM registry (`src/vm_registry.rs`)
 

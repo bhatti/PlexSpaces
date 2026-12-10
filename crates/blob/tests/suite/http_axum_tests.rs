@@ -24,7 +24,7 @@ use axum::body::Body;
 use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use plexspaces_blob::server::http_axum::{create_blob_router, DEFAULT_MAX_UPLOAD_BYTES};
-use plexspaces_blob::BlobService;
+use plexspaces_blob::{BlobError, BlobService};
 use plexspaces_common::{AuthLayerApplied, RequestContext, RequestContextExt};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -117,6 +117,19 @@ async fn upload_as_alice(router: &Router, content: &[u8]) -> String {
 }
 
 #[tokio::test]
+async fn a_raw_download_is_sandboxed_and_not_sniffed() {
+    let (router, _service, _dir) = router().await;
+    let blob_id = upload_as_alice(&router, b"<script>alert(1)</script>").await;
+    let headers = [("x-tenant-id", "alice"), ("x-namespace", "ns")];
+
+    let response = router.oneshot(download_request(&blob_id, &headers)).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-security-policy"], "sandbox");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+}
+
+#[tokio::test]
 async fn upload_without_a_tenant_header_is_unauthenticated() {
     let (router, _service, _dir) = router().await;
     let response = router
@@ -153,7 +166,13 @@ async fn upload_is_stored_under_the_header_tenant_not_a_form_field() {
     let blob_id = upload_as_alice(&router, b"hello").await;
 
     let victim = RequestContext::new_without_auth("victim".into(), "ns".into());
-    assert!(service.download_blob(&victim, &blob_id).await.is_err());
+    assert!(
+        matches!(
+            service.download_blob(&victim, &blob_id).await,
+            Err(BlobError::NotFound(id)) if id == blob_id
+        ),
+        "the victim tenant must not see the upload"
+    );
     let alice = RequestContext::new_without_auth("alice".into(), "ns".into());
     assert_eq!(
         service.download_blob(&alice, &blob_id).await.unwrap(),

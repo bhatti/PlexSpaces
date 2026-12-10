@@ -256,6 +256,8 @@ impl OutboxScopes {
 mod tests {
     use super::*;
 
+    const EMPTY_TENANT: &str = "outbox scope: tenant_id must not be empty";
+
     fn ctx(tenant: &str, namespace: &str) -> RequestContext {
         RequestContext::new_without_auth(tenant.to_string(), namespace.to_string())
     }
@@ -299,7 +301,10 @@ mod tests {
 
     #[test]
     fn a_scope_needs_a_tenant() {
-        assert!(OutboxScopes::default().outbox_for(&ctx("", "ns")).is_err());
+        assert!(matches!(
+            OutboxScopes::default().outbox_for(&ctx("", "ns")),
+            Err(ChannelError::InvalidConfiguration(m)) if m == EMPTY_TENANT
+        ));
     }
 
     #[test]
@@ -324,7 +329,10 @@ mod tests {
         let kept = scopes.outbox_for(&ctx("t", "a")).unwrap();
         kept.record_outcome(1, 1);
         drop(kept);
-        assert!(scopes.outbox_for(&ctx("", "b")).is_err());
+        assert!(matches!(
+            scopes.outbox_for(&ctx("", "b")),
+            Err(ChannelError::InvalidConfiguration(m)) if m == EMPTY_TENANT
+        ));
         assert_eq!(scopes.len(), 1);
         assert_eq!(scopes.outbox_for(&ctx("t", "a")).unwrap().stats().dispatched, 1);
     }
